@@ -103,18 +103,35 @@ prepare_run_context() {
   fi
 }
 
+is_nested_rch_execution() {
+  if [[ "${PARSER_ORACLE_NO_NESTED_RCH:-0}" == "1" ]]; then
+    return 0
+  fi
+  if [[ -n "${RCH_REMOTE_EXECUTION:-}${RCH_WORKER_ID:-}${RCH_BUILD_SOURCE:-}" ]]; then
+    return 0
+  fi
+  if [[ "${CARGO_TARGET_DIR:-}" == *".rch-target-"* ]]; then
+    return 0
+  fi
+  return 1
+}
+
 ensure_required_tools() {
   if ! command -v jq >/dev/null 2>&1; then
     echo "jq is required for parser oracle gate artifact validation" >&2
     exit 2
   fi
-  if ! command -v rch >/dev/null 2>&1; then
+  if ! is_nested_rch_execution && ! command -v rch >/dev/null 2>&1; then
     echo "rch is required for parser oracle gate heavy commands" >&2
     exit 2
   fi
 }
 
 run_rch() {
+  if is_nested_rch_execution; then
+    echo "parser oracle gate refused nested rch exec inside active remote rch session (bd-9vouw.470)" >&2
+    return 2
+  fi
   env -u CARGO_ENCODED_RUSTFLAGS timeout "${rch_timeout_seconds}" \
     rch exec -- env -u CARGO_ENCODED_RUSTFLAGS \
     "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "RUSTFLAGS=${parser_oracle_flags}" "$@"
@@ -603,7 +620,10 @@ run_step() {
   echo "==> $command_text"
 
   log_path="$(mktemp)"
-  if ! run_rch "$@" > >(tee "$log_path") 2>&1; then
+  local step_rc=0
+  run_rch "$@" </dev/null >"$log_path" 2>&1 || step_rc=$?
+  cat "$log_path"
+  if [[ "$step_rc" -ne 0 ]]; then
     remote_exit_code="$(rch_remote_exit_code "$log_path" || true)"
 
     if [[ "$remote_exit_code" == "0" ]]; then

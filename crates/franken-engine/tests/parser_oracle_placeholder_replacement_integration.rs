@@ -15,22 +15,29 @@ fn test_parser_oracle_rejects_placeholder_backfills() {
     // Verify that parser oracle gate generates receipts instead of placeholder content
     // when artifacts are missing
 
-    // Run parser oracle gate in check mode (which should not generate full artifacts)
+    // Run parser oracle gate in check mode against an isolated temp artifact
+    // directory and without nested rch dispatch (bd-9vouw.470): invoking
+    // `rch exec` from inside a test binary running on an rch worker spawns an
+    // orphan `rchd` that inherits stdout/stderr and hangs `Command::output()`.
     let root = repo_root();
+    let artifact_tmp = tempfile::tempdir().expect("temp artifact root");
     let output = Command::new(root.join("scripts/run_parser_oracle_gate.sh"))
         .arg("check")
+        .env("PARSER_ORACLE_ARTIFACT_ROOT", artifact_tmp.path())
+        .env("PARSER_ORACLE_NO_NESTED_RCH", "1")
         .current_dir(&root)
         .output()
         .expect("Failed to run parser oracle gate script");
 
-    // The check mode should complete successfully
+    // In nested-rch-suppressed check mode the check step exits cleanly without
+    // spawning rchd while still writing the missing-artifact receipt.
     if !output.status.success() {
         eprintln!("Script output: {}", String::from_utf8_lossy(&output.stdout));
         eprintln!("Script error: {}", String::from_utf8_lossy(&output.stderr));
     }
 
-    // Find the most recent run directory
-    let artifacts_dir = root.join("artifacts/parser_oracle");
+    // Find the most recent run directory inside our isolated artifact root
+    let artifacts_dir = artifact_tmp.path();
     if !artifacts_dir.exists() {
         panic!("Parser oracle artifacts directory should exist after running script");
     }
@@ -326,4 +333,67 @@ fn test_parser_oracle_exit_code_handling() {
         script_content.contains("missing_unexpected_absence"),
         "Script should handle missing_unexpected_absence reason"
     );
+}
+
+#[test]
+fn test_parser_oracle_gate_avoids_nested_rch_and_pipe_hang_bd_9vouw_470() {
+    let root = repo_root();
+    let artifact_tmp = tempfile::tempdir().expect("temp artifact root");
+    let output = Command::new(root.join("scripts/run_parser_oracle_gate.sh"))
+        .arg("check")
+        .env("PARSER_ORACLE_ARTIFACT_ROOT", artifact_tmp.path())
+        .env_remove("PARSER_ORACLE_NO_NESTED_RCH")
+        .env(
+            "RCH_BUILD_SOURCE",
+            "0000000000000000000000000000000000000000",
+        )
+        .env(
+            "CARGO_TARGET_DIR",
+            "/data/projects/franken_engine/.rch-target-simulated-worker",
+        )
+        .current_dir(&root)
+        .output()
+        .expect("script must terminate promptly without spawning nested rchd");
+
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("refused nested rch exec"),
+        "expected nested rch guard diagnostic, got:\n{combined}"
+    );
+
+    let run_dirs: Vec<PathBuf> = fs::read_dir(artifact_tmp.path())
+        .expect("read artifact root")
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            path.is_dir().then_some(path)
+        })
+        .collect();
+    assert_eq!(run_dirs.len(), 1, "expected exactly one run directory");
+    let run_dir = &run_dirs[0];
+
+    assert!(
+        run_dir.join("manifest.json").is_file(),
+        "manifest.json must be written when nested rch is suppressed"
+    );
+    assert!(
+        run_dir.join("events.jsonl").is_file(),
+        "events.jsonl must be written when nested rch is suppressed"
+    );
+    let receipt_path = run_dir.join("parser_oracle_missing_artifact_receipt.json");
+    assert!(
+        receipt_path.is_file(),
+        "missing-artifact receipt must still be emitted"
+    );
+    let receipt: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&receipt_path).expect("read receipt"))
+            .expect("receipt JSON");
+    assert_eq!(
+        receipt["placeholder_rejected"],
+        serde_json::Value::Bool(true)
+    );
+    assert_eq!(receipt["reason_id"], "not_run_by_design");
 }

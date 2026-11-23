@@ -608,13 +608,15 @@ mod tests {
         let baseline = core.estimated_memory_bytes();
         core.config.max_total_memory_bytes = baseline + expected.len() as u64;
         let mut bytes = Vec::new();
+        let mut observed_label = crate::ifc_artifacts::Label::Public;
         for text in parts {
-            core.append_blob_part(&Value::Str(text), &mut bytes)
+            core.append_blob_part(&Value::Str(text), &mut bytes, &mut observed_label)
                 .unwrap();
         }
         assert_eq!(bytes, expected.as_bytes());
+        assert_eq!(observed_label, crate::ifc_artifacts::Label::Public);
         assert!(matches!(
-            core.append_blob_part(&Value::str("x"), &mut bytes),
+            core.append_blob_part(&Value::str("x"), &mut bytes, &mut observed_label),
             Err(InterpreterError::MemoryBudgetExceeded { .. })
         ));
         assert_eq!(bytes, expected.as_bytes());

@@ -445,7 +445,6 @@ fn net_lowering_keeps_unknown_and_dynamic_surfaces_fail_closed() {
 // =========================================================================
 
 #[test]
-#[ignore = "bd-dmnqx: closure-captured client binding still types fail-high through the listen CallMethod path; restore when capture labels land"]
 fn listen_and_connect_callbacks_expose_stable_wrappers_to_rawlisteners() {
     let source = r#"
         const net = require('net');

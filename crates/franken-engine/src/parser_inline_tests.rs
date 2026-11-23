@@ -5305,7 +5305,7 @@ fn suspension_keywords_accept_adjacent_operands() {
         for (declaration, keyword) in [("async function", "await"), ("function*", "yield")] {
             let source = format!("{declaration} f(x) {{ return {keyword}{operand}; }}");
             let tree = CanonicalEs2020Parser
-                .parse(&source, ParseGoal::Script)
+                .parse(source.as_str(), ParseGoal::Script)
                 .unwrap_or_else(|error| panic!("{source}: {error}"));
             let Statement::FunctionDeclaration(function) = &tree.body[0] else {
                 panic!("expected function declaration: {source}");
@@ -5334,7 +5334,7 @@ fn yield_owns_assignment_and_arrow_operands() {
     for operand in ["x = 7", "x += 2", "x => x + 1", "x ? 2 : 3"] {
         let source = format!("function* g(x) {{ return yield {operand}; }}");
         let tree = CanonicalEs2020Parser
-            .parse(&source, ParseGoal::Script)
+            .parse(source.as_str(), ParseGoal::Script)
             .unwrap_or_else(|error| panic!("{source}: {error}"));
         let Statement::FunctionDeclaration(function) = &tree.body[0] else {
             panic!("expected generator declaration");
@@ -5366,7 +5366,7 @@ fn suspension_keyword_whitespace_and_sloppy_identifier_forms() {
     let parser = CanonicalEs2020Parser;
     for whitespace in ["\t", "\n", "\u{feff}", "\u{2028}"] {
         let source = format!("async function f() {{ return await{whitespace}[1]; }}");
-        let tree = parser.parse(&source, ParseGoal::Script).unwrap();
+        let tree = parser.parse(source.as_str(), ParseGoal::Script).unwrap();
         let Statement::FunctionDeclaration(decl) = &tree.body[0] else {
             panic!("expected FunctionDeclaration: {source:?}");
         };
@@ -5378,7 +5378,7 @@ fn suspension_keyword_whitespace_and_sloppy_identifier_forms() {
 
     for line_terminator in ["\n", "\r", "\u{2028}", "\u{2029}"] {
         let source = format!("function* g() {{ yield{line_terminator}+1; }}");
-        let tree = parser.parse(&source, ParseGoal::Script).unwrap();
+        let tree = parser.parse(source.as_str(), ParseGoal::Script).unwrap();
         let Statement::FunctionDeclaration(decl) = &tree.body[0] else {
             panic!("expected FunctionDeclaration: {source:?}");
         };
@@ -5408,7 +5408,7 @@ fn suspension_keyword_whitespace_and_sloppy_identifier_forms() {
         "await[0]",
     ] {
         let source = format!("function f(await, yield) {{ return {operand}; }}");
-        let tree = parser.parse(&source, ParseGoal::Script).unwrap();
+        let tree = parser.parse(source.as_str(), ParseGoal::Script).unwrap();
         let Statement::FunctionDeclaration(decl) = &tree.body[0] else {
             panic!("expected FunctionDeclaration: {source}");
         };

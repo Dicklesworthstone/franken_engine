@@ -10075,7 +10075,13 @@ fn router_profiling_records_source_calls_without_changing_execution_artifacts() 
     let unprofiled = router.execute(&module, "profile-source", None).unwrap();
     router.enable_profiling(crate::profiling::ProfilingConfig::default());
     let profiled = router.execute(&module, "profile-source", None).unwrap();
-    assert_eq!(profiled.result.console_output, vec!["7".to_string()]);
+    let profiled_messages: Vec<&str> = profiled
+        .result
+        .console_output
+        .iter()
+        .map(|entry| entry.message.as_str())
+        .collect();
+    assert_eq!(profiled_messages, vec!["7"]);
     assert_execution_semantics_equal(&profiled.result, &unprofiled.result);
     let report = router
         .profiling_data()

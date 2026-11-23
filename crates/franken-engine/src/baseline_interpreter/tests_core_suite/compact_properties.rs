@@ -483,7 +483,12 @@ fn compact_property_fallbacks_in_real_programs_run_guest_effects_once() {
                 .execute_with_trace_handoff(&module, Some(&plan), TraceHandoff::RetainInCore)
                 .expect("compact source");
             let expected = baseline.execute(&module).expect("Tier-R source");
-            assert_eq!(actual.console_output, vec![output.to_string()], "{source}");
+            let actual_messages: Vec<&str> = actual
+                .console_output
+                .iter()
+                .map(|entry| entry.message.as_str())
+                .collect();
+            assert_eq!(actual_messages, vec![output], "{source}");
             assert_execution_semantics_equal(&actual, &expected);
             assert_property_state_matches(&compact, &baseline);
         }
@@ -955,7 +960,12 @@ fn compact_array_indices_match_real_source_effects_in_both_lanes() {
                 .execute_with_trace_handoff(&module, Some(&plan), TraceHandoff::RetainInCore)
                 .expect("compact indexed source");
             let expected = baseline.execute(&module).expect("Tier-R indexed source");
-            assert_eq!(actual.console_output, vec![output.to_string()], "{source}");
+            let actual_messages: Vec<&str> = actual
+                .console_output
+                .iter()
+                .map(|entry| entry.message.as_str())
+                .collect();
+            assert_eq!(actual_messages, vec![output], "{source}");
             if case == 0 {
                 assert_eq!(
                     actual.tier_i_specialized_instructions_executed, 1,

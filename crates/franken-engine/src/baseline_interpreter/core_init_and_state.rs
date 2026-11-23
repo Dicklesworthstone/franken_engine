@@ -1,6 +1,9 @@
 use super::*;
 use frankenengine_extension_host::host_io::budget::HostIoBudgetError;
 
+pub(super) type LabeledOwnPropertyEntry = (JsString, Value, Label);
+pub(super) type LabeledOwnPropertyEntries = (Vec<LabeledOwnPropertyEntry>, Label);
+
 impl InterpreterCore {
     pub(super) fn scoped_constant_name(module: &Ir3Module, name_pool_index: u32) -> Cow<'_, str> {
         module
@@ -11808,29 +11811,44 @@ impl InterpreterCore {
         &mut self,
         module: Option<&Ir3Module>,
         object_id: ObjectId,
-    ) -> Result<Vec<(JsString, Value)>, InterpreterError> {
+    ) -> Result<LabeledOwnPropertyEntries, InterpreterError> {
         let keys = self
             .heap
             .get(object_id.0 as usize)
             .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?
             .properties
             .exact_keys();
-        self.join_pending_hostcall_stream_label(object_id)?;
+        let prior_pending = self.take_pending_hostcall_result_label();
+        let structural_label = self.stream_state_label(object_id);
         let mut entries = Vec::with_capacity(keys.len());
         for key in keys {
             if !self.ordinary_own_string_key_is_enumerable(object_id, &key) {
                 continue;
             }
+            self.clear_pending_hostcall_result_label();
+            let prop_key = RuntimePropertyKey::String(key.clone());
             let value = self.proxy_aware_get_runtime_property(
                 module,
                 object_id,
-                &RuntimePropertyKey::String(key.clone()),
+                &prop_key,
                 Value::Object(object_id),
                 0,
             )?;
-            entries.push((key, value));
+            let getter_label = self
+                .take_pending_hostcall_result_label()
+                .unwrap_or(Label::Public);
+            let stored_label = self.runtime_property_label(object_id, &prop_key);
+            let entry_label = structural_label.join(&stored_label).join(&getter_label);
+            entries.push((key, value, entry_label));
         }
-        Ok(entries)
+        let restored = match prior_pending {
+            Some(prev) => prev.join(&structural_label),
+            None => structural_label.clone(),
+        };
+        if restored != Label::Public {
+            self.replace_pending_hostcall_result_label(Some(restored))?;
+        }
+        Ok((entries, structural_label))
     }
 
     pub(super) fn ordinary_own_string_key_is_enumerable(

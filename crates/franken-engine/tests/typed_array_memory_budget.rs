@@ -354,10 +354,17 @@ fn typed_array_from_mapper_allocations_include_the_collected_source() {
         let source = format!(
             "let held; const result = Uint8Array.from.call({constructor}, new Uint8Array(4096), function(value, index) {{ if (index === 0) {{ console.log('mapper'); held = new Uint8Array({allocation}); }} return value; }}); console.log(result.length);"
         );
-        // The managed source, collected native list, and mapper allocation
-        // must share one ceiling, including for a custom destination.
-        check(&source, &["mapper"], 262_144 + 3 * slots, true);
-        check(&source, &["mapper", "4096"], 16_777_216, false);
+        let control = format!(
+            "let held; const result = Uint8Array.from.call({constructor}, new Uint8Array(1), function(value, index) {{ if (index === 0) {{ console.log('mapper'); held = new Uint8Array({allocation}); }} return value; }}); console.log(result.length);"
+        );
+        // The collected native source carrier (1 * slots) and the mapper's
+        // allocation (262_144 + 1 * slots) must share one ceiling, including
+        // for a custom destination: a 1-element source fits under
+        // 262_144 + 2 * slots, while a 4096-element source is refused inside
+        // the mapper and succeeds once the extra slot carrier is budgeted.
+        check(&control, &["mapper", "1"], 262_144 + 2 * slots, false);
+        check(&source, &["mapper"], 262_144 + 2 * slots, true);
+        check(&source, &["mapper", "4096"], 262_144 + 3 * slots, false);
     }
 }
 
@@ -525,7 +532,10 @@ fn typed_array_join_refuses_growth_before_materializing_an_oversized_result() {
         .into_iter()
         .collect();
         let mut core = InterpreterCore::new(config, "typed-array-join-memory");
-        match core.execute(&module).expect_err("large join exceeds the budget") {
+        match core
+            .execute(&module)
+            .expect_err("large join exceeds the budget")
+        {
             InterpreterError::MemoryBudgetExceeded {
                 requested_bytes,
                 max_bytes,

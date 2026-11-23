@@ -3072,6 +3072,7 @@ impl InterpreterCore {
         let byte_offset = self
             .typed_array_optional_index_arg(module, kind, args, 1, "byteOffset")?
             .unwrap_or(0);
+        let offset_label = self.pending_hostcall_result_label.clone();
         let element_size = kind.element_size();
 
         if byte_offset % element_size != 0 {
@@ -3084,6 +3085,11 @@ impl InterpreterCore {
         }
         let explicit_length =
             self.typed_array_optional_index_arg(module, kind, args, 2, "length")?;
+        if let Some(offset_label) = offset_label
+            && offset_label != Label::Public
+        {
+            self.join_into_pending_hostcall_result_label(Some(offset_label))?;
+        }
         self.typed_array_view_shape_over(kind, buffer_id, byte_offset, explicit_length)
     }
 
@@ -3581,6 +3587,13 @@ impl InterpreterCore {
         };
         // A coercion can return fresh storage after its callback frame has
         // unwound. Keep that separator admitted alongside the output.
+        let mut join_label = self
+            .pending_hostcall_result_label
+            .clone()
+            .unwrap_or(Label::Public);
+        if let Some(storage) = self.binary_storage_label_ref(array_id) {
+            join_label = join_label.join(storage);
+        }
         let separator_bytes = Self::estimate_js_string_bytes(&separator);
         self.json_reserve_temporary(separator_bytes)?;
         let mut joined = StringOutputBuffer::default();
@@ -3599,6 +3612,9 @@ impl InterpreterCore {
                     let text = self.value_to_string(&element);
                     joined.push_text(self, &text)?;
                 }
+            }
+            if join_label != Label::Public {
+                self.join_into_pending_hostcall_result_label(Some(join_label))?;
             }
             joined.finish(self).map(Value::Str)
         })();
@@ -3868,6 +3884,7 @@ impl InterpreterCore {
             return self.typed_array_values_in_range(&view, 0, view.length);
         }
         let length = self.generic_length(module, object_id)?;
+        self.observe_scoped_callback_result()?;
         let length = usize::try_from(length).map_err(|_| InterpreterError::RangeError {
             message: format!("array-like length {length} exceeds host addressable size"),
         })?;
@@ -3879,6 +3896,7 @@ impl InterpreterCore {
             for index in 0..length {
                 let value =
                     self.generic_get(module, object_id, &Self::generic_index_key(index as u64))?;
+                self.observe_scoped_callback_result()?;
                 StringOutputBuffer::reserve(
                     self,
                     &mut retained,
@@ -3951,7 +3969,13 @@ impl InterpreterCore {
         len: usize,
     ) -> Result<(usize, usize), InterpreterError> {
         let start = self.typed_array_relative_index_arg(module, args, start_offset, len, 0)?;
+        let start_label = self.pending_hostcall_result_label.clone();
         let end = self.typed_array_relative_index_arg(module, args, end_offset, len, len)?;
+        if let Some(start_label) = start_label
+            && start_label != Label::Public
+        {
+            self.join_into_pending_hostcall_result_label(Some(start_label))?;
+        }
         Ok((start, end))
     }
 
@@ -3959,11 +3983,41 @@ impl InterpreterCore {
         &mut self,
         module: &Ir3Module,
         receiver: Value,
+        receiver_register: Option<u32>,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
+        let end =
+            args.start
+                .checked_add(args.count)
+                .ok_or(InterpreterError::RegisterOutOfBounds {
+                    register: args.start,
+                    max: self.config.max_registers,
+                })?;
+        let observation = self.begin_property_observation(args.start..end)?;
+        let outcome = self.typed_array_set_observed(module, receiver, receiver_register, args);
+        self.finish_property_read_observation(observation, outcome)
+    }
+
+    fn typed_array_set_observed(
+        &mut self,
+        module: &Ir3Module,
+        receiver: Value,
+        receiver_register: Option<u32>,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        if let Some(register) = receiver_register {
+            let receiver_label = self.get_register_label(register)?.clone();
+            if receiver_label != Label::Public {
+                self.json_observe_label(receiver_label)?;
+            }
+        }
         let (target_id, target_view) = self.typed_array_receiver_view(receiver, "set")?;
         let offset = self.typed_array_offset_arg(module, target_view.kind, args, 1, "offset")?;
+        self.observe_scoped_callback_result()?;
         let source = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        if let Value::Object(source_id) = source {
+            self.observe_binary_source_object(source_id)?;
+        }
         self.typed_array_content_type_check(target_view.kind, &source)?;
         if let Some(source_id) = self.typed_array_set_array_like_source(&source)? {
             return self.typed_array_set_from_array_like(
@@ -3975,6 +4029,7 @@ impl InterpreterCore {
             );
         }
         let values = self.typed_array_source_values(module, source)?;
+        self.observe_scoped_callback_result()?;
         let values = self.typed_array_prepare_values(target_view.kind, values)?;
         let end = offset
             .checked_add(values.len())
@@ -4007,6 +4062,8 @@ impl InterpreterCore {
             }
             Ok(())
         })??;
+        let label = self.json_parse_context_label()?;
+        self.join_binary_storage_label(target_id, &label)?;
         Ok(Value::Undefined)
     }
 
@@ -4086,6 +4143,7 @@ impl InterpreterCore {
         // until this returns.
         self.gc_nested_request = None;
         let source_length = self.generic_length(Some(module), source_id)?;
+        self.observe_scoped_callback_result()?;
         let source_length =
             usize::try_from(source_length).map_err(|_| InterpreterError::RangeError {
                 message: format!("array-like length {source_length} exceeds host addressable size"),
@@ -4108,13 +4166,17 @@ impl InterpreterCore {
                 source_id,
                 &Self::generic_index_key(index as u64),
             )?;
+            self.observe_scoped_callback_result()?;
             let converted =
                 self.typed_array_element_value(Some(module), target_view.kind, value)?;
+            self.observe_scoped_callback_result()?;
             self.typed_array_indexed_set_property(
                 target_id,
                 &(offset + index).to_string(),
                 &converted,
             )?;
+            let label = self.json_parse_context_label()?;
+            self.join_binary_storage_label(target_id, &label)?;
         }
         Ok(Value::Undefined)
     }
@@ -4127,6 +4189,7 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         let (target_id, view) = self.typed_array_receiver_view(receiver, "subarray")?;
         let (start, end) = self.typed_array_method_range(module, args, 0, 1, view.length)?;
+        let range_label = self.pending_hostcall_result_label.clone();
         let length = end.saturating_sub(start);
         let element_size = view.kind.element_size();
         let relative_byte_offset =
@@ -4165,7 +4228,17 @@ impl InterpreterCore {
         if let Some(created) =
             self.typed_array_species_result(module, target_id, view.kind, species_args)?
         {
+            if let Some(range_label) = range_label
+                && range_label != Label::Public
+            {
+                self.join_into_pending_hostcall_result_label(Some(range_label))?;
+            }
             return Ok(Value::Object(created));
+        }
+        if let Some(range_label) = range_label
+            && range_label != Label::Public
+        {
+            self.join_into_pending_hostcall_result_label(Some(range_label))?;
         }
         let explicit_length = (!tracking).then_some(length);
         let (byte_offset, byte_length, length, bounds) =
@@ -4310,6 +4383,23 @@ impl InterpreterCore {
         self.join_binary_storage_label(target, &label)
     }
 
+    pub(super) fn observe_binary_source_object(
+        &mut self,
+        object_id: ObjectId,
+    ) -> Result<(), InterpreterError> {
+        let label = self
+            .object_mutation_labels
+            .get(&object_id)
+            .into_iter()
+            .chain(self.binary_storage_label_ref(object_id))
+            .max()
+            .cloned();
+        if let Some(label) = label {
+            self.json_observe_label(label)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn typed_array_slice(
         &mut self,
         module: &Ir3Module,
@@ -4317,11 +4407,21 @@ impl InterpreterCore {
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let (target_id, view) = self.typed_array_receiver_view(receiver, "slice")?;
+        let mut label = self.join_arg_range_label(args)?;
+        if let Some(storage) = self.binary_storage_label_ref(target_id) {
+            label = label.join(storage);
+        }
         let (start, end) = self.typed_array_method_range(module, args, 0, 1, view.length)?;
+        if let Some(callback) = self.pending_hostcall_result_label.as_ref() {
+            label = label.join(callback);
+        }
         // ES2020 22.2.3.24 step 9: the result exists before any element is
         // read.
         let count = Value::Int(i64::try_from(end.saturating_sub(start)).unwrap_or(i64::MAX));
         let species = self.typed_array_species_result(module, target_id, view.kind, vec![count])?;
+        if let Some(callback) = self.pending_hostcall_result_label.as_ref() {
+            label = label.join(callback);
+        }
         let values = self.typed_array_values_in_range(&view, start, end.max(start))?;
         let retained = Self::estimate_value_vec_bytes(&values).saturating_add(
             ((values.capacity() - values.len()) as u64)
@@ -4336,6 +4436,8 @@ impl InterpreterCore {
                 }
                 None => self.alloc_typed_array_from_values(view.kind, &values)?,
             };
+            self.join_binary_storage_label(result, &label)?;
+            self.join_into_pending_hostcall_result_label(Some(label))?;
             Ok(Value::Object(result))
         })();
         self.json_release_temporary(retained);
@@ -4461,9 +4563,16 @@ impl InterpreterCore {
             });
         }
         let length = self.with_array_buffer_bytes(source, <[u8]>::len)?;
+        let mut slice_label = self.join_arg_range_label(args)?;
         let (first, last) = self.typed_array_method_range(module, args, 0, 1, length)?;
+        if let Some(range_label) = self.pending_hostcall_result_label.as_ref() {
+            slice_label = slice_label.join(range_label);
+        }
         let species =
             self.array_buffer_species_result(module, source, last.saturating_sub(first), shared)?;
+        if let Some(species_label) = self.pending_hostcall_result_label.as_ref() {
+            slice_label = slice_label.join(species_label);
+        }
         // ES2024 25.1.6.7 steps 20-23: the species constructor may have
         // detached or shrunk the source; copy what is still there
         // (bd-9vouw.256).
@@ -4477,32 +4586,30 @@ impl InterpreterCore {
             let end = last.min(bytes.len());
             bytes[first.min(end)..end].to_vec()
         })?;
+        if let Some(source_label) = self
+            .heap
+            .get(source.0 as usize)
+            .and_then(|object| object.array_buffer.as_deref())
+            .map(|backing| &backing.label)
+        {
+            slice_label = slice_label.join(source_label);
+        }
         if let Some(created) = species {
             self.with_array_buffer_bytes_mut(created, |bytes| {
                 bytes[..copied.len()].copy_from_slice(&copied);
             })?;
-            // The copied bytes keep the source bytes' IFC label, as on the
-            // %ArrayBuffer% path below.
-            let label = self
-                .heap
-                .get(source.0 as usize)
-                .and_then(|object| object.array_buffer.as_deref())
-                .map(|backing| backing.label.clone())
-                .unwrap_or(Label::Public);
-            self.join_binary_storage_label(created, &label)?;
+            // The copied bytes keep the source bytes' and slice bounds' IFC
+            // label, as on the %ArrayBuffer% path below.
+            self.join_binary_storage_label(created, &slice_label)?;
+            self.join_into_pending_hostcall_result_label(Some(slice_label))?;
             return Ok(Value::Object(created));
         }
-        let label = self
-            .heap
-            .get(source.0 as usize)
-            .and_then(|object| object.array_buffer.as_deref())
-            .map(|backing| backing.label.clone())
-            .unwrap_or(Label::Public);
         let created = self.alloc_buffer_object(last.saturating_sub(first), shared)?;
         self.with_array_buffer_bytes_mut(created, |bytes| {
             bytes[..copied.len()].copy_from_slice(&copied);
         })?;
-        self.join_binary_storage_label(created, &label)?;
+        self.join_binary_storage_label(created, &slice_label)?;
+        self.join_into_pending_hostcall_result_label(Some(slice_label))?;
         Ok(Value::Object(created))
     }
 
@@ -4553,6 +4660,7 @@ impl InterpreterCore {
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let (target_id, view) = self.typed_array_receiver_view(receiver, "fill")?;
+        let mut observed_label = Label::Public;
         // ES2020 22.2.3.8 step 4: ToBigInt or ToNumber of the value, before
         // start and end convert.
         let value = if view.kind.is_bigint() {
@@ -4562,9 +4670,21 @@ impl InterpreterCore {
             self.builtin_number_arg(module, args, 0)?
                 .unwrap_or(Value::Undefined)
         };
+        if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+            observed_label = observed_label.join(label);
+        }
         let value = self.typed_array_prepare_value(view.kind, value)?;
         let start = self.typed_array_relative_index_arg(module, args, 1, view.length, 0)?;
+        if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+            observed_label = observed_label.join(label);
+        }
         let end = self.typed_array_relative_index_arg(module, args, 2, view.length, view.length)?;
+        if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+            observed_label = observed_label.join(label);
+        }
+        if observed_label != Label::Public {
+            self.join_into_pending_hostcall_result_label(Some(observed_label))?;
+        }
         // ES2024 23.2.3.9 steps 15-17: the coercions may have resized or
         // detached the buffer (bd-9vouw.256).
         let view = self.typed_array_view_for_object(target_id)?.unwrap_or(view);
@@ -4627,6 +4747,11 @@ impl InterpreterCore {
                     }
                 }
             })?;
+            let reverse_label = self.clone_active_execution_context_label()?;
+            if reverse_label != Label::Public {
+                self.join_binary_storage_label(target_id, &reverse_label)?;
+                self.join_into_pending_hostcall_result_label(Some(reverse_label))?;
+            }
             return Ok(Value::Object(target_id));
         }
         if method == "toReversed" {
@@ -4637,6 +4762,7 @@ impl InterpreterCore {
                 })??;
                 self.typed_array_indexed_set_property(created, &index.to_string(), &value)?;
             }
+            self.join_typed_array_source_label(created, target_id)?;
             return Ok(Value::Object(created));
         }
         // map/filter read the live source for each callback; with converts its
@@ -4666,6 +4792,9 @@ impl InterpreterCore {
                     let this_arg = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
                     let len = view.length;
                     if method == "map" {
+                        let mut mapped_label = self
+                            .join_arg_range_label(args)?
+                            .join(&self.binary_storage_label(target_id));
                         // ES2024 23.2.3.22: the result exists before the
                         // callbacks run (step 4). Each step reads O[k] when it
                         // runs (undefined once a resize left k out of bounds)
@@ -4678,6 +4807,9 @@ impl InterpreterCore {
                             view.kind,
                             vec![length],
                         )?;
+                        if let Some(callback_label) = self.pending_hostcall_result_label.as_ref() {
+                            mapped_label = mapped_label.join(callback_label);
+                        }
                         let created = match species {
                             Some(created) => created,
                             None => self.alloc_typed_array_with_fresh_buffer(view.kind, len)?,
@@ -4690,6 +4822,9 @@ impl InterpreterCore {
                             let element = self
                                 .array_loop_element(Some(module), target_id, index, true)?
                                 .unwrap_or(Value::Undefined);
+                            if let Some(storage) = self.binary_storage_label_ref(target_id) {
+                                mapped_label = mapped_label.join(storage);
+                            }
                             // Set converts the mapped value (its valueOf runs)
                             // before the next callback.
                             let converted = self.with_gc_nested_request(
@@ -4703,6 +4838,11 @@ impl InterpreterCore {
                                         index,
                                         target_id,
                                     )?;
+                                    if let Some(callback_label) =
+                                        core.pending_hostcall_result_label.as_ref()
+                                    {
+                                        mapped_label = mapped_label.join(callback_label);
+                                    }
                                     core.typed_array_element_value(
                                         Some(module),
                                         created_kind,
@@ -4710,28 +4850,38 @@ impl InterpreterCore {
                                     )
                                 },
                             )?;
+                            if let Some(callback_label) =
+                                self.pending_hostcall_result_label.as_ref()
+                            {
+                                mapped_label = mapped_label.join(callback_label);
+                            }
                             self.typed_array_indexed_set_property(
                                 created,
                                 &index.to_string(),
                                 &converted,
                             )?;
+                            if species.is_some() && mapped_label != Label::Public {
+                                self.join_binary_storage_label(created, &mapped_label)?;
+                            }
                         }
-                        // As before: a species result joins the receiver's
-                        // storage label (typed_array_write_values); the
-                        // default result is a fresh array of the mapped values.
-                        if species.is_some() {
-                            self.join_typed_array_source_label(created, target_id)?;
-                        }
+                        self.join_binary_storage_label(created, &mapped_label)?;
+                        self.join_into_pending_hostcall_result_label(Some(mapped_label))?;
                         return Ok(Value::Object(created));
                     }
                     // ES2024 23.2.3.10: each step reads O[k] when it runs; the
                     // kept values go to a result created after the callbacks
                     // (step 9).
+                    let mut filtered_label = self
+                        .join_arg_range_label(args)?
+                        .join(&self.binary_storage_label(target_id));
                     let mut kept = Vec::new();
                     for index in 0..len {
                         let element = self
                             .array_loop_element(Some(module), target_id, index, true)?
                             .unwrap_or(Value::Undefined);
+                        if let Some(storage) = self.binary_storage_label_ref(target_id) {
+                            filtered_label = filtered_label.join(storage);
+                        }
                         let selected = self.invoke_array_callback(
                             Some(module),
                             &callback,
@@ -4740,6 +4890,9 @@ impl InterpreterCore {
                             index,
                             target_id,
                         )?;
+                        if let Some(callback_label) = self.pending_hostcall_result_label.as_ref() {
+                            filtered_label = filtered_label.join(callback_label);
+                        }
                         if selected.is_truthy() {
                             let required = kept.len().saturating_add(1);
                             StringOutputBuffer::grow_vec(
@@ -4770,18 +4923,41 @@ impl InterpreterCore {
                         }
                         None => self.alloc_typed_array_from_values(view.kind, &kept)?,
                     };
+                    if let Some(callback_label) = self.pending_hostcall_result_label.as_ref() {
+                        filtered_label = filtered_label.join(callback_label);
+                    }
+                    self.join_binary_storage_label(created, &filtered_label)?;
+                    self.join_into_pending_hostcall_result_label(Some(filtered_label))?;
                     return Ok(Value::Object(created));
                 }
-                "sort" => self.typed_array_sorted_values(module, args, values, method)?,
+                "sort" => {
+                    let mut sort_label = self
+                        .join_arg_range_label(args)?
+                        .join(&self.binary_storage_label(target_id));
+                    let sorted =
+                        self.typed_array_sorted_values(module, args, values, method, &sort_label)?;
+                    if let Some(callback_label) = self.pending_hostcall_result_label.as_ref() {
+                        sort_label = sort_label.join(callback_label);
+                    }
+                    (sorted, sort_label)
+                }
                 // ES2023 23.2.3.32 toReversed and 23.2.3.33 toSorted: the
                 // reordered elements in a new array of the receiver's type
                 // (TypedArrayCreateSameType, never the species), the receiver
                 // unchanged (bd-9vouw.258).
                 "toSorted" => {
-                    let values = self.typed_array_sorted_values(module, args, values, method)?;
-                    return Ok(Value::Object(
-                        self.alloc_typed_array_from_values(view.kind, &values)?,
-                    ));
+                    let mut label = self
+                        .join_arg_range_label(args)?
+                        .join(&self.binary_storage_label(target_id));
+                    let values =
+                        self.typed_array_sorted_values(module, args, values, method, &label)?;
+                    if let Some(callback_label) = self.pending_hostcall_result_label.as_ref() {
+                        label = label.join(callback_label);
+                    }
+                    let created = self.alloc_typed_array_from_values(view.kind, &values)?;
+                    self.join_binary_storage_label(created, &label)?;
+                    self.join_into_pending_hostcall_result_label(Some(label))?;
+                    return Ok(Value::Object(created));
                 }
                 "with" => return self.typed_array_with(module, target_id, &view, args),
                 other => {
@@ -4791,6 +4967,7 @@ impl InterpreterCore {
                     });
                 }
             };
+            let (reordered, sort_label) = reordered;
             // A comparator may have shrunk the buffer: a write past the current
             // length is a no-op Set (bd-9vouw.256).
             let view = self.typed_array_view_for_object(target_id)?.unwrap_or(view);
@@ -4807,6 +4984,10 @@ impl InterpreterCore {
                 }
                 Ok(())
             })??;
+            if sort_label != Label::Public {
+                self.join_binary_storage_label(target_id, &sort_label)?;
+                self.join_into_pending_hostcall_result_label(Some(sort_label))?;
+            }
             Ok(Value::Object(target_id))
         })();
         self.json_release_temporary(retained);
@@ -4821,6 +5002,7 @@ impl InterpreterCore {
         args: RegRange,
         mut values: Vec<Value>,
         method: &str,
+        context_label: &Label,
     ) -> Result<Vec<Value>, InterpreterError> {
         let comparator = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         if matches!(comparator, Value::Undefined) {
@@ -4833,7 +5015,7 @@ impl InterpreterCore {
             self.json_release_temporary(scratch);
             Ok(values)
         } else if comparator.is_callable() {
-            self.merge_sort_with_comparator(module, &comparator, values)
+            self.merge_sort_with_comparator(module, &comparator, values, context_label)
         } else {
             Err(InterpreterError::TypeError {
                 expected: format!(
@@ -4858,10 +5040,16 @@ impl InterpreterCore {
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let len = view.length;
+        let mut label = self
+            .join_arg_range_label(args)?
+            .join(&self.binary_storage_label(target_id));
         let relative = match self.builtin_number_arg(module, args, 0)? {
             Some(index) => Self::value_as_integer(&index) as f64,
             None => 0.0,
         };
+        if let Some(callback_label) = self.pending_hostcall_result_label.as_ref() {
+            label = label.join(callback_label);
+        }
         let actual = if relative < 0.0 {
             len as f64 + relative
         } else {
@@ -4874,6 +5062,9 @@ impl InterpreterCore {
             self.builtin_number_arg(module, args, 1)?
                 .unwrap_or(Value::Undefined)
         };
+        if let Some(callback_label) = self.pending_hostcall_result_label.as_ref() {
+            label = label.join(callback_label);
+        }
         let value = self.typed_array_prepare_value(view.kind, value)?;
         let current = self
             .typed_array_view_for_object(target_id)?
@@ -4887,6 +5078,9 @@ impl InterpreterCore {
                     current.length
                 ),
             });
+        }
+        if let Some(storage) = self.binary_storage_label_ref(target_id) {
+            label = label.join(storage);
         }
         let actual = actual as usize;
         let created = self.alloc_typed_array_with_fresh_buffer(view.kind, len)?;
@@ -4903,6 +5097,8 @@ impl InterpreterCore {
             let element = self.typed_array_prepare_value(view.kind, element)?;
             self.typed_array_indexed_set_property(created, &index.to_string(), &element)?;
         }
+        self.join_binary_storage_label(created, &label)?;
+        self.join_into_pending_hostcall_result_label(Some(label))?;
         Ok(Value::Object(created))
     }
 
@@ -4929,9 +5125,22 @@ impl InterpreterCore {
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let (target_id, view) = self.typed_array_receiver_view(receiver, "copyWithin")?;
+        let mut observed_label = Label::Public;
         let to = self.typed_array_relative_index_arg(module, args, 0, view.length, 0)?;
+        if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+            observed_label = observed_label.join(label);
+        }
         let from = self.typed_array_relative_index_arg(module, args, 1, view.length, 0)?;
+        if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+            observed_label = observed_label.join(label);
+        }
         let end = self.typed_array_relative_index_arg(module, args, 2, view.length, view.length)?;
+        if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+            observed_label = observed_label.join(label);
+        }
+        if observed_label != Label::Public {
+            self.join_into_pending_hostcall_result_label(Some(observed_label))?;
+        }
         let mut count = end.saturating_sub(from).min(view.length.saturating_sub(to));
         if count > 0 {
             // ES2024 23.2.3.6 step 17: after the coercions, the current
@@ -5792,12 +6001,35 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
+        let end =
+            args.start
+                .checked_add(args.count)
+                .ok_or(InterpreterError::RegisterOutOfBounds {
+                    register: args.start,
+                    max: self.config.max_registers,
+                })?;
+        let observation = self.begin_property_observation(args.start..end)?;
+        let outcome = self.buffer_from_observed(module, args);
+        self.finish_property_read_observation(observation, outcome)
+    }
+
+    fn buffer_from_observed(
+        &mut self,
+        module: Option<&Ir3Module>,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
         let source = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        if let Value::Object(object_id) = source {
+            self.observe_binary_source_object(object_id)?;
+        }
         match source {
             Value::Str(text) => {
                 let encoding = self.buffer_encoding(self.builtin_arg(args, 1)?, "utf8")?;
                 let bytes = self.decode_buffer_string(&text, &encoding)?;
-                Ok(Value::Object(self.alloc_buffer_from_bytes(&bytes)?))
+                let view = self.alloc_buffer_from_bytes(&bytes)?;
+                let label = self.json_parse_context_label()?;
+                self.join_binary_storage_label(view, &label)?;
+                Ok(Value::Object(view))
             }
             Value::Object(object_id)
                 if self
@@ -5811,6 +6043,7 @@ impl InterpreterCore {
                     object_id,
                     args,
                 )?;
+                self.observe_scoped_callback_result()?;
                 // Node gives the view an explicit length, so over a
                 // resizable buffer it is fixed-length (bd-9vouw.256).
                 let bounds = self.new_view_bounds(object_id, Some(byte_length))?;
@@ -5859,7 +6092,10 @@ impl InterpreterCore {
                         let raw_value = self
                             .array_index_get(module, object_id, index)?
                             .unwrap_or(Value::Undefined);
+                        self.join_element_stored_label(object_id, index as u64)?;
+                        self.observe_scoped_callback_result()?;
                         let value = self.object_to_number_primitive(module, raw_value)?;
+                        self.observe_scoped_callback_result()?;
                         if matches!(value, Value::BigInt(_) | Value::Symbol(_)) {
                             return Err(InterpreterError::TypeError {
                                 expected: "Buffer element convertible to number".to_string(),
@@ -5870,7 +6106,10 @@ impl InterpreterCore {
                     }
                     bytes
                 };
-                Ok(Value::Object(self.alloc_buffer_from_bytes(&bytes)?))
+                let view = self.alloc_buffer_from_bytes(&bytes)?;
+                let label = self.json_parse_context_label()?;
+                self.join_binary_storage_label(view, &label)?;
+                Ok(Value::Object(view))
             }
             other => Err(InterpreterError::TypeError {
                 expected: "string, ArrayBuffer, Buffer, Uint8Array, or array-like Buffer source"
@@ -5881,6 +6120,7 @@ impl InterpreterCore {
     }
 
     pub(super) fn buffer_alloc(&mut self, args: RegRange) -> Result<Value, InterpreterError> {
+        let mut label = self.join_arg_range_label(args)?;
         let length = match self.required_buffer_size_arg(args) {
             Ok(length) => length,
             Err(InterpreterError::RangeError { message }) => {
@@ -5893,6 +6133,14 @@ impl InterpreterCore {
             Err(err) => return Err(err),
         };
         let fill = self.builtin_arg(args, 1)?;
+        if let Some(Value::Object(fill_id)) = fill {
+            if let Some(storage) = self.binary_storage_label_ref(fill_id) {
+                label = label.join(storage);
+            }
+            if let Some(mutation) = self.object_mutation_labels.get(&fill_id) {
+                label = label.join(mutation);
+            }
+        }
         let pattern = if length == 0 {
             None
         } else {
@@ -5918,6 +6166,8 @@ impl InterpreterCore {
         let temporary_bytes = pattern.as_ref().map_or(0, Vec::len);
         let view_id = self.alloc_zeroed_buffer(length, temporary_bytes)?;
         let Some(pattern) = pattern.filter(|pattern| !pattern.is_empty()) else {
+            self.join_binary_storage_label(view_id, &label)?;
+            self.join_into_pending_hostcall_result_label(Some(label))?;
             return Ok(Value::Object(view_id));
         };
         let view = self.typed_array_view_for_object(view_id)?.ok_or_else(|| {
@@ -5931,10 +6181,12 @@ impl InterpreterCore {
                 *byte = pattern[index % pattern.len()];
             }
         })?;
+        self.join_binary_storage_label(view_id, &label)?;
+        self.join_into_pending_hostcall_result_label(Some(label))?;
         Ok(Value::Object(view_id))
     }
 
-    pub(super) fn buffer_byte_length(&self, args: RegRange) -> Result<Value, InterpreterError> {
+    pub(super) fn buffer_byte_length(&mut self, args: RegRange) -> Result<Value, InterpreterError> {
         let value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         let length = match value {
             Value::Str(text) => {
@@ -5971,6 +6223,11 @@ impl InterpreterCore {
                 }
             }
             Value::Object(object_id) => {
+                if let Some(storage) = self.binary_storage_label_ref(object_id).cloned()
+                    && storage != Label::Public
+                {
+                    self.join_into_pending_hostcall_result_label(Some(storage))?;
+                }
                 let object = self
                     .heap
                     .get(object_id.0 as usize)
@@ -6000,6 +6257,7 @@ impl InterpreterCore {
     }
 
     pub(super) fn buffer_concat(&mut self, args: RegRange) -> Result<Value, InterpreterError> {
+        let mut label = self.join_arg_range_label(args)?;
         let list = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         let Value::Object(list_id) = list else {
             return Err(InterpreterError::TypeError {
@@ -6007,6 +6265,9 @@ impl InterpreterCore {
                 got: list.type_name().to_string(),
             });
         };
+        if let Some(mutation) = self.object_mutation_labels.get(&list_id) {
+            label = label.join(mutation);
+        }
         let list_length = self.array_like_length(list_id)?;
         let mut natural_length = 0usize;
         for index in 0..list_length {
@@ -6014,6 +6275,9 @@ impl InterpreterCore {
                 .array_index_value(list_id, index)?
                 .unwrap_or(Value::Undefined);
             let view = self.buffer_like_view(&value)?;
+            if let Some(storage) = self.binary_storage_label_ref(view.buffer) {
+                label = label.join(storage);
+            }
             natural_length = natural_length
                 .checked_add(view.byte_length)
                 .ok_or_else(|| InterpreterError::RangeError {
@@ -6040,7 +6304,10 @@ impl InterpreterCore {
             }
         }
         output.resize(output_length, 0);
-        Ok(Value::Object(self.alloc_buffer_from_bytes(&output)?))
+        let view = self.alloc_buffer_from_bytes(&output)?;
+        self.join_binary_storage_label(view, &label)?;
+        self.join_into_pending_hostcall_result_label(Some(label))?;
+        Ok(Value::Object(view))
     }
 
     pub(super) fn compare_buffer_bytes(left: &[u8], right: &[u8]) -> i64 {
@@ -6051,11 +6318,25 @@ impl InterpreterCore {
         }
     }
 
-    pub(super) fn buffer_static_compare(&self, args: RegRange) -> Result<Value, InterpreterError> {
+    pub(super) fn buffer_static_compare(
+        &mut self,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
         let left = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         let right = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
         let left_view = self.buffer_like_view(&left)?;
         let right_view = self.buffer_like_view(&right)?;
+        let label = self
+            .binary_storage_label_ref(left_view.buffer)
+            .cloned()
+            .unwrap_or(Label::Public)
+            .join(
+                self.binary_storage_label_ref(right_view.buffer)
+                    .unwrap_or(&Label::Public),
+            );
+        if label != Label::Public {
+            self.join_into_pending_hostcall_result_label(Some(label))?;
+        }
         let left = self.typed_array_view_bytes(&left_view)?;
         let right = self.typed_array_view_bytes(&right_view)?;
         Ok(Value::Int(Self::compare_buffer_bytes(left, right)))
@@ -6202,12 +6483,18 @@ impl InterpreterCore {
     }
 
     pub(super) fn buffer_index_of(
-        &self,
+        &mut self,
         receiver: Value,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let (_, view) = self.buffer_receiver_view(receiver, "indexOf")?;
         let needle_value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        if let Value::Object(needle_id) = needle_value
+            && let Some(storage) = self.binary_storage_label_ref(needle_id).cloned()
+            && storage != Label::Public
+        {
+            self.join_into_pending_hostcall_result_label(Some(storage))?;
+        }
         let second = self.builtin_arg(args, 1)?;
         let (offset, encoding) = match second {
             Some(encoding @ Value::Str(_)) => (None, Some(encoding)),
@@ -6267,7 +6554,7 @@ impl InterpreterCore {
     }
 
     pub(super) fn buffer_includes(
-        &self,
+        &mut self,
         receiver: Value,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
@@ -6278,26 +6565,36 @@ impl InterpreterCore {
     }
 
     pub(super) fn buffer_equals(
-        &self,
+        &mut self,
         receiver: Value,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let (_, view) = self.buffer_receiver_view(receiver, "equals")?;
         let target = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         let target_view = self.buffer_like_view(&target)?;
+        if let Some(storage) = self.binary_storage_label_ref(target_view.buffer).cloned()
+            && storage != Label::Public
+        {
+            self.join_into_pending_hostcall_result_label(Some(storage))?;
+        }
         let left = self.typed_array_view_bytes(&view)?;
         let right = self.typed_array_view_bytes(&target_view)?;
         Ok(Value::Bool(left == right))
     }
 
     pub(super) fn buffer_compare_method(
-        &self,
+        &mut self,
         receiver: Value,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let (_, view) = self.buffer_receiver_view(receiver, "compare")?;
         let target = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         let target_view = self.buffer_like_view(&target)?;
+        if let Some(storage) = self.binary_storage_label_ref(target_view.buffer).cloned()
+            && storage != Label::Public
+        {
+            self.join_into_pending_hostcall_result_label(Some(storage))?;
+        }
         let target_start =
             self.buffer_compare_bound_arg(args, 1, target_view.length, 0, "targetStart")?;
         let target_end = self.buffer_compare_bound_arg(
@@ -7026,6 +7323,12 @@ impl InterpreterCore {
             ("type", Value::str("Buffer")),
             ("data", Value::Object(data)),
         ])?;
+        if let Some(storage_label) = self.binary_storage_label_ref(view.buffer).cloned()
+            && storage_label != Label::Public
+        {
+            self.join_object_mutation_label(data, &storage_label)?;
+            self.join_object_mutation_label(object, &storage_label)?;
+        }
         Ok(Value::Object(object))
     }
 
@@ -7113,6 +7416,7 @@ impl InterpreterCore {
         let byte_offset = self
             .data_view_optional_index_arg(module, args, 1, "byteOffset")?
             .unwrap_or(0);
+        let offset_label = self.pending_hostcall_result_label.clone();
         let (_, detached) = self.buffer_resizability(buffer_id)?;
         if detached {
             return Err(InterpreterError::TypeError {
@@ -7131,6 +7435,11 @@ impl InterpreterCore {
 
         let remaining = buffer_len - byte_offset;
         let explicit_length = self.data_view_optional_index_arg(module, args, 2, "byteLength")?;
+        if let Some(offset_label) = offset_label
+            && offset_label != Label::Public
+        {
+            self.join_into_pending_hostcall_result_label(Some(offset_label))?;
+        }
         let bounds = self.new_view_bounds(buffer_id, explicit_length)?;
         let byte_length = explicit_length.unwrap_or(remaining);
         let end =
@@ -7327,7 +7636,11 @@ impl InterpreterCore {
         let method_name = kind.method_name(true);
         // RequireInternalSlot before the arguments are coerced.
         self.data_view_receiver_view(receiver.clone(), method_name)?;
+        let mut observed_label = Label::Public;
         let byte_offset = self.data_view_byte_offset_arg(module, args, method_name)?;
+        if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+            observed_label = observed_label.join(label);
+        }
         let value = match kind {
             DataViewIntegerKind::BigInt64 | DataViewIntegerKind::BigUint64 => {
                 let value = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
@@ -7337,6 +7650,12 @@ impl InterpreterCore {
                 .builtin_number_arg(module, args, 1)?
                 .unwrap_or(Value::Undefined),
         };
+        if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+            observed_label = observed_label.join(label);
+        }
+        if observed_label != Label::Public {
+            self.join_into_pending_hostcall_result_label(Some(observed_label))?;
+        }
         let little_endian = if kind.byte_width() == 1 {
             false
         } else {
@@ -7860,11 +8179,17 @@ impl InterpreterCore {
         // The element's stored label (and the array's own) is the callback's
         // context label, so an aliased sink inside the callback sees it.
         let element_key = RuntimePropertyKey::String(JsString::from(element_index.to_string()));
-        let element_label = self.runtime_property_label(array_id, &element_key).join(
-            self.object_mutation_labels
-                .get(&array_id)
-                .unwrap_or(&Label::Public),
-        );
+        let element_label = self
+            .runtime_property_label(array_id, &element_key)
+            .join(
+                self.object_mutation_labels
+                    .get(&array_id)
+                    .unwrap_or(&Label::Public),
+            )
+            .join(
+                self.binary_storage_label_ref(array_id)
+                    .unwrap_or(&Label::Public),
+            );
         let argument_label = (element_label != Label::Public).then_some(element_label);
         let held = self.gc_nested_request.take().unwrap_or_default();
         let result = self.with_gc_nested_request(held, |core| {
@@ -8239,6 +8564,17 @@ impl InterpreterCore {
                 ),
             });
         }
+        let mut entry_label = match &entry {
+            Value::Object(entry_id) => self
+                .object_mutation_labels
+                .get(entry_id)
+                .into_iter()
+                .chain(self.binary_storage_label_ref(*entry_id))
+                .max()
+                .cloned()
+                .unwrap_or(Label::Public),
+            _ => Label::Public,
+        };
         let (key_value, value) = match (module, &entry) {
             (Some(module), _) => {
                 let key = self.get_v(
@@ -8246,12 +8582,22 @@ impl InterpreterCore {
                     &entry,
                     &RuntimePropertyKey::String(JsString::from("0")),
                 )?;
+                if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                    entry_label = entry_label.join(label);
+                }
                 let value = self.get_v(
                     module,
                     &entry,
                     &RuntimePropertyKey::String(JsString::from("1")),
                 )?;
-                (self.property_key_primitive(module, key)?, value)
+                if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                    entry_label = entry_label.join(label);
+                }
+                let key_primitive = self.property_key_primitive(module, key)?;
+                if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                    entry_label = entry_label.join(label);
+                }
+                (key_primitive, value)
             }
             (None, Value::Object(entry_id)) => (
                 self.array_index_value(*entry_id, 0)?
@@ -8261,6 +8607,9 @@ impl InterpreterCore {
             ),
             (None, _) => (Value::Undefined, Value::Undefined),
         };
+        if entry_label != Label::Public {
+            self.join_into_pending_hostcall_result_label(Some(entry_label))?;
+        }
         let key = self.executable_property_key_from_value(&key_value);
         self.set_object_runtime_property(target_id, key, value)
     }
@@ -8274,6 +8623,17 @@ impl InterpreterCore {
         // (arrays, Map, Set, generators, user iterables). An object used to be
         // read as array-like, so `Object.fromEntries(new Map(...))` gave `{}`
         // (a Map has no `length`).
+        let mut observed_label = match &source {
+            Value::Object(source_id) => self
+                .object_mutation_labels
+                .get(source_id)
+                .into_iter()
+                .chain(self.binary_storage_label_ref(*source_id))
+                .max()
+                .cloned()
+                .unwrap_or(Label::Public),
+            _ => Label::Public,
+        };
         let type_name = source.type_name();
         let iterator = match source {
             Value::Iterator(_) => source,
@@ -8283,15 +8643,34 @@ impl InterpreterCore {
                     got: type_name.to_string(),
                 });
             }
-            other => self.init_for_of_iterator(module, other)?,
+            other => {
+                let iterator = self.init_for_of_iterator(module, other)?;
+                if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                    observed_label = observed_label.join(label);
+                }
+                iterator
+            }
         };
         let target_id = self.alloc_object_with_prototype(None)?;
         while let Some(entry) = self.advance_for_of_iterator(module, iterator.clone())? {
+            if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                observed_label = observed_label.join(label);
+            }
             // IfAbruptCloseIterator: a bad entry, a throwing getter or key
             // conversion closes the iterator (its error wins over return's).
             if let Err(error) = self.set_object_from_entry_pair(module, target_id, entry) {
                 return self.array_from_close_after_error(module, iterator, error);
             }
+            if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                observed_label = observed_label.join(label);
+            }
+        }
+        if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+            observed_label = observed_label.join(label);
+        }
+        if observed_label != Label::Public {
+            self.join_object_mutation_label(target_id, &observed_label)?;
+            self.join_into_pending_hostcall_result_label(Some(observed_label))?;
         }
         Ok(Value::Object(target_id))
     }
@@ -9551,6 +9930,7 @@ impl InterpreterCore {
         module: &Ir3Module,
         comparator: &Value,
         elements: Vec<Value>,
+        context_label: &Label,
     ) -> Result<Vec<Value>, InterpreterError> {
         let len = elements.len();
         if len < 2 {
@@ -9559,6 +9939,7 @@ impl InterpreterCore {
         let scratch_bytes = Self::estimate_value_vec_bytes(&elements);
         self.json_reserve_temporary(scratch_bytes)?;
         let outcome = (|| {
+            let mut sort_label = context_label.clone();
             let mut source = elements;
             let mut merged: Vec<Value> = Vec::new();
             merged
@@ -9575,8 +9956,16 @@ impl InterpreterCore {
                     while left < middle && right < end {
                         // Take the right run's element only when it orders strictly
                         // before the left one, which keeps equal elements stable.
-                        let ordering =
-                            self.sort_compare(module, comparator, &source[left], &source[right])?;
+                        let ordering = self.sort_compare(
+                            module,
+                            comparator,
+                            &source[left],
+                            &source[right],
+                            &sort_label,
+                        )?;
+                        if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                            sort_label = sort_label.join(label);
+                        }
                         if ordering == std::cmp::Ordering::Greater {
                             merged.push(source[right].clone());
                             right += 1;
@@ -9591,6 +9980,9 @@ impl InterpreterCore {
                 }
                 std::mem::swap(&mut source, &mut merged);
                 width = width.saturating_mul(2);
+            }
+            if sort_label != Label::Public {
+                self.join_into_pending_hostcall_result_label(Some(sort_label))?;
             }
             Ok(source)
         })();
@@ -9607,18 +9999,26 @@ impl InterpreterCore {
         comparator: &Value,
         a: &Value,
         b: &Value,
+        context_label: &Label,
     ) -> Result<std::cmp::Ordering, InterpreterError> {
-        let result = self.invoke_inline_method_call(
+        let (result, callback_label) = self.invoke_inline_method_call_with_argument_label(
             Some(module),
             comparator.clone(),
             Value::Undefined,
             vec![a.clone(), b.clone()],
+            (context_label != &Label::Public).then(|| context_label.clone()),
         )?;
         // ToNumber of the result: a boolean comparator (`(a, b) => a > b`)
         // orders by 1 / 0, and NaN is +0.
-        let mut label = None;
-        let n = self.builtin_argument_to_number(Some(module), result, &mut label)?;
-        self.join_into_pending_hostcall_result_label(label)?;
+        let mut coercion_label = None;
+        let n = self.builtin_argument_to_number(Some(module), result, &mut coercion_label)?;
+        let merged = match coercion_label {
+            Some(label) => callback_label.join(&label),
+            None => callback_label,
+        };
+        if merged != Label::Public {
+            self.join_into_pending_hostcall_result_label(Some(merged))?;
+        }
         Ok(if n < 0.0 {
             std::cmp::Ordering::Less
         } else if n > 0.0 {
@@ -9680,6 +10080,9 @@ impl InterpreterCore {
                 break Ok(());
             };
             self.collection_for_each_cursors[depth].1 = index.saturating_add(1);
+            if let Some(collection_label) = self.object_mutation_labels.get(&collection_id) {
+                label = label.join(collection_label);
+            }
             let (value, key) = if is_map {
                 (stored, Self::collection_key_from_repr(&repr))
             } else {
@@ -11204,6 +11607,7 @@ impl InterpreterCore {
         }
         let mut retained = 0;
         let outcome = (|| {
+            let mut label = self.join_arg_range_label(args)?;
             let (values, mapper, this_arg) = if builtin.display_name() == "of" {
                 let length = args.count as usize;
                 let mut items = Vec::new();
@@ -11227,31 +11631,134 @@ impl InterpreterCore {
                     });
                 }
                 let this_arg = self.builtin_arg(args, 2)?.unwrap_or(Value::Undefined);
-                let source_only = RegRange {
-                    start: args.start,
-                    count: args.count.min(1),
-                };
-                let Value::Object(list) = self.array_from_builtin(Some(module), source_only)?
-                else {
+                let source = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+                if matches!(source, Value::Undefined | Value::Null) {
                     return Err(InterpreterError::TypeError {
-                        expected: "array from %TypedArray%.from source".to_string(),
-                        got: "non-array".to_string(),
+                        expected: "object-coercible %TypedArray%.from source".to_string(),
+                        got: source.type_name().to_string(),
                     });
+                }
+                if let Value::Object(source_id) = source {
+                    if let Some(storage) = self.binary_storage_label_ref(source_id) {
+                        label = label.join(storage);
+                    }
+                    if let Some(mutation) = self.object_mutation_labels.get(&source_id) {
+                        label = label.join(mutation);
+                    }
+                }
+                // Collect source elements directly into an admitted native Vec
+                // without materializing an uncollected intermediate JS Array.
+                self.gc_nested_request = None;
+                let items = if let Value::Object(source_id) = source
+                    && let Some(view) = self.typed_array_view_for_object(source_id)?
+                    && !self.array_from_has_explicit_iterator(source_id)?
+                {
+                    let mut items = Vec::new();
+                    StringOutputBuffer::grow_vec(
+                        self,
+                        &mut items,
+                        view.length,
+                        view.length,
+                        &mut retained,
+                    )?;
+                    let values = self.typed_array_values_in_range(&view, 0, view.length)?;
+                    for value in values {
+                        StringOutputBuffer::reserve(
+                            self,
+                            &mut retained,
+                            Self::estimate_value_bytes(&value),
+                        )?;
+                        items.push(value);
+                    }
+                    items
+                } else if let Some(items) =
+                    self.typed_array_iterable_source(Some(module), &source, &mut retained)?
+                {
+                    if let Some(pending) = self.pending_hostcall_result_label.as_ref() {
+                        label = label.join(pending);
+                    }
+                    items
+                } else if matches!(source, Value::Str(_)) {
+                    let iterator = self.init_for_of_iterator(Some(module), source)?;
+                    let mut items = Vec::new();
+                    while let Some(value) =
+                        self.advance_for_of_iterator(Some(module), iterator.clone())?
+                    {
+                        if let Some(pending) = self.pending_hostcall_result_label.as_ref() {
+                            label = label.join(pending);
+                        }
+                        let required = items.len().saturating_add(1);
+                        StringOutputBuffer::grow_vec(
+                            self,
+                            &mut items,
+                            required,
+                            usize::MAX,
+                            &mut retained,
+                        )?;
+                        StringOutputBuffer::reserve(
+                            self,
+                            &mut retained,
+                            Self::estimate_value_bytes(&value),
+                        )?;
+                        items.push(value);
+                    }
+                    if let Some(pending) = self.pending_hostcall_result_label.as_ref() {
+                        label = label.join(pending);
+                    }
+                    items
+                } else {
+                    let source_id = match source {
+                        Value::Object(id) => id,
+                        primitive => self.alloc_primitive_wrapper(primitive)?,
+                    };
+                    let length = self.generic_length(Some(module), source_id)?;
+                    if let Some(pending) = self.pending_hostcall_result_label.as_ref() {
+                        label = label.join(pending);
+                    }
+                    let length =
+                        usize::try_from(length).map_err(|_| InterpreterError::RangeError {
+                            message: format!(
+                                "array-like length {length} exceeds host addressable size"
+                            ),
+                        })?;
+                    let mut items = Vec::new();
+                    StringOutputBuffer::grow_vec(self, &mut items, length, length, &mut retained)?;
+                    for index in 0..length {
+                        let value = self.generic_get(
+                            Some(module),
+                            source_id,
+                            &Self::generic_index_key(index as u64),
+                        )?;
+                        if let Some(pending) = self.pending_hostcall_result_label.as_ref() {
+                            label = label.join(pending);
+                        }
+                        StringOutputBuffer::reserve(
+                            self,
+                            &mut retained,
+                            Self::estimate_value_bytes(&value),
+                        )?;
+                        items.push(value);
+                    }
+                    items
                 };
-                let values = self.array_like_values(list)?;
-                let bytes = Self::estimate_value_vec_bytes(&values).saturating_add(
-                    ((values.capacity() - values.len()) as u64)
-                        .saturating_mul(std::mem::size_of::<Value>() as u64),
-                );
-                StringOutputBuffer::reserve(self, &mut retained, bytes)?;
-                (values, mapper, this_arg)
+                (items, mapper, this_arg)
             };
+            if let Some(pending) = self.pending_hostcall_result_label.as_ref() {
+                label = label.join(pending);
+            }
             // Keep the collected source admitted across constructor, mapper,
             // and valueOf calls. Native locals also keep the target alive.
             self.gc_nested_request = None;
             let target = match intrinsic_kind {
                 Some(kind) => self.alloc_typed_array_with_fresh_buffer(kind, values.len())?,
-                None => self.typed_array_create(module, receiver, values.len())?,
+                None => {
+                    let created =
+                        self.typed_array_create(module, receiver, values.len(), &label)?;
+                    if let Some(pending) = self.pending_hostcall_result_label.as_ref() {
+                        label = label.join(pending);
+                    }
+                    created
+                }
             };
             let kind = match intrinsic_kind {
                 Some(kind) => kind,
@@ -11263,39 +11770,38 @@ impl InterpreterCore {
                         got: "object".to_string(),
                     })?,
             };
-            let argument_label = self.join_arg_range_label(args)?;
             for (index, value) in values.into_iter().enumerate() {
                 let mapped = if matches!(mapper, Value::Undefined) {
                     value
                 } else {
-                    let (mapped, label) = self.invoke_inline_method_call_with_argument_label(
-                        Some(module),
-                        mapper.clone(),
-                        this_arg.clone(),
-                        vec![value, Value::Int(index as i64)],
-                        Some(argument_label.clone()),
-                    )?;
-                    let joined = self
-                        .pending_hostcall_result_label
-                        .as_ref()
-                        .unwrap_or(&Label::Public)
-                        .join(&label);
-                    self.replace_pending_hostcall_result_label(Some(joined))?;
+                    let (mapped, callback_label) = self
+                        .invoke_inline_method_call_with_argument_label(
+                            Some(module),
+                            mapper.clone(),
+                            this_arg.clone(),
+                            vec![value, Value::Int(index as i64)],
+                            (label != Label::Public).then(|| label.clone()),
+                        )?;
+                    label = label.join(&callback_label);
                     mapped
                 };
                 // TypedArrayCreate precedes mapping; each mapped result is
                 // converted and written before the next mapper runs. There is
                 // no second native list retaining every mapped payload.
                 let element = self.typed_array_element_value(Some(module), kind, mapped)?;
+                if let Some(coercion_label) = self.pending_hostcall_result_label.as_ref() {
+                    label = label.join(coercion_label);
+                }
                 self.typed_array_indexed_set_property(target, &index.to_string(), &element)?;
+                if intrinsic_kind.is_none() && label != Label::Public {
+                    self.join_binary_storage_label(target, &label)?;
+                }
             }
-            // Both intrinsic and constructed results retain the source's and
-            // mapper's provenance in their binary storage.
-            let label = self
-                .pending_hostcall_result_label
-                .clone()
-                .unwrap_or(Label::Public);
+            // Both intrinsic and constructed results retain the arguments',
+            // source's, mapper's, and coercion's provenance in their binary
+            // storage.
             self.join_binary_storage_label(target, &label)?;
+            self.join_into_pending_hostcall_result_label(Some(label))?;
             Ok(Value::Object(target))
         })();
         self.json_release_temporary(retained);
@@ -11310,12 +11816,17 @@ impl InterpreterCore {
         module: &Ir3Module,
         constructor: Value,
         length: usize,
+        length_label: &Label,
     ) -> Result<ObjectId, InterpreterError> {
+        let call_labels = (length_label != &Label::Public).then(|| IsolatedCallLabels {
+            receiver: Label::Public,
+            arguments: IsolatedArgumentLabels::Uniform(length_label.clone()),
+        });
         let (result, label) = self.invoke_inline_construct_with_labels(
             Some(module),
             constructor,
             vec![Value::Int(i64::try_from(length).unwrap_or(i64::MAX))],
-            None,
+            call_labels,
             None,
         )?;
         let label = self
@@ -12239,6 +12750,12 @@ impl InterpreterCore {
             Value::Symbol(symbol) if self.can_be_held_weakly(&key) => Some(symbol.0),
             _ => None,
         };
+        if method == "delete" || (method == "set" && (symbol_key.is_some() || key_id.is_some())) {
+            self.record_collection_mutation_label(weakmap_id, None, args)?;
+        }
+        if matches!(method, "get" | "has" | "delete" | "set") {
+            self.publish_collection_read_label(weakmap_id)?;
+        }
         let Some(storage) = self.weakmap_storage.get(&weakmap_id) else {
             return Err(InterpreterError::TypeError {
                 expected: "live WeakMap storage".to_string(),

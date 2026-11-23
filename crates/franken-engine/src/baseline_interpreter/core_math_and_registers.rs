@@ -196,8 +196,22 @@ impl InterpreterCore {
         let Value::Object(entry_id) = entry else {
             return Ok((Value::Undefined, Value::Undefined));
         };
+        let mut label = self
+            .object_mutation_labels
+            .get(entry_id)
+            .cloned()
+            .unwrap_or(Label::Public);
         let key = self.proxy_aware_get_property(module, *entry_id, "0", entry.clone(), 0)?;
+        if let Some(key_label) = self.pending_hostcall_result_label.as_ref() {
+            label = label.join(key_label);
+        }
         let value = self.proxy_aware_get_property(module, *entry_id, "1", entry.clone(), 0)?;
+        if let Some(value_label) = self.pending_hostcall_result_label.as_ref() {
+            label = label.join(value_label);
+        }
+        if label != Label::Public {
+            self.join_into_pending_hostcall_result_label(Some(label))?;
+        }
         Ok((key, value))
     }
 
@@ -262,7 +276,10 @@ impl InterpreterCore {
             self.observe_collection_seed_label(&mut label);
             let arguments = if pairs {
                 match self.collection_seed_entry(module, &element) {
-                    Ok((key, value)) => vec![key, value],
+                    Ok((key, value)) => {
+                        self.observe_collection_seed_label(&mut label);
+                        vec![key, value]
+                    }
                     Err(error) => return self.close_collection_seed(module, source, error),
                 }
             } else {
@@ -273,6 +290,7 @@ impl InterpreterCore {
             {
                 return self.close_collection_seed(module, source, error);
             }
+            self.observe_collection_seed_label(&mut label);
         }
         self.finish_collection_seed(label)
     }
@@ -1419,6 +1437,10 @@ impl InterpreterCore {
         let comma_bytes = MEMORY_ESTIMATE_STRING_BASE_BYTES + 1;
         StringOutputBuffer::reserve(self, ancestors_bytes, comma_bytes)?;
         let comma = JsString::from(",");
+        let mut observed_label = self
+            .pending_hostcall_result_label
+            .clone()
+            .unwrap_or(Label::Public);
         loop {
             // Holes, nullish values and empty separators still consume work.
             // Otherwise a giant sparse array can run indefinitely with no
@@ -1428,6 +1450,9 @@ impl InterpreterCore {
             let frame = nested.last_mut().unwrap_or(&mut *root);
             if frame.index == frame.len {
                 let Some(done) = nested.pop() else {
+                    if observed_label != Label::Public {
+                        self.join_into_pending_hostcall_result_label(Some(observed_label))?;
+                    }
                     return root.output.finish(self);
                 };
                 self.array_join_stack.remove(&done.array_id.0);
@@ -1452,6 +1477,9 @@ impl InterpreterCore {
                 .unwrap_or(Value::Undefined);
             self.join_element_stored_label(current, index as u64)?;
             self.observe_date_value_label(&element)?;
+            if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                observed_label = observed_label.join(label);
+            }
             let rendered = match element {
                 Value::Undefined | Value::Null => JsString::from(""),
                 Value::Str(text) => text,
@@ -1492,11 +1520,15 @@ impl InterpreterCore {
                     }
                 }
                 Value::Object(object_id) if self.object_has_user_conversion_hook(object_id) => {
-                    match self.coerce_runtime_primitive_with_hint(
+                    let coerced = self.coerce_runtime_primitive_with_hint(
                         Some(module),
                         Value::Object(object_id),
                         "string",
-                    )? {
+                    )?;
+                    if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                        observed_label = observed_label.join(label);
+                    }
+                    match coerced {
                         Value::Symbol(_) => return Err(Self::symbol_to_string_error()),
                         Value::Str(text) => text,
                         primitive => JsString::from(self.value_to_string(&primitive)),
@@ -6673,10 +6705,9 @@ impl InterpreterCore {
                     .map_or((false, false), |object| {
                         (object.is_array, object.typed_array.is_some())
                     });
-                if is_view {
-                    false
-                } else if is_array {
+                if is_view || is_array {
                     self.array_from_has_explicit_iterator(*id)?
+                        && !self.iterator_method_is_nullish_data(*id)
                 } else {
                     let map = self.collection_storage_id(*id, "Map");
                     let set = self.collection_storage_id(*id, "Set");
@@ -6696,13 +6727,16 @@ impl InterpreterCore {
         // phase, which defers nested collection until these locals unwind.
         self.gc_nested_request = None;
         let iterator = self.init_for_of_iterator(module, source.clone())?;
+        self.observe_scoped_callback_result()?;
         let mut values = Vec::new();
         while let Some(value) = self.advance_for_of_iterator(module, iterator.clone())? {
+            self.observe_scoped_callback_result()?;
             let required = values.len().saturating_add(1);
             StringOutputBuffer::grow_vec(self, &mut values, required, usize::MAX, retained)?;
             StringOutputBuffer::reserve(self, retained, Self::estimate_value_bytes(&value))?;
             values.push(value);
         }
+        self.observe_scoped_callback_result()?;
         Ok(Some(values))
     }
 
@@ -6719,6 +6753,7 @@ impl InterpreterCore {
         for value in &mut values {
             let previous = Self::estimate_value_bytes(value);
             let converted = self.typed_array_element_value(module, kind, value.clone())?;
+            self.observe_scoped_callback_result()?;
             let next = Self::estimate_value_bytes(&converted);
             if next > previous {
                 StringOutputBuffer::reserve(self, retained, next - previous)?;
@@ -6728,10 +6763,31 @@ impl InterpreterCore {
             }
             *value = converted;
         }
-        self.alloc_typed_array_from_values(kind, &values)
+        let view = self.alloc_typed_array_from_values(kind, &values)?;
+        let label = self.json_parse_context_label()?;
+        self.join_binary_storage_label(view, &label)?;
+        Ok(view)
     }
 
     pub(super) fn construct_typed_array(
+        &mut self,
+        module: Option<&Ir3Module>,
+        kind: TypedArrayKind,
+        args: RegRange,
+    ) -> Result<ObjectId, InterpreterError> {
+        let end =
+            args.start
+                .checked_add(args.count)
+                .ok_or(InterpreterError::RegisterOutOfBounds {
+                    register: args.start,
+                    max: self.config.max_registers,
+                })?;
+        let observation = self.begin_property_observation(args.start..end)?;
+        let outcome = self.construct_typed_array_observed(module, kind, args);
+        self.finish_property_read_observation(observation, outcome)
+    }
+
+    fn construct_typed_array_observed(
         &mut self,
         module: Option<&Ir3Module>,
         kind: TypedArrayKind,
@@ -6742,9 +6798,15 @@ impl InterpreterCore {
         } else {
             self.read_reg(args.start)?
         };
+        if let Value::Object(object_id) = first_arg {
+            self.observe_binary_source_object(object_id)?;
+        }
 
         if matches!(first_arg, Value::Undefined) {
-            return self.alloc_typed_array_with_fresh_buffer(kind, 0);
+            let view = self.alloc_typed_array_with_fresh_buffer(kind, 0)?;
+            let label = self.json_parse_context_label()?;
+            self.join_binary_storage_label(view, &label)?;
+            return Ok(view);
         }
 
         if let Value::Object(object_id) = first_arg {
@@ -6755,6 +6817,7 @@ impl InterpreterCore {
             {
                 let (byte_offset, byte_length, length, bounds) =
                     self.typed_array_buffer_view_shape(module, kind, object_id, args)?;
+                self.observe_scoped_callback_result()?;
                 let view = self.alloc_typed_array_view_object(
                     kind,
                     object_id,
@@ -6798,6 +6861,7 @@ impl InterpreterCore {
                 // An Array with the built-in iterator (iterated: its values
                 // are read before any conversion) or a typed array.
                 let values = self.observable_array_like_values(module, object_id)?;
+                self.observe_scoped_callback_result()?;
                 let mut retained = Self::estimate_value_vec_bytes(&values).saturating_add(
                     ((values.capacity() - values.len()) as u64)
                         .saturating_mul(std::mem::size_of::<Value>() as u64),
@@ -6812,6 +6876,7 @@ impl InterpreterCore {
             // the allocation (a RangeError for an impossible length, before
             // any element is read), then Get and Set per index in order.
             let length = self.generic_length(module, object_id)?;
+            self.observe_scoped_callback_result()?;
             let length = usize::try_from(length).map_err(|_| InterpreterError::RangeError {
                 message: format!("{} length {length} is out of range", kind.type_name()),
             })?;
@@ -6822,14 +6887,21 @@ impl InterpreterCore {
             for index in 0..length {
                 let value =
                     self.generic_get(module, object_id, &Self::generic_index_key(index as u64))?;
+                self.observe_scoped_callback_result()?;
                 let converted = self.typed_array_element_value(module, kind, value)?;
+                self.observe_scoped_callback_result()?;
                 self.typed_array_indexed_set_property(view, &index.to_string(), &converted)?;
             }
+            let label = self.json_parse_context_label()?;
+            self.join_binary_storage_label(view, &label)?;
             return Ok(view);
         }
 
         let length = self.typed_array_index_from_value(kind, "length", &first_arg)?;
-        self.alloc_typed_array_with_fresh_buffer(kind, length)
+        let view = self.alloc_typed_array_with_fresh_buffer(kind, length)?;
+        let label = self.json_parse_context_label()?;
+        self.join_binary_storage_label(view, &label)?;
+        Ok(view)
     }
 
     pub(super) fn alloc_data_view_object(
@@ -6910,6 +6982,23 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
         args: RegRange,
     ) -> Result<ObjectId, InterpreterError> {
+        let end =
+            args.start
+                .checked_add(args.count)
+                .ok_or(InterpreterError::RegisterOutOfBounds {
+                    register: args.start,
+                    max: self.config.max_registers,
+                })?;
+        let observation = self.begin_property_observation(args.start..end)?;
+        let outcome = self.construct_data_view_observed(module, args);
+        self.finish_property_read_observation(observation, outcome)
+    }
+
+    fn construct_data_view_observed(
+        &mut self,
+        module: Option<&Ir3Module>,
+        args: RegRange,
+    ) -> Result<ObjectId, InterpreterError> {
         let first_arg = if args.count == 0 {
             Value::Undefined
         } else {
@@ -6938,9 +7027,11 @@ impl InterpreterCore {
                 got,
             });
         }
+        self.observe_binary_source_object(buffer_id)?;
 
         let (byte_offset, byte_length, bounds) =
             self.data_view_buffer_view_shape(module, buffer_id, args)?;
+        self.observe_scoped_callback_result()?;
         let view = self.alloc_data_view_object(buffer_id, byte_offset, byte_length)?;
         self.register_buffer_view(view, bounds)?;
         Ok(view)
@@ -7348,7 +7439,10 @@ impl InterpreterCore {
         index: u64,
     ) -> Result<(), InterpreterError> {
         let key = RuntimePropertyKey::String(JsString::from(index.to_string()));
-        let label = self.runtime_property_label(object_id, &key);
+        let mut label = self.runtime_property_label(object_id, &key);
+        if let Some(storage) = self.binary_storage_label_ref(object_id) {
+            label = label.join(storage);
+        }
         if label != Label::Public {
             let joined = self
                 .pending_hostcall_result_label
@@ -9959,26 +10053,6 @@ impl InterpreterCore {
         Ok(())
     }
 
-    /// Whether `needle` is `object_id` or on its prototype chain.
-    pub(super) fn chain_contains_object(&self, object_id: ObjectId, needle: ObjectId) -> bool {
-        let mut current = Some(object_id);
-        let mut depth = 0u32;
-        while let Some(id) = current {
-            if id == needle {
-                return true;
-            }
-            if depth >= MAX_PROTOTYPE_CHAIN_DEPTH {
-                return false;
-            }
-            current = self
-                .heap
-                .get(id.0 as usize)
-                .and_then(|object| object.prototype);
-            depth += 1;
-        }
-        false
-    }
-
     /// Whether `key` is an own property of `object_id` or of an object on its
     /// prototype chain (no accessor or proxy invocation).
     pub(super) fn chain_contains_runtime_property(
@@ -12112,14 +12186,15 @@ impl InterpreterCore {
         &mut self,
         module: Option<&Ir3Module>,
         value: &Value,
-    ) -> Result<Vec<(JsString, Value)>, InterpreterError> {
+    ) -> Result<core_init_and_state::LabeledOwnPropertyEntries, InterpreterError> {
         let Some(backing) = self.own_property_holder(module, value, false)? else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Label::Public));
         };
-        self.join_pending_hostcall_stream_label(backing)?;
         if self.active_proxy_record(backing)?.is_some() {
             return self.proxy_enumerable_own_entries(module, backing, value);
         }
+        let prior_pending = self.take_pending_hostcall_result_label();
+        let structural_label = self.stream_state_label(backing);
         let keys = self
             .heap
             .get(backing.0 as usize)
@@ -12131,6 +12206,7 @@ impl InterpreterCore {
             .collect::<Vec<_>>();
         let mut entries = Vec::with_capacity(keys.len());
         for key in keys {
+            self.clear_pending_hostcall_result_label();
             let property_key = RuntimePropertyKey::String(key.clone());
             let property_value = self.proxy_aware_get_runtime_property(
                 module,
@@ -12139,9 +12215,21 @@ impl InterpreterCore {
                 value.clone(),
                 0,
             )?;
-            entries.push((key, property_value));
+            let getter_label = self
+                .take_pending_hostcall_result_label()
+                .unwrap_or(Label::Public);
+            let stored_label = self.runtime_property_label(backing, &property_key);
+            let entry_label = structural_label.join(&stored_label).join(&getter_label);
+            entries.push((key, property_value, entry_label));
         }
-        Ok(entries)
+        let restored = match prior_pending {
+            Some(prev) => prev.join(&structural_label),
+            None => structural_label.clone(),
+        };
+        if restored != Label::Public {
+            self.replace_pending_hostcall_result_label(Some(restored))?;
+        }
+        Ok((entries, structural_label))
     }
 
     /// bd-9vouw.17: the object that holds `value`'s own properties for the

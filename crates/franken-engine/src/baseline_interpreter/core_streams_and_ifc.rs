@@ -7524,7 +7524,7 @@ impl InterpreterCore {
         let heap_index = array_id.0 as usize;
         let actual_array_register = self.register_base + array as usize;
 
-        let (array_snapshot, final_label, previous_label_bytes, transaction_temporary_bytes) = {
+        let (array_snapshot, mut final_label, previous_label_bytes, transaction_temporary_bytes) = {
             let Some(array_object) = self.heap.get(heap_index) else {
                 return Ok(());
             };
@@ -7534,10 +7534,22 @@ impl InterpreterCore {
             if iterable_label > label_winner {
                 label_winner = iterable_label;
             }
-            if let Some(context_label) = self.active_inline_callback_context_label.as_ref()
+            if let Some(context_label) = self.active_execution_context_label()
                 && context_label > label_winner
             {
                 label_winner = context_label;
+            }
+            if let Value::Object(iterable_id) = iterable_value {
+                if let Some(mutation_label) = self.object_mutation_labels.get(&iterable_id)
+                    && mutation_label > label_winner
+                {
+                    label_winner = mutation_label;
+                }
+                if let Some(storage_label) = self.binary_storage_label_ref(iterable_id)
+                    && storage_label > label_winner
+                {
+                    label_winner = storage_label;
+                }
             }
             let label_changes = label_winner != array_label;
             let previous_label_bytes = Self::estimate_label_bytes(array_label);
@@ -7564,7 +7576,19 @@ impl InterpreterCore {
         // tighter live sandbox is applied before or during guest iteration.
         self.json_reserve_temporary(transaction_temporary_bytes)?;
 
+        let mut dynamic_label: Option<Label> = None;
         let mutation_result = (|| {
+            let observe_pending =
+                |core: &Self, observed: &mut Option<Label>| -> Result<(), InterpreterError> {
+                    if let Some(pending) = core.pending_hostcall_result_label.as_ref()
+                        && pending != &Label::Public
+                        && observed.as_ref().is_none_or(|current| pending > current)
+                    {
+                        core.check_temporary_memory_budget(Self::estimate_label_bytes(pending))?;
+                        *observed = Some(pending.clone());
+                    }
+                    Ok(())
+                };
             // Length, not the highest populated index, owns the insertion
             // point: preceding elisions still occupy array positions.
             let mut next_index =
@@ -7607,6 +7631,7 @@ impl InterpreterCore {
                             expected: "callable Symbol.iterator method".to_string(),
                             got: "null or undefined Symbol.iterator".to_string(),
                         })?;
+                    observe_pending(self, &mut dynamic_label)?;
                     let intrinsic_kind = match &iterator_method {
                         Value::BuiltinFunction(builtin) => Some(&builtin.kind),
                         _ => None,
@@ -7664,6 +7689,7 @@ impl InterpreterCore {
                                     0,
                                 )?
                             };
+                            observe_pending(self, &mut dynamic_label)?;
                             self.append_spread_array_element(array_id, &mut next_index, value)?;
                             index = index.checked_add(1).ok_or_else(|| {
                                 InterpreterError::RangeError {
@@ -7679,7 +7705,9 @@ impl InterpreterCore {
                             Value::Object(iterable_id),
                             Vec::new(),
                         )?;
+                        observe_pending(self, &mut dynamic_label)?;
                         let init = self.prepare_custom_iterator_result(module, iterator_value)?;
+                        observe_pending(self, &mut dynamic_label)?;
                         let iterator = self.init_iterator_from_state(
                             Value::Object(iterable_id),
                             init,
@@ -7688,8 +7716,10 @@ impl InterpreterCore {
                         while let Some(value) =
                             self.advance_for_of_iterator(Some(module), iterator.clone())?
                         {
+                            observe_pending(self, &mut dynamic_label)?;
                             self.append_spread_array_element(array_id, &mut next_index, value)?;
                         }
+                        observe_pending(self, &mut dynamic_label)?;
                     }
                 }
                 Value::Str(text) => {
@@ -7705,8 +7735,10 @@ impl InterpreterCore {
                     while let Some(value) =
                         self.advance_for_of_iterator(Some(module), Value::Iterator(handle))?
                     {
+                        observe_pending(self, &mut dynamic_label)?;
                         self.append_spread_array_element(array_id, &mut next_index, value)?;
                     }
+                    observe_pending(self, &mut dynamic_label)?;
                 }
                 // `[...g()]`: a generator object is its own iterator; drive it
                 // through the same protocol `for (x of g())` uses (bd-9vouw.3).
@@ -7717,8 +7749,10 @@ impl InterpreterCore {
                     while let Some(value) =
                         self.advance_for_of_iterator(Some(module), iterator.clone())?
                     {
+                        observe_pending(self, &mut dynamic_label)?;
                         self.append_spread_array_element(array_id, &mut next_index, value)?;
                     }
+                    observe_pending(self, &mut dynamic_label)?;
                 }
                 other => {
                     return Err(InterpreterError::TypeError {
@@ -7751,6 +7785,14 @@ impl InterpreterCore {
             return Err(error);
         }
 
+        if let Some(dyn_label) = dynamic_label {
+            let current_label = final_label
+                .as_ref()
+                .unwrap_or(self.get_register_label(array)?);
+            if &dyn_label > current_label {
+                final_label = Some(dyn_label);
+            }
+        }
         let final_label_bytes = final_label
             .as_ref()
             .map(Self::estimate_label_bytes)

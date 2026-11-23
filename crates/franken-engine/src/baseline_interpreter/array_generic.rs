@@ -280,6 +280,7 @@ impl InterpreterCore {
         args: RegRange,
     ) -> Result<bool, InterpreterError> {
         use BuiltinFunctionKind as K;
+        let mutates_length = matches!(kind, K::ArrayPush | K::ArrayPop);
         let moves_or_copies_elements = matches!(
             kind,
             K::ArrayShift
@@ -295,9 +296,16 @@ impl InterpreterCore {
                 | K::ArrayWith
                 | K::ArrayToSpliced
         );
-        if !moves_or_copies_elements {
+        if !moves_or_copies_elements && !mutates_length {
             return Ok(false);
         }
+        if self
+            .active_execution_context_label()
+            .is_some_and(|label| label != &Label::Public)
+        {
+            return Ok(true);
+        }
+        let length_key = Self::generic_length_key();
         let mut current = Some(array_id);
         for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
             let Some(id) = current else {
@@ -306,7 +314,9 @@ impl InterpreterCore {
             let Some(object) = self.heap.get(id.0 as usize) else {
                 return Ok(true);
             };
-            if object.property_labels.has_index_keys() {
+            if self.own_stored_runtime_property_label(id, &length_key) != Label::Public
+                || (moves_or_copies_elements && object.property_labels.has_index_keys())
+            {
                 return Ok(true);
             }
             current = self.observable_prototype_link(object, id);
@@ -540,6 +550,7 @@ impl InterpreterCore {
         let value = match kind {
             K::ArrayPush => {
                 let mut len = self.generic_length(m, o)?;
+                self.observe_scoped_callback_result()?;
                 if len + u64::from(args.count) > MAX_SAFE_LENGTH {
                     return Err(Self::generic_length_error());
                 }
@@ -556,29 +567,42 @@ impl InterpreterCore {
                     len += 1;
                 }
                 let length = Self::generic_length_value(len);
-                self.generic_set(m, o, &Self::generic_length_key(), length.clone())?;
+                self.generic_species_set_length(m, o, len)?;
                 length
             }
             K::ArrayPop => {
                 let len = self.generic_length(m, o)?;
+                self.observe_scoped_callback_result()?;
+                let length_label = self.json_parse_context_label()?;
                 if len == 0 {
-                    self.generic_set(m, o, &Self::generic_length_key(), Value::Int(0))?;
+                    self.generic_species_set_length(m, o, 0)?;
                     Value::Undefined
                 } else {
                     self.charge_native_hole_read()?;
                     let key = Self::generic_index_key(len - 1);
                     let element = self.generic_get(m, o, &key)?;
+                    self.observe_scoped_callback_result()?;
+                    if length_label != Label::Public {
+                        self.reflect_admit_mutation_label(o)?;
+                    }
                     self.generic_delete(m, o, &key)?;
                     let length = Self::generic_length_value(len - 1);
-                    self.generic_set(m, o, &Self::generic_length_key(), length)?;
+                    let length_key = Self::generic_length_key();
+                    self.generic_set(m, o, &length_key, length)?;
+                    if length_label != Label::Public {
+                        let previous = self.own_stored_runtime_property_label(o, &length_key);
+                        let stored = previous.join(&length_label);
+                        self.set_own_runtime_property_label(o, &length_key, &stored)?;
+                    }
                     element
                 }
             }
             K::ArrayShift => {
                 let len = self.generic_length(m, o)?;
                 self.observe_scoped_callback_result()?;
+                let length_label = self.json_parse_context_label()?;
                 if len == 0 {
-                    self.generic_set(m, o, &Self::generic_length_key(), Value::Int(0))?;
+                    self.generic_species_set_length(m, o, 0)?;
                     Value::Undefined
                 } else {
                     let first = self.generic_get(m, o, &Self::generic_index_key(0))?;
@@ -591,7 +615,14 @@ impl InterpreterCore {
                     self.generic_delete(m, o, &Self::generic_index_key(len - 1))?;
                     self.observe_scoped_callback_result()?;
                     let length = Self::generic_length_value(len - 1);
-                    self.generic_set(m, o, &Self::generic_length_key(), length)?;
+                    let length_key = Self::generic_length_key();
+                    self.generic_set(m, o, &length_key, length)?;
+                    if length_label != Label::Public {
+                        self.reflect_admit_mutation_label(o)?;
+                        let previous = self.own_stored_runtime_property_label(o, &length_key);
+                        let stored = previous.join(&length_label);
+                        self.set_own_runtime_property_label(o, &length_key, &stored)?;
+                    }
                     first
                 }
             }
@@ -620,7 +651,7 @@ impl InterpreterCore {
                     }
                 }
                 let length = Self::generic_length_value(len + count);
-                self.generic_set(m, o, &Self::generic_length_key(), length.clone())?;
+                self.generic_species_set_length(m, o, len + count)?;
                 length
             }
             K::ArraySplice => self.generic_splice(module, o, args)?,
@@ -1138,7 +1169,10 @@ impl InterpreterCore {
         o: ObjectId,
         key: &RuntimePropertyKey,
     ) -> Result<(Value, Label), InterpreterError> {
-        let stored = self.runtime_property_label(o, key);
+        let mut stored = self.runtime_property_label(o, key);
+        if let Some(storage) = self.binary_storage_label_ref(o) {
+            stored = stored.join(storage);
+        }
         let prior_pending = self.take_pending_hostcall_result_label();
         let value =
             self.proxy_aware_get_runtime_property(m, o, key, self.generic_object_value(o), 0);
@@ -1275,12 +1309,7 @@ impl InterpreterCore {
             })?;
             self.observe_scoped_callback_result()?;
         }
-        self.generic_set(
-            m,
-            o,
-            &Self::generic_length_key(),
-            Self::generic_length_value(new_len),
-        )?;
+        self.generic_species_set_length(m, o, new_len)?;
         Ok(Value::Object(removed))
     }
 
@@ -1642,12 +1671,17 @@ impl InterpreterCore {
             (false, false) => {}
         }
         if comparator.is_callable() {
-            let result = self.invoke_inline_method_call(
+            let compare_label = self.json_parse_context_label()?;
+            let (result, callback_label) = self.invoke_inline_method_call_with_argument_label(
                 m,
                 comparator.clone(),
                 Value::Undefined,
                 vec![a, b],
+                (compare_label != Label::Public).then_some(compare_label),
             )?;
+            if callback_label != Label::Public {
+                self.join_into_pending_hostcall_result_label(Some(callback_label))?;
+            }
             // ToNumber may itself call guest code. Retain the comparator's
             // observations before that second callback replaces its result.
             self.observe_scoped_callback_result()?;
@@ -1756,7 +1790,10 @@ impl InterpreterCore {
         o: ObjectId,
         key: &RuntimePropertyKey,
     ) -> Result<Value, InterpreterError> {
-        let stored = self.runtime_property_label(o, key);
+        let mut stored = self.runtime_property_label(o, key);
+        if let Some(storage) = self.binary_storage_label_ref(o) {
+            stored = stored.join(storage);
+        }
         if stored != Label::Public {
             let joined = self
                 .pending_hostcall_result_label
@@ -2103,15 +2140,6 @@ impl InterpreterCore {
         })
     }
 
-    fn generic_to_string(
-        &mut self,
-        m: Option<&Ir3Module>,
-        value: Value,
-    ) -> Result<String, InterpreterError> {
-        self.generic_to_js_string(m, value)
-            .map(|text| text.to_string())
-    }
-
     fn generic_to_js_string(
         &mut self,
         m: Option<&Ir3Module>,
@@ -2173,9 +2201,7 @@ impl InterpreterCore {
             };
             // The separators alone must fit: a huge length fails here, not
             // after a long walk. The buffer admits every subsequent growth.
-            core.check_string_limit(
-                usize::try_from(len.saturating_sub(1)).unwrap_or(usize::MAX),
-            )?;
+            core.check_string_limit(usize::try_from(len.saturating_sub(1)).unwrap_or(usize::MAX))?;
             let separator = JsString::from(",");
             let to_locale_string = RuntimePropertyKey::String(JsString::from("toLocaleString"));
             let mut out = StringOutputBuffer::default();

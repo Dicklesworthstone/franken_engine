@@ -2457,6 +2457,7 @@ impl InterpreterCore {
         if let Some(view) = &fresh_typed_view {
             Self::reject_out_of_bounds_typed_array(view, "next")?;
         }
+        let mut done_typed_array_buffer: Option<ObjectId> = None;
         let (trace_index, step) = match self.iterator_state_mut(handle)? {
             RuntimeIteratorState::ForOf(state) => {
                 if state.closed || state.done {
@@ -2503,6 +2504,7 @@ impl InterpreterCore {
                     }
                     if state.next_index >= iterator.view.length {
                         state.done = true;
+                        done_typed_array_buffer = Some(iterator.view.buffer);
                         (state.trace_index, ForOfStep::Done)
                     } else {
                         let index = state.next_index;
@@ -2527,6 +2529,12 @@ impl InterpreterCore {
 
         let (receiver, next_method) = match step {
             ForOfStep::Done => {
+                if let Some(buffer_id) = done_typed_array_buffer
+                    && let Some(label) = self.binary_storage_label_ref(buffer_id).cloned()
+                    && label != Label::Public
+                {
+                    self.join_into_pending_hostcall_result_label(Some(label))?;
+                }
                 self.record_iteration_next_result_impl(trace_index, None, false, read_value);
                 return Ok(None);
             }
@@ -2541,6 +2549,17 @@ impl InterpreterCore {
             }
             ForOfStep::Array { iterator, index } => {
                 let receiver = Value::Object(iterator.object_id);
+                if let Some(array_label) = self
+                    .object_mutation_labels
+                    .get(&iterator.object_id)
+                    .into_iter()
+                    .chain(self.binary_storage_label_ref(iterator.object_id))
+                    .max()
+                    .cloned()
+                    && array_label != Label::Public
+                {
+                    self.join_into_pending_hostcall_result_label(Some(array_label))?;
+                }
                 // A typed array iterated by Array.prototype.values / keys /
                 // entries reads its view's length each step, and a view out
                 // of bounds is a TypeError (ES2024 23.1.5.1 step 2.b.ii), as
@@ -2623,6 +2642,19 @@ impl InterpreterCore {
                 return Ok(Some(value));
             }
             ForOfStep::Collection { iterator, index } => {
+                if let Some(collection_label) = self
+                    .object_mutation_labels
+                    .get(&iterator.collection)
+                    .cloned()
+                    && collection_label != Label::Public
+                {
+                    let label = self
+                        .pending_hostcall_result_label
+                        .as_ref()
+                        .unwrap_or(&Label::Public)
+                        .join(&collection_label);
+                    self.replace_pending_hostcall_result_label(Some(label))?;
+                }
                 // The entry at `index` of the live insertion order; past its
                 // end the iterator is done for good, even if entries are
                 // added later (ES2020 23.1.5.2.1 step 12).
@@ -2635,18 +2667,6 @@ impl InterpreterCore {
                 };
                 if let RuntimeIteratorState::ForOf(state) = self.iterator_state_mut(handle)? {
                     state.next_index = index.saturating_add(1);
-                }
-                if let Some(collection_label) = self
-                    .object_mutation_labels
-                    .get(&iterator.collection)
-                    .cloned()
-                {
-                    let label = self
-                        .pending_hostcall_result_label
-                        .as_ref()
-                        .unwrap_or(&Label::Public)
-                        .join(&collection_label);
-                    self.replace_pending_hostcall_result_label(Some(label))?;
                 }
                 let value = if iterator.is_map {
                     let key = Self::collection_key_from_repr(&repr);
@@ -6188,8 +6208,15 @@ impl InterpreterCore {
             }
             None => None,
         };
+        let backing_forbids_function_prototype =
+            self.heap.get(object_id.0 as usize).is_some_and(|object| {
+                object.is_null_prototype
+                    || (object.prototype.is_some()
+                        && !self.chain_reaches_canonical_prototype(object_id, "Function"))
+            });
         if receiver.is_callable()
             && authoritative_standard_backing.is_none()
+            && !backing_forbids_function_prototype
             && !matches!(&receiver, Value::BuiltinFunction(builtin)
                 if builtin.kind == BuiltinFunctionKind::FunctionPrototype)
             && let Some(value) = Self::function_prototype_property(key_text)
@@ -7893,15 +7920,23 @@ impl InterpreterCore {
                 count: args.count.min(1),
             },
         )?;
+        let mut label = self.join_arg_range_label(args)?;
+        if let Some(source_label) = self.pending_hostcall_result_label.as_ref() {
+            label = label.join(source_label);
+        }
         let Value::Object(list_id) = list else {
             return Err(InterpreterError::InternalError {
                 details: "groupBy item list is not an array".to_string(),
             });
         };
+        if let Some(list_label) = self.object_mutation_labels.get(&list_id) {
+            label = label.join(list_label);
+        }
         let values = self.array_like_values(list_id)?;
         let mut groups: Vec<(String, Value, Vec<Value>)> = Vec::new();
         for (index, value) in values.into_iter().enumerate() {
-            let (key, _) = self.invoke_inline_method_call_with_argument_label(
+            let arg_label = (label != Label::Public).then(|| label.clone());
+            let (key, callback_label) = self.invoke_inline_method_call_with_argument_label(
                 module,
                 callback.clone(),
                 Value::Undefined,
@@ -7909,12 +7944,17 @@ impl InterpreterCore {
                     value.clone(),
                     Value::Int(i64::try_from(index).unwrap_or(i64::MAX)),
                 ],
-                None,
+                arg_label,
             )?;
+            label = label.join(&callback_label);
             let key = if into_map {
                 Self::collection_canonical_member(key)
             } else {
-                self.coerce_runtime_property_key(module, key)?
+                let coerced = self.coerce_runtime_property_key(module, key)?;
+                if let Some(coercion_label) = self.pending_hostcall_result_label.as_ref() {
+                    label = label.join(coercion_label);
+                }
+                coerced
             };
             let identity = Self::collection_key_repr(&key);
             match groups
@@ -7929,7 +7969,14 @@ impl InterpreterCore {
             let (map_id, _) = self.alloc_empty_map()?;
             for (_, key, members) in groups {
                 let array = self.alloc_array_from_values(&members)?;
+                if label != Label::Public {
+                    self.join_object_mutation_label(array, &label)?;
+                }
                 self.map_collection_set(map_id, key, Value::Object(array))?;
+            }
+            if label != Label::Public {
+                self.join_object_mutation_label(map_id, &label)?;
+                self.join_into_pending_hostcall_result_label(Some(label))?;
             }
             return Ok(Value::Object(map_id));
         }
@@ -7937,8 +7984,15 @@ impl InterpreterCore {
         self.store_prototype_link(object, None);
         for (_, key, members) in groups {
             let array = self.alloc_array_from_values(&members)?;
+            if label != Label::Public {
+                self.join_object_mutation_label(array, &label)?;
+            }
             let key = self.executable_property_key_from_value(&key);
             self.set_object_runtime_property(object, key, Value::Object(array))?;
+        }
+        if label != Label::Public {
+            self.join_object_mutation_label(object, &label)?;
+            self.join_into_pending_hostcall_result_label(Some(label))?;
         }
         Ok(Value::Object(object))
     }
@@ -9710,27 +9764,54 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
         object_id: ObjectId,
         receiver: &Value,
-    ) -> Result<Vec<(JsString, Value)>, InterpreterError> {
+    ) -> Result<core_init_and_state::LabeledOwnPropertyEntries, InterpreterError> {
         // Guest traps run while native locals hold their results: no
         // collection until this returns.
         self.gc_nested_request = None;
+        let prior_pending = self.take_pending_hostcall_result_label();
+        let mut structural_label = self.stream_state_label(object_id);
+        if let Some(storage) = self.binary_storage_label_ref(object_id) {
+            structural_label = structural_label.join(storage);
+        }
         let keys = self.proxy_aware_own_property_keys(module, object_id, 0)?;
+        if let Some(keys_label) = self.take_pending_hostcall_result_label() {
+            structural_label = structural_label.join(&keys_label);
+        }
         let mut entries = Vec::new();
         for key_value in keys {
-            if let Value::Str(key) = key_value
-                && self.own_string_key_is_enumerable(module, object_id, &key, 0)?
-            {
-                let value = self.proxy_aware_get_runtime_property(
-                    module,
-                    object_id,
-                    &RuntimePropertyKey::String(key.clone()),
-                    receiver.clone(),
-                    0,
-                )?;
-                entries.push((key, value));
+            if let Value::Str(key) = key_value {
+                self.clear_pending_hostcall_result_label();
+                let enumerable = self.own_string_key_is_enumerable(module, object_id, &key, 0)?;
+                if let Some(desc_label) = self.take_pending_hostcall_result_label() {
+                    structural_label = structural_label.join(&desc_label);
+                }
+                if enumerable {
+                    self.clear_pending_hostcall_result_label();
+                    let prop_key = RuntimePropertyKey::String(key.clone());
+                    let value = self.proxy_aware_get_runtime_property(
+                        module,
+                        object_id,
+                        &prop_key,
+                        receiver.clone(),
+                        0,
+                    )?;
+                    let getter_label = self
+                        .take_pending_hostcall_result_label()
+                        .unwrap_or(Label::Public);
+                    let stored_label = self.runtime_property_label(object_id, &prop_key);
+                    let entry_label = structural_label.join(&stored_label).join(&getter_label);
+                    entries.push((key, value, entry_label));
+                }
             }
         }
-        Ok(entries)
+        let restored = match prior_pending {
+            Some(prev) => prev.join(&structural_label),
+            None => structural_label.clone(),
+        };
+        if restored != Label::Public {
+            self.replace_pending_hostcall_result_label(Some(restored))?;
+        }
+        Ok((entries, structural_label))
     }
 
     pub(super) fn proxy_own_enumerable_string_keys(
@@ -9789,6 +9870,25 @@ impl InterpreterCore {
         excluded: &BTreeSet<RuntimePropertyKey>,
         use_target_set: bool,
     ) -> Result<(), InterpreterError> {
+        self.copy_data_properties_with_label(
+            module,
+            target_id,
+            source,
+            excluded,
+            use_target_set,
+            &Label::Public,
+        )
+    }
+
+    pub(super) fn copy_data_properties_with_label(
+        &mut self,
+        module: Option<&Ir3Module>,
+        target_id: ObjectId,
+        source: Value,
+        excluded: &BTreeSet<RuntimePropertyKey>,
+        use_target_set: bool,
+        source_label: &Label,
+    ) -> Result<(), InterpreterError> {
         if let Value::Str(text) = &source {
             // String own properties are UTF-16 code units, unlike string
             // iteration, which combines surrogate pairs into code points.
@@ -9802,7 +9902,7 @@ impl InterpreterCore {
                         key,
                         Value::Str(JsString::from_code_units(&[unit])),
                         use_target_set,
-                        Label::Public,
+                        source_label.clone(),
                     )?;
                 }
             }
@@ -9825,27 +9925,43 @@ impl InterpreterCore {
         self.check_temporary_memory_budget(Self::estimate_ordered_property_map_bytes_nonalloc(
             &source_object.properties,
         ))?;
+        let prior_pending = self.take_pending_hostcall_result_label();
+        let mut structural_label = source_label
+            .join(&self.process_dynamic_value_label(&source, &mut BTreeSet::new()))
+            .join(&self.stream_state_label(source_id));
+        if let Some(storage) = self.binary_storage_label_ref(source_id) {
+            structural_label = structural_label.join(storage);
+        }
         let keys = self.proxy_aware_own_property_keys(module, source_id, 0)?;
+        if let Some(keys_label) = self.take_pending_hostcall_result_label() {
+            structural_label = structural_label.join(&keys_label);
+        }
         // Retain the key snapshot under the shared memory budget throughout
         // nested getters/traps, not just during the initial allocation check.
         let key_bytes = Self::estimate_value_vec_bytes(&keys);
         self.apply_memory_component_delta(0, key_bytes)?;
+        let mut accumulated_label = structural_label.clone();
         let result = (|| {
             for key_value in &keys {
                 self.charge_property_copy_work()?;
                 let key = self.executable_property_key_from_value(key_value);
-                if excluded.contains(&key)
-                    || !self.copy_own_key_is_enumerable(module, source_id, &key, 0)?
-                {
+                if excluded.contains(&key) {
+                    continue;
+                }
+                self.clear_pending_hostcall_result_label();
+                let enumerable = self.copy_own_key_is_enumerable(module, source_id, &key, 0)?;
+                if let Some(desc_label) = self.take_pending_hostcall_result_label() {
+                    structural_label = structural_label.join(&desc_label);
+                    accumulated_label = accumulated_label.join(&desc_label);
+                }
+                if !enumerable {
                     continue;
                 }
                 if let Some(module) = module {
                     self.run_pre_runtime_property_access_hook(module, source_id, &key)?;
                 }
-                let label = self
-                    .runtime_property_label(source_id, &key)
-                    .join(&self.process_dynamic_value_label(&source, &mut BTreeSet::new()))
-                    .join(&self.stream_state_label(source_id));
+                self.clear_pending_hostcall_result_label();
+                let stored_label = self.runtime_property_label(source_id, &key);
                 let value = self.proxy_aware_get_runtime_property(
                     module,
                     source_id,
@@ -9853,6 +9969,11 @@ impl InterpreterCore {
                     source.clone(),
                     0,
                 )?;
+                let getter_label = self
+                    .take_pending_hostcall_result_label()
+                    .unwrap_or(Label::Public);
+                let label = structural_label.join(&stored_label).join(&getter_label);
+                accumulated_label = accumulated_label.join(&label);
                 self.copy_data_property_write(
                     module,
                     target_id,
@@ -9861,11 +9982,21 @@ impl InterpreterCore {
                     use_target_set,
                     label,
                 )?;
+                if let Some(setter_label) = self.take_pending_hostcall_result_label() {
+                    accumulated_label = accumulated_label.join(&setter_label);
+                }
             }
             Ok(())
         })();
         drop(keys);
         self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_sub(key_bytes);
+        let restored = match prior_pending {
+            Some(prev) => prev.join(&accumulated_label),
+            None => accumulated_label,
+        };
+        if restored != Label::Public {
+            self.replace_pending_hostcall_result_label(Some(restored))?;
+        }
         result
     }
 

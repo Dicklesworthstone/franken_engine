@@ -10429,24 +10429,77 @@ impl InterpreterCore {
                         // bd-9trje: read each enumerable Proxy key's value through
                         // the get trap, in ownKeys-trap order, right after its
                         // descriptor (bd-9vouw.347).
-                        let values = self
-                            .proxy_enumerable_own_entries(module, obj_id, &Value::Object(obj_id))?
-                            .into_iter()
-                            .map(|(_, value)| value)
+                        let (entries, structural_label) = self.proxy_enumerable_own_entries(
+                            module,
+                            obj_id,
+                            &Value::Object(obj_id),
+                        )?;
+                        let values = entries
+                            .iter()
+                            .map(|(_, value, _)| value.clone())
                             .collect::<Vec<_>>();
                         let array_id = self.alloc_array_from_values(&values)?;
+                        for (index, (_, _, elem_label)) in entries.into_iter().enumerate() {
+                            if elem_label != Label::Public {
+                                let dst_key =
+                                    RuntimePropertyKey::String(JsString::from(index.to_string()));
+                                self.set_own_runtime_property_label(
+                                    array_id,
+                                    &dst_key,
+                                    &elem_label,
+                                )?;
+                                self.join_object_mutation_label(array_id, &elem_label)?;
+                            }
+                        }
+                        if structural_label != Label::Public {
+                            self.join_object_mutation_label(array_id, &structural_label)?;
+                            self.join_into_pending_hostcall_result_label(Some(structural_label))?;
+                        }
                         Ok(Value::Object(array_id))
                     }
                     Value::Object(obj_id) => {
-                        let mut values = self
+                        let binary_label = self
+                            .binary_storage_label_ref(obj_id)
+                            .cloned()
+                            .unwrap_or(Label::Public);
+                        let mut entries = self
                             .indexed_own_entries(obj_id)?
                             .into_iter()
-                            .map(|(_, value)| value)
+                            .map(|(key, value)| {
+                                let prop_key = RuntimePropertyKey::String(key.clone());
+                                let elem_label = self
+                                    .runtime_property_label(obj_id, &prop_key)
+                                    .join(&binary_label);
+                                (key, value, elem_label)
+                            })
                             .collect::<Vec<_>>();
-                        for (_, value) in self.enumerable_own_property_entries(module, obj_id)? {
-                            values.push(value);
-                        }
+                        let (own, structural_label) =
+                            self.enumerable_own_property_entries(module, obj_id)?;
+                        let structural_label = structural_label.join(&binary_label);
+                        entries.extend(own.into_iter().map(|(key, value, elem_label)| {
+                            (key, value, elem_label.join(&binary_label))
+                        }));
+                        let values = entries
+                            .iter()
+                            .map(|(_, value, _)| value.clone())
+                            .collect::<Vec<_>>();
                         let array_id = self.alloc_array_from_values(&values)?;
+                        for (index, (_, _, elem_label)) in entries.into_iter().enumerate() {
+                            if elem_label != Label::Public {
+                                let dst_key =
+                                    RuntimePropertyKey::String(JsString::from(index.to_string()));
+                                self.set_own_runtime_property_label(
+                                    array_id,
+                                    &dst_key,
+                                    &elem_label,
+                                )?;
+                                self.join_object_mutation_label(array_id, &elem_label)?;
+                            }
+                        }
+                        if structural_label != Label::Public {
+                            self.join_object_mutation_label(array_id, &structural_label)?;
+                            self.join_into_pending_hostcall_result_label(Some(structural_label))?;
+                        }
                         Ok(Value::Object(array_id))
                     }
                     Value::Str(text) => {
@@ -10462,12 +10515,29 @@ impl InterpreterCore {
                         if Self::stores_own_properties_on_backing(holder)
                             || Self::is_callable_proxy(holder) =>
                     {
-                        let values = self
-                            .backing_enumerable_own_entries(module, holder)?
-                            .into_iter()
-                            .map(|(_, value)| value)
+                        let (entries, structural_label) =
+                            self.backing_enumerable_own_entries(module, holder)?;
+                        let values = entries
+                            .iter()
+                            .map(|(_, value, _)| value.clone())
                             .collect::<Vec<_>>();
                         let array_id = self.alloc_array_from_values(&values)?;
+                        for (index, (_, _, elem_label)) in entries.into_iter().enumerate() {
+                            if elem_label != Label::Public {
+                                let dst_key =
+                                    RuntimePropertyKey::String(JsString::from(index.to_string()));
+                                self.set_own_runtime_property_label(
+                                    array_id,
+                                    &dst_key,
+                                    &elem_label,
+                                )?;
+                                self.join_object_mutation_label(array_id, &elem_label)?;
+                            }
+                        }
+                        if structural_label != Label::Public {
+                            self.join_object_mutation_label(array_id, &structural_label)?;
+                            self.join_into_pending_hostcall_result_label(Some(structural_label))?;
+                        }
                         Ok(Value::Object(array_id))
                     }
                     _ => {
@@ -10495,55 +10565,164 @@ impl InterpreterCore {
                         // bd-9trje: [key, value] pairs for each enumerable Proxy key,
                         // key order from the ownKeys trap, each value from the get
                         // trap right after its descriptor (bd-9vouw.347).
-                        let entries = self.proxy_enumerable_own_entries(
+                        let (entries, structural_label) = self.proxy_enumerable_own_entries(
                             module,
                             obj_id,
                             &Value::Object(obj_id),
                         )?;
                         let mut entry_values = Vec::with_capacity(entries.len());
-                        for (key, value) in entries {
+                        let mut entry_labels = Vec::with_capacity(entries.len());
+                        for (key, value, elem_label) in entries {
                             let entry_array_id =
                                 self.alloc_array_from_values(&[Value::Str(key), value])?;
+                            if elem_label != Label::Public {
+                                let val_key = RuntimePropertyKey::String(JsString::from("1"));
+                                self.set_own_runtime_property_label(
+                                    entry_array_id,
+                                    &val_key,
+                                    &elem_label,
+                                )?;
+                                self.join_object_mutation_label(entry_array_id, &elem_label)?;
+                            }
                             entry_values.push(Value::Object(entry_array_id));
+                            entry_labels.push(elem_label);
                         }
                         let array_id = self.alloc_array_from_values(&entry_values)?;
+                        for (index, elem_label) in entry_labels.into_iter().enumerate() {
+                            if elem_label != Label::Public {
+                                let dst_key =
+                                    RuntimePropertyKey::String(JsString::from(index.to_string()));
+                                self.set_own_runtime_property_label(
+                                    array_id,
+                                    &dst_key,
+                                    &elem_label,
+                                )?;
+                                self.join_object_mutation_label(array_id, &elem_label)?;
+                            }
+                        }
+                        if structural_label != Label::Public {
+                            self.join_object_mutation_label(array_id, &structural_label)?;
+                            self.join_into_pending_hostcall_result_label(Some(structural_label))?;
+                        }
                         Ok(Value::Object(array_id))
                     }
                     ref value @ (Value::Object(_) | Value::Str(_)) => {
-                        let (obj_id, mut entries) = match value {
-                            Value::Str(text) => (None, self.string_index_entries(text)?),
+                        let (obj_id, mut entries, mut structural_label) = match value {
+                            Value::Str(text) => (
+                                None,
+                                self.string_index_entries(text)?
+                                    .into_iter()
+                                    .map(|(key, value)| (key, value, Label::Public))
+                                    .collect::<Vec<_>>(),
+                                Label::Public,
+                            ),
                             Value::Object(obj_id) => {
-                                (Some(*obj_id), self.indexed_own_entries(*obj_id)?)
+                                let binary_label = self
+                                    .binary_storage_label_ref(*obj_id)
+                                    .cloned()
+                                    .unwrap_or(Label::Public);
+                                let indexed = self
+                                    .indexed_own_entries(*obj_id)?
+                                    .into_iter()
+                                    .map(|(key, value)| {
+                                        let prop_key = RuntimePropertyKey::String(key.clone());
+                                        let elem_label = self
+                                            .runtime_property_label(*obj_id, &prop_key)
+                                            .join(&binary_label);
+                                        (key, value, elem_label)
+                                    })
+                                    .collect::<Vec<_>>();
+                                (Some(*obj_id), indexed, binary_label)
                             }
                             _ => unreachable!("matched an object or a string"),
                         };
                         if let Some(obj_id) = obj_id {
-                            let own = self.enumerable_own_property_entries(module, obj_id)?;
-                            entries.extend(own);
+                            let (own, own_structural) =
+                                self.enumerable_own_property_entries(module, obj_id)?;
+                            let binary_label = structural_label.clone();
+                            structural_label = structural_label.join(&own_structural);
+                            entries.extend(own.into_iter().map(|(key, value, elem_label)| {
+                                (key, value, elem_label.join(&binary_label))
+                            }));
                         }
                         let mut entry_values = Vec::with_capacity(entries.len());
+                        let mut entry_labels = Vec::with_capacity(entries.len());
 
                         // Set array elements as numeric properties, each containing a [key, value] pair
-                        for (key, value) in entries {
+                        for (key, value, elem_label) in entries {
                             let entry_array_id =
                                 self.alloc_array_from_values(&[Value::Str(key), value])?;
+                            if elem_label != Label::Public {
+                                let val_key = RuntimePropertyKey::String(JsString::from("1"));
+                                self.set_own_runtime_property_label(
+                                    entry_array_id,
+                                    &val_key,
+                                    &elem_label,
+                                )?;
+                                self.join_object_mutation_label(entry_array_id, &elem_label)?;
+                            }
                             entry_values.push(Value::Object(entry_array_id));
+                            entry_labels.push(elem_label);
                         }
                         let array_id = self.alloc_array_from_values(&entry_values)?;
+                        for (index, elem_label) in entry_labels.into_iter().enumerate() {
+                            if elem_label != Label::Public {
+                                let dst_key =
+                                    RuntimePropertyKey::String(JsString::from(index.to_string()));
+                                self.set_own_runtime_property_label(
+                                    array_id,
+                                    &dst_key,
+                                    &elem_label,
+                                )?;
+                                self.join_object_mutation_label(array_id, &elem_label)?;
+                            }
+                        }
+                        if structural_label != Label::Public {
+                            self.join_object_mutation_label(array_id, &structural_label)?;
+                            self.join_into_pending_hostcall_result_label(Some(structural_label))?;
+                        }
                         Ok(Value::Object(array_id))
                     }
                     ref holder
                         if Self::stores_own_properties_on_backing(holder)
                             || Self::is_callable_proxy(holder) =>
                     {
-                        let entries = self.backing_enumerable_own_entries(module, holder)?;
+                        let (entries, structural_label) =
+                            self.backing_enumerable_own_entries(module, holder)?;
                         let mut entry_values = Vec::with_capacity(entries.len());
-                        for (key, value) in entries {
+                        let mut entry_labels = Vec::with_capacity(entries.len());
+                        for (key, value, elem_label) in entries {
                             let entry_array_id =
                                 self.alloc_array_from_values(&[Value::Str(key), value])?;
+                            if elem_label != Label::Public {
+                                let val_key = RuntimePropertyKey::String(JsString::from("1"));
+                                self.set_own_runtime_property_label(
+                                    entry_array_id,
+                                    &val_key,
+                                    &elem_label,
+                                )?;
+                                self.join_object_mutation_label(entry_array_id, &elem_label)?;
+                            }
                             entry_values.push(Value::Object(entry_array_id));
+                            entry_labels.push(elem_label);
                         }
                         let array_id = self.alloc_array_from_values(&entry_values)?;
+                        for (index, elem_label) in entry_labels.into_iter().enumerate() {
+                            if elem_label != Label::Public {
+                                let dst_key =
+                                    RuntimePropertyKey::String(JsString::from(index.to_string()));
+                                self.set_own_runtime_property_label(
+                                    array_id,
+                                    &dst_key,
+                                    &elem_label,
+                                )?;
+                                self.join_object_mutation_label(array_id, &elem_label)?;
+                            }
+                        }
+                        if structural_label != Label::Public {
+                            self.join_object_mutation_label(array_id, &structural_label)?;
+                            self.join_into_pending_hostcall_result_label(Some(structural_label))?;
+                        }
                         Ok(Value::Object(array_id))
                     }
                     _ => {
@@ -10658,19 +10837,24 @@ impl InterpreterCore {
 
                 // Copy properties from each source object to target
                 for i in 1..args.count {
-                    let source_val = self.read_reg(args.start + i)?;
+                    let source_reg = args.start + i;
+                    let source_val = self.read_reg(source_reg)?;
+                    let source_label = self.get_register_label(source_reg)?.clone();
                     // ToObject of a string source has its code units as own
                     // enumerable index properties (ES2020 9.4.3), copied with
                     // Set(to, key, value, true); they were skipped
                     // (`Object.assign({}, 'ab')` gave {}).
                     if let Value::Str(text) = &source_val {
+                        let write_label =
+                            source_label.join(&self.clone_active_execution_context_label()?);
                         for (key, value) in self.string_index_entries(text)? {
+                            let prop_key = RuntimePropertyKey::String(key.clone());
                             // [[Set]] grows an array target's length
                             // (`Object.assign([], 'hi')`).
                             let committed = self.proxy_aware_set_runtime_property(
                                 module,
                                 target_obj_id,
-                                &RuntimePropertyKey::String(key.clone()),
+                                &prop_key,
                                 value,
                                 Value::Object(target_obj_id),
                                 0,
@@ -10681,6 +10865,15 @@ impl InterpreterCore {
                                         .to_string(),
                                     got: format!("Cannot assign to read only property '{key}'"),
                                 });
+                            }
+                            if write_label != Label::Public
+                                && !self.is_module_namespace(target_obj_id)
+                            {
+                                self.set_own_runtime_property_label(
+                                    target_obj_id,
+                                    &prop_key,
+                                    &write_label,
+                                )?;
                             }
                         }
                         continue;
@@ -10699,12 +10892,13 @@ impl InterpreterCore {
                     };
                     if let Some(source_obj_id) = source_obj_id {
                         self.join_pending_hostcall_stream_label(source_obj_id)?;
-                        self.copy_data_properties(
+                        self.copy_data_properties_with_label(
                             module,
                             target_obj_id,
                             source_val,
                             &BTreeSet::new(),
                             true,
+                            &source_label,
                         )?;
                     }
                 }
@@ -13030,6 +13224,10 @@ impl InterpreterCore {
             "builtin:Map" => {
                 // Map([iterable]) constructor implementation
                 let (map_id, entries_id) = self.alloc_empty_map()?;
+                let input_label = self.join_arg_range_with_object_mutation_label(args)?;
+                if input_label != Label::Public {
+                    self.join_object_mutation_label(map_id, &input_label)?;
+                }
 
                 let iterable = self.arg_or_undefined(args, 0)?;
                 if !matches!(iterable, Value::Undefined | Value::Null) {
@@ -13042,12 +13240,24 @@ impl InterpreterCore {
                         }
                     }
                 }
+                if let Some(label) = self.pending_hostcall_result_label.clone()
+                    && label != Label::Public
+                {
+                    self.join_object_mutation_label(map_id, &label)?;
+                }
+                if input_label != Label::Public {
+                    self.join_into_pending_hostcall_result_label(Some(input_label))?;
+                }
 
                 Ok(Value::Object(map_id))
             }
             "builtin:Set" => {
                 // Set([iterable]) constructor implementation
                 let set_id = self.alloc_empty_set()?;
+                let input_label = self.join_arg_range_with_object_mutation_label(args)?;
+                if input_label != Label::Public {
+                    self.join_object_mutation_label(set_id, &input_label)?;
+                }
                 let values_id = self
                     .collection_storage_id(set_id, "Set")
                     .expect("a new Set has its value storage");
@@ -13061,11 +13271,23 @@ impl InterpreterCore {
                         }
                     }
                 }
+                if let Some(label) = self.pending_hostcall_result_label.clone()
+                    && label != Label::Public
+                {
+                    self.join_object_mutation_label(set_id, &label)?;
+                }
+                if input_label != Label::Public {
+                    self.join_into_pending_hostcall_result_label(Some(input_label))?;
+                }
 
                 Ok(Value::Object(set_id))
             }
             "builtin:WeakMap" => {
                 let weakmap_id = self.alloc_weak_collection("WeakMap")?;
+                let input_label = self.join_arg_range_with_object_mutation_label(args)?;
+                if input_label != Label::Public {
+                    self.join_object_mutation_label(weakmap_id, &input_label)?;
+                }
                 // Seeding runs after that rollback boundary: it can run guest
                 // code (a user iterator, an entry getter) whose allocations
                 // the program may keep, so a seeding error must not roll the
@@ -13078,6 +13300,14 @@ impl InterpreterCore {
                             module, weakmap_id, adder, true, iterable,
                         )?,
                     }
+                }
+                if let Some(label) = self.pending_hostcall_result_label.clone()
+                    && label != Label::Public
+                {
+                    self.join_object_mutation_label(weakmap_id, &label)?;
+                }
+                if input_label != Label::Public {
+                    self.join_into_pending_hostcall_result_label(Some(input_label))?;
                 }
                 Ok(Value::Object(weakmap_id))
             }
@@ -13103,6 +13333,9 @@ impl InterpreterCore {
                 if let Some(label) = self.pending_hostcall_result_label.clone() {
                     self.join_direct_object_mutation_label(weakset_id, &label)?;
                 }
+                if input_label != Label::Public {
+                    self.join_into_pending_hostcall_result_label(Some(input_label))?;
+                }
                 Ok(Value::Object(weakset_id))
             }
             "builtin:MapPrototypeSet" => {
@@ -13126,6 +13359,8 @@ impl InterpreterCore {
 
                 let key = self.read_reg(args.start + 1)?;
                 let value = self.read_reg(args.start + 2)?;
+                self.record_collection_mutation_label(map_id, None, args)?;
+                self.publish_collection_read_label(map_id)?;
                 self.map_collection_set(map_id, key, value)
             }
             "builtin:MapPrototypeGet" => {
@@ -13148,6 +13383,7 @@ impl InterpreterCore {
                 }
 
                 let key = self.read_reg(args.start + 1)?;
+                self.publish_collection_read_label(map_id)?;
 
                 Ok(self.collection_get(map_id, "Map", &key))
             }
@@ -13171,6 +13407,8 @@ impl InterpreterCore {
                 }
 
                 let value = self.read_reg(args.start + 1)?;
+                self.record_collection_mutation_label(set_id, None, args)?;
+                self.publish_collection_read_label(set_id)?;
                 self.set_collection_add(set_id, value)
             }
             "builtin:SetPrototypeHas" => {
@@ -13193,6 +13431,7 @@ impl InterpreterCore {
                 }
 
                 let value = self.read_reg(args.start + 1)?;
+                self.publish_collection_read_label(set_id)?;
 
                 Ok(Value::Bool(self.collection_has(set_id, "Set", &value)))
             }
@@ -13217,6 +13456,7 @@ impl InterpreterCore {
                 }
 
                 let key = self.read_reg(args.start + 1)?;
+                self.publish_collection_read_label(map_id)?;
 
                 Ok(Value::Bool(self.collection_has(map_id, "Map", &key)))
             }
@@ -13243,6 +13483,8 @@ impl InterpreterCore {
                 }
 
                 let key = self.read_reg(args.start + 1)?;
+                self.record_collection_mutation_label(map_id, None, args)?;
+                self.publish_collection_read_label(map_id)?;
                 Ok(Value::Bool(self.collection_delete(map_id, "Map", &key)?))
             }
 
@@ -13268,6 +13510,8 @@ impl InterpreterCore {
                 }
 
                 let value = self.read_reg(args.start + 1)?;
+                self.record_collection_mutation_label(set_id, None, args)?;
+                self.publish_collection_read_label(set_id)?;
                 Ok(Value::Bool(self.collection_delete(set_id, "Set", &value)?))
             }
 
@@ -13288,6 +13532,7 @@ impl InterpreterCore {
                     return Ok(Value::Undefined);
                 }
 
+                self.record_collection_mutation_label(set_id, None, args)?;
                 self.collection_clear(set_id, "Set")
             }
 
@@ -14290,19 +14535,64 @@ impl InterpreterCore {
                         got: obj_val.type_name().to_string(),
                     });
                 };
-                self.join_pending_hostcall_stream_label(obj_id)?;
+                let prior_pending = self.take_pending_hostcall_result_label();
+                let mut structural_label = self.stream_state_label(obj_id);
+                if let Some(storage) = self.binary_storage_label_ref(obj_id) {
+                    structural_label = structural_label.join(storage);
+                }
                 // Guest traps run while native locals hold the result: no
                 // collection until this returns.
                 self.gc_nested_request = None;
                 let keys = self.proxy_aware_own_property_keys(module, obj_id, 0)?;
+                if let Some(keys_label) = self.take_pending_hostcall_result_label() {
+                    structural_label = structural_label.join(&keys_label);
+                }
                 let result_id = self.alloc_object_with_prototype(None)?;
                 for key in keys {
                     let key = self.executable_property_key_from_value(&key);
+                    self.clear_pending_hostcall_result_label();
+                    let stored_label = self.runtime_property_label(obj_id, &key);
                     let descriptor =
                         self.proxy_aware_own_property_descriptor(module, obj_id, &key, 0)?;
+                    let trap_label = self
+                        .take_pending_hostcall_result_label()
+                        .unwrap_or(Label::Public);
+                    let desc_label = structural_label.join(&stored_label).join(&trap_label);
                     if !matches!(descriptor, Value::Undefined) {
-                        self.set_object_runtime_property(result_id, key, descriptor)?;
+                        if let Value::Object(desc_id) = descriptor
+                            && desc_label != Label::Public
+                        {
+                            let val_key = RuntimePropertyKey::String(JsString::from("value"));
+                            if self
+                                .heap
+                                .get(desc_id.0 as usize)
+                                .is_some_and(|obj| obj.contains_own_runtime_property(&val_key))
+                            {
+                                let prev =
+                                    self.own_stored_runtime_property_label(desc_id, &val_key);
+                                let next = prev.join(&desc_label);
+                                self.set_own_runtime_property_label(desc_id, &val_key, &next)?;
+                            }
+                            self.join_object_mutation_label(desc_id, &desc_label)?;
+                        }
+                        self.set_object_runtime_property(result_id, key.clone(), descriptor)?;
+                        if desc_label != Label::Public {
+                            self.set_own_runtime_property_label(result_id, &key, &desc_label)?;
+                            self.join_object_mutation_label(result_id, &desc_label)?;
+                        }
+                    } else if trap_label != Label::Public {
+                        structural_label = structural_label.join(&trap_label);
                     }
+                }
+                if structural_label != Label::Public {
+                    self.join_object_mutation_label(result_id, &structural_label)?;
+                }
+                let restored = match prior_pending {
+                    Some(prev) => prev.join(&structural_label),
+                    None => structural_label,
+                };
+                if restored != Label::Public {
+                    self.replace_pending_hostcall_result_label(Some(restored))?;
                 }
                 Ok(Value::Object(result_id))
             }
@@ -15938,6 +16228,7 @@ impl InterpreterCore {
                     Value::Undefined
                 };
                 let weakmap_id = self.validate_weakmap_receiver(this_val)?;
+                self.publish_collection_read_label(weakmap_id)?;
                 let key = if args.count > 1 {
                     self.read_reg(args.start + 1)?
                 } else {
@@ -16007,6 +16298,7 @@ impl InterpreterCore {
                     Value::Undefined
                 };
                 let weakmap_id = self.validate_weakmap_receiver(this_val)?;
+                self.publish_collection_read_label(weakmap_id)?;
                 let key = if args.count > 1 {
                     self.read_reg(args.start + 1)?
                 } else {

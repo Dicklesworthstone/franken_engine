@@ -35,6 +35,10 @@ fn eval(source: &str) -> String {
 }
 
 fn lower_source(source: &str) -> Ir3Module {
+    lower_source_with_commonjs(source, false)
+}
+
+fn lower_source_with_commonjs(source: &str, commonjs: bool) -> Ir3Module {
     let tree = CanonicalEs2020Parser
         .parse_with_options(
             ParserSource {
@@ -45,9 +49,13 @@ fn lower_source(source: &str) -> Ir3Module {
             &ParserOptions::default(),
         )
         .expect("URL conversion source parses");
+    let mut context = LoweringContext::new("url-trace", "url-decision", "url-policy");
+    if commonjs {
+        context = context.with_authenticated_commonjs_runtime_bindings();
+    }
     lower_ir0_to_ir3(
         &Ir0Module::from_syntax_tree(tree, "url-conversion.js"),
-        &LoweringContext::new("url-trace", "url-decision", "url-policy"),
+        &context,
     )
     .expect("URL conversion source lowers")
     .ir3
@@ -69,8 +77,27 @@ fn native_result(
     config: InterpreterConfig,
     stress: Option<u64>,
 ) -> Result<Value, String> {
-    let module = lower_source(source);
-    let mut core = InterpreterCore::new(configure_native(config), "url-conversion");
+    native_result_with_commonjs(source, config, stress, false)
+}
+
+fn native_result_with_commonjs(
+    source: &str,
+    config: InterpreterConfig,
+    stress: Option<u64>,
+    commonjs: bool,
+) -> Result<Value, String> {
+    let module = lower_source_with_commonjs(source, commonjs);
+    let mut config = configure_native(config);
+    if commonjs {
+        config.commonjs_entry = true;
+        config
+            .granted_capabilities
+            .insert(RuntimeCapability::ModuleLoad);
+        config
+            .granted_capabilities
+            .insert(RuntimeCapability::Console);
+    }
+    let mut core = InterpreterCore::new(config, "url-conversion");
     core.set_gc_stress_interval(stress);
     let outcome = core.execute(&module);
     assert_eq!(
@@ -79,18 +106,35 @@ fn native_result(
         "URL accounting drift with GC={stress:?}: {source}"
     );
     outcome
-        .map(|execution| execution.value)
+        .map(|execution| {
+            if commonjs {
+                Value::str(
+                    execution
+                        .console_output
+                        .into_iter()
+                        .map(|entry| entry.message)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                )
+            } else {
+                execution.value
+            }
+        })
         .map_err(|error| format!("{error:?}"))
 }
 
 fn assert_native_output(source: &str, expected: &str) {
+    assert_native_output_with_commonjs(source, expected, false);
+}
+
+fn assert_native_output_with_commonjs(source: &str, expected: &str, commonjs: bool) {
     for config in [
         InterpreterConfig::quickjs_defaults(),
         InterpreterConfig::v8_defaults(),
     ] {
         for stress in [None, Some(1), Some(7)] {
             assert_eq!(
-                native_result(source, config.clone(), stress),
+                native_result_with_commonjs(source, config.clone(), stress, commonjs),
                 Ok(Value::str(expected)),
                 "GC={stress:?}: {source}"
             );
@@ -199,12 +243,12 @@ for (const U of [URL, require('node:url').URL]) {
             + ':' + log.join(','));
     }
 }
-out.join('\n');
+console.log(out.join('\n'));
 "#;
     let once = "new:https://host/a/p?x=1:input:get,input:string:true,base:string,base:value\n\
 parse:https://host/a/p?x=1:input:get,input:string:true,base:string,base:value\n\
 canParse:true:input:get,input:string:true,base:string,base:value";
-    assert_native_output(source, &format!("{once}\n{once}"));
+    assert_native_output_with_commonjs(source, &format!("{once}\n{once}"), true);
 }
 
 #[test]

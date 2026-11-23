@@ -64,6 +64,11 @@ impl InterpreterCore {
         if let Some(collection_label) = self.object_mutation_labels.get(&this_id) {
             label = label.join(collection_label);
         }
+        if let Value::Object(other_id) = other
+            && let Some(other_label) = self.object_mutation_labels.get(&other_id)
+        {
+            label = label.join(other_label);
+        }
         // A Set operation may call arbitrary size/has/keys/iterator hooks.
         // Keep their observations in one scope, including early boolean
         // exits and the normal IteratorClose path. A later public callback
@@ -98,7 +103,11 @@ impl InterpreterCore {
             .active_inline_callback_context_label
             .take()
             .expect("nested Set operations restore the caller observation scope");
-        if outcome.is_ok() {
+        if let Ok(result_value) = &outcome {
+            let result_object = match result_value {
+                Value::Object(id) => Some(*id),
+                _ => None,
+            };
             if let Err(error) = self
                 .clone_dominant_label_with_temporary_budget(
                     &context,
@@ -107,7 +116,14 @@ impl InterpreterCore {
                         .unwrap_or(&Label::Public),
                     0,
                 )
-                .and_then(|label| self.replace_pending_hostcall_result_label(Some(label)))
+                .and_then(|label| {
+                    if let Some(result_id) = result_object
+                        && label != Label::Public
+                    {
+                        self.join_object_mutation_label(result_id, &label)?;
+                    }
+                    self.replace_pending_hostcall_result_label(Some(label))
+                })
             {
                 outcome = Err(error);
             }

@@ -2273,7 +2273,7 @@ impl InterpreterCore {
             let property = match object.properties.baseline_symbol_property(symbol) {
                 Some(BaselineSymbolProperty::Data(value)) => InspectProperty::Data(value.clone()),
                 Some(BaselineSymbolProperty::Accessor { get, set }) => {
-                    match (get.as_ref().map(|v| Value::clone(v)), set.is_some()) {
+                    match (get.clone(), set.is_some()) {
                         (Some(getter), true) => InspectProperty::GetterSetter(Some(getter)),
                         (None, true) => InspectProperty::Setter,
                         (Some(getter), false) => InspectProperty::Getter(Some(getter)),

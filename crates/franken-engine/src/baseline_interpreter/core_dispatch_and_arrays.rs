@@ -230,12 +230,17 @@ impl InterpreterCore {
                     });
                 }
                 let mut text = self.value_to_string(&receiver);
+                let mut observed_label = Label::Public;
                 for index in 0..args.count {
                     let argument = self.builtin_arg(args, index)?.unwrap_or(Value::Undefined);
                     // An object argument's toString runs (ToString).
                     let argument = if argument.is_object_like() {
                         self.gc_nested_request = None;
-                        self.coerce_runtime_primitive(Some(module), argument, true)?
+                        let coerced = self.coerce_runtime_primitive(Some(module), argument, true)?;
+                        if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                            observed_label = observed_label.join(label);
+                        }
+                        coerced
                     } else {
                         argument
                     };
@@ -249,6 +254,9 @@ impl InterpreterCore {
                     text.push_str(&self.value_to_string(&argument));
                     self.check_string_limit(text.len())?;
                 }
+                if observed_label != Label::Public {
+                    self.join_into_pending_hostcall_result_label(Some(observed_label))?;
+                }
                 Ok(Value::str(text))
             }
             BuiltinFunctionKind::DateUtc => {
@@ -257,11 +265,18 @@ impl InterpreterCore {
                 // argument is ToNumber'd in order, an object's valueOf
                 // included; an object counted as NaN (bd-9vouw.368).
                 let mut parts = Vec::with_capacity(7);
+                let mut observed_label = Label::Public;
                 for index in 0..args.count.min(7) {
                     let value = self
                         .builtin_number_arg(module, args, index)?
                         .unwrap_or(Value::Undefined);
+                    if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                        observed_label = observed_label.join(label);
+                    }
                     parts.push(Self::coerce_to_float(&value).unwrap_or(f64::NAN));
+                }
+                if observed_label != Label::Public {
+                    self.join_into_pending_hostcall_result_label(Some(observed_label))?;
                 }
                 let part = |index: usize, fallback: f64| parts.get(index).copied().unwrap_or(fallback);
                 let mut year = part(0, f64::NAN);
@@ -292,7 +307,13 @@ impl InterpreterCore {
                 } else {
                     Value::Undefined
                 };
+                let input_label = self.pending_hostcall_result_label.clone();
                 let last_index = self.regexp_coerced_last_index(module, &receiver)?;
+                if let Some(input_label) = input_label
+                    && input_label != Label::Public
+                {
+                    self.join_into_pending_hostcall_result_label(Some(input_label))?;
+                }
                 self.regexp_prototype_exec_from(receiver, &input, last_index)
             }
             BuiltinFunctionKind::RegExpSymbolMethod => self.regexp_symbol_method_call(
@@ -323,17 +344,27 @@ impl InterpreterCore {
                     });
                 }
                 let mut parts = Vec::with_capacity(2);
+                let mut observed_label = Label::Public;
                 for key in ["source", "flags"] {
                     let value = self.get_v(
                         module,
                         &receiver,
                         &RuntimePropertyKey::String(JsString::from(key)),
                     )?;
+                    if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                        observed_label = observed_label.join(label);
+                    }
                     let primitive = self.object_to_string_primitive(Some(module), value)?;
+                    if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                        observed_label = observed_label.join(label);
+                    }
                     if matches!(primitive, Value::Symbol(_)) {
                         return Err(Self::symbol_to_string_error());
                     }
                     parts.push(self.value_to_string(&primitive));
+                }
+                if observed_label != Label::Public {
+                    self.join_into_pending_hostcall_result_label(Some(observed_label))?;
                 }
                 Ok(Value::str(format!("/{}/{}", parts[0], parts[1])))
             }
@@ -344,7 +375,14 @@ impl InterpreterCore {
                     .as_deref()
                     .unwrap_or_default()
                     .to_string();
-                self.weakmap_method(module, &method, receiver.unwrap_or(Value::Undefined), args)
+                let observation = self.begin_property_observation(receiver_register)?;
+                let outcome = self.weakmap_method(
+                    module,
+                    &method,
+                    receiver.unwrap_or(Value::Undefined),
+                    args,
+                );
+                self.finish_property_read_observation(observation, outcome)
             }
             BuiltinFunctionKind::WeakSetMethod => {
                 let method = builtin
@@ -1407,19 +1445,32 @@ impl InterpreterCore {
                     }
                     None => 0,
                 };
+                let mut observed_label = self
+                    .pending_hostcall_result_label
+                    .clone()
+                    .unwrap_or(Label::Public);
                 let mut found = -1i64;
                 for i in from..len {
                     // A hole is skipped (HasProperty is false), so
                     // `[1, , 3].indexOf(undefined)` is -1; `includes` below
                     // reads holes as undefined.
                     let Some(element) = self.array_index_get(Some(module), arr_id, i)? else {
+                        if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                            observed_label = observed_label.join(label);
+                        }
                         continue;
                     };
                     self.join_element_stored_label(arr_id, i as u64)?;
+                    if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                        observed_label = observed_label.join(label);
+                    }
                     if Self::values_equal(&element, &search) {
                         found = i64::try_from(i).unwrap_or(i64::MAX);
                         break;
                     }
+                }
+                if observed_label != Label::Public {
+                    self.join_into_pending_hostcall_result_label(Some(observed_label))?;
                 }
                 Ok(Value::Int(found))
             }
@@ -1448,16 +1499,26 @@ impl InterpreterCore {
                     }
                     None => 0,
                 };
+                let mut observed_label = self
+                    .pending_hostcall_result_label
+                    .clone()
+                    .unwrap_or(Label::Public);
                 let mut present = false;
                 for i in from..len {
                     let element = self
                         .array_index_get(Some(module), arr_id, i)?
                         .unwrap_or(Value::Undefined);
                     self.join_element_stored_label(arr_id, i as u64)?;
+                    if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                        observed_label = observed_label.join(label);
+                    }
                     if Self::values_equal(&element, &search) || Self::both_nan(&element, &search) {
                         present = true;
                         break;
                     }
+                }
+                if observed_label != Label::Public {
+                    self.join_into_pending_hostcall_result_label(Some(observed_label))?;
                 }
                 Ok(Value::Bool(present))
             }
@@ -1501,16 +1562,26 @@ impl InterpreterCore {
                 };
                 let len = self.array_like_length(arr_id)?;
                 let fill_value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+                let mut observed_label = Label::Public;
                 let start = match self.builtin_number_arg(module, args, 1)? {
                     Some(value) => Self::clamp_relative_index(Self::value_as_integer(&value), len),
                     None => 0,
                 };
+                if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                    observed_label = observed_label.join(label);
+                }
                 // An undefined end is the length (ES2020 22.1.3.6 step 7):
                 // `a.fill(v, 0, undefined)` filled nothing.
                 let end = match self.builtin_number_arg(module, args, 2)? {
                     Some(Value::Undefined) | None => len,
                     Some(value) => Self::clamp_relative_index(Self::value_as_integer(&value), len),
                 };
+                if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                    observed_label = observed_label.join(label);
+                }
+                if observed_label != Label::Public {
+                    self.join_into_pending_hostcall_result_label(Some(observed_label))?;
+                }
                 if start < end {
                     let was_dense = self.array_cache_is_dense(arr_id);
                     for i in start..end {
@@ -1869,11 +1940,15 @@ impl InterpreterCore {
                         Self::is_typed_array_prototype_builtin(builtin),
                         "Array.prototype.find",
                     )?;
+                let mut observed_label = Label::Public;
                 for index in 0..len {
                     let element = self
                         .array_index_get(Some(module), arr_id, index)?
                         .unwrap_or(Value::Undefined);
-                    let hit = self.invoke_array_callback(
+                    if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                        observed_label = observed_label.join(label);
+                    }
+                    let (hit, callback_label) = self.invoke_labeled_array_callback(
                         Some(module),
                         &callback,
                         this_arg.clone(),
@@ -1881,9 +1956,16 @@ impl InterpreterCore {
                         index,
                         arr_id,
                     )?;
+                    observed_label = observed_label.join(&callback_label);
                     if hit.is_truthy() {
+                        if observed_label != Label::Public {
+                            self.join_into_pending_hostcall_result_label(Some(observed_label))?;
+                        }
                         return Ok(element);
                     }
+                }
+                if observed_label != Label::Public {
+                    self.join_into_pending_hostcall_result_label(Some(observed_label))?;
                 }
                 Ok(Value::Undefined)
             }
@@ -1897,11 +1979,15 @@ impl InterpreterCore {
                         Self::is_typed_array_prototype_builtin(builtin),
                         "Array.prototype.findIndex",
                     )?;
+                let mut observed_label = Label::Public;
                 for index in 0..len {
                     let element = self
                         .array_index_get(Some(module), arr_id, index)?
                         .unwrap_or(Value::Undefined);
-                    let hit = self.invoke_array_callback(
+                    if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                        observed_label = observed_label.join(label);
+                    }
+                    let (hit, callback_label) = self.invoke_labeled_array_callback(
                         Some(module),
                         &callback,
                         this_arg.clone(),
@@ -1909,9 +1995,16 @@ impl InterpreterCore {
                         index,
                         arr_id,
                     )?;
+                    observed_label = observed_label.join(&callback_label);
                     if hit.is_truthy() {
+                        if observed_label != Label::Public {
+                            self.join_into_pending_hostcall_result_label(Some(observed_label))?;
+                        }
                         return Ok(Value::Int(i64::try_from(index).unwrap_or(i64::MAX)));
                     }
+                }
+                if observed_label != Label::Public {
+                    self.join_into_pending_hostcall_result_label(Some(observed_label))?;
                 }
                 Ok(Value::Int(-1))
             }
@@ -1925,11 +2018,15 @@ impl InterpreterCore {
                         Self::is_typed_array_prototype_builtin(builtin),
                         "Array.prototype.findLast",
                     )?;
+                let mut observed_label = Label::Public;
                 for index in (0..len).rev() {
                     let element = self
                         .array_index_get(Some(module), arr_id, index)?
                         .unwrap_or(Value::Undefined);
-                    let hit = self.invoke_array_callback(
+                    if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                        observed_label = observed_label.join(label);
+                    }
+                    let (hit, callback_label) = self.invoke_labeled_array_callback(
                         Some(module),
                         &callback,
                         this_arg.clone(),
@@ -1937,9 +2034,16 @@ impl InterpreterCore {
                         index,
                         arr_id,
                     )?;
+                    observed_label = observed_label.join(&callback_label);
                     if hit.is_truthy() {
+                        if observed_label != Label::Public {
+                            self.join_into_pending_hostcall_result_label(Some(observed_label))?;
+                        }
                         return Ok(element);
                     }
+                }
+                if observed_label != Label::Public {
+                    self.join_into_pending_hostcall_result_label(Some(observed_label))?;
                 }
                 Ok(Value::Undefined)
             }
@@ -1953,11 +2057,15 @@ impl InterpreterCore {
                         Self::is_typed_array_prototype_builtin(builtin),
                         "Array.prototype.findLastIndex",
                     )?;
+                let mut observed_label = Label::Public;
                 for index in (0..len).rev() {
                     let element = self
                         .array_index_get(Some(module), arr_id, index)?
                         .unwrap_or(Value::Undefined);
-                    let hit = self.invoke_array_callback(
+                    if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                        observed_label = observed_label.join(label);
+                    }
+                    let (hit, callback_label) = self.invoke_labeled_array_callback(
                         Some(module),
                         &callback,
                         this_arg.clone(),
@@ -1965,9 +2073,16 @@ impl InterpreterCore {
                         index,
                         arr_id,
                     )?;
+                    observed_label = observed_label.join(&callback_label);
                     if hit.is_truthy() {
+                        if observed_label != Label::Public {
+                            self.join_into_pending_hostcall_result_label(Some(observed_label))?;
+                        }
                         return Ok(Value::Int(i64::try_from(index).unwrap_or(i64::MAX)));
                     }
+                }
+                if observed_label != Label::Public {
+                    self.join_into_pending_hostcall_result_label(Some(observed_label))?;
                 }
                 Ok(Value::Int(-1))
             }
@@ -2112,13 +2227,20 @@ impl InterpreterCore {
                         "Array.prototype.some",
                     )?;
                 let typed_array_method = Self::is_typed_array_prototype_builtin(builtin);
+                let mut observed_label = Label::Public;
                 for index in 0..len {
                     let Some(element) =
                         self.array_loop_element(Some(module), arr_id, index, typed_array_method)?
                     else {
+                        if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                            observed_label = observed_label.join(label);
+                        }
                         continue;
                     };
-                    let result = self.invoke_array_callback(
+                    if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                        observed_label = observed_label.join(label);
+                    }
+                    let (result, callback_label) = self.invoke_labeled_array_callback(
                         Some(module),
                         &callback,
                         this_arg.clone(),
@@ -2126,9 +2248,16 @@ impl InterpreterCore {
                         index,
                         arr_id,
                     )?;
+                    observed_label = observed_label.join(&callback_label);
                     if result.is_truthy() {
+                        if observed_label != Label::Public {
+                            self.join_into_pending_hostcall_result_label(Some(observed_label))?;
+                        }
                         return Ok(Value::Bool(true));
                     }
+                }
+                if observed_label != Label::Public {
+                    self.join_into_pending_hostcall_result_label(Some(observed_label))?;
                 }
                 Ok(Value::Bool(false))
             }
@@ -2143,13 +2272,20 @@ impl InterpreterCore {
                         "Array.prototype.every",
                     )?;
                 let typed_array_method = Self::is_typed_array_prototype_builtin(builtin);
+                let mut observed_label = Label::Public;
                 for index in 0..len {
                     let Some(element) =
                         self.array_loop_element(Some(module), arr_id, index, typed_array_method)?
                     else {
+                        if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                            observed_label = observed_label.join(label);
+                        }
                         continue;
                     };
-                    let result = self.invoke_array_callback(
+                    if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                        observed_label = observed_label.join(label);
+                    }
+                    let (result, callback_label) = self.invoke_labeled_array_callback(
                         Some(module),
                         &callback,
                         this_arg.clone(),
@@ -2157,9 +2293,16 @@ impl InterpreterCore {
                         index,
                         arr_id,
                     )?;
+                    observed_label = observed_label.join(&callback_label);
                     if !result.is_truthy() {
+                        if observed_label != Label::Public {
+                            self.join_into_pending_hostcall_result_label(Some(observed_label))?;
+                        }
                         return Ok(Value::Bool(false));
                     }
+                }
+                if observed_label != Label::Public {
+                    self.join_into_pending_hostcall_result_label(Some(observed_label))?;
                 }
                 Ok(Value::Bool(true))
             }
@@ -2200,12 +2343,22 @@ impl InterpreterCore {
                     Some(callback) => Some(callback),
                 };
                 if len > 1 {
+                    let mut sort_label = self
+                        .binary_storage_label_ref(arr_id)
+                        .cloned()
+                        .unwrap_or(Label::Public)
+                        .join(&self.clone_active_execution_context_label()?);
                     let mut elements = self.element_buffer(len)?;
                     for index in 0..len {
                         elements.push(
                             self.array_index_get(Some(module), arr_id, index)?
                                 .unwrap_or(Value::Undefined),
                         );
+                        if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                            sort_label = sort_label.join(label);
+                        }
+                        let elem_key = RuntimePropertyKey::String(JsString::from(index.to_string()));
+                        sort_label = sort_label.join(&self.runtime_property_label(arr_id, &elem_key));
                     }
                     // SortCompare (ES2020 22.1.3.27.1): undefined sorts last
                     // and never reaches the comparator.
@@ -2215,8 +2368,15 @@ impl InterpreterCore {
                         .count();
                     elements.retain(|element| !matches!(element, Value::Undefined));
                     if let Some(comparator) = comparator {
-                        elements =
-                            self.merge_sort_with_comparator(module, &comparator, elements)?;
+                        elements = self.merge_sort_with_comparator(
+                            module,
+                            &comparator,
+                            elements,
+                            &sort_label,
+                        )?;
+                        if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                            sort_label = sort_label.join(label);
+                        }
                     } else {
                         let mut keyed = elements
                             .into_iter()
@@ -2229,6 +2389,15 @@ impl InterpreterCore {
                     let was_dense = self.array_cache_is_dense(arr_id);
                     for (index, element) in elements.into_iter().enumerate() {
                         self.set_object_property(arr_id, index.to_string(), element)?;
+                        if sort_label != Label::Public {
+                            let elem_key =
+                                RuntimePropertyKey::String(JsString::from(index.to_string()));
+                            self.set_own_runtime_property_label(arr_id, &elem_key, &sort_label)?;
+                        }
+                    }
+                    if sort_label != Label::Public {
+                        self.join_object_mutation_label(arr_id, &sort_label)?;
+                        self.join_into_pending_hostcall_result_label(Some(sort_label))?;
                     }
                     self.refresh_dense_length_cache(arr_id, len, was_dense);
                 }
@@ -2323,12 +2492,28 @@ impl InterpreterCore {
                                     out.to_string(),
                                     element,
                                 )?;
+                                self.copy_array_element_label(source, index, result, out)?;
                             }
                             out += 1;
                         }
                     } else {
                         let end = Self::concat_result_end(out, 1)?;
                         self.create_data_property_or_throw(result, out.to_string(), item)?;
+                        let item_label = if item_index == 0 {
+                            match receiver_register {
+                                Some(register) => self.get_register_label(register)?.clone(),
+                                None => Label::Public,
+                            }
+                        } else {
+                            self.get_register_label(args.start + item_index - 1)?
+                                .clone()
+                        };
+                        if item_label != Label::Public {
+                            let dst_key =
+                                RuntimePropertyKey::String(JsString::from(out.to_string()));
+                            self.set_own_runtime_property_label(result, &dst_key, &item_label)?;
+                            self.join_object_mutation_label(result, &item_label)?;
+                        }
                         out = end;
                     }
                 }
@@ -2350,19 +2535,29 @@ impl InterpreterCore {
                     });
                 };
                 let len = self.array_like_length(arr_id)?;
+                let mut bounds_label = Label::Public;
                 let start = match self.builtin_number_arg(module, args, 0)? {
                     Some(value) => Self::clamp_relative_index(Self::value_as_integer(&value), len),
                     None => 0,
                 };
+                if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                    bounds_label = bounds_label.join(label);
+                }
                 let end = match self.builtin_number_arg(module, args, 1)? {
                     None | Some(Value::Undefined) => len,
                     Some(value) => Self::clamp_relative_index(Self::value_as_integer(&value), len),
                 };
+                if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                    bounds_label = bounds_label.join(label);
+                }
                 let allocation =
                     self.array_species_allocation(module, arr_id, end.saturating_sub(start) as u64)?;
+                if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                    bounds_label = bounds_label.join(label);
+                }
                 let result = allocation.object;
                 if !allocation.intrinsic {
-                    return self.with_custom_array_species_result(
+                    let outcome = self.with_custom_array_species_result(
                         arr_id,
                         result,
                         args,
@@ -2377,17 +2572,40 @@ impl InterpreterCore {
                             )
                         },
                     );
+                    if bounds_label != Label::Public {
+                        self.join_into_pending_hostcall_result_label(Some(bounds_label))?;
+                    }
+                    return outcome;
                 }
                 let mut out = 0usize;
                 let mut index = start;
                 while index < end {
                     // A hole stays a hole in the result (step 10.c: only a
                     // present element is created); `length` counts it.
+                    self.clear_pending_hostcall_result_label();
                     if let Some(element) = self.array_index_get(Some(module), arr_id, index)? {
+                        let getter_label = self
+                            .pending_hostcall_result_label
+                            .clone()
+                            .unwrap_or(Label::Public);
                         self.create_data_property_or_throw(result, out.to_string(), element)?;
+                        self.copy_array_element_label_with_extra(
+                            arr_id,
+                            index,
+                            result,
+                            out as u64,
+                            &getter_label,
+                        )?;
+                    } else if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                        bounds_label = bounds_label.join(label);
                     }
                     out += 1;
                     index += 1;
+                }
+                self.clear_pending_hostcall_result_label();
+                if bounds_label != Label::Public {
+                    self.join_object_mutation_label(result, &bounds_label)?;
+                    self.join_into_pending_hostcall_result_label(Some(bounds_label))?;
                 }
                 self.set_object_property(
                     result,
@@ -2435,6 +2653,10 @@ impl InterpreterCore {
                     }
                     None => len - 1,
                 };
+                let mut observed_label = self
+                    .pending_hostcall_result_label
+                    .clone()
+                    .unwrap_or(Label::Public);
                 let mut found = -1i64;
                 let mut index = start;
                 while index >= 0 {
@@ -2443,11 +2665,17 @@ impl InterpreterCore {
                     if element.is_some() {
                         self.join_element_stored_label(arr_id, index as u64)?;
                     }
+                    if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                        observed_label = observed_label.join(label);
+                    }
                     if element.is_some_and(|element| Self::values_equal(&element, &search)) {
                         found = index;
                         break;
                     }
                     index -= 1;
+                }
+                if observed_label != Label::Public {
+                    self.join_into_pending_hostcall_result_label(Some(observed_label))?;
                 }
                 Ok(Value::Int(found))
             }
@@ -2580,10 +2808,23 @@ impl InterpreterCore {
                 let len = self.array_like_length(arr_id)?;
                 let result = self.alloc_array_with_prototype(None)?;
                 for i in 0..len {
+                    let src_index = len - 1 - i;
+                    self.clear_pending_hostcall_result_label();
                     let element = self
-                        .array_index_get(Some(module), arr_id, len - 1 - i)?
+                        .array_index_get(Some(module), arr_id, src_index)?
                         .unwrap_or(Value::Undefined);
+                    let getter_label = self
+                        .pending_hostcall_result_label
+                        .clone()
+                        .unwrap_or(Label::Public);
                     self.set_object_property(result, i.to_string(), element)?;
+                    self.copy_array_element_label_with_extra(
+                        arr_id,
+                        src_index,
+                        result,
+                        i as u64,
+                        &getter_label,
+                    )?;
                 }
                 self.set_object_property(
                     result,
@@ -2618,12 +2859,21 @@ impl InterpreterCore {
                     });
                 };
                 let len = self.array_like_length(arr_id)?;
+                let mut sort_label = self
+                    .binary_storage_label_ref(arr_id)
+                    .cloned()
+                    .unwrap_or(Label::Public);
                 let mut elements = self.element_buffer(len)?;
                 for index in 0..len {
                     elements.push(
                         self.array_index_get(Some(module), arr_id, index)?
                             .unwrap_or(Value::Undefined),
                     );
+                    if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                        sort_label = sort_label.join(label);
+                    }
+                    let elem_key = RuntimePropertyKey::String(JsString::from(index.to_string()));
+                    sort_label = sort_label.join(&self.runtime_property_label(arr_id, &elem_key));
                 }
                 if let Some(comparator) = comparator {
                     // Insertion sort: keep the comparator's re-entrant call
@@ -2636,7 +2886,11 @@ impl InterpreterCore {
                                 &comparator,
                                 &elements[j - 1],
                                 &elements[j],
+                                &sort_label,
                             )?;
+                            if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                                sort_label = sort_label.join(label);
+                            }
                             if ordering == std::cmp::Ordering::Greater {
                                 elements.swap(j - 1, j);
                                 j -= 1;
@@ -2657,6 +2911,10 @@ impl InterpreterCore {
                     "length".to_string(),
                     Value::Int(i64::try_from(len).unwrap_or(i64::MAX)),
                 )?;
+                if sort_label != Label::Public {
+                    self.join_object_mutation_label(result, &sort_label)?;
+                    self.join_into_pending_hostcall_result_label(Some(sort_label))?;
+                }
                 Ok(Value::Object(result))
             }
             BuiltinFunctionKind::ArrayWith => {
@@ -2673,6 +2931,10 @@ impl InterpreterCore {
                 let len = self.array_like_length(arr_id)?;
                 let relative =
                     Self::value_as_integer(&self.builtin_number_arg(module, args, 0)?.unwrap_or(Value::Undefined));
+                let index_label = self
+                    .pending_hostcall_result_label
+                    .clone()
+                    .unwrap_or(Label::Public);
                 let actual = if relative < 0 {
                     relative + len as i64
                 } else {
@@ -2687,15 +2949,47 @@ impl InterpreterCore {
                 }
                 let actual = actual as usize;
                 let value = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
+                let replacement_label = if args.count > 1 {
+                    self.get_register_label(args.start + 1)?.clone()
+                } else {
+                    Label::Public
+                };
                 let result = self.alloc_array_with_prototype(None)?;
                 for i in 0..len {
-                    let element = if i == actual {
-                        value.clone()
+                    if i == actual {
+                        self.set_object_property(result, i.to_string(), value.clone())?;
+                        if replacement_label != Label::Public {
+                            let dst_key =
+                                RuntimePropertyKey::String(JsString::from(i.to_string()));
+                            self.set_own_runtime_property_label(
+                                result,
+                                &dst_key,
+                                &replacement_label,
+                            )?;
+                            self.join_object_mutation_label(result, &replacement_label)?;
+                        }
                     } else {
-                        self.array_index_get(Some(module), arr_id, i)?
-                            .unwrap_or(Value::Undefined)
-                    };
-                    self.set_object_property(result, i.to_string(), element)?;
+                        self.clear_pending_hostcall_result_label();
+                        let element = self
+                            .array_index_get(Some(module), arr_id, i)?
+                            .unwrap_or(Value::Undefined);
+                        let getter_label = self
+                            .pending_hostcall_result_label
+                            .clone()
+                            .unwrap_or(Label::Public);
+                        self.set_object_property(result, i.to_string(), element)?;
+                        self.copy_array_element_label_with_extra(
+                            arr_id,
+                            i,
+                            result,
+                            i as u64,
+                            &getter_label,
+                        )?;
+                    }
+                }
+                if index_label != Label::Public {
+                    self.join_object_mutation_label(result, &index_label)?;
+                    self.join_into_pending_hostcall_result_label(Some(index_label))?;
                 }
                 self.set_object_property(
                     result,
@@ -2716,10 +3010,14 @@ impl InterpreterCore {
                     });
                 };
                 let len = self.array_like_length(arr_id)?;
+                let mut bounds_label = Label::Public;
                 let start = match self.builtin_number_arg(module, args, 0)? {
                     Some(value) => Self::clamp_relative_index(Self::value_as_integer(&value), len),
                     None => 0,
                 };
+                if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                    bounds_label = bounds_label.join(label);
+                }
                 // Steps 8-10: no start skips nothing (`a.toSpliced()` is a
                 // copy; it returned []), a start alone skips to the end.
                 let delete_count = if args.count == 0 {
@@ -2737,30 +3035,73 @@ impl InterpreterCore {
                         }
                     }
                 };
+                if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                    bounds_label = bounds_label.join(label);
+                }
                 let mut items = Vec::new();
+                let mut item_labels = Vec::new();
                 let mut k = 2u32;
                 while k < args.count {
                     items.push(self.builtin_arg(args, k)?.unwrap_or(Value::Undefined));
+                    item_labels.push(self.get_register_label(args.start + k)?.clone());
                     k += 1;
                 }
+                let binary_label = self
+                    .binary_storage_label_ref(arr_id)
+                    .cloned()
+                    .unwrap_or(Label::Public);
                 // Steps 15-18: the skipped elements are never read (an accessor
                 // there must not run).
                 let mut elements: Vec<Value> =
                     self.element_buffer(len - delete_count + items.len())?;
+                let mut non_public_labels: Vec<(usize, Label)> = Vec::new();
                 for i in (0..start).chain(start + delete_count..len) {
                     if i == start + delete_count {
+                        let base = elements.len();
                         elements.append(&mut items);
+                        for (offset, label) in item_labels.drain(..).enumerate() {
+                            if label != Label::Public {
+                                non_public_labels.push((base + offset, label));
+                            }
+                        }
                     }
+                    self.clear_pending_hostcall_result_label();
+                    let dst_index = elements.len();
                     elements.push(
                         self.array_index_get(Some(module), arr_id, i)?
                             .unwrap_or(Value::Undefined),
                     );
+                    let src_key = RuntimePropertyKey::String(JsString::from(i.to_string()));
+                    let mut elem_label = self
+                        .runtime_property_label(arr_id, &src_key)
+                        .join(&binary_label);
+                    if let Some(getter_label) = self.pending_hostcall_result_label.as_ref() {
+                        elem_label = elem_label.join(getter_label);
+                    }
+                    if elem_label != Label::Public {
+                        non_public_labels.push((dst_index, elem_label));
+                    }
                 }
+                let base = elements.len();
                 elements.append(&mut items);
+                for (offset, label) in item_labels.drain(..).enumerate() {
+                    if label != Label::Public {
+                        non_public_labels.push((base + offset, label));
+                    }
+                }
                 let new_len = elements.len();
                 let result = self.alloc_array_with_prototype(None)?;
                 for (i, element) in elements.into_iter().enumerate() {
                     self.set_object_property(result, i.to_string(), element)?;
+                }
+                for (i, elem_label) in non_public_labels {
+                    let dst_key = RuntimePropertyKey::String(JsString::from(i.to_string()));
+                    self.set_own_runtime_property_label(result, &dst_key, &elem_label)?;
+                    self.join_object_mutation_label(result, &elem_label)?;
+                }
+                if bounds_label != Label::Public {
+                    self.join_object_mutation_label(result, &bounds_label)?;
+                    self.join_into_pending_hostcall_result_label(Some(bounds_label))?;
                 }
                 self.set_object_property(
                     result,
@@ -2769,26 +3110,32 @@ impl InterpreterCore {
                 )?;
                 Ok(Value::Object(result))
             }
-            // Map/Set receiver-aware methods (bd-juodx). The receiver is the
-            // collection object; `.size` is a plain data property handled by the
-            // normal property walk, so it is not a method here.
+            // Map/Set receiver-aware methods (bd-juodx). Mutating operations
+            // taint `object_mutation_labels[collection_id]` and reading
+            // operations publish that provenance into
+            // `pending_hostcall_result_label` so `.get/.has/.delete/.size`
+            // cannot declassify Secret entries stored in a Public collection.
             BuiltinFunctionKind::MapSet => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
                 let map_id = self.collection_receiver(&receiver, "Map", "set")?;
                 let key = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
                 let value = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
+                self.record_collection_mutation_label(map_id, receiver_register, args)?;
+                self.publish_collection_read_label(map_id)?;
                 self.map_collection_set(map_id, key, value)
             }
             BuiltinFunctionKind::MapGet => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
                 let map_id = self.collection_receiver(&receiver, "Map", "get")?;
                 let key = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+                self.publish_collection_read_label(map_id)?;
                 Ok(self.collection_get(map_id, "Map", &key))
             }
             BuiltinFunctionKind::MapHas => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
                 let map_id = self.collection_receiver(&receiver, "Map", "has")?;
                 let key = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+                self.publish_collection_read_label(map_id)?;
                 Ok(Value::Bool(self.collection_has(
                     map_id,
                     "Map",
@@ -2799,6 +3146,8 @@ impl InterpreterCore {
                 let receiver = receiver.unwrap_or(Value::Undefined);
                 let map_id = self.collection_receiver(&receiver, "Map", "delete")?;
                 let key = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+                self.record_collection_mutation_label(map_id, receiver_register, args)?;
+                self.publish_collection_read_label(map_id)?;
                 Ok(Value::Bool(self.collection_delete(
                     map_id,
                     "Map",
@@ -2809,12 +3158,15 @@ impl InterpreterCore {
                 let receiver = receiver.unwrap_or(Value::Undefined);
                 let set_id = self.collection_receiver(&receiver, "Set", "add")?;
                 let value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+                self.record_collection_mutation_label(set_id, receiver_register, args)?;
+                self.publish_collection_read_label(set_id)?;
                 self.set_collection_add(set_id, value)
             }
             BuiltinFunctionKind::SetHas => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
                 let set_id = self.collection_receiver(&receiver, "Set", "has")?;
                 let value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+                self.publish_collection_read_label(set_id)?;
                 Ok(Value::Bool(
                     self.collection_has(set_id, "Set", &value),
                 ))
@@ -2823,6 +3175,8 @@ impl InterpreterCore {
                 let receiver = receiver.unwrap_or(Value::Undefined);
                 let set_id = self.collection_receiver(&receiver, "Set", "delete")?;
                 let value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+                self.record_collection_mutation_label(set_id, receiver_register, args)?;
+                self.publish_collection_read_label(set_id)?;
                 Ok(Value::Bool(self.collection_delete(
                     set_id, "Set", &value,
                 )?))
@@ -2830,11 +3184,13 @@ impl InterpreterCore {
             BuiltinFunctionKind::MapClear => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
                 let map_id = self.collection_receiver(&receiver, "Map", "clear")?;
+                self.record_collection_mutation_label(map_id, receiver_register, args)?;
                 self.collection_clear(map_id, "Map")
             }
             BuiltinFunctionKind::SetClear => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
                 let set_id = self.collection_receiver(&receiver, "Set", "clear")?;
+                self.record_collection_mutation_label(set_id, receiver_register, args)?;
                 self.collection_clear(set_id, "Set")
             }
             BuiltinFunctionKind::PromiseThenFinally | BuiltinFunctionKind::PromiseCatchFinally => {
@@ -4197,9 +4553,12 @@ impl InterpreterCore {
                     self.data_view_get_integer(module, receiver, args, kind)
                 }
             }
-            BuiltinFunctionKind::TypedArraySet => {
-                self.typed_array_set(module, receiver.unwrap_or(Value::Undefined), args)
-            }
+            BuiltinFunctionKind::TypedArraySet => self.typed_array_set(
+                module,
+                receiver.unwrap_or(Value::Undefined),
+                receiver_register,
+                args,
+            ),
             BuiltinFunctionKind::TypedArraySubarray => {
                 self.typed_array_subarray(module, receiver.unwrap_or(Value::Undefined), args)
             }
@@ -18081,6 +18440,82 @@ impl InterpreterCore {
                 profiler.record_instruction_time(instr_ref, profile_start.elapsed());
             }
         }
+    }
+
+    /// Record input, receiver-selection, and execution-context provenance on a
+    /// mutated Map/Set collection so subsequent `.get/.has/.delete/.size` and
+    /// iteration reads cannot declassify Secret entries.
+    pub(super) fn record_collection_mutation_label(
+        &mut self,
+        collection_id: ObjectId,
+        receiver_register: Option<u32>,
+        args: RegRange,
+    ) -> Result<(), InterpreterError> {
+        let mut label = self.join_arg_range_label(args)?;
+        if let Some(register) = receiver_register {
+            label = self.join_owned_label_with_temporary_budget(
+                label,
+                self.get_register_label(register)?,
+            )?;
+        }
+        if label != Label::Public {
+            self.join_object_mutation_label(collection_id, &label)?;
+        }
+        Ok(())
+    }
+
+    /// Publish a Map/Set collection's recorded mutation provenance into the
+    /// pending hostcall result label for read/delete/chaining methods.
+    pub(super) fn publish_collection_read_label(
+        &mut self,
+        collection_id: ObjectId,
+    ) -> Result<(), InterpreterError> {
+        if let Some(label) = self.object_mutation_labels.get(&collection_id).cloned()
+            && label != Label::Public
+        {
+            self.join_into_pending_hostcall_result_label(Some(label))?;
+        }
+        Ok(())
+    }
+
+    /// Copy the per-element provenance of `source[src_index]` (including any
+    /// backing binary storage label for typed-array receivers) onto
+    /// `target[dst_index]` without over-tainting sibling Public elements.
+    pub(super) fn copy_array_element_label(
+        &mut self,
+        source: ObjectId,
+        src_index: usize,
+        target: ObjectId,
+        dst_index: u64,
+    ) -> Result<(), InterpreterError> {
+        self.copy_array_element_label_with_extra(
+            source,
+            src_index,
+            target,
+            dst_index,
+            &Label::Public,
+        )
+    }
+
+    pub(super) fn copy_array_element_label_with_extra(
+        &mut self,
+        source: ObjectId,
+        src_index: usize,
+        target: ObjectId,
+        dst_index: u64,
+        extra: &Label,
+    ) -> Result<(), InterpreterError> {
+        let src_key = RuntimePropertyKey::String(JsString::from(src_index.to_string()));
+        let mut label = self.runtime_property_label(source, &src_key).join(extra);
+        if let Some(storage) = self.binary_storage_label_ref(source) {
+            label = label.join(storage);
+        }
+        if label != Label::Public {
+            let dst_key = RuntimePropertyKey::String(JsString::from(dst_index.to_string()));
+            self.set_own_runtime_property_label(target, &dst_key, &label)?;
+            self.join_object_mutation_label(target, &label)?;
+        }
+        Ok(())
     }
 }
 

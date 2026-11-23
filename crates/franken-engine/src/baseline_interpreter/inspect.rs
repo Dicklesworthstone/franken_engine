@@ -188,6 +188,61 @@ enum InspectSort {
     Custom(Value),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InspectGetters {
+    None,
+    All,
+    GetOnly,
+    SetOnly,
+}
+
+#[derive(Clone, Default)]
+struct InspectColorStyles {
+    special: Option<(i64, i64)>,
+    number: Option<(i64, i64)>,
+    bigint: Option<(i64, i64)>,
+    boolean: Option<(i64, i64)>,
+    undefined: Option<(i64, i64)>,
+    null: Option<(i64, i64)>,
+    string: Option<(i64, i64)>,
+    symbol: Option<(i64, i64)>,
+    date: Option<(i64, i64)>,
+    regexp: Option<(i64, i64)>,
+}
+
+impl InspectColorStyles {
+    fn defaults() -> Self {
+        Self {
+            special: Some((36, 39)),
+            number: Some((33, 39)),
+            bigint: Some((33, 39)),
+            boolean: Some((33, 39)),
+            undefined: Some((90, 39)),
+            null: Some((1, 22)),
+            string: Some((32, 39)),
+            symbol: Some((32, 39)),
+            date: Some((35, 39)),
+            regexp: Some((31, 39)),
+        }
+    }
+
+    fn codes(&self, kind: &str) -> Option<(i64, i64)> {
+        match kind {
+            "special" => self.special,
+            "number" => self.number,
+            "bigint" => self.bigint,
+            "boolean" => self.boolean,
+            "undefined" => self.undefined,
+            "null" => self.null,
+            "string" => self.string,
+            "symbol" => self.symbol,
+            "date" => self.date,
+            "regexp" => self.regexp,
+            _ => None,
+        }
+    }
+}
+
 struct InspectState<'m> {
     module: Option<&'m Ir3Module>,
     depth: i64,
@@ -208,6 +263,10 @@ struct InspectState<'m> {
     show_proxy: bool,
     /// `numericSeparator`: insert `_` separators into numbers and BigInts.
     numeric_separator: bool,
+    /// `getters`: whether to invoke own accessor getters (`false`, `true`, `'get'`, `'set'`).
+    getters: InspectGetters,
+    /// `colors`: ANSI SGR color styles loaded from `util.inspect.styles`/`colors`.
+    color_styles: Option<InspectColorStyles>,
     seen: Vec<InspectIdentity>,
     /// Targets of `[Circular *n]` references; reference `n` is index `n - 1`.
     circular: Vec<InspectIdentity>,
@@ -241,6 +300,8 @@ impl<'m> InspectState<'m> {
             show_hidden: false,
             show_proxy: false,
             numeric_separator: false,
+            getters: InspectGetters::None,
+            color_styles: None,
             seen: Vec::new(),
             circular: Vec::new(),
             indentation: 0,
@@ -248,6 +309,16 @@ impl<'m> InspectState<'m> {
             level_budget: BTreeMap::new(),
             custom: None,
             custom_depth: 0,
+        }
+    }
+
+    fn stylize(&self, kind: &str, text: String) -> String {
+        if let Some(styles) = &self.color_styles
+            && let Some((open, close)) = styles.codes(kind)
+        {
+            format!("\u{001b}[{open}m{text}\u{001b}[{close}m")
+        } else {
+            text
         }
     }
 
@@ -281,20 +352,49 @@ impl InspectKey {
 /// A heap object's own property, as far as rendering is concerned.
 enum InspectProperty {
     Data(Value),
-    Getter,
+    Getter(Option<Value>),
     Setter,
-    GetterSetter,
+    GetterSetter(Option<Value>),
 }
 
-/// JavaScript `.length` of rendered text (UTF-16 code units).
+/// JavaScript `.length` of visible rendered text (UTF-16 code units, ignoring
+/// ANSI CSI SGR escape sequences `\x1b[...m`).
 fn js_length(text: &str) -> usize {
-    text.chars().map(char::len_utf16).sum()
+    let mut len = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{001b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for esc in chars.by_ref() {
+                if esc == 'm' {
+                    break;
+                }
+            }
+            continue;
+        }
+        len += ch.len_utf16();
+    }
+    len
 }
 
 /// Display width used for column alignment (Node's `getStringWidth`,
-/// without its East Asian wide-character table).
+/// ignoring ANSI CSI SGR escape sequences, without its East Asian table).
 fn display_width(text: &str) -> usize {
-    text.chars().count()
+    let mut width = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{001b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for esc in chars.by_ref() {
+                if esc == 'm' {
+                    break;
+                }
+            }
+            continue;
+        }
+        width += 1;
+    }
+    width
 }
 
 /// Node's internal/cli_table (bd-9vouw.158): a box table of `head` over
@@ -909,6 +1009,25 @@ impl InterpreterCore {
         if !matches!(numeric_separator, Value::Undefined) {
             state.numeric_separator = numeric_separator.is_truthy();
         }
+        match read_option(self, "getters")? {
+            Value::Bool(true) => state.getters = InspectGetters::All,
+            Value::Bool(false) | Value::Undefined | Value::Null => {
+                state.getters = InspectGetters::None;
+            }
+            Value::Str(s) if s.as_str() == Some("get") => state.getters = InspectGetters::GetOnly,
+            Value::Str(s) if s.as_str() == Some("set") => state.getters = InspectGetters::SetOnly,
+            other => {
+                state.getters = if other.is_truthy() {
+                    InspectGetters::All
+                } else {
+                    InspectGetters::None
+                };
+            }
+        }
+        let colors_enabled = read_option(self, "colors")?;
+        if !matches!(colors_enabled, Value::Undefined) && colors_enabled.is_truthy() {
+            state.color_styles = Some(self.read_inspect_color_styles(module, &inspect)?);
+        }
         if inspect.is_callable() && module.is_some() {
             let enabled = read_option(self, "customInspect")?;
             if enabled.is_truthy() {
@@ -923,6 +1042,82 @@ impl InterpreterCore {
             }
         }
         Ok(())
+    }
+
+    fn read_inspect_color_styles(
+        &mut self,
+        module: Option<&Ir3Module>,
+        inspect: &Value,
+    ) -> Result<InspectColorStyles, InterpreterError> {
+        let Some(module) = module else {
+            return Ok(InspectColorStyles::defaults());
+        };
+        if !inspect.is_object_like() {
+            return Ok(InspectColorStyles::defaults());
+        }
+        let styles_val = self.get_v(
+            module,
+            inspect,
+            &RuntimePropertyKey::String(JsString::from("styles")),
+        )?;
+        self.observe_scoped_callback_result()?;
+        let colors_val = self.get_v(
+            module,
+            inspect,
+            &RuntimePropertyKey::String(JsString::from("colors")),
+        )?;
+        self.observe_scoped_callback_result()?;
+        if !styles_val.is_object_like() || !colors_val.is_object_like() {
+            return Ok(InspectColorStyles::defaults());
+        }
+        let mut read_pair = |kind: &str| -> Result<Option<(i64, i64)>, InterpreterError> {
+            let style_name = self.get_v(
+                module,
+                &styles_val,
+                &RuntimePropertyKey::String(JsString::from(kind)),
+            )?;
+            self.observe_scoped_callback_result()?;
+            let Value::Str(style_name) = style_name else {
+                return Ok(None);
+            };
+            let codes = self.get_v(module, &colors_val, &RuntimePropertyKey::String(style_name))?;
+            self.observe_scoped_callback_result()?;
+            if !codes.is_object_like() {
+                return Ok(None);
+            }
+            let open = self.get_v(
+                module,
+                &codes,
+                &RuntimePropertyKey::String(JsString::from("0")),
+            )?;
+            let close = self.get_v(
+                module,
+                &codes,
+                &RuntimePropertyKey::String(JsString::from("1")),
+            )?;
+            self.observe_scoped_callback_result()?;
+            let to_i64 = |v: Value| match v {
+                Value::Int(n) => Some(n),
+                Value::Float(f) if f.inner().is_finite() => Some(f.inner() as i64),
+                _ => None,
+            };
+            Ok(match (to_i64(open), to_i64(close)) {
+                (Some(open), Some(close)) => Some((open, close)),
+                _ => None,
+            })
+        };
+        Ok(InspectColorStyles {
+            special: read_pair("special")?,
+            number: read_pair("number")?,
+            bigint: read_pair("bigint")?,
+            boolean: read_pair("boolean")?,
+            undefined: read_pair("undefined")?,
+            null: read_pair("null")?,
+            string: read_pair("string")?,
+            symbol: read_pair("symbol")?,
+            date: read_pair("date")?,
+            regexp: read_pair("regexp")?,
+        })
     }
 
     /// `util.inspect(value)` at the given depth.
@@ -1505,47 +1700,58 @@ impl InterpreterCore {
             self.json_charge_work()?;
         }
         match value {
-            Value::Undefined => Ok("undefined".to_string()),
-            Value::Null => Ok("null".to_string()),
-            Value::Bool(value) => Ok(value.to_string()),
+            Value::Undefined => Ok(state.stylize("undefined", "undefined".to_string())),
+            Value::Null => Ok(state.stylize("null", "null".to_string())),
+            Value::Bool(value) => Ok(state.stylize("boolean", value.to_string())),
             Value::Int(number) => {
                 let text = number.to_string();
-                Ok(if state.numeric_separator {
+                let text = if state.numeric_separator {
                     add_numeric_separator(&text)
                 } else {
                     text
-                })
+                };
+                Ok(state.stylize("number", text))
             }
             Value::Float(number) => {
                 let text = inspect_number(number.inner());
-                Ok(if state.numeric_separator {
+                let text = if state.numeric_separator {
                     add_numeric_separator(&text)
                 } else {
                     text
-                })
+                };
+                Ok(state.stylize("number", text))
             }
             Value::BigInt(digits) => {
                 let text = format!("{digits}n");
-                Ok(if state.numeric_separator {
+                let text = if state.numeric_separator {
                     add_numeric_separator(&text)
                 } else {
                     text
-                })
+                };
+                Ok(state.stylize("bigint", text))
             }
-            Value::Symbol(symbol) => Ok(self.symbol_display_string(*symbol)),
+            Value::Symbol(symbol) => {
+                Ok(state.stylize("symbol", self.symbol_display_string(*symbol)))
+            }
             Value::Str(text) => Ok(Self::inspect_string(state, text)),
-            Value::Accessor { get, set } => Ok(match (get.is_some(), set.is_some()) {
-                (true, true) => "[Getter/Setter]",
-                (true, false) => "[Getter]",
-                (false, true) => "[Setter]",
-                (false, false) => "undefined",
-            }
-            .to_string()),
+            Value::Accessor { get, set } => Ok(state.stylize(
+                "special",
+                match (get.is_some(), set.is_some()) {
+                    (true, true) => "[Getter/Setter]",
+                    (true, false) => "[Getter]",
+                    (false, true) => "[Setter]",
+                    (false, false) => "undefined",
+                }
+                .to_string(),
+            )),
             Value::Promise(handle) => self.inspect_promise(state, *handle, recurse_times),
             Value::Generator(_) => Ok("Object [Generator] {}".to_string()),
             Value::AsyncGeneratorObject(_) => Ok("Object [AsyncGenerator] {}".to_string()),
             Value::Iterator(_) => Ok("Object [Array Iterator] {}".to_string()),
-            Value::AsyncFunctionObject(_) => Ok("Promise { <pending> }".to_string()),
+            Value::AsyncFunctionObject(_) => Ok(format!(
+                "Promise {{ {} }}",
+                state.stylize("special", "<pending>".to_string())
+            )),
             Value::Object(id) => self.inspect_object(state, *id, recurse_times),
             Value::Function(_)
             | Value::Closure(_)
@@ -1575,19 +1781,19 @@ impl InterpreterCore {
             let mut start = 0;
             for (index, unit) in units.iter().enumerate() {
                 if *unit == 0x0a {
-                    lines.push(inspect_quote(&units[start..=index]));
+                    lines.push(state.stylize("string", inspect_quote(&units[start..=index])));
                     start = index + 1;
                 }
             }
             if start < units.len() {
-                lines.push(inspect_quote(&units[start..]));
+                lines.push(state.stylize("string", inspect_quote(&units[start..])));
             }
             if lines.len() > 1 {
                 let separator = format!(" +\n{}", " ".repeat(state.indentation + 2));
                 return lines.join(&separator) + &trailer;
             }
         }
-        inspect_quote(&units) + &trailer
+        state.stylize("string", inspect_quote(&units)) + &trailer
     }
 
     fn inspect_promise(
@@ -1851,11 +2057,11 @@ impl InterpreterCore {
                     base.push_str(&parent_name);
                 }
             }
-            format!("[{base}]")
+            state.stylize("special", format!("[{base}]"))
         } else if name.is_empty() {
-            format!("[{kind} (anonymous)]")
+            state.stylize("special", format!("[{kind} (anonymous)]"))
         } else {
-            format!("[{kind}: {name}]")
+            state.stylize("special", format!("[{kind}: {name}]"))
         };
         let identity = match value {
             Value::Function(index) => InspectIdentity::Function(*index),
@@ -1884,22 +2090,32 @@ impl InterpreterCore {
         }
         if state.seen.contains(&identity) {
             let index = state.circular_index(identity);
-            return Ok(format!("[Circular *{index}]"));
+            return Ok(state.stylize("special", format!("[Circular *{index}]")));
         }
         if recurse_times > state.depth {
-            return Ok("[Function]".to_string());
+            return Ok(state.stylize("special", "[Function]".to_string()));
         }
         let recurse_times = recurse_times + 1;
         state.seen.push(identity);
         state.current_depth = recurse_times;
         let mut output = Vec::with_capacity(properties.len());
         for (key, property, enumerable) in properties {
-            output.push(self.inspect_property(state, &key, property, enumerable, recurse_times)?);
+            output.push(self.inspect_property(
+                state,
+                value.clone(),
+                &key,
+                property,
+                enumerable,
+                recurse_times,
+            )?);
         }
         self.sort_inspect_entries(state, &mut output)?;
         state.seen.pop();
         let base = match state.circular.iter().position(|seen| *seen == identity) {
-            Some(index) => format!("<ref *{}> {base}", index + 1),
+            Some(index) => format!(
+                "{} {base}",
+                state.stylize("special", format!("<ref *{}>", index + 1))
+            ),
             None => base,
         };
         Ok(Self::reduce_to_single_string(
@@ -2057,10 +2273,11 @@ impl InterpreterCore {
             let property = match object.properties.baseline_symbol_property(symbol) {
                 Some(BaselineSymbolProperty::Data(value)) => InspectProperty::Data(value.clone()),
                 Some(BaselineSymbolProperty::Accessor { get, set }) => {
-                    match (get.is_some(), set.is_some()) {
-                        (true, true) => InspectProperty::GetterSetter,
-                        (false, true) => InspectProperty::Setter,
-                        _ => InspectProperty::Getter,
+                    match (get.as_ref().map(|v| Value::clone(v)), set.is_some()) {
+                        (Some(getter), true) => InspectProperty::GetterSetter(Some(getter)),
+                        (None, true) => InspectProperty::Setter,
+                        (Some(getter), false) => InspectProperty::Getter(Some(getter)),
+                        (None, false) => InspectProperty::Getter(None),
                     }
                 }
                 None => continue,
@@ -2116,11 +2333,14 @@ impl InterpreterCore {
                     return None;
                 }
                 let property = match object.properties.get_exact(&key)? {
-                    Value::Accessor { get, set } => match (get.is_some(), set.is_some()) {
-                        (true, true) => InspectProperty::GetterSetter,
-                        (false, true) => InspectProperty::Setter,
-                        _ => InspectProperty::Getter,
-                    },
+                    Value::Accessor { get, set } => {
+                        match (get.as_ref().map(|v| Value::clone(v)), set.is_some()) {
+                            (Some(getter), true) => InspectProperty::GetterSetter(Some(getter)),
+                            (None, true) => InspectProperty::Setter,
+                            (Some(getter), false) => InspectProperty::Getter(Some(getter)),
+                            (None, false) => InspectProperty::Getter(None),
+                        }
+                    }
                     value => InspectProperty::Data(value.clone()),
                 };
                 Some((key, property, enumerable))
@@ -2261,7 +2481,7 @@ impl InterpreterCore {
         let identity = InspectIdentity::Object(id.0);
         if state.seen.contains(&identity) {
             let index = state.circular_index(identity);
-            return Ok(format!("[Circular *{index}]"));
+            return Ok(state.stylize("special", format!("[Circular *{index}]")));
         }
         let Some(object) = self.heap.get(id.0 as usize) else {
             return Ok("[Object]".to_string());
@@ -2364,11 +2584,14 @@ impl InterpreterCore {
             );
             body = Body::Weak;
         } else if let Some(time) = self.inspect_date_time(id) {
-            let text = if time.is_finite() {
-                Self::inspect_iso_date(time)
-            } else {
-                "Invalid Date".to_string()
-            };
+            let text = state.stylize(
+                "date",
+                if time.is_finite() {
+                    Self::inspect_iso_date(time)
+                } else {
+                    "Invalid Date".to_string()
+                },
+            );
             if properties.is_empty() {
                 return Ok(text);
             }
@@ -2398,7 +2621,7 @@ impl InterpreterCore {
             braces = ("{".to_string(), "}");
             body = Body::Plain;
         } else if internal.as_deref() == Some("RegExp") {
-            let text = self.inspect_regexp_source(id);
+            let text = state.stylize("regexp", self.inspect_regexp_source(id));
             if properties.is_empty() || recurse_times > state.depth {
                 return Ok(text);
             }
@@ -2433,7 +2656,7 @@ impl InterpreterCore {
                 (Some(name), _) => name.to_string(),
                 (None, _) => "Object: null prototype".to_string(),
             };
-            return Ok(format!("[{name}]"));
+            return Ok(state.stylize("special", format!("[{name}]")));
         }
         let recurse_times = recurse_times + 1;
         state.seen.push(identity);
@@ -2582,13 +2805,20 @@ impl InterpreterCore {
         }
         let property_start = entries.len();
         for (key, property, enumerable) in properties {
-            let entry = self.inspect_property(state, &key, property, enumerable, recurse_times)?;
+            let entry = self.inspect_property(
+                state,
+                Value::Object(id),
+                &key,
+                property,
+                enumerable,
+                recurse_times,
+            )?;
             entries.push(entry);
         }
         self.sort_inspect_entries(state, &mut entries[property_start..])?;
         state.seen.pop();
         if let Some(index) = state.circular.iter().position(|seen| *seen == identity) {
-            let reference = format!("<ref *{}>", index + 1);
+            let reference = state.stylize("special", format!("<ref *{}>", index + 1));
             base = if base.is_empty() {
                 reference
             } else {
@@ -2615,6 +2845,7 @@ impl InterpreterCore {
     fn inspect_property(
         &mut self,
         state: &mut InspectState<'_>,
+        receiver: Value,
         key: &InspectKey,
         property: InspectProperty,
         enumerable: bool,
@@ -2627,9 +2858,33 @@ impl InterpreterCore {
                 state.indentation -= 2;
                 rendered?
             }
-            InspectProperty::Getter => "[Getter]".to_string(),
-            InspectProperty::Setter => "[Setter]".to_string(),
-            InspectProperty::GetterSetter => "[Getter/Setter]".to_string(),
+            InspectProperty::Getter(getter) => {
+                if matches!(state.getters, InspectGetters::All | InspectGetters::GetOnly)
+                    && let Some(getter) = getter
+                    && state.module.is_some()
+                {
+                    self.inspect_getter_value(state, receiver, getter, "Getter", recurse_times)?
+                } else {
+                    state.stylize("special", "[Getter]".to_string())
+                }
+            }
+            InspectProperty::Setter => state.stylize("special", "[Setter]".to_string()),
+            InspectProperty::GetterSetter(getter) => {
+                if matches!(state.getters, InspectGetters::All | InspectGetters::SetOnly)
+                    && let Some(getter) = getter
+                    && state.module.is_some()
+                {
+                    self.inspect_getter_value(
+                        state,
+                        receiver,
+                        getter,
+                        "Getter/Setter",
+                        recurse_times,
+                    )?
+                } else {
+                    state.stylize("special", "[Getter/Setter]".to_string())
+                }
+            }
         };
         let name = match key {
             InspectKey::Symbol(name) => name.clone(),
@@ -2645,6 +2900,103 @@ impl InterpreterCore {
             }
         };
         Ok(format!("{name}: {rendered}"))
+    }
+
+    fn inspect_getter_value(
+        &mut self,
+        state: &mut InspectState<'_>,
+        receiver: Value,
+        getter: Value,
+        label_name: &str,
+        recurse_times: i64,
+    ) -> Result<String, InterpreterError> {
+        let Some(module) = state.module else {
+            return Ok(state.stylize("special", format!("[{label_name}]")));
+        };
+        let max = self.config.max_call_depth.min(MAX_NATIVE_RUN_LOOP_DEPTH);
+        if state.custom_depth >= max {
+            return Err(InterpreterError::StackOverflow {
+                depth: state.custom_depth.saturating_add(1),
+                max,
+            });
+        }
+        self.json_charge_work()?;
+        let context = self.json_parse_context_label()?;
+        state.custom_depth += 1;
+        let call_outcome = self.invoke_inline_method_call_with_argument_label(
+            Some(module),
+            getter,
+            receiver,
+            Vec::new(),
+            Some(context),
+        );
+        match call_outcome {
+            Ok((val, label)) => {
+                if let Err(err) = self
+                    .json_observe_label(label)
+                    .and_then(|()| self.console_observe_reachable_value(&val))
+                {
+                    state.custom_depth -= 1;
+                    return Err(err);
+                }
+                let is_obj = val.is_object_like();
+                state.indentation += 2;
+                let rendered = self.inspect_value(state, &val, recurse_times);
+                state.indentation -= 2;
+                state.custom_depth -= 1;
+                let rendered = rendered?;
+                if is_obj {
+                    Ok(format!(
+                        "{} {rendered}",
+                        state.stylize("special", format!("[{label_name}]"))
+                    ))
+                } else if state.color_styles.is_some() {
+                    Ok(format!(
+                        "{}{rendered}{}",
+                        state.stylize("special", format!("[{label_name}: ")),
+                        state.stylize("special", "]".to_string())
+                    ))
+                } else {
+                    Ok(format!("[{label_name}: {rendered}]"))
+                }
+            }
+            Err(InterpreterError::UncaughtException { value: err_text }) => {
+                let (err_val, exc_label) = match self.take_pending_exception_slot() {
+                    Some((val, label)) => (val, label),
+                    None => {
+                        let old_bytes = Self::estimate_label_bytes(&self.pending_exception_label);
+                        let label =
+                            std::mem::replace(&mut self.pending_exception_label, Label::Public);
+                        let new_bytes = Self::estimate_label_bytes(&self.pending_exception_label);
+                        let _ = self.apply_memory_component_delta(old_bytes, new_bytes);
+                        (Value::str(err_text), label)
+                    }
+                };
+                if let Err(err) = self
+                    .json_observe_label(exc_label)
+                    .and_then(|()| self.console_observe_reachable_value(&err_val))
+                {
+                    state.custom_depth -= 1;
+                    return Err(err);
+                }
+                state.indentation += 2;
+                let rendered = self.inspect_value(state, &err_val, recurse_times);
+                state.indentation -= 2;
+                state.custom_depth -= 1;
+                let rendered = rendered?;
+                Ok(format!("[{label_name}: <Inspection threw ({rendered})>]"))
+            }
+            Err(error) if Self::js_catchable_error_name(&error).is_some() => {
+                state.custom_depth -= 1;
+                self.observe_scoped_callback_result()?;
+                let name = Self::js_catchable_error_name(&error).unwrap_or("Error");
+                Ok(format!("[{label_name}: <Inspection threw ({name})>]"))
+            }
+            Err(fatal) => {
+                state.custom_depth -= 1;
+                Err(fatal)
+            }
+        }
     }
 
     fn inspect_regexp_source(&self, id: ObjectId) -> String {

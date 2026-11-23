@@ -25,11 +25,12 @@
 //!
 //! Explicit util.inspect and util.formatWithOptions calls honor custom hooks,
 //! depth, sorted (boolean or comparator), maxArrayLength, maxStringLength,
-//! breakLength, compact, showHidden, showProxy, and numericSeparator. Console
-//! and plain util.format do not invoke custom hooks. ANSI colors for ordinary
-//! rendering are not yet applied (custom hooks receive `options.stylize`);
-//! deprecate prints no DeprecationWarning (Node writes it to stderr); `import
-//! ... from 'util'` is not covered here.
+//! breakLength, compact, showHidden, showProxy, numericSeparator, colors
+//! (including live `util.inspect.styles` / `util.inspect.colors` overrides),
+//! and getters (`true` / `'get'` / `'set'`, with IFC propagation). Console and
+//! plain util.format do not invoke custom hooks or getters. `deprecate` prints
+//! no DeprecationWarning (Node writes it to stderr); `import ... from 'util'`
+//! is not covered here.
 
 #![forbid(unsafe_code)]
 
@@ -997,5 +998,93 @@ fn util_inspect_sorted_comparator_preserves_ifc_label() {
             custom_inspect_seeded_value(source, label.clone()),
             (Value::str("{ b: 2, a: 1 }"), label)
         );
+    }
+}
+
+#[test]
+fn util_inspect_colors_and_getters_match_node_and_preserve_ifc_labels() {
+    let source = r#"
+        const util = require('util');
+        const g = {
+            get num() { return 42; },
+            get obj() { return { k: 1 }; },
+            get both() { return 'hi'; },
+            set both(v) {},
+            set onlySet(v) {},
+            get boom() { throw 'bad'; },
+        };
+        console.log(util.inspect(g, { getters: true }));
+        console.log(util.inspect(g, { getters: 'get' }));
+        console.log(util.inspect(g, { getters: 'set' }));
+        const circ = { a: 1 };
+        circ.self = circ;
+        console.log(JSON.stringify(util.inspect(circ, { colors: true })));
+        console.log(JSON.stringify(util.inspect([42, 5n, true, undefined, null, 'hi', Symbol('s'), new Date(0)], { colors: true })));
+        console.log(JSON.stringify(util.inspect({ a: { b: 1 } }, { depth: 0, colors: true })));
+        console.log(JSON.stringify(util.inspect(function foo() {}, { colors: true })));
+        const oldStyle = util.inspect.styles.number;
+        util.inspect.styles.number = 'red';
+        console.log(JSON.stringify(util.inspect(7, { colors: true })));
+        util.inspect.styles.number = oldStyle;
+    "#;
+    let expected = concat!(
+        "{\n",
+        "  num: [Getter: 42],\n",
+        "  obj: [Getter] { k: 1 },\n",
+        "  both: [Getter/Setter: 'hi'],\n",
+        "  onlySet: [Setter],\n",
+        "  boom: [Getter: <Inspection threw ('bad')>]\n",
+        "}\n",
+        "{\n",
+        "  num: [Getter: 42],\n",
+        "  obj: [Getter] { k: 1 },\n",
+        "  both: [Getter/Setter],\n",
+        "  onlySet: [Setter],\n",
+        "  boom: [Getter: <Inspection threw ('bad')>]\n",
+        "}\n",
+        "{\n",
+        "  num: [Getter],\n",
+        "  obj: [Getter],\n",
+        "  both: [Getter/Setter: 'hi'],\n",
+        "  onlySet: [Setter],\n",
+        "  boom: [Getter]\n",
+        "}\n",
+        "\"\\u001b[36m<ref *1>\\u001b[39m { a: \\u001b[33m1\\u001b[39m, self: \\u001b[36m[Circular *1]\\u001b[39m }\"\n",
+        "\"[\\n  \\u001b[33m42\\u001b[39m,\\n  \\u001b[33m5n\\u001b[39m,\\n  \\u001b[33mtrue\\u001b[39m,\\n  \\u001b[90mundefined\\u001b[39m,\\n  \\u001b[1mnull\\u001b[22m,\\n  \\u001b[32m'hi'\\u001b[39m,\\n  \\u001b[32mSymbol(s)\\u001b[39m,\\n  \\u001b[35m1970-01-01T00:00:00.000Z\\u001b[39m\\n]\"\n",
+        "\"{ a: \\u001b[36m[Object]\\u001b[39m }\"\n",
+        "\"\\u001b[36m[Function: foo]\\u001b[39m\"\n",
+        "\"\\u001b[31m7\\u001b[39m\""
+    );
+    let actual = console_output(source).expect("util.inspect colors/getters program runs");
+    for (index, (got, want)) in actual.lines().zip(expected.lines()).enumerate() {
+        assert_eq!(got, want, "line {}", index + 1);
+    }
+    assert_eq!(actual.lines().count(), expected.lines().count());
+
+    // IFC label propagation for both returning and throwing getters.
+    for (expr, expected_str) in [
+        (
+            "return globalThis.__inspectPayload;",
+            "{ secret: [Getter: 'classified payload'] }",
+        ),
+        (
+            "throw globalThis.__inspectPayload;",
+            "{ secret: [Getter: <Inspection threw ('classified payload')>] }",
+        ),
+    ] {
+        let ifc_source = format!(
+            r#"
+            const util = require('util');
+            globalThis.__inspectPayload = '__inspect_callback_payload__';
+            const target = {{ get secret() {{ {expr} }} }};
+            util.inspect(target, {{ getters: true }});
+        "#
+        );
+        for label in [Label::Public, Label::Secret] {
+            assert_eq!(
+                custom_inspect_seeded_value(&ifc_source, label.clone()),
+                (Value::str(expected_str), label)
+            );
+        }
     }
 }

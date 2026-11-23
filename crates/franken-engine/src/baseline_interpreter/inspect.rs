@@ -181,14 +181,33 @@ enum InspectIdentity {
     Promise(u32),
 }
 
+#[derive(Clone)]
+enum InspectSort {
+    None,
+    Lexical,
+    Custom(Value),
+}
+
 struct InspectState<'m> {
     module: Option<&'m Ir3Module>,
     depth: i64,
     /// `maxArrayLength`: array, typed array, Map and Set entries shown.
     max_array_length: usize,
+    /// `maxStringLength`: maximum UTF-16 code units shown per string.
+    max_string_length: usize,
     /// `breakLength`: the width past which entries go on separate lines
     /// (`usize::MAX` for Infinity).
     break_length: usize,
+    /// `compact`: `0` for `false`, `i64::MAX` for `true`, else positive level.
+    compact: i64,
+    /// `sorted`: `false`, `true` (UTF-16 lexical), or comparator function.
+    sorted: InspectSort,
+    /// `showHidden`: include non-enumerable own properties in `[key]` form.
+    show_hidden: bool,
+    /// `showProxy`: render proxies as `Proxy [ target, handler ]`.
+    show_proxy: bool,
+    /// `numericSeparator`: insert `_` separators into numbers and BigInts.
+    numeric_separator: bool,
     seen: Vec<InspectIdentity>,
     /// Targets of `[Circular *n]` references; reference `n` is index `n - 1`.
     circular: Vec<InspectIdentity>,
@@ -215,7 +234,13 @@ impl<'m> InspectState<'m> {
             module,
             depth,
             max_array_length: INSPECT_MAX_ARRAY_LENGTH,
+            max_string_length: INSPECT_MAX_STRING_LENGTH,
             break_length: INSPECT_BREAK_LENGTH,
+            compact: INSPECT_COMPACT,
+            sorted: InspectSort::None,
+            show_hidden: false,
+            show_proxy: false,
+            numeric_separator: false,
             seen: Vec::new(),
             circular: Vec::new(),
             indentation: 0,
@@ -397,6 +422,56 @@ fn inspect_number(value: f64) -> String {
     }
 }
 
+/// Node's `addNumericSeparator`: group >3-digit integer and fractional runs
+/// with `_` (skipping scientific notation, NaN, and Infinity).
+fn add_numeric_separator(text: &str) -> String {
+    if text.contains(['e', 'E', 'N', 'I']) {
+        return text.to_string();
+    }
+    let (negative, rest) = match text.strip_prefix('-') {
+        Some(stripped) => (true, stripped),
+        None => (false, text),
+    };
+    let (body, suffix) = match rest.strip_suffix('n') {
+        Some(stripped) => (stripped, "n"),
+        None => (rest, ""),
+    };
+    let (int_part, frac_part) = match body.split_once('.') {
+        Some((int_part, frac_part)) => (int_part, Some(frac_part)),
+        None => (body, None),
+    };
+    let mut out = String::with_capacity(text.len() + text.len() / 3);
+    if negative {
+        out.push('-');
+    }
+    if int_part.len() > 3 {
+        let rem = int_part.len() % 3;
+        for (idx, ch) in int_part.chars().enumerate() {
+            if idx > 0 && (idx == rem || (idx > rem && (idx - rem).is_multiple_of(3))) {
+                out.push('_');
+            }
+            out.push(ch);
+        }
+    } else {
+        out.push_str(int_part);
+    }
+    if let Some(frac) = frac_part {
+        out.push('.');
+        if frac.len() > 3 {
+            for (idx, ch) in frac.chars().enumerate() {
+                if idx > 0 && idx.is_multiple_of(3) {
+                    out.push('_');
+                }
+                out.push(ch);
+            }
+        } else {
+            out.push_str(frac);
+        }
+    }
+    out.push_str(suffix);
+    out
+}
+
 /// Property names print bare when they look like identifiers, else quoted.
 fn inspect_key_name(key: &JsString) -> String {
     let text = key.as_str();
@@ -423,6 +498,7 @@ fn group_array_elements(
     has_more: bool,
     numeric: &[bool],
     break_length: usize,
+    compact: i64,
 ) -> Vec<String> {
     let mut total_length = 0usize;
     let mut max_length = 0usize;
@@ -451,7 +527,7 @@ fn group_array_elements(
             / biased_max)
             .round()
             .min((break_length / actual_max) as f64)
-            .min((INSPECT_COMPACT * 4) as f64)
+            .min((compact.min(15) * 4) as f64)
             .min(15.0) as usize;
         if columns <= 1 {
             return output;
@@ -571,6 +647,18 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
         values: &[Value],
     ) -> Result<String, InterpreterError> {
+        self.format_values_with_options(module, values, Value::Undefined, Value::Undefined)
+    }
+
+    /// `util.formatWithOptions(inspectOptions, ...values)`.
+    fn format_values_with_options(
+        &mut self,
+        module: Option<&Ir3Module>,
+        values: &[Value],
+        options: Value,
+        inspect: Value,
+    ) -> Result<String, InterpreterError> {
+        let has_options = matches!(options, Value::Object(_));
         let mut out = String::new();
         let mut next = 0;
         let mut join = "";
@@ -611,15 +699,31 @@ impl InterpreterCore {
                     }
                     'O' => {
                         next += 1;
-                        Some(self.inspect_with_depth(module, &values[next], INSPECT_DEPTH)?)
+                        Some(if has_options {
+                            self.inspect_with_options(
+                                module,
+                                &values[next],
+                                options.clone(),
+                                inspect.clone(),
+                                None,
+                            )?
+                        } else {
+                            self.inspect_with_depth(module, &values[next], INSPECT_DEPTH)?
+                        })
                     }
                     'o' => {
                         next += 1;
-                        Some(self.inspect_with_depth(
-                            module,
-                            &values[next],
-                            INSPECT_PERCENT_O_DEPTH,
-                        )?)
+                        Some(if has_options {
+                            self.inspect_with_options(
+                                module,
+                                &values[next],
+                                options.clone(),
+                                inspect.clone(),
+                                Some(INSPECT_PERCENT_O_DEPTH),
+                            )?
+                        } else {
+                            self.inspect_with_depth(module, &values[next], INSPECT_PERCENT_O_DEPTH)?
+                        })
                     }
                     'c' => {
                         next += 1;
@@ -654,7 +758,17 @@ impl InterpreterCore {
             match &values[next] {
                 Value::Str(text) => out.push_str(text.as_ref()),
                 value => {
-                    let rendered = self.inspect_with_depth(module, value, INSPECT_DEPTH)?;
+                    let rendered = if has_options {
+                        self.inspect_with_options(
+                            module,
+                            value,
+                            options.clone(),
+                            inspect.clone(),
+                            None,
+                        )?
+                    } else {
+                        self.inspect_with_depth(module, value, INSPECT_DEPTH)?
+                    };
                     out.push_str(&rendered);
                 }
             }
@@ -662,6 +776,153 @@ impl InterpreterCore {
             next += 1;
         }
         Ok(out)
+    }
+
+    fn inspect_with_options(
+        &mut self,
+        module: Option<&Ir3Module>,
+        value: &Value,
+        options: Value,
+        inspect: Value,
+        override_depth: Option<i64>,
+    ) -> Result<String, InterpreterError> {
+        let mut state = InspectState::new(module, override_depth.unwrap_or(INSPECT_DEPTH));
+        self.apply_inspect_options(
+            &mut state,
+            module,
+            options,
+            inspect,
+            override_depth.is_none(),
+        )?;
+        self.inspect_value(&mut state, value, 0)
+    }
+
+    fn apply_inspect_options(
+        &mut self,
+        state: &mut InspectState<'_>,
+        module: Option<&Ir3Module>,
+        options: Value,
+        inspect: Value,
+        apply_depth: bool,
+    ) -> Result<(), InterpreterError> {
+        let Value::Object(options) = options else {
+            return Ok(());
+        };
+        let read_option = |core: &mut Self, name: &str| -> Result<Value, InterpreterError> {
+            let value = core.iterator_protocol_property(
+                module,
+                options,
+                &RuntimePropertyKey::String(JsString::from(name)),
+                Value::Object(options),
+            )?;
+            core.observe_scoped_callback_result()?;
+            Ok(value)
+        };
+        if apply_depth {
+            match read_option(self, "depth")? {
+                Value::Null => state.depth = i64::MAX,
+                Value::Int(depth) => state.depth = depth,
+                Value::Float(depth) if depth.inner().is_nan() => state.depth = i64::MAX,
+                Value::Float(depth) => state.depth = depth.inner().floor() as i64,
+                _ => {}
+            }
+        }
+        match read_option(self, "maxArrayLength")? {
+            Value::Null => state.max_array_length = usize::MAX,
+            Value::Int(n) => state.max_array_length = if n <= 0 { 0 } else { n as usize },
+            Value::Float(f) => {
+                let v = f.inner();
+                state.max_array_length = if v.is_nan() || (v.is_infinite() && v.is_sign_positive())
+                {
+                    usize::MAX
+                } else if v <= 0.0 {
+                    0
+                } else {
+                    v.floor() as usize
+                };
+            }
+            _ => {}
+        }
+        match read_option(self, "maxStringLength")? {
+            Value::Null => state.max_string_length = usize::MAX,
+            Value::Int(n) => state.max_string_length = if n <= 0 { 0 } else { n as usize },
+            Value::Float(f) => {
+                let v = f.inner();
+                state.max_string_length = if v.is_nan() || (v.is_infinite() && v.is_sign_positive())
+                {
+                    usize::MAX
+                } else if v <= 0.0 {
+                    0
+                } else {
+                    v.floor() as usize
+                };
+            }
+            _ => {}
+        }
+        match read_option(self, "breakLength")? {
+            Value::Int(n) => state.break_length = if n <= 0 { 1 } else { n as usize },
+            Value::Float(f) => {
+                let v = f.inner();
+                state.break_length = if v.is_infinite() && v.is_sign_positive() {
+                    usize::MAX
+                } else if v.is_finite() && v >= 1.0 {
+                    v.floor() as usize
+                } else {
+                    1
+                };
+            }
+            _ => {}
+        }
+        match read_option(self, "compact")? {
+            Value::Bool(false) => state.compact = 0,
+            Value::Bool(true) => state.compact = i64::MAX,
+            Value::Int(n) => state.compact = n.max(0),
+            Value::Float(f) => {
+                let v = f.inner();
+                state.compact = if v.is_infinite() && v.is_sign_positive() {
+                    i64::MAX
+                } else if v.is_finite() && v > 0.0 {
+                    v.floor() as i64
+                } else {
+                    0
+                };
+            }
+            _ => {}
+        }
+        match read_option(self, "sorted")? {
+            Value::Bool(true) => state.sorted = InspectSort::Lexical,
+            Value::Bool(false) | Value::Undefined | Value::Null => {
+                state.sorted = InspectSort::None;
+            }
+            value if value.is_callable() => state.sorted = InspectSort::Custom(value),
+            _ => {}
+        }
+        let show_hidden = read_option(self, "showHidden")?;
+        if !matches!(show_hidden, Value::Undefined) {
+            state.show_hidden = show_hidden.is_truthy();
+        }
+        let show_proxy = read_option(self, "showProxy")?;
+        if !matches!(show_proxy, Value::Undefined) {
+            state.show_proxy = show_proxy.is_truthy();
+        }
+        let numeric_separator = read_option(self, "numericSeparator")?;
+        if !matches!(numeric_separator, Value::Undefined) {
+            state.numeric_separator = numeric_separator.is_truthy();
+        }
+        if inspect.is_callable() && module.is_some() {
+            let enabled = read_option(self, "customInspect")?;
+            if enabled.is_truthy() {
+                let requested_depth = read_option(self, "depth")?;
+                state.custom = Some(CustomInspect {
+                    options,
+                    inspect,
+                    symbol: self
+                        .intern_global_symbol(JsString::from("nodejs.util.inspect.custom"))?,
+                    depth: requested_depth,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// `util.inspect(value)` at the given depth.
@@ -734,32 +995,7 @@ impl InterpreterCore {
         let inspect = self.builtin_arg(args, 3)?.unwrap_or(Value::Undefined);
         self.util_format_exact_labelled(args, &[value.clone(), options.clone()], |core| {
             let mut state = InspectState::new(module, depth);
-            if let Value::Object(options) = options
-                && inspect.is_callable()
-                && module.is_some()
-            {
-                let enabled = core.iterator_protocol_property(
-                    module,
-                    options,
-                    &RuntimePropertyKey::String(JsString::from("customInspect")),
-                    Value::Object(options),
-                )?;
-                if enabled.is_truthy() {
-                    let requested_depth = core.iterator_protocol_property(
-                        module,
-                        options,
-                        &RuntimePropertyKey::String(JsString::from("depth")),
-                        Value::Object(options),
-                    )?;
-                    state.custom = Some(CustomInspect {
-                        options,
-                        inspect,
-                        symbol: core
-                            .intern_global_symbol(JsString::from("nodejs.util.inspect.custom"))?,
-                        depth: requested_depth,
-                    });
-                }
-            }
+            core.apply_inspect_options(&mut state, module, options, inspect, false)?;
             core.inspect_value_exact(&mut state, &value, 0)
         })
     }
@@ -782,6 +1018,20 @@ impl InterpreterCore {
         let Some(module) = state.module else {
             return Ok(None);
         };
+        if state.show_proxy {
+            let is_proxy = match value {
+                Value::Object(id) => self.proxy_record(*id)?.is_some(),
+                Value::BuiltinFunction(builtin)
+                    if builtin.kind == BuiltinFunctionKind::CallableProxy =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            if is_proxy {
+                return Ok(None);
+            }
+        }
         let mut target = value.clone();
         for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
             let proxy = match &target {
@@ -922,7 +1172,8 @@ impl InterpreterCore {
         result.map(Some)
     }
 
-    /// `util.format(...values)` for `require('util')`: args = (values array).
+    /// `util.format(...values)` / `util.formatWithOptions(options, ...values)`:
+    /// args = (values array[, normalized options, canonical inspect function]).
     pub(super) fn util_format_builtin(
         &mut self,
         module: Option<&Ir3Module>,
@@ -932,7 +1183,16 @@ impl InterpreterCore {
             Some(Value::Object(array)) => self.array_like_values(array)?,
             _ => Vec::new(),
         };
-        self.util_format_labelled(args, &values, |core| core.format_values(module, &values))
+        let options = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
+        let inspect = self.builtin_arg(args, 2)?.unwrap_or(Value::Undefined);
+        let mut observed = Vec::with_capacity(values.len() + 1);
+        observed.extend(values.iter().cloned());
+        if matches!(options, Value::Object(_)) {
+            observed.push(options.clone());
+        }
+        self.util_format_labelled(args, &observed, |core| {
+            core.format_values_with_options(module, &values, options, inspect)
+        })
     }
 
     /// Runs a formatter whose text shows `values`. The text carries the
@@ -1248,9 +1508,30 @@ impl InterpreterCore {
             Value::Undefined => Ok("undefined".to_string()),
             Value::Null => Ok("null".to_string()),
             Value::Bool(value) => Ok(value.to_string()),
-            Value::Int(number) => Ok(number.to_string()),
-            Value::Float(number) => Ok(inspect_number(number.inner())),
-            Value::BigInt(digits) => Ok(format!("{digits}n")),
+            Value::Int(number) => {
+                let text = number.to_string();
+                Ok(if state.numeric_separator {
+                    add_numeric_separator(&text)
+                } else {
+                    text
+                })
+            }
+            Value::Float(number) => {
+                let text = inspect_number(number.inner());
+                Ok(if state.numeric_separator {
+                    add_numeric_separator(&text)
+                } else {
+                    text
+                })
+            }
+            Value::BigInt(digits) => {
+                let text = format!("{digits}n");
+                Ok(if state.numeric_separator {
+                    add_numeric_separator(&text)
+                } else {
+                    text
+                })
+            }
             Value::Symbol(symbol) => Ok(self.symbol_display_string(*symbol)),
             Value::Str(text) => Ok(Self::inspect_string(state, text)),
             Value::Accessor { get, set } => Ok(match (get.is_some(), set.is_some()) {
@@ -1278,9 +1559,9 @@ impl InterpreterCore {
     fn inspect_string(state: &InspectState<'_>, text: &JsString) -> String {
         let mut units = text.code_units_vec();
         let mut trailer = String::new();
-        if units.len() > INSPECT_MAX_STRING_LENGTH {
-            let remaining = units.len() - INSPECT_MAX_STRING_LENGTH;
-            units.truncate(INSPECT_MAX_STRING_LENGTH);
+        if units.len() > state.max_string_length {
+            let remaining = units.len() - state.max_string_length;
+            units.truncate(state.max_string_length);
             trailer = format!(
                 "... {remaining} more character{}",
                 if remaining > 1 { "s" } else { "" }
@@ -1369,6 +1650,154 @@ impl InterpreterCore {
         ))
     }
 
+    fn inspect_proxy(
+        &mut self,
+        state: &mut InspectState<'_>,
+        proxy_id: ObjectId,
+        callable_target: Option<Value>,
+        recurse_times: i64,
+    ) -> Result<String, InterpreterError> {
+        let Some((target_id, handler_id, revoked)) = self.proxy_record(proxy_id)? else {
+            return Ok("[Proxy]".to_string());
+        };
+        if revoked {
+            return Ok("<Revoked Proxy>".to_string());
+        }
+        let identity = InspectIdentity::Object(proxy_id.0);
+        if state.seen.contains(&identity) {
+            let index = state.circular_index(identity);
+            return Ok(format!("[Circular *{index}]"));
+        }
+        if recurse_times > state.depth {
+            return Ok("Proxy [Array]".to_string());
+        }
+        let recurse_times = recurse_times + 1;
+        state.seen.push(identity);
+        state.current_depth = recurse_times;
+        let target = callable_target.unwrap_or(Value::Object(target_id));
+        let handler = Value::Object(handler_id);
+        state.indentation += 2;
+        let rendered_pair =
+            self.inspect_value(state, &target, recurse_times)
+                .and_then(|rendered_target| {
+                    self.inspect_value(state, &handler, recurse_times)
+                        .map(|rendered_handler| vec![rendered_target, rendered_handler])
+                });
+        state.indentation -= 2;
+        state.seen.pop();
+        let entries = rendered_pair?;
+        let base = match state.circular.iter().position(|seen| *seen == identity) {
+            Some(index) => format!("<ref *{}>", index + 1),
+            None => String::new(),
+        };
+        Ok(Self::reduce_to_single_string(
+            state,
+            entries,
+            &base,
+            ("Proxy [".to_string(), "]"),
+            EntryKind::Array,
+            recurse_times,
+            &[],
+        ))
+    }
+
+    fn sort_inspect_entries(
+        &mut self,
+        state: &InspectState<'_>,
+        entries: &mut [String],
+    ) -> Result<(), InterpreterError> {
+        if entries.len() <= 1 {
+            return Ok(());
+        }
+        match &state.sorted {
+            InspectSort::None => Ok(()),
+            InspectSort::Lexical => {
+                entries.sort_by(|left, right| left.encode_utf16().cmp(right.encode_utf16()));
+                Ok(())
+            }
+            InspectSort::Custom(comparator) => {
+                let Some(module) = state.module else {
+                    return Ok(());
+                };
+                let comparator = comparator.clone();
+                let len = entries.len();
+                let mut width = 1usize;
+                while width < len {
+                    let mut left = 0usize;
+                    while left < len {
+                        let mid = (left + width).min(len);
+                        let right = (left + 2 * width).min(len);
+                        if mid < right {
+                            let mut merged = Vec::with_capacity(right - left);
+                            let mut i = left;
+                            let mut j = mid;
+                            while i < mid && j < right {
+                                self.json_charge_work()?;
+                                let context = self.json_parse_context_label()?;
+                                let (result, label) = self
+                                    .invoke_inline_method_call_with_argument_label(
+                                        Some(module),
+                                        comparator.clone(),
+                                        Value::Undefined,
+                                        vec![
+                                            Value::str(entries[i].as_str()),
+                                            Value::str(entries[j].as_str()),
+                                        ],
+                                        Some(context),
+                                    )?;
+                                self.json_observe_label(label)?;
+                                let primitive =
+                                    self.object_to_number_primitive(Some(module), result)?;
+                                let order = match primitive {
+                                    Value::Int(n) => n as f64,
+                                    Value::Float(f) => f.inner(),
+                                    Value::Bool(b) => f64::from(u8::from(b)),
+                                    Value::Null => 0.0,
+                                    Value::Undefined => f64::NAN,
+                                    Value::Str(s) => super::primitive_conversion::string_number(&s),
+                                    Value::BigInt(_) => {
+                                        return Err(InterpreterError::TypeError {
+                                            expected: "number".to_string(),
+                                            got: "bigint".to_string(),
+                                        });
+                                    }
+                                    Value::Symbol(_) => {
+                                        return Err(InterpreterError::TypeError {
+                                            expected: "number".to_string(),
+                                            got: "symbol".to_string(),
+                                        });
+                                    }
+                                    _ => f64::NAN,
+                                };
+                                if order > 0.0 {
+                                    merged.push(entries[j].clone());
+                                    j += 1;
+                                } else {
+                                    merged.push(entries[i].clone());
+                                    i += 1;
+                                }
+                            }
+                            while i < mid {
+                                merged.push(entries[i].clone());
+                                i += 1;
+                            }
+                            while j < right {
+                                merged.push(entries[j].clone());
+                                j += 1;
+                            }
+                            for (offset, item) in merged.into_iter().enumerate() {
+                                entries[left + offset] = item;
+                            }
+                        }
+                        left += 2 * width;
+                    }
+                    width *= 2;
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Node's `getFunctionBase` plus the function's own enumerable
     /// properties.
     fn inspect_function(
@@ -1383,6 +1812,10 @@ impl InterpreterCore {
             && builtin.kind == BuiltinFunctionKind::CallableProxy
         {
             let proxy = Self::callable_proxy_record_id(builtin)?;
+            if state.show_proxy {
+                let target = self.proxy_call_target(proxy);
+                return self.inspect_proxy(state, proxy, target, recurse_times);
+            }
             if matches!(self.proxy_record(proxy)?, Some((_, _, true))) {
                 return Ok("<Revoked Proxy>".to_string());
             }
@@ -1442,9 +1875,9 @@ impl InterpreterCore {
             return Ok(base);
         };
         let properties: Vec<_> = self
-            .inspect_own_properties(backing)
+            .inspect_own_properties(backing, state.show_hidden)
             .into_iter()
-            .filter(|(key, _)| key.text() != Some("prototype"))
+            .filter(|(key, _, _)| state.show_hidden || key.text() != Some("prototype"))
             .collect();
         if properties.is_empty() {
             return Ok(base);
@@ -1460,9 +1893,10 @@ impl InterpreterCore {
         state.seen.push(identity);
         state.current_depth = recurse_times;
         let mut output = Vec::with_capacity(properties.len());
-        for (key, property) in properties {
-            output.push(self.inspect_property(state, &key, property, recurse_times)?);
+        for (key, property, enumerable) in properties {
+            output.push(self.inspect_property(state, &key, property, enumerable, recurse_times)?);
         }
+        self.sort_inspect_entries(state, &mut output)?;
         state.seen.pop();
         let base = match state.circular.iter().position(|seen| *seen == identity) {
             Some(index) => format!("<ref *{}> {base}", index + 1),
@@ -1590,13 +2024,18 @@ impl InterpreterCore {
         }
     }
 
-    /// Own enumerable properties in `[[OwnPropertyKeys]]` order, without the
-    /// engine's internal slots.
-    fn inspect_own_properties(&self, id: ObjectId) -> Vec<(InspectKey, InspectProperty)> {
+    /// Own properties in `[[OwnPropertyKeys]]` order, without the engine's
+    /// internal slots. When `show_hidden` is true, non-enumerable own
+    /// properties are included with `enumerable = false`.
+    fn inspect_own_properties(
+        &self,
+        id: ObjectId,
+        show_hidden: bool,
+    ) -> Vec<(InspectKey, InspectProperty, bool)> {
         let mut properties: Vec<_> = self
-            .inspect_own_string_properties(id)
+            .inspect_own_string_properties_filtered(id, show_hidden)
             .into_iter()
-            .map(|(key, property)| (InspectKey::String(key), property))
+            .map(|(key, property, enumerable)| (InspectKey::String(key), property, enumerable))
             .collect();
         let Some(object) = self.heap.get(id.0 as usize) else {
             return properties;
@@ -1608,11 +2047,11 @@ impl InterpreterCore {
             .copied()
         {
             let key = RuntimePropertyKey::Symbol(engine_symbol_id(symbol));
-            if object
+            let enumerable = !object
                 .property_attributes
                 .get(&key)
-                .is_some_and(|attributes| !attributes.enumerable)
-            {
+                .is_some_and(|attributes| !attributes.enumerable);
+            if !enumerable && !show_hidden {
                 continue;
             }
             let property = match object.properties.baseline_symbol_property(symbol) {
@@ -1627,12 +2066,23 @@ impl InterpreterCore {
                 None => continue,
             };
             let name = format!("[{}]", self.symbol_display_string(engine_symbol_id(symbol)));
-            properties.push((InspectKey::Symbol(name), property));
+            properties.push((InspectKey::Symbol(name), property, enumerable));
         }
         properties
     }
 
     fn inspect_own_string_properties(&self, id: ObjectId) -> Vec<(JsString, InspectProperty)> {
+        self.inspect_own_string_properties_filtered(id, false)
+            .into_iter()
+            .map(|(key, property, _)| (key, property))
+            .collect()
+    }
+
+    fn inspect_own_string_properties_filtered(
+        &self,
+        id: ObjectId,
+        show_hidden: bool,
+    ) -> Vec<(JsString, InspectProperty, bool)> {
         let Some(object) = self.heap.get(id.0 as usize) else {
             return Vec::new();
         };
@@ -1656,12 +2106,15 @@ impl InterpreterCore {
                 // Date stores its value privately; even the former storage
                 // key is now an ordinary guest property that inspection shows.
                 !(internal.as_deref().is_some_and(|kind| kind != "Date")
-                    && key
-                        .as_str()
-                        .is_some_and(|text| text.starts_with("__") || hidden.contains(&text)))
+                    && key.as_str().is_some_and(|text| {
+                        text.starts_with("__") || (!show_hidden && hidden.contains(&text))
+                    }))
             })
-            .filter(|key| self.ordinary_own_string_key_is_enumerable(id, key))
             .filter_map(|key| {
+                let enumerable = self.ordinary_own_string_key_is_enumerable(id, &key);
+                if !enumerable && !show_hidden {
+                    return None;
+                }
                 let property = match object.properties.get_exact(&key)? {
                     Value::Accessor { get, set } => match (get.is_some(), set.is_some()) {
                         (true, true) => InspectProperty::GetterSetter,
@@ -1670,7 +2123,7 @@ impl InterpreterCore {
                     },
                     value => InspectProperty::Data(value.clone()),
                 };
-                Some((key, property))
+                Some((key, property, enumerable))
             })
             .collect()
     }
@@ -1794,6 +2247,9 @@ impl InterpreterCore {
         id: ObjectId,
         recurse_times: i64,
     ) -> Result<String, InterpreterError> {
+        if state.show_proxy && self.proxy_record(id)?.is_some() {
+            return self.inspect_proxy(state, id, None, recurse_times);
+        }
         let mut id = id;
         for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
             match self.proxy_record(id) {
@@ -1815,7 +2271,7 @@ impl InterpreterCore {
         let array_buffer = object.array_buffer.is_some();
         let constructor = self.inspect_constructor_name(state.module, id);
         let internal = self.inspect_internal_type(id);
-        let mut properties = self.inspect_own_properties(id);
+        let mut properties = self.inspect_own_properties(id, state.show_hidden);
 
         let mut base = String::new();
         let mut entries: Vec<String> = Vec::new();
@@ -1835,7 +2291,7 @@ impl InterpreterCore {
 
         if is_array {
             let length = self.inspect_array_length(id);
-            properties.retain(|(key, _)| {
+            properties.retain(|(key, _, _)| {
                 !key.text()
                     .and_then(|text| {
                         text.parse::<usize>()
@@ -1860,7 +2316,7 @@ impl InterpreterCore {
                 return self.inspect_buffer(&view);
             }
             let length = view.length;
-            properties.retain(|(key, _)| {
+            properties.retain(|(key, _, _)| {
                 !key.text()
                     .and_then(|text| text.parse::<usize>().ok())
                     .is_some_and(|index| index < length)
@@ -2093,6 +2549,7 @@ impl InterpreterCore {
                     }
                 }
                 state.indentation -= 2;
+                self.sort_inspect_entries(state, &mut entries)?;
                 if total > state.max_array_length {
                     entries.push(more_items(total - state.max_array_length));
                 }
@@ -2115,6 +2572,7 @@ impl InterpreterCore {
                     }
                 }
                 state.indentation -= 2;
+                self.sort_inspect_entries(state, &mut entries)?;
                 if total > state.max_array_length {
                     entries.push(more_items(total - state.max_array_length));
                 }
@@ -2122,10 +2580,12 @@ impl InterpreterCore {
             Body::Weak => entries.push("<items unknown>".to_string()),
             Body::Plain => {}
         }
-        for (key, property) in properties {
-            let entry = self.inspect_property(state, &key, property, recurse_times)?;
+        let property_start = entries.len();
+        for (key, property, enumerable) in properties {
+            let entry = self.inspect_property(state, &key, property, enumerable, recurse_times)?;
             entries.push(entry);
         }
+        self.sort_inspect_entries(state, &mut entries[property_start..])?;
         state.seen.pop();
         if let Some(index) = state.circular.iter().position(|seen| *seen == identity) {
             let reference = format!("<ref *{}>", index + 1);
@@ -2157,6 +2617,7 @@ impl InterpreterCore {
         state: &mut InspectState<'_>,
         key: &InspectKey,
         property: InspectProperty,
+        enumerable: bool,
         recurse_times: i64,
     ) -> Result<String, InterpreterError> {
         let rendered = match property {
@@ -2172,7 +2633,16 @@ impl InterpreterCore {
         };
         let name = match key {
             InspectKey::Symbol(name) => name.clone(),
-            InspectKey::String(key) => inspect_key_name(key),
+            InspectKey::String(key) => {
+                let rendered_key = inspect_key_name(key);
+                if enumerable {
+                    rendered_key
+                } else if rendered_key.starts_with('[') && rendered_key.ends_with(']') {
+                    rendered_key
+                } else {
+                    format!("[{rendered_key}]")
+                }
+            }
         };
         Ok(format!("{name}: {rendered}"))
     }
@@ -2189,7 +2659,7 @@ impl InterpreterCore {
         state: &InspectState<'_>,
         id: ObjectId,
         constructor: Option<&str>,
-        properties: &mut Vec<(InspectKey, InspectProperty)>,
+        properties: &mut Vec<(InspectKey, InspectProperty, bool)>,
     ) -> String {
         // Own or inherited data properties; accessors are not run.
         let read = |key: &str| self.chain_data_property(id, key).cloned();
@@ -2207,7 +2677,7 @@ impl InterpreterCore {
             _ => format!("{name}: {message}"),
         };
         // Keys whose value the stack already shows are not repeated.
-        properties.retain(|(key, property)| {
+        properties.retain(|(key, property, _)| {
             let Some(text) = key.text() else {
                 return true;
             };
@@ -2323,7 +2793,7 @@ impl InterpreterCore {
         ))
     }
 
-    /// Node's `reduceToSingleString` for `compact: 3`.
+    /// Node's `reduceToSingleString` for `compact`.
     fn reduce_to_single_string(
         state: &InspectState<'_>,
         output: Vec<String>,
@@ -2337,8 +2807,8 @@ impl InterpreterCore {
         let has_more = output
             .last()
             .is_some_and(|last| last.starts_with("... ") && last.contains(" more item"));
-        let output = if entry_kind == EntryKind::Array && entries > 6 {
-            group_array_elements(output, has_more, numeric, state.break_length)
+        let output = if entry_kind == EntryKind::Array && entries > 6 && state.compact > 0 {
+            group_array_elements(output, has_more, numeric, state.break_length, state.compact)
         } else {
             output
         };
@@ -2347,7 +2817,10 @@ impl InterpreterCore {
         } else {
             format!("{base} ")
         };
-        if state.current_depth - recurse_times < INSPECT_COMPACT && entries == output.len() {
+        if state.compact > 0
+            && state.current_depth - recurse_times < state.compact
+            && entries == output.len()
+        {
             let start =
                 output.len() + state.indentation + js_length(&braces.0) + js_length(base) + 10;
             let mut total = output.len() + start;

@@ -70,15 +70,15 @@
     var color = inspect.colors[inspect.styles[kind]];
     return color === undefined ? text : '\u001b[' + color[0] + 'm' + text + '\u001b[' + color[1] + 'm';
   }
-  function inspect(value, options) {
+  function normalizeInspectOptions(options, depthArg, colorsArg) {
     // Keep a private snapshot for this call. Native traversal gives every
     // custom hook its own copy, so one hook cannot rewrite a sibling's options.
     var settings = inspectAssign({ stylize: inspectStylizePlain }, inspect.defaultOptions);
-    if (arguments.length > 2 && arguments[2] !== undefined) {
-      settings.depth = arguments[2];
+    if (depthArg !== undefined) {
+      settings.depth = depthArg;
     }
-    if (arguments.length > 3 && arguments[3] !== undefined) {
-      settings.colors = arguments[3];
+    if (colorsArg !== undefined) {
+      settings.colors = colorsArg;
     }
     if (typeof options === 'boolean') {
       settings.showHidden = options;
@@ -86,6 +86,14 @@
       inspectAssign(settings, options);
     }
     if (settings.colors) { settings.stylize = inspectStylizeColor; }
+    return settings;
+  }
+  function inspect(value, options) {
+    var settings = normalizeInspectOptions(
+      options,
+      arguments.length > 2 ? arguments[2] : undefined,
+      arguments.length > 3 ? arguments[3] : undefined
+    );
     return __franken_util_inspect(value, settings.depth === null ? Infinity : settings.depth,
       settings, inspect);
   }
@@ -637,7 +645,7 @@
     return result;
   }
   inspect.defaultOptions = { showHidden: false, depth: 2, colors: false, customInspect: true,
-    showProxy: false, maxArrayLength: 100, maxStringLength: 10000, breakLength: 128,
+    showProxy: false, maxArrayLength: 100, maxStringLength: 10000, breakLength: 80,
     compact: 3, sorted: false, getters: false, numericSeparator: false };
   function format(...args) {
     return __franken_util_format(args);
@@ -646,7 +654,7 @@
     if (inspectOptions === null || typeof inspectOptions !== 'object') {
       throw invalidArgType('inspectOptions', 'object', inspectOptions);
     }
-    return __franken_util_format(args);
+    return __franken_util_format(args, normalizeInspectOptions(inspectOptions), inspect);
   }
   function inherits(ctor, superCtor) {
     if (ctor === undefined || ctor === null) {

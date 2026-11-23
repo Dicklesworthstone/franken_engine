@@ -23,12 +23,13 @@
 //! - one module object for every call, destructuring, inline and nested
 //!   `require` calls.
 //!
-//! Explicit util.inspect calls honor custom hooks and their depth/options
-//! contract. Console/format do not yet invoke those hooks. Ordinary rendering
-//! options other than depth (colors, showHidden, compact, breakLength, sorted,
-//! ...) are not honoured; deprecate prints no DeprecationWarning (Node writes it to
-//! stderr); Map and Set members that are objects compare by identity in
-//! isDeepStrictEqual; `import ... from 'util'` is not covered.
+//! Explicit util.inspect and util.formatWithOptions calls honor custom hooks,
+//! depth, sorted (boolean or comparator), maxArrayLength, maxStringLength,
+//! breakLength, compact, showHidden, showProxy, and numericSeparator. Console
+//! and plain util.format do not invoke custom hooks. ANSI colors for ordinary
+//! rendering are not yet applied (custom hooks receive `options.stylize`);
+//! deprecate prints no DeprecationWarning (Node writes it to stderr); `import
+//! ... from 'util'` is not covered here.
 
 #![forbid(unsafe_code)]
 
@@ -891,5 +892,110 @@ fn native_error_ifc_labels_survive_nested_callbacks_iterators_events_buffers_and
                 "{name}: caught native error lost IFC label"
             );
         }
+    }
+}
+
+#[test]
+fn util_inspect_options_and_format_with_options_match_node() {
+    let source = r#"
+        const util = require('util');
+        console.log(util.inspect({ c: 1, a: 2, b: 3 }, { sorted: true }));
+        console.log(util.inspect({ a: 1, b: 2, c: 3 }, { sorted: (x, y) => x < y ? 1 : -1 }));
+        console.log(util.inspect(new Set(['c', 'a', 'b']), { sorted: true }));
+        console.log(util.inspect(new Set(['c', 'a', 'b']), { sorted: true, maxArrayLength: 2 }));
+        console.log(util.inspect(new Map([['c', 1], ['a', 2], ['b', 3]]), { sorted: true }));
+        console.log(util.inspect(new Map([['c', 1], ['a', 2], ['b', 3]]), { sorted: true, maxArrayLength: 2 }));
+        const arrWithProps = [3, 1, 2]; arrWithProps.z = 9; arrWithProps.a = 8;
+        console.log(util.inspect(arrWithProps, { sorted: true }));
+        console.log(util.inspect([1, 2, 3, 4], { maxArrayLength: 2 }));
+        console.log(util.inspect([1, 2, 3], { maxArrayLength: 0 }));
+        console.log(util.inspect(new Uint8Array([1, 2, 3, 4]), { maxArrayLength: 2 }));
+        console.log(util.inspect('abcdef', { maxStringLength: 3 }));
+        console.log(util.inspect('abc', { maxStringLength: 0 }));
+        console.log(util.inspect('abcdef', { maxStringLength: null }));
+        console.log(JSON.stringify(util.inspect({ a: 1, b: [2, 3] }, { compact: false })));
+        console.log(util.inspect({ a: { b: { c: { d: 1 } } } }, { depth: null, compact: true }));
+        console.log(JSON.stringify(util.inspect({ a: { b: { c: 1 } } }, { depth: null, compact: 1 })));
+        console.log(JSON.stringify(util.inspect({ alpha: 1, beta: 2 }, { breakLength: 10 })));
+        console.log(util.inspect({ a: '123456789012345678901234567890', b: '123456789012345678901234567890', c: '123456789012345678901234567890' }, { breakLength: Infinity }));
+        console.log(util.inspect(new Proxy({ a: 1 }, { get() {} }), { showProxy: true }));
+        console.log(util.inspect(new Proxy(function foo() {}, { apply() {} }), { showProxy: true }));
+        const rev = Proxy.revocable({ a: 1 }, {}); rev.revoke();
+        console.log(util.inspect(rev.proxy, { showProxy: true }));
+        const pCustom = new Proxy({ [util.inspect.custom]() { return 'CUSTOM'; } }, { get() {} });
+        console.log(util.inspect(pCustom, { showProxy: true }));
+        console.log(util.inspect({ p: pCustom }, { showProxy: true, depth: 0 }));
+        const h = { a: 1 };
+        Object.defineProperty(h, 'secret', { value: 2, enumerable: false });
+        Object.defineProperty(h, 'a-b', { value: 3, enumerable: false });
+        Object.defineProperty(h, Symbol('hid'), { value: 4, enumerable: false });
+        console.log(util.inspect(h, { showHidden: true }));
+        console.log(util.inspect(h, true));
+        console.log(util.inspect([1, 2], { showHidden: true }));
+        console.log(util.inspect([], { showHidden: true }));
+        console.log(util.inspect([999, 1000, -1000, 1234567, 0.123, 0.1234], { numericSeparator: true }));
+        console.log(util.inspect([1234.5678, 1000000n, -10000n, 1e21, NaN, Infinity], { numericSeparator: true }));
+        console.log(JSON.stringify(util.formatWithOptions({ depth: 0, sorted: true, compact: false }, 'hi', { z: 1, a: { nested: 2 } })));
+        console.log(util.formatWithOptions({ depth: 1, sorted: true }, '%O %o', { b: { c: { d: 1 } }, a: 1 }, { b: { c: { d: 1 } }, a: 1 }));
+        console.log(util.inspect.defaultOptions.breakLength);
+    "#;
+    let expected = concat!(
+        "{ a: 2, b: 3, c: 1 }\n",
+        "{ c: 3, b: 2, a: 1 }\n",
+        "Set(3) { 'a', 'b', 'c' }\n",
+        "Set(3) { 'a', 'c', ... 1 more item }\n",
+        "Map(3) { 'a' => 2, 'b' => 3, 'c' => 1 }\n",
+        "Map(3) { 'a' => 2, 'c' => 1, ... 1 more item }\n",
+        "[ 3, 1, 2, a: 8, z: 9 ]\n",
+        "[ 1, 2, ... 2 more items ]\n",
+        "[ ... 3 more items ]\n",
+        "Uint8Array(4) [ 1, 2, ... 2 more items ]\n",
+        "'abc'... 3 more characters\n",
+        "''... 3 more characters\n",
+        "'abcdef'\n",
+        "\"{\\n  a: 1,\\n  b: [\\n    2,\\n    3\\n  ]\\n}\"\n",
+        "{ a: { b: { c: { d: 1 } } } }\n",
+        "\"{\\n  a: {\\n    b: { c: 1 }\\n  }\\n}\"\n",
+        "\"{\\n  alpha: 1,\\n  beta: 2\\n}\"\n",
+        "{ a: '123456789012345678901234567890', b: '123456789012345678901234567890', c: '123456789012345678901234567890' }\n",
+        "Proxy [ { a: 1 }, { get: [Function: get] } ]\n",
+        "Proxy [ [Function: foo], { apply: [Function: apply] } ]\n",
+        "<Revoked Proxy>\n",
+        "Proxy [ CUSTOM, { get: [Function: get] } ]\n",
+        "{ p: Proxy [Array] }\n",
+        "{ a: 1, [secret]: 2, ['a-b']: 3, [Symbol(hid)]: 4 }\n",
+        "{ a: 1, [secret]: 2, ['a-b']: 3, [Symbol(hid)]: 4 }\n",
+        "[ 1, 2, [length]: 2 ]\n",
+        "[ [length]: 0 ]\n",
+        "[ 999, 1_000, -1_000, 1_234_567, 0.123, 0.123_4 ]\n",
+        "[ 1_234.567_8, 1_000_000n, -10_000n, 1e+21, NaN, Infinity ]\n",
+        "\"hi {\\n  a: [Object],\\n  z: 1\\n}\"\n",
+        "{ a: 1, b: { c: [Object] } } { a: 1, b: { c: { d: 1 } } }\n",
+        "80"
+    );
+    let actual = console_output(source).expect("util.inspect options program runs");
+    for (index, (got, want)) in actual.lines().zip(expected.lines()).enumerate() {
+        assert_eq!(got, want, "line {}", index + 1);
+    }
+    assert_eq!(actual.lines().count(), expected.lines().count());
+}
+
+#[test]
+fn util_inspect_sorted_comparator_preserves_ifc_label() {
+    let source = r#"
+        const util = require('util');
+        globalThis.__inspectPayload = '__inspect_callback_payload__';
+        util.inspect({ a: 1, b: 2 }, {
+            sorted(x, y) {
+                const secretFlag = globalThis.__inspectPayload.length > 0;
+                return secretFlag ? (x < y ? 1 : -1) : (x < y ? -1 : 1);
+            }
+        });
+    "#;
+    for label in [Label::Public, Label::Secret] {
+        assert_eq!(
+            custom_inspect_seeded_value(source, label.clone()),
+            (Value::str("{ b: 2, a: 1 }"), label)
+        );
     }
 }

@@ -8,43 +8,43 @@ expression: actual_json
     "header": {
       "schema_version": {
         "major": 0,
-        "minor": 14,
+        "minor": 20,
         "patch": 0
       },
       "level": "Ir1",
       "source_hash": [
-        125,
-        140,
-        216,
-        199,
-        231,
-        134,
-        177,
-        74,
-        71,
-        221,
-        21,
-        147,
-        87,
-        166,
-        188,
-        179,
-        11,
-        160,
+        86,
+        217,
+        111,
+        238,
+        24,
+        115,
         208,
-        237,
-        17,
-        184,
-        242,
-        60,
+        239,
+        86,
+        214,
+        141,
+        9,
+        97,
+        213,
+        121,
+        167,
+        51,
+        118,
+        42,
+        115,
+        37,
+        114,
+        198,
+        152,
+        248,
+        244,
+        72,
+        206,
+        124,
+        254,
         47,
-        95,
-        43,
-        61,
-        13,
-        101,
-        50,
-        32
+        185
       ],
       "source_label": "loop.js"
     },
@@ -61,7 +61,7 @@ expression: actual_json
             "name": "i",
             "binding_id": 0,
             "scope": {
-              "depth": 0,
+              "depth": 1,
               "index": 0
             },
             "kind": "Let"
@@ -91,33 +91,15 @@ expression: actual_json
         }
       },
       {
+        "Jump": {
+          "label_id": 3
+        }
+      },
+      {
         "Label": {
           "id": 0
         }
       },
-      {
-        "LoadBinding": {
-          "binding_id": 0
-        }
-      },
-      {
-        "LoadLiteral": {
-          "value": {
-            "Integer": 5
-          }
-        }
-      },
-      {
-        "BinaryOp": {
-          "operator": "LessThan"
-        }
-      },
-      {
-        "JumpIfFalsy": {
-          "label_id": 2
-        }
-      },
-      "Pop",
       {
         "LoadName": {
           "name": "log",
@@ -157,12 +139,35 @@ expression: actual_json
       {
         "AssignOp": {
           "binding_id": 0,
-          "operator": "AddAssign"
+          "operator": "AddAssign",
+          "strict": false
         }
       },
-      "Pop",
+      "Discard",
       {
-        "Jump": {
+        "Label": {
+          "id": 3
+        }
+      },
+      {
+        "LoadBinding": {
+          "binding_id": 0
+        }
+      },
+      {
+        "LoadLiteral": {
+          "value": {
+            "Integer": 5
+          }
+        }
+      },
+      {
+        "BinaryOp": {
+          "operator": "LessThan"
+        }
+      },
+      {
+        "JumpIfTruthy": {
           "label_id": 0
         }
       },
@@ -178,43 +183,43 @@ expression: actual_json
     "header": {
       "schema_version": {
         "major": 0,
-        "minor": 14,
+        "minor": 20,
         "patch": 0
       },
       "level": "Ir2",
       "source_hash": [
-        148,
-        55,
-        16,
-        110,
-        57,
-        225,
-        93,
-        9,
-        52,
-        161,
-        158,
-        84,
-        244,
-        100,
-        65,
-        185,
-        48,
-        117,
-        161,
-        199,
-        231,
-        221,
-        163,
-        167,
-        45,
-        233,
-        245,
-        199,
-        154,
-        60,
-        173,
-        198
+        153,
+        213,
+        208,
+        230,
+        141,
+        186,
+        250,
+        116,
+        214,
+        204,
+        78,
+        81,
+        54,
+        145,
+        102,
+        15,
+        112,
+        5,
+        164,
+        122,
+        150,
+        53,
+        127,
+        61,
+        206,
+        216,
+        66,
+        105,
+        213,
+        201,
+        194,
+        116
       ],
       "source_label": "loop.js"
     },
@@ -231,7 +236,7 @@ expression: actual_json
             "name": "i",
             "binding_id": 0,
             "scope": {
-              "depth": 0,
+              "depth": 1,
               "index": 0
             },
             "kind": "Let"
@@ -282,58 +287,20 @@ expression: actual_json
       },
       {
         "inner": {
+          "Jump": {
+            "label_id": 3
+          }
+        },
+        "effect": "Pure",
+        "required_capability": null,
+        "flow": null
+      },
+      {
+        "inner": {
           "Label": {
             "id": 0
           }
         },
-        "effect": "Pure",
-        "required_capability": null,
-        "flow": null
-      },
-      {
-        "inner": {
-          "LoadBinding": {
-            "binding_id": 0
-          }
-        },
-        "effect": "Pure",
-        "required_capability": null,
-        "flow": null
-      },
-      {
-        "inner": {
-          "LoadLiteral": {
-            "value": {
-              "Integer": 5
-            }
-          }
-        },
-        "effect": "Pure",
-        "required_capability": null,
-        "flow": null
-      },
-      {
-        "inner": {
-          "BinaryOp": {
-            "operator": "LessThan"
-          }
-        },
-        "effect": "Pure",
-        "required_capability": null,
-        "flow": null
-      },
-      {
-        "inner": {
-          "JumpIfFalsy": {
-            "label_id": 2
-          }
-        },
-        "effect": "Pure",
-        "required_capability": null,
-        "flow": null
-      },
-      {
-        "inner": "Pop",
         "effect": "Pure",
         "required_capability": null,
         "flow": null
@@ -417,7 +384,8 @@ expression: actual_json
         "inner": {
           "AssignOp": {
             "binding_id": 0,
-            "operator": "AddAssign"
+            "operator": "AddAssign",
+            "strict": false
           }
         },
         "effect": "Pure",
@@ -425,14 +393,56 @@ expression: actual_json
         "flow": null
       },
       {
-        "inner": "Pop",
+        "inner": "Discard",
         "effect": "Pure",
         "required_capability": null,
         "flow": null
       },
       {
         "inner": {
-          "Jump": {
+          "Label": {
+            "id": 3
+          }
+        },
+        "effect": "Pure",
+        "required_capability": null,
+        "flow": null
+      },
+      {
+        "inner": {
+          "LoadBinding": {
+            "binding_id": 0
+          }
+        },
+        "effect": "Pure",
+        "required_capability": null,
+        "flow": null
+      },
+      {
+        "inner": {
+          "LoadLiteral": {
+            "value": {
+              "Integer": 5
+            }
+          }
+        },
+        "effect": "Pure",
+        "required_capability": null,
+        "flow": null
+      },
+      {
+        "inner": {
+          "BinaryOp": {
+            "operator": "LessThan"
+          }
+        },
+        "effect": "Pure",
+        "required_capability": null,
+        "flow": null
+      },
+      {
+        "inner": {
+          "JumpIfTruthy": {
             "label_id": 0
           }
         },
@@ -463,43 +473,43 @@ expression: actual_json
     "header": {
       "schema_version": {
         "major": 0,
-        "minor": 14,
+        "minor": 20,
         "patch": 0
       },
       "level": "Ir3",
       "source_hash": [
-        248,
-        3,
-        169,
-        138,
-        92,
-        29,
-        253,
-        204,
-        206,
-        190,
-        143,
-        211,
-        39,
-        195,
-        98,
-        43,
-        117,
-        238,
-        244,
-        243,
-        3,
-        200,
-        93,
-        178,
-        159,
-        59,
-        51,
-        186,
-        178,
+        241,
+        17,
         1,
-        213,
-        141
+        169,
+        111,
+        133,
+        134,
+        193,
+        46,
+        195,
+        176,
+        125,
+        87,
+        163,
+        27,
+        140,
+        222,
+        91,
+        77,
+        113,
+        182,
+        183,
+        145,
+        88,
+        249,
+        104,
+        114,
+        229,
+        150,
+        1,
+        205,
+        171
       ],
       "source_label": "loop.js"
     },
@@ -517,98 +527,69 @@ expression: actual_json
         }
       },
       {
-        "Move": {
-          "dst": 2,
-          "src": 1
+        "LoadInt": {
+          "dst": 3,
+          "value": 1
         }
       },
       {
         "LoadInt": {
-          "dst": 3,
+          "dst": 4,
           "value": 5
         }
       },
       {
-        "Lt": {
-          "dst": 2,
-          "lhs": 2,
-          "rhs": 3
-        }
-      },
-      {
-        "JumpIf": {
-          "cond": 2,
-          "target": 7
-        }
-      },
-      {
         "Jump": {
-          "target": 17
-        }
-      },
-      {
-        "Move": {
-          "dst": 0,
-          "src": 2
+          "target": 10
         }
       },
       {
         "LoadName": {
-          "dst": 2,
+          "dst": 5,
           "name_pool_index": 0,
           "allow_missing": false
         }
       },
       {
         "Move": {
-          "dst": 3,
+          "dst": 6,
           "src": 1
         }
       },
       {
-        "Move": {
-          "dst": 4,
-          "src": 3
-        }
-      },
-      {
         "Call": {
-          "callee": 2,
+          "callee": 5,
           "args": {
-            "start": 4,
+            "start": 6,
             "count": 1
           },
-          "dst": 5
+          "dst": 7
         }
       },
       {
         "Move": {
           "dst": 0,
-          "src": 5
-        }
-      },
-      {
-        "LoadInt": {
-          "dst": 2,
-          "value": 1
+          "src": 7
         }
       },
       {
         "Add": {
           "dst": 1,
           "lhs": 1,
-          "rhs": 2
+          "rhs": 3
         }
       },
       {
-        "Move": {
-          "dst": 0,
-          "src": 1
+        "Lt": {
+          "dst": 5,
+          "lhs": 1,
+          "rhs": 4
         }
       },
       {
-        "Jump": {
-          "target": 2
+        "JumpIf": {
+          "cond": 5,
+          "target": 5
         }
       },
       {
@@ -625,7 +606,7 @@ expression: actual_json
       {
         "entry": 0,
         "arity": 0,
-        "frame_size": 6,
+        "frame_size": 8,
         "name": "main",
         "is_generator": false
       }
@@ -635,14 +616,14 @@ expression: actual_json
   },
   "ir2_flow_proof_artifact": {
     "schema_version": "frankenengine.ir2_flow_proof_witness.v1",
-    "artifact_id": "sha256:dce189572552c9a03a228480b13812f76cf4362690c67e9e843ac6614646785b",
+    "artifact_id": "sha256:293f1de1cc1fd00b91c76d1c1e7723a8da0552b475f847efc8e430f42a0313e5",
     "trace_id": "golden_test_for_loop_statement",
     "decision_id": "decision_for_loop_statement",
     "policy_id": "policy_for_loop_statement",
     "module_id": "loop.js",
     "proved_flows": [
       {
-        "op_index": 10,
+        "op_index": 6,
         "source_label": "Internal",
         "sink_clearance": "Internal",
         "capability": null,
@@ -656,9 +637,9 @@ expression: actual_json
   "witnesses": [
     {
       "pass_id": "ir0_to_ir1",
-      "input_hash": "sha256:7d8cd8c7e786b14a47dd159357a6bcb30ba0d0ed11b8f23c2f5f2b3d0d653220",
-      "output_hash": "sha256:9437106e39e15d0934a19e54f46441b93075a1c7e7dda3a72de9f5c79a3cadc6",
-      "rollback_token": "sha256:7d8cd8c7e786b14a47dd159357a6bcb30ba0d0ed11b8f23c2f5f2b3d0d653220",
+      "input_hash": "sha256:56d96fee1873d0ef56d68d0961d579a733762a732572c698f8f448ce7cfe2fb9",
+      "output_hash": "sha256:99d5d0e68dbafa74d6cc4e513691660f7005a47a96357f3dced84269d5c9c274",
+      "rollback_token": "sha256:56d96fee1873d0ef56d68d0961d579a733762a732572c698f8f448ce7cfe2fb9",
       "invariant_checks": [
         {
           "name": "source_hash_linkage",
@@ -674,9 +655,9 @@ expression: actual_json
     },
     {
       "pass_id": "ir1_to_ir2",
-      "input_hash": "sha256:9437106e39e15d0934a19e54f46441b93075a1c7e7dda3a72de9f5c79a3cadc6",
-      "output_hash": "sha256:f803a98a5c1dfdcccebe8fd327c3622b75eef4f303c85db29f3b33bab201d58d",
-      "rollback_token": "sha256:9437106e39e15d0934a19e54f46441b93075a1c7e7dda3a72de9f5c79a3cadc6",
+      "input_hash": "sha256:99d5d0e68dbafa74d6cc4e513691660f7005a47a96357f3dced84269d5c9c274",
+      "output_hash": "sha256:f11101a96f8586c12ec3b07d57a31b8cde5b4d71b6b79158f96872e59601cdab",
+      "rollback_token": "sha256:99d5d0e68dbafa74d6cc4e513691660f7005a47a96357f3dced84269d5c9c274",
       "invariant_checks": [
         {
           "name": "source_hash_linkage",
@@ -702,9 +683,9 @@ expression: actual_json
     },
     {
       "pass_id": "ir2_to_ir3",
-      "input_hash": "sha256:f803a98a5c1dfdcccebe8fd327c3622b75eef4f303c85db29f3b33bab201d58d",
-      "output_hash": "sha256:b4e6f1bb33c8b8208dc417c4cbc312f0a84cc06659368cf365e57648a732a2e0",
-      "rollback_token": "sha256:f803a98a5c1dfdcccebe8fd327c3622b75eef4f303c85db29f3b33bab201d58d",
+      "input_hash": "sha256:f11101a96f8586c12ec3b07d57a31b8cde5b4d71b6b79158f96872e59601cdab",
+      "output_hash": "sha256:c3a183dada4728f68a541722041d2bbf802158e8f1e7d3ac881ba63e406920d5",
+      "rollback_token": "sha256:f11101a96f8586c12ec3b07d57a31b8cde5b4d71b6b79158f96872e59601cdab",
       "invariant_checks": [
         {
           "name": "source_hash_linkage",
@@ -732,24 +713,24 @@ expression: actual_json
   "isomorphism_ledger": [
     {
       "pass_id": "ir0_to_ir1",
-      "input_hash": "sha256:7d8cd8c7e786b14a47dd159357a6bcb30ba0d0ed11b8f23c2f5f2b3d0d653220",
-      "output_hash": "sha256:9437106e39e15d0934a19e54f46441b93075a1c7e7dda3a72de9f5c79a3cadc6",
+      "input_hash": "sha256:56d96fee1873d0ef56d68d0961d579a733762a732572c698f8f448ce7cfe2fb9",
+      "output_hash": "sha256:99d5d0e68dbafa74d6cc4e513691660f7005a47a96357f3dced84269d5c9c274",
       "input_op_count": 1,
       "output_op_count": 22
     },
     {
       "pass_id": "ir1_to_ir2",
-      "input_hash": "sha256:9437106e39e15d0934a19e54f46441b93075a1c7e7dda3a72de9f5c79a3cadc6",
-      "output_hash": "sha256:f803a98a5c1dfdcccebe8fd327c3622b75eef4f303c85db29f3b33bab201d58d",
+      "input_hash": "sha256:99d5d0e68dbafa74d6cc4e513691660f7005a47a96357f3dced84269d5c9c274",
+      "output_hash": "sha256:f11101a96f8586c12ec3b07d57a31b8cde5b4d71b6b79158f96872e59601cdab",
       "input_op_count": 22,
       "output_op_count": 22
     },
     {
       "pass_id": "ir2_to_ir3",
-      "input_hash": "sha256:f803a98a5c1dfdcccebe8fd327c3622b75eef4f303c85db29f3b33bab201d58d",
-      "output_hash": "sha256:b4e6f1bb33c8b8208dc417c4cbc312f0a84cc06659368cf365e57648a732a2e0",
+      "input_hash": "sha256:f11101a96f8586c12ec3b07d57a31b8cde5b4d71b6b79158f96872e59601cdab",
+      "output_hash": "sha256:c3a183dada4728f68a541722041d2bbf802158e8f1e7d3ac881ba63e406920d5",
       "input_op_count": 22,
-      "output_op_count": 19
+      "output_op_count": 14
     }
   ],
   "events": [

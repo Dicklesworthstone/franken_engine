@@ -8920,6 +8920,12 @@ pub(super) enum FlowValueShape {
     /// authenticated `OwnKeyArray`. Keeping this distinct from a generic
     /// callable lets CallMethod retain the primitive-string result contract.
     OwnKeyJoinMethod,
+    /// Fresh engine-owned array literal (or native array return such as
+    /// `os.loadavg()` / `os.cpus()`) whose elements are all closed and that has
+    /// not yet been mutated or escaped. Kept distinct from [`Self::FreshAggregate`]
+    /// so `Buffer.from` / `Buffer.concat` admit fresh array literals without
+    /// admitting generic object literals (`{}`).
+    FreshArray,
     FreshAggregate,
     ClosedResult,
     BufferObject,
@@ -8949,6 +8955,7 @@ impl FlowValueShape {
                 | Self::OwnKeyArray
                 | Self::ClosedResult
                 | Self::BufferObject
+                | Self::FreshArray
                 | Self::FreshAggregate
                 | Self::ConstantsObject
                 | Self::EventEmitterObject
@@ -9017,6 +9024,7 @@ pub(super) fn is_heap_backed_flow_shape(shape: FlowValueShape) -> bool {
         shape,
         FlowValueShape::BufferObject
             | FlowValueShape::ClosedResult
+            | FlowValueShape::FreshArray
             | FlowValueShape::FreshAggregate
             | FlowValueShape::ConstantsObject
     )
@@ -9082,6 +9090,7 @@ pub(super) fn invalidate_heap_backed_flow_shapes(values: &mut [FlowValue]) {
             value.shape,
             FlowValueShape::BufferObject
                 | FlowValueShape::ClosedResult
+                | FlowValueShape::FreshArray
                 | FlowValueShape::FreshAggregate
                 | FlowValueShape::ConstantsObject
         ) {
@@ -9240,8 +9249,11 @@ pub(super) fn stream_callback_carrier_for_function(
         .zip(free_var_ids.iter())
         .filter_map(|(name, body_id)| {
             let (origin_id, _) = parse_capture_cell_name(name)?;
-            (binding_flow_shapes.get(&origin_id).copied() == Some(FlowValueShape::FreshAggregate))
-                .then_some(*body_id)
+            matches!(
+                binding_flow_shapes.get(&origin_id).copied(),
+                Some(FlowValueShape::FreshArray | FlowValueShape::FreshAggregate)
+            )
+            .then_some(*body_id)
         })
         .collect::<BTreeSet<_>>();
     StreamFlowInfo::CallbackCarrier(summarize_stream_callback_exceptions(
@@ -10558,6 +10570,7 @@ pub(super) fn hostcall_exception_is_operand_derived(
         // accessors, or coercions can otherwise disclose unsummarized labels.
         "builtin:ObjectKeys" => matches!(inputs, [value]
             if matches!(value.shape, FlowValueShape::Primitive
+                | FlowValueShape::FreshArray
                 | FlowValueShape::FreshAggregate
                 | FlowValueShape::CallableContainer
                 | FlowValueShape::OwnKeyArray)),
@@ -10684,7 +10697,7 @@ pub(super) fn hostcall_exception_is_operand_derived(
             !inputs.is_empty()
                 && inputs.iter().all(|value| match value.shape {
                     FlowValueShape::Primitive => true,
-                    FlowValueShape::FreshAggregate | FlowValueShape::ClosedResult => {
+                    FlowValueShape::FreshArray | FlowValueShape::ClosedResult => {
                         capability == "builtin:BufferFrom"
                     }
                     _ => false,
@@ -10700,11 +10713,11 @@ pub(super) fn hostcall_exception_is_operand_derived(
                         )
                 })
         }
-        // Buffer.concat is finite only when its list is a fresh aggregate of
+        // Buffer.concat is finite only when its list is a fresh array of
         // closed elements. Passive binding storage may retain that proof, but
         // every mutation, opaque escape, or control-flow merge invalidates it.
         "builtin:BufferConcat" => inputs.last().is_some_and(|list| {
-            list.shape == FlowValueShape::FreshAggregate
+            list.shape == FlowValueShape::FreshArray
                 && inputs[..inputs.len() - 1]
                     .iter()
                     .all(|value| value.shape == FlowValueShape::Primitive)
@@ -11312,6 +11325,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                         | FlowValueShape::EventEmitterObject
                         | FlowValueShape::BufferObject
                         | FlowValueShape::ClosedResult
+                        | FlowValueShape::FreshArray
                         | FlowValueShape::FreshAggregate
                         | FlowValueShape::ConstantsObject
                 ) {
@@ -11893,7 +11907,9 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                         FlowValueShape::Callable
                     }
                     (
-                        FlowValueShape::ClosedResult | FlowValueShape::FreshAggregate,
+                        FlowValueShape::ClosedResult
+                        | FlowValueShape::FreshArray
+                        | FlowValueShape::FreshAggregate,
                         Ir1PropertyKey::Static(key),
                     ) if matches!(key.as_str(), Some("toString" | "valueOf")) => {
                         // bd-dign3: engine-owned closed data and fresh
@@ -11913,7 +11929,9 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     // Unknown receiver and fail-high CallMethod poisoned
                     // the console sink.
                     (
-                        FlowValueShape::ClosedResult | FlowValueShape::FreshAggregate,
+                        FlowValueShape::ClosedResult
+                        | FlowValueShape::FreshArray
+                        | FlowValueShape::FreshAggregate,
                         Ir1PropertyKey::Static(key),
                     ) if key.as_str() == Some("length") => FlowValueShape::Primitive,
                     // Engine-owned fresh aggregates (array literals, os.loadavg,
@@ -11921,34 +11939,38 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     // methods. Treating the method value as a summarized
                     // callable keeps the CallMethod on the JoinInputs lane
                     // instead of fail-high TopSecret.
-                    (FlowValueShape::FreshAggregate, Ir1PropertyKey::Static(key))
-                        if matches!(
-                            key.as_str(),
-                            Some(
-                                "join"
-                                    | "slice"
-                                    | "every"
-                                    | "some"
-                                    | "map"
-                                    | "filter"
-                                    | "sort"
-                                    | "forEach"
-                                    | "reduce"
-                                    | "reduceRight"
-                                    | "find"
-                                    | "findIndex"
-                                    | "indexOf"
-                                    | "lastIndexOf"
-                                    | "includes"
-                                    | "flat"
-                                    | "flatMap"
-                            )
-                        ) =>
+                    (
+                        FlowValueShape::FreshArray | FlowValueShape::FreshAggregate,
+                        Ir1PropertyKey::Static(key),
+                    ) if matches!(
+                        key.as_str(),
+                        Some(
+                            "join"
+                                | "slice"
+                                | "every"
+                                | "some"
+                                | "map"
+                                | "filter"
+                                | "sort"
+                                | "forEach"
+                                | "reduce"
+                                | "reduceRight"
+                                | "find"
+                                | "findIndex"
+                                | "indexOf"
+                                | "lastIndexOf"
+                                | "includes"
+                                | "flat"
+                                | "flatMap"
+                        )
+                    ) =>
                     {
                         FlowValueShape::Callable
                     }
                     (
-                        FlowValueShape::ClosedResult | FlowValueShape::FreshAggregate,
+                        FlowValueShape::ClosedResult
+                        | FlowValueShape::FreshArray
+                        | FlowValueShape::FreshAggregate,
                         Ir1PropertyKey::Dynamic,
                     ) => FlowValueShape::ClosedResult,
                     // bd-jux2l: TLSSocket observation methods are engine-owned
@@ -11958,6 +11980,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     // fail-high TopSecret into console.log.
                     (
                         FlowValueShape::Unknown
+                        | FlowValueShape::FreshArray
                         | FlowValueShape::FreshAggregate
                         | FlowValueShape::ClosedResult,
                         Ir1PropertyKey::Static(key),
@@ -12125,7 +12148,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 let inputs = pop_flow_values(&mut value_stack, *count as usize)?;
                 let label = join_flow_values(&inputs);
                 let shape = if inputs.iter().all(|value| value.shape.is_closed()) {
-                    FlowValueShape::FreshAggregate
+                    FlowValueShape::FreshArray
                 } else {
                     FlowValueShape::Unknown
                 };
@@ -13025,10 +13048,9 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 // bd-qmy52: `os` pure-compute accessors that return aggregate
                 // structures are engine-owned fresh arrays/objects; summarize
                 // them so chained Array.prototype operations stay finite.
-                if matches!(
-                    capability.as_str(),
-                    "builtin:OsLoadavg" | "builtin:OsCpus" | "builtin:OsNetworkInterfaces"
-                ) {
+                if matches!(capability.as_str(), "builtin:OsLoadavg" | "builtin:OsCpus") {
+                    result_shape = FlowValueShape::FreshArray;
+                } else if capability == "builtin:OsNetworkInterfaces" {
                     result_shape = FlowValueShape::FreshAggregate;
                 }
                 // not opened up — only the catch observation

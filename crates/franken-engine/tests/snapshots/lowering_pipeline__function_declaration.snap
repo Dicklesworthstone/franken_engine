@@ -8,43 +8,43 @@ expression: actual_json
     "header": {
       "schema_version": {
         "major": 0,
-        "minor": 14,
+        "minor": 20,
         "patch": 0
       },
       "level": "Ir1",
       "source_hash": [
-        55,
-        163,
-        184,
-        30,
-        54,
-        19,
-        106,
-        197,
-        71,
-        72,
-        218,
-        27,
-        37,
         51,
-        87,
-        246,
-        49,
-        65,
-        143,
-        30,
-        115,
-        152,
-        75,
-        88,
-        83,
-        18,
+        52,
+        6,
+        11,
+        120,
+        14,
         13,
+        55,
+        233,
+        113,
+        252,
         102,
-        192,
-        79,
-        134,
-        15
+        31,
+        8,
+        165,
+        190,
+        172,
+        172,
+        42,
+        40,
+        201,
+        206,
+        42,
+        26,
+        245,
+        225,
+        222,
+        108,
+        70,
+        10,
+        139,
+        47
       ],
       "source_label": "function.js"
     },
@@ -64,7 +64,7 @@ expression: actual_json
               "depth": 0,
               "index": 0
             },
-            "kind": "Var"
+            "kind": "FunctionDecl"
           }
         ]
       }
@@ -112,43 +112,43 @@ expression: actual_json
     "header": {
       "schema_version": {
         "major": 0,
-        "minor": 14,
+        "minor": 20,
         "patch": 0
       },
       "level": "Ir2",
       "source_hash": [
-        218,
-        247,
-        252,
-        243,
-        31,
-        171,
-        24,
-        190,
-        163,
-        253,
-        9,
-        13,
-        179,
-        153,
-        225,
-        51,
-        47,
-        205,
-        126,
-        223,
-        35,
-        230,
-        136,
+        66,
+        191,
+        37,
+        242,
+        149,
+        73,
+        75,
         188,
-        239,
-        115,
-        113,
-        223,
-        153,
+        203,
+        254,
+        88,
+        147,
+        210,
+        31,
+        129,
+        103,
+        66,
+        139,
+        106,
+        210,
+        249,
+        72,
         20,
-        198,
-        183
+        39,
+        214,
+        145,
+        242,
+        111,
+        217,
+        243,
+        130,
+        38
       ],
       "source_label": "function.js"
     },
@@ -168,7 +168,7 @@ expression: actual_json
               "depth": 0,
               "index": 0
             },
-            "kind": "Var"
+            "kind": "FunctionDecl"
           }
         ]
       }
@@ -232,52 +232,65 @@ expression: actual_json
     "header": {
       "schema_version": {
         "major": 0,
-        "minor": 14,
+        "minor": 20,
         "patch": 0
       },
       "level": "Ir3",
       "source_hash": [
-        11,
-        212,
-        45,
-        247,
-        214,
-        148,
-        246,
+        57,
+        5,
+        73,
+        41,
+        127,
         206,
-        250,
-        193,
-        96,
-        35,
-        82,
-        83,
-        217,
+        101,
+        144,
+        44,
+        6,
+        47,
+        89,
+        128,
+        176,
+        110,
+        93,
+        254,
+        147,
+        166,
+        168,
         30,
-        9,
-        139,
-        224,
-        69,
-        163,
-        49,
-        173,
-        0,
-        180,
-        221,
-        249,
-        197,
-        210,
-        248,
-        233,
-        74
+        44,
+        17,
+        202,
+        239,
+        110,
+        64,
+        245,
+        185,
+        138,
+        55,
+        247
       ],
       "source_label": "function.js"
     },
     "instructions": [
       {
+        "DeclareBinding": {
+          "name_pool_index": 0,
+          "kind": 7
+        }
+      },
+      {
         "CreateClosure": {
           "dst": 1,
           "function_index": 1,
           "capture_count": 0
+        }
+      },
+      {
+        "PutName": {
+          "src": 1,
+          "name_pool_index": 0,
+          "strict": false
         }
       },
       {
@@ -305,7 +318,9 @@ expression: actual_json
         }
       }
     ],
-    "constant_pool": [],
+    "constant_pool": [
+      "add"
+    ],
     "function_table": [
       {
         "entry": 0,
@@ -315,7 +330,7 @@ expression: actual_json
         "is_generator": false
       },
       {
-        "entry": 4,
+        "entry": 6,
         "arity": 2,
         "frame_size": 3,
         "name": "add",
@@ -343,9 +358,9 @@ expression: actual_json
   "witnesses": [
     {
       "pass_id": "ir0_to_ir1",
-      "input_hash": "sha256:37a3b81e36136ac54748da1b253357f631418f1e73984b5853120d66c04f860f",
-      "output_hash": "sha256:daf7fcf31fab18bea3fd090db399e1332fcd7edf23e688bcef7371df9914c6b7",
-      "rollback_token": "sha256:37a3b81e36136ac54748da1b253357f631418f1e73984b5853120d66c04f860f",
+      "input_hash": "sha256:3334060b780e0d37e971fc661f08a5beacac2a28c9ce2a1af5e1de6c460a8b2f",
+      "output_hash": "sha256:42bf25f295494bbccbfe5893d21f8167428b6ad2f9481427d691f26fd9f38226",
+      "rollback_token": "sha256:3334060b780e0d37e971fc661f08a5beacac2a28c9ce2a1af5e1de6c460a8b2f",
       "invariant_checks": [
         {
           "name": "source_hash_linkage",
@@ -361,9 +376,9 @@ expression: actual_json
     },
     {
       "pass_id": "ir1_to_ir2",
-      "input_hash": "sha256:daf7fcf31fab18bea3fd090db399e1332fcd7edf23e688bcef7371df9914c6b7",
-      "output_hash": "sha256:0bd42df7d694f6cefac160235253d91e098be045a331ad00b4ddf9c5d2f8e94a",
-      "rollback_token": "sha256:daf7fcf31fab18bea3fd090db399e1332fcd7edf23e688bcef7371df9914c6b7",
+      "input_hash": "sha256:42bf25f295494bbccbfe5893d21f8167428b6ad2f9481427d691f26fd9f38226",
+      "output_hash": "sha256:390549297fce65902c062f5980b06e5dfe93a6a81e2c11caef6e40f5b98a37f7",
+      "rollback_token": "sha256:42bf25f295494bbccbfe5893d21f8167428b6ad2f9481427d691f26fd9f38226",
       "invariant_checks": [
         {
           "name": "source_hash_linkage",
@@ -389,9 +404,9 @@ expression: actual_json
     },
     {
       "pass_id": "ir2_to_ir3",
-      "input_hash": "sha256:0bd42df7d694f6cefac160235253d91e098be045a331ad00b4ddf9c5d2f8e94a",
-      "output_hash": "sha256:a79b4c90a722a28ec55ed935ec37b3b7f1c352bb36910e12ae6e75aec871a5d6",
-      "rollback_token": "sha256:0bd42df7d694f6cefac160235253d91e098be045a331ad00b4ddf9c5d2f8e94a",
+      "input_hash": "sha256:390549297fce65902c062f5980b06e5dfe93a6a81e2c11caef6e40f5b98a37f7",
+      "output_hash": "sha256:0ff2f5c6ac5debb9e89d77cb598c25820064b7dbb8992b36a9e20f7ca4ff058a",
+      "rollback_token": "sha256:390549297fce65902c062f5980b06e5dfe93a6a81e2c11caef6e40f5b98a37f7",
       "invariant_checks": [
         {
           "name": "source_hash_linkage",
@@ -419,24 +434,24 @@ expression: actual_json
   "isomorphism_ledger": [
     {
       "pass_id": "ir0_to_ir1",
-      "input_hash": "sha256:37a3b81e36136ac54748da1b253357f631418f1e73984b5853120d66c04f860f",
-      "output_hash": "sha256:daf7fcf31fab18bea3fd090db399e1332fcd7edf23e688bcef7371df9914c6b7",
+      "input_hash": "sha256:3334060b780e0d37e971fc661f08a5beacac2a28c9ce2a1af5e1de6c460a8b2f",
+      "output_hash": "sha256:42bf25f295494bbccbfe5893d21f8167428b6ad2f9481427d691f26fd9f38226",
       "input_op_count": 1,
       "output_op_count": 3
     },
     {
       "pass_id": "ir1_to_ir2",
-      "input_hash": "sha256:daf7fcf31fab18bea3fd090db399e1332fcd7edf23e688bcef7371df9914c6b7",
-      "output_hash": "sha256:0bd42df7d694f6cefac160235253d91e098be045a331ad00b4ddf9c5d2f8e94a",
+      "input_hash": "sha256:42bf25f295494bbccbfe5893d21f8167428b6ad2f9481427d691f26fd9f38226",
+      "output_hash": "sha256:390549297fce65902c062f5980b06e5dfe93a6a81e2c11caef6e40f5b98a37f7",
       "input_op_count": 3,
       "output_op_count": 3
     },
     {
       "pass_id": "ir2_to_ir3",
-      "input_hash": "sha256:0bd42df7d694f6cefac160235253d91e098be045a331ad00b4ddf9c5d2f8e94a",
-      "output_hash": "sha256:a79b4c90a722a28ec55ed935ec37b3b7f1c352bb36910e12ae6e75aec871a5d6",
+      "input_hash": "sha256:390549297fce65902c062f5980b06e5dfe93a6a81e2c11caef6e40f5b98a37f7",
+      "output_hash": "sha256:0ff2f5c6ac5debb9e89d77cb598c25820064b7dbb8992b36a9e20f7ca4ff058a",
       "input_op_count": 3,
-      "output_op_count": 6
+      "output_op_count": 8
     }
   ],
   "events": [

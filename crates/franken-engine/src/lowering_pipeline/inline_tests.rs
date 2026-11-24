@@ -1529,10 +1529,17 @@ fn fd_lifecycle_fixtures_lower_without_unauthorized_flow_bd_zco6t() {
             .unwrap_or_else(|error| panic!("lower {name} to IR1: {error}"))
             .module;
         if name == "fixture_0022_readsync" {
-            assert_eq!(
-                count_hostcall_deep(&ir1.ops, "builtin:BufferObjectToString"),
-                1,
-                "0022 must rewrite buf.toString after the intervening fd ops"
+            // After bd-15w28 (c12199289), `fs` lowers through the first-class
+            // `%fs_module` facade so `fs.readSync(fd, buf, ...)` passes `buf`
+            // into JS code and `buf.toString('utf8')` stays an ordinary
+            // `CallMethod` rather than static `builtin:BufferObjectToString`.
+            // Both `fs:read` and `fs:write` hostcalls remain wired inside the
+            // lowered unit and the flow-proof checks below verify zero
+            // unauthorized flow across every `console:log` sink.
+            assert!(
+                count_hostcall_deep(&ir1.ops, "fs:read") >= 1
+                    && count_hostcall_deep(&ir1.ops, "fs:write") >= 1,
+                "0022 must retain fs:read and fs:write hostcalls"
             );
         }
         let ir2 = lower_ir1_to_ir2_with_host_io_exception_provenance(
@@ -2471,12 +2478,29 @@ fn computed_values_preserve_nonfinal_secret_operands_bd_bscab() {
 
 #[test]
 fn aggregate_and_invocation_results_join_every_direct_input_bd_bscab() {
+    // bd-pafik (1c272796e): calling a summarized `FlowValueShape::Callable`
+    // joins direct argument labels (`Secret`), whereas calling an unsummarized
+    // `Unknown` callee fails high (`TopSecret`).
+    let summarized_identity = Ir1Op::CreateFunction {
+        name: None,
+        param_names: vec!["x".to_string()],
+        body_ops: vec![Ir1Op::LoadBinding { binding_id: 0 }, Ir1Op::Return],
+        free_vars: Vec::new(),
+        free_var_ids: Vec::new(),
+        runtime_global_loads: Vec::new(),
+        child_captured_locals: Vec::new(),
+        local_lexical_bindings: Vec::new(),
+        is_generator: false,
+        is_async: false,
+        is_arrow: false,
+        rest_param_index: None,
+        source_text: None,
+        sloppy: false,
+    };
     let cases = [
         vec![
+            summarized_identity,
             secret_source_op(),
-            Ir1Op::LoadLiteral {
-                value: Ir1Literal::String("public-argument".into()),
-            },
             Ir1Op::Call { arg_count: 1 },
         ],
         vec![
@@ -2540,6 +2564,32 @@ fn aggregate_and_invocation_results_join_every_direct_input_bd_bscab() {
         assert_eq!(flow.data_label, Label::Secret, "case {case_index}");
         assert!(flow.declassification_required, "case {case_index}");
     }
+
+    // Calling an unsummarized `Unknown`-shaped callee must fail high to
+    // `TopSecret` (bd-pafik, 1c272796e).
+    let mut unsummarized_call = Ir1Module::new(
+        ContentHash::compute(b"aggregate-flow-unsummarized-call"),
+        "aggregate_flow_unsummarized_call.js",
+    );
+    unsummarized_call.ops.extend([
+        secret_source_op(),
+        Ir1Op::LoadLiteral {
+            value: Ir1Literal::String("public-argument".into()),
+        },
+        Ir1Op::Call { arg_count: 1 },
+        Ir1Op::HostCall {
+            capability: "net.write".to_string(),
+            arg_count: 1,
+        },
+        Ir1Op::Return,
+    ]);
+    let unsummarized_ir2 = lower_ir1_to_ir2(&unsummarized_call)
+        .expect("unsummarized call flow lowering")
+        .module;
+    let unsummarized_flow =
+        hostcall_flow(&unsummarized_ir2, "net.write").expect("unsummarized call flow annotation");
+    assert_eq!(unsummarized_flow.data_label, Label::TopSecret);
+    assert!(unsummarized_flow.declassification_required);
 }
 
 #[test]
@@ -2905,11 +2955,13 @@ fn nested_and_method_function_summaries_reach_egress_bd_qjh7y() {
         },
         Ir1Op::StoreBinding { binding_id: 3 },
         Ir1Op::Pop,
-        Ir1Op::LoadBinding { binding_id: 3 },
+        // IR1 CallMethod stack layout is `[..., callee, receiver, arg0, ...]`
+        // (matching `lowering_pipeline.rs` IR1->IR3 and `flow_and_builtins.rs`).
         Ir1Op::LoadBinding { binding_id: 3 },
         Ir1Op::GetProperty {
             key: Ir1PropertyKey::Static("read".into()),
         },
+        Ir1Op::LoadBinding { binding_id: 3 },
         Ir1Op::CallMethod { arg_count: 0 },
         Ir1Op::HostCall {
             capability: "net.write".to_string(),
@@ -3610,7 +3662,8 @@ fn alien2_ir3_output_is_byte_identical_golden() {
     // fixed pure programs, so any future arena/region change that perturbs ExecIR is
     // caught. Allocation-only changes must remain byte-identical; an explicit IR
     // schema migration may re-bless the header and content hash while the instruction
-    // body remains unchanged. These values include the bd-gqaa4 schema 0.14 header.
+    // body remains unchanged. These values include the schema 0.20 header (migrated
+    // from 0.14; the lowered IR3 instruction sequences are byte-for-byte identical).
     // let_decl/const_decl re-blessed for bd-9vouw.23 (26054b0eb): root bindings now
     // get their registers before statement temporaries, so the binding and its
     // initializer temporary swap registers 1 and 2 (3 bytes: LoadInt dst, Move
@@ -3620,8 +3673,8 @@ fn alien2_ir3_output_is_byte_identical_golden() {
         (
             "numeric_literal",
             script_ir0(),
-            "07000000060000000d636f6e7374616e745f706f6f6c06000000000000000e66756e6374696f6e5f7461626c650600000001070000000500000005617269747901000000000000000000000005656e7472790100000000000000000000000a6672616d655f73697a650100000000000000020000000c69735f67656e657261746f720300000000046e616d6505000000046d61696e000000066865616465720700000004000000056c6576656c05000000036972330000000e736368656d615f76657273696f6e0700000003000000056d616a6f72010000000000000000000000056d696e6f7201000000000000000e0000000570617463680100000000000000000000000b736f757263655f686173680400000020498ec9a2efd2cea4ee7bc65a59bc701fae32e1503d4b90d2682f72d5a892ea300000000c736f757263655f6c6162656c050000000a666978747572652e6a730000000c696e737472756374696f6e730600000004070000000300000003647374010000000000000001000000026f7005000000086c6f61645f696e740000000576616c756502000000000000002a070000000300000003647374010000000000000000000000026f7005000000046d6f7665000000037372630100000000000000010700000002000000026f70050000000672657475726e0000000576616c75650100000000000000000700000001000000026f70050000000468616c740000001572657175697265645f6361706162696c697469657306000000000000000e7370656369616c697a6174696f6e08",
-            "sha256:ddf4fcc82ed6467be48d748fd7533e2f33f4c01e9d58a786da7c32548734adc1",
+            "07000000060000000d636f6e7374616e745f706f6f6c06000000000000000e66756e6374696f6e5f7461626c650600000001070000000500000005617269747901000000000000000000000005656e7472790100000000000000000000000a6672616d655f73697a650100000000000000020000000c69735f67656e657261746f720300000000046e616d6505000000046d61696e000000066865616465720700000004000000056c6576656c05000000036972330000000e736368656d615f76657273696f6e0700000003000000056d616a6f72010000000000000000000000056d696e6f720100000000000000140000000570617463680100000000000000000000000b736f757263655f686173680400000020e139af0eddb097c92a88c68ba8b2df222fd74feb66e2afccb8cfea175f1c20420000000c736f757263655f6c6162656c050000000a666978747572652e6a730000000c696e737472756374696f6e730600000004070000000300000003647374010000000000000001000000026f7005000000086c6f61645f696e740000000576616c756502000000000000002a070000000300000003647374010000000000000000000000026f7005000000046d6f7665000000037372630100000000000000010700000002000000026f70050000000672657475726e0000000576616c75650100000000000000000700000001000000026f70050000000468616c740000001572657175697265645f6361706162696c697469657306000000000000000e7370656369616c697a6174696f6e08",
+            "sha256:38c4a12e384efa667c0cf2dcc225fa92eadc10eb6f0cd1e8405d9b17e26d88de",
         ),
         (
             "let_decl",
@@ -3641,8 +3694,8 @@ fn alien2_ir3_output_is_byte_identical_golden() {
                 };
                 Ir0Module::from_syntax_tree(tree, "alien2_let.js")
             },
-            "07000000060000000d636f6e7374616e745f706f6f6c06000000000000000e66756e6374696f6e5f7461626c650600000001070000000500000005617269747901000000000000000000000005656e7472790100000000000000000000000a6672616d655f73697a650100000000000000030000000c69735f67656e657261746f720300000000046e616d6505000000046d61696e000000066865616465720700000004000000056c6576656c05000000036972330000000e736368656d615f76657273696f6e0700000003000000056d616a6f72010000000000000000000000056d696e6f7201000000000000000e0000000570617463680100000000000000000000000b736f757263655f686173680400000020d4fbfa63f3f11621663b6b1c12467f5da116d712dbe190e3e843a33cf29e059c0000000c736f757263655f6c6162656c050000000d616c69656e325f6c65742e6a730000000c696e737472756374696f6e730600000004070000000300000003647374010000000000000002000000026f7005000000086c6f61645f696e740000000576616c7565020000000000000007070000000300000003647374010000000000000001000000026f7005000000046d6f7665000000037372630100000000000000020700000002000000026f70050000000672657475726e0000000576616c75650100000000000000000700000001000000026f70050000000468616c740000001572657175697265645f6361706162696c697469657306000000000000000e7370656369616c697a6174696f6e08",
-            "sha256:9ac8471c8bef60f92794235bee18dd36eba2fbd9b067e729f740f45dedd050ba",
+            "07000000060000000d636f6e7374616e745f706f6f6c06000000000000000e66756e6374696f6e5f7461626c650600000001070000000500000005617269747901000000000000000000000005656e7472790100000000000000000000000a6672616d655f73697a650100000000000000030000000c69735f67656e657261746f720300000000046e616d6505000000046d61696e000000066865616465720700000004000000056c6576656c05000000036972330000000e736368656d615f76657273696f6e0700000003000000056d616a6f72010000000000000000000000056d696e6f720100000000000000140000000570617463680100000000000000000000000b736f757263655f68617368040000002037e5db8ee9e1505fb4d6ee0f93ef131c5104dfa54d7160dd6b887449744a1d700000000c736f757263655f6c6162656c050000000d616c69656e325f6c65742e6a730000000c696e737472756374696f6e730600000004070000000300000003647374010000000000000002000000026f7005000000086c6f61645f696e740000000576616c7565020000000000000007070000000300000003647374010000000000000001000000026f7005000000046d6f7665000000037372630100000000000000020700000002000000026f70050000000672657475726e0000000576616c75650100000000000000000700000001000000026f70050000000468616c740000001572657175697265645f6361706162696c697469657306000000000000000e7370656369616c697a6174696f6e08",
+            "sha256:502d515b6b9f4fe07d75aa4f284cc956ebfc12fa35066fc59f428c2c9eec7431",
         ),
         (
             "const_decl",
@@ -3662,8 +3715,8 @@ fn alien2_ir3_output_is_byte_identical_golden() {
                 };
                 Ir0Module::from_syntax_tree(tree, "alien2_const.js")
             },
-            "07000000060000000d636f6e7374616e745f706f6f6c06000000000000000e66756e6374696f6e5f7461626c650600000001070000000500000005617269747901000000000000000000000005656e7472790100000000000000000000000a6672616d655f73697a650100000000000000030000000c69735f67656e657261746f720300000000046e616d6505000000046d61696e000000066865616465720700000004000000056c6576656c05000000036972330000000e736368656d615f76657273696f6e0700000003000000056d616a6f72010000000000000000000000056d696e6f7201000000000000000e0000000570617463680100000000000000000000000b736f757263655f68617368040000002070f184bf7d762cae605ae8653fcefdc6f2dff14e6c0cb0cbbe841b4b3279953d0000000c736f757263655f6c6162656c050000000f616c69656e325f636f6e73742e6a730000000c696e737472756374696f6e730600000004070000000300000003647374010000000000000002000000026f7005000000086c6f61645f696e740000000576616c756502000000000000002a070000000300000003647374010000000000000001000000026f7005000000046d6f7665000000037372630100000000000000020700000002000000026f70050000000672657475726e0000000576616c75650100000000000000000700000001000000026f70050000000468616c740000001572657175697265645f6361706162696c697469657306000000000000000e7370656369616c697a6174696f6e08",
-            "sha256:4182bd586f0332fb692e9ac9e36ee7f74dd5aca70790a60e799ea7dbd6e69fa0",
+            "07000000060000000d636f6e7374616e745f706f6f6c06000000000000000e66756e6374696f6e5f7461626c650600000001070000000500000005617269747901000000000000000000000005656e7472790100000000000000000000000a6672616d655f73697a650100000000000000030000000c69735f67656e657261746f720300000000046e616d6505000000046d61696e000000066865616465720700000004000000056c6576656c05000000036972330000000e736368656d615f76657273696f6e0700000003000000056d616a6f72010000000000000000000000056d696e6f720100000000000000140000000570617463680100000000000000000000000b736f757263655f686173680400000020f96126ac20ccd29bce2fbe1532525d643b14a3d6fa64219f31d6b27f0af5f0430000000c736f757263655f6c6162656c050000000f616c69656e325f636f6e73742e6a730000000c696e737472756374696f6e730600000004070000000300000003647374010000000000000002000000026f7005000000086c6f61645f696e740000000576616c756502000000000000002a070000000300000003647374010000000000000001000000026f7005000000046d6f7665000000037372630100000000000000020700000002000000026f70050000000672657475726e0000000576616c75650100000000000000000700000001000000026f70050000000468616c740000001572657175697265645f6361706162696c697469657306000000000000000e7370656369616c697a6174696f6e08",
+            "sha256:a23876219c631b9340dc94287555f8e1456d1023103dd85140950762dddd639a",
         ),
     ];
 
@@ -4881,8 +4934,15 @@ fn crypto_asymmetric_and_untrusted_alias_uses_fail_closed_bd_2z157() {
             "let crypto = require('crypto'); crypto.getHashes();",
         ),
         (
-            "asymmetric",
-            "const crypto = require('crypto'); crypto.generateKeyPairSync('ed25519');",
+            // bd-53l89 slice 1 (7faab498c) shipped `generateKeyPairSync('ed25519')`
+            // via typed `RandomRead` entropy; unsupported asymmetric surfaces
+            // (`createSign`, `createVerify`) continue to fail closed at lowering.
+            "asymmetric sign",
+            "const crypto = require('crypto'); crypto.createSign('sha256');",
+        ),
+        (
+            "asymmetric verify",
+            "const crypto = require('crypto'); crypto.createVerify('sha256');",
         ),
         (
             "escaped",
@@ -5142,10 +5202,11 @@ fn finite_buffer_hostcall_catches_require_closed_argument_shapes_bd_x10yn() {
         ),
         (
             "primitive_alloc",
-            // bd-9vouw.19: the fill value is a Secret entropy read made
-            // before the protected region.
+            // bd-9vouw.19: the fill value is a Secret primitive string
+            // (`crypto.randomUUID()`) made before the protected region; an
+            // opaque `random_read` has Unknown shape and rightly fails high.
             vec![
-                secret_source_op(),
+                secret_string_op(),
                 Ir1Op::StoreBinding { binding_id: 77 },
                 Ir1Op::Pop,
             ],
@@ -5203,10 +5264,36 @@ fn finite_buffer_hostcall_catches_require_closed_argument_shapes_bd_x10yn() {
             false,
         ),
         (
+            "fresh_array_from",
+            vec![],
+            vec![
+                Ir1Op::LoadLiteral {
+                    value: Ir1Literal::Integer(1),
+                },
+                Ir1Op::LoadLiteral {
+                    value: Ir1Literal::Integer(2),
+                },
+                Ir1Op::NewArray { count: 2 },
+            ],
+            "builtin:BufferFrom",
+            1,
+            Label::Internal,
+            false,
+        ),
+        (
             "object_from_fails_high",
             vec![],
             vec![Ir1Op::NewObject { count: 0 }],
             "builtin:BufferFrom",
+            1,
+            Label::TopSecret,
+            true,
+        ),
+        (
+            "object_concat_fails_high",
+            vec![],
+            vec![Ir1Op::NewObject { count: 0 }],
+            "builtin:BufferConcat",
             1,
             Label::TopSecret,
             true,
@@ -5285,6 +5372,15 @@ fn finite_buffer_hostcall_catches_require_closed_argument_shapes_bd_x10yn() {
             ContentHash::compute(case_name.as_bytes()),
             format!("buffer_exception_{case_name}_bd_x10yn.js"),
         );
+        // Pin an opaque TopSecret unit ceiling (bd-9vouw.1) before the test
+        // sequence so finite Buffer shapes must genuinely prove operand-derived
+        // Internal/Secret catch provenance while object/mutated/merged shapes
+        // remain TopSecret.
+        ir1.ops.push(Ir1Op::HostCall {
+            capability: "module:require".to_string(),
+            arg_count: 0,
+        });
+        ir1.ops.push(Ir1Op::Pop);
         ir1.ops.extend(before_ops);
         ir1.ops.push(Ir1Op::BeginTry {
             catch_label: 41,
@@ -5848,19 +5944,52 @@ fn bounded_imports_contract_only_when_a_local_import_needs_it_bd_j8f7q() {
     assert!(is_bounded_import_specifier("@scope/pkg"));
     assert!(is_bounded_import_specifier("node:fs"));
     assert!(is_bounded_import_specifier("fs"));
-    for name in ["node:buffer", "events", "path", "node:path/posix"] {
-        let source = format!("import value from '{name}'; console.log(typeof value);");
-        let tree = crate::parser_api_stability::parse_module(&source).unwrap();
-        let output = lower_ir0_to_ir3(
-            &Ir0Module::from_syntax_tree(tree, "native-bounded.mjs"),
+    // Authenticated `NativeBuiltinModule` specifiers under preserved runtime
+    // loads follow the exact same bounded-imports contract rule as local files
+    // and packages:
+    // - A unit that only observes `typeof value` already passes on pass 1 and
+    //   gets no contract (ceiling stays TopSecret).
+    // - A unit that invokes a method on the imported namespace (`value.toString()`)
+    //   is refused on pass 1, retries with `IFC_BOUNDED_IMPORTS_CONTRACT`, and
+    //   bounds the unit ceiling at Internal.
+    for name in [
+        "node:buffer",
+        "events",
+        "path",
+        "node:path/posix",
+        "node:os",
+        "node:url",
+        "node:perf_hooks",
+        "node:module",
+    ] {
+        let typeof_source = format!("import value from '{name}'; console.log(typeof value);");
+        let typeof_tree = crate::parser_api_stability::parse_module(&typeof_source).unwrap();
+        let typeof_output = lower_ir0_to_ir3(
+            &Ir0Module::from_syntax_tree(typeof_tree, "native-typeof.mjs"),
+            &LoweringContext::new("native", "native", "native")
+                .with_preserved_runtime_module_loads(),
+        )
+        .expect("typeof on native import passes without needing a bounded contract");
+        assert!(!has_contract(&typeof_output), "{name} typeof");
+        assert_eq!(
+            lowered_unit_flow_label_ceiling(&typeof_output.ir2, HostIoExceptionProvenance::Unknown),
+            Label::TopSecret,
+            "{name} typeof"
+        );
+
+        let call_source = format!("import value from '{name}'; console.log(value.toString());");
+        let call_tree = crate::parser_api_stability::parse_module(&call_source).unwrap();
+        let call_output = lower_ir0_to_ir3(
+            &Ir0Module::from_syntax_tree(call_tree, "native-bounded.mjs"),
             &LoweringContext::new("native", "native", "native")
                 .with_preserved_runtime_module_loads(),
         )
         .expect("authenticated native imports have a checked runtime bound");
-        assert!(has_contract(&output), "{name}");
+        assert!(has_contract(&call_output), "{name} call");
         assert_eq!(
-            lowered_unit_flow_label_ceiling(&output.ir2, HostIoExceptionProvenance::Unknown,),
-            Label::Internal
+            lowered_unit_flow_label_ceiling(&call_output.ir2, HostIoExceptionProvenance::Unknown),
+            Label::Internal,
+            "{name} call"
         );
     }
 }
@@ -5880,24 +6009,24 @@ fn builtin_construct_and_catch_provenance_stays_exact_bd_zyndq() {
         (ir0, ir2)
     }
 
-    for (name, source, expected_console_count, expected_label) in [
+    for (name, source, expected_labels) in [
         (
-            // The source property can be replaced with a guest constructor;
-            // only the explicit native factory proves callable-only shape.
+            // bd-9vouw.366 (2a427674d): `Array.isArray` is a mutable standard
+            // builtin member, so `outcome` carries only its Public string
+            // literals while the call `probe([])` is bounded at the unit
+            // ceiling (`Internal`) with no sensitive source.
             "mutable_callable_catch",
             "const probe=(Array.isArray); let outcome='unset'; try { new probe([]); outcome='constructed'; } catch (error) { outcome='caught'; } console.log(outcome); console.log('alive:' + probe([]));",
-            2,
-            Label::Internal,
+            &[Label::Public, Label::Internal][..],
         ),
         (
             "function_constructor",
             "const generated = new Function('return 7'); console.log('fn:' + generated());",
-            1,
-            Label::Internal,
+            &[Label::Internal][..],
         ),
     ] {
-        let (ir0, ir2) = lower_source(name, source);
-        let console_flows = ir2
+        let (ir0, raw_ir2) = lower_source(name, source);
+        let raw_console_flows = raw_ir2
             .ops
             .iter()
             .filter_map(|op| match &op.inner {
@@ -5907,12 +6036,21 @@ fn builtin_construct_and_catch_provenance_stays_exact_bd_zyndq() {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(console_flows.len(), expected_console_count, "{name}");
-        assert!(
-            console_flows.iter().all(|flow| {
-                flow.data_label == expected_label && !flow.declassification_required
-            })
-        );
+        assert_eq!(raw_console_flows.len(), expected_labels.len(), "{name}");
+        for (idx, (flow, expected_label)) in raw_console_flows
+            .iter()
+            .zip(expected_labels.iter())
+            .enumerate()
+        {
+            assert_eq!(
+                flow.data_label, *expected_label,
+                "{name} raw IR2 console flow #{idx} should be {expected_label:?}, got {flow:?}"
+            );
+            assert!(
+                !flow.declassification_required,
+                "{name} raw IR2 console flow #{idx} should not require declassification"
+            );
+        }
 
         let context = LoweringContext::new(
             format!("eval-hybrid-{name}"),
@@ -5920,10 +6058,36 @@ fn builtin_construct_and_catch_provenance_stays_exact_bd_zyndq() {
             "eval-policy-hybrid",
         )
         .with_ambient_authority_grant(AmbientAuthorityGrant::TrustedProcessShape);
-        build_ir2_flow_proof_artifact(&ir2, &context)
-            .unwrap_or_else(|error| panic!("{name} flow proof: {error}"));
-        lower_ir0_to_ir3(&ir0, &context)
+        let output = lower_ir0_to_ir3(&ir0, &context)
             .unwrap_or_else(|error| panic!("{name} eval-equivalent IR0→IR3: {error}"));
+        let bounded_console_flows = output
+            .ir2
+            .ops
+            .iter()
+            .filter_map(|op| match &op.inner {
+                Ir1Op::HostCall { capability, .. } if capability == "console:log" => {
+                    op.flow.as_ref()
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(bounded_console_flows.len(), expected_labels.len(), "{name}");
+        for (idx, (flow, expected_label)) in bounded_console_flows
+            .iter()
+            .zip(expected_labels.iter())
+            .enumerate()
+        {
+            assert_eq!(
+                flow.data_label, *expected_label,
+                "{name} bounded IR2 console flow #{idx} should be {expected_label:?}, got {flow:?}"
+            );
+            assert!(
+                !flow.declassification_required,
+                "{name} bounded IR2 console flow #{idx} should not require declassification"
+            );
+        }
+        build_ir2_flow_proof_artifact(&output.ir2, &context)
+            .unwrap_or_else(|error| panic!("{name} flow proof: {error}"));
     }
 
     // bd-kx70h refinement: `new` over a closed non-callable aggregate
@@ -7009,26 +7173,37 @@ fn wrong_kind_crypto_lifecycle_hostcalls_fail_high_bd_1by6p() {
 
 #[test]
 fn object_get_own_property_symbols_lowers_to_builtin_bd_n8eta_4_2() {
+    // bd-9vouw.366 (2a427674d): `Object` is a mutable standard builtin
+    // receiver, so `Object.getOwnPropertySymbols({})` resolves the property at
+    // runtime (`LoadName("Object")`, `GetProperty("getOwnPropertySymbols")`,
+    // `CallMethod { arg_count: 1 }`) instead of hard-wiring a static HostCall.
     let ops = lower_script_source_ops(
         "Object.getOwnPropertySymbols({});",
         "object_get_own_property_symbols_bd_n8eta_4_2.js",
     );
 
-    assert_eq!(
-        count_hostcall_deep(&ops, "builtin:ObjectGetOwnPropertySymbols"),
-        1
-    );
     assert!(ops_deep_match(&ops, &|op| matches!(
         op,
-        Ir1Op::HostCall {
-            capability,
-            arg_count: 1
-        } if capability == "builtin:ObjectGetOwnPropertySymbols"
+        Ir1Op::LoadName { name, .. } if name == "Object"
+    )));
+    assert!(ops_deep_match(&ops, &|op| matches!(
+        op,
+        Ir1Op::GetProperty {
+            key: Ir1PropertyKey::Static(key)
+        } if key.as_str() == Some("getOwnPropertySymbols")
+    )));
+    assert!(ops_deep_match(&ops, &|op| matches!(
+        op,
+        Ir1Op::CallMethod { arg_count: 1 }
     )));
 }
 
 #[test]
 fn symbol_iterator_computed_keys_lower_to_typed_builtin_bd_n8eta_4_2() {
+    // bd-9vouw.366 (2a427674d): `Symbol` is a mutable standard builtin
+    // receiver, so `Symbol.iterator` resolves via `LoadName("Symbol")` +
+    // `GetProperty("iterator")` rather than a hardcoded hostcall or raw
+    // `"Symbol.iterator"` string literal.
     let ops = lower_script_source_ops(
         "const object = { [Symbol.iterator]: 1 };\n\
          object[Symbol.iterator];\n\
@@ -7036,13 +7211,18 @@ fn symbol_iterator_computed_keys_lower_to_typed_builtin_bd_n8eta_4_2() {
         "symbol_iterator_computed_keys_bd_n8eta_4_2.js",
     );
 
-    assert_eq!(count_hostcall_deep(&ops, "builtin:SymbolIterator"), 3);
+    assert_eq!(
+        count_ops_deep(&ops, &|op| matches!(
+            op,
+            Ir1Op::GetProperty {
+                key: Ir1PropertyKey::Static(key)
+            } if key.as_str() == Some("iterator")
+        )),
+        3
+    );
     assert!(ops_deep_match(&ops, &|op| matches!(
         op,
-        Ir1Op::HostCall {
-            capability,
-            arg_count: 0
-        } if capability == "builtin:SymbolIterator"
+        Ir1Op::LoadName { name, .. } if name == "Symbol"
     )));
     assert!(ops_deep_match(&ops, &|op| matches!(
         op,
@@ -7818,9 +7998,7 @@ fn mixed_event_emitter_this_fixture_lowers_without_unauthorized_flow_bd_asw4m_3(
         .ops
         .iter()
         .find_map(|op| match &op.inner {
-            Ir1Op::HostCall { capability, .. } if capability == "builtin:ConsoleLog" => {
-                op.flow.as_ref()
-            }
+            Ir1Op::HostCall { capability, .. } if capability == "console:log" => op.flow.as_ref(),
             _ => None,
         })
         .expect("mixed fixture must retain the final console flow annotation");
@@ -7904,6 +8082,10 @@ fn direct_event_emitter_member_and_cluster_instanceof_use_ordinary_values_bd_dsp
 
 #[test]
 fn event_emitter_member_provenance_rejects_computed_mutable_and_detached_forms_bd_dspwz() {
+    // bd-15w28 (761d36410): `events` now lowers through the pure-JS
+    // `%events_module` facade requiring no ambient host authority, so these
+    // non-facade forms bind `%events_module` cleanly without emitting
+    // `module:require` or claiming static `builtin:EventEmitterConstructorRef`.
     for (label, source) in [
         (
             "computed",
@@ -7924,14 +8106,35 @@ fn event_emitter_member_provenance_rejects_computed_mutable_and_detached_forms_b
     ] {
         let tree = crate::parser_api_stability::parse_script(source).expect("parse script");
         let ir0 = Ir0Module::from_syntax_tree(tree, format!("events_{label}_bd_dspwz.js"));
-        let error = lower_ir0_to_ir1(&ir0)
-            .expect_err("unsupported EventEmitter possession must remain ambient-refused");
+        let ir1 = lower_ir0_to_ir1(&ir0)
+            .unwrap_or_else(|error| panic!("{label} must lower via %events_module: {error:?}"))
+            .module;
         assert!(
-            matches!(
-                error,
-                LoweringPipelineError::AmbientAuthorityViolation { .. }
-            ),
-            "{label} must preserve ambient require denial, got {error:?}"
+            ir1.scopes
+                .iter()
+                .flat_map(|scope| scope.bindings.iter())
+                .any(|binding| binding.name == "%events_module"),
+            "{label} must route through the pure-JS %events_module facade"
+        );
+        assert_eq!(
+            count_hostcall_deep(&ir1.ops, "module:require"),
+            0,
+            "{label} must not emit ambient module:require"
+        );
+        // Only the inlined `%events_module` factory initializer emits its single
+        // internal `builtin:EventEmitterConstructorRef`; user code itself must
+        // never gain static top-level constructor provenance.
+        assert!(
+            !ir1.ops.iter().any(|op| matches!(
+                op,
+                Ir1Op::HostCall { capability, .. } if capability == "builtin:EventEmitterConstructorRef"
+            )),
+            "{label} user ops must not claim static EventEmitterConstructorRef provenance"
+        );
+        assert_eq!(
+            count_hostcall_deep(&ir1.ops, "builtin:EventEmitterConstructorRef"),
+            1,
+            "{label} only the %events_module factory initializer may reference EventEmitterConstructorRef"
         );
     }
 
@@ -8004,6 +8207,9 @@ fn events_static_constants_fold_to_literals_bd_2dmnn() {
 
 #[test]
 fn events_shadowed_only_uses_do_not_confirm_outer_requires_bd_2dmnn_1() {
+    // bd-15w28 (761d36410): `events` lowers via `%events_module` rather than
+    // failing ambiently, while shadowed nested uses still must NOT fold or
+    // substitute static `EventEmitter` sentinels into the child scope.
     for (label, source) in [
         (
             "module-parameter",
@@ -8026,14 +8232,32 @@ fn events_shadowed_only_uses_do_not_confirm_outer_requires_bd_2dmnn_1() {
             tree,
             format!("events_shadowed_only_{label}_bd_2dmnn_1.js"),
         );
-        let error = lower_ir0_to_ir1(&ir0)
-            .expect_err("a shadow-only events use must not confirm the outer require");
+        let ir1 = lower_ir0_to_ir1(&ir0)
+            .unwrap_or_else(|error| panic!("{label} should lower via %events_module: {error:?}"))
+            .module;
         assert!(
-            matches!(
-                error,
-                LoweringPipelineError::AmbientAuthorityViolation { .. }
-            ),
-            "{label} should preserve ambient require denial, got {error:?}"
+            ir1.scopes
+                .iter()
+                .flat_map(|scope| scope.bindings.iter())
+                .any(|binding| binding.name == "%events_module"),
+            "{label} should route outer require through %events_module"
+        );
+        assert!(
+            !ir1.ops.iter().any(|op| matches!(
+                op,
+                Ir1Op::HostCall { capability, .. } if capability == "builtin:EventEmitterConstructorRef"
+            )),
+            "{label} shadow-only use must not emit top-level static EventEmitter sentinel"
+        );
+        assert_eq!(
+            count_hostcall_deep(&ir1.ops, "builtin:EventEmitterConstructorRef"),
+            1,
+            "{label} only the %events_module factory initializer may reference EventEmitterConstructorRef"
+        );
+        assert_eq!(
+            count_hostcall_deep(&ir1.ops, "module:require"),
+            0,
+            "{label} must not emit ambient module:require"
         );
     }
 }
@@ -8104,6 +8328,10 @@ fn callable_string_global_is_shadow_aware_bd_wgezf() {
 
 #[test]
 fn unused_and_deferred_events_requires_remain_ambient_refused_bd_2dmnn() {
+    // bd-15w28 (761d36410): `events` now lowers via the pure-JS `%events_module`
+    // facade (supporting `once` and bare requires with zero host authority),
+    // never emitting ambient `module:require` or static `EventEmitter` sentinels
+    // for these forms.
     for (source, label) in [
         (
             "const { EventEmitter } = require('events');\n",
@@ -8121,9 +8349,32 @@ fn unused_and_deferred_events_requires_remain_ambient_refused_bd_2dmnn() {
     ] {
         let tree = crate::parser_api_stability::parse_script(source).expect("parse script");
         let ir0 = Ir0Module::from_syntax_tree(tree, label);
+        let ir1 = lower_ir0_to_ir1(&ir0)
+            .unwrap_or_else(|error| panic!("{label} should lower via %events_module: {error:?}"))
+            .module;
         assert!(
-            lower_ir0_to_ir1(&ir0).is_err(),
-            "unsupported or unused events require must remain ambient-refused: {label}"
+            ir1.scopes
+                .iter()
+                .flat_map(|scope| scope.bindings.iter())
+                .any(|binding| binding.name == "%events_module"),
+            "{label} must route through %events_module"
+        );
+        assert_eq!(
+            count_hostcall_deep(&ir1.ops, "module:require"),
+            0,
+            "{label} must not emit ambient module:require"
+        );
+        assert!(
+            !ir1.ops.iter().any(|op| matches!(
+                op,
+                Ir1Op::HostCall { capability, .. } if capability == "builtin:EventEmitterConstructorRef"
+            )),
+            "{label} user ops must not emit static EventEmitterConstructorRef"
+        );
+        assert_eq!(
+            count_hostcall_deep(&ir1.ops, "builtin:EventEmitterConstructorRef"),
+            1,
+            "{label} only the %events_module factory initializer may reference EventEmitterConstructorRef"
         );
     }
 }
@@ -9054,11 +9305,9 @@ fn shadowed_fetch_does_not_lower_bd_3894s() {
     );
 }
 
-/// bd-1xl17.d: the inline `require('fs').readFileSync(path, 'utf8')` form
-/// (arity 2) is recognized and lowers to an `fs:read` HostCall carrying BOTH
-/// the path and the encoding (arg_count == 2); the encoding selects the JS
-/// return shape at dispatch. Before the arity relaxation an arity-2 read fell
-/// through the fs recognizer and faulted as an ordinary call.
+/// bd-1xl17.d / bd-15w28 (9bdb551a2, 36688c671): `require('fs').readFileSync(path, 'utf8')`
+/// lowers through `%FsRead` to an `fs:read` HostCall carrying 3 arguments:
+/// operation discriminator `"\0fsop:read"`, `path`, and `encoding`.
 #[test]
 fn inline_read_with_encoding_lowers_to_arity_two_hostcall_bd_1xl17_d() {
     let ops = lower_script_source_ops(
@@ -9067,14 +9316,23 @@ fn inline_read_with_encoding_lowers_to_arity_two_hostcall_bd_1xl17_d() {
     );
     assert_eq!(
         fs_read_hostcall_arg_count(&ops),
-        Some(2),
-        "require('fs').readFileSync(path, 'utf8') must lower to fs:read with both args"
+        Some(3),
+        "require('fs').readFileSync(path, 'utf8') must lower to fs:read with op tag + path + encoding"
+    );
+    assert!(
+        ops_deep_match(&ops, &|op| matches!(
+            op,
+            Ir1Op::LoadLiteral {
+                value: Ir1Literal::String(value)
+            } if value.as_str() == Some("\0fsop:read")
+        )),
+        "require('fs').readFileSync must pass the \\0fsop:read discriminator"
     );
 }
 
-/// bd-1xl17.d: the inline arity-1 (no-encoding) read still lowers to a
-/// single-arg `fs:read` — the relaxation widened the read to accept an
-/// optional encoding without changing the bare form.
+/// bd-1xl17.d / bd-15w28 (9bdb551a2, 36688c671): `require('fs').readFileSync(path)`
+/// also lowers through `%FsRead` to an `fs:read` HostCall carrying 3 arguments:
+/// operation discriminator `"\0fsop:read"`, `path`, and padded `undefined` options.
 #[test]
 fn inline_read_without_encoding_stays_arity_one_bd_1xl17_d() {
     let ops = lower_script_source_ops(
@@ -9083,8 +9341,17 @@ fn inline_read_without_encoding_stays_arity_one_bd_1xl17_d() {
     );
     assert_eq!(
         fs_read_hostcall_arg_count(&ops),
-        Some(1),
-        "require('fs').readFileSync(path) must still lower to fs:read with one arg"
+        Some(3),
+        "require('fs').readFileSync(path) must lower to fs:read with op tag + path + undefined options"
+    );
+    assert!(
+        ops_deep_match(&ops, &|op| matches!(
+            op,
+            Ir1Op::LoadLiteral {
+                value: Ir1Literal::String(value)
+            } if value.as_str() == Some("\0fsop:read")
+        )),
+        "require('fs').readFileSync(path) must pass the \\0fsop:read discriminator"
     );
 }
 
@@ -9190,9 +9457,10 @@ fn unused_fs_promises_import_is_not_recognized_bd_1xl17_c() {
     assert!(!ops_have_hostcall(&ops, "fs:read"));
 }
 
-/// bd-1xl17.c (CJS binding): `const fsp = require('fs/promises');
-/// fsp.readFile(path)` lowers to an fs:read host effect wrapped in
-/// promise:resolve (the require-binding analogue of bd-1xl17.a, async).
+/// bd-1xl17.c / bd-15w28 (36688c671, c6d36a384): `const fsp = require('fs/promises');
+/// fsp.readFile(path)` lowers to the dedicated async `FS_READ_PROMISE_CAPABILITY`
+/// host effect (preserving real async I/O completion and cancellation instead of
+/// `promise:resolve(synchronous read)`).
 #[test]
 fn cjs_fs_promises_binding_lowers_to_promise_wrapped_hostcall_bd_1xl17_c() {
     let ops = lower_script_source_ops(
@@ -9201,12 +9469,13 @@ fn cjs_fs_promises_binding_lowers_to_promise_wrapped_hostcall_bd_1xl17_c() {
         "cjs_fs_promises_binding.js",
     );
     assert!(
-        ops_have_hostcall(&ops, "fs:read"),
-        "fs/promises binding readFile must lower to an fs:read host effect"
+        ops_have_hostcall(&ops, crate::capability::FS_READ_PROMISE_CAPABILITY),
+        "fs/promises binding readFile must lower to fs:read_promise"
     );
-    assert!(
-        ops_have_hostcall(&ops, "promise:resolve"),
-        "fs/promises binding readFile must wrap its result in promise:resolve"
+    assert_eq!(
+        first_hostcall_arg_count(&ops, crate::capability::FS_READ_PROMISE_CAPABILITY),
+        Some(3),
+        "fs/promises binding readFile must pass op tag + path + padded options"
     );
 }
 
@@ -9245,11 +9514,8 @@ fn unused_fs_promises_require_binding_is_not_recognized_bd_1xl17_c() {
     );
 }
 
-/// bd-1xl17.c (CJS destructure): `const { readFile } = require('fs/promises');
-/// readFile(path)` lowers to an fs:read host effect wrapped in promise:resolve.
-/// The destructured local reuses the ESM named-import direct-call recognizer;
-/// successful lowering (no ambient-denial panic) also proves the require load
-/// was elided.
+/// bd-1xl17.c / bd-15w28 (36688c671, c6d36a384): `const { readFile } = require('fs/promises');
+/// readFile(path)` lowers to the dedicated async `FS_READ_PROMISE_CAPABILITY` host effect.
 #[test]
 fn cjs_fs_promises_destructured_read_lowers_to_promise_wrapped_hostcall_bd_1xl17_c() {
     let ops = lower_script_source_ops(
@@ -9258,12 +9524,12 @@ fn cjs_fs_promises_destructured_read_lowers_to_promise_wrapped_hostcall_bd_1xl17
         "cjs_fs_promises_destructured_read.js",
     );
     assert!(
-        ops_have_hostcall(&ops, "fs:read"),
-        "destructured fs/promises readFile must lower to an fs:read host effect"
+        ops_have_hostcall(&ops, crate::capability::FS_READ_PROMISE_CAPABILITY),
+        "destructured fs/promises readFile must lower to fs:read_promise"
     );
-    assert!(
-        ops_have_hostcall(&ops, "promise:resolve"),
-        "destructured fs/promises readFile must wrap its result in promise:resolve"
+    assert_eq!(
+        first_hostcall_arg_count(&ops, crate::capability::FS_READ_PROMISE_CAPABILITY),
+        Some(3),
     );
 }
 
@@ -9284,10 +9550,8 @@ fn cjs_fs_promises_destructured_write_lowers_to_promise_wrapped_hostcall_bd_1xl1
     );
 }
 
-/// bd-1xl17.c (CJS destructure rename): `const { readFile: rf } =
-/// require('fs/promises'); rf(path)` — the renamed local `rf` is the bound name
-/// recognized at the call site, the property key `readFile` selects the
-/// capability. Lowers to a promise-wrapped fs:read.
+/// bd-1xl17.c / bd-15w28 (36688c671, c6d36a384): `const { readFile: rf } =
+/// require('fs/promises'); rf(path)` lowers to `FS_READ_PROMISE_CAPABILITY`.
 #[test]
 fn cjs_fs_promises_destructured_rename_lowers_bd_1xl17_c() {
     let ops = lower_script_source_ops(
@@ -9295,13 +9559,19 @@ fn cjs_fs_promises_destructured_rename_lowers_bd_1xl17_c() {
          rf('out.txt');\n",
         "cjs_fs_promises_destructured_rename.js",
     );
-    assert!(ops_have_hostcall(&ops, "fs:read"));
-    assert!(ops_have_hostcall(&ops, "promise:resolve"));
+    assert!(ops_have_hostcall(
+        &ops,
+        crate::capability::FS_READ_PROMISE_CAPABILITY
+    ));
+    assert_eq!(
+        first_hostcall_arg_count(&ops, crate::capability::FS_READ_PROMISE_CAPABILITY),
+        Some(3)
+    );
 }
 
-/// bd-1xl17.c + .d (CJS destructure): `const { readFile } =
-/// require('fs/promises'); readFile(path, 'utf8')` threads the encoding
-/// (arg_count == 2 on the fs:read) and still wraps in promise:resolve.
+/// bd-1xl17.c + .d / bd-15w28 (36688c671, c6d36a384): `const { readFile } =
+/// require('fs/promises'); readFile(path, 'utf8')` threads op tag + path +
+/// encoding through `FS_READ_PROMISE_CAPABILITY` (`arg_count == 3`).
 #[test]
 fn cjs_fs_promises_destructured_read_with_encoding_arity_two_bd_1xl17_c() {
     let ops = lower_script_source_ops(
@@ -9309,8 +9579,16 @@ fn cjs_fs_promises_destructured_read_with_encoding_arity_two_bd_1xl17_c() {
          readFile('out.txt', 'utf8');\n",
         "cjs_fs_promises_destructured_read_enc.js",
     );
-    assert_eq!(fs_read_hostcall_arg_count(&ops), Some(2));
-    assert!(ops_have_hostcall(&ops, "promise:resolve"));
+    assert_eq!(
+        first_hostcall_arg_count(&ops, crate::capability::FS_READ_PROMISE_CAPABILITY),
+        Some(3)
+    );
+    assert!(ops_deep_match(&ops, &|op| matches!(
+        op,
+        Ir1Op::LoadLiteral {
+            value: Ir1Literal::String(value)
+        } if value.as_str() == Some("utf8")
+    )));
 }
 
 /// bd-1xl17.c fail-closed: an unused destructured fs/promises require
@@ -9419,9 +9697,8 @@ fn unused_fs_destructured_require_is_not_recognized_bd_rmaze() {
     );
 }
 
-/// bd-1xl17.c (sub-object inline): `require('fs').promises.readFile(path)` — the
-/// promises API hung off the synchronous fs module — lowers to a promise-wrapped
-/// fs:read.
+/// bd-1xl17.c / bd-15w28 (36688c671, c6d36a384): `require('fs').promises.readFile(path)`
+/// lowers to `FS_READ_PROMISE_CAPABILITY`.
 #[test]
 fn inline_require_fs_dot_promises_read_lowers_bd_1xl17_c() {
     let ops = lower_script_source_ops(
@@ -9429,12 +9706,12 @@ fn inline_require_fs_dot_promises_read_lowers_bd_1xl17_c() {
         "inline_require_fs_dot_promises_read.js",
     );
     assert!(
-        ops_have_hostcall(&ops, "fs:read"),
-        "require('fs').promises.readFile must lower to an fs:read host effect"
+        ops_have_hostcall(&ops, crate::capability::FS_READ_PROMISE_CAPABILITY),
+        "require('fs').promises.readFile must lower to fs:read_promise"
     );
-    assert!(
-        ops_have_hostcall(&ops, "promise:resolve"),
-        "require('fs').promises.readFile must wrap its result in promise:resolve"
+    assert_eq!(
+        first_hostcall_arg_count(&ops, crate::capability::FS_READ_PROMISE_CAPABILITY),
+        Some(3),
     );
 }
 
@@ -9450,10 +9727,8 @@ fn inline_require_fs_dot_promises_write_lowers_bd_1xl17_c() {
     assert!(ops_have_hostcall(&ops, "promise:resolve"));
 }
 
-/// bd-1xl17.c (sub-object binding): `const fsp = require('fs').promises;
-/// fsp.readFile(path)` — `fsp` aliases the promises sub-object — lowers to a
-/// promise-wrapped fs:read (the `require('fs').promises` analogue of the
-/// `const fsp = require('fs/promises')` binding form).
+/// bd-1xl17.c / bd-15w28 (36688c671, c6d36a384): `const fsp = require('fs').promises;
+/// fsp.readFile(path)` lowers to `FS_READ_PROMISE_CAPABILITY`.
 #[test]
 fn cjs_require_fs_dot_promises_binding_lowers_bd_1xl17_c() {
     let ops = lower_script_source_ops(
@@ -9462,15 +9737,17 @@ fn cjs_require_fs_dot_promises_binding_lowers_bd_1xl17_c() {
         "cjs_require_fs_dot_promises_binding.js",
     );
     assert!(
-        ops_have_hostcall(&ops, "fs:read"),
-        "fsp.readFile (fsp = require('fs').promises) must lower to an fs:read host effect"
+        ops_have_hostcall(&ops, crate::capability::FS_READ_PROMISE_CAPABILITY),
+        "fsp.readFile (fsp = require('fs').promises) must lower to fs:read_promise"
     );
-    assert!(ops_have_hostcall(&ops, "promise:resolve"));
+    assert_eq!(
+        first_hostcall_arg_count(&ops, crate::capability::FS_READ_PROMISE_CAPABILITY),
+        Some(3),
+    );
 }
 
-/// bd-1xl17.c (sub-object destructure): `const { promises } = require('fs');
-/// promises.readFile(path)` — destructure the promises sub-object off the
-/// synchronous fs module — lowers to a promise-wrapped fs:read.
+/// bd-1xl17.c / bd-15w28 (36688c671, c6d36a384): `const { promises } = require('fs');
+/// promises.readFile(path)` lowers to `FS_READ_PROMISE_CAPABILITY`.
 #[test]
 fn cjs_destructured_promises_off_fs_lowers_bd_1xl17_c() {
     let ops = lower_script_source_ops(
@@ -9479,10 +9756,13 @@ fn cjs_destructured_promises_off_fs_lowers_bd_1xl17_c() {
         "cjs_destructured_promises_off_fs.js",
     );
     assert!(
-        ops_have_hostcall(&ops, "fs:read"),
-        "promises destructured off require('fs'): promises.readFile must lower to fs:read"
+        ops_have_hostcall(&ops, crate::capability::FS_READ_PROMISE_CAPABILITY),
+        "promises destructured off require('fs'): promises.readFile must lower to fs:read_promise"
     );
-    assert!(ops_have_hostcall(&ops, "promise:resolve"));
+    assert_eq!(
+        first_hostcall_arg_count(&ops, crate::capability::FS_READ_PROMISE_CAPABILITY),
+        Some(3),
+    );
 }
 
 /// bd-1xl17.c fail-closed: a `require('fs').promises` binding used only as an
@@ -11605,11 +11885,13 @@ fn lower_class_expression_uses_constructor_instead_of_undefined_placeholder() {
             name: Some(name), ..
         } if name == "render"
     )));
+    // bd-9vouw.24 / bd-62un6: class methods lower to `Ir1Op::DefineMethod`
+    // (recording `[[HomeObject]]` and non-enumerable descriptors) instead of
+    // `Ir1Op::SetProperty`.
     assert!(result.module.ops.iter().any(|op| matches!(
         op,
-        Ir1Op::SetProperty {
+        Ir1Op::DefineMethod {
             key: Ir1PropertyKey::Static(name),
-            ..
         } if name == "render"
     )));
 
@@ -11661,11 +11943,12 @@ fn lower_class_method_separates_exact_key_from_function_display_name_bd_b12xs_6(
             name: Some(name), ..
         } if name == "[property:D800]"
     )));
+    // bd-9vouw.24 / bd-62un6: class methods emit `Ir1Op::DefineMethod` with the
+    // exact UTF-16 property key while preserving the sanitized function display name.
     assert!(result.module.ops.iter().any(|op| matches!(
         op,
-        Ir1Op::SetProperty {
+        Ir1Op::DefineMethod {
             key: Ir1PropertyKey::Static(key),
-            ..
         } if key == &exact
     )));
     assert_ne!(
@@ -13785,9 +14068,10 @@ fn bare_for_in_of_targets_reuse_assignment_bindings_bd_5p1dp() {
         ("value", BindingKind::Let, 1, 1),
         ("left", BindingKind::Let, 1, 1),
         ("right", BindingKind::Const, 1, 1),
-        // A default pattern has one target write on each mutually
-        // exclusive control-flow branch.
-        ("picked", BindingKind::Let, 1, 2),
+        // Default patterns evaluate the fallback into the temporary source
+        // binding before lowering the target once (avoiding exponential op
+        // duplication on nested defaults), so `picked` receives one `AssignOp`.
+        ("picked", BindingKind::Let, 1, 1),
         ("rest", BindingKind::Let, 1, 1),
     ];
 
@@ -16388,12 +16672,12 @@ fn binding_flow_shape_sweeps_match_full_sweeps_bd_9vouw_227() {
         FlowValueShape::EventEmitterEmitMethod,
         FlowValueShape::OwnKeyArray,
         FlowValueShape::OwnKeyJoinMethod,
+        FlowValueShape::FreshArray,
         FlowValueShape::FreshAggregate,
         FlowValueShape::ClosedResult,
         FlowValueShape::BufferObject,
         FlowValueShape::ConstantsObject,
         FlowValueShape::Primitive,
-        FlowValueShape::FreshAggregate,
     ];
     let mut tracked = BindingFlowShapes::default();
     let mut reference = BTreeMap::<BindingId, FlowValueShape>::new();
@@ -16435,6 +16719,7 @@ fn binding_flow_shape_sweeps_match_full_sweeps_bd_9vouw_227() {
                         *shape,
                         FlowValueShape::BufferObject
                             | FlowValueShape::ClosedResult
+                            | FlowValueShape::FreshArray
                             | FlowValueShape::FreshAggregate
                             | FlowValueShape::ConstantsObject
                     ) {

@@ -6276,6 +6276,17 @@ impl InterpreterCore {
                 self.capture_property_resolution_found(key, id, depth);
                 return self.call_prototype_getter(module, &getter, receiver);
             }
+            // RegExp legacy statics (`$1`-`$9`, `lastMatch`, ...) are dynamic
+            // match-state views not seeded onto RegExp's materialized backing
+            // object, so subclasses (`class R extends RegExp {}`) and objects
+            // inheriting from `RegExp` resolve them when walking its backing.
+            if let Some(name) = key.as_str()
+                && is_legacy_regexp_static(name)
+                && self.is_regexp_constructor_backing(id)
+            {
+                self.capture_property_resolution_found(key, id, depth);
+                return self.legacy_regexp_static_value(name);
+            }
             let skip_inherited_buffer_fallback = self.builtin_prototypes.get("Buffer") == Some(&id)
                 && key.as_str().is_some_and(|k| {
                     k != "constructor" && Self::buffer_prototype_method(k).is_none()
@@ -9676,6 +9687,14 @@ impl InterpreterCore {
         })
     }
 
+    fn is_regexp_constructor_backing(&self, id: ObjectId) -> bool {
+        let builtin = BuiltinFunction::standard_constructor("RegExp");
+        Self::builtin_function_own_property_key(&builtin)
+            .ok()
+            .and_then(|key| self.function_prototypes.get(&key))
+            == Some(&id)
+    }
+
     pub(super) fn proxy_aware_has_runtime_property(
         &mut self,
         module: Option<&Ir3Module>,
@@ -9722,6 +9741,8 @@ impl InterpreterCore {
                     .ok_or(InterpreterError::ObjectNotFound { id: id.0 })?;
                 if object.contains_own_runtime_property(key)
                     || self.prototype_getter_at(id, key).is_some()
+                    || (key.as_str().is_some_and(is_legacy_regexp_static)
+                        && self.is_regexp_constructor_backing(id))
                 {
                     return Ok(true);
                 }

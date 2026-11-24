@@ -2287,6 +2287,10 @@ impl InterpreterCore {
             // yields the invalid timer id instead of throwing.
             return Ok(Value::Int(0));
         }
+        let registration_label = match self.active_execution_context_label() {
+            Some(exec_ctx) => registration_label.join(exec_ctx),
+            None => registration_label,
+        };
         let delay_ms = if immediate {
             0
         } else {
@@ -2470,11 +2474,26 @@ impl InterpreterCore {
 
     /// bd-suwvw: queueMicrotask(cb) core — enqueue a plain microtask that
     /// invokes `cb` with no arguments at the next microtask checkpoint.
-    /// Implemented as a `PromiseReaction` against a fresh (unobservable)
-    /// promise so it reuses the audited reaction-drain path.
+    /// Preserves any active execution-context IFC label so `queueMicrotask`
+    /// cannot launder secrets across a microtask boundary.
     pub(super) fn queue_microtask_from_value(
         &mut self,
         callback: &Value,
+    ) -> Result<Value, InterpreterError> {
+        let registration_label = self
+            .active_execution_context_label()
+            .cloned()
+            .unwrap_or(Label::Public);
+        self.queue_microtask_from_value_with_label(callback, registration_label)
+    }
+
+    /// `queueMicrotask(cb)` with explicit caller argument provenance joined
+    /// against any active execution-context (PC / inline callback / promise
+    /// reaction) IFC label and callable-object mutation provenance.
+    pub(super) fn queue_microtask_from_value_with_label(
+        &mut self,
+        callback: &Value,
+        registration_label: Label,
     ) -> Result<Value, InterpreterError> {
         // Any callable, as Promise reactions take: a builtin (a promise's
         // resolve function, `console.log`, a bound function) or an async or
@@ -2491,6 +2510,15 @@ impl InterpreterCore {
                 got: callback.type_name().to_string(),
             });
         };
+        let mut task_label = registration_label;
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            task_label = task_label.join(exec_ctx);
+        }
+        if let Value::Object(object_id) = callback
+            && let Some(callback_label) = self.object_mutation_labels.get(object_id)
+        {
+            task_label = task_label.join(callback_label);
+        }
         // Hash only the callable identity (closure/function handle or typed
         // builtin binding), never its captured heap graph. Prepare the next
         // commitment before changing queue ownership and publish it only when
@@ -2503,7 +2531,7 @@ impl InterpreterCore {
         let previous_promise_bytes = self.promise_runtime_memory_bytes();
         let task = crate::promise_model::Microtask::QueuedCallback {
             handler,
-            label: crate::ifc_artifacts::Label::Public,
+            label: task_label,
         };
         let next_queue_bytes = self
             .event_loop

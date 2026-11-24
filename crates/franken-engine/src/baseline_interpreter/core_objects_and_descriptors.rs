@@ -17028,7 +17028,8 @@ impl InterpreterCore {
                     });
                 }
                 let callback_val = self.read_reg(args.start + 1)?;
-                self.queue_microtask_from_value(&callback_val)
+                let registration_label = self.join_arg_range_label(args)?;
+                self.queue_microtask_from_value_with_label(&callback_val, registration_label)
             }
 
             "builtin:ProcessExit" => {

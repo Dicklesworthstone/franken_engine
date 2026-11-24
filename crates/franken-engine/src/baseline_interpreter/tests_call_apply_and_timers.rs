@@ -7929,6 +7929,61 @@ mod event_loop_timer_microtask_tests {
     }
 
     #[test]
+    fn queue_microtask_preserves_execution_context_and_argument_labels() {
+        let mut core = test_core("microtask-ifc-provenance");
+        core.config
+            .granted_capabilities
+            .insert(RuntimeCapability::Timer);
+        let callback = Value::Closure(push_empty_closure(&mut core, 0).0);
+        core.sync_estimated_memory_bytes().unwrap();
+
+        // 1. Active inline callback / promise reaction context label flows into
+        //    the queued microtask (prevents laundering via queueMicrotask).
+        core.active_inline_callback_context_label = Some(Label::Secret);
+        core.queue_microtask_from_value(&callback).unwrap();
+        core.active_inline_callback_context_label = None;
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+        match core.event_loop.microtasks.dequeue() {
+            Some(crate::promise_model::Microtask::QueuedCallback { label, .. }) => {
+                assert_eq!(label, Label::Secret);
+            }
+            other => panic!("expected QueuedCallback with Secret label, got {other:?}"),
+        }
+        core.sync_estimated_memory_bytes().unwrap();
+
+        // 2. Hostcall `builtin:QueueMicrotask` preserves argument-register
+        //    provenance for Secret while keeping Public callbacks Public.
+        for expected_label in [Label::Public, Label::Secret] {
+            core.write_reg_with_label(0, Value::Undefined, Label::Public)
+                .unwrap();
+            core.write_reg_with_label(1, callback.clone(), expected_label.clone())
+                .unwrap();
+            core.dispatch_builtin_hostcall(
+                "builtin:QueueMicrotask",
+                RegRange { start: 0, count: 2 },
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+            match core.event_loop.microtasks.dequeue() {
+                Some(crate::promise_model::Microtask::QueuedCallback { label, .. }) => {
+                    assert_eq!(label, expected_label);
+                }
+                other => {
+                    panic!("expected QueuedCallback with {expected_label:?}, got {other:?}")
+                }
+            }
+            core.sync_estimated_memory_bytes().unwrap();
+        }
+    }
+
+    #[test]
     fn timer_ordering() {
         // Shorter-delay timers must fire before longer-delay timers, even when
         // scheduled in the opposite order. Observed via the deterministic

@@ -941,7 +941,9 @@ fn promise_reaction_returns_preserve_captured_labels_at_the_console_boundary() {
                      const holder = {{marker: 9492, state, input, result}};"
                 );
                 let module = module(&source);
-                let mut core = InterpreterCore::new(config(false), "reaction-return-provenance");
+                let mut cfg = config(false);
+                cfg.granted_capabilities.insert(RuntimeCapability::Timer);
+                let mut core = InterpreterCore::new(cfg, "reaction-return-provenance");
                 core.execute(&module).expect("pending reaction setup");
                 let holder = core
                     .heap
@@ -1139,13 +1141,14 @@ fn native_promise_getters_restore_context_and_keep_exact_abrupt_values() {
         core.sync_estimated_memory_bytes().unwrap();
         core.resolve_promise_with_value(Some(&module), result, value.clone(), Label::Secret)
             .expect("catchable getter completion resolves or rejects the target");
-        let expected = if throws {
-            PromiseState::Rejected(reason)
-        } else {
-            PromiseState::Fulfilled(core.promise_value(&value).unwrap())
-        };
         let record = core.promise_store.get(result).unwrap();
-        assert_eq!(record.state, expected);
+        match (&record.state, throws) {
+            (PromiseState::Rejected(actual), true) => assert_eq!(actual, &reason),
+            (PromiseState::Fulfilled(actual), false) => {
+                assert_eq!(core.js_value_to_value(actual), value);
+            }
+            (other, _) => panic!("unexpected promise state for throws={throws}: {other:?}"),
+        }
         assert_eq!(record.label, Label::Secret);
         assert_eq!(
             core.heap[state.0 as usize].properties.get("calls"),

@@ -168,3 +168,21 @@ fn regexp_prototype_compile_matches_node_bd_9vouw_241() {
     }
     assert_eq!(output.lines().count(), COMPILE_NODE_OUTPUT.lines().count());
 }
+
+#[test]
+fn regexp_subclass_inherits_legacy_statics_in_operator_and_respects_overrides() {
+    let output = console_output(
+        r#"class R extends RegExp {}
+new R('(alpha)-(beta)').exec('alpha-beta');
+console.log(R.$1, R.$2, R.lastMatch, '$1' in R, 'lastMatch' in R);
+Object.defineProperty(R, '$1', { value: 'shadowed', configurable: true });
+console.log(R.$1, RegExp.$1);
+delete R.$1;
+console.log(R.$1);"#,
+    )
+    .expect("subclass legacy statics program runs");
+    assert_eq!(
+        output,
+        "alpha beta alpha-beta true true\nshadowed alpha\nalpha"
+    );
+}

@@ -889,6 +889,8 @@ fn transitive_discovery_does_not_poison_lowering_only_globals() {
     "#;
     assert_eq!(eval_console(require_then_timers), "function\nundefined");
 
+    // Math is now a first-class ES2020 runtime global (`typeof Math === "object"`),
+    // matching Node/V8 while transitive discovery preserves access to it.
     let math = r#"
         function probeMath() {
           return function () { return () => typeof Math; };
@@ -896,7 +898,7 @@ fn transitive_discovery_does_not_poison_lowering_only_globals() {
         console.log(Math.abs(-3));
         console.log(probeMath()()());
     "#;
-    assert_eq!(eval_console(math), "3\nundefined");
+    assert_eq!(eval_console(math), "3\nobject");
 }
 
 #[test]
@@ -929,10 +931,23 @@ fn transitive_capture_preserves_hoisted_static_global_shadow() {
 
 #[test]
 fn transitive_lexical_require_keeps_engine_ambient_denial() {
+    // A lexically shadowed `require` binding captured across two hops calls
+    // the local JS function without acquiring ambient `module_load` authority.
+    let shadowed = r#"
+        function outer() {
+          const require = () => 21;
+          function middle() { return () => require('x'); }
+          return middle();
+        }
+        console.log(outer()());
+    "#;
+    assert_eq!(eval_console(shadowed), "21");
+
+    // An unshadowed transitive `require('x')` must still fail closed with an
+    // ambient authority violation.
     let err = eval_err(
         r#"
             function outer() {
-              const require = () => 21;
               function middle() { return () => require('x'); }
               return middle();
             }
@@ -941,7 +956,7 @@ fn transitive_lexical_require_keeps_engine_ambient_denial() {
     );
     assert!(
         err.contains("ambient authority violation"),
-        "lexically shadowed require must retain engine ambient denial, got: {err}"
+        "unshadowed transitive require must retain engine ambient denial, got: {err}"
     );
 }
 

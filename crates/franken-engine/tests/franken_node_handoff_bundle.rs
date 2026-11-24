@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use frankenengine_engine::engine_product_blocker_ledger::{
     BlockerLedgerGate, BlockerSeverity, COMPONENT as LEDGER_COMPONENT, RemediationStatus,
     SCHEMA_VERSION as LEDGER_SCHEMA_VERSION, build_seed_ledger,
+    derive_ledger_from_compat_corpus_bytes,
 };
 use serde::Deserialize;
 
@@ -317,6 +318,82 @@ fn rgc_408c_seed_blocker_ledger_is_usable_handoff_input() {
         report.cohort_count > 0,
         "gate report must retain cohort counts"
     );
+}
+
+#[test]
+fn rgc_408c_corpus_derived_blocker_ledger_is_usable_handoff_input() {
+    let corpus_bytes = serde_json::to_vec(&serde_json::json!({
+        "corpus": {
+            "corpus_version": "compat-corpus-v2-handoff-test",
+            "generated_at_utc": "2026-11-18T17:10:22Z",
+            "result_digest": "sha256:handoff-test"
+        },
+        "run_provenance": {
+            "franken_node_build_git_sha": "7d507dbeb71e"
+        },
+        "totals": {
+            "total_test_cases": 10,
+            "passed_test_cases": 8,
+            "failed_test_cases": 2,
+            "errored_test_cases": 0
+        },
+        "bands": [
+            { "band": "core", "total": 6, "passed": 5 },
+            { "band": "edge", "total": 4, "passed": 3 }
+        ],
+        "per_test_results": [
+            { "test_id": "tc::crypto::0022", "api_family": "crypto", "band": "core", "risk_band": "critical", "status": "fail" },
+            { "test_id": "tc::cluster::0012", "api_family": "cluster", "band": "edge", "risk_band": "medium", "status": "fail" }
+        ],
+        "failing_tests_tracking": [
+            {
+                "test_id": "tc::crypto::0022",
+                "api_family": "crypto",
+                "failure_class": "engine_crash",
+                "reason": "interpreter: capability denied: console:log:confidentiality",
+                "investigation_bead_id": "bd-y4t2i"
+            },
+            {
+                "test_id": "tc::cluster::0012",
+                "api_family": "cluster",
+                "failure_class": "engine_crash",
+                "reason": "lowering: ambient authority violation: access to 'cluster instanceof unauthenticated constructor'",
+                "investigation_bead_id": "bd-zyp0c"
+            }
+        ]
+    }))
+    .expect("corpus JSON should serialize");
+
+    let ledger =
+        derive_ledger_from_compat_corpus_bytes(&corpus_bytes, Some("2026-11-18T12:00:00Z"))
+            .expect("corpus derivation should succeed");
+    assert_eq!(ledger.version, LEDGER_SCHEMA_VERSION);
+    assert_eq!(ledger.blockers.len(), 2);
+    assert!(ledger.corpus_provenance.is_some());
+    assert!(!ledger.cohort_rollups.is_empty());
+
+    let orphaned_unresolved: Vec<_> = ledger
+        .blockers
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.severity,
+                BlockerSeverity::Blocking | BlockerSeverity::Degraded
+            ) && !entry.remediation.is_resolved()
+                && entry.tracking_bead.as_deref().unwrap_or("").is_empty()
+                && entry.owner.as_deref().unwrap_or("").is_empty()
+        })
+        .collect();
+    assert!(
+        orphaned_unresolved.is_empty(),
+        "corpus-derived ledger must not contain orphaned unresolved blocking/degraded entries"
+    );
+
+    let report = BlockerLedgerGate::with_defaults().evaluate(&ledger);
+    assert_eq!(report.schema_version, LEDGER_SCHEMA_VERSION);
+    assert_eq!(report.component, LEDGER_COMPONENT);
+    assert_eq!(report.total_blockers, 2);
+    assert!(report.cohort_count >= 2);
 }
 
 #[test]

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use frankenengine_engine::engine_product_blocker_ledger::{
     BEAD_ID, BlockerLedger, BlockerLedgerGate, BlockerSeverity, COMPONENT, RemediationStatus,
-    build_seed_ledger,
+    derive_ledger_from_compat_corpus_bytes,
 };
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +15,8 @@ pub struct EmitConfig {
     pub artifact_dir: PathBuf,
     pub beads_json: PathBuf,
     pub support_contract_json: PathBuf,
+    pub corpus_results_json: PathBuf,
+    pub engine_commit_timestamp_utc: Option<String>,
     pub trace_id: String,
     pub decision_id: String,
     pub policy_id: String,
@@ -182,7 +184,16 @@ pub fn emit_bundle(config: &EmitConfig) -> Result<EmitReport, String> {
     // Validate downstream handoff bead exists and is completed before proceeding
     validate_downstream_handoff_bead(&support_contract, &bead_index)?;
 
-    let mut ledger = build_seed_ledger();
+    let corpus_bytes = fs::read(&config.corpus_results_json).map_err(|error| {
+        format!(
+            "failed to read compatibility corpus results {}: {error}",
+            config.corpus_results_json.display()
+        )
+    })?;
+    let mut ledger = derive_ledger_from_compat_corpus_bytes(
+        &corpus_bytes,
+        config.engine_commit_timestamp_utc.as_deref(),
+    )?;
     enrich_ledger(&mut ledger, &bead_index)?;
 
     let gate_report = BlockerLedgerGate::with_defaults().evaluate(&ledger);
@@ -226,6 +237,8 @@ fn parse_args(args: Vec<String>) -> Result<(EmitConfig, bool), String> {
     let mut artifact_dir = None;
     let mut beads_json = None;
     let mut support_contract_json = None;
+    let mut corpus_results_json = None;
+    let mut engine_commit_timestamp_utc = None;
     let mut trace_id = None;
     let mut decision_id = None;
     let mut policy_id = None;
@@ -246,6 +259,15 @@ fn parse_args(args: Vec<String>) -> Result<(EmitConfig, bool), String> {
             "--support-contract-json" => {
                 index += 1;
                 support_contract_json = Some(path_arg(&args, index, "--support-contract-json")?);
+            }
+            "--corpus-results-json" => {
+                index += 1;
+                corpus_results_json = Some(path_arg(&args, index, "--corpus-results-json")?);
+            }
+            "--engine-commit-timestamp-utc" => {
+                index += 1;
+                engine_commit_timestamp_utc =
+                    Some(string_arg(&args, index, "--engine-commit-timestamp-utc")?);
             }
             "--trace-id" => {
                 index += 1;
@@ -285,6 +307,9 @@ fn parse_args(args: Vec<String>) -> Result<(EmitConfig, bool), String> {
                 .ok_or_else(|| "missing required --beads-json <path>".to_string())?,
             support_contract_json: support_contract_json
                 .ok_or_else(|| "missing required --support-contract-json <path>".to_string())?,
+            corpus_results_json: corpus_results_json
+                .ok_or_else(|| "missing required --corpus-results-json <path>".to_string())?,
+            engine_commit_timestamp_utc,
             trace_id: trace_id
                 .unwrap_or_else(|| "trace-rgc-engine-product-blocker-ledger-local".to_string()),
             decision_id: decision_id
@@ -311,8 +336,9 @@ fn string_arg(args: &[String], index: usize, flag: &str) -> Result<String, Strin
 fn usage() -> String {
     [
         "franken_engine_product_blocker_ledger usage:",
-        "  cargo run -p frankenengine-engine --bin franken_engine_product_blocker_ledger -- \\",
+        "  cargo run -p frankenengine-engine --features governance-surfaces --bin franken_engine_product_blocker_ledger -- \\",
         "      --artifact-dir <path> --beads-json <path> --support-contract-json <path> \\",
+        "      --corpus-results-json <path> [--engine-commit-timestamp-utc <rfc3339>] \\",
         "      [--trace-id <id>] [--decision-id <id>] [--policy-id <id>] \\",
         "      [--generated-at-utc <rfc3339>] [--emit-local-bundle-json]",
     ]
@@ -572,7 +598,9 @@ fn remediation_from_bead(
     existing: RemediationStatus,
 ) -> RemediationStatus {
     match bead.status.as_str() {
-        "closed" => RemediationStatus::Verified,
+        // A failing corpus case cannot be marked Verified solely from bead
+        // status while the compatibility corpus itself still fails it.
+        "closed" => RemediationStatus::FixLanded,
         "in_progress" => RemediationStatus::InProgress,
         "blocked" => RemediationStatus::Investigating,
         "open" => {
@@ -746,17 +774,75 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use frankenengine_engine::engine_product_blocker_ledger::build_seed_ledger;
+
+    fn sample_corpus_json_bytes() -> Vec<u8> {
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "corpus": {
+                "corpus_version": "compat-corpus-v2-test",
+                "generated_at_utc": "2026-11-18T17:10:22.324477969+00:00",
+                "result_digest": "sha256:test-result-digest"
+            },
+            "run_provenance": {
+                "franken_node_build_git_sha": "7d507dbeb71e",
+                "binary_sha256": "sha256:test-binary"
+            },
+            "totals": {
+                "total_test_cases": 10,
+                "passed_test_cases": 7,
+                "failed_test_cases": 3,
+                "errored_test_cases": 0
+            },
+            "bands": [
+                { "band": "core", "total": 6, "passed": 4 },
+                { "band": "edge", "total": 2, "passed": 2 },
+                { "band": "high-value", "total": 2, "passed": 1 }
+            ],
+            "per_test_results": [
+                { "test_id": "tc::crypto::0022", "api_family": "crypto", "band": "core", "risk_band": "critical", "status": "fail" },
+                { "test_id": "tc::cluster::0012", "api_family": "cluster", "band": "core", "risk_band": "medium", "status": "fail" },
+                { "test_id": "tc::stream::0023", "api_family": "stream", "band": "high-value", "risk_band": "high", "status": "fail" }
+            ],
+            "failing_tests_tracking": [
+                {
+                    "test_id": "tc::crypto::0022",
+                    "api_family": "crypto",
+                    "failure_class": "engine_crash",
+                    "reason": "Native execution failed: interpreter: capability denied: console:log:confidentiality",
+                    "investigation_bead_id": "bd-y4t2i",
+                    "investigation_status": "open"
+                },
+                {
+                    "test_id": "tc::cluster::0012",
+                    "api_family": "cluster",
+                    "failure_class": "engine_crash",
+                    "reason": "lowering: ambient authority violation: access to 'cluster instanceof unauthenticated constructor'",
+                    "investigation_bead_id": "bd-zyp0c",
+                    "investigation_status": "open"
+                },
+                {
+                    "test_id": "tc::stream::0023",
+                    "api_family": "stream",
+                    "failure_class": "output_mismatch",
+                    "reason": "output mismatch vs bun reference (r1,r2 vs r1r2)",
+                    "investigation_bead_id": "bd-m8vaa.1",
+                    "investigation_status": "open"
+                }
+            ]
+        }))
+        .expect("sample corpus JSON must serialize")
+    }
 
     fn test_emit_config() -> EmitConfig {
         EmitConfig {
             artifact_dir: PathBuf::from("/tmp/rgc_engine_product_blocker_ledger_tests"),
             beads_json: PathBuf::from("/tmp/unused_beads.json"),
             support_contract_json: PathBuf::from("/tmp/unused_support_surface_contract.json"),
+            corpus_results_json: PathBuf::from("/tmp/unused_corpus_results.json"),
+            engine_commit_timestamp_utc: Some("2026-11-18T12:00:00Z".to_string()),
             trace_id: "trace-test".to_string(),
             decision_id: "decision-test".to_string(),
             policy_id: "policy-test".to_string(),
-            generated_at_utc: "2026-03-22T16:20:00Z".to_string(),
+            generated_at_utc: "2026-11-18T18:00:00Z".to_string(),
         }
     }
 
@@ -786,14 +872,18 @@ mod tests {
 
     #[test]
     fn cohort_rollup_artifact_sorts_rows_and_blocker_ids() {
-        let mut ledger = build_seed_ledger();
+        let mut ledger = derive_ledger_from_compat_corpus_bytes(
+            &sample_corpus_json_bytes(),
+            Some("2026-11-18T12:00:00Z"),
+        )
+        .expect("corpus derivation should succeed");
         ledger.cohort_rollups.reverse();
-        let tier_one = ledger
+        let core_band = ledger
             .cohort_rollups
             .iter_mut()
-            .find(|rollup| rollup.cohort_name == "tier_1_critical")
-            .expect("tier_1_critical rollup must exist");
-        tier_one.blocker_ids.reverse();
+            .find(|rollup| rollup.cohort_name == "band:core")
+            .expect("band:core rollup must exist");
+        core_band.blocker_ids.reverse();
 
         let artifact = build_cohort_rollup_artifact(&ledger, &test_emit_config());
         let cohort_names = artifact
@@ -803,23 +893,34 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             cohort_names,
-            vec!["cli_surface", "react_ecosystem", "tier_1_critical"]
+            vec![
+                "band:core",
+                "band:edge",
+                "band:high-value",
+                "cluster:ambient_authority_lowering",
+                "cluster:ifc_refusal",
+                "cluster:output_mismatch",
+            ]
         );
 
-        let tier_one = artifact
+        let core_band = artifact
             .cohort_rollups
             .iter()
-            .find(|rollup| rollup.cohort_name == "tier_1_critical")
-            .expect("tier_1_critical rollup must exist");
+            .find(|rollup| rollup.cohort_name == "band:core")
+            .expect("band:core rollup must exist");
         assert_eq!(
-            tier_one.blocker_ids,
-            vec!["blk_cjs_interop", "blk_native_addon"]
+            core_band.blocker_ids,
+            vec!["tc::cluster::0012", "tc::crypto::0022"]
         );
     }
 
     #[test]
     fn owner_routing_report_sorts_routes_by_blocker_id() {
-        let mut ledger = build_seed_ledger();
+        let mut ledger = derive_ledger_from_compat_corpus_bytes(
+            &sample_corpus_json_bytes(),
+            Some("2026-11-18T12:00:00Z"),
+        )
+        .expect("corpus derivation should succeed");
         ledger.blockers.reverse();
 
         let report = build_owner_routing_report(
@@ -835,15 +936,22 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             route_ids,
-            vec![
-                "blk_cjs_interop",
-                "blk_cli_help",
-                "blk_native_addon",
-                "blk_obs_mode",
-                "blk_react_ssr",
-                "blk_regex_unicode",
-            ]
+            vec!["tc::cluster::0012", "tc::crypto::0022", "tc::stream::0023"]
         );
+    }
+
+    #[test]
+    fn parse_args_requires_corpus_results_json() {
+        let err = parse_args(vec![
+            "--artifact-dir".to_string(),
+            "/tmp/out".to_string(),
+            "--beads-json".to_string(),
+            "/tmp/beads.json".to_string(),
+            "--support-contract-json".to_string(),
+            "/tmp/support.json".to_string(),
+        ])
+        .expect_err("missing --corpus-results-json must fail closed");
+        assert!(err.contains("--corpus-results-json"));
     }
 
     #[test]

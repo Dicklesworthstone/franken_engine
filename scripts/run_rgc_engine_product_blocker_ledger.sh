@@ -28,12 +28,15 @@ cohort_rollup_path="${run_dir}/cohort_readiness_rollup.json"
 owner_routing_path="${run_dir}/owner_routing_report.json"
 gate_report_path="${run_dir}/gate_report.json"
 copied_support_contract_path="${run_dir}/support_surface_contract.json"
+copied_corpus_results_path="${run_dir}/compatibility_corpus_results.json"
 beads_snapshot_path="${run_dir}/beads_snapshot.json"
 step_logs_dir="${run_dir}/step_logs"
 
 contract_doc="docs/RGC_ENGINE_PRODUCT_BLOCKER_LEDGER_V1.md"
 contract_json="docs/engine_product_blocker_ledger_v1.json"
 support_contract_json="${RGC_ENGINE_PRODUCT_BLOCKER_LEDGER_SUPPORT_CONTRACT_PATH:-docs/support_surface_contract.json}"
+corpus_results_json="${RGC_ENGINE_PRODUCT_BLOCKER_LEDGER_CORPUS_RESULTS_PATH:-${root_dir}/../franken_node/artifacts/13/compatibility_corpus_results.json}"
+engine_commit_timestamp_utc="${RGC_ENGINE_PRODUCT_BLOCKER_LEDGER_ENGINE_COMMIT_TIMESTAMP_UTC:-$(git show -s --format=%cI HEAD 2>/dev/null || true)}"
 
 trace_id="trace-rgc-engine-product-blocker-ledger-${timestamp}"
 decision_id="decision-rgc-engine-product-blocker-ledger-${timestamp}"
@@ -177,6 +180,8 @@ write_validation_step_log() {
     echo "==> validate source inputs"
     echo "contract_json=${contract_json}"
     echo "support_contract_json=${support_contract_json}"
+    echo "corpus_results_json=${corpus_results_json}"
+    echo "engine_commit_timestamp_utc=${engine_commit_timestamp_utc:-unset}"
     echo "beads_snapshot_path=${beads_snapshot_path}"
     echo "stale_after_hours=${stale_after_hours}"
     if [[ "${validation_outcome}" == "pass" ]]; then
@@ -234,11 +239,18 @@ run_step() {
 }
 
 run_emit_bundle_step() {
-  run_step "cargo run -p frankenengine-engine --bin franken_engine_product_blocker_ledger -- --artifact-dir ${run_dir} --beads-json ${beads_snapshot_path} --support-contract-json ${support_contract_json}" \
-    cargo run -p frankenengine-engine --bin franken_engine_product_blocker_ledger -- \
+  local -a extra_args=()
+  if [[ -n "${engine_commit_timestamp_utc}" ]]; then
+    extra_args+=(--engine-commit-timestamp-utc "${engine_commit_timestamp_utc}")
+  fi
+
+  run_step "cargo run -p frankenengine-engine --features governance-surfaces --bin franken_engine_product_blocker_ledger -- --artifact-dir ${run_dir} --beads-json ${beads_snapshot_path} --support-contract-json ${support_contract_json} --corpus-results-json ${copied_corpus_results_path}" \
+    cargo run -p frankenengine-engine --features governance-surfaces --bin franken_engine_product_blocker_ledger -- \
       --artifact-dir "${run_dir}" \
       --beads-json "${beads_snapshot_path}" \
       --support-contract-json "${support_contract_json}" \
+      --corpus-results-json "${copied_corpus_results_path}" \
+      "${extra_args[@]+"${extra_args[@]}"}" \
       --trace-id "${trace_id}" \
       --decision-id "${decision_id}" \
       --policy-id "${policy_id}" \
@@ -311,6 +323,24 @@ validate_inputs() {
     validation_errors+=("bead snapshot is not a JSON array: ${beads_snapshot_path}")
   fi
 
+  if [[ ! -f "${corpus_results_json}" ]]; then
+    validation_errors+=("missing compatibility corpus results input (set RGC_ENGINE_PRODUCT_BLOCKER_LEDGER_CORPUS_RESULTS_PATH): ${corpus_results_json}")
+  else
+    commands_run+=("jq empty ${corpus_results_json}")
+    if ! jq -e '.' "${corpus_results_json}" >/dev/null 2>&1; then
+      validation_errors+=("compatibility corpus results JSON is invalid: ${corpus_results_json}")
+    elif ! jq -e '
+        ((.corpus.corpus_version // "") | length > 0)
+        and ((.corpus.generated_at_utc // "") | length > 0)
+        and ((.run_provenance.franken_node_build_git_sha // "") | length > 0)
+        and ((.totals.total_test_cases // 0) > 0)
+        and ((.bands // []) | length > 0)
+        and (((.failing_tests_tracking // []) | length) == ((.totals.failed_test_cases // 0) + (.totals.errored_test_cases // 0)))
+      ' "${corpus_results_json}" >/dev/null 2>&1; then
+      validation_errors+=("compatibility corpus results missing required provenance/totals fields: ${corpus_results_json}")
+    fi
+  fi
+
   if (( ${#validation_errors[@]} > 0 )); then
     write_validation_step_log "fail"
     printf '%s\n' "${validation_errors[@]}" >&2
@@ -318,6 +348,7 @@ validate_inputs() {
   fi
 
   cp "${support_contract_json}" "${copied_support_contract_path}"
+  cp "${corpus_results_json}" "${copied_corpus_results_path}"
   write_validation_step_log "pass"
   return 0
 }
@@ -335,6 +366,7 @@ assert_required_artifacts() {
     "${owner_routing_path}" \
     "${gate_report_path}" \
     "${copied_support_contract_path}" \
+    "${copied_corpus_results_path}" \
     "${beads_snapshot_path}"; do
     if [[ ! -f "${artifact}" ]]; then
       missing+=("${artifact}")
@@ -426,6 +458,8 @@ write_manifest() {
     --arg replay_command "${replay_command}" \
     --arg support_contract_path "${copied_support_contract_path}" \
     --arg beads_snapshot_path "${beads_snapshot_path}" \
+    --arg corpus_results_path "${copied_corpus_results_path}" \
+    --arg engine_commit_timestamp_utc "${engine_commit_timestamp_utc}" \
     --arg ledger_path "${ledger_path}" \
     --arg cohort_rollup_path "${cohort_rollup_path}" \
     --arg owner_routing_path "${owner_routing_path}" \
@@ -451,7 +485,9 @@ write_manifest() {
       replay_command: $replay_command,
       inputs: {
         support_surface_contract: $support_contract_path,
-        beads_snapshot: $beads_snapshot_path
+        beads_snapshot: $beads_snapshot_path,
+        compatibility_corpus_results: $corpus_results_path,
+        engine_commit_timestamp_utc: (if ($engine_commit_timestamp_utc | length) > 0 then $engine_commit_timestamp_utc else null end)
       },
       artifacts: {
         engine_product_blocker_ledger: $ledger_path,
@@ -459,6 +495,7 @@ write_manifest() {
         owner_routing_report: $owner_routing_path,
         gate_report: (if $gate_report_exists then $gate_report_path else null end),
         support_surface_contract: $support_contract_path,
+        compatibility_corpus_results: $corpus_results_path,
         beads_snapshot: $beads_snapshot_path,
         events: "events.jsonl",
         commands: "commands.txt",
@@ -477,36 +514,36 @@ run_mode() {
     run_emit_bundle_step || mode_exit=$?
     ;;
   check)
-    run_step "cargo check -p frankenengine-engine --bin franken_engine_product_blocker_ledger --test engine_product_blocker_ledger" \
-      cargo check -p frankenengine-engine --bin franken_engine_product_blocker_ledger --test engine_product_blocker_ledger || mode_exit=$?
+    run_step "cargo check -p frankenengine-engine --features governance-surfaces --bin franken_engine_product_blocker_ledger --test engine_product_blocker_ledger" \
+      cargo check -p frankenengine-engine --features governance-surfaces --bin franken_engine_product_blocker_ledger --test engine_product_blocker_ledger || mode_exit=$?
     if [[ "${mode_exit}" -eq 0 ]]; then
       run_emit_bundle_step || mode_exit=$?
     fi
     ;;
   test)
-    run_step "cargo test -p frankenengine-engine --test engine_product_blocker_ledger" \
-      cargo test -p frankenengine-engine --test engine_product_blocker_ledger || mode_exit=$?
+    run_step "cargo test -p frankenengine-engine --features governance-surfaces --test engine_product_blocker_ledger" \
+      cargo test -p frankenengine-engine --features governance-surfaces --test engine_product_blocker_ledger || mode_exit=$?
     if [[ "${mode_exit}" -eq 0 ]]; then
       run_emit_bundle_step || mode_exit=$?
     fi
     ;;
   clippy)
-    run_step "cargo clippy -p frankenengine-engine --bin franken_engine_product_blocker_ledger --test engine_product_blocker_ledger -- -D warnings" \
-      cargo clippy -p frankenengine-engine --bin franken_engine_product_blocker_ledger --test engine_product_blocker_ledger -- -D warnings || mode_exit=$?
+    run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_engine_product_blocker_ledger --test engine_product_blocker_ledger -- -D warnings" \
+      cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_engine_product_blocker_ledger --test engine_product_blocker_ledger -- -D warnings || mode_exit=$?
     if [[ "${mode_exit}" -eq 0 ]]; then
       run_emit_bundle_step || mode_exit=$?
     fi
     ;;
   ci)
-    run_step "cargo check -p frankenengine-engine --bin franken_engine_product_blocker_ledger --test engine_product_blocker_ledger" \
-      cargo check -p frankenengine-engine --bin franken_engine_product_blocker_ledger --test engine_product_blocker_ledger || mode_exit=$?
+    run_step "cargo check -p frankenengine-engine --features governance-surfaces --bin franken_engine_product_blocker_ledger --test engine_product_blocker_ledger" \
+      cargo check -p frankenengine-engine --features governance-surfaces --bin franken_engine_product_blocker_ledger --test engine_product_blocker_ledger || mode_exit=$?
     if [[ "${mode_exit}" -eq 0 ]]; then
-      run_step "cargo test -p frankenengine-engine --test engine_product_blocker_ledger" \
-        cargo test -p frankenengine-engine --test engine_product_blocker_ledger || mode_exit=$?
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test engine_product_blocker_ledger" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test engine_product_blocker_ledger || mode_exit=$?
     fi
     if [[ "${mode_exit}" -eq 0 ]]; then
-      run_step "cargo clippy -p frankenengine-engine --bin franken_engine_product_blocker_ledger --test engine_product_blocker_ledger -- -D warnings" \
-        cargo clippy -p frankenengine-engine --bin franken_engine_product_blocker_ledger --test engine_product_blocker_ledger -- -D warnings || mode_exit=$?
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_engine_product_blocker_ledger --test engine_product_blocker_ledger -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_engine_product_blocker_ledger --test engine_product_blocker_ledger -- -D warnings || mode_exit=$?
     fi
     if [[ "${mode_exit}" -eq 0 ]]; then
       run_emit_bundle_step || mode_exit=$?

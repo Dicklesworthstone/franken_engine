@@ -21,16 +21,25 @@ The acceptance layer adds:
 
 ## Inputs
 
-The blocker-ledger bundle consumes three local truth sources:
+The blocker-ledger bundle consumes four authoritative truth sources (no synthetic
+seed blockers are reachable from the emitter binary; see `bd-9vouw.22`):
 
 1. `crates/franken-engine/src/engine_product_blocker_ledger.rs`
-   The canonical engine-side blocker and cohort model plus default gate logic.
+   The canonical engine-side blocker and cohort model, compatibility-corpus
+   classifier/derivation logic, and default gate logic.
 2. `docs/support_surface_contract.json`
    The engine-owned support boundary and downstream product-ready delegation
    rule.
 3. `br list --all --json`
    A live bead snapshot used to enrich blocker routing with real assignees and
    current bead status.
+4. `franken_node/artifacts/13/compatibility_corpus_results.json`
+   (configured via `RGC_ENGINE_PRODUCT_BLOCKER_LEDGER_CORPUS_RESULTS_PATH` /
+   `--corpus-results-json`): the measured lockstep compatibility-corpus results
+   from which blocker rows (keyed by corpus `test_id`), band/cluster rollups,
+   `franken_node` commit SHA, and corpus artifact SHA-256 are derived. The
+   emitter fails closed if this file is missing, malformed, or older than the
+   engine commit timestamp (`--engine-commit-timestamp-utc`).
 
 The emission path is:
 
@@ -46,6 +55,7 @@ must contain:
 - `owner_routing_report.json`
 - `gate_report.json`
 - `support_surface_contract.json`
+- `compatibility_corpus_results.json`
 - `beads_snapshot.json`
 - `run_manifest.json`
 - `events.jsonl`
@@ -152,6 +162,7 @@ bundle now requires:
 - `owner_routing_report.json`
 - `gate_report.json`
 - `support_surface_contract.json`
+- `compatibility_corpus_results.json`
 - `beads_snapshot.json`
 - at least one `step_logs/step_*.log`
 

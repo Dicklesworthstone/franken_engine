@@ -34,6 +34,7 @@
     "owner_routing_report.json",
     "gate_report.json",
     "support_surface_contract.json",
+    "compatibility_corpus_results.json",
     "beads_snapshot.json",
     "step_logs/step_*.log"
   ],
@@ -44,6 +45,9 @@
     "missing_tracking_bead_in_snapshot",
     "unresolved_blocker_without_owner_or_bead",
     "stale_support_surface_contract",
+    "missing_compatibility_corpus_results",
+    "invalid_compatibility_corpus_results",
+    "stale_compatibility_corpus_results",
     "missing_required_bundle_artifacts"
   ],
   "gate_runner": {
@@ -59,6 +63,6 @@
     "cat artifacts/.../trace_ids.json",
     "cat artifacts/.../commands.txt",
     "cat artifacts/.../step_logs/step_000.log",
-    "rch exec -- env RUSTUP_TOOLCHAIN=nightly CARGO_TARGET_DIR=$PWD/target_rch_rgc_engine_product_blocker_ledger_verify CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 cargo test -p frankenengine-engine --test engine_product_blocker_ledger"
+    "rch exec -- env RUSTUP_TOOLCHAIN=nightly CARGO_TARGET_DIR=$PWD/target_rch_rgc_engine_product_blocker_ledger_verify CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 cargo test -p frankenengine-engine --features governance-surfaces --test engine_product_blocker_ledger"
   ]
 }

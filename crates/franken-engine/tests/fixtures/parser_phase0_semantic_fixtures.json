@@ -42,7 +42,7 @@
       "family_id": "literal.undefined",
       "goal": "script",
       "source": "undefined",
-      "expected_hash": "sha256:f84557d8a033cabd589f0df250c7de6d836306e23af88b40b12e526036e0f743"
+      "expected_hash": "sha256:a21b06c8a88b4baeb81c1162ecc46ce7a9d24454d6083dd3b4128acfedb3eca1"
     },
     {
       "id": "script_await",

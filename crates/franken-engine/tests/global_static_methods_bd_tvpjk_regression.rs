@@ -12,7 +12,7 @@
 //! arbitrary hostcall capabilities into guest-callable values.
 use frankenengine_engine::HybridRouter;
 use frankenengine_engine::ast::ParseGoal;
-use frankenengine_engine::ir_contract::{Ir0Module, Ir1Op};
+use frankenengine_engine::ir_contract::{Ir0Module, Ir1Op, Ir1PropertyKey};
 use frankenengine_engine::lowering_pipeline::{
     LoweringContext, lower_ir0_to_ir1, lower_ir0_to_ir3,
 };
@@ -209,20 +209,24 @@ fn array_is_array_value_respects_lexical_shadowing() {
 
 #[test]
 fn array_is_array_factory_lowering_is_narrow() {
-    fn collect_hostcalls<'a>(ops: &'a [Ir1Op], out: &mut Vec<(&'a str, u32)>) {
+    fn collect_ops<'a>(ops: &'a [Ir1Op], out: &mut Vec<&'a Ir1Op>) {
         for op in ops {
+            out.push(op);
             match op {
-                Ir1Op::HostCall {
-                    capability,
-                    arg_count,
-                } => out.push((capability.as_str(), *arg_count)),
                 Ir1Op::DeclareFunction { body_ops, .. }
-                | Ir1Op::CreateFunction { body_ops, .. } => collect_hostcalls(body_ops, out),
+                | Ir1Op::CreateFunction { body_ops, .. } => collect_ops(body_ops, out),
                 _ => {}
             }
         }
     }
 
+    // bd-9vouw.366 (2a427674d) / bd-9vouw.507: `Array` is a mutable standard
+    // builtin receiver, so both value reads (`Array.isArray`, `Array["isArray"]`)
+    // and direct calls (`Array.isArray([])`, `Array["isArray"]([])`) resolve via
+    // runtime `LoadName("Array")` + `GetProperty` (`Static("isArray")` for dot
+    // access, `Dynamic` for computed `["isArray"]`) (+ `CallMethod`) rather
+    // than static `builtin:ArrayIsArray*` hostcalls, while lexical shadowing
+    // stays bound locally.
     let source = "let first = Array.isArray; let second = Array[\"isArray\"]; \
                   Array.isArray([]); Array[\"isArray\"]([]); first === second;";
     let lower = || {
@@ -241,43 +245,59 @@ fn array_is_array_factory_lowering_is_narrow() {
 
     let (ir1, first) = lower();
     let (_, second) = lower();
-    let mut hostcalls = Vec::new();
-    collect_hostcalls(&ir1.ops, &mut hostcalls);
+    let mut ops = Vec::new();
+    collect_ops(&ir1.ops, &mut ops);
     assert_eq!(
-        hostcalls
-            .iter()
-            .filter(|(capability, _)| *capability == "builtin:ArrayIsArrayFunction")
-            .copied()
-            .collect::<Vec<_>>(),
-        vec![
-            ("builtin:ArrayIsArrayFunction", 0),
-            ("builtin:ArrayIsArrayFunction", 0),
-        ]
+        ops.iter()
+            .filter(|op| matches!(op, Ir1Op::LoadName { name, .. } if name == "Array"))
+            .count(),
+        4,
+        "all four unshadowed Array.isArray reads/calls must load global Array"
     );
     assert_eq!(
-        hostcalls
-            .iter()
-            .filter(|(capability, _)| *capability == "builtin:ArrayIsArray")
-            .copied()
-            .collect::<Vec<_>>(),
-        vec![("builtin:ArrayIsArray", 1), ("builtin:ArrayIsArray", 1),],
-        "dot and literal-computed direct calls must retain the dedicated hostcall"
+        ops.iter()
+            .filter(|op| matches!(
+                op,
+                Ir1Op::GetProperty {
+                    key: Ir1PropertyKey::Static(key)
+                } if key.as_str() == Some("isArray")
+            ))
+            .count(),
+        2,
+        "both dot Array.isArray accesses must look up static key \"isArray\" at call time"
+    );
+    assert_eq!(
+        ops.iter()
+            .filter(|op| matches!(
+                op,
+                Ir1Op::GetProperty {
+                    key: Ir1PropertyKey::Dynamic
+                }
+            ))
+            .count(),
+        2,
+        "both computed Array[\"isArray\"] accesses must look up dynamically at call time"
+    );
+    assert_eq!(
+        ops.iter()
+            .filter(|op| matches!(op, Ir1Op::CallMethod { arg_count: 1 }))
+            .count(),
+        2,
+        "both direct Array.isArray([]) calls must dispatch via CallMethod"
     );
     assert!(
-        !hostcalls
-            .iter()
-            .any(|(capability, _)| *capability == "hostcall.invoke")
-    );
-    assert!(
-        first
-            .ir3
-            .required_capabilities
-            .iter()
-            .any(|capability| capability.0 == "builtin:ArrayIsArrayFunction")
+        !ops.iter().any(|op| matches!(
+            op,
+            Ir1Op::HostCall { capability, .. }
+                if capability == "hostcall.invoke"
+                    || capability == "builtin:ArrayIsArrayFunction"
+                    || capability == "builtin:ArrayIsArray"
+        )),
+        "mutable Array.isArray lowering must not emit ambient hostcall.invoke or rigid static hostcalls"
     );
     assert_eq!(
         first.ir3.required_capabilities, second.ir3.required_capabilities,
-        "factory capability accounting must be deterministic"
+        "capability accounting must be deterministic"
     );
 
     let shadowed = "let Array = {isArray: function(value) { return value; }}; \
@@ -289,13 +309,18 @@ fn array_is_array_factory_lowering_is_narrow() {
     let ir1 = lower_ir0_to_ir1(&ir0)
         .expect("shadowing source should lower")
         .module;
-    let mut shadowed_hostcalls = Vec::new();
-    collect_hostcalls(&ir1.ops, &mut shadowed_hostcalls);
+    let mut shadowed_ops = Vec::new();
+    collect_ops(&ir1.ops, &mut shadowed_ops);
     assert!(
-        !shadowed_hostcalls
+        !shadowed_ops
             .iter()
-            .any(|(capability, _)| *capability == "builtin:ArrayIsArrayFunction")
+            .any(|op| matches!(op, Ir1Op::LoadName { name, .. } if name == "Array")),
+        "a lexical Array binding must never resolve via global LoadName(\"Array\")"
     );
+    assert!(!shadowed_ops.iter().any(|op| matches!(
+        op,
+        Ir1Op::HostCall { capability, .. } if capability == "builtin:ArrayIsArrayFunction"
+    )));
 
     let unrelated = "let key = \"isArray\"; let dynamic = Array[key]; \
                      let other = Array.from; dynamic === other;";
@@ -306,12 +331,22 @@ fn array_is_array_factory_lowering_is_narrow() {
     let ir1 = lower_ir0_to_ir1(&ir0)
         .expect("unrelated member source should lower")
         .module;
-    let mut unrelated_hostcalls = Vec::new();
-    collect_hostcalls(&ir1.ops, &mut unrelated_hostcalls);
+    let mut unrelated_ops = Vec::new();
+    collect_ops(&ir1.ops, &mut unrelated_ops);
     assert!(
-        !unrelated_hostcalls
-            .iter()
-            .any(|(capability, _)| *capability == "builtin:ArrayIsArrayFunction"),
+        unrelated_ops.iter().any(|op| matches!(
+            op,
+            Ir1Op::GetProperty {
+                key: Ir1PropertyKey::Dynamic
+            }
+        )),
+        "dynamic Array[key] must retain Dynamic property lookup"
+    );
+    assert!(
+        !unrelated_ops.iter().any(|op| matches!(
+            op,
+            Ir1Op::HostCall { capability, .. } if capability == "builtin:ArrayIsArrayFunction"
+        )),
         "dynamic and unrelated member reads must not use the narrow factory"
     );
 }

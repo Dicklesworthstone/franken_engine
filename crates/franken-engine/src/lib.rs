@@ -967,11 +967,11 @@ pub mod time_travel_debugger;
 #[cfg(feature = "governance-surfaces")]
 pub mod timescale_separation_certificate;
 pub mod tls_x509_metadata;
+pub mod trace;
 #[cfg(feature = "governance-surfaces")]
 pub mod trace_fusion;
 #[cfg(feature = "governance-surfaces")]
 pub mod trace_fusion_superinstruction;
-#[cfg(feature = "governance-surfaces")]
 pub mod trace_independence;
 #[cfg(feature = "governance-surfaces")]
 pub mod transfer_governance_gate;

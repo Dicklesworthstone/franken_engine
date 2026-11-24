@@ -3340,8 +3340,12 @@ fn module_possession_member_and_computed_forms_run_the_stream_module() {
 fn dynamic_import_without_module_authority_still_fails_closed() {
     let source = "const name = 'node:stream'; import(name).then((stream) => console.log(stream));";
     let error = eval_error(source);
+    // Dynamic `import(specifier)` now lowers to the typed `module_load`
+    // capability gate (bd-9vouw.483), so running without `ModuleLoad`
+    // authority fails closed with `capability denied: module_load`.
     assert!(
-        error.contains("ambient authority violation")
+        error.contains("capability denied: module_load")
+            || error.contains("ambient authority violation")
             || error.contains("unsupported")
             || error.contains("not supported")
             || error.contains("dynamic import")

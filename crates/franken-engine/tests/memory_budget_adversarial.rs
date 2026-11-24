@@ -4,7 +4,7 @@
 //! denial-of-service attacks through unbounded memory allocation.
 
 use frankenengine_engine::baseline_interpreter::{
-    InterpreterConfig, InterpreterError, QuickJsLane,
+    InterpreterConfig, InterpreterCore, InterpreterError, QuickJsLane,
 };
 use frankenengine_engine::capability::RuntimeCapability;
 use frankenengine_engine::hash_tiers::ContentHash;
@@ -13,11 +13,42 @@ use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3}
 use frankenengine_engine::parser_api_stability::parse_script;
 use std::collections::BTreeSet;
 
+/// Measure the empty-program baseline footprint of a fresh QuickJS lane
+/// (scope chain, register file, well-known symbol table, and bootstrap
+/// objects). Calibrating adversarial budgets as `baseline + margin` keeps
+/// each test exercising its intended limit (object count, byte ceiling, scope
+/// depth, boundary, or recovery) after post-realm/GC accounting changes
+/// (bd-9vouw.483) while still capping the baseline itself against runaway
+/// footprint growth.
+fn measured_empty_baseline() -> (u64, u32) {
+    let mut config = InterpreterConfig::quickjs_defaults();
+    config.granted_capabilities = BTreeSet::from([
+        RuntimeCapability::VmDispatch,
+        RuntimeCapability::HeapAllocate,
+    ]);
+    let mut core = InterpreterCore::new(config, "memory-adversarial-baseline");
+    let empty_module = test_module_with_instructions(vec![Ir3Instruction::Halt]);
+    core.execute(&empty_module)
+        .expect("empty baseline probe must execute");
+    let baseline_bytes = core.estimated_memory_bytes();
+    let baseline_objects = core.heap_size() as u32;
+    assert!(
+        baseline_bytes <= 128 * 1024,
+        "empty QuickJsLane baseline unexpectedly grew beyond 128 KiB: {baseline_bytes} bytes"
+    );
+    assert!(
+        baseline_objects <= 64,
+        "empty QuickJsLane baseline unexpectedly allocated > 64 objects: {baseline_objects}"
+    );
+    (baseline_bytes, baseline_objects)
+}
+
 /// Create a test configuration with tight memory limits for adversarial testing.
 fn adversarial_config() -> InterpreterConfig {
+    let (baseline_bytes, baseline_objects) = measured_empty_baseline();
     let mut config = InterpreterConfig::quickjs_defaults();
-    config.max_heap_objects = 100; // Very low limit for testing
-    config.max_total_memory_bytes = 1024 * 16; // 16KB limit
+    config.max_heap_objects = baseline_objects + 100; // 100 live user objects headroom
+    config.max_total_memory_bytes = baseline_bytes + 1024 * 16; // 16 KiB headroom above baseline
     config.max_scope_depth = 10; // Low depth limit
     config.granted_capabilities = BTreeSet::from([
         RuntimeCapability::VmDispatch,
@@ -65,12 +96,19 @@ fn adversarial_lane() -> QuickJsLane {
 
 #[test]
 fn test_object_allocation_exhaustion() {
-    let lane = adversarial_lane();
+    let (baseline_bytes, _) = measured_empty_baseline();
+    let mut config = adversarial_config();
+    // Isolate the live heap-object ceiling so byte accounting does not trip
+    // before the 100-object limit.
+    config.max_total_memory_bytes = baseline_bytes + 512 * 1024;
+    let lane = QuickJsLane::with_config(config);
 
-    // Test: Allocate objects within instruction budget but exceeding object count limit
+    // Keep allocated objects live in an array: since GC (bd-9vouw.57) the
+    // ceiling caps live heap objects, not short-lived temporaries.
     let js_source = r#"
+        let keep = [];
         for (let i = 0; i < 200; i++) {
-            let obj = { value: i };
+            keep[i] = { value: i };
         }
     "#;
 
@@ -85,8 +123,8 @@ fn test_object_allocation_exhaustion() {
             ..
         }) => {
             assert!(
-                requested_heap_objects >= max_heap_objects,
-                "Should hit object count limit"
+                requested_heap_objects > max_heap_objects,
+                "Should hit object count limit: requested {requested_heap_objects} vs max {max_heap_objects}"
             );
         }
         other => panic!("Expected MemoryBudgetExceeded, got: {:?}", other),
@@ -110,8 +148,15 @@ fn test_memory_byte_exhaustion() {
 
     // Should fail with MemoryBudgetExceeded due to memory byte limit
     match result {
-        Err(InterpreterError::MemoryBudgetExceeded { .. }) => {
-            // Expected outcome
+        Err(InterpreterError::MemoryBudgetExceeded {
+            requested_bytes,
+            max_bytes,
+            ..
+        }) => {
+            assert!(
+                requested_bytes > max_bytes,
+                "Should hit byte limit: requested {requested_bytes} vs max {max_bytes}"
+            );
         }
         other => panic!("Expected MemoryBudgetExceeded, got: {:?}", other),
     }
@@ -119,7 +164,12 @@ fn test_memory_byte_exhaustion() {
 
 #[test]
 fn test_scope_depth_exhaustion() {
-    let lane = adversarial_lane();
+    let (baseline_bytes, _) = measured_empty_baseline();
+    let mut config = adversarial_config();
+    // Leave ample byte headroom so the 11-level nested call chain hits
+    // ScopeDepthExceeded rather than tripping the byte limit first.
+    config.max_total_memory_bytes = baseline_bytes + 64 * 1024;
+    let lane = QuickJsLane::with_config(config);
 
     // Test: Deep scope nesting that exceeds scope depth limit
     let js_source = r#"
@@ -302,16 +352,18 @@ fn test_combined_memory_exhaustion() {
 
 #[test]
 fn test_memory_budget_boundary_conditions() {
+    let (baseline_bytes, baseline_objects) = measured_empty_baseline();
     let mut config = adversarial_config();
-    config.max_heap_objects = 10; // Runtime globals plus five user objects.
+    config.max_heap_objects = baseline_objects + 5; // Baseline objects plus five live user objects.
+    config.max_total_memory_bytes = baseline_bytes + 64 * 1024;
 
     let lane = QuickJsLane::with_config(config);
 
-    // Test: Allocate exactly the five user-visible objects allowed by the
-    // object budget after runtime-global bootstrap objects.
+    // Test: Allocate exactly five live user-visible objects into distinct
+    // registers so GC cannot collect earlier objects before the boundary.
     let mut instructions = Vec::new();
-    for _ in 0..5 {
-        instructions.push(Ir3Instruction::NewObject { dst: 0 });
+    for dst in 0..5u32 {
+        instructions.push(Ir3Instruction::NewObject { dst });
     }
     instructions.push(Ir3Instruction::Halt);
 
@@ -320,7 +372,7 @@ fn test_memory_budget_boundary_conditions() {
 
     match result {
         Ok(_) => {
-            // Should succeed with exactly 5 user-visible objects.
+            // Should succeed with exactly 5 live user-visible objects.
         }
         other => panic!(
             "Expected success with 5 user-visible objects, got: {:?}",
@@ -328,10 +380,10 @@ fn test_memory_budget_boundary_conditions() {
         ),
     }
 
-    // Test: Allocate one more user-visible object - should fail.
+    // Test: Allocate one more live user-visible object - should fail.
     let mut overflow_instructions = Vec::new();
-    for _ in 0..6 {
-        overflow_instructions.push(Ir3Instruction::NewObject { dst: 0 });
+    for dst in 0..6u32 {
+        overflow_instructions.push(Ir3Instruction::NewObject { dst });
     }
     overflow_instructions.push(Ir3Instruction::Halt);
 
@@ -339,8 +391,15 @@ fn test_memory_budget_boundary_conditions() {
     let result_overflow = lane.execute(&module_overflow, "test-overflow");
 
     match result_overflow {
-        Err(InterpreterError::MemoryBudgetExceeded { .. }) => {
-            // Expected with 6th object
+        Err(InterpreterError::MemoryBudgetExceeded {
+            requested_heap_objects,
+            max_heap_objects,
+            ..
+        }) => {
+            assert!(
+                requested_heap_objects > max_heap_objects,
+                "Expected object-count overflow with 6 live user objects: requested {requested_heap_objects} vs max {max_heap_objects}"
+            );
         }
         other => panic!(
             "Expected MemoryBudgetExceeded with 6 user-visible objects, got: {:?}",
@@ -353,10 +412,11 @@ fn test_memory_budget_boundary_conditions() {
 fn test_memory_recovery_after_budget_error() {
     let lane = adversarial_lane();
 
-    // First execution: exceed budget
+    // First execution: exceed live memory budget
     let js_source_fail = r#"
+        let keep = [];
         for (let i = 0; i < 200; i++) {
-            let obj = { value: i };
+            keep[i] = { value: i };
         }
     "#;
 

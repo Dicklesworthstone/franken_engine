@@ -8172,6 +8172,250 @@ mod event_loop_timer_microtask_tests {
     }
 
     #[test]
+    fn finalization_registry_weak_ref_and_abort_signal_preserve_ifc_labels() {
+        let empty_module = Ir3Module::new(
+            crate::hash_tiers::ContentHash::compute(b"weak-ref-abort-ifc"),
+            "weak-ref-abort-ifc.js",
+        );
+        for expected_label in [Label::Public, Label::Secret] {
+            // 1. FinalizationRegistry: register under active context / tainted arg,
+            //    then unregister with Public token must preserve expected_label.
+            let mut core = test_core("finalization-registry-ifc");
+            core.sync_estimated_memory_bytes().unwrap();
+            let cleanup = Value::BuiltinFunction(BuiltinFunction::new_kind(
+                BuiltinFunctionKind::FunctionPrototype,
+            ));
+            core.write_reg_with_label(0, cleanup, Label::Public)
+                .unwrap();
+            let registry = core
+                .construct_finalization_registry(RegRange { start: 0, count: 1 })
+                .unwrap();
+            let target = core.alloc_object_with_prototype(None).unwrap();
+            let token = core.alloc_object_with_prototype(None).unwrap();
+            core.write_reg_with_label(0, Value::Object(target), Label::Public)
+                .unwrap();
+            core.write_reg_with_label(1, Value::Int(1), Label::Public)
+                .unwrap();
+            core.write_reg_with_label(2, Value::Object(token), Label::Public)
+                .unwrap();
+            let prev_ctx = core
+                .active_inline_callback_context_label
+                .replace(expected_label.clone());
+            core.sync_estimated_memory_bytes().unwrap();
+            core.finalization_registry_method(
+                "register",
+                registry.clone(),
+                RegRange { start: 0, count: 3 },
+            )
+            .unwrap();
+            core.active_inline_callback_context_label = prev_ctx;
+            core.sync_estimated_memory_bytes().unwrap();
+            core.clear_pending_hostcall_result_label();
+            core.write_reg_with_label(0, Value::Object(token), Label::Public)
+                .unwrap();
+            let unregistered = core
+                .finalization_registry_method(
+                    "unregister",
+                    registry,
+                    RegRange { start: 0, count: 1 },
+                )
+                .unwrap();
+            assert_eq!(unregistered, Value::Bool(true));
+            assert_eq!(
+                core.take_pending_hostcall_result_label()
+                    .unwrap_or(Label::Public),
+                expected_label,
+                "FinalizationRegistry.unregister must preserve register context provenance"
+            );
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+
+            // 2. WeakRef: constructed under active execution context with Public target
+            //    register must still preserve expected_label on deref().
+            let mut core = test_core("weak-ref-context-ifc");
+            core.sync_estimated_memory_bytes().unwrap();
+            let target = core.alloc_object_with_prototype(None).unwrap();
+            core.write_reg_with_label(0, Value::Object(target), Label::Public)
+                .unwrap();
+            let prev_ctx = core
+                .active_inline_callback_context_label
+                .replace(expected_label.clone());
+            core.sync_estimated_memory_bytes().unwrap();
+            let weak_ref = core
+                .construct_weak_ref(RegRange { start: 0, count: 1 })
+                .unwrap();
+            core.active_inline_callback_context_label = prev_ctx;
+            core.sync_estimated_memory_bytes().unwrap();
+            core.clear_pending_hostcall_result_label();
+            let derefed = core.weak_ref_deref(&weak_ref).unwrap();
+            assert_eq!(derefed, Value::Object(target));
+            assert_eq!(
+                core.take_pending_hostcall_result_label()
+                    .unwrap_or(Label::Public),
+                expected_label,
+                "WeakRef.deref must preserve construction context provenance"
+            );
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+
+            // 3. AbortSignal.abort(reasonObj) with Public register but Secret-mutated reason object.
+            let mut core = test_core("abort-signal-intrinsic-ifc");
+            core.sync_estimated_memory_bytes().unwrap();
+            let reason_obj = core.alloc_object_with_prototype(None).unwrap();
+            if expected_label != Label::Public {
+                core.join_object_mutation_label(reason_obj, &expected_label)
+                    .unwrap();
+            }
+            core.write_reg_with_label(0, Value::Object(reason_obj), Label::Public)
+                .unwrap();
+            let abort_fn = BuiltinFunction {
+                kind: BuiltinFunctionKind::EventTargetMethod,
+                module_specifier: BuiltinModuleSpecifier::from_nonempty("AbortSignal.abort"),
+                iterator_handle: None,
+                bound_object: None,
+            };
+            let Value::Object(signal_id) = core
+                .event_target_method(
+                    &empty_module,
+                    &abort_fn,
+                    RegRange { start: 0, count: 1 },
+                    None,
+                )
+                .unwrap()
+            else {
+                panic!("AbortSignal.abort must return an AbortSignal object");
+            };
+            assert_eq!(
+                core.object_mutation_labels
+                    .get(&signal_id)
+                    .cloned()
+                    .unwrap_or(Label::Public),
+                expected_label,
+                "AbortSignal.abort must propagate reason object mutation label"
+            );
+            assert_eq!(
+                core.take_pending_hostcall_result_label()
+                    .unwrap_or(Label::Public),
+                expected_label,
+                "AbortSignal.abort result register must reflect reason object mutation label"
+            );
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+
+            // 4. AbortSignal.any([signal]) where source is already aborted with a
+            //    reason object mutated to expected_label after abort.
+            let mut core = test_core("abort-signal-any-intrinsic-ifc");
+            core.sync_estimated_memory_bytes().unwrap();
+            let post_reason = core.alloc_object_with_prototype(None).unwrap();
+            core.write_reg_with_label(0, Value::Object(post_reason), Label::Public)
+                .unwrap();
+            let Value::Object(aborted_src) = core
+                .event_target_method(
+                    &empty_module,
+                    &abort_fn,
+                    RegRange { start: 0, count: 1 },
+                    None,
+                )
+                .unwrap()
+            else {
+                panic!("AbortSignal.abort must return an AbortSignal object");
+            };
+            if expected_label != Label::Public {
+                core.join_object_mutation_label(post_reason, &expected_label)
+                    .unwrap();
+            }
+            core.clear_pending_hostcall_result_label();
+            let sources_arr = core
+                .alloc_array_from_values(&[Value::Object(aborted_src)])
+                .unwrap();
+            core.write_reg_with_label(0, Value::Object(sources_arr), Label::Public)
+                .unwrap();
+            let any_fn = BuiltinFunction {
+                kind: BuiltinFunctionKind::EventTargetMethod,
+                module_specifier: BuiltinModuleSpecifier::from_nonempty("AbortSignal.any"),
+                iterator_handle: None,
+                bound_object: None,
+            };
+            let Value::Object(composite_id) = core
+                .event_target_method(
+                    &empty_module,
+                    &any_fn,
+                    RegRange { start: 0, count: 1 },
+                    None,
+                )
+                .unwrap()
+            else {
+                panic!("AbortSignal.any must return an AbortSignal object");
+            };
+            assert_eq!(
+                core.object_mutation_labels
+                    .get(&composite_id)
+                    .cloned()
+                    .unwrap_or(Label::Public),
+                expected_label,
+                "AbortSignal.any must propagate aborted reason's intrinsic IFC label"
+            );
+            assert_eq!(
+                core.take_pending_hostcall_result_label()
+                    .unwrap_or(Label::Public),
+                expected_label,
+                "AbortSignal.any result register must reflect aborted reason's intrinsic IFC label"
+            );
+
+            // 5. register_protected_abort_listener under active context taints signal.
+            let mut core = test_core("protected-abort-listener-ifc");
+            core.sync_estimated_memory_bytes().unwrap();
+            let controller = core
+                .construct_event_target_family(
+                    &empty_module,
+                    "AbortController",
+                    RegRange { start: 0, count: 0 },
+                )
+                .unwrap();
+            let Value::Object(controller_id) = controller else {
+                panic!("AbortController must return an object");
+            };
+            let signal = core
+                .event_family_getter("AbortController", "signal", controller_id)
+                .expect("AbortController.signal must exist");
+            let Value::Object(signal_id) = signal else {
+                panic!("AbortController.signal must return an object");
+            };
+            let cb = Value::BuiltinFunction(BuiltinFunction::new_kind(
+                BuiltinFunctionKind::FunctionPrototype,
+            ));
+            core.write_reg_with_label(0, signal, Label::Public).unwrap();
+            core.write_reg_with_label(1, cb, Label::Public).unwrap();
+            let prev_ctx = core
+                .active_inline_callback_context_label
+                .replace(expected_label.clone());
+            core.sync_estimated_memory_bytes().unwrap();
+            core.register_protected_abort_listener(RegRange { start: 0, count: 2 })
+                .unwrap();
+            core.active_inline_callback_context_label = prev_ctx;
+            core.sync_estimated_memory_bytes().unwrap();
+            assert_eq!(
+                core.object_mutation_labels
+                    .get(&signal_id)
+                    .cloned()
+                    .unwrap_or(Label::Public),
+                expected_label,
+                "register_protected_abort_listener must propagate execution context onto signal"
+            );
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+        }
+    }
+
+    #[test]
     fn timer_ordering() {
         // Shorter-delay timers must fire before longer-delay timers, even when
         // scheduled in the opposite order. Observed via the deterministic

@@ -12797,15 +12797,16 @@ impl InterpreterCore {
                 got: target.type_name().to_string(),
             });
         }
-        let label = if args.count > 0 {
-            self.get_register_label(args.start)?.clone()
-        } else {
-            Label::Public
-        };
+        let label = self.join_arg_range_label(args)?;
+        let label = self.join_value_intrinsic_ifc_label(label, &target)?;
         let prototype = self.ensure_builtin_prototype("WeakRef")?;
         let weak_ref = self.alloc_object_with_prototype(Some(prototype))?;
         self.set_object_brand(weak_ref, "WeakRef")?;
-        self.set_weak_ref_target(weak_ref, target, label)?;
+        self.set_weak_ref_target(weak_ref, target, label.clone())?;
+        if label != Label::Public {
+            self.join_object_mutation_label(weak_ref, &label)?;
+            self.join_into_pending_hostcall_result_label(Some(label))?;
+        }
         Ok(Value::Object(weak_ref))
     }
 
@@ -12909,12 +12910,13 @@ impl InterpreterCore {
 
     /// `WeakRef.prototype.deref()` (ES2021 26.1.3.2).
     pub(super) fn weak_ref_deref(&mut self, receiver: &Value) -> Result<Value, InterpreterError> {
-        let target = match receiver {
+        let (weak_ref_id, target) = match receiver {
             Value::Object(weak_ref) => self
                 .heap
                 .get(weak_ref.0 as usize)
                 .filter(|object| object.brand() == Some("WeakRef"))
-                .and_then(|object| object.weak_ref_target.as_deref()),
+                .and_then(|object| object.weak_ref_target.as_deref())
+                .map(|target| (*weak_ref, target)),
             _ => None,
         }
         .ok_or_else(|| InterpreterError::TypeError {
@@ -12926,7 +12928,14 @@ impl InterpreterCore {
                 .saturating_add(Self::estimate_label_bytes(&target.label)),
         )?;
         let value = target.value.clone();
-        let label = target.label.clone();
+        let mut label = target.label.clone();
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            label = self.join_owned_label_with_temporary_budget(label, exec_ctx)?;
+        }
+        if let Some(weak_ref_label) = self.object_mutation_labels.get(&weak_ref_id) {
+            label = self.join_owned_label_with_temporary_budget(label, weak_ref_label)?;
+        }
+        label = self.join_value_intrinsic_ifc_label(label, &value)?;
         self.join_into_pending_hostcall_result_label(Some(label))?;
         self.observe_scoped_callback_result()?;
         Ok(value)
@@ -12951,11 +12960,18 @@ impl InterpreterCore {
                 got: cleanup.type_name().to_string(),
             });
         }
+        let label = self.join_arg_range_label(args)?;
+        let label = self.join_value_intrinsic_ifc_label(label, &cleanup)?;
         let prototype = self.ensure_builtin_prototype("FinalizationRegistry")?;
         let registry = self.alloc_object_with_prototype(Some(prototype))?;
         let tokens = self.alloc_object_with_prototype(None)?;
         self.set_object_brand(registry, "FinalizationRegistry")?;
         self.set_collection_storage(registry, tokens)?;
+        if label != Label::Public {
+            self.join_object_mutation_label(registry, &label)?;
+            self.join_object_mutation_label(tokens, &label)?;
+            self.join_into_pending_hostcall_result_label(Some(label))?;
+        }
         Ok(Value::Object(registry))
     }
 
@@ -12967,10 +12983,10 @@ impl InterpreterCore {
         receiver: Value,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
-        let tokens = match &receiver {
-            Value::Object(registry) => {
-                self.collection_storage_id(*registry, "FinalizationRegistry")
-            }
+        let (registry_id, tokens) = match &receiver {
+            Value::Object(registry) => self
+                .collection_storage_id(*registry, "FinalizationRegistry")
+                .map(|tokens| (*registry, tokens)),
             _ => None,
         }
         .ok_or_else(|| InterpreterError::TypeError {
@@ -12983,6 +12999,7 @@ impl InterpreterCore {
             expected: "unregister token that is an object or a non-registered symbol".to_string(),
             got: token.type_name().to_string(),
         };
+        let call_label = self.join_arg_range_label(args)?;
         match method {
             "register" => {
                 let target = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
@@ -13003,6 +13020,10 @@ impl InterpreterCore {
                         got: "the target itself".to_string(),
                     });
                 }
+                let mutation_label = self.join_value_intrinsic_ifc_label(call_label, &target)?;
+                let mutation_label =
+                    self.join_value_intrinsic_ifc_label(mutation_label, &holdings)?;
+                let mutation_label = self.join_value_intrinsic_ifc_label(mutation_label, &token)?;
                 match &token {
                     Value::Undefined => {}
                     token if self.can_be_held_weakly(token) => {
@@ -13014,6 +13035,10 @@ impl InterpreterCore {
                     }
                     token => return Err(invalid_token(token)),
                 }
+                if mutation_label != Label::Public {
+                    self.join_object_mutation_label(registry_id, &mutation_label)?;
+                    self.join_object_mutation_label(tokens, &mutation_label)?;
+                }
                 Ok(Value::Undefined)
             }
             "unregister" => {
@@ -13021,11 +13046,24 @@ impl InterpreterCore {
                 if !self.can_be_held_weakly(&token) {
                     return Err(invalid_token(&token));
                 }
+                let mut result_label = self.join_value_intrinsic_ifc_label(call_label, &token)?;
+                if let Some(registry_label) = self.object_mutation_labels.get(&registry_id) {
+                    result_label =
+                        self.join_owned_label_with_temporary_budget(result_label, registry_label)?;
+                }
+                if let Some(tokens_label) = self.object_mutation_labels.get(&tokens) {
+                    result_label =
+                        self.join_owned_label_with_temporary_budget(result_label, tokens_label)?;
+                }
                 let key =
                     RuntimePropertyKey::String(JsString::from(Self::collection_key_repr(&token)));
-                Ok(Value::Bool(
-                    self.remove_object_runtime_property(tokens, &key)?,
-                ))
+                let removed = self.remove_object_runtime_property(tokens, &key)?;
+                if result_label != Label::Public {
+                    self.join_object_mutation_label(registry_id, &result_label)?;
+                    self.join_object_mutation_label(tokens, &result_label)?;
+                    self.join_into_pending_hostcall_result_label(Some(result_label))?;
+                }
+                Ok(Value::Bool(removed))
             }
             other => Err(InterpreterError::TypeError {
                 expected: "FinalizationRegistry method".to_string(),

@@ -174,10 +174,12 @@ impl InterpreterCore {
                     if let Some(detail_label) = self.take_pending_hostcall_result_label() {
                         label = label.join(&detail_label);
                     }
-                    match raw_detail {
+                    let detail_value = match raw_detail {
                         Value::Undefined => Value::Null,
                         value => value,
-                    }
+                    };
+                    label = self.join_value_intrinsic_ifc_label(label, &detail_value)?;
+                    detail_value
                 } else {
                     Value::Null
                 };
@@ -379,6 +381,7 @@ impl InterpreterCore {
                     call_label = call_label.join(ctrl_label);
                 }
                 let reason = arg(self, 0)?;
+                call_label = self.join_value_intrinsic_ifc_label(call_label, &reason)?;
                 self.abort_signal(module, signal, reason, &call_label)?;
                 Ok(Value::Undefined)
             }
@@ -392,6 +395,7 @@ impl InterpreterCore {
                     if let Some(sig_label) = self.object_mutation_labels.get(&signal) {
                         label = label.join(sig_label);
                     }
+                    label = self.join_value_intrinsic_ifc_label(label, &slots.reason)?;
                     return Err(self.throw_guest_value(slots.reason, label)?);
                 }
                 Ok(Value::Undefined)
@@ -399,6 +403,7 @@ impl InterpreterCore {
             "AbortSignal.abort" => {
                 let signal = self.alloc_abort_signal()?;
                 let reason = self.abort_reason_or_default(arg(self, 0)?)?;
+                call_label = self.join_value_intrinsic_ifc_label(call_label, &reason)?;
                 self.signal_mark_aborted(signal, reason, &call_label)?;
                 if call_label != Label::Public {
                     self.replace_pending_hostcall_result_label(Some(call_label))?;
@@ -432,6 +437,7 @@ impl InterpreterCore {
                     .join(&call_label);
                 if label != Label::Public {
                     self.join_object_mutation_label(signal, &label)?;
+                    self.replace_pending_hostcall_result_label(Some(label.clone()))?;
                 }
                 self.timer_schedule_from_values(
                     fire,
@@ -895,6 +901,7 @@ impl InterpreterCore {
             }
             if self.abort_signal_is_aborted(*source) {
                 let reason = self.abort_signal_reason(*source);
+                any_label = self.join_value_intrinsic_ifc_label(any_label, &reason)?;
                 self.signal_mark_aborted(result, reason, &any_label)?;
                 if any_label != Label::Public {
                     self.replace_pending_hostcall_result_label(Some(any_label))?;
@@ -1057,6 +1064,8 @@ impl InterpreterCore {
                 got: callback.type_name().to_string(),
             });
         }
+        let call_label = self.join_arg_range_label(args)?;
+        let call_label = self.join_value_intrinsic_ifc_label(call_label, &callback)?;
         // addEventListener deduplicates by callback and capture. A duplicate
         // protected registration must not upgrade an existing ordinary record
         // or change whether that original registration was one-shot.
@@ -1064,6 +1073,9 @@ impl InterpreterCore {
             .event_target_find_record(signal, "abort", &callback, false)?
             .is_some()
         {
+            if call_label != Label::Public {
+                self.join_object_mutation_label(signal, &call_label)?;
+            }
             return Ok(Value::Undefined);
         }
         let record = self.alloc_branded_object(
@@ -1079,6 +1091,9 @@ impl InterpreterCore {
             ],
         )?;
         self.event_array_push(signal, EventArraySlot::Listeners, Value::Object(record))?;
+        if call_label != Label::Public {
+            self.join_object_mutation_label(signal, &call_label)?;
+        }
         Ok(Value::Undefined)
     }
 

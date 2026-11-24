@@ -4074,6 +4074,7 @@ impl InterpreterCore {
             });
             self.gc_write_barrier(result);
         }
+        self.before_seed_surface_write();
         if result_label == Label::Public {
             self.object_mutation_labels.remove(&result);
         } else {
@@ -4547,6 +4548,7 @@ impl InterpreterCore {
         self.with_promise_temporary_bytes(temporary, |core| {
             let previous_label = if label_changes {
                 core.apply_memory_component_delta(previous_bytes, next_result_bytes)?;
+                core.before_seed_surface_write();
                 Some(core.object_mutation_labels.insert(result, label.clone()))
             } else {
                 None
@@ -6918,15 +6920,7 @@ impl InterpreterCore {
                     builtin_prototypes: self.builtin_prototypes.value.clone(),
                     symbol_state: Box::new(self.symbol_state.value.clone()),
                     weakmap_storage: self.weakmap_storage.clone(),
-                    weak_collection_labels: self
-                        .weakmap_storage
-                        .keys()
-                        .filter_map(|owner| {
-                            self.object_mutation_labels
-                                .get(owner)
-                                .map(|label| (*owner, label.clone()))
-                        })
-                        .collect(),
+                    weak_collection_labels: self.object_mutation_labels.clone(),
                 };
             }
         }
@@ -7036,7 +7030,6 @@ impl InterpreterCore {
         self.clear_loopback_execution_state();
         self.clear_residual_event_state()?;
         self.clear_event_once_wrapper_state();
-        self.clear_object_mutation_labels();
         if let Some(context) = self.active_inline_callback_context_label.take() {
             self.estimated_memory_bytes = self
                 .estimated_memory_bytes

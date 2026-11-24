@@ -552,8 +552,8 @@ fn private_weak_ref_target_label_reaches_the_real_console_boundary() {
             );
             assert!(core.console_output.is_empty());
         } else {
-            outcome.expect("Public deref remains executable");
-            assert_eq!(core.console_output.len(), 1);
+            let result = outcome.expect("Public deref remains executable");
+            assert_eq!(result.console_output.len(), 1);
         }
         assert!(core.active_inline_callback_context_label.is_none());
         assert_eq!(
@@ -609,8 +609,9 @@ fn private_weak_ref_provenance_reaches_console_without_deref() {
             );
             assert!(core.console_output.is_empty());
         } else {
-            outcome.expect("a Public WeakRef and its Public contents remain printable");
-            assert_eq!(core.console_output.len(), 1);
+            let result =
+                outcome.expect("a Public WeakRef and its Public contents remain printable");
+            assert_eq!(result.console_output.len(), 1);
         }
         assert!(core.active_inline_callback_context_label.is_none());
         assert_eq!(core.json_parse_temporary_bytes, 0);

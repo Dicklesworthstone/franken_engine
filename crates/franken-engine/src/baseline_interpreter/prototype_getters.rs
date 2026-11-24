@@ -387,6 +387,10 @@ impl InterpreterCore {
             return Ok(Value::Int(i64::try_from(size).unwrap_or(i64::MAX)));
         }
         if let Some(value) = self.event_family_getter(owner, key, id) {
+            let intrinsic = self.join_value_intrinsic_ifc_label(Label::Public, &value)?;
+            if intrinsic != Label::Public {
+                self.join_into_pending_hostcall_result_label(Some(intrinsic))?;
+            }
             return Ok(value);
         }
         if owner == "Blob"

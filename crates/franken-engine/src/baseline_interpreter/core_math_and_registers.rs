@@ -2965,12 +2965,7 @@ impl InterpreterCore {
     }
 
     pub(super) fn weak_collection_labels_memory_bytes(&self) -> u64 {
-        Self::saturating_sum(
-            self.weakmap_storage
-                .keys()
-                .filter_map(|owner| self.object_mutation_labels.get(owner))
-                .map(Self::estimate_object_mutation_label_entry_bytes),
-        )
+        self.object_mutation_labels_memory_bytes()
     }
 
     pub(super) fn estimate_plain_string_map_entry_bytes(key: &str, value: &Value) -> u64 {

@@ -7087,6 +7087,8 @@ impl InterpreterCore {
             self.registers.value = registers;
             self.registers_value_bytes.set(None);
             self.heap.value = heap;
+            self.shape_table.clear();
+            self.ic_store.clear();
             self.function_prototypes.value = function_prototypes;
             // A restored map may hold built-in backing objects, and a
             // restored heap deleted virtual properties.
@@ -9595,6 +9597,8 @@ impl InterpreterCore {
         self.pending_finally_entry = None;
         self.pending_captures.clear();
         self.scope_chain = ScopeChain::new();
+        self.shape_table.clear();
+        self.ic_store.clear();
         self.runtime_name_references.clear();
         self.module_reentrant_call_depth = 0;
         self.active_foreign_module_call_depth = 0;

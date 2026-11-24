@@ -1105,6 +1105,8 @@ impl InterpreterCore {
             jit_hot_threshold: 10_000, // Default threshold
             jit_eviction_counter: 0,
             gc: collector::GcState::default(),
+            shape_table: shape_ic::ShapeTable::default(),
+            ic_store: shape_ic::ModuleIcStore::default(),
         }
     }
 

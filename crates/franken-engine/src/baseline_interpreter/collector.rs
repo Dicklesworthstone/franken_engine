@@ -1260,6 +1260,15 @@ impl InterpreterCore {
 
     /// Checked at the top of every dispatch-loop iteration.
     #[inline]
+    pub(super) fn fast_quantum_gc_params(&self) -> (bool, bool, usize, u64) {
+        (
+            self.gc.stress_interval.is_none(),
+            self.gc.safe_depth == Some(self.gc.run_loop_depth),
+            self.gc.trigger_objects,
+            self.gc.trigger_bytes,
+        )
+    }
+
     pub(super) fn gc_safe_point_due(&self) -> bool {
         self.gc.safe_depth == Some(self.gc.run_loop_depth)
             && (self.heap.live_len() >= self.gc.trigger_objects
@@ -2263,6 +2272,10 @@ impl InterpreterCore {
             jit_hot_threshold: _,
             jit_eviction_counter: _,
             gc: _,
+            // Derived non-owning acceleration metadata: heap ObjectIds are
+            // never reused, so reclaimed slots return `None` on lookup.
+            shape_table: _,
+            ic_store: _,
         } = self;
 
         // A queued Wait owns its child and optional exec callback even if

@@ -391,6 +391,20 @@ impl CheckpointGuard {
         self.virtual_time = self.virtual_time.saturating_add(1);
     }
 
+    /// Advance the iteration counter by `steps` (used by hoisted loop quanta).
+    pub fn advance_steps(&mut self, steps: u64) {
+        self.iterations_since_checkpoint = self.iterations_since_checkpoint.saturating_add(steps);
+        self.total_iterations = self.total_iterations.saturating_add(steps);
+        self.virtual_time = self.virtual_time.saturating_add(steps);
+    }
+
+    /// Read-only probe for pending cancellation without mutating guard state.
+    pub fn is_cancel_pending(&self) -> bool {
+        self.token
+            .pending_cancel_epoch_for_guard(self.observed_cancel_epoch)
+            .is_some()
+    }
+
     /// Check if a checkpoint should fire and what action to take.
     ///
     /// Call after `tick()` on each iteration.

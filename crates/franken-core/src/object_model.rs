@@ -283,16 +283,135 @@ pub(crate) struct BaselineStringAccessor<V> {
 }
 
 /// Storage for [`OrderedStringMap`]'s well-formed keys: a vector sorted by key
-/// while it holds at most [`SMALL_KEYED_VALUES`] entries, a B-tree beyond.
+/// while it holds at most [`SMALL_KEYED_VALUES`] entries, and a slot-indexed
+/// backing with a deterministic B-tree name index beyond.
 ///
 /// Most objects have a handful of properties. A B-tree allocates a full leaf
 /// node (eleven key and eleven value slots) for its first entry, so a
-/// two-property object paid for eleven. Both forms iterate in key order, and
+/// two-property object paid for eleven. Both forms iterate in key order,
+/// support O(1) direct-slot indexing for hidden-class inline caches, and
 /// equality compares entries, not the form.
 #[derive(Debug, Clone)]
 enum KeyedValues<V> {
     Small(Vec<(String, V)>),
-    Large(BTreeMap<String, V>),
+    Large(Box<LargeKeyedValues<V>>),
+}
+
+#[derive(Debug, Clone)]
+struct LargeKeyedValues<V> {
+    entries: Vec<Option<(String, V)>>,
+    by_name: BTreeMap<String, usize>,
+}
+
+impl<V> LargeKeyedValues<V> {
+    fn from_small(small: Vec<(String, V)>) -> Self {
+        let mut entries = Vec::with_capacity(small.len() + 1);
+        let mut by_name = BTreeMap::new();
+        for (key, value) in small {
+            let slot = entries.len();
+            by_name.insert(key.clone(), slot);
+            entries.push(Some((key, value)));
+        }
+        Self { entries, by_name }
+    }
+
+    #[inline]
+    fn get(&self, key: &str) -> Option<&V> {
+        let &slot = self.by_name.get(key)?;
+        self.entries
+            .get(slot)
+            .and_then(Option::as_ref)
+            .map(|(_, value)| value)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, key: &str) -> Option<&mut V> {
+        let &slot = self.by_name.get(key)?;
+        self.entries
+            .get_mut(slot)
+            .and_then(Option::as_mut)
+            .map(|(_, value)| value)
+    }
+
+    #[inline]
+    fn slot_of(&self, key: &str) -> Option<usize> {
+        self.by_name.get(key).copied()
+    }
+
+    #[inline]
+    fn get_slot(&self, slot: usize) -> Option<&V> {
+        self.entries
+            .get(slot)
+            .and_then(Option::as_ref)
+            .map(|(_, value)| value)
+    }
+
+    #[inline]
+    fn get_slot_mut(&mut self, slot: usize) -> Option<&mut V> {
+        self.entries
+            .get_mut(slot)
+            .and_then(Option::as_mut)
+            .map(|(_, value)| value)
+    }
+
+    #[inline]
+    fn key_at_slot(&self, slot: usize) -> Option<&str> {
+        self.entries
+            .get(slot)
+            .and_then(Option::as_ref)
+            .map(|(key, _)| key.as_str())
+    }
+
+    fn insert(&mut self, key: String, value: V) -> Option<V> {
+        if let Some(&slot) = self.by_name.get(&key)
+            && let Some((_, existing)) = self.entries.get_mut(slot).and_then(Option::as_mut)
+        {
+            return Some(std::mem::replace(existing, value));
+        }
+        let slot = self.entries.len();
+        self.by_name.insert(key.clone(), slot);
+        self.entries.push(Some((key, value)));
+        None
+    }
+
+    fn remove(&mut self, key: &str) -> Option<V> {
+        let slot = self.by_name.remove(key)?;
+        let removed = self.entries.get_mut(slot)?.take().map(|(_, value)| value);
+        self.maybe_compact();
+        removed
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&String, &mut V) -> bool) {
+        let entries = &mut self.entries;
+        self.by_name.retain(|_, slot| {
+            let Some(Some((key, value))) = entries.get_mut(*slot) else {
+                return false;
+            };
+            if keep(key, value) {
+                true
+            } else {
+                entries[*slot] = None;
+                false
+            }
+        });
+        self.maybe_compact();
+    }
+
+    fn maybe_compact(&mut self) {
+        if self.entries.len() < 64 || self.by_name.len().saturating_mul(2) >= self.entries.len() {
+            return;
+        }
+        let mut compacted = Vec::with_capacity(self.by_name.len());
+        self.by_name.clear();
+        for entry in self.entries.drain(..) {
+            if let Some((key, value)) = entry {
+                let slot = compacted.len();
+                self.by_name.insert(key.clone(), slot);
+                compacted.push(Some((key, value)));
+            }
+        }
+        self.entries = compacted;
+    }
 }
 
 /// Most entries [`KeyedValues`] keeps in its sorted vector.
@@ -306,7 +425,7 @@ impl<V> KeyedValues<V> {
     fn len(&self) -> usize {
         match self {
             Self::Small(entries) => entries.len(),
-            Self::Large(map) => map.len(),
+            Self::Large(large) => large.by_name.len(),
         }
     }
 
@@ -323,7 +442,7 @@ impl<V> KeyedValues<V> {
             Self::Small(entries) => Self::small_position(entries, key)
                 .ok()
                 .map(|index| &entries[index].1),
-            Self::Large(map) => map.get(key),
+            Self::Large(large) => large.get(key),
         }
     }
 
@@ -332,14 +451,46 @@ impl<V> KeyedValues<V> {
             Self::Small(entries) => Self::small_position(entries, key)
                 .ok()
                 .map(|index| &mut entries[index].1),
-            Self::Large(map) => map.get_mut(key),
+            Self::Large(large) => large.get_mut(key),
+        }
+    }
+
+    #[inline]
+    fn slot_of(&self, key: &str) -> Option<usize> {
+        match self {
+            Self::Small(entries) => Self::small_position(entries, key).ok(),
+            Self::Large(large) => large.slot_of(key),
+        }
+    }
+
+    #[inline]
+    fn get_slot(&self, slot: usize) -> Option<&V> {
+        match self {
+            Self::Small(entries) => entries.get(slot).map(|(_, value)| value),
+            Self::Large(large) => large.get_slot(slot),
+        }
+    }
+
+    #[inline]
+    fn get_slot_mut(&mut self, slot: usize) -> Option<&mut V> {
+        match self {
+            Self::Small(entries) => entries.get_mut(slot).map(|(_, value)| value),
+            Self::Large(large) => large.get_slot_mut(slot),
+        }
+    }
+
+    #[inline]
+    fn key_at_slot(&self, slot: usize) -> Option<&str> {
+        match self {
+            Self::Small(entries) => entries.get(slot).map(|(key, _)| key.as_str()),
+            Self::Large(large) => large.key_at_slot(slot),
         }
     }
 
     fn contains_key(&self, key: &str) -> bool {
         match self {
             Self::Small(entries) => Self::small_position(entries, key).is_ok(),
-            Self::Large(map) => map.contains_key(key),
+            Self::Large(large) => large.by_name.contains_key(key),
         }
     }
 
@@ -352,14 +503,13 @@ impl<V> KeyedValues<V> {
                     None
                 }
                 Err(_) => {
-                    let mut map: BTreeMap<String, V> =
-                        std::mem::take(entries).into_iter().collect();
-                    map.insert(key, value);
-                    *self = Self::Large(map);
+                    let mut large = LargeKeyedValues::from_small(std::mem::take(entries));
+                    large.insert(key, value);
+                    *self = Self::Large(Box::new(large));
                     None
                 }
             },
-            Self::Large(map) => map.insert(key, value),
+            Self::Large(large) => large.insert(key, value),
         }
     }
 
@@ -368,7 +518,7 @@ impl<V> KeyedValues<V> {
             Self::Small(entries) => Self::small_position(entries, key)
                 .ok()
                 .map(|index| entries.remove(index).1),
-            Self::Large(map) => map.remove(key),
+            Self::Large(large) => large.remove(key),
         }
     }
 
@@ -379,14 +529,17 @@ impl<V> KeyedValues<V> {
     fn retain(&mut self, mut keep: impl FnMut(&String, &mut V) -> bool) {
         match self {
             Self::Small(entries) => entries.retain_mut(|(key, value)| keep(key, value)),
-            Self::Large(map) => map.retain(|key, value| keep(key, value)),
+            Self::Large(large) => large.retain(keep),
         }
     }
 
     fn iter(&self) -> KeyedValuesIter<'_, V> {
         match self {
             Self::Small(entries) => KeyedValuesIter::Small(entries.iter()),
-            Self::Large(map) => KeyedValuesIter::Large(map.iter()),
+            Self::Large(large) => KeyedValuesIter::Large {
+                keys: large.by_name.iter(),
+                entries: &large.entries,
+            },
         }
     }
 
@@ -408,7 +561,10 @@ impl<V: PartialEq> PartialEq for KeyedValues<V> {
 /// Key-ordered iterator over [`KeyedValues`].
 enum KeyedValuesIter<'a, V> {
     Small(std::slice::Iter<'a, (String, V)>),
-    Large(std::collections::btree_map::Iter<'a, String, V>),
+    Large {
+        keys: std::collections::btree_map::Iter<'a, String, usize>,
+        entries: &'a [Option<(String, V)>],
+    },
 }
 
 impl<'a, V> Iterator for KeyedValuesIter<'a, V> {
@@ -417,7 +573,14 @@ impl<'a, V> Iterator for KeyedValuesIter<'a, V> {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Small(entries) => entries.next().map(|(key, value)| (key, value)),
-            Self::Large(entries) => entries.next(),
+            Self::Large { keys, entries } => {
+                for (key, &slot) in keys.by_ref() {
+                    if let Some(Some((_, value))) = entries.get(slot) {
+                        return Some((key, value));
+                    }
+                }
+                None
+            }
         }
     }
 }
@@ -506,8 +669,93 @@ impl<V> OrderedStringMap<V> {
 
     /// Return the value stored under the canonical array index `index`
     /// (the key `index.to_string()`), without building that key.
+    #[inline]
     pub fn get_index(&self, index: u32) -> Option<&V> {
         self.array_entries.get(&index).map(|(_, value)| value)
+    }
+
+    /// Return a mutable reference to the value stored under canonical array
+    /// index `index`, without allocating its decimal string key.
+    #[inline]
+    pub fn get_index_mut(&mut self, index: u32) -> Option<&mut V> {
+        self.array_entries.get_mut(&index).map(|(_, value)| value)
+    }
+
+    /// Replace an existing canonical array index value in place without
+    /// formatting its decimal key. Returns `Err(value)` when `index` is absent.
+    #[inline]
+    pub fn replace_index(&mut self, index: u32, value: V) -> Result<V, V> {
+        match self.array_entries.get_mut(&index) {
+            Some((_, slot)) => Ok(std::mem::replace(slot, value)),
+            None => Err(value),
+        }
+    }
+
+    /// Insert or replace canonical array index `index`, formatting its decimal
+    /// string key only when the slot is absent.
+    #[inline]
+    pub fn insert_index(&mut self, index: u32, value: V) -> Option<V> {
+        if let Some((_, slot)) = self.array_entries.get_mut(&index) {
+            return Some(std::mem::replace(slot, value));
+        }
+        self.array_entries.insert(index, (index.to_string(), value))
+    }
+
+    /// Return the direct physical slot of ordinary (non-index, well-formed)
+    /// string key `key`, or `None` if absent or if `key` is a canonical array index.
+    #[inline]
+    pub fn ordinary_slot_of(&self, key: &str) -> Option<usize> {
+        if canonical_array_index(key).is_some() {
+            return None;
+        }
+        self.by_key.slot_of(key)
+    }
+
+    /// O(1) direct-slot read for a verified ordinary property slot.
+    #[inline]
+    pub fn get_ordinary_slot(&self, slot: usize) -> Option<&V> {
+        self.by_key.get_slot(slot)
+    }
+
+    /// O(1) direct-slot mutable borrow for a verified ordinary property slot.
+    #[inline]
+    pub fn get_ordinary_slot_mut(&mut self, slot: usize) -> Option<&mut V> {
+        self.by_key.get_slot_mut(slot)
+    }
+
+    /// Key stored at verified ordinary property `slot`.
+    #[inline]
+    pub fn ordinary_key_at_slot(&self, slot: usize) -> Option<&str> {
+        self.by_key.key_at_slot(slot)
+    }
+
+    /// Number of well-formed ordinary (non-index) string properties stored.
+    #[inline]
+    pub fn ordinary_len(&self) -> usize {
+        self.by_key.len()
+    }
+
+    /// Iterate `(key, slot, value)` over all ordinary (non-index) well-formed
+    /// properties in deterministic key order.
+    pub fn ordinary_slot_entries(&self) -> Vec<(&str, usize, &V)> {
+        match &self.by_key {
+            KeyedValues::Small(entries) => entries
+                .iter()
+                .enumerate()
+                .map(|(slot, (key, value))| (key.as_str(), slot, value))
+                .collect(),
+            KeyedValues::Large(large) => large
+                .by_name
+                .iter()
+                .filter_map(|(key, &slot)| {
+                    large
+                        .entries
+                        .get(slot)
+                        .and_then(Option::as_ref)
+                        .map(|(_, value)| (key.as_str(), slot, value))
+                })
+                .collect(),
+        }
     }
 
     /// The values under canonical array index keys, in index order.

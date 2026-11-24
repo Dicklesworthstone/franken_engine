@@ -12676,6 +12676,26 @@ impl InterpreterCore {
                 });
             }
 
+            // [Waves 1-3] Hoisted FastOp Tarjan SCC loop-header quantum with
+            // per-IP inline caches (globals, plain own properties, dense arrays,
+            // object literals, and scalar ops).
+            if self.all_register_labels_public
+                && self.profiling_data.is_none()
+                && self.state_capture_tick.is_none()
+                && self.pc_label_stack.is_empty()
+                && !self.gc_safe_point_due()
+                && let Some(program) = compact_tier1
+                && let Some(quantum) = program.fast_loop_quantum_at(self.ip)
+                && self.execute_hoisted_fast_tarjan_quantum(
+                    module,
+                    program,
+                    quantum,
+                    checkpoint_guard,
+                )
+            {
+                continue;
+            }
+
             // [RC-E1 / g2vrp.15] Tarjan SCC loop-header AARA iteration hoisting:
             // hoist budget, safepoint, PC-label, and trampoline checks across up to
             // 2048 verified single-entry acyclic-body Compact Tier-I loop iterations.

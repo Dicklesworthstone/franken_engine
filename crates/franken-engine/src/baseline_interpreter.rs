@@ -8892,7 +8892,7 @@ struct HeapChunk {
 }
 
 /// A live object with the estimate the heap last recorded for it.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct HeapSlot {
     object: HeapObject,
     /// `estimate_heap_object_bytes(&object)` when last measured.
@@ -8903,6 +8903,22 @@ struct HeapSlot {
     /// borrow invalidates it, including low-level embedder writes. Keeping it
     /// on the slot leaves HeapObject equality and checkpoint bytes unchanged.
     dense_moves_plain: Cell<Option<bool>>,
+    /// Derived hidden-class `ShapeId` (`0` = unverified / invalidated on every
+    /// `Heap::get_mut` borrow or slot clone). Non-observable acceleration state.
+    shape_id: Cell<u32>,
+}
+
+impl Clone for HeapSlot {
+    fn clone(&self) -> Self {
+        Self {
+            object: self.object.clone(),
+            measured_bytes: self.measured_bytes.clone(),
+            dirty: self.dirty.clone(),
+            dense_moves_plain: self.dense_moves_plain.clone(),
+            // Never carry shape IDs across cloned heap snapshots / seed restores.
+            shape_id: Cell::new(shape_ic::SHAPE_ID_UNVERIFIED),
+        }
+    }
 }
 
 impl HeapSlot {
@@ -8913,6 +8929,7 @@ impl HeapSlot {
             measured_bytes,
             dirty: Cell::new(false),
             dense_moves_plain: Cell::new(None),
+            shape_id: Cell::new(shape_ic::SHAPE_ID_UNVERIFIED),
         })
     }
 }
@@ -8992,7 +9009,95 @@ impl Heap {
             self.dirty.get_mut().push(index);
         }
         slot.dense_moves_plain.set(None);
+        slot.shape_id.set(shape_ic::SHAPE_ID_UNVERIFIED);
         Some(&mut slot.object)
+    }
+
+    #[inline(always)]
+    pub(super) fn slot_shape_id(&self, index: usize) -> Option<u32> {
+        self.slot(index).map(|slot| slot.shape_id.get())
+    }
+
+    #[inline(always)]
+    pub(super) fn set_slot_shape_id(&self, index: usize, shape_id: u32) {
+        if let Some(slot) = self.slot(index) {
+            slot.shape_id.set(shape_id);
+        }
+    }
+
+    /// Overwrite an existing ordinary own-property slot in place when both old
+    /// and new values carry zero dynamic memory bytes (`static_register_value`).
+    /// Preserves `measured_bytes`, `dirty`, and `shape_id`.
+    #[inline]
+    pub(super) fn overwrite_plain_ordinary_slot(
+        &mut self,
+        index: usize,
+        prop_slot: usize,
+        value: Value,
+    ) -> bool {
+        let Some(slot) = self
+            .chunks
+            .get_mut(index / HEAP_CHUNK_SLOTS)
+            .and_then(Option::as_mut)
+            .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
+            .and_then(Option::as_deref_mut)
+        else {
+            return false;
+        };
+        let Some(existing) = slot.object.properties.get_ordinary_slot_mut(prop_slot) else {
+            return false;
+        };
+        if !InterpreterCore::static_register_value(existing)
+            || !InterpreterCore::static_register_value(&value)
+            || matches!(value, Value::Symbol(_))
+        {
+            return false;
+        }
+        *existing = value;
+        true
+    }
+
+    /// Overwrite an existing dense array element in place when both old and
+    /// new values carry zero dynamic memory bytes. Preserves `measured_bytes`,
+    /// `dirty`, and `shape_id`.
+    #[inline]
+    pub(super) fn overwrite_plain_dense_index(
+        &mut self,
+        index: usize,
+        elem_index: u32,
+        value: Value,
+    ) -> bool {
+        let Some(slot) = self
+            .chunks
+            .get_mut(index / HEAP_CHUNK_SLOTS)
+            .and_then(Option::as_mut)
+            .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
+            .and_then(Option::as_deref_mut)
+        else {
+            return false;
+        };
+        if !slot.object.is_array
+            || slot.object.is_frozen
+            || !slot
+                .object
+                .cached_dense_length
+                .is_some_and(|len| elem_index < len)
+            || slot.object.properties.exact_len() != slot.object.properties.len()
+            || !slot.object.property_labels.exact_is_empty()
+        {
+            return false;
+        }
+        let Some(existing) = slot.object.properties.get_index_mut(elem_index) else {
+            return false;
+        };
+        if !InterpreterCore::static_register_value(existing)
+            || !InterpreterCore::static_register_value(&value)
+            || matches!(value, Value::Symbol(_))
+        {
+            return false;
+        }
+        *existing = value;
+        true
     }
 
     /// Sum of the memory estimates of the live objects, re-measuring only
@@ -11888,10 +11993,32 @@ struct ScopeFrame {
 /// lives with the map so the live-chain accounting can tell in O(1) which
 /// maps it still charges itself. A copy-on-write copy is a new map that no
 /// registration holds.
-#[derive(Debug, Default)]
+static NEXT_FRAME_BINDINGS_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+fn next_frame_bindings_id() -> u64 {
+    NEXT_FRAME_BINDINGS_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[derive(Debug)]
 struct FrameBindings {
     map: BTreeMap<String, ScopeBinding>,
     ledger_holds: Cell<usize>,
+    /// Private unique identity + structural mutation counter used solely for
+    /// O(1) inline-cache scope guards (never serialized or hashed externally).
+    id: u64,
+    mutation_count: u64,
+}
+
+impl Default for FrameBindings {
+    fn default() -> Self {
+        Self {
+            map: BTreeMap::new(),
+            ledger_holds: Cell::new(0),
+            id: next_frame_bindings_id(),
+            mutation_count: 0,
+        }
+    }
 }
 
 impl Clone for FrameBindings {
@@ -11899,6 +12026,8 @@ impl Clone for FrameBindings {
         Self {
             map: self.map.clone(),
             ledger_holds: Cell::new(0),
+            id: next_frame_bindings_id(),
+            mutation_count: 0,
         }
     }
 }
@@ -11927,6 +12056,8 @@ impl ScopeFrame {
             bindings: Rc::new(FrameBindings {
                 map: bindings,
                 ledger_holds: Cell::new(0),
+                id: next_frame_bindings_id(),
+                mutation_count: 0,
             }),
             key_bytes,
         }
@@ -11957,7 +12088,9 @@ impl ScopeFrame {
 
     fn insert_binding(&mut self, name: String, binding: ScopeBinding) -> Option<ScopeBinding> {
         let added = Self::binding_key_bytes(&name);
-        let replaced = Rc::make_mut(&mut self.bindings).map.insert(name, binding);
+        let fb = Rc::make_mut(&mut self.bindings);
+        fb.mutation_count = fb.mutation_count.wrapping_add(1);
+        let replaced = fb.map.insert(name, binding);
         if replaced.is_none() {
             self.key_bytes = self.key_bytes.saturating_add(added);
         }
@@ -11991,7 +12124,9 @@ impl ScopeFrame {
         if !self.bindings.contains_key(name) {
             return None;
         }
-        let removed = Rc::make_mut(&mut self.bindings).map.remove(name);
+        let fb = Rc::make_mut(&mut self.bindings);
+        fb.mutation_count = fb.mutation_count.wrapping_add(1);
+        let removed = fb.map.remove(name);
         if removed.is_some() {
             self.key_bytes = self.key_bytes.saturating_sub(Self::binding_key_bytes(name));
         }
@@ -12098,6 +12233,23 @@ impl ScopeChain {
     /// Depth of the scope chain.
     fn depth(&self) -> usize {
         self.frames.len()
+    }
+
+    /// O(depth) structural stamp for global-name IC validation. Returns `0`
+    /// when only an empty global lexical frame exists.
+    #[inline]
+    fn structural_stamp(&self) -> u64 {
+        if self.frames.len() == 1 && self.frames[0].bindings.is_empty() {
+            return 0;
+        }
+        let mut h = (self.frames.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for frame in &self.frames {
+            h = (h ^ frame.bindings.id).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            h ^= h >> 32;
+            h = (h ^ frame.bindings.mutation_count).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            h ^= h >> 32;
+        }
+        h | 1
     }
 }
 
@@ -14522,6 +14674,11 @@ pub(crate) struct CompactTier1Program {
     /// verified single-entry acyclic-body loop headers).
     loop_scc_ids: Arc<[u32]>,
     loop_quanta: Arc<[CompactLoopQuantum]>,
+    /// Extended `FastOp` side table covering globals, property ICs, dense array
+    /// access, and object literals alongside weighted Tarjan loop quanta.
+    fast_ops: Arc<[compact_fast_paths::FastOp]>,
+    fast_loop_scc_ids: Arc<[u32]>,
+    fast_loop_quanta: Arc<[CompactLoopQuantum]>,
     compact_instruction_count: usize,
     /// Largest verified callable frame in this exact module.
     /// `None` keeps the canonical full-width reset for hand-authored or
@@ -14722,6 +14879,8 @@ impl CompactTier1Program {
             cells[idx].aara_block_run = run;
         }
         let (loop_scc_ids, loop_quanta) = Self::compute_tarjan_loop_quanta(&cells);
+        let (fast_ops, fast_loop_scc_ids, fast_loop_quanta) =
+            compact_fast_paths::compile_fast_program(module);
         let instructions: Arc<[CompactTier1Instruction]> = cells.into();
         let source_module_hash = source_hash.unwrap_or_else(|| module.content_hash());
         debug_assert_eq!(source_module_hash, module.content_hash());
@@ -14735,6 +14894,9 @@ impl CompactTier1Program {
             instructions,
             loop_scc_ids,
             loop_quanta,
+            fast_ops,
+            fast_loop_scc_ids,
+            fast_loop_quanta,
             compact_instruction_count,
             verified_function_frame_clear_width,
             verified_function_frame_clear_widths,
@@ -15543,6 +15705,24 @@ impl CompactTier1Program {
     }
 
     #[inline(always)]
+    fn fast_loop_quantum_at(&self, ip: usize) -> Option<CompactLoopQuantum> {
+        self.fast_loop_quanta
+            .get(ip)
+            .copied()
+            .filter(|q| q.max_iter_cost >= 1)
+    }
+
+    #[inline(always)]
+    fn fast_ops_slice(&self) -> &[compact_fast_paths::FastOp] {
+        &self.fast_ops
+    }
+
+    #[inline(always)]
+    fn fast_loop_scc_ids_slice(&self) -> &[u32] {
+        &self.fast_loop_scc_ids
+    }
+
+    #[inline(always)]
     fn raw_cell_at(&self, ip: usize) -> Option<CompactTier1Instruction> {
         self.instructions.get(ip).copied()
     }
@@ -15771,19 +15951,23 @@ impl Default for LoopIterationCounters {
 
 impl LoopIterationCounters {
     fn increment(&mut self, instruction_index: usize) -> u64 {
+        self.add_count(instruction_index, 1)
+    }
+
+    fn add_count(&mut self, instruction_index: usize, delta: u64) -> u64 {
         match &mut self.storage {
             LoopIterationCounterStorage::Inline(entries) => {
                 if let Some((_, count)) = entries
                     .iter_mut()
                     .find(|(index, _)| *index == instruction_index)
                 {
-                    *count += 1;
+                    *count += delta;
                     return *count;
                 }
 
                 if entries.len() < JIT_LOOP_COUNTER_INLINE_CAPACITY {
-                    entries.push((instruction_index, 1));
-                    return 1;
+                    entries.push((instruction_index, delta));
+                    return delta;
                 }
 
                 let mut promoted = BTreeMap::new();
@@ -15791,14 +15975,14 @@ impl LoopIterationCounters {
                     promoted.insert(index, count);
                 }
                 let count = promoted.entry(instruction_index).or_insert(0);
-                *count += 1;
+                *count += delta;
                 let updated = *count;
                 self.storage = LoopIterationCounterStorage::Hashed(promoted);
                 updated
             }
             LoopIterationCounterStorage::Hashed(entries) => {
                 let count = entries.entry(instruction_index).or_insert(0);
-                *count += 1;
+                *count += delta;
                 *count
             }
         }
@@ -17973,6 +18157,10 @@ pub struct InterpreterCore {
     jit_eviction_counter: u64,
     /// Reclaiming collector state (bd-9vouw.57).
     gc: collector::GcState,
+    /// Deterministic hidden-class shape table (non-observable acceleration state).
+    shape_table: shape_ic::ShapeTable,
+    /// Per-module inline cache tables (non-observable acceleration state).
+    ic_store: shape_ic::ModuleIcStore,
 }
 
 impl Drop for InterpreterCore {
@@ -18000,6 +18188,7 @@ impl Drop for InterpreterCore {
 /// the key at derivation time.
 type CryptoPublicKeyParts = (CryptoKeyPairAlgorithm, Vec<u8>, Label);
 
+mod compact_fast_paths;
 mod core_compact_and_promises;
 mod core_dispatch_and_arrays;
 mod core_event_loop_and_builtins;
@@ -18008,6 +18197,7 @@ mod core_math_and_registers;
 mod core_objects_and_descriptors;
 mod core_streams_and_ifc;
 mod lane_router;
+mod shape_ic;
 
 #[allow(unused_imports)]
 use lane_router::*;
@@ -18018,6 +18208,10 @@ pub use lane_router::{
 #[doc(hidden)]
 pub const COMBINED_PRODUCTION_SOURCE: &str = concat!(
     include_str!("baseline_interpreter.rs"),
+    "\n",
+    include_str!("baseline_interpreter/compact_fast_paths.rs"),
+    "\n",
+    include_str!("baseline_interpreter/shape_ic.rs"),
     "\n",
     include_str!("baseline_interpreter/core_init_and_state.rs"),
     "\n",

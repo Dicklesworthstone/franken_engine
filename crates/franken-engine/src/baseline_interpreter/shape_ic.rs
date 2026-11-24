@@ -1,0 +1,581 @@
+//! Deterministic hidden-class `ShapeTable`, precomputed property-resolution
+//! witness words, and per-IP inline caches for Compact Tier-I / hoisted loop
+//! execution (`bd-perf-v8-qjs-gap-closure-e3bf8.3` & `.4`).
+//!
+//! All state here is derived, non-observable acceleration metadata:
+//! - `HeapSlot::shape_id` is reset to `SHAPE_ID_UNVERIFIED` (0) on every
+//!   structural/generic `Heap::get_mut` borrow, so no stale shape can survive
+//!   property addition, deletion, attribute change, freeze, prototype change,
+//!   or accessor installation.
+//! - `DeterministicEventWitness` folding uses the exact byte layout and
+//!   multiply-xorshift bijection of `deterministic_replay::DeterministicEventWitness`,
+//!   keeping replay digests bit-for-bit identical to canonical Tier-R.
+//! - `#![forbid(unsafe_code)]`, deterministic `BTreeMap` layout, zero `#[allow]`.
+
+use std::collections::BTreeMap;
+
+use crate::deterministic_replay::{DeterministicEventWitness, NondeterminismSource};
+use crate::js_string::JsString;
+
+use super::{HeapObject, InterpreterCore, ObjectId, RuntimePropertyKey, Value};
+
+/// Sentinel `HeapSlot::shape_id` indicating an unverified or structurally mutated slot.
+pub(super) const SHAPE_ID_UNVERIFIED: u32 = 0;
+
+/// Exact constant multiplier of `DeterministicEventWitness::mix`.
+const WITNESS_MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Pre-encoded words for `NondeterminismSource::PropertyResolution` (`"property_resolution"`,
+/// 19 bytes -> 1 big-endian length word + 3 little-endian padded payload words).
+const PROP_RES_SOURCE_WORDS: [u64; 4] = precompute_source_words();
+
+const fn precompute_source_words() -> [u64; 4] {
+    // "property_resolution" = 19 bytes:
+    // len word: (19u64).to_be_bytes() interpreted as u64::from_le_bytes
+    let len_be = 19u64.to_be_bytes();
+    let w0 = u64::from_le_bytes(len_be);
+    let w1 = u64::from_le_bytes(*b"property");
+    let w2 = u64::from_le_bytes(*b"_resolut");
+    let w3 = u64::from_le_bytes(*b"ion\0\0\0\0\0");
+    [w0, w1, w2, w3]
+}
+
+#[inline(always)]
+fn witness_mix(digest: u64, word: u64) -> u64 {
+    let product = (digest ^ word).wrapping_mul(WITNESS_MULTIPLIER);
+    product ^ (product >> 32)
+}
+
+#[inline(always)]
+fn fold_property_resolution_bytes_into(witness: &mut DeterministicEventWitness, payload: &[u8]) {
+    let mut digest = witness.digest;
+    digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[0]);
+    digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[1]);
+    digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[2]);
+    digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[3]);
+
+    let len_word = u64::from_le_bytes((payload.len() as u64).to_be_bytes());
+    digest = witness_mix(digest, len_word);
+
+    let (words, tail) = payload.as_chunks::<8>();
+    for word in words {
+        digest = witness_mix(digest, u64::from_le_bytes(*word));
+    }
+    if !tail.is_empty() {
+        let mut buf = [0u8; 8];
+        buf[..tail.len()].copy_from_slice(tail);
+        digest = witness_mix(digest, u64::from_le_bytes(buf));
+    }
+    witness.digest = digest;
+    witness.event_count = witness.event_count.saturating_add(1);
+}
+
+/// Fold a found own string property resolution (`depth == 0`) using a stack
+/// buffer when it fits (99.9% of JS keys), with zero heap allocations.
+#[inline]
+pub(super) fn fold_own_string_property_found(
+    witness: &mut DeterministicEventWitness,
+    key: &str,
+    object_id: ObjectId,
+) {
+    // "property_found:key=" (19) + key + ",object_id=" (11) + <=10 digits + ",depth=0" (8) = 48 + key.len()
+    let needed = 48 + key.len();
+    if needed <= 128 {
+        let mut buf = [0u8; 128];
+        let mut pos = 0usize;
+        let prefix = b"property_found:key=";
+        buf[pos..pos + prefix.len()].copy_from_slice(prefix);
+        pos += prefix.len();
+        buf[pos..pos + key.len()].copy_from_slice(key.as_bytes());
+        pos += key.len();
+        let mid = b",object_id=";
+        buf[pos..pos + mid.len()].copy_from_slice(mid);
+        pos += mid.len();
+        pos = write_u32_decimal(&mut buf, pos, object_id.0);
+        let suffix = b",depth=0";
+        buf[pos..pos + suffix.len()].copy_from_slice(suffix);
+        pos += suffix.len();
+        fold_property_resolution_bytes_into(witness, &buf[..pos]);
+    } else {
+        let mut payload = Vec::with_capacity(needed);
+        payload.extend_from_slice(b"property_found:key=");
+        payload.extend_from_slice(key.as_bytes());
+        payload.extend_from_slice(b",object_id=");
+        let mut digits = [0u8; 10];
+        let dlen = write_u32_decimal(&mut digits, 0, object_id.0);
+        payload.extend_from_slice(&digits[..dlen]);
+        payload.extend_from_slice(b",depth=0");
+        witness.fold(NondeterminismSource::PropertyResolution, &payload);
+    }
+}
+
+/// Fold a found own canonical array index resolution (`depth == 0`) entirely
+/// on the stack (max 48 bytes -> zero allocations).
+#[inline]
+pub(super) fn fold_own_index_property_found(
+    witness: &mut DeterministicEventWitness,
+    index: u32,
+    object_id: ObjectId,
+) {
+    let mut buf = [0u8; 64];
+    let mut pos = 0usize;
+    let prefix = b"property_found:key=";
+    buf[pos..pos + prefix.len()].copy_from_slice(prefix);
+    pos += prefix.len();
+    pos = write_u32_decimal(&mut buf, pos, index);
+    let mid = b",object_id=";
+    buf[pos..pos + mid.len()].copy_from_slice(mid);
+    pos += mid.len();
+    pos = write_u32_decimal(&mut buf, pos, object_id.0);
+    let suffix = b",depth=0";
+    buf[pos..pos + suffix.len()].copy_from_slice(suffix);
+    pos += suffix.len();
+    fold_property_resolution_bytes_into(witness, &buf[..pos]);
+}
+
+#[inline]
+fn write_u32_decimal(buf: &mut [u8], pos: usize, mut value: u32) -> usize {
+    if value == 0 {
+        buf[pos] = b'0';
+        return pos + 1;
+    }
+    let mut tmp = [0u8; 10];
+    let mut n = 0usize;
+    while value > 0 {
+        tmp[n] = b'0' + (value % 10) as u8;
+        value /= 10;
+        n += 1;
+    }
+    for i in 0..n {
+        buf[pos + i] = tmp[n - 1 - i];
+    }
+    pos + n
+}
+
+/// Pre-encoded fixed `u64` words for a constant `(key, object_id, depth=0)`
+/// property-resolution witness event (used by global `LoadName` and monomorphic
+/// `GetProperty` ICs).
+#[derive(Debug, Clone)]
+pub(super) struct PropertyWitnessWords {
+    inline: [u64; 10],
+    inline_len: u8,
+    overflow: Option<Box<[u64]>>,
+}
+
+impl PropertyWitnessWords {
+    pub(super) fn for_own_string(key: &str, object_id: ObjectId) -> Self {
+        let mut payload = Vec::with_capacity(48 + key.len());
+        payload.extend_from_slice(b"property_found:key=");
+        payload.extend_from_slice(key.as_bytes());
+        payload.extend_from_slice(b",object_id=");
+        let mut digits = [0u8; 10];
+        let dlen = write_u32_decimal(&mut digits, 0, object_id.0);
+        payload.extend_from_slice(&digits[..dlen]);
+        payload.extend_from_slice(b",depth=0");
+
+        let (chunks, tail) = payload.as_chunks::<8>();
+        let total_words = 1 + chunks.len() + usize::from(!tail.is_empty());
+        let len_word = u64::from_le_bytes((payload.len() as u64).to_be_bytes());
+
+        if total_words <= 10 {
+            let mut inline = [0u64; 10];
+            inline[0] = len_word;
+            let mut idx = 1usize;
+            for chunk in chunks {
+                inline[idx] = u64::from_le_bytes(*chunk);
+                idx += 1;
+            }
+            if !tail.is_empty() {
+                let mut buf = [0u8; 8];
+                buf[..tail.len()].copy_from_slice(tail);
+                inline[idx] = u64::from_le_bytes(buf);
+                idx += 1;
+            }
+            Self {
+                inline,
+                inline_len: idx as u8,
+                overflow: None,
+            }
+        } else {
+            let mut words = Vec::with_capacity(total_words);
+            words.push(len_word);
+            for chunk in chunks {
+                words.push(u64::from_le_bytes(*chunk));
+            }
+            if !tail.is_empty() {
+                let mut buf = [0u8; 8];
+                buf[..tail.len()].copy_from_slice(tail);
+                words.push(u64::from_le_bytes(buf));
+            }
+            Self {
+                inline: [0u64; 10],
+                inline_len: 0,
+                overflow: Some(words.into_boxed_slice()),
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn fold_into(&self, witness: &mut DeterministicEventWitness) {
+        let mut digest = witness.digest;
+        digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[0]);
+        digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[1]);
+        digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[2]);
+        digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[3]);
+        if let Some(words) = &self.overflow {
+            for &word in words.iter() {
+                digest = witness_mix(digest, word);
+            }
+        } else {
+            let len = usize::from(self.inline_len);
+            for &word in &self.inline[..len] {
+                digest = witness_mix(digest, word);
+            }
+        }
+        witness.digest = digest;
+        witness.event_count = witness.event_count.saturating_add(1);
+    }
+}
+
+/// Canonical deterministic shape key for plain ordinary objects.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ShapeSignature {
+    is_array: bool,
+    is_frozen: bool,
+    is_builtin_prototype: bool,
+    all_indices_writable: bool,
+    /// Ordered `(property_name, physical_slot, is_writable_data)` triples.
+    slots: Vec<(String, u32, bool)>,
+}
+
+/// Deterministic metadata recorded for a verified hidden-class `ShapeId`.
+#[derive(Debug, Clone)]
+pub(super) struct ShapeMeta {
+    pub(super) is_array: bool,
+    pub(super) is_frozen: bool,
+    pub(super) is_builtin_prototype: bool,
+    pub(super) all_indices_writable: bool,
+    /// Map from well-formed ordinary key -> `(physical_slot, is_writable_data)`.
+    pub(super) key_slots: BTreeMap<String, (usize, bool)>,
+}
+
+/// Bounded deterministic hidden-class table owned by `InterpreterCore`.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ShapeTable {
+    by_signature: BTreeMap<ShapeSignature, u32>,
+    metas: Vec<ShapeMeta>,
+}
+
+const MAX_SHAPES: usize = 4096;
+
+impl ShapeTable {
+    pub(super) fn clear(&mut self) {
+        self.by_signature.clear();
+        self.metas.clear();
+    }
+
+    #[inline]
+    pub(super) fn meta(&self, shape_id: u32) -> Option<&ShapeMeta> {
+        let idx = shape_id.checked_sub(1)? as usize;
+        self.metas.get(idx)
+    }
+
+    /// Verify and assign (or reuse) a deterministic `ShapeId` for an ordinary
+    /// plain-data `HeapObject`. Returns `SHAPE_ID_UNVERIFIED` (0) when the
+    /// object has exotic/proxy/host/tainted state or when the table is full.
+    pub(super) fn intern_plain_object(
+        &mut self,
+        object: &HeapObject,
+        is_builtin_prototype: bool,
+    ) -> u32 {
+        // Require Public-only property labels (sparse map empty) so IC reads
+        // never bypass stored IFC labels.
+        if !object.property_labels.exact_is_empty() {
+            return SHAPE_ID_UNVERIFIED;
+        }
+        let ordinary_entries = object.properties.ordinary_slot_entries();
+        let mut slots = Vec::with_capacity(ordinary_entries.len());
+        for (name, slot, value) in &ordinary_entries {
+            if *name == "__proto__" {
+                continue;
+            }
+            let Ok(slot_u32) = u32::try_from(*slot) else {
+                return SHAPE_ID_UNVERIFIED;
+            };
+            let is_accessor = matches!(value, Value::Accessor { .. });
+            if is_accessor {
+                continue;
+            }
+            let writable = !object.is_frozen
+                && !(object.is_array && *name == "length")
+                && object
+                    .property_attributes
+                    .get(&RuntimePropertyKey::String(JsString::from(*name)))
+                    .is_none_or(|attrs| attrs.writable);
+            slots.push(((*name).to_string(), slot_u32, writable));
+        }
+        let all_indices_writable = !object.is_frozen
+            && object.properties.exact_len() == object.properties.len()
+            && object
+                .property_attributes
+                .iter()
+                .all(|(k, attrs)| attrs.writable || k.as_str() == Some("length"));
+
+        let signature = ShapeSignature {
+            is_array: object.is_array,
+            is_frozen: object.is_frozen,
+            is_builtin_prototype,
+            all_indices_writable,
+            slots,
+        };
+        if let Some(&existing) = self.by_signature.get(&signature) {
+            return existing;
+        }
+        if self.metas.len() >= MAX_SHAPES {
+            return SHAPE_ID_UNVERIFIED;
+        }
+        let mut key_slots = BTreeMap::new();
+        for (name, slot, writable) in &signature.slots {
+            key_slots.insert(name.clone(), (*slot as usize, *writable));
+        }
+        let shape_id = (self.metas.len() + 1) as u32;
+        self.metas.push(ShapeMeta {
+            is_array: signature.is_array,
+            is_frozen: signature.is_frozen,
+            is_builtin_prototype: signature.is_builtin_prototype,
+            all_indices_writable: signature.all_indices_writable,
+            key_slots,
+        });
+        self.by_signature.insert(signature, shape_id);
+        shape_id
+    }
+}
+
+/// Polymorphic read entry (`shape_id`, `key`, `slot`).
+#[derive(Debug, Clone)]
+pub(super) struct PolyPropEntry {
+    pub(super) shape_id: u32,
+    pub(super) key: JsString,
+    pub(super) slot: usize,
+}
+
+/// Per-IP inline cache slot.
+#[derive(Debug, Clone, Default)]
+pub(super) enum IpIcSlot {
+    #[default]
+    Empty,
+    /// Monomorphic global-object binding (`LoadName` / `PutName`) cache.
+    GlobalName {
+        global_id: ObjectId,
+        global_shape_id: u32,
+        scope_stamp: u64,
+        slot: usize,
+        writable: bool,
+        witness: PropertyWitnessWords,
+    },
+    /// Monomorphic own-property read (`GetProperty`) cache.
+    PropRead {
+        shape_id: u32,
+        key: JsString,
+        slot: usize,
+        last_obj_id: ObjectId,
+        witness: PropertyWitnessWords,
+    },
+    /// Up to 4-entry polymorphic own-property read cache.
+    PolyPropRead(Box<Vec<PolyPropEntry>>),
+    /// Monomorphic own writable property overwrite (`SetProperty`/`SetPropertySloppy`).
+    PropWrite {
+        shape_id: u32,
+        key: JsString,
+        slot: usize,
+    },
+}
+
+/// Per-module table of per-IP inline cache slots.
+#[derive(Debug, Clone)]
+pub(super) struct ModuleIcTable {
+    pub(super) slots: Vec<IpIcSlot>,
+}
+
+impl ModuleIcTable {
+    pub(super) fn new(len: usize) -> Self {
+        Self {
+            slots: vec![IpIcSlot::Empty; len],
+        }
+    }
+}
+
+/// Bounded map of `(instructions_ptr, instructions_len) -> ModuleIcTable`.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ModuleIcStore {
+    tables: BTreeMap<(usize, usize), ModuleIcTable>,
+}
+
+const MAX_IC_MODULES: usize = 32;
+
+impl ModuleIcStore {
+    pub(super) fn clear(&mut self) {
+        self.tables.clear();
+    }
+
+    #[inline]
+    pub(super) fn take_or_create(
+        &mut self,
+        instructions_ptr: usize,
+        instructions_len: usize,
+    ) -> ModuleIcTable {
+        let key = (instructions_ptr, instructions_len);
+        if let Some(table) = self.tables.remove(&key)
+            && table.slots.len() == instructions_len
+        {
+            return table;
+        }
+        ModuleIcTable::new(instructions_len)
+    }
+
+    #[inline]
+    pub(super) fn restore(
+        &mut self,
+        instructions_ptr: usize,
+        instructions_len: usize,
+        table: ModuleIcTable,
+    ) {
+        let key = (instructions_ptr, instructions_len);
+        if self.tables.len() >= MAX_IC_MODULES && !self.tables.contains_key(&key) {
+            self.tables.clear();
+        }
+        self.tables.insert(key, table);
+    }
+}
+
+impl InterpreterCore {
+    /// Ensure a verified non-zero `ShapeId` for `object_id` when it qualifies
+    /// as a plain ordinary property carrier (no Proxy, wrapper, typed array,
+    /// import.meta, module namespace, host facade, or non-Public labels).
+    pub(super) fn ensure_plain_object_shape_id(&mut self, object_id: ObjectId) -> u32 {
+        if let Some(existing) = self.heap.slot_shape_id(object_id.0 as usize)
+            && existing != SHAPE_ID_UNVERIFIED
+        {
+            return existing;
+        }
+        let Some(object) = self.heap.get(object_id.0 as usize) else {
+            return SHAPE_ID_UNVERIFIED;
+        };
+        if object.is_import_meta
+            || object.primitive_value.is_some()
+            || object.array_buffer.is_some()
+            || object.typed_array.is_some()
+            || object.data_view.is_some()
+            || object.brand() == Some(super::PROXY_TYPE_TAG)
+            || self.is_module_namespace(object_id)
+            || !self.object_is_free_of_host_tables(object_id)
+        {
+            return SHAPE_ID_UNVERIFIED;
+        }
+        let is_builtin_prototype = self
+            .builtin_prototypes
+            .values()
+            .any(|prototype| *prototype == object_id);
+        let shape_id = self
+            .shape_table
+            .intern_plain_object(object, is_builtin_prototype);
+        if shape_id != SHAPE_ID_UNVERIFIED {
+            self.heap.set_slot_shape_id(object_id.0 as usize, shape_id);
+        }
+        shape_id
+    }
+
+    #[inline]
+    pub(super) fn object_is_free_of_host_tables(&self, object_id: ObjectId) -> bool {
+        fn absent<V>(table: &BTreeMap<ObjectId, V>, id: &ObjectId) -> bool {
+            table.is_empty() || !table.contains_key(id)
+        }
+        absent(&self.url_objects, &object_id)
+            && absent(&self.url_search_params, &object_id)
+            && absent(&self.cluster_facades, &object_id)
+            && (self.cluster_facades.is_empty()
+                || !self
+                    .cluster_facades
+                    .values()
+                    .any(|state| state.settings == object_id))
+            && absent(&self.readable_from_streams, &object_id)
+            && absent(&self.readable_terminal_states, &object_id)
+            && absent(&self.writable_streams, &object_id)
+            && absent(&self.writable_terminal_states, &object_id)
+            && absent(&self.loopback_servers, &object_id)
+            && absent(&self.loopback_sockets, &object_id)
+    }
+
+    #[inline]
+    pub(super) fn all_host_property_tables_empty(&self) -> bool {
+        self.url_objects.is_empty()
+            && self.url_search_params.is_empty()
+            && self.cluster_facades.is_empty()
+            && self.readable_from_streams.is_empty()
+            && self.readable_terminal_states.is_empty()
+            && self.writable_streams.is_empty()
+            && self.writable_terminal_states.is_empty()
+            && self.loopback_servers.is_empty()
+            && self.loopback_sockets.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn property_witness_words_match_canonical_fold_bit_for_bit() {
+        let keys = [
+            "",
+            "a",
+            "i",
+            "sum",
+            "length",
+            "x1234567",
+            "x12345678",
+            "long_property_name_exceeding_ten_inline_u64_words_for_overflow_coverage_0123456789abcdef",
+        ];
+        let ids = [ObjectId(0), ObjectId(1), ObjectId(42), ObjectId(999_999)];
+        for &oid in &ids {
+            for &key in &keys {
+                let mut canonical = DeterministicEventWitness::default();
+                let payload = format!("property_found:key={key},object_id={},depth=0", oid.0);
+                canonical.fold(NondeterminismSource::PropertyResolution, payload.as_bytes());
+
+                let mut pre = DeterministicEventWitness::default();
+                let words = PropertyWitnessWords::for_own_string(key, oid);
+                words.fold_into(&mut pre);
+                assert_eq!(
+                    pre, canonical,
+                    "PropertyWitnessWords mismatch for key={key:?} oid={oid:?}"
+                );
+
+                let mut stack = DeterministicEventWitness::default();
+                fold_own_string_property_found(&mut stack, key, oid);
+                assert_eq!(
+                    stack, canonical,
+                    "fold_own_string mismatch for key={key:?} oid={oid:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn index_property_witness_matches_canonical_fold_bit_for_bit() {
+        for &oid in &[ObjectId(0), ObjectId(7), ObjectId(123_456)] {
+            for &idx in &[0u32, 1, 9, 10, 999, 65_535, u32::MAX - 1] {
+                let mut canonical = DeterministicEventWitness::default();
+                let payload = format!("property_found:key={idx},object_id={},depth=0", oid.0);
+                canonical.fold(NondeterminismSource::PropertyResolution, payload.as_bytes());
+
+                let mut stack = DeterministicEventWitness::default();
+                fold_own_index_property_found(&mut stack, idx, oid);
+                assert_eq!(
+                    stack, canonical,
+                    "index witness mismatch for idx={idx} oid={oid:?}"
+                );
+            }
+        }
+    }
+}

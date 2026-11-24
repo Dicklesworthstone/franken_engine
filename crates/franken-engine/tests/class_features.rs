@@ -160,12 +160,15 @@ fn class_declaration_lowers_constructor_static_and_prototype_methods() {
             )
         })
         .count();
-    // One lookup attaches the instance method (the static method goes on the
-    // constructor directly); the other feeds the intrinsic that makes class
-    // members non-enumerable (ES2020 14.6.13, bd-9vouw.44).
+    // Three prototype lookups:
+    // 1. Pre-body `ClassMembersNonEnumerable` marks `TestClass.prototype`
+    //    readonly before computed members or static initializers run (8bc3ad30d).
+    // 2. Instance method attachment (`staticMethod` attaches to the constructor).
+    // 3. Post-body `ClassMembersNonEnumerable` clears `enumerable` on newly
+    //    installed methods (ES2020 14.6.13, bd-9vouw.44).
     assert_eq!(
-        prototype_gets, 2,
-        "only the instance method and the non-enumerable intrinsic use a prototype lookup"
+        prototype_gets, 3,
+        "pre-body readonly intrinsic, instance method attachment, and post-body non-enumerable intrinsic each look up prototype"
     );
     let non_enumerable_intrinsics = ops
         .iter()
@@ -177,7 +180,7 @@ fn class_declaration_lowers_constructor_static_and_prototype_methods() {
             )
         })
         .count();
-    assert_eq!(non_enumerable_intrinsics, 1);
+    assert_eq!(non_enumerable_intrinsics, 2);
 }
 
 #[test]

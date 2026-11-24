@@ -11,7 +11,7 @@ use frankenengine_engine::ir_contract::{Ir0Module, Ir3Instruction};
 use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
 use frankenengine_engine::parser::{CanonicalEs2020Parser, Es2020Parser};
 
-fn lowers_to_async_function(source: &str) -> bool {
+fn lowered_ir3_instructions(source: &str) -> Vec<Ir3Instruction> {
     let parser = CanonicalEs2020Parser;
     let tree = parser
         .parse(source, ParseGoal::Script)
@@ -19,12 +19,24 @@ fn lowers_to_async_function(source: &str) -> bool {
     let ir0 = Ir0Module::from_syntax_tree(tree, "bd_ws5wz_async_function.js");
     let context = LoweringContext::new("trace-bd-ws5wz", "decision-bd-ws5wz", "policy-bd-ws5wz");
     let output = lower_ir0_to_ir3(&ir0, &context).expect("source should lower");
+    output.ir3.instructions
+}
 
-    output
-        .ir3
-        .instructions
+fn lowers_to_async_function(source: &str) -> bool {
+    lowered_ir3_instructions(source)
         .iter()
         .any(|instruction| matches!(instruction, Ir3Instruction::CreateAsyncFunction { .. }))
+}
+
+fn lowers_to_async_arrow_closure(source: &str) -> bool {
+    let instructions = lowered_ir3_instructions(source);
+    let has_async_arrow = instructions
+        .iter()
+        .any(|instruction| matches!(instruction, Ir3Instruction::CreateAsyncArrowClosure { .. }));
+    let has_plain_closure = instructions
+        .iter()
+        .any(|instruction| matches!(instruction, Ir3Instruction::CreateClosure { .. }));
+    has_async_arrow && !has_plain_closure
 }
 
 fn eval_value(source: &str) -> String {
@@ -57,9 +69,12 @@ fn async_function_declaration_lowers_to_async_function() {
 
 #[test]
 fn async_arrow_function_lowers_to_async_function() {
+    // bd-asw4m.3 / bd-9vouw.27: async arrow expressions emit
+    // `CreateAsyncArrowClosure` (lexical-this async function) rather than a
+    // plain `CreateClosure`.
     assert!(
-        lowers_to_async_function("let f = async () => 5;\n"),
-        "async arrow expressions must emit CreateAsyncFunction, not CreateClosure"
+        lowers_to_async_arrow_closure("let f = async () => 5;\n"),
+        "async arrow expressions must emit CreateAsyncArrowClosure, not CreateClosure"
     );
 }
 

@@ -2876,44 +2876,68 @@ fn eval_lane_router_for_ir3(
     }
 
     // Source eval creates a fresh engine-owned realm. Reading one of its
-    // canonical pure-compute globals is an authority declaration just like a
-    // directly lowered builtin call (bd-9vouw.166). First-class aliases do not
-    // otherwise appear in required_capabilities. This recovers only Builtin;
-    // host effects still require their separately admitted capabilities.
-    let references_builtin_global = !granted_capabilities.contains(&RuntimeCapability::Builtin)
-        && ir3.instructions.iter().any(|instruction| {
+    // canonical pure-compute globals (or the first-class `console` binding,
+    // e.g. `asyncFn().then(console.log)`) is an authority declaration just
+    // like a directly lowered builtin/console call (bd-9vouw.166 / bd-9vouw.27).
+    // First-class aliases do not otherwise appear in required_capabilities.
+    // This recovers only Builtin/Console on top-level eval; untrusted
+    // extensions (`ExecutionOrchestrator`) and contained `new Function`
+    // codegen never call this helper, and host effects still require their
+    // separately admitted capabilities.
+    let need_builtin = !granted_capabilities.contains(&RuntimeCapability::Builtin);
+    let need_console = !granted_capabilities.contains(&RuntimeCapability::Console);
+    let mut references_builtin_global = false;
+    let mut references_console_global = false;
+    if need_builtin || need_console {
+        for instruction in &ir3.instructions {
             let Ir3Instruction::LoadName {
                 name_pool_index, ..
             } = instruction
             else {
-                return false;
+                continue;
             };
             let Some(name) = ir3
                 .constant_pool
                 .get(*name_pool_index as usize)
                 .and_then(|name| name.as_str())
             else {
-                return false;
+                continue;
             };
-            baseline_interpreter::STANDARD_CONSTRUCTOR_GLOBALS.contains(&name)
-                || lowering_pipeline::GLOBAL_FUNCTION_VALUE_NAMES.contains(&name)
-                || matches!(
-                    name,
-                    "Function"
-                        | "Math"
-                        | "Date"
-                        | "Promise"
-                        | "JSON"
-                        | "Reflect"
-                        | "Atomics"
-                        | "Intl"
-                        | "performance"
-                        | "globalThis"
-                        | "global"
-                )
-        });
+            if need_console && name == "console" {
+                references_console_global = true;
+            }
+            if need_builtin
+                && (baseline_interpreter::STANDARD_CONSTRUCTOR_GLOBALS.contains(&name)
+                    || lowering_pipeline::GLOBAL_FUNCTION_VALUE_NAMES.contains(&name)
+                    || matches!(
+                        name,
+                        "Function"
+                            | "Math"
+                            | "Date"
+                            | "Promise"
+                            | "JSON"
+                            | "Reflect"
+                            | "Atomics"
+                            | "Intl"
+                            | "performance"
+                            | "globalThis"
+                            | "global"
+                    ))
+            {
+                references_builtin_global = true;
+            }
+            if (!need_builtin || references_builtin_global)
+                && (!need_console || references_console_global)
+            {
+                break;
+            }
+        }
+    }
     if references_builtin_global {
         granted_capabilities.insert(RuntimeCapability::Builtin);
+    }
+    if references_console_global {
+        granted_capabilities.insert(RuntimeCapability::Console);
     }
 
     let mut quickjs_config = InterpreterConfig::quickjs_defaults();

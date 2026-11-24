@@ -535,19 +535,10 @@ mod tests {
     /// Arrow-function test262 case ids the engine currently FAILS (bd-bg9l1.13).
     /// Freezing the exact divergence set turns the prior `pass_rate <= 100%`
     /// tautology — which a total regression would have survived — into a real
-    /// gate: a newly failing id fails fast, and a fixed id also fails (forcing
-    /// this list to be pruned). These are genuine ES2020 arrow-function
-    /// conformance gaps surfaced by the audit; closing them is tracked under the
-    /// bd-bg9l1 epic. The harness was passing green at only ~60% pass rate.
-    const KNOWN_ARROW_FUNCTION_GAPS: &[&str] = &[
-        // bd-vj6kn (FIND-9): SyntaxError cases. Listed here until the parser
-        // rejects them so the drift detector treats them as known engine gaps
-        // rather than failing the gate. Remove from this list when the parser
-        // starts emitting the expected SyntaxError.
-        "ES2020-14.1.20-syntax-error-rest-not-last",
-        "ES2020-14.2.1-syntax-error-duplicate-params",
-        "ES2020-14.2.1-syntax-error-yield-in-arrow",
-    ];
+    /// gate: any failing case fails fast. All prior syntax-error gaps
+    /// (`rest-not-last`, `duplicate-params`, `yield-in-arrow`) and async-arrow
+    /// first-class `console.log` resolution now pass (bd-9vouw.27).
+    const KNOWN_ARROW_FUNCTION_GAPS: &[&str] = &[];
 
     #[test]
     fn arrow_function_harness_creates_comprehensive_suite() {

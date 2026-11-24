@@ -61,15 +61,16 @@ fn function_like_iterator_result_steps_yield_undefined() {
 }
 
 /// A bare function returned by @@iterator is object-like, so it passes the
-/// carrier check — and then fails on `next` not being callable (it reads as
-/// undefined off a carrier with no ordinary-property backing). The pre-fix
+/// carrier check — and then fails when the first `IteratorNext` step attempts
+/// to call the cached `next` value (`undefined`, read off a carrier with no
+/// ordinary-property backing; 1f5b09330 deferred next callability from
+/// `GetIterator` to `IteratorStep` per ES2020 7.4.1/7.4.2). The pre-fix
 /// engine instead rejected the carrier itself ("object returned by
 /// @@iterator, got function").
 ///
-/// This engine's eval front-end cannot parse `try`/`catch`, so the thrown
-/// TypeError is observed through `eval_value`'s `Err` arm: the interpreter
-/// surfaces the uncaught error and its exact `type error: expected …, got …`
-/// message.
+/// The uncaught TypeError is observed through `eval_value`'s `Err` arm: the
+/// interpreter surfaces the uncaught error and its exact `type error: expected
+/// function, got undefined` message.
 #[test]
 fn bare_function_iterator_rejects_on_missing_next() {
     let s = eval_value(
@@ -83,8 +84,8 @@ fn bare_function_iterator_rejects_on_missing_next() {
         "bare-function iterator must surface a TypeError, got: {s}"
     );
     assert!(
-        s.contains("callable iterator.next"),
-        "rejection must be the missing-next check, not the carrier check: {s}"
+        s.contains("expected function, got undefined"),
+        "rejection must be the missing-next callability check, not the carrier check: {s}"
     );
     assert!(
         !s.contains("object returned by @@iterator"),

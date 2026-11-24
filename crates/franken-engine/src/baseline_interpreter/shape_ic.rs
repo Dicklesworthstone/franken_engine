@@ -12,12 +12,14 @@
 //!   keeping replay digests bit-for-bit identical to canonical Tier-R.
 //! - `#![forbid(unsafe_code)]`, deterministic `BTreeMap` layout, zero `#[allow]`.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Weak;
 
 use crate::deterministic_replay::{DeterministicEventWitness, NondeterminismSource};
 use crate::js_string::JsString;
 
-use super::{HeapObject, InterpreterCore, ObjectId, RuntimePropertyKey, Value};
+use super::{HeapObject, InterpreterCore, ObjectId, RuntimePropertyKey, ScopeBindingState, Value};
 
 /// Sentinel `HeapSlot::shape_id` indicating an unverified or structurally mutated slot.
 pub(super) const SHAPE_ID_UNVERIFIED: u32 = 0;
@@ -369,6 +371,7 @@ pub(super) enum IpIcSlot {
         global_id: ObjectId,
         global_shape_id: u32,
         scope_stamp: u64,
+        closure_id: Option<u32>,
         slot: usize,
         writable: bool,
         witness: PropertyWitnessWords,
@@ -389,18 +392,57 @@ pub(super) enum IpIcSlot {
         key: JsString,
         slot: usize,
     },
+    /// Lexical environment cell cache (`LoadScoped` / `StoreScoped`), holding a
+    /// non-owning `Weak` handle so GC reachability and `Rc::strong_count` stay
+    /// untouched.
+    ScopedCell {
+        closure_id: Option<u32>,
+        scope_stamp: u64,
+        cell: Weak<RefCell<ScopeBindingState>>,
+        immutable: bool,
+    },
 }
 
-/// Per-module table of per-IP inline cache slots.
+/// Per-module table of per-IP inline cache slots and loop-header bail cooldowns.
 #[derive(Debug, Clone)]
 pub(super) struct ModuleIcTable {
     pub(super) slots: Vec<IpIcSlot>,
+    /// Per-header cooldown preventing bail-thrashing on loops whose body
+    /// consistently hits an unspecialized op/type before completing 1 iteration.
+    header_skip: Vec<u8>,
 }
 
 impl ModuleIcTable {
     pub(super) fn new(len: usize) -> Self {
         Self {
             slots: vec![IpIcSlot::Empty; len],
+            header_skip: vec![0u8; len],
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn should_skip_header(&mut self, header_ip: usize) -> bool {
+        let Some(counter) = self.header_skip.get_mut(header_ip) else {
+            return false;
+        };
+        if *counter == 0 {
+            return false;
+        }
+        *counter -= 1;
+        true
+    }
+
+    #[inline(always)]
+    pub(super) fn note_header_bail(&mut self, header_ip: usize) {
+        if let Some(counter) = self.header_skip.get_mut(header_ip) {
+            *counter = 64;
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn note_header_progress(&mut self, header_ip: usize) {
+        if let Some(counter) = self.header_skip.get_mut(header_ip) {
+            *counter = 0;
         }
     }
 }

@@ -701,6 +701,12 @@ impl<V> OrderedStringMap<V> {
         self.array_entries.insert(index, (index.to_string(), value))
     }
 
+    /// Remove canonical array index `index` without formatting its decimal key.
+    #[inline]
+    pub fn remove_index(&mut self, index: u32) -> Option<V> {
+        self.array_entries.remove(&index).map(|(_, value)| value)
+    }
+
     /// Return the direct physical slot of ordinary (non-index, well-formed)
     /// string key `key`, or `None` if absent or if `key` is a canonical array index.
     #[inline]

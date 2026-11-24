@@ -317,3 +317,213 @@ fn fast_tarjan_executes_under_live_cancellation_token_and_honors_cancel() {
         .expect_err("Tier-R must cancel");
     assert_eq!(err_r, InterpreterError::Cancelled);
 }
+
+#[test]
+fn fast_tarjan_function_call_loop_matches_tier_r_across_jit_hot_threshold() {
+    let src = r#"
+        function add(a, b) {
+            return a + b;
+        }
+        var sum = 0;
+        for (var i = 0; i < 10050; i++) {
+            sum = add(sum, i & 7);
+        }
+        sum;
+    "#;
+    assert_tier_i_matches_tier_r(src, Value::Int(35_169), 2_000_000);
+}
+
+#[test]
+fn fast_tarjan_recursive_fibonacci_matches_tier_r() {
+    let src = r#"
+        function fib(n) {
+            if (n <= 1) {
+                return n;
+            }
+            return fib(n - 1) + fib(n - 2);
+        }
+        var total = 0;
+        for (var i = 0; i < 5; i++) {
+            total = total + fib(13);
+        }
+        total;
+    "#;
+    assert_tier_i_matches_tier_r(src, Value::Int(233 * 5), 2_000_000);
+}
+
+#[test]
+fn fast_tarjan_closure_capture_scoped_ic_matches_tier_r() {
+    let src = r#"
+        function makeCounter(base, step) {
+            var acc = base;
+            return function(x) {
+                acc = acc + step + x;
+                return acc;
+            };
+        }
+        var next = makeCounter(10, 3);
+        var out = 0;
+        for (var i = 0; i < 500; i++) {
+            out = next(i & 3);
+        }
+        out;
+    "#;
+    // base=10, 500 * 3 = 1500, sum_{i=0..500}(i & 3) = 125 * (0+1+2+3) = 750 => 2260.
+    assert_tier_i_matches_tier_r(src, Value::Int(2_260), 500_000);
+}
+
+#[test]
+fn fast_tarjan_string_concat_and_dense_array_append_match_tier_r() {
+    let str_src = r#"
+        var s = "";
+        for (var i = 0; i < 120; i++) {
+            s = s + "a";
+        }
+        s.length;
+    "#;
+    assert_tier_i_matches_tier_r(str_src, Value::Int(120), 200_000);
+
+    let mixed_src = r#"
+        var acc = "";
+        for (var i = 0; i < 40; i++) {
+            acc = "k" + i;
+        }
+        acc;
+    "#;
+    assert_tier_i_matches_tier_r(mixed_src, Value::Str("k39".into()), 200_000);
+
+    let sieve_src = r#"
+        var n = 200;
+        var flags = [];
+        for (var i = 0; i <= n; i++) {
+            flags[i] = 1;
+        }
+        flags[0] = 0;
+        flags[1] = 0;
+        for (var p = 2; p * p <= n; p++) {
+            if (flags[p] === 1) {
+                for (var m = p * p; m <= n; m = m + p) {
+                    flags[m] = 0;
+                }
+            }
+        }
+        var count = 0;
+        for (var k = 0; k <= n; k++) {
+            count = count + flags[k];
+        }
+        count;
+    "#;
+    assert_tier_i_matches_tier_r(sieve_src, Value::Int(46), 500_000);
+}
+
+#[test]
+fn fast_array_sort_leaf_comparator_and_push_pop_match_tier_r() {
+    let src = r#"
+        var arr = [];
+        var seed = 42;
+        for (var i = 0; i < 80; i++) {
+            seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+            arr.push(seed % 1000);
+        }
+        var popped = arr.pop();
+        arr.push(popped);
+        arr.sort(function(a, b) {
+            return a - b;
+        });
+        var sum = 0;
+        for (var j = 1; j < arr.length; j++) {
+            if (arr[j - 1] > arr[j]) {
+                sum = -1;
+            }
+            sum = sum + arr[j];
+        }
+        arr.sort(function(a, b) {
+            return b - a;
+        });
+        sum + arr[0] - arr[arr.length - 1];
+    "#;
+    let module = lower_script(src);
+    let mut core_r = InterpreterCore::new(quickjs_config(500_000), "sort-r");
+    let res_r = core_r.execute(&module).expect("Tier-R sort execution");
+    assert_tier_i_matches_tier_r(src, res_r.value, 500_000);
+
+    // Side-effecting comparator must fall back seamlessly and produce exact order.
+    let fallback_src = r#"
+        var calls = 0;
+        var xs = [5, 2, 4, 1, 3];
+        xs.sort(function(a, b) {
+            calls = calls + 1;
+            return a - b;
+        });
+        xs[0] * 10000 + xs[4] * 100 + calls;
+    "#;
+    let fb_mod = lower_script(fallback_src);
+    let mut fb_r = InterpreterCore::new(quickjs_config(200_000), "sort-fb-r");
+    let fb_res = fb_r.execute(&fb_mod).expect("Tier-R fallback sort");
+    let fb_orch = build_orchestrator(200_000)
+        .execute(&script_package(fallback_src))
+        .expect("Tier-I fallback sort");
+    assert_eq!(fb_orch.execution_value, fb_res.value.to_string());
+    assert_eq!(fb_orch.instructions_executed, fb_res.instructions_executed);
+}
+
+#[test]
+fn fast_call_respects_stack_overflow_and_budget_exhaustion_parity() {
+    let overflow_src = r#"
+        function boom(n) {
+            return boom(n + 1);
+        }
+        var out = 0;
+        for (var i = 0; i < 2; i++) {
+            out = boom(0);
+        }
+        out;
+    "#;
+    let overflow_mod = lower_script(overflow_src);
+    let err_r = InterpreterCore::new(quickjs_config(500_000), "overflow-r")
+        .execute(&overflow_mod)
+        .expect_err("Tier-R should overflow stack");
+    assert!(
+        matches!(err_r, InterpreterError::StackOverflow { .. }),
+        "expected StackOverflow from Tier-R, got {err_r:?}"
+    );
+    let err_i_orch = build_orchestrator(500_000)
+        .execute(&script_package(overflow_src))
+        .expect_err("Tier-I should overflow stack identically");
+    let OrchestratorError::Interpreter(err_i) = err_i_orch.primary_error() else {
+        panic!("expected interpreter StackOverflow error, got {err_i_orch:?}");
+    };
+    assert_eq!(*err_i, err_r, "fast call StackOverflow must match Tier-R");
+
+    let budget_src = r#"
+        function fib(n) {
+            if (n <= 1) {
+                return n;
+            }
+            return fib(n - 1) + fib(n - 2);
+        }
+        var acc = 0;
+        for (var i = 0; i < 4; i++) {
+            acc = acc + fib(12);
+        }
+        acc;
+    "#;
+    let budget_mod = lower_script(budget_src);
+    let err_br = InterpreterCore::new(quickjs_config(400), "call-budget-r")
+        .execute(&budget_mod)
+        .expect_err("Tier-R should exhaust budget inside recursion");
+    assert!(
+        matches!(err_br, InterpreterError::BudgetExhausted { .. }),
+        "expected BudgetExhausted from Tier-R, got {err_br:?}"
+    );
+    let err_bi_orch = build_orchestrator(400)
+        .execute(&script_package(budget_src))
+        .expect_err("Tier-I should exhaust budget inside recursion");
+    let OrchestratorError::Interpreter(err_bi) = err_bi_orch.primary_error() else {
+        panic!("expected interpreter budget error, got {err_bi_orch:?}");
+    };
+    assert_eq!(
+        *err_bi, err_br,
+        "mid-recursion BudgetExhausted must match Tier-R at exact tick"
+    );
+}

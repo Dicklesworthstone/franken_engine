@@ -1219,6 +1219,110 @@ impl InterpreterCore {
                         got: format!("{next_index} + {}", args.count),
                     });
                 }
+                // Fast dense array push: bypass `next_index.to_string()` and
+                // `"length".to_string()` allocations on plain Public dense arrays.
+                if args.count > 0
+                    && self.all_register_labels_public
+                    && self.active_execution_context_label().is_none()
+                    && self.mapped_argument_bindings.is_empty()
+                    && self.object_mutation_labels.is_empty()
+                    && let Ok(start_u32) = u32::try_from(next_index)
+                    && start_u32
+                        .checked_add(args.count)
+                        .is_some_and(|end| end < u32::MAX - 1)
+                    && self.array_append_proto_steps(arr_id).is_some()
+                    && self.heap.get(arr_id.0 as usize).is_some_and(|obj| {
+                        obj.is_array
+                            && !obj.is_frozen
+                            && obj.extensible()
+                            && obj.cached_dense_length == Some(start_u32)
+                            && obj.properties.exact_len() == obj.properties.len()
+                            && obj.property_labels.exact_is_empty()
+                            && obj.property_attributes.values().all(|a| a.writable)
+                            && matches!(
+                                obj.properties.get("length"),
+                                Some(Value::Int(cur)) if *cur == i64::from(start_u32)
+                            )
+                    })
+                {
+                    let mut fast_elems_ok = true;
+                    let mut total_added_bytes = 0u64;
+                    for i in 0..args.count {
+                        let reg = args.start.checked_add(i).ok_or(
+                            InterpreterError::RegisterOutOfBounds {
+                                register: args.start,
+                                max: self.config.max_registers,
+                            },
+                        )?;
+                        let Some(val) = self
+                            .registers
+                            .value
+                            .get(self.register_base + reg as usize)
+                            .filter(|_| reg < self.config.max_registers)
+                        else {
+                            fast_elems_ok = false;
+                            break;
+                        };
+                        if matches!(val, Value::Symbol(_) | Value::Accessor { .. }) {
+                            fast_elems_ok = false;
+                            break;
+                        }
+                        total_added_bytes = total_added_bytes.saturating_add(
+                            super::estimate_index_property_entry_bytes(
+                                start_u32 + i,
+                                Self::estimate_value_bytes(val),
+                            ),
+                        );
+                    }
+                    if fast_elems_ok {
+                        let requested_bytes = self
+                            .estimated_memory_bytes
+                            .saturating_add(total_added_bytes);
+                        if self.memory_request_exceeds_budget(
+                            requested_bytes,
+                            self.config.max_total_memory_bytes,
+                        ) {
+                            return Err(self.memory_budget_error(
+                                requested_bytes,
+                                self.heap_object_count_u32(),
+                            ));
+                        }
+                        let mut cur_idx = start_u32;
+                        let mut pushed_all = true;
+                        for i in 0..args.count {
+                            let reg = args.start + i;
+                            let element = self.read_reg(reg)?;
+                            let entry_bytes = super::estimate_index_property_entry_bytes(
+                                cur_idx,
+                                Self::estimate_value_bytes(&element),
+                            );
+                            if self
+                                .heap
+                                .value
+                                .append_plain_dense_index(
+                                    arr_id.0 as usize,
+                                    cur_idx,
+                                    element,
+                                    entry_bytes,
+                                )
+                                .is_err()
+                            {
+                                pushed_all = false;
+                                break;
+                            }
+                            self.estimated_memory_bytes =
+                                self.estimated_memory_bytes.saturating_add(entry_bytes);
+                            cur_idx += 1;
+                        }
+                        if pushed_all {
+                            self.last_post_run_epoch = None;
+                            self.seed_epoch = self.seed_epoch.wrapping_add(1);
+                            self.gc_write_barrier(arr_id);
+                            return Ok(Value::Int(i64::from(cur_idx)));
+                        }
+                        next_index = cur_idx as usize;
+                    }
+                }
                 for i in 0..args.count {
                     let reg =
                         args.start
@@ -1294,6 +1398,27 @@ impl InterpreterCore {
                     return Ok(Value::Undefined);
                 }
                 let last = len - 1;
+                if self.all_register_labels_public
+                    && self.active_execution_context_label().is_none()
+                    && self.mapped_argument_bindings.is_empty()
+                    && self.object_mutation_labels.is_empty()
+                    && self.iterators.len() == 0
+                    && self.heap.get(arr_id.0 as usize).is_some_and(|obj| {
+                        obj.brand() != Some(PROXY_TYPE_TAG) && obj.typed_array.is_none()
+                    })
+                    && let Ok(last_u32) = u32::try_from(last)
+                    && let Some((popped, removed_bytes)) = self
+                        .heap
+                        .value
+                        .pop_plain_dense_index(arr_id.0 as usize, last_u32)
+                {
+                    self.estimated_memory_bytes =
+                        self.estimated_memory_bytes.saturating_sub(removed_bytes);
+                    self.last_post_run_epoch = None;
+                    self.seed_epoch = self.seed_epoch.wrapping_add(1);
+                    self.gc_write_barrier(arr_id);
+                    return Ok(popped);
+                }
                 let element = self
                     .array_index_get(Some(module), arr_id, last)?
                     .unwrap_or(Value::Undefined);
@@ -2349,16 +2474,49 @@ impl InterpreterCore {
                         .unwrap_or(Label::Public)
                         .join(&self.clone_active_execution_context_label()?);
                     let mut elements = self.element_buffer(len)?;
-                    for index in 0..len {
-                        elements.push(
-                            self.array_index_get(Some(module), arr_id, index)?
-                                .unwrap_or(Value::Undefined),
-                        );
-                        if let Some(label) = self.pending_hostcall_result_label.as_ref() {
-                            sort_label = sort_label.join(label);
+                    let fast_dense_read = sort_label == Label::Public
+                        && self.pending_hostcall_result_label.is_none()
+                        && u32::try_from(len).is_ok_and(|len_u32| {
+                            self.heap.get(arr_id.0 as usize).is_some_and(|obj| {
+                                obj.is_array
+                                    && !obj.is_frozen
+                                    && obj.brand() != Some(PROXY_TYPE_TAG)
+                                    && obj.typed_array.is_none()
+                                    && obj.cached_dense_length == Some(len_u32)
+                                    && obj.properties.exact_len() == obj.properties.len()
+                                    && obj.property_labels.exact_is_empty()
+                                    && (0..len_u32).all(|idx| {
+                                        obj.properties
+                                            .get_index(idx)
+                                            .is_some_and(|v| !matches!(v, Value::Accessor { .. }))
+                                    })
+                            })
+                        });
+                    if fast_dense_read {
+                        if let Some(obj) = self.heap.get(arr_id.0 as usize) {
+                            for idx in 0..(len as u32) {
+                                elements.push(
+                                    obj.properties
+                                        .get_index(idx)
+                                        .cloned()
+                                        .unwrap_or(Value::Undefined),
+                                );
+                            }
                         }
-                        let elem_key = RuntimePropertyKey::String(JsString::from(index.to_string()));
-                        sort_label = sort_label.join(&self.runtime_property_label(arr_id, &elem_key));
+                    } else {
+                        for index in 0..len {
+                            elements.push(
+                                self.array_index_get(Some(module), arr_id, index)?
+                                    .unwrap_or(Value::Undefined),
+                            );
+                            if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                                sort_label = sort_label.join(label);
+                            }
+                            let elem_key =
+                                RuntimePropertyKey::String(JsString::from(index.to_string()));
+                            sort_label =
+                                sort_label.join(&self.runtime_property_label(arr_id, &elem_key));
+                        }
                     }
                     // SortCompare (ES2020 22.1.3.27.1): undefined sorts last
                     // and never reaches the comparator.
@@ -2368,12 +2526,20 @@ impl InterpreterCore {
                         .count();
                     elements.retain(|element| !matches!(element, Value::Undefined));
                     if let Some(comparator) = comparator {
-                        elements = self.merge_sort_with_comparator(
+                        elements = match self.try_fast_merge_sort_with_leaf_comparator(
                             module,
                             &comparator,
                             elements,
                             &sort_label,
-                        )?;
+                        )? {
+                            Ok(sorted) => sorted,
+                            Err(unsorted) => self.merge_sort_with_comparator(
+                                module,
+                                &comparator,
+                                unsorted,
+                                &sort_label,
+                            )?,
+                        };
                         if let Some(label) = self.pending_hostcall_result_label.as_ref() {
                             sort_label = sort_label.join(label);
                         }
@@ -2387,19 +2553,67 @@ impl InterpreterCore {
                     }
                     elements.extend(std::iter::repeat_n(Value::Undefined, undefined_count));
                     let was_dense = self.array_cache_is_dense(arr_id);
-                    for (index, element) in elements.into_iter().enumerate() {
-                        self.set_object_property(arr_id, index.to_string(), element)?;
-                        if sort_label != Label::Public {
-                            let elem_key =
-                                RuntimePropertyKey::String(JsString::from(index.to_string()));
-                            self.set_own_runtime_property_label(arr_id, &elem_key, &sort_label)?;
+                    let can_fast_writeback = sort_label == Label::Public
+                        && self.mapped_argument_bindings.is_empty()
+                        && elements.len() == len
+                        && elements
+                            .iter()
+                            .all(|el| !matches!(el, Value::Symbol(_) | Value::Accessor { .. }))
+                        && u32::try_from(len).is_ok_and(|len_u32| {
+                            self.heap.get(arr_id.0 as usize).is_some_and(|obj| {
+                                obj.is_array
+                                    && !obj.is_frozen
+                                    && obj.brand() != Some(PROXY_TYPE_TAG)
+                                    && obj.typed_array.is_none()
+                                    && obj.cached_dense_length == Some(len_u32)
+                                    && obj.properties.exact_len() == obj.properties.len()
+                                    && obj.property_labels.exact_is_empty()
+                                    && obj.property_attributes.values().all(|a| a.writable)
+                                    && (0..len_u32).all(|idx| obj.properties.get_index(idx).is_some())
+                            })
+                        });
+                    if can_fast_writeback {
+                        let arr_index = arr_id.0 as usize;
+                        let mut old_val_bytes = 0u64;
+                        let mut new_val_bytes = 0u64;
+                        self.mutate_heap(|heap| {
+                            if let Some(obj) = heap.get_mut(arr_index) {
+                                for (idx, element) in elements.into_iter().enumerate() {
+                                    new_val_bytes = new_val_bytes
+                                        .saturating_add(Self::estimate_value_bytes(&element));
+                                    if let Ok(prev) =
+                                        obj.properties.replace_index(idx as u32, element)
+                                    {
+                                        old_val_bytes = old_val_bytes
+                                            .saturating_add(Self::estimate_value_bytes(&prev));
+                                    }
+                                }
+                            }
+                        });
+                        self.estimated_memory_bytes = self
+                            .estimated_memory_bytes
+                            .saturating_sub(old_val_bytes)
+                            .saturating_add(new_val_bytes);
+                        self.gc_write_barrier(arr_id);
+                    } else {
+                        for (index, element) in elements.into_iter().enumerate() {
+                            self.set_object_property(arr_id, index.to_string(), element)?;
+                            if sort_label != Label::Public {
+                                let elem_key =
+                                    RuntimePropertyKey::String(JsString::from(index.to_string()));
+                                self.set_own_runtime_property_label(
+                                    arr_id,
+                                    &elem_key,
+                                    &sort_label,
+                                )?;
+                            }
                         }
+                        if sort_label != Label::Public {
+                            self.join_object_mutation_label(arr_id, &sort_label)?;
+                            self.join_into_pending_hostcall_result_label(Some(sort_label))?;
+                        }
+                        self.refresh_dense_length_cache(arr_id, len, was_dense);
                     }
-                    if sort_label != Label::Public {
-                        self.join_object_mutation_label(arr_id, &sort_label)?;
-                        self.join_into_pending_hostcall_result_label(Some(sort_label))?;
-                    }
-                    self.refresh_dense_length_cache(arr_id, len, was_dense);
                 }
                 Ok(Value::Object(arr_id))
             }

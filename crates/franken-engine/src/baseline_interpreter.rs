@@ -9057,6 +9057,55 @@ impl Heap {
         true
     }
 
+    /// Overwrite an existing ordinary own-property slot in place (supporting
+    /// dynamic `Value::Str` as well as static values), updating `measured_bytes`
+    /// incrementally while preserving `shape_id`. Returns `Ok((old_bytes, new_bytes))`
+    /// on success or `Err(value)` if ineligible.
+    #[inline]
+    pub(super) fn overwrite_plain_ordinary_slot_with_delta(
+        &mut self,
+        index: usize,
+        prop_slot: usize,
+        value: Value,
+    ) -> Result<(u64, u64), Value> {
+        if matches!(value, Value::Symbol(_) | Value::Accessor { .. }) {
+            return Err(value);
+        }
+        let Some(slot) = self
+            .chunks
+            .get_mut(index / HEAP_CHUNK_SLOTS)
+            .and_then(Option::as_mut)
+            .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
+            .and_then(Option::as_deref_mut)
+        else {
+            return Err(value);
+        };
+        let Some(existing) = slot.object.properties.get_ordinary_slot_mut(prop_slot) else {
+            return Err(value);
+        };
+        if matches!(existing, Value::Accessor { .. }) {
+            return Err(value);
+        }
+        let old_bytes = InterpreterCore::estimate_value_bytes(existing);
+        let new_bytes = InterpreterCore::estimate_value_bytes(&value);
+        *existing = value;
+        if old_bytes != new_bytes && !slot.dirty.get() {
+            let slot_bytes = slot
+                .measured_bytes
+                .get()
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+            slot.measured_bytes.set(slot_bytes);
+            let total_bytes = self
+                .measured_bytes
+                .get()
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+            self.measured_bytes.set(total_bytes);
+        }
+        Ok((old_bytes, new_bytes))
+    }
+
     /// Overwrite an existing dense array element in place when both old and
     /// new values carry zero dynamic memory bytes. Preserves `measured_bytes`,
     /// `dirty`, and `shape_id`.
@@ -9100,6 +9149,156 @@ impl Heap {
         true
     }
 
+    /// Append a new element at `elem_index == cached_dense_length` on a plain
+    /// extensible dense array, updating `length`, `cached_dense_length`, and
+    /// `measured_bytes` incrementally while preserving `shape_id`.
+    #[inline]
+    pub(super) fn append_plain_dense_index(
+        &mut self,
+        index: usize,
+        elem_index: u32,
+        value: Value,
+        new_entry_bytes: u64,
+    ) -> Result<(), Value> {
+        if elem_index >= u32::MAX - 1 || matches!(value, Value::Symbol(_) | Value::Accessor { .. })
+        {
+            return Err(value);
+        }
+        let Some(slot) = self
+            .chunks
+            .get_mut(index / HEAP_CHUNK_SLOTS)
+            .and_then(Option::as_mut)
+            .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
+            .and_then(Option::as_deref_mut)
+        else {
+            return Err(value);
+        };
+        if !slot.object.is_array
+            || slot.object.is_frozen
+            || !slot.object.extensible()
+            || slot.object.cached_dense_length != Some(elem_index)
+            || slot.object.properties.exact_len() != slot.object.properties.len()
+            || !slot.object.property_labels.exact_is_empty()
+            || slot.object.properties.get_index(elem_index).is_some()
+        {
+            return Err(value);
+        }
+        if !matches!(
+            slot.object.properties.get("length"),
+            Some(Value::Int(cur)) if *cur == i64::from(elem_index)
+        ) {
+            return Err(value);
+        }
+        let next_len = elem_index + 1;
+        slot.object.properties.insert_index(elem_index, value);
+        if let Some(len_slot) = slot.object.properties.get_mut("length") {
+            *len_slot = Value::Int(i64::from(next_len));
+        }
+        slot.object.cached_dense_length = Some(next_len);
+        if !slot.dirty.get() {
+            let slot_bytes = slot.measured_bytes.get().saturating_add(new_entry_bytes);
+            slot.measured_bytes.set(slot_bytes);
+            let total_bytes = self.measured_bytes.get().saturating_add(new_entry_bytes);
+            self.measured_bytes.set(total_bytes);
+        }
+        Ok(())
+    }
+
+    /// Pop the tail element at `last_index == cached_dense_length - 1` on a
+    /// plain dense array with default element attributes, updating `length`,
+    /// `cached_dense_length`, and `measured_bytes` incrementally.
+    #[inline]
+    pub(super) fn pop_plain_dense_index(
+        &mut self,
+        index: usize,
+        last_index: u32,
+    ) -> Option<(Value, u64)> {
+        let slot = self
+            .chunks
+            .get_mut(index / HEAP_CHUNK_SLOTS)
+            .and_then(Option::as_mut)
+            .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
+            .and_then(Option::as_deref_mut)?;
+        let expected_len = last_index.checked_add(1)?;
+        if !slot.object.is_array
+            || slot.object.is_frozen
+            || slot.object.cached_dense_length != Some(expected_len)
+            || slot.object.properties.exact_len() != slot.object.properties.len()
+            || !slot.object.property_labels.exact_is_empty()
+            || slot.object.properties.get_index(expected_len).is_some()
+            || !slot.object.property_attributes.iter().all(|(k, attrs)| {
+                if k.as_str() == Some("length") {
+                    attrs.writable
+                } else {
+                    attrs.configurable && attrs.writable
+                }
+            })
+        {
+            return None;
+        }
+        if !matches!(
+            slot.object.properties.get("length"),
+            Some(Value::Int(cur)) if *cur == i64::from(expected_len)
+        ) {
+            return None;
+        }
+        if matches!(
+            slot.object.properties.get_index(last_index),
+            None | Some(Value::Accessor { .. })
+        ) {
+            return None;
+        }
+        let popped = slot.object.properties.remove_index(last_index)?;
+        if let Some(len_slot) = slot.object.properties.get_mut("length") {
+            *len_slot = Value::Int(i64::from(last_index));
+        }
+        slot.object.cached_dense_length = Some(last_index);
+        let removed_bytes = estimate_index_property_entry_bytes(
+            last_index,
+            InterpreterCore::estimate_value_bytes(&popped),
+        );
+        if !slot.dirty.get() {
+            let slot_bytes = slot.measured_bytes.get().saturating_sub(removed_bytes);
+            slot.measured_bytes.set(slot_bytes);
+            let total_bytes = self.measured_bytes.get().saturating_sub(removed_bytes);
+            self.measured_bytes.set(total_bytes);
+        }
+        Some((popped, removed_bytes))
+    }
+}
+
+/// Exact `estimate_property_entry_bytes(&index.to_string(), value)` without
+/// formatting `index` to a heap `String`.
+#[inline]
+pub(super) const fn estimate_index_property_entry_bytes(index: u32, value_bytes: u64) -> u64 {
+    let digits: u64 = if index < 10 {
+        1
+    } else if index < 100 {
+        2
+    } else if index < 1_000 {
+        3
+    } else if index < 10_000 {
+        4
+    } else if index < 100_000 {
+        5
+    } else if index < 1_000_000 {
+        6
+    } else if index < 10_000_000 {
+        7
+    } else if index < 100_000_000 {
+        8
+    } else if index < 1_000_000_000 {
+        9
+    } else {
+        10
+    };
+    let key_bytes = MEMORY_ESTIMATE_STRING_BASE_BYTES.saturating_add(digits);
+    MEMORY_ESTIMATE_MAP_ENTRY_BYTES
+        .saturating_add(key_bytes.saturating_mul(2))
+        .saturating_add(value_bytes)
+}
+
+impl Heap {
     /// Sum of the memory estimates of the live objects, re-measuring only
     /// objects borrowed mutably since they were last measured.
     fn estimated_bytes(&self) -> u64 {
@@ -14675,10 +14874,15 @@ pub(crate) struct CompactTier1Program {
     loop_scc_ids: Arc<[u32]>,
     loop_quanta: Arc<[CompactLoopQuantum]>,
     /// Extended `FastOp` side table covering globals, property ICs, dense array
-    /// access, and object literals alongside weighted Tarjan loop quanta.
+    /// access, object literals, fast calls/returns, and lexical cell ICs
+    /// alongside weighted Tarjan loop quanta.
     fast_ops: Arc<[compact_fast_paths::FastOp]>,
     fast_loop_scc_ids: Arc<[u32]>,
     fast_loop_quanta: Arc<[CompactLoopQuantum]>,
+    /// Per-function metadata for verified fast-callable functions (including
+    /// recursive functions and scoped closures) kept separate from
+    /// `verified_scope_inert_leaf_functions`.
+    fast_call_fns: Arc<[compact_fast_paths::FastCallFnMeta]>,
     compact_instruction_count: usize,
     /// Largest verified callable frame in this exact module.
     /// `None` keeps the canonical full-width reset for hand-authored or
@@ -14836,7 +15040,7 @@ impl CompactTier1Program {
         } else {
             Arc::from([])
         };
-        let verified_scope_inert_leaf_functions =
+        let verified_scope_inert_leaf_functions: Arc<[bool]> =
             if verified_function_frame_clear_width.is_some() {
                 Self::verified_scope_inert_leaf_functions(module)
             } else {
@@ -14879,8 +15083,12 @@ impl CompactTier1Program {
             cells[idx].aara_block_run = run;
         }
         let (loop_scc_ids, loop_quanta) = Self::compute_tarjan_loop_quanta(&cells);
-        let (fast_ops, fast_loop_scc_ids, fast_loop_quanta) =
-            compact_fast_paths::compile_fast_program(module);
+        let (fast_ops, fast_loop_scc_ids, fast_loop_quanta, fast_call_fns) =
+            compact_fast_paths::compile_fast_program(
+                module,
+                verified_function_frame_clear_width.is_some(),
+                &verified_scope_inert_leaf_functions,
+            );
         let instructions: Arc<[CompactTier1Instruction]> = cells.into();
         let source_module_hash = source_hash.unwrap_or_else(|| module.content_hash());
         debug_assert_eq!(source_module_hash, module.content_hash());
@@ -14897,6 +15105,7 @@ impl CompactTier1Program {
             fast_ops,
             fast_loop_scc_ids,
             fast_loop_quanta,
+            fast_call_fns,
             compact_instruction_count,
             verified_function_frame_clear_width,
             verified_function_frame_clear_widths,
@@ -15720,6 +15929,14 @@ impl CompactTier1Program {
     #[inline(always)]
     fn fast_loop_scc_ids_slice(&self) -> &[u32] {
         &self.fast_loop_scc_ids
+    }
+
+    #[inline(always)]
+    fn fast_call_fn(&self, function_index: u32) -> Option<compact_fast_paths::FastCallFnMeta> {
+        self.fast_call_fns
+            .get(function_index as usize)
+            .copied()
+            .filter(|meta| meta.eligible)
     }
 
     #[inline(always)]

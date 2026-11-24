@@ -17,6 +17,7 @@
 //! - `#![forbid(unsafe_code)]`, zero `#[allow]`.
 
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::ir_contract::Ir3Instruction;
@@ -27,10 +28,24 @@ use super::shape_ic::{
     fold_own_index_property_found, fold_own_string_property_found,
 };
 use super::{
-    CompactLoopQuantum, CompactTier1Program, Float64, HeapObject, InterpreterCore, Ir3Module,
-    MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, ObjectId, Value, js_int_add, js_int_mod, js_int_mul,
-    js_int_sub, js_number_to_value,
+    CallFrame, CompactLoopQuantum, CompactTier1Program, Float64, HeapObject, InterpreterCore,
+    InterpreterError, Ir3Module, Label, MAX_SAFE_INTEGER, MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES,
+    MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES, MIN_SAFE_INTEGER, ObjectId, Value,
+    estimate_index_property_entry_bytes, js_int_add, js_int_mod, js_int_mul, js_int_sub,
+    js_number_to_value, register_file_slot_limit,
 };
+
+/// Verified metadata for a function eligible to run on the flat register-window
+/// fast call stack inside `execute_hoisted_fast_tarjan_quantum`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct FastCallFnMeta {
+    pub(super) eligible: bool,
+    pub(super) uses_scoped_ops: bool,
+    pub(super) scope_inert_leaf: bool,
+    pub(super) arity: u16,
+    pub(super) frame_size: u16,
+    pub(super) entry: u32,
+}
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,11 +60,15 @@ pub(super) enum FastOpcode {
     Move,
     LoadName,
     PutName,
+    LoadScoped,
+    StoreScoped,
     GetProperty,
     SetProperty,
     SetPropertySloppy,
     NewObject,
     CreateDataProperty,
+    Call,
+    Return,
     Add,
     Sub,
     Mul,
@@ -159,7 +178,8 @@ impl FastOp {
 const fn fast_op_budget_weight(opcode: FastOpcode) -> u32 {
     match opcode {
         FastOpcode::LoadName => 3,
-        FastOpcode::SetProperty | FastOpcode::SetPropertySloppy => 5,
+        // Plain own-property store = 5; dense array append walks <= 3 prototypes + 3 admits + 1 = 7.
+        FastOpcode::SetProperty | FastOpcode::SetPropertySloppy => 8,
         _ => 1,
     }
 }
@@ -205,6 +225,21 @@ fn compile_fast_instruction(instruction: &Ir3Instruction) -> Option<FastOp> {
             0,
             u64::from(*name_pool_index),
         )),
+        Ir3Instruction::LoadScoped {
+            dst,
+            name_pool_index,
+        } => FastOp::with_dst(Op::LoadScoped, *dst, u64::from(*name_pool_index)),
+        Ir3Instruction::StoreScoped {
+            src,
+            name_pool_index,
+        } => Some(FastOp::new(
+            Op::StoreScoped,
+            0,
+            0,
+            u16::try_from(*src).ok()?,
+            0,
+            u64::from(*name_pool_index),
+        )),
         Ir3Instruction::GetProperty { obj, key, dst } => {
             FastOp::with_binary(Op::GetProperty, *dst, *obj, *key)
         }
@@ -218,6 +253,22 @@ fn compile_fast_instruction(instruction: &Ir3Instruction) -> Option<FastOp> {
         Ir3Instruction::CreateDataProperty { obj, key, val } => {
             FastOp::with_binary(Op::CreateDataProperty, *obj, *key, *val)
         }
+        Ir3Instruction::Call { callee, args, dst } => Some(FastOp::new(
+            Op::Call,
+            0,
+            u16::try_from(*dst).ok()?,
+            u16::try_from(*callee).ok()?,
+            u16::try_from(args.start).ok()?,
+            u64::from(args.count),
+        )),
+        Ir3Instruction::Return { value } => Some(FastOp::new(
+            Op::Return,
+            0,
+            0,
+            u16::try_from(*value).ok()?,
+            0,
+            0,
+        )),
         Ir3Instruction::Add { dst, lhs, rhs } => FastOp::with_binary(Op::Add, *dst, *lhs, *rhs),
         Ir3Instruction::Sub { dst, lhs, rhs } => FastOp::with_binary(Op::Sub, *dst, *lhs, *rhs),
         Ir3Instruction::Mul { dst, lhs, rhs } => FastOp::with_binary(Op::Mul, *dst, *lhs, *rhs),
@@ -276,18 +327,86 @@ fn compile_fast_instruction(instruction: &Ir3Instruction) -> Option<FastOp> {
     }
 }
 
-/// Compile the `FastOp` side table and weighted Tarjan SCC + Kahn AARA loop
-/// quanta for `module`.
+/// Compile the `FastOp` side table, weighted Tarjan SCC + Kahn AARA loop
+/// quanta, and verified fast-call function metadata for `module`.
 pub(super) fn compile_fast_program(
     module: &Ir3Module,
-) -> (Arc<[FastOp]>, Arc<[u32]>, Arc<[CompactLoopQuantum]>) {
+    frame_widths_verified: bool,
+    scope_inert_leaves: &[bool],
+) -> (
+    Arc<[FastOp]>,
+    Arc<[u32]>,
+    Arc<[CompactLoopQuantum]>,
+    Arc<[FastCallFnMeta]>,
+) {
     let ops: Vec<FastOp> = module
         .instructions
         .iter()
         .map(|instr| compile_fast_instruction(instr).unwrap_or(FastOp::BASELINE))
         .collect();
     let (scc_ids, quanta) = compute_fast_tarjan_loop_quanta(&ops);
-    (ops.into(), scc_ids, quanta)
+    let fast_call_fns =
+        compute_fast_call_fn_meta(module, &ops, frame_widths_verified, scope_inert_leaves);
+    (ops.into(), scc_ids, quanta, fast_call_fns.into())
+}
+
+fn compute_fast_call_fn_meta(
+    module: &Ir3Module,
+    ops: &[FastOp],
+    frame_widths_verified: bool,
+    scope_inert_leaves: &[bool],
+) -> Vec<FastCallFnMeta> {
+    let instr_len = module.instructions.len();
+    module
+        .function_table
+        .iter()
+        .enumerate()
+        .map(|(fn_idx, func)| {
+            if !frame_widths_verified
+                || fn_idx == 0
+                || func.is_generator
+                || func.rest_param_index.is_some()
+                || func.frame_size == 0
+            {
+                return FastCallFnMeta::default();
+            }
+            let (Ok(arity), Ok(frame_size)) =
+                (u16::try_from(func.arity), u16::try_from(func.frame_size))
+            else {
+                return FastCallFnMeta::default();
+            };
+            if arity > frame_size {
+                return FastCallFnMeta::default();
+            }
+            let start = func.entry as usize;
+            let end = module
+                .function_table
+                .get(fn_idx + 1)
+                .map_or(instr_len, |next| next.entry as usize);
+            let Some(window) = ops.get(start..end) else {
+                return FastCallFnMeta::default();
+            };
+            if window.is_empty() {
+                return FastCallFnMeta::default();
+            }
+            let mut uses_scoped_ops = false;
+            for op in window {
+                match op.opcode {
+                    FastOpcode::Baseline | FastOpcode::Halt => return FastCallFnMeta::default(),
+                    FastOpcode::LoadScoped | FastOpcode::StoreScoped => uses_scoped_ops = true,
+                    _ => {}
+                }
+            }
+            FastCallFnMeta {
+                eligible: true,
+                uses_scoped_ops,
+                scope_inert_leaf: scope_inert_leaves.get(fn_idx).copied().unwrap_or(false),
+                arity,
+                frame_size,
+                entry: func.entry,
+            }
+        })
+        .collect()
 }
 
 fn compute_fast_tarjan_loop_quanta(ops: &[FastOp]) -> (Arc<[u32]>, Arc<[CompactLoopQuantum]>) {
@@ -308,7 +427,7 @@ fn compute_fast_tarjan_loop_quanta(ops: &[FastOp]) -> (Arc<[u32]>, Arc<[CompactL
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (u, op) in ops.iter().enumerate() {
         let edges = match op.opcode {
-            FastOpcode::Baseline | FastOpcode::Halt => [None, None],
+            FastOpcode::Baseline | FastOpcode::Halt | FastOpcode::Return => [None, None],
             FastOpcode::Jump => {
                 let t = usize::try_from(op.payload).ok().filter(|&t| t < n);
                 [t, None]
@@ -410,10 +529,12 @@ fn compute_fast_tarjan_loop_quanta(ops: &[FastOp]) -> (Arc<[u32]>, Arc<[CompactL
             if !is_loop {
                 continue;
             }
-            if comp
-                .iter()
-                .any(|&v| matches!(ops[v].opcode, FastOpcode::Baseline | FastOpcode::Halt))
-            {
+            if comp.iter().any(|&v| {
+                matches!(
+                    ops[v].opcode,
+                    FastOpcode::Baseline | FastOpcode::Halt | FastOpcode::Return
+                )
+            }) {
                 if comp.len() > 1 {
                     comp.remove(0);
                     worklist.push(comp);
@@ -555,6 +676,64 @@ pub(super) fn copy_static_property_value(value: &Value) -> Option<Value> {
     copy_static_value(value)
 }
 
+/// Copy any static value or `Value::Str` (shallow `Arc` clone).
+#[inline(always)]
+fn copy_fast_value(value: &Value) -> Option<Value> {
+    if let Value::Str(s) = value {
+        return Some(Value::Str(s.clone()));
+    }
+    copy_static_value(value)
+}
+
+/// Copy a fast value safe for plain property writes (excludes `Value::Symbol`
+/// and `Value::Accessor`).
+#[inline(always)]
+fn copy_fast_property_value(value: &Value) -> Option<Value> {
+    if let Value::Str(s) = value {
+        return Some(Value::Str(s.clone()));
+    }
+    copy_static_property_value(value)
+}
+
+/// Format an `i64` in decimal into a stack buffer with zero heap allocation.
+#[inline]
+fn format_i64_stack(n: i64, buf: &mut [u8; 24]) -> &str {
+    let neg = n < 0;
+    let mut mag = n.unsigned_abs();
+    let mut pos = buf.len();
+    if mag == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while mag > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (mag % 10) as u8;
+            mag /= 10;
+        }
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    std::str::from_utf8(&buf[pos..]).expect("decimal ASCII digits are valid UTF-8")
+}
+
+/// Compact frame stored on the local fast call stack while executing verified
+/// fast-callable functions inside `execute_hoisted_fast_tarjan_quantum`.
+#[derive(Debug, Clone, Copy)]
+struct FastFrame {
+    return_ip: usize,
+    return_reg: u16,
+    caller_base: usize,
+    caller_width: usize,
+    caller_frame_limit: usize,
+    caller_closure_id: Option<u32>,
+    caller_scope_depth: usize,
+    func_idx: u32,
+    closure_id: Option<u32>,
+    scope_inert_leaf: bool,
+}
+
 #[inline(always)]
 fn numeric_array_index(value: &Value) -> Option<u32> {
     let idx = match value {
@@ -586,6 +765,7 @@ impl InterpreterCore {
         module: &Ir3Module,
         name_pool_index: u32,
         scope_stamp: u64,
+        active_closure_id: Option<u32>,
     ) -> Option<IpIcSlot> {
         let name = module
             .constant_pool
@@ -597,7 +777,19 @@ impl InterpreterCore {
         ) {
             return None;
         }
-        if self.scope_chain.binds(name) || self.realm_dynamic_globals.contains_key(name) {
+        if let Some(cid) = active_closure_id {
+            let closure = self.closures.get(cid as usize)?;
+            if closure
+                .captured_env
+                .iter()
+                .any(|frame| frame.get(name).is_some())
+            {
+                return None;
+            }
+        } else if self.scope_chain.binds(name) {
+            return None;
+        }
+        if self.realm_dynamic_globals.contains_key(name) {
             return None;
         }
         let global_id = self.name_resolving_global_object()?;
@@ -615,6 +807,7 @@ impl InterpreterCore {
             global_id,
             global_shape_id,
             scope_stamp,
+            closure_id: active_closure_id,
             slot,
             writable,
             witness,
@@ -729,6 +922,192 @@ impl InterpreterCore {
         Some(prop_slot)
     }
 
+    /// Count prototype-chain steps (`<= 3`) for a plain dense array append
+    /// `arr[len] = val`, returning `None` if any object on the chain is a Proxy,
+    /// module namespace, has non-Public mutation labels, has indexed properties,
+    /// or has non-writable `length`.
+    pub(super) fn array_append_proto_steps(&self, array_id: ObjectId) -> Option<u32> {
+        let mut current = array_id;
+        let mut steps = 0u32;
+        loop {
+            steps += 1;
+            if steps > 3 {
+                return None;
+            }
+            if self.object_mutation_labels.contains_key(&current)
+                || self.binary_storage_label_ref(current).is_some()
+                || self.is_module_namespace(current)
+            {
+                return None;
+            }
+            let obj = self.heap.get(current.0 as usize)?;
+            if obj.is_import_meta
+                || obj.primitive_value.is_some()
+                || obj.array_buffer.is_some()
+                || obj.typed_array.is_some()
+                || obj.data_view.is_some()
+                || obj.brand() == Some(super::PROXY_TYPE_TAG)
+            {
+                return None;
+            }
+            if current == array_id {
+                if !obj.is_array
+                    || obj.is_frozen
+                    || !obj.extensible()
+                    || obj.properties.exact_len() != obj.properties.len()
+                    || !obj.property_labels.exact_is_empty()
+                {
+                    return None;
+                }
+                if !obj.property_attributes.values().all(|attrs| attrs.writable) {
+                    return None;
+                }
+            } else if obj.properties.has_index_keys()
+                || obj.properties.exact_len() != obj.properties.len()
+            {
+                return None;
+            }
+            match self.observable_prototype_link(obj, current) {
+                Some(next) => current = next,
+                None => return Some(steps),
+            }
+        }
+    }
+
+    fn populate_scoped_cell_ic(
+        &self,
+        module: &Ir3Module,
+        name_pool_index: u32,
+        active_closure_id: Option<u32>,
+        scope_stamp: u64,
+    ) -> Option<IpIcSlot> {
+        let name = module
+            .constant_pool
+            .get(name_pool_index as usize)?
+            .as_str()?;
+        let binding = if let Some(cid) = active_closure_id {
+            let closure = self.closures.get(cid as usize)?;
+            closure
+                .captured_env
+                .iter()
+                .rev()
+                .find_map(|frame| frame.get(name))?
+        } else {
+            self.scope_chain.resolve(name).map(|(_, b)| b)?
+        };
+        Some(IpIcSlot::ScopedCell {
+            closure_id: active_closure_id,
+            scope_stamp,
+            cell: Rc::downgrade(&binding.state),
+            immutable: binding.kind.is_immutable(),
+        })
+    }
+
+    /// Materialize active `FastFrame`s onto `self.call_stack` and `self.scope_chain`
+    /// when bailing mid-call so Tier-R resumes with bit-for-bit identical call
+    /// depth, scope chain, register window, and memory accounting.
+    fn materialize_fast_frames(
+        &mut self,
+        frames: &[FastFrame],
+        current_base: usize,
+        current_width: usize,
+    ) {
+        for frame in frames {
+            let captured_env = frame.closure_id.and_then(|cid| {
+                self.closures
+                    .get(cid as usize)
+                    .map(|c| c.captured_env.clone())
+            });
+            let has_captured_env = captured_env.is_some();
+            let scope_inert_activation = frame.scope_inert_leaf;
+            let scope_depth = self.scope_chain.depth();
+            let previous_scope_bytes =
+                (!scope_inert_activation).then(|| self.scope_chain_structural_bytes());
+            let previous_closure_bytes =
+                (!scope_inert_activation).then(|| self.closures_memory_bytes());
+            let previous_call_stack_bytes = self.call_stack_memory_bytes();
+
+            let saved_chain = if has_captured_env {
+                if scope_inert_activation {
+                    captured_env
+                } else {
+                    Some(self.scope_chain.frames.clone())
+                }
+            } else {
+                None
+            };
+
+            let pushed_frame = CallFrame {
+                return_ip: frame.return_ip,
+                return_reg: u32::from(frame.return_reg),
+                register_base: frame.caller_base,
+                register_width: frame.caller_width,
+                function_index: Some(frame.func_idx),
+                this_value: Value::Undefined,
+                this_label: Label::Public,
+                new_target_value: Value::Undefined,
+                new_target_label: Label::Public,
+                super_value: Value::Undefined,
+                super_label: Label::Public,
+                super_home_object: None,
+                construct_this: None,
+                derived_constructor: false,
+                this_initialized: true,
+                initialize_derived_this_on_return: false,
+                class_instance_fields: None,
+                saved_pending_exception: self.pending_exception.take(),
+                saved_pending_exception_label: std::mem::replace(
+                    &mut self.pending_exception_label,
+                    Label::Public,
+                ),
+                saved_pending_return: self.pending_return.take(),
+                saved_suspended_abrupt_depth: self.suspended_abrupt_completions.len(),
+                saved_finally_mode_depth: self.finally_frames.len(),
+                saved_scope_depth: scope_depth,
+                saved_scope_chain: saved_chain,
+                scope_inert_virtual_scope_bytes: if scope_inert_activation {
+                    MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES
+                } else {
+                    0
+                },
+                async_function_id: None,
+                native_boundary: false,
+            };
+            self.call_stack
+                .push(pushed_frame, &mut self.closures.cold_cells);
+
+            if scope_inert_activation {
+                let next_call_stack_bytes = self.call_stack_memory_bytes();
+                self.estimated_memory_bytes = self
+                    .estimated_memory_bytes
+                    .saturating_sub(previous_call_stack_bytes)
+                    .saturating_add(next_call_stack_bytes);
+            } else {
+                if let Some(cid) = frame.closure_id
+                    && let Some(closure) = self.closures.get(cid as usize)
+                {
+                    self.scope_chain.frames = closure.captured_env.clone();
+                }
+                let _ = self.scope_chain.push(self.config.max_scope_depth);
+                let prev_scope = previous_scope_bytes.unwrap_or(0);
+                let prev_closure = previous_closure_bytes.unwrap_or(0);
+                let next_scope = self.scope_chain_structural_bytes();
+                let next_closure = self.closures_memory_bytes();
+                let next_call_stack = self.call_stack_memory_bytes();
+                self.estimated_memory_bytes = self
+                    .estimated_memory_bytes
+                    .saturating_sub(prev_scope)
+                    .saturating_add(next_scope)
+                    .saturating_sub(prev_closure)
+                    .saturating_add(next_closure)
+                    .saturating_sub(previous_call_stack_bytes)
+                    .saturating_add(next_call_stack);
+            }
+        }
+        self.register_base = current_base;
+        self.register_width = current_width;
+    }
+
     /// Hoisted Tarjan SCC fast loop quantum executor.
     ///
     /// Executes up to 4096 verified single-entry acyclic-body loop iterations
@@ -792,13 +1171,21 @@ impl InterpreterCore {
             return false;
         }
 
-        let base = self.register_base;
-        let frame_limit = self
+        let max_registers = self.config.max_registers as usize;
+        let reg_slot_limit = register_file_slot_limit(self.config.max_call_depth, max_registers);
+        let max_call_depth = self.config.max_call_depth;
+        let max_scope_depth = self.config.max_scope_depth as usize;
+        let base_call_depth = self.effective_call_depth();
+        let base_scope_depth = self.scope_chain.depth();
+
+        let mut base = self.register_base;
+        let mut cur_width = self.register_width;
+        let mut frame_limit = self
             .registers
             .value
             .len()
             .saturating_sub(base)
-            .min(self.config.max_registers as usize)
+            .min(max_registers)
             .min(self.register_labels.len().saturating_sub(base));
         if frame_limit == 0 {
             return false;
@@ -817,6 +1204,10 @@ impl InterpreterCore {
         let instr_ptr = module.instructions.as_ptr() as usize;
         let instr_len = module.instructions.len();
         let mut ic_table = self.ic_store.take_or_create(instr_ptr, instr_len);
+        if ic_table.should_skip_header(header_ip) {
+            self.ic_store.restore(instr_ptr, instr_len, ic_table);
+            return false;
+        }
 
         let mut ip = header_ip;
         let mut exec_ticks = self.instructions_executed;
@@ -829,16 +1220,28 @@ impl InterpreterCore {
         let mut specialized_ops = 0u64;
         let mut total_writes = 0u64;
         let mut max_reg_written_end = self.register_dirty_end;
+        let mut reg_dirty_lowered = false;
         let mut est_mem = self.estimated_memory_bytes;
         let mut reg_bytes_released = 0u64;
         let mut reg_bytes_added = 0u64;
         let mut remembered_oid_0: Option<ObjectId> = None;
         let mut remembered_oid_1: Option<ObjectId> = None;
+        let mut completed_iters = 0u64;
+
+        // Flat register-window fast call stack for verified fast-callable callees.
+        let mut fast_frames: Vec<FastFrame> = Vec::new();
+        let mut active_closure_id: Option<u32> = None;
+        let mut cur_scope_depth = base_scope_depth;
 
         // Batched loop-backedge counter (single primary backedge in 99% of loops).
         let mut tracked_backedge_ip = usize::MAX;
         let mut tracked_backedge_base = 0u64;
         let mut tracked_backedge_delta = 0u64;
+
+        // Batched function-call counter (single primary callee in 99% of call loops).
+        let mut tracked_call_fn_idx = u32::MAX;
+        let mut tracked_call_base = 0u64;
+        let mut tracked_call_delta = 0u64;
 
         macro_rules! note_remembered {
             ($oid:expr) => {{
@@ -873,6 +1276,35 @@ impl InterpreterCore {
             }};
         }
 
+        macro_rules! write_any_reg {
+            ($dst_idx:expr, $val:expr) => {{
+                let d = $dst_idx;
+                let val = $val;
+                let phys = base + d;
+                if Self::static_register_value(&val) {
+                    write_static_reg!(d, val);
+                    true
+                } else {
+                    let old_bytes = Self::estimate_value_bytes(&self.registers.value[phys]);
+                    let new_bytes = Self::estimate_value_bytes(&val);
+                    let next_mem = est_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
+                    if self.memory_request_exceeds_budget(next_mem, max_mem) {
+                        false
+                    } else {
+                        self.registers.value[phys] = val;
+                        est_mem = next_mem;
+                        reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
+                        reg_bytes_added = reg_bytes_added.saturating_add(new_bytes);
+                        total_writes += 1;
+                        if phys + 1 > max_reg_written_end {
+                            max_reg_written_end = phys + 1;
+                        }
+                        true
+                    }
+                }
+            }};
+        }
+
         macro_rules! handle_jump {
             ($target_ip:expr) => {{
                 let target_ip = $target_ip;
@@ -899,6 +1331,9 @@ impl InterpreterCore {
         }
 
         loop {
+            if !fast_frames.is_empty() && exec_ticks.saturating_add(8) > budget_limit {
+                break;
+            }
             let Some(&op) = fast_ops.get(ip) else {
                 break;
             };
@@ -1010,10 +1445,12 @@ impl InterpreterCore {
                     if dst >= frame_limit || src >= frame_limit {
                         break;
                     }
-                    let Some(val) = copy_static_value(&self.registers.value[base + src]) else {
+                    let Some(val) = copy_fast_value(&self.registers.value[base + src]) else {
                         break;
                     };
-                    write_static_reg!(dst, val);
+                    if !write_any_reg!(dst, val) {
+                        break;
+                    }
                     exec_ticks += 1;
                     tier_i_ops += 1;
                     specialized_ops += 1;
@@ -1033,11 +1470,13 @@ impl InterpreterCore {
                             global_id: cached_gid,
                             global_shape_id,
                             scope_stamp: cached_stamp,
+                            closure_id: cached_cid,
                             slot,
                             witness,
                             ..
                         } if *cached_gid == gid
                             && *cached_stamp == scope_stamp
+                            && *cached_cid == active_closure_id
                             && self.heap.value.slot_shape_id(gid.0 as usize)
                                 == Some(*global_shape_id) =>
                         {
@@ -1046,7 +1485,7 @@ impl InterpreterCore {
                                 .value
                                 .get(gid.0 as usize)
                                 .and_then(|obj| obj.properties.get_ordinary_slot(*slot))
-                                .and_then(copy_static_value);
+                                .and_then(copy_fast_value);
                             if let Some(val) = val_opt {
                                 witness.fold_into(
                                     &mut self.nondeterminism_trace.deterministic_witness,
@@ -1061,9 +1500,12 @@ impl InterpreterCore {
                     let val = if let Some(val) = hit {
                         val
                     } else {
-                        let Some(populated) =
-                            self.populate_global_name_ic(module, op.payload as u32, scope_stamp)
-                        else {
+                        let Some(populated) = self.populate_global_name_ic(
+                            module,
+                            op.payload as u32,
+                            scope_stamp,
+                            active_closure_id,
+                        ) else {
                             break;
                         };
                         let IpIcSlot::GlobalName {
@@ -1077,7 +1519,7 @@ impl InterpreterCore {
                             .value
                             .get(gid.0 as usize)
                             .and_then(|obj| obj.properties.get_ordinary_slot(slot))
-                            .and_then(copy_static_value)
+                            .and_then(copy_fast_value)
                         else {
                             break;
                         };
@@ -1085,7 +1527,9 @@ impl InterpreterCore {
                         *ic_slot = populated;
                         val
                     };
-                    write_static_reg!(dst, val);
+                    if !write_any_reg!(dst, val) {
+                        break;
+                    }
                     // Global LoadName = 1 dispatch + 2 reflect_observe_selected_property ticks.
                     exec_ticks += 3;
                     tier_i_ops += 1;
@@ -1100,7 +1544,7 @@ impl InterpreterCore {
                     let Some(gid) = global_id else {
                         break;
                     };
-                    let Some(val) = copy_static_property_value(&self.registers.value[base + src])
+                    let Some(val) = copy_fast_property_value(&self.registers.value[base + src])
                     else {
                         break;
                     };
@@ -1110,11 +1554,13 @@ impl InterpreterCore {
                             global_id: cached_gid,
                             global_shape_id,
                             scope_stamp: cached_stamp,
+                            closure_id: cached_cid,
                             slot,
                             writable: true,
                             ..
                         } if *cached_gid == gid
                             && *cached_stamp == scope_stamp
+                            && *cached_cid == active_closure_id
                             && self.heap.value.slot_shape_id(gid.0 as usize)
                                 == Some(*global_shape_id) =>
                         {
@@ -1125,6 +1571,7 @@ impl InterpreterCore {
                                 module,
                                 op.payload as u32,
                                 scope_stamp,
+                                active_closure_id,
                             ) else {
                                 break;
                             };
@@ -1140,12 +1587,53 @@ impl InterpreterCore {
                             slot
                         }
                     };
-                    if !self.heap.value.overwrite_plain_ordinary_slot(
-                        gid.0 as usize,
-                        prop_slot,
-                        val,
-                    ) {
-                        break;
+                    if Self::static_register_value(&val) {
+                        if !self.heap.value.overwrite_plain_ordinary_slot(
+                            gid.0 as usize,
+                            prop_slot,
+                            val,
+                        ) {
+                            // Old slot may hold a dynamic Value::Str: retry with delta path.
+                            let Some(retry_val) =
+                                copy_fast_property_value(&self.registers.value[base + src])
+                            else {
+                                break;
+                            };
+                            let Ok((old_bytes, new_bytes)) =
+                                self.heap.value.overwrite_plain_ordinary_slot_with_delta(
+                                    gid.0 as usize,
+                                    prop_slot,
+                                    retry_val,
+                                )
+                            else {
+                                break;
+                            };
+                            est_mem = est_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
+                        }
+                    } else {
+                        let new_val_bytes = Self::estimate_value_bytes(&val);
+                        let old_val_bytes = self
+                            .heap
+                            .value
+                            .get(gid.0 as usize)
+                            .and_then(|obj| obj.properties.get_ordinary_slot(prop_slot))
+                            .map_or(0, Self::estimate_value_bytes);
+                        let next_mem = est_mem
+                            .saturating_sub(old_val_bytes)
+                            .saturating_add(new_val_bytes);
+                        if self.memory_request_exceeds_budget(next_mem, max_mem) {
+                            break;
+                        }
+                        let Ok((old_bytes, new_bytes)) =
+                            self.heap.value.overwrite_plain_ordinary_slot_with_delta(
+                                gid.0 as usize,
+                                prop_slot,
+                                val,
+                            )
+                        else {
+                            break;
+                        };
+                        est_mem = est_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
                     }
                     note_remembered!(gid);
                     total_writes += 1;
@@ -1153,6 +1641,360 @@ impl InterpreterCore {
                     tier_i_ops += 1;
                     specialized_ops += 1;
                     ip += 1;
+                }
+                Op::LoadScoped => {
+                    let dst = usize::from(op.dst);
+                    if dst >= frame_limit {
+                        break;
+                    }
+                    let ic_slot = &mut ic_table.slots[ip];
+                    let rc_opt = match ic_slot {
+                        IpIcSlot::ScopedCell {
+                            closure_id: cached_cid,
+                            scope_stamp: cached_stamp,
+                            cell,
+                            ..
+                        } if *cached_cid == active_closure_id && *cached_stamp == scope_stamp => {
+                            cell.upgrade()
+                        }
+                        _ => None,
+                    };
+                    let rc = if let Some(rc) = rc_opt {
+                        rc
+                    } else {
+                        let Some(populated) = self.populate_scoped_cell_ic(
+                            module,
+                            op.payload as u32,
+                            active_closure_id,
+                            scope_stamp,
+                        ) else {
+                            break;
+                        };
+                        let IpIcSlot::ScopedCell { ref cell, .. } = populated else {
+                            break;
+                        };
+                        let Some(rc) = cell.upgrade() else {
+                            break;
+                        };
+                        *ic_slot = populated;
+                        rc
+                    };
+                    let val = {
+                        let Ok(state) = rc.try_borrow() else {
+                            break;
+                        };
+                        if !state.initialized || state.label != Label::Public {
+                            break;
+                        }
+                        let Some(val) = copy_fast_value(&state.value) else {
+                            break;
+                        };
+                        val
+                    };
+                    if !write_any_reg!(dst, val) {
+                        break;
+                    }
+                    exec_ticks += 1;
+                    tier_i_ops += 1;
+                    specialized_ops += 1;
+                    ip += 1;
+                }
+                Op::StoreScoped => {
+                    let src = usize::from(op.lhs);
+                    if src >= frame_limit {
+                        break;
+                    }
+                    let Some(val) = copy_static_value(&self.registers.value[base + src]) else {
+                        break;
+                    };
+                    let ic_slot = &mut ic_table.slots[ip];
+                    let rc_opt = match ic_slot {
+                        IpIcSlot::ScopedCell {
+                            closure_id: cached_cid,
+                            scope_stamp: cached_stamp,
+                            cell,
+                            immutable: false,
+                        } if *cached_cid == active_closure_id && *cached_stamp == scope_stamp => {
+                            cell.upgrade()
+                        }
+                        _ => None,
+                    };
+                    let rc = if let Some(rc) = rc_opt {
+                        rc
+                    } else {
+                        let Some(populated) = self.populate_scoped_cell_ic(
+                            module,
+                            op.payload as u32,
+                            active_closure_id,
+                            scope_stamp,
+                        ) else {
+                            break;
+                        };
+                        let IpIcSlot::ScopedCell {
+                            ref cell,
+                            immutable: false,
+                            ..
+                        } = populated
+                        else {
+                            break;
+                        };
+                        let Some(rc) = cell.upgrade() else {
+                            break;
+                        };
+                        *ic_slot = populated;
+                        rc
+                    };
+                    let stored = {
+                        let Ok(mut state) = rc.try_borrow_mut() else {
+                            break;
+                        };
+                        if !state.initialized
+                            || state.live_export.is_some()
+                            || state.label != Label::Public
+                            || !Self::static_register_value(&state.value)
+                        {
+                            false
+                        } else {
+                            state.value = val;
+                            true
+                        }
+                    };
+                    if !stored {
+                        break;
+                    }
+                    exec_ticks += 1;
+                    tier_i_ops += 1;
+                    specialized_ops += 1;
+                    ip += 1;
+                }
+                Op::Call => {
+                    let dst = op.dst;
+                    let callee_reg = usize::from(op.lhs);
+                    let args_start = usize::from(op.rhs);
+                    let args_count = op.payload as usize;
+                    if usize::from(dst) >= frame_limit || callee_reg >= frame_limit {
+                        break;
+                    }
+                    if exec_ticks >= budget_limit {
+                        break;
+                    }
+                    let (func_idx, callee_closure_id) =
+                        match &self.registers.value[base + callee_reg] {
+                            Value::Function(idx) => (*idx, None),
+                            Value::Closure(cid) => {
+                                if self.closure_generated_function_artifacts.contains_key(cid)
+                                    || self.closure_method_metadata.contains_key(cid)
+                                    || self.closure_lexical_super_metadata.contains_key(cid)
+                                    || self.arrow_lexical_this.contains_key(cid)
+                                    || self
+                                        .closure_module_origins
+                                        .get(cid)
+                                        .is_some_and(|origin| origin != &module.header.source_label)
+                                {
+                                    break;
+                                }
+                                let Some(closure) = self.closures.get(*cid as usize) else {
+                                    break;
+                                };
+                                (closure.function_index, Some(*cid))
+                            }
+                            _ => break,
+                        };
+                    let Some(meta) = program.fast_call_fn(func_idx) else {
+                        break;
+                    };
+                    if base_call_depth.saturating_add(fast_frames.len()) >= max_call_depth {
+                        break;
+                    }
+                    if callee_closure_id.is_none() && active_closure_id.is_some() {
+                        break;
+                    }
+                    let (callee_base_scope_depth, captured_env_len) =
+                        if let Some(cid) = callee_closure_id {
+                            let Some(closure) = self.closures.get(cid as usize) else {
+                                break;
+                            };
+                            (closure.captured_env.len(), closure.captured_env.len())
+                        } else {
+                            (cur_scope_depth, 0)
+                        };
+                    if callee_base_scope_depth >= max_scope_depth {
+                        break;
+                    }
+                    let scope_clone_frames = if meta.scope_inert_leaf {
+                        1u64
+                    } else {
+                        1u64.saturating_add(captured_env_len as u64)
+                            .saturating_add(cur_scope_depth as u64)
+                    };
+                    let virtual_stack_bytes = ((fast_frames.len() + 1) as u64).saturating_mul(
+                        MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES.saturating_add(
+                            scope_clone_frames
+                                .saturating_mul(MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES),
+                        ),
+                    );
+                    if self.memory_request_exceeds_budget(
+                        est_mem.saturating_add(virtual_stack_bytes),
+                        max_mem,
+                    ) {
+                        break;
+                    }
+                    let copy_count = args_count.min(usize::from(meta.arity));
+                    if args_start.saturating_add(copy_count) > frame_limit {
+                        break;
+                    }
+                    let mut arg_buf = [const { Value::Undefined }; 8];
+                    if copy_count > arg_buf.len() {
+                        break;
+                    }
+                    let mut all_args_static = true;
+                    for (i, slot) in arg_buf.iter_mut().enumerate().take(copy_count) {
+                        if let Some(v) =
+                            copy_static_value(&self.registers.value[base + args_start + i])
+                        {
+                            *slot = v;
+                        } else {
+                            all_args_static = false;
+                            break;
+                        }
+                    }
+                    if !all_args_static {
+                        break;
+                    }
+
+                    let next_base = base.saturating_add(cur_width);
+                    let callee_width = usize::from(meta.frame_size).min(max_registers);
+                    let physical_frame_end = next_base.saturating_add(max_registers);
+                    if physical_frame_end > reg_slot_limit {
+                        break;
+                    }
+
+                    // Record JIT function call count (matching Tier-R double promote event).
+                    if tracked_call_fn_idx != func_idx {
+                        if tracked_call_delta > 0 {
+                            *self
+                                .jit_function_call_counts
+                                .entry(tracked_call_fn_idx)
+                                .or_insert(0) += tracked_call_delta;
+                        }
+                        tracked_call_fn_idx = func_idx;
+                        tracked_call_base = self
+                            .jit_function_call_counts
+                            .get(&func_idx)
+                            .copied()
+                            .unwrap_or(0);
+                        tracked_call_delta = 0;
+                    }
+                    tracked_call_delta += 1;
+                    let total_calls = tracked_call_base.wrapping_add(tracked_call_delta);
+                    if total_calls == jit_hot_threshold {
+                        self.instructions_executed = exec_ticks + 1;
+                        self.emit_tier_promotion_event(func_idx, total_calls);
+                        self.emit_tier_promotion_event(func_idx, total_calls);
+                    }
+
+                    if physical_frame_end > self.registers.value.len() {
+                        self.registers
+                            .value
+                            .resize(physical_frame_end, Value::Undefined);
+                    }
+                    if physical_frame_end > self.register_labels.len() {
+                        self.register_labels
+                            .resize(physical_frame_end, Label::Public);
+                    }
+
+                    // Clear callee window and any previously dirty tail above it.
+                    let window_end = next_base.saturating_add(callee_width);
+                    let clear_end = window_end
+                        .max(max_reg_written_end)
+                        .min(self.registers.value.len());
+                    for slot in &mut self.registers.value[next_base..clear_end] {
+                        if !matches!(slot, Value::Undefined) {
+                            if !Self::static_register_value(slot) {
+                                let old_bytes = Self::estimate_value_bytes(slot);
+                                est_mem = est_mem.saturating_sub(old_bytes);
+                                reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
+                            }
+                            *slot = Value::Undefined;
+                        }
+                    }
+                    if window_end < max_reg_written_end {
+                        reg_dirty_lowered = true;
+                    }
+                    max_reg_written_end = window_end;
+                    // +1 seed_epoch for clear_current_register_frame_width.
+                    total_writes += 1;
+
+                    // Copy arguments into callee parameter registers 0..copy_count.
+                    for (i, val) in arg_buf.into_iter().take(copy_count).enumerate() {
+                        self.registers.value[next_base + i] = val;
+                    }
+                    total_writes += copy_count as u64;
+
+                    fast_frames.push(FastFrame {
+                        return_ip: ip + 1,
+                        return_reg: dst,
+                        caller_base: base,
+                        caller_width: cur_width,
+                        caller_frame_limit: frame_limit,
+                        caller_closure_id: active_closure_id,
+                        caller_scope_depth: cur_scope_depth,
+                        func_idx,
+                        closure_id: callee_closure_id,
+                        scope_inert_leaf: meta.scope_inert_leaf,
+                    });
+                    base = next_base;
+                    cur_width = callee_width;
+                    frame_limit = callee_width;
+                    active_closure_id = callee_closure_id;
+                    cur_scope_depth = if meta.scope_inert_leaf {
+                        callee_base_scope_depth
+                    } else {
+                        callee_base_scope_depth.saturating_add(1)
+                    };
+                    exec_ticks += 1;
+                    tier_i_ops += 1;
+                    specialized_ops += 1;
+                    ip = meta.entry as usize;
+                }
+                Op::Return => {
+                    if fast_frames.is_empty() {
+                        break;
+                    }
+                    let val_reg = usize::from(op.lhs);
+                    if val_reg >= frame_limit {
+                        break;
+                    }
+                    let Some(ret_val) = copy_fast_value(&self.registers.value[base + val_reg])
+                    else {
+                        break;
+                    };
+                    let frame = *fast_frames.last().expect("fast_frames checked non-empty");
+                    let caller_phys = frame.caller_base + usize::from(frame.return_reg);
+                    if !Self::static_register_value(&ret_val) {
+                        let old_bytes =
+                            Self::estimate_value_bytes(&self.registers.value[caller_phys]);
+                        let new_bytes = Self::estimate_value_bytes(&ret_val);
+                        let next_mem = est_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
+                        if self.memory_request_exceeds_budget(next_mem, max_mem) {
+                            break;
+                        }
+                    }
+                    let frame = fast_frames.pop().expect("fast_frames checked non-empty");
+                    base = frame.caller_base;
+                    cur_width = frame.caller_width;
+                    frame_limit = frame.caller_frame_limit;
+                    active_closure_id = frame.caller_closure_id;
+                    cur_scope_depth = frame.caller_scope_depth;
+                    let wrote = write_any_reg!(usize::from(frame.return_reg), ret_val);
+                    debug_assert!(
+                        wrote,
+                        "return OOM was preflighted before popping fast frame"
+                    );
+                    exec_ticks += 1;
+                    tier_i_ops += 1;
+                    specialized_ops += 1;
+                    ip = frame.return_ip;
                 }
                 Op::GetProperty => {
                     let dst = usize::from(op.dst);
@@ -1380,20 +2222,60 @@ impl InterpreterCore {
                         if !meta.is_array || !meta.all_indices_writable {
                             break;
                         }
-                        if !self
+                        if self
                             .heap
                             .value
                             .overwrite_plain_dense_index(oid.0 as usize, idx, val)
                         {
+                            note_remembered!(oid);
+                            total_writes += 1;
+                            // Own dense array element overwrite = 1 dispatch + 4 observation ticks.
+                            exec_ticks += 5;
+                            tier_i_ops += 1;
+                            specialized_ops += 1;
+                            ip += 1;
+                        } else if let Some(val_append) =
+                            copy_static_property_value(&self.registers.value[base + val_reg])
+                            && self
+                                .heap
+                                .value
+                                .get(oid.0 as usize)
+                                .is_some_and(|o| o.cached_dense_length == Some(idx))
+                            && let Some(proto_steps) = self.array_append_proto_steps(oid)
+                        {
+                            let entry_bytes = estimate_index_property_entry_bytes(idx, 0);
+                            let next_mem = est_mem.saturating_add(entry_bytes);
+                            let append_ticks = 1 + u64::from(proto_steps) + 3;
+                            if self.memory_request_exceeds_budget(next_mem, max_mem)
+                                || exec_ticks.saturating_add(append_ticks) > budget_limit
+                            {
+                                break;
+                            }
+                            if self
+                                .heap
+                                .value
+                                .append_plain_dense_index(
+                                    oid.0 as usize,
+                                    idx,
+                                    val_append,
+                                    entry_bytes,
+                                )
+                                .is_err()
+                            {
+                                break;
+                            }
+                            est_mem = next_mem;
+                            note_remembered!(oid);
+                            // Tier-R performs 4 mutate_heap calls for dense array append
+                            // (set_object_runtime_property + length update + 2 cache updates).
+                            total_writes += 4;
+                            exec_ticks += append_ticks;
+                            tier_i_ops += 1;
+                            specialized_ops += 1;
+                            ip += 1;
+                        } else {
                             break;
                         }
-                        note_remembered!(oid);
-                        total_writes += 1;
-                        // Own dense array element overwrite = 1 dispatch + 4 observation ticks.
-                        exec_ticks += 5;
-                        tier_i_ops += 1;
-                        specialized_ops += 1;
-                        ip += 1;
                     } else {
                         break;
                     }
@@ -1515,6 +2397,52 @@ impl InterpreterCore {
                             Op::Mod => a % b,
                             _ => unreachable!(),
                         })
+                    } else if op.opcode == Op::Add {
+                        let concat_res = match (lval, rval) {
+                            (Value::Str(a), Value::Str(b)) => {
+                                if self
+                                    .check_string_limit(a.len().saturating_add(b.len()))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                Some(Value::Str(a.concat(b)))
+                            }
+                            (Value::Str(a), Value::Int(n)) => {
+                                let mut buf = [0u8; 24];
+                                let dec = format_i64_stack(*n, &mut buf);
+                                if self
+                                    .check_string_limit(a.len().saturating_add(dec.len()))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                Some(Value::Str(a.concat(&JsString::from(dec))))
+                            }
+                            (Value::Int(n), Value::Str(b)) => {
+                                let mut buf = [0u8; 24];
+                                let dec = format_i64_stack(*n, &mut buf);
+                                if self
+                                    .check_string_limit(dec.len().saturating_add(b.len()))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                Some(Value::Str(JsString::from(dec).concat(b)))
+                            }
+                            _ => None,
+                        };
+                        let Some(joined) = concat_res else {
+                            break;
+                        };
+                        if !write_any_reg!(dst, joined) {
+                            break;
+                        }
+                        exec_ticks += 1;
+                        tier_i_ops += 1;
+                        specialized_ops += 1;
+                        ip += 1;
+                        continue;
                     } else {
                         break;
                     };
@@ -1758,10 +2686,27 @@ impl InterpreterCore {
                 }
             }
 
+            if !fast_frames.is_empty() {
+                if exec_ticks >= budget_limit {
+                    break;
+                }
+                if let Some(guard) = checkpoint_guard.as_ref()
+                    && exec_ticks >= next_checkpoint_tick
+                {
+                    if guard.is_cancel_pending() {
+                        break;
+                    }
+                    next_checkpoint_tick =
+                        ((exec_ticks / checkpoint_density) + 1).saturating_mul(checkpoint_density);
+                }
+                continue;
+            }
+
             if fast_sccs.get(ip).copied() != Some(header_scc_id) {
                 break;
             }
             if ip == header_ip {
+                completed_iters += 1;
                 iters_left -= 1;
                 if let Some(guard) = checkpoint_guard.as_ref()
                     && exec_ticks >= next_checkpoint_tick
@@ -1781,6 +2726,13 @@ impl InterpreterCore {
                     break;
                 }
             }
+        }
+
+        // Record header progress vs bail cooldown to prevent bail-thrashing.
+        if completed_iters > 0 || fast_sccs.get(ip).copied() != Some(header_scc_id) {
+            ic_table.note_header_progress(header_ip);
+        } else if fast_frames.is_empty() {
+            ic_table.note_header_bail(header_ip);
         }
 
         // Epilogue: restore module IC table and flush all batched state ONCE.
@@ -1804,7 +2756,7 @@ impl InterpreterCore {
         if total_writes > 0 {
             self.last_post_run_epoch = None;
             self.seed_epoch = self.seed_epoch.wrapping_add(total_writes);
-            if max_reg_written_end > self.register_dirty_end {
+            if reg_dirty_lowered || max_reg_written_end > self.register_dirty_end {
                 self.register_dirty_end = max_reg_written_end;
             }
         }
@@ -1821,13 +2773,542 @@ impl InterpreterCore {
             self.jit_loop_iteration_counts
                 .add_count(tracked_backedge_ip, tracked_backedge_delta);
         }
+        if tracked_call_delta > 0 {
+            *self
+                .jit_function_call_counts
+                .entry(tracked_call_fn_idx)
+                .or_insert(0) += tracked_call_delta;
+        }
         if let Some(oid) = remembered_oid_0 {
             self.gc_remembered_set.insert(oid);
         }
         if let Some(oid) = remembered_oid_1 {
             self.gc_remembered_set.insert(oid);
         }
+        if !fast_frames.is_empty() {
+            self.materialize_fast_frames(&fast_frames, base, cur_width);
+        }
         true
+    }
+
+    /// General fast-path stable merge sort for `Array.prototype.sort(cmp)` when
+    /// `cmp` is any verified scope-inert leaf function/closure (e.g. `(a, b) => a - b`,
+    /// `(a, b) => b - a`, `(a, b) => a < b ? -1 : a > b ? 1 : 0`, or property-key
+    /// comparators). Returns `Ok(Err(elements))` unchanged when ineligible, or
+    /// `Ok(Ok(sorted))` when executed, seamlessly falling back to canonical
+    /// `sort_compare` on any comparison that hits an unsupported operand/op/budget.
+    pub(super) fn try_fast_merge_sort_with_leaf_comparator(
+        &mut self,
+        module: &Ir3Module,
+        comparator: &Value,
+        elements: Vec<Value>,
+        context_label: &Label,
+    ) -> Result<Result<Vec<Value>, Vec<Value>>, InterpreterError> {
+        let len = elements.len();
+        if len < 2
+            || *context_label != Label::Public
+            || !self.all_register_labels_public
+            || self.active_execution_context_label().is_some()
+            || self.active_inline_callback_context_label.is_some()
+            || self.pending_hostcall_result_label.is_some()
+            || self.profiling_data.is_some()
+            || self.state_capture_tick.is_some()
+            || self.active_generated_function_artifact.is_some()
+            || self
+                .hook
+                .as_ref()
+                .is_some_and(|hook| hook.instruction_hooks_enabled())
+        {
+            return Ok(Err(elements));
+        }
+
+        let func_idx = match comparator {
+            Value::Function(idx) => *idx,
+            Value::Closure(cid) => {
+                if self.closure_generated_function_artifacts.contains_key(cid)
+                    || self.closure_method_metadata.contains_key(cid)
+                    || self.closure_lexical_super_metadata.contains_key(cid)
+                    || self.arrow_lexical_this.contains_key(cid)
+                    || self
+                        .closure_module_origins
+                        .get(cid)
+                        .is_some_and(|origin| origin != &module.header.source_label)
+                {
+                    return Ok(Err(elements));
+                }
+                let Some(closure) = self.closures.get(*cid as usize) else {
+                    return Ok(Err(elements));
+                };
+                closure.function_index
+            }
+            _ => return Ok(Err(elements)),
+        };
+
+        let Some(func) = module.function_table.get(func_idx as usize) else {
+            return Ok(Err(elements));
+        };
+        if func_idx == 0
+            || func.is_generator
+            || func.rest_param_index.is_some()
+            || func.frame_size == 0
+            || func.frame_size > 32
+            || func.arity > func.frame_size
+        {
+            return Ok(Err(elements));
+        }
+        let start = func.entry as usize;
+        let end = module
+            .function_table
+            .get(func_idx as usize + 1)
+            .map_or(module.instructions.len(), |next| next.entry as usize);
+        if start >= end || end > module.instructions.len() || end - start > 64 {
+            return Ok(Err(elements));
+        }
+        let frame_size = func.frame_size as usize;
+        let mut body_ops = Vec::with_capacity(end - start);
+        for instr in &module.instructions[start..end] {
+            let Some(op) = compile_fast_instruction(instr) else {
+                return Ok(Err(elements));
+            };
+            use FastOpcode as Op;
+            let regs_ok = match op.opcode {
+                Op::LoadInt | Op::LoadFloat | Op::LoadBool | Op::LoadNull | Op::LoadUndefined => {
+                    usize::from(op.dst) < frame_size
+                }
+                Op::Move
+                | Op::UnaryNeg
+                | Op::UnaryPlus
+                | Op::Inc
+                | Op::Dec
+                | Op::LogicalNot
+                | Op::BitNot
+                | Op::Void => usize::from(op.dst) < frame_size && usize::from(op.lhs) < frame_size,
+                Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::Div
+                | Op::Mod
+                | Op::Lt
+                | Op::Lte
+                | Op::Gt
+                | Op::Gte
+                | Op::Eq
+                | Op::StrictEq
+                | Op::NotEq
+                | Op::StrictNotEq
+                | Op::BitAnd
+                | Op::BitOr
+                | Op::BitXor
+                | Op::Shl
+                | Op::Shr
+                | Op::Ushr => {
+                    usize::from(op.dst) < frame_size
+                        && usize::from(op.lhs) < frame_size
+                        && usize::from(op.rhs) < frame_size
+                }
+                Op::Return => usize::from(op.lhs) < frame_size,
+                Op::Jump => {
+                    let target = op.payload as usize;
+                    target >= start && target < end
+                }
+                Op::JumpIf | Op::JumpIfNullish => {
+                    let target = op.payload as usize;
+                    target >= start && target < end && usize::from(op.lhs) < frame_size
+                }
+                _ => false,
+            };
+            if !regs_ok {
+                return Ok(Err(elements));
+            }
+            body_ops.push(op);
+        }
+
+        let arity = (func.arity as usize).min(2);
+        let scratch_bytes = Self::estimate_value_vec_bytes(&elements);
+        self.json_reserve_temporary(scratch_bytes)?;
+        let outcome = (|| -> Result<Vec<Value>, InterpreterError> {
+            let mut sort_label = context_label.clone();
+            let mut source = elements;
+            let mut merged: Vec<Value> = Vec::new();
+            merged
+                .try_reserve_exact(len)
+                .map_err(|_| self.memory_budget_error(u64::MAX, self.heap_object_count_u32()))?;
+
+            let budget_limit = self.config.instruction_budget;
+            let jit_hot_threshold = self.jit_hot_threshold;
+            let mut call_base = self
+                .jit_function_call_counts
+                .get(&func_idx)
+                .copied()
+                .unwrap_or(0);
+            let mut call_delta = 0u64;
+            let mut exec_ticks = self.instructions_executed;
+            let mut local_regs = [const { Value::Undefined }; 32];
+
+            let mut width = 1usize;
+            while width < len {
+                merged.clear();
+                let mut start_idx = 0usize;
+                while start_idx < len {
+                    let middle = start_idx.saturating_add(width).min(len);
+                    let end_idx = start_idx.saturating_add(width.saturating_mul(2)).min(len);
+                    let (mut left, mut right) = (start_idx, middle);
+                    while left < middle && right < end_idx {
+                        let fast_ord = if sort_label == Label::Public
+                            && exec_ticks.saturating_add(64) <= budget_limit
+                            && let (Some(a_val), Some(b_val)) = (
+                                copy_static_value(&source[left]),
+                                copy_static_value(&source[right]),
+                            ) {
+                            for slot in local_regs.iter_mut().take(frame_size) {
+                                *slot = Value::Undefined;
+                            }
+                            if arity >= 1 {
+                                local_regs[0] = a_val;
+                            }
+                            if arity >= 2 {
+                                local_regs[1] = b_val;
+                            }
+                            let mut rel_ip = 0usize;
+                            let mut step_count = 0u64;
+                            let mut ret_val: Option<Value> = None;
+                            while step_count < 64 {
+                                let Some(&op) = body_ops.get(rel_ip) else {
+                                    break;
+                                };
+                                step_count += 1;
+                                use FastOpcode as Op;
+                                match op.opcode {
+                                    Op::LoadInt => {
+                                        let v = op.payload as i64;
+                                        local_regs[usize::from(op.dst)] =
+                                            if (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&v) {
+                                                Value::Int(v)
+                                            } else {
+                                                Value::Float(Float64::new(v as f64))
+                                            };
+                                        rel_ip += 1;
+                                    }
+                                    Op::LoadFloat => {
+                                        local_regs[usize::from(op.dst)] =
+                                            Value::Float(Float64::new(f64::from_bits(op.payload)));
+                                        rel_ip += 1;
+                                    }
+                                    Op::LoadBool => {
+                                        local_regs[usize::from(op.dst)] =
+                                            Value::Bool(op.payload != 0);
+                                        rel_ip += 1;
+                                    }
+                                    Op::LoadNull => {
+                                        local_regs[usize::from(op.dst)] = Value::Null;
+                                        rel_ip += 1;
+                                    }
+                                    Op::LoadUndefined => {
+                                        local_regs[usize::from(op.dst)] = Value::Undefined;
+                                        rel_ip += 1;
+                                    }
+                                    Op::Move => {
+                                        let Some(v) =
+                                            copy_static_value(&local_regs[usize::from(op.lhs)])
+                                        else {
+                                            break;
+                                        };
+                                        local_regs[usize::from(op.dst)] = v;
+                                        rel_ip += 1;
+                                    }
+                                    Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod => {
+                                        let lv = &local_regs[usize::from(op.lhs)];
+                                        let rv = &local_regs[usize::from(op.rhs)];
+                                        let res = if let (Value::Int(a), Value::Int(b)) = (lv, rv) {
+                                            match op.opcode {
+                                                Op::Add => js_int_add(*a, *b),
+                                                Op::Sub => js_int_sub(*a, *b),
+                                                Op::Mul => js_int_mul(*a, *b),
+                                                Op::Div => {
+                                                    js_number_to_value(*a as f64 / *b as f64)
+                                                }
+                                                Op::Mod => js_int_mod(*a, *b),
+                                                _ => unreachable!(),
+                                            }
+                                        } else if let (Some(a), Some(b)) =
+                                            (number_as_f64(lv), number_as_f64(rv))
+                                        {
+                                            js_number_to_value(match op.opcode {
+                                                Op::Add => a + b,
+                                                Op::Sub => a - b,
+                                                Op::Mul => a * b,
+                                                Op::Div => a / b,
+                                                Op::Mod => a % b,
+                                                _ => unreachable!(),
+                                            })
+                                        } else {
+                                            break;
+                                        };
+                                        local_regs[usize::from(op.dst)] = res;
+                                        rel_ip += 1;
+                                    }
+                                    Op::UnaryNeg => {
+                                        let res = match local_regs[usize::from(op.lhs)] {
+                                            Value::Int(n)
+                                                if n != 0
+                                                    && (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER)
+                                                        .contains(&n) =>
+                                            {
+                                                Value::Int(-n)
+                                            }
+                                            Value::Float(f) if !f.is_nan() && f.inner() != 0.0 => {
+                                                js_number_to_value(-f.inner())
+                                            }
+                                            _ => break,
+                                        };
+                                        local_regs[usize::from(op.dst)] = res;
+                                        rel_ip += 1;
+                                    }
+                                    Op::UnaryPlus => {
+                                        let res = match local_regs[usize::from(op.lhs)] {
+                                            Value::Int(n) => Value::Int(n),
+                                            Value::Float(f) => Value::Float(f),
+                                            Value::Bool(b) => Value::Int(i64::from(b)),
+                                            _ => break,
+                                        };
+                                        local_regs[usize::from(op.dst)] = res;
+                                        rel_ip += 1;
+                                    }
+                                    Op::Inc | Op::Dec => {
+                                        let delta: i64 = if op.opcode == Op::Inc { 1 } else { -1 };
+                                        let Value::Int(n) = local_regs[usize::from(op.lhs)] else {
+                                            break;
+                                        };
+                                        let Some(stepped) = n.checked_add(delta).filter(|v| {
+                                            (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(v)
+                                        }) else {
+                                            break;
+                                        };
+                                        local_regs[usize::from(op.dst)] = Value::Int(stepped);
+                                        rel_ip += 1;
+                                    }
+                                    Op::LogicalNot => {
+                                        let t = local_regs[usize::from(op.lhs)].is_truthy();
+                                        local_regs[usize::from(op.dst)] = Value::Bool(!t);
+                                        rel_ip += 1;
+                                    }
+                                    Op::BitNot => {
+                                        let Value::Int(n) = local_regs[usize::from(op.lhs)] else {
+                                            break;
+                                        };
+                                        local_regs[usize::from(op.dst)] =
+                                            Value::Int(!(n as i32) as i64);
+                                        rel_ip += 1;
+                                    }
+                                    Op::Void => {
+                                        local_regs[usize::from(op.dst)] = Value::Undefined;
+                                        rel_ip += 1;
+                                    }
+                                    Op::Lt | Op::Lte | Op::Gt | Op::Gte => {
+                                        let (Some(a), Some(b)) = (
+                                            number_as_f64(&local_regs[usize::from(op.lhs)]),
+                                            number_as_f64(&local_regs[usize::from(op.rhs)]),
+                                        ) else {
+                                            break;
+                                        };
+                                        let c = match op.opcode {
+                                            Op::Lt => a < b,
+                                            Op::Lte => a <= b,
+                                            Op::Gt => a > b,
+                                            Op::Gte => a >= b,
+                                            _ => unreachable!(),
+                                        };
+                                        local_regs[usize::from(op.dst)] = Value::Bool(c);
+                                        rel_ip += 1;
+                                    }
+                                    Op::Eq | Op::StrictEq | Op::NotEq | Op::StrictNotEq => {
+                                        let strict =
+                                            matches!(op.opcode, Op::StrictEq | Op::StrictNotEq);
+                                        let negate =
+                                            matches!(op.opcode, Op::NotEq | Op::StrictNotEq);
+                                        let eq = match (
+                                            &local_regs[usize::from(op.lhs)],
+                                            &local_regs[usize::from(op.rhs)],
+                                        ) {
+                                            (Value::Int(a), Value::Int(b)) => a == b,
+                                            (Value::Float(a), Value::Float(b)) => {
+                                                a.inner() == b.inner()
+                                            }
+                                            (Value::Int(a), Value::Float(b)) => {
+                                                (*a as f64) == b.inner()
+                                            }
+                                            (Value::Float(a), Value::Int(b)) => {
+                                                a.inner() == (*b as f64)
+                                            }
+                                            (Value::Bool(a), Value::Bool(b)) => a == b,
+                                            (Value::Undefined, Value::Undefined)
+                                            | (Value::Null, Value::Null) => true,
+                                            (Value::Null, Value::Undefined)
+                                            | (Value::Undefined, Value::Null) => !strict,
+                                            _ => break,
+                                        };
+                                        local_regs[usize::from(op.dst)] =
+                                            Value::Bool(if negate { !eq } else { eq });
+                                        rel_ip += 1;
+                                    }
+                                    Op::BitAnd
+                                    | Op::BitOr
+                                    | Op::BitXor
+                                    | Op::Shl
+                                    | Op::Shr
+                                    | Op::Ushr => {
+                                        let (Value::Int(a), Value::Int(b)) = (
+                                            &local_regs[usize::from(op.lhs)],
+                                            &local_regs[usize::from(op.rhs)],
+                                        ) else {
+                                            break;
+                                        };
+                                        let l = *a as i32;
+                                        let r = *b as i32;
+                                        let shift = (r as u32) & 31;
+                                        let out = match op.opcode {
+                                            Op::BitAnd => (l & r) as i64,
+                                            Op::BitOr => (l | r) as i64,
+                                            Op::BitXor => (l ^ r) as i64,
+                                            Op::Shl => l.wrapping_shl(shift) as i64,
+                                            Op::Shr => l.wrapping_shr(shift) as i64,
+                                            Op::Ushr => (l as u32).wrapping_shr(shift) as i64,
+                                            _ => unreachable!(),
+                                        };
+                                        local_regs[usize::from(op.dst)] = Value::Int(out);
+                                        rel_ip += 1;
+                                    }
+                                    Op::Jump => {
+                                        rel_ip = (op.payload as usize) - start;
+                                    }
+                                    Op::JumpIf => {
+                                        if local_regs[usize::from(op.lhs)].is_truthy() {
+                                            rel_ip = (op.payload as usize) - start;
+                                        } else {
+                                            rel_ip += 1;
+                                        }
+                                    }
+                                    Op::JumpIfNullish => {
+                                        if local_regs[usize::from(op.lhs)].is_nullish() {
+                                            rel_ip = (op.payload as usize) - start;
+                                        } else {
+                                            rel_ip += 1;
+                                        }
+                                    }
+                                    Op::Return => {
+                                        ret_val =
+                                            copy_static_value(&local_regs[usize::from(op.lhs)]);
+                                        break;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            if let Some(rv) = ret_val {
+                                let ord = match rv {
+                                    Value::Int(n) => {
+                                        if n < 0 {
+                                            Some(std::cmp::Ordering::Less)
+                                        } else if n > 0 {
+                                            Some(std::cmp::Ordering::Greater)
+                                        } else {
+                                            Some(std::cmp::Ordering::Equal)
+                                        }
+                                    }
+                                    Value::Float(f) => {
+                                        let n = f.inner();
+                                        if n < 0.0 {
+                                            Some(std::cmp::Ordering::Less)
+                                        } else if n > 0.0 {
+                                            Some(std::cmp::Ordering::Greater)
+                                        } else {
+                                            Some(std::cmp::Ordering::Equal)
+                                        }
+                                    }
+                                    Value::Bool(b) => Some(if b {
+                                        std::cmp::Ordering::Greater
+                                    } else {
+                                        std::cmp::Ordering::Equal
+                                    }),
+                                    Value::Null | Value::Undefined => {
+                                        Some(std::cmp::Ordering::Equal)
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(ord) = ord {
+                                    // Charge exact trampoline CallMethod + body + Halt ticks.
+                                    exec_ticks = exec_ticks.saturating_add(step_count + 2);
+                                    call_delta += 1;
+                                    let total_calls = call_base.wrapping_add(call_delta);
+                                    if total_calls == jit_hot_threshold {
+                                        self.instructions_executed = exec_ticks;
+                                        self.emit_tier_promotion_event(func_idx, total_calls);
+                                        self.emit_tier_promotion_event(func_idx, total_calls);
+                                    }
+                                    Some(ord)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+
+                        let ordering = if let Some(ord) = fast_ord {
+                            ord
+                        } else {
+                            // Flush batched ticks & call count before canonical fallback.
+                            self.instructions_executed = exec_ticks;
+                            if call_delta > 0 {
+                                *self.jit_function_call_counts.entry(func_idx).or_insert(0) +=
+                                    call_delta;
+                                call_delta = 0;
+                            }
+                            let ord = self.sort_compare(
+                                module,
+                                comparator,
+                                &source[left],
+                                &source[right],
+                                &sort_label,
+                            )?;
+                            if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                                sort_label = sort_label.join(label);
+                            }
+                            exec_ticks = self.instructions_executed;
+                            call_base = self
+                                .jit_function_call_counts
+                                .get(&func_idx)
+                                .copied()
+                                .unwrap_or(0);
+                            ord
+                        };
+                        if ordering == std::cmp::Ordering::Greater {
+                            merged.push(source[right].clone());
+                            right += 1;
+                        } else {
+                            merged.push(source[left].clone());
+                            left += 1;
+                        }
+                    }
+                    merged.extend_from_slice(&source[left..middle]);
+                    merged.extend_from_slice(&source[right..end_idx]);
+                    start_idx = end_idx;
+                }
+                std::mem::swap(&mut source, &mut merged);
+                width = width.saturating_mul(2);
+            }
+            self.instructions_executed = exec_ticks;
+            if call_delta > 0 {
+                *self.jit_function_call_counts.entry(func_idx).or_insert(0) += call_delta;
+            }
+            if sort_label != Label::Public {
+                self.join_into_pending_hostcall_result_label(Some(sort_label))?;
+            }
+            Ok(source)
+        })();
+        self.json_release_temporary(scratch_bytes);
+        outcome.map(Ok)
     }
 }
 
@@ -2051,6 +3532,78 @@ mod tests {
         assert_eq!(
             err_i, err_r,
             "budget exhaustion must match Tier-R at exact tick"
+        );
+    }
+
+    #[test]
+    fn fast_tarjan_wave4_calls_closures_strings_and_append_match_tier_r_bit_for_bit() {
+        assert_fast_matches_tier_r(
+            r#"
+                function add(a, b) {
+                    return a + b;
+                }
+                var sum = 0;
+                for (var i = 0; i < 10050; i++) {
+                    sum = add(sum, i & 7);
+                }
+                sum;
+            "#,
+            Value::Int(35_169),
+            2_000_000,
+        );
+
+        assert_fast_matches_tier_r(
+            r#"
+                function fib(n) {
+                    if (n <= 1) {
+                        return n;
+                    }
+                    return fib(n - 1) + fib(n - 2);
+                }
+                var total = 0;
+                for (var i = 0; i < 4; i++) {
+                    total = total + fib(12);
+                }
+                total;
+            "#,
+            Value::Int(144 * 4),
+            1_000_000,
+        );
+
+        assert_fast_matches_tier_r(
+            r#"
+                function makeCounter(base, step) {
+                    var acc = base;
+                    return function(x) {
+                        acc = acc + step + x;
+                        return acc;
+                    };
+                }
+                var next = makeCounter(10, 3);
+                var out = 0;
+                for (var i = 0; i < 300; i++) {
+                    out = next(i & 3);
+                }
+                out;
+            "#,
+            Value::Int(10 + 300 * 3 + 75 * 6),
+            500_000,
+        );
+
+        assert_fast_matches_tier_r(
+            r#"
+                var s = "";
+                for (var i = 0; i < 64; i++) {
+                    s = s + "a";
+                }
+                var flags = [];
+                for (var j = 0; j < 64; j++) {
+                    flags[j] = 1;
+                }
+                s.length + flags.length;
+            "#,
+            Value::Int(128),
+            500_000,
         );
     }
 }

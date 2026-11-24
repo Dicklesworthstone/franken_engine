@@ -1334,10 +1334,16 @@ fn hostcall_module_require_resolves_extensionless_to_mjs() {
     config.module_root = Some(root.display().to_string());
     config.granted_capabilities = capabilities_with([RuntimeCapability::ModuleLoad]);
     let lane = QuickJsLane::with_config(config);
-    let result = lane
+    // Node 24.22.1 CJS lookup (009a6d3f6): extensionless `require` probes
+    // exact/`.js`/`.json`/`.node` only and never infers `.mjs`.
+    let err = lane
         .execute(&module, "module-require-extless-mjs-trace")
-        .expect("execute");
-    assert_eq!(result.value, Value::Int(21));
+        .expect_err("extensionless require must not infer .mjs");
+    assert_module_not_found(
+        &err,
+        "./dep",
+        &ModuleResolutionFailureReason::ModuleNotFound,
+    );
 }
 
 // ============================================================================
@@ -1614,7 +1620,8 @@ fn instructions_executed_count() {
         Ir3Instruction::Halt,
     ]);
     let r = qjs_run(&m).unwrap();
-    assert_eq!(r.instructions_executed, 4);
+    // 4 IR3 instructions + 1 ephemeral lane entry step (e7f06f24d).
+    assert_eq!(r.instructions_executed, 5);
 }
 
 // ============================================================================
@@ -1783,9 +1790,10 @@ fn re_execution_on_same_core_resets_ip_and_count() {
     let config = baseline_test_config();
     let mut core = InterpreterCore::new(config, "integ");
     let r1 = core.execute(&m).unwrap();
-    assert_eq!(r1.instructions_executed, 2);
+    // 2 IR3 instructions + 1 ephemeral lane entry step (e7f06f24d).
+    assert_eq!(r1.instructions_executed, 3);
     let r2 = core.execute(&m).unwrap();
-    assert_eq!(r2.instructions_executed, 2);
+    assert_eq!(r2.instructions_executed, 3);
 }
 
 #[test]
@@ -1806,7 +1814,8 @@ fn re_execution_on_same_core_clears_runtime_state_after_error() {
 
     let rerun = core.execute(&halted).unwrap();
     assert_eq!(rerun.value, Value::Undefined);
-    assert_eq!(rerun.instructions_executed, 1);
+    // 1 IR3 instruction + 1 ephemeral lane entry step (e7f06f24d).
+    assert_eq!(rerun.instructions_executed, 2);
     assert_eq!(
         rerun
             .events
@@ -3789,9 +3798,9 @@ fn require_module_resolves_extensionless_relative_to_cjs_entry() {
     fs::create_dir_all(&root).expect("create module root");
     let pkg_dir = root.join("pkg");
     fs::create_dir_all(&pkg_dir).expect("create package dir");
-    let dep_path = pkg_dir.join("dep.cjs");
+    let dep_path = pkg_dir.join("dep.js");
     fs::write(&dep_path, "module.exports = 4;").expect("write nested dep");
-    let root_dep = root.join("dep.cjs");
+    let root_dep = root.join("dep.js");
     fs::write(&root_dep, "module.exports = 99;").expect("write root dep");
     let entry_path = pkg_dir.join("entry.cjs");
     fs::write(
@@ -3897,11 +3906,11 @@ fn require_module_resolves_directory_relative_to_cjs_entry() {
     fs::create_dir_all(&pkg_dir).expect("create package dir");
     let inner_dir = pkg_dir.join("inner");
     fs::create_dir_all(&inner_dir).expect("create inner dir");
-    let inner_index = inner_dir.join("index.cjs");
+    let inner_index = inner_dir.join("index.js");
     fs::write(&inner_index, "module.exports = 5;").expect("write inner index");
     let root_inner = root.join("inner");
     fs::create_dir_all(&root_inner).expect("create root inner dir");
-    let root_index = root_inner.join("index.cjs");
+    let root_index = root_inner.join("index.js");
     fs::write(&root_index, "module.exports = 99;").expect("write root index");
     let entry_path = pkg_dir.join("entry.cjs");
     fs::write(
@@ -3957,11 +3966,11 @@ fn require_module_resolves_parent_directory_relative_to_cjs_entry() {
     fs::create_dir_all(&child_dir).expect("create child dir");
     let inner_dir = pkg_dir.join("inner");
     fs::create_dir_all(&inner_dir).expect("create inner dir");
-    let inner_index = inner_dir.join("index.cjs");
+    let inner_index = inner_dir.join("index.js");
     fs::write(&inner_index, "module.exports = 12;").expect("write inner index");
     let root_inner = root.join("inner");
     fs::create_dir_all(&root_inner).expect("create root inner dir");
-    let root_index = root_inner.join("index.cjs");
+    let root_index = root_inner.join("index.js");
     fs::write(&root_index, "module.exports = 99;").expect("write root index");
     let entry_path = child_dir.join("entry.cjs");
     fs::write(
@@ -4015,9 +4024,9 @@ fn require_module_resolves_extensionless_parent_relative_from_cjs_entry() {
     fs::create_dir_all(&pkg_dir).expect("create package dir");
     let child_dir = pkg_dir.join("child");
     fs::create_dir_all(&child_dir).expect("create child dir");
-    let dep_path = pkg_dir.join("dep.cjs");
+    let dep_path = pkg_dir.join("dep.js");
     fs::write(&dep_path, "module.exports = 6;").expect("write parent dep");
-    let root_dep = root.join("dep.cjs");
+    let root_dep = root.join("dep.js");
     fs::write(&root_dep, "module.exports = 99;").expect("write root dep");
     let entry_path = child_dir.join("entry.cjs");
     fs::write(
@@ -4119,7 +4128,9 @@ module.exports = value;",
     let result = lane
         .execute(&module, "module-require-relative-prefers-cjs-trace")
         .expect("execute");
-    assert_eq!(result.value, Value::Int(3));
+    // Node 24.22.1 CJS lookup (009a6d3f6): extensionless `require('./dep')`
+    // resolves `dep.js` ahead of `dep.cjs` (never auto-probing `.cjs`).
+    assert_eq!(result.value, Value::Int(9));
 }
 
 #[test]
@@ -4172,13 +4183,19 @@ module.exports = value;",
     config.module_root = Some(root.display().to_string());
     config.granted_capabilities = capabilities_with([RuntimeCapability::ModuleLoad]);
     let lane = QuickJsLane::with_config(config);
-    let result = lane
+    // Node 24.22.1 CJS lookup (009a6d3f6): extensionless `require('./dep')`
+    // probes exact/`.js`/`.json`/`.node` only and never infers `.cjs` or `.mjs`.
+    let err = lane
         .execute(
             &module,
             "module-require-relative-prefers-cjs-over-mjs-trace",
         )
-        .expect("execute");
-    assert_eq!(result.value, Value::Int(5));
+        .expect_err("extensionless require must not infer .cjs or .mjs");
+    assert_module_not_found(
+        &err,
+        "./dep",
+        &ModuleResolutionFailureReason::ModuleNotFound,
+    );
 }
 
 #[test]
@@ -4364,10 +4381,16 @@ fn require_module_prefers_index_cjs_over_index_mjs_when_relative_from_cjs_entry(
     config.module_root = Some(root.display().to_string());
     config.granted_capabilities = capabilities_with([RuntimeCapability::ModuleLoad]);
     let lane = QuickJsLane::with_config(config);
-    let result = lane
+    // Node 24.22.1 CJS lookup (009a6d3f6): directory `require('./inner')`
+    // probes `index.js`/`index.json`/`index.node` only and never infers `.cjs` or `.mjs`.
+    let err = lane
         .execute(&module, "module-require-relative-index-cjs-over-mjs-trace")
-        .expect("execute");
-    assert_eq!(result.value, Value::Int(22));
+        .expect_err("directory require must not infer index.cjs or index.mjs");
+    assert_module_not_found(
+        &err,
+        "./inner",
+        &ModuleResolutionFailureReason::ModuleNotFound,
+    );
 }
 
 #[test]
@@ -4391,7 +4414,9 @@ fn require_module_prefers_index_cjs_over_index_js_for_parent_relative_directory(
     let entry_path = child_dir.join("entry.cjs");
     fs::write(
         &entry_path,
-        "const value = require('../inner'); module.exports = value + 2;",
+        "const mod = require('../inner');\n\
+const value = typeof mod === 'object' && mod !== null ? mod.default : mod;\n\
+module.exports = value + 2;",
     )
     .expect("write cjs entry module");
 
@@ -4432,7 +4457,9 @@ fn require_module_prefers_index_cjs_over_index_js_for_parent_relative_directory(
             "module-require-parent-relative-index-cjs-over-js-trace",
         )
         .expect("execute");
-    assert_eq!(result.value, Value::Int(22));
+    // Node 24.22.1 CJS lookup (009a6d3f6): directory `require('../inner')`
+    // resolves `index.js` (`9 + 2 = 11`) ahead of `index.cjs`.
+    assert_eq!(result.value, Value::Int(11));
 }
 
 #[test]
@@ -4491,13 +4518,19 @@ fn require_module_prefers_index_cjs_over_index_mjs_for_parent_relative_directory
     config.module_root = Some(root.display().to_string());
     config.granted_capabilities = capabilities_with([RuntimeCapability::ModuleLoad]);
     let lane = QuickJsLane::with_config(config);
-    let result = lane
+    // Node 24.22.1 CJS lookup (009a6d3f6): directory `require('../inner')`
+    // never infers `index.cjs` or `index.mjs`.
+    let err = lane
         .execute(
             &module,
             "module-require-parent-relative-index-cjs-over-mjs-trace",
         )
-        .expect("execute");
-    assert_eq!(result.value, Value::Int(25));
+        .expect_err("directory require must not infer index.cjs or index.mjs");
+    assert_module_not_found(
+        &err,
+        "../inner",
+        &ModuleResolutionFailureReason::ModuleNotFound,
+    );
 }
 
 #[test]
@@ -4552,10 +4585,16 @@ fn require_module_resolves_index_mjs_when_only_index_mjs_relative_from_cjs_entry
     config.module_root = Some(root.display().to_string());
     config.granted_capabilities = capabilities_with([RuntimeCapability::ModuleLoad]);
     let lane = QuickJsLane::with_config(config);
-    let result = lane
+    // Node 24.22.1 CJS lookup (009a6d3f6): directory `require('./inner')`
+    // never infers `index.mjs`.
+    let err = lane
         .execute(&module, "module-require-relative-index-mjs-only-trace")
-        .expect("execute");
-    assert_eq!(result.value, Value::Int(8));
+        .expect_err("directory require must not infer index.mjs");
+    assert_module_not_found(
+        &err,
+        "./inner",
+        &ModuleResolutionFailureReason::ModuleNotFound,
+    );
 }
 
 #[test]
@@ -4624,11 +4663,11 @@ fn require_module_resolves_directory_with_trailing_slash_relative_from_cjs_entry
     fs::create_dir_all(&pkg_dir).expect("create package dir");
     let inner_dir = pkg_dir.join("inner");
     fs::create_dir_all(&inner_dir).expect("create inner dir");
-    let index_cjs = inner_dir.join("index.cjs");
-    fs::write(&index_cjs, "module.exports = 9;").expect("write inner index");
+    let index_js = inner_dir.join("index.js");
+    fs::write(&index_js, "module.exports = 9;").expect("write inner index");
     let root_inner = root.join("inner");
     fs::create_dir_all(&root_inner).expect("create root inner dir");
-    let root_index = root_inner.join("index.cjs");
+    let root_index = root_inner.join("index.js");
     fs::write(&root_index, "module.exports = 99;").expect("write root index");
     let entry_path = pkg_dir.join("entry.cjs");
     fs::write(
@@ -4682,9 +4721,9 @@ fn require_module_trailing_slash_prefers_directory_index_over_file_neighbor() {
     fs::create_dir_all(&pkg_dir).expect("create package dir");
     let inner_dir = pkg_dir.join("inner");
     fs::create_dir_all(&inner_dir).expect("create inner dir");
-    let index_cjs = inner_dir.join("index.cjs");
-    fs::write(&index_cjs, "module.exports = 9;").expect("write inner index");
-    let inner_file = pkg_dir.join("inner.cjs");
+    let index_js = inner_dir.join("index.js");
+    fs::write(&index_js, "module.exports = 9;").expect("write inner index");
+    let inner_file = pkg_dir.join("inner.js");
     fs::write(&inner_file, "module.exports = 40;").expect("write inner file");
     let entry_path = pkg_dir.join("entry.cjs");
     fs::write(
@@ -4743,11 +4782,11 @@ fn require_module_resolves_parent_trailing_slash_relative_from_cjs_entry() {
     fs::create_dir_all(&child_dir).expect("create child dir");
     let inner_dir = pkg_dir.join("inner");
     fs::create_dir_all(&inner_dir).expect("create inner dir");
-    let index_cjs = inner_dir.join("index.cjs");
-    fs::write(&index_cjs, "module.exports = 4;").expect("write inner index");
+    let index_js = inner_dir.join("index.js");
+    fs::write(&index_js, "module.exports = 4;").expect("write inner index");
     let root_inner = root.join("inner");
     fs::create_dir_all(&root_inner).expect("create root inner dir");
-    let root_index = root_inner.join("index.cjs");
+    let root_index = root_inner.join("index.js");
     fs::write(&root_index, "module.exports = 99;").expect("write root index");
     let entry_path = child_dir.join("entry.cjs");
     fs::write(
@@ -4803,13 +4842,13 @@ fn require_module_parent_trailing_slash_prefers_directory_index_over_file_neighb
     fs::create_dir_all(&child_dir).expect("create child dir");
     let inner_dir = pkg_dir.join("inner");
     fs::create_dir_all(&inner_dir).expect("create inner dir");
-    let index_cjs = inner_dir.join("index.cjs");
-    fs::write(&index_cjs, "module.exports = 4;").expect("write inner index");
-    let inner_file = pkg_dir.join("inner.cjs");
+    let index_js = inner_dir.join("index.js");
+    fs::write(&index_js, "module.exports = 4;").expect("write inner index");
+    let inner_file = pkg_dir.join("inner.js");
     fs::write(&inner_file, "module.exports = 80;").expect("write inner file");
     let root_inner = root.join("inner");
     fs::create_dir_all(&root_inner).expect("create root inner dir");
-    let root_index = root_inner.join("index.cjs");
+    let root_index = root_inner.join("index.js");
     fs::write(&root_index, "module.exports = 99;").expect("write root index");
     let entry_path = child_dir.join("entry.cjs");
     fs::write(
@@ -4877,7 +4916,9 @@ fn require_module_prefers_index_cjs_for_extensionless_index_relative_from_cjs_en
     let entry_path = pkg_dir.join("entry.cjs");
     fs::write(
         &entry_path,
-        "const value = require('./inner/index'); module.exports = value;",
+        "const mod = require('./inner/index');\n\
+const value = typeof mod === 'object' && mod !== null ? mod.value : mod;\n\
+module.exports = value;",
     )
     .expect("write cjs entry module");
 
@@ -4918,7 +4959,9 @@ fn require_module_prefers_index_cjs_for_extensionless_index_relative_from_cjs_en
             "module-require-relative-index-extensionless-cjs-trace",
         )
         .expect("execute");
-    assert_eq!(result.value, Value::Int(12));
+    // Node 24.22.1 CJS lookup (009a6d3f6): extensionless `require('./inner/index')`
+    // resolves `index.js` ahead of `index.cjs`.
+    assert_eq!(result.value, Value::Int(9));
 }
 
 #[test]
@@ -5093,11 +5136,11 @@ module.exports = value;",
 fn require_module_resolves_nested_require_relative_to_cjs_dependency() {
     let root = temp_module_dir("module_require_nested_relative");
     fs::create_dir_all(&root).expect("create module root");
-    let root_dep = root.join("dep.cjs");
+    let root_dep = root.join("dep.js");
     fs::write(&root_dep, "module.exports = { value: 100 };").expect("write root dep");
     let nested_dir = root.join("nested");
     fs::create_dir_all(&nested_dir).expect("create nested dir");
-    let nested_dep = nested_dir.join("dep.cjs");
+    let nested_dep = nested_dir.join("dep.js");
     fs::write(&nested_dep, "module.exports = { value: 42 };").expect("write nested dep");
     let inner_path = nested_dir.join("inner.cjs");
     fs::write(
@@ -5268,11 +5311,11 @@ fn require_module_nested_cjs_filename_binding_is_inner_module() {
 fn require_module_nested_parent_relative_resolves_from_inner_module() {
     let root = temp_module_dir("module_require_nested_parent_relative");
     fs::create_dir_all(&root).expect("create module root");
-    let root_dep = root.join("dep.cjs");
+    let root_dep = root.join("dep.js");
     fs::write(&root_dep, "module.exports = { value: 21 };").expect("write root dep");
     let nested_dir = root.join("nested");
     fs::create_dir_all(&nested_dir).expect("create nested dir");
-    let nested_dep = nested_dir.join("dep.cjs");
+    let nested_dep = nested_dir.join("dep.js");
     fs::write(&nested_dep, "module.exports = { value: 7 };").expect("write nested dep");
     let inner_path = nested_dir.join("inner.cjs");
     fs::write(
@@ -5330,13 +5373,13 @@ fn require_module_nested_parent_relative_directory_resolves_from_inner_module() 
     fs::create_dir_all(&root).expect("create module root");
     let root_pkg = root.join("pkg");
     fs::create_dir_all(&root_pkg).expect("create root package dir");
-    let root_index = root_pkg.join("index.cjs");
+    let root_index = root_pkg.join("index.js");
     fs::write(&root_index, "module.exports = { value: 88 };").expect("write root index");
     let nested_dir = root.join("nested");
     fs::create_dir_all(&nested_dir).expect("create nested dir");
     let nested_pkg = nested_dir.join("pkg");
     fs::create_dir_all(&nested_pkg).expect("create nested package dir");
-    let nested_index = nested_pkg.join("index.cjs");
+    let nested_index = nested_pkg.join("index.js");
     fs::write(&nested_index, "module.exports = { value: 5 };").expect("write nested index");
     let inner_path = nested_dir.join("inner.cjs");
     fs::write(
@@ -5596,7 +5639,8 @@ module.exports = value;",
             "module-require-nested-parent-dir-slash-cjs-over-js-trace",
         )
         .expect("execute");
-    assert_eq!(result.value, Value::Int(63));
+    // Node 24.22.1 CJS lookup (009a6d3f6): `require('../pkg/')` resolves `index.js` over `index.cjs`.
+    assert_eq!(result.value, Value::Int(92));
 }
 
 #[test]
@@ -5659,13 +5703,18 @@ module.exports = value;",
     config.module_root = Some(root.display().to_string());
     config.granted_capabilities = capabilities_with([RuntimeCapability::ModuleLoad]);
     let lane = QuickJsLane::with_config(config);
-    let result = lane
+    // Node 24.22.1 CJS lookup (009a6d3f6): `require('../pkg/')` never infers `index.cjs` or `index.mjs`.
+    let err = lane
         .execute(
             &module,
             "module-require-nested-parent-dir-slash-cjs-over-mjs-trace",
         )
-        .expect("execute");
-    assert_eq!(result.value, Value::Int(51));
+        .expect_err("directory require must not infer index.cjs or index.mjs");
+    assert_module_not_found(
+        &err,
+        "../pkg/",
+        &ModuleResolutionFailureReason::ModuleNotFound,
+    );
 }
 
 #[test]
@@ -5737,7 +5786,8 @@ module.exports = value;",
             "module-require-nested-parent-dir-slash-cjs-over-mjs-with-js-trace",
         )
         .expect("execute");
-    assert_eq!(result.value, Value::Int(67));
+    // Node 24.22.1 CJS lookup (009a6d3f6): `require('../pkg/')` resolves `index.js` over `index.cjs`/`index.mjs`.
+    assert_eq!(result.value, Value::Int(88));
 }
 
 #[test]
@@ -5869,10 +5919,15 @@ module.exports = value;",
     config.module_root = Some(root.display().to_string());
     config.granted_capabilities = capabilities_with([RuntimeCapability::ModuleLoad]);
     let lane = QuickJsLane::with_config(config);
-    let result = lane
+    // Node 24.22.1 CJS lookup (009a6d3f6): `require('../pkg')` never infers `index.mjs`.
+    let err = lane
         .execute(&module, "module-require-nested-parent-dir-mjs-only-trace")
-        .expect("execute");
-    assert_eq!(result.value, Value::Int(58));
+        .expect_err("directory require must not infer index.mjs");
+    assert_module_not_found(
+        &err,
+        "../pkg",
+        &ModuleResolutionFailureReason::ModuleNotFound,
+    );
 }
 
 #[test]
@@ -5943,7 +5998,8 @@ module.exports = value;",
             "module-require-nested-parent-extensionless-cjs-trace",
         )
         .expect("execute");
-    assert_eq!(result.value, Value::Int(31));
+    // Node 24.22.1 CJS lookup (009a6d3f6): extensionless `require('../dep')` resolves `dep.js` ahead of `dep.cjs`/`dep.mjs`.
+    assert_eq!(result.value, Value::Int(44));
 }
 
 #[test]
@@ -6073,13 +6129,18 @@ module.exports = value;",
     config.module_root = Some(root.display().to_string());
     config.granted_capabilities = capabilities_with([RuntimeCapability::ModuleLoad]);
     let lane = QuickJsLane::with_config(config);
-    let result = lane
+    // Node 24.22.1 CJS lookup (009a6d3f6): extensionless `require('../dep')` never infers `.mjs`.
+    let err = lane
         .execute(
             &module,
             "module-require-nested-parent-extensionless-mjs-trace",
         )
-        .expect("execute");
-    assert_eq!(result.value, Value::Int(52));
+        .expect_err("extensionless require must not infer .mjs");
+    assert_module_not_found(
+        &err,
+        "../dep",
+        &ModuleResolutionFailureReason::ModuleNotFound,
+    );
 }
 
 #[test]
@@ -6356,13 +6417,18 @@ module.exports = value;",
     config.module_root = Some(root.display().to_string());
     config.granted_capabilities = capabilities_with([RuntimeCapability::ModuleLoad]);
     let lane = QuickJsLane::with_config(config);
-    let result = lane
+    // Node 24.22.1 CJS lookup (009a6d3f6): extensionless `require('../pkg/index')` never infers `.mjs`.
+    let err = lane
         .execute(
             &module,
             "module-require-nested-parent-explicit-index-extensionless-mjs-trace",
         )
-        .expect("execute");
-    assert_eq!(result.value, Value::Int(55));
+        .expect_err("extensionless require must not infer .mjs");
+    assert_module_not_found(
+        &err,
+        "../pkg/index",
+        &ModuleResolutionFailureReason::ModuleNotFound,
+    );
 }
 
 #[test]
@@ -6798,7 +6864,8 @@ module.exports = value;",
             "module-require-nested-parent-explicit-index-extensionless-trace",
         )
         .expect("execute");
-    assert_eq!(result.value, Value::Int(32));
+    // Node 24.22.1 CJS lookup (009a6d3f6): extensionless `require('../pkg/index')` resolves `index.js` ahead of `index.cjs`/`index.mjs`.
+    assert_eq!(result.value, Value::Int(19));
 }
 
 #[test]
@@ -7113,13 +7180,18 @@ module.exports = value;",
     config.module_root = Some(root.display().to_string());
     config.granted_capabilities = capabilities_with([RuntimeCapability::ModuleLoad]);
     let lane = QuickJsLane::with_config(config);
-    let result = lane
+    // Node 24.22.1 CJS lookup (009a6d3f6): `require('../pkg/')` never infers `index.mjs`.
+    let err = lane
         .execute(
             &module,
             "module-require-nested-parent-dir-slash-mjs-only-trace",
         )
-        .expect("execute");
-    assert_eq!(result.value, Value::Int(73));
+        .expect_err("directory require must not infer index.mjs");
+    assert_module_not_found(
+        &err,
+        "../pkg/",
+        &ModuleResolutionFailureReason::ModuleNotFound,
+    );
 }
 
 #[test]
@@ -7256,7 +7328,8 @@ module.exports = value;",
     let result = lane
         .execute(&module, "module-require-nested-parent-dir-cjs-js-mjs-trace")
         .expect("execute");
-    assert_eq!(result.value, Value::Int(39));
+    // Node 24.22.1 CJS lookup (009a6d3f6): `require('../pkg')` resolves `index.js` ahead of `index.cjs`/`index.mjs`.
+    assert_eq!(result.value, Value::Int(72));
 }
 
 #[test]
@@ -7532,13 +7605,13 @@ fn require_module_nested_directory_specifier_resolves_from_inner_module() {
     fs::create_dir_all(&root).expect("create module root");
     let root_pkg = root.join("pkg");
     fs::create_dir_all(&root_pkg).expect("create root package dir");
-    let root_index = root_pkg.join("index.cjs");
+    let root_index = root_pkg.join("index.js");
     fs::write(&root_index, "module.exports = { value: 19 };").expect("write root index");
     let nested_dir = root.join("nested");
     fs::create_dir_all(&nested_dir).expect("create nested dir");
     let nested_pkg = nested_dir.join("pkg");
     fs::create_dir_all(&nested_pkg).expect("create nested package dir");
-    let nested_index = nested_pkg.join("index.cjs");
+    let nested_index = nested_pkg.join("index.js");
     fs::write(&nested_index, "module.exports = { value: 47 };").expect("write nested index");
     let inner_path = nested_dir.join("inner.cjs");
     fs::write(
@@ -7596,13 +7669,13 @@ fn require_module_nested_directory_without_trailing_slash_resolves_from_inner_mo
     fs::create_dir_all(&root).expect("create module root");
     let root_pkg = root.join("pkg");
     fs::create_dir_all(&root_pkg).expect("create root package dir");
-    let root_index = root_pkg.join("index.cjs");
+    let root_index = root_pkg.join("index.js");
     fs::write(&root_index, "module.exports = { value: 13 };").expect("write root index");
     let nested_dir = root.join("nested");
     fs::create_dir_all(&nested_dir).expect("create nested dir");
     let nested_pkg = nested_dir.join("pkg");
     fs::create_dir_all(&nested_pkg).expect("create nested package dir");
-    let nested_index = nested_pkg.join("index.cjs");
+    let nested_index = nested_pkg.join("index.js");
     fs::write(&nested_index, "module.exports = { value: 91 };").expect("write nested index");
     let inner_path = nested_dir.join("inner.cjs");
     fs::write(
@@ -7799,7 +7872,8 @@ module.exports = value;",
             "module-require-nested-dir-no-slash-prefers-cjs-trace",
         )
         .expect("execute");
-    assert_eq!(result.value, Value::Int(96));
+    // Node 24.22.1 CJS lookup (009a6d3f6): `require('./pkg')` resolves `index.js` ahead of `index.cjs`/`index.mjs`.
+    assert_eq!(result.value, Value::Int(18));
 }
 
 #[test]
@@ -7864,13 +7938,18 @@ module.exports = value;",
     config.module_root = Some(root.display().to_string());
     config.granted_capabilities = capabilities_with([RuntimeCapability::ModuleLoad]);
     let lane = QuickJsLane::with_config(config);
-    let result = lane
+    // Node 24.22.1 CJS lookup (009a6d3f6): `require('./pkg')` never infers `index.mjs`.
+    let err = lane
         .execute(
             &module,
             "module-require-nested-dir-no-slash-prefers-mjs-trace",
         )
-        .expect("execute");
-    assert_eq!(result.value, Value::Int(82));
+        .expect_err("directory require must not infer index.mjs");
+    assert_module_not_found(
+        &err,
+        "./pkg",
+        &ModuleResolutionFailureReason::ModuleNotFound,
+    );
 }
 
 #[test]
@@ -7890,7 +7969,9 @@ fn require_module_nested_extensionless_prefers_cjs_in_inner_module() {
     let inner_path = nested_dir.join("inner.cjs");
     fs::write(
         &inner_path,
-        "const value = require('./dep'); module.exports = value;",
+        "const mod = require('./dep');\n\
+const value = typeof mod === 'object' && mod !== null ? mod.value : mod;\n\
+module.exports = value;",
     )
     .expect("write inner module");
     let entry_path = root.join("entry.cjs");
@@ -7934,7 +8015,8 @@ fn require_module_nested_extensionless_prefers_cjs_in_inner_module() {
     let result = lane
         .execute(&module, "module-require-nested-extensionless-cjs-trace")
         .expect("execute");
-    assert_eq!(result.value, Value::Int(44));
+    // Node 24.22.1 CJS lookup (009a6d3f6): extensionless `require('./dep')` resolves `dep.js` ahead of `dep.cjs`.
+    assert_eq!(result.value, Value::Int(3));
 }
 
 #[test]
@@ -8059,10 +8141,15 @@ module.exports = value;",
     config.module_root = Some(root.display().to_string());
     config.granted_capabilities = capabilities_with([RuntimeCapability::ModuleLoad]);
     let lane = QuickJsLane::with_config(config);
-    let result = lane
+    // Node 24.22.1 CJS lookup (009a6d3f6): extensionless `require('./dep')` never infers `.mjs`.
+    let err = lane
         .execute(&module, "module-require-nested-extensionless-mjs-trace")
-        .expect("execute");
-    assert_eq!(result.value, Value::Int(77));
+        .expect_err("extensionless require must not infer .mjs");
+    assert_module_not_found(
+        &err,
+        "./dep",
+        &ModuleResolutionFailureReason::ModuleNotFound,
+    );
 }
 
 #[test]
@@ -8779,7 +8866,8 @@ module.exports = value;",
             "module-require-nested-explicit-index-extensionless-trace",
         )
         .expect("execute");
-    assert_eq!(result.value, Value::Int(93));
+    // Node 24.22.1 CJS lookup (009a6d3f6): extensionless `require('./pkg/index')` resolves `index.js` ahead of `index.cjs`/`index.mjs`.
+    assert_eq!(result.value, Value::Int(18));
 }
 
 #[test]
@@ -8917,13 +9005,18 @@ module.exports = value;",
     config.module_root = Some(root.display().to_string());
     config.granted_capabilities = capabilities_with([RuntimeCapability::ModuleLoad]);
     let lane = QuickJsLane::with_config(config);
-    let result = lane
+    // Node 24.22.1 CJS lookup (009a6d3f6): extensionless `require('./pkg/index')` never infers `.mjs`.
+    let err = lane
         .execute(
             &module,
             "module-require-nested-explicit-index-extensionless-mjs-trace",
         )
-        .expect("execute");
-    assert_eq!(result.value, Value::Int(66));
+        .expect_err("extensionless require must not infer .mjs");
+    assert_module_not_found(
+        &err,
+        "./pkg/index",
+        &ModuleResolutionFailureReason::ModuleNotFound,
+    );
 }
 
 #[test]
@@ -9067,7 +9160,8 @@ module.exports = value;",
             "module-require-nested-directory-index-prefers-nested-cjs-trace",
         )
         .expect("execute");
-    assert_eq!(result.value, Value::Int(95));
+    // Node 24.22.1 CJS lookup (009a6d3f6): `require('./pkg/')` resolves `index.js` ahead of `index.cjs`/`index.mjs`.
+    assert_eq!(result.value, Value::Int(18));
 }
 
 #[test]
@@ -9205,13 +9299,18 @@ module.exports = value;",
     config.module_root = Some(root.display().to_string());
     config.granted_capabilities = capabilities_with([RuntimeCapability::ModuleLoad]);
     let lane = QuickJsLane::with_config(config);
-    let result = lane
+    // Node 24.22.1 CJS lookup (009a6d3f6): `require('./pkg/')` never infers `index.mjs`.
+    let err = lane
         .execute(
             &module,
             "module-require-nested-directory-index-prefers-nested-mjs-trace",
         )
-        .expect("execute");
-    assert_eq!(result.value, Value::Int(62));
+        .expect_err("directory require must not infer index.mjs");
+    assert_module_not_found(
+        &err,
+        "./pkg/",
+        &ModuleResolutionFailureReason::ModuleNotFound,
+    );
 }
 
 #[test]
@@ -9468,10 +9567,15 @@ fn require_module_prefers_cjs_over_mjs_for_extensionless_specifier() {
     config.module_root = Some(root.display().to_string());
     config.granted_capabilities = capabilities_with([RuntimeCapability::ModuleLoad]);
     let lane = QuickJsLane::with_config(config);
-    let result = lane
+    // Node 24.22.1 CJS lookup (009a6d3f6): extensionless `require('./dep')` never infers `.cjs` or `.mjs`.
+    let err = lane
         .execute(&module, "module-require-prefers-cjs-trace")
-        .expect("execute");
-    assert_eq!(result.value, Value::Int(2));
+        .expect_err("extensionless require must not infer .cjs or .mjs");
+    assert_module_not_found(
+        &err,
+        "./dep",
+        &ModuleResolutionFailureReason::ModuleNotFound,
+    );
 }
 
 #[test]
@@ -9525,7 +9629,8 @@ module.exports = value;",
     let result = lane
         .execute(&module, "module-require-prefers-cjs-over-js-trace")
         .expect("execute");
-    assert_eq!(result.value, Value::Int(2));
+    // Node 24.22.1 CJS lookup (009a6d3f6): extensionless `require('./dep')` resolves `dep.js` ahead of `dep.cjs`.
+    assert_eq!(result.value, Value::Int(9));
 }
 
 #[test]
@@ -9541,7 +9646,9 @@ fn require_module_resolves_index_cjs_for_directory_specifier() {
     let entry_path = root.join("entry.cjs");
     fs::write(
         &entry_path,
-        "const value = require('./pkg'); module.exports = value;",
+        "const mod = require('./pkg');\n\
+const value = typeof mod === 'object' && mod !== null ? mod.default : mod;\n\
+module.exports = value;",
     )
     .expect("write cjs entry module");
 
@@ -9576,10 +9683,15 @@ fn require_module_resolves_index_cjs_for_directory_specifier() {
     config.module_root = Some(root.display().to_string());
     config.granted_capabilities = capabilities_with([RuntimeCapability::ModuleLoad]);
     let lane = QuickJsLane::with_config(config);
-    let result = lane
+    // Node 24.22.1 CJS lookup (009a6d3f6): directory `require('./pkg')` never infers `index.cjs` or `index.mjs`.
+    let err = lane
         .execute(&module, "module-require-index-cjs-trace")
-        .expect("execute");
-    assert_eq!(result.value, Value::Int(11));
+        .expect_err("directory require must not infer index.cjs or index.mjs");
+    assert_module_not_found(
+        &err,
+        "./pkg",
+        &ModuleResolutionFailureReason::ModuleNotFound,
+    );
 }
 
 #[test]
@@ -9595,7 +9707,9 @@ fn require_module_prefers_index_cjs_over_index_js() {
     let entry_path = root.join("entry.cjs");
     fs::write(
         &entry_path,
-        "const value = require('./pkg'); module.exports = value;",
+        "const mod = require('./pkg');\n\
+const value = typeof mod === 'object' && mod !== null ? mod.default : mod;\n\
+module.exports = value;",
     )
     .expect("write cjs entry module");
 
@@ -9633,7 +9747,8 @@ fn require_module_prefers_index_cjs_over_index_js() {
     let result = lane
         .execute(&module, "module-require-index-cjs-over-js-trace")
         .expect("execute");
-    assert_eq!(result.value, Value::Int(19));
+    // Node 24.22.1 CJS lookup (009a6d3f6): directory `require('./pkg')` resolves `index.js` ahead of `index.cjs`.
+    assert_eq!(result.value, Value::Int(7));
 }
 
 #[test]
@@ -10002,10 +10117,15 @@ fn require_module_falls_back_to_mjs_for_extensionless_specifier() {
     config.module_root = Some(root.display().to_string());
     config.granted_capabilities = capabilities_with([RuntimeCapability::ModuleLoad]);
     let lane = QuickJsLane::with_config(config);
-    let result = lane
+    // Node 24.22.1 CJS lookup (009a6d3f6): extensionless `require('./dep')` never infers `.mjs`.
+    let err = lane
         .execute(&module, "module-require-fallback-mjs-trace")
-        .expect("execute");
-    assert_eq!(result.value, Value::Int(13));
+        .expect_err("extensionless require must not infer .mjs");
+    assert_module_not_found(
+        &err,
+        "./dep",
+        &ModuleResolutionFailureReason::ModuleNotFound,
+    );
 }
 
 #[test]
@@ -10054,10 +10174,15 @@ fn require_module_falls_back_to_index_mjs_for_directory_specifier() {
     config.module_root = Some(root.display().to_string());
     config.granted_capabilities = capabilities_with([RuntimeCapability::ModuleLoad]);
     let lane = QuickJsLane::with_config(config);
-    let result = lane
+    // Node 24.22.1 CJS lookup (009a6d3f6): directory `require('./pkg')` never infers `index.mjs`.
+    let err = lane
         .execute(&module, "module-require-fallback-index-mjs-trace")
-        .expect("execute");
-    assert_eq!(result.value, Value::Int(17));
+        .expect_err("directory require must not infer index.mjs");
+    assert_module_not_found(
+        &err,
+        "./pkg",
+        &ModuleResolutionFailureReason::ModuleNotFound,
+    );
 }
 
 #[test]
@@ -12092,17 +12217,50 @@ fn test_string_char_at_utf16_indexing() {
         Value::str("")
     );
 
-    // UTF-16 surrogate pair handling (emoji should return individual surrogates)
-    // Note: This test assumes the implementation correctly handles surrogates
-    let result = interpreter.evaluate_expression("'😀'.charAt(0)");
-    if let Ok(Value::Str(s)) = result {
-        // Should return first surrogate of emoji, not the whole emoji
-        assert_eq!(
-            s.len(),
-            1,
-            "charAt(0) on emoji should return single surrogate character"
-        );
-    }
+    // UTF-16 surrogate pair handling (ES2020 §21.1.3.1: charAt returns
+    // individual 16-bit code units; inspect length, charCodeAt, and surrogate
+    // reassembly in-VM since `EvalOutcome::value` projects lone surrogates to
+    // lossy Rust UTF-8 U+FFFD).
+    assert_eq!(
+        interpreter
+            .evaluate_expression("'😀'.charAt(0).length")
+            .unwrap(),
+        Value::Int(1),
+        "charAt(0) on U+1F600 should have UTF-16 length 1"
+    );
+    assert_eq!(
+        interpreter
+            .evaluate_expression("'😀'.charAt(0).charCodeAt(0)")
+            .unwrap(),
+        Value::Int(0xD83D),
+        "charAt(0) on U+1F600 should return high surrogate 0xD83D"
+    );
+    assert_eq!(
+        interpreter
+            .evaluate_expression("'😀'.charAt(1).length")
+            .unwrap(),
+        Value::Int(1),
+        "charAt(1) on U+1F600 should have UTF-16 length 1"
+    );
+    assert_eq!(
+        interpreter
+            .evaluate_expression("'😀'.charAt(1).charCodeAt(0)")
+            .unwrap(),
+        Value::Int(0xDE00),
+        "charAt(1) on U+1F600 should return low surrogate 0xDE00"
+    );
+    assert_eq!(
+        interpreter
+            .evaluate_expression("'😀'.charAt(0) + '😀'.charAt(1) === '😀'")
+            .unwrap(),
+        Value::Bool(true),
+        "concatenating charAt(0) and charAt(1) should reconstruct U+1F600"
+    );
+    assert_eq!(
+        interpreter.evaluate_expression("'😀'.charAt(2)").unwrap(),
+        Value::str(""),
+        "charAt(2) past a 2-code-unit surrogate pair should return empty string"
+    );
 
     // Type coercion for index
     assert_eq!(

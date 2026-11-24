@@ -9610,6 +9610,28 @@ impl InterpreterCore {
         self.tier_i_instructions_executed = 0;
         self.tier_i_specialized_instructions_executed = 0;
         self.nondeterminism_trace = NondeterminismTrace::new(&self.trace_id);
+        // Clear per-run telemetry and console state that a prior failed
+        // `execute()` left un-drained when `finish_execution_result` returned
+        // `Err` without calling `take_execution_result_with_trace_handoff`.
+        self.witness_events.clear();
+        self.timer_callback_witness = None;
+        self.microtask_enqueue_witness = None;
+        self.hostcall_decisions.clear();
+        self.folded_hostcall_decisions = 0;
+        self.recorded_effect_free_grants.clear();
+        self.events.clear();
+        self.general_event_bytes = 0;
+        self.dropped_event_count = 0;
+        self.console_output.clear();
+        self.console_output_bytes = 0;
+        self.dropped_console_entries = 0;
+        self.console_counts.clear();
+        self.console_timers.clear();
+        self.iteration_traces.clear();
+        self.generated_code_audit.clear();
+        self.generated_code_observability_bytes = 0;
+        self.generated_code_observability_reservation_bytes = 0;
+        self.process_exit_code = None;
 
         // Execution stores produced by the rolled-back run. The restored
         // pre-run registers and heap cannot reference these: closures,

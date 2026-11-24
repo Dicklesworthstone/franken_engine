@@ -8716,6 +8716,11 @@ pub(super) fn classify_ir1_op(
     }
 }
 
+/// Canonical lexical cell identity across a lowering unit's scope tree
+/// (bd-cx8gb): `0` is the root module scope and `1..=N` are nested function
+/// bodies discovered in deterministic pre-order.
+pub(super) type CanonicalCell = (usize, BindingId);
+
 #[derive(Clone, Debug)]
 pub(super) struct FlowValue {
     pub(super) identity: usize,
@@ -8731,6 +8736,22 @@ pub(super) struct FlowValue {
     /// `fsop:` string literal, so the flow simulation can distinguish finite
     /// fd-lifecycle results from generic fs reads.
     pub(super) fs_operation: Option<FsOperation>,
+    /// bd-cx8gb: canonical binding cells whose referenced heap object this
+    /// value may directly alias (empty for immutable primitives).
+    pub(super) origin_cells: BTreeSet<CanonicalCell>,
+    /// bd-cx8gb: canonical binding cells held inside a freshly constructed
+    /// aggregate literal (`[a, b]`, `{ k: a }`). Stored separately from
+    /// `origin_cells` so mutating `a` taints the enclosing container without
+    /// spuriously tainting sibling `b`.
+    pub(super) contained_cells: BTreeSet<CanonicalCell>,
+    /// bd-cx8gb: true when this value originates from an unbounded external
+    /// module import or dynamic module loader outside this IR.
+    pub(super) opaque_external: bool,
+    /// bd-cx8gb: true when this value references a global object, global
+    /// binding, or prototype reachable through `LoadName` / `__proto__` /
+    /// `Object.getPrototypeOf`, so writing a sensitive value onto it flags
+    /// global/prototype pollution in the whole-program fixpoint.
+    pub(super) is_global_root: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9560,6 +9581,127 @@ pub(super) fn process_spawn_request_label(inputs: &[FlowValue]) -> Label {
     .unwrap_or(Label::Public)
 }
 
+/// Whole-program alias and containment graph over canonical binding cells
+/// (bd-cx8gb). Distinguishes direct aliases (`alias = box`) from container
+/// membership (`arr = [box]`, `obj.k = box`, `events.push(item)`) so mutating
+/// one member taints its enclosing containers without spuriously tainting
+/// unrelated siblings inside the same container.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct CellAliasGraph {
+    contains: BTreeMap<CanonicalCell, BTreeSet<CanonicalCell>>,
+    contained_by: BTreeMap<CanonicalCell, BTreeSet<CanonicalCell>>,
+}
+
+impl CellAliasGraph {
+    fn add_contains(&mut self, container: CanonicalCell, member: CanonicalCell) -> bool {
+        if container == member {
+            return false;
+        }
+        let fwd = self.contains.entry(container).or_default().insert(member);
+        let rev = self
+            .contained_by
+            .entry(member)
+            .or_default()
+            .insert(container);
+        fwd || rev
+    }
+
+    fn add_exact_alias(&mut self, a: CanonicalCell, b: CanonicalCell) -> bool {
+        let ab = self.add_contains(a, b);
+        let ba = self.add_contains(b, a);
+        ab || ba
+    }
+
+    /// Collect every cell reachable downward through `contains` (objects held
+    /// inside a mutated container or aliased by it) and then upward through
+    /// `contained_by` (containers or aliases observing any mutated target).
+    fn reachable_for_mutation(&self, origins: &BTreeSet<CanonicalCell>) -> BTreeSet<CanonicalCell> {
+        if origins.is_empty() {
+            return BTreeSet::new();
+        }
+        let mut down_reached = BTreeSet::<CanonicalCell>::new();
+        let mut queue = std::collections::VecDeque::<CanonicalCell>::new();
+        for &cell in origins {
+            if down_reached.insert(cell) {
+                queue.push_back(cell);
+            }
+        }
+        while let Some(cell) = queue.pop_front() {
+            if let Some(children) = self.contains.get(&cell) {
+                for &child in children {
+                    if down_reached.insert(child) {
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+        let mut all_reached = down_reached.clone();
+        queue.extend(down_reached);
+        while let Some(cell) = queue.pop_front() {
+            if let Some(parents) = self.contained_by.get(&cell) {
+                for &parent in parents {
+                    if all_reached.insert(parent) {
+                        queue.push_back(parent);
+                    }
+                }
+            }
+        }
+        all_reached
+    }
+
+    /// Taint every cell reachable from a mutation across `contains` /
+    /// `contained_by` alias edges.
+    fn taint_mutated(
+        &self,
+        origins: &BTreeSet<CanonicalCell>,
+        label: &Label,
+        cell_labels: &mut BTreeMap<CanonicalCell, Label>,
+    ) -> bool {
+        if origins.is_empty() {
+            return false;
+        }
+        // Fast path: isolated single-cell target with no alias/containment edges.
+        if origins.len() == 1
+            && let Some(&cell) = origins.iter().next()
+            && !self.contains.contains_key(&cell)
+            && !self.contained_by.contains_key(&cell)
+        {
+            return join_cell_label(cell_labels, cell, label);
+        }
+        let all_reached = self.reachable_for_mutation(origins);
+        if all_reached.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for cell in all_reached {
+            changed |= join_cell_label(cell_labels, cell, label);
+        }
+        changed
+    }
+}
+
+pub(super) fn join_cell_label(
+    cell_labels: &mut BTreeMap<CanonicalCell, Label>,
+    cell: CanonicalCell,
+    label: &Label,
+) -> bool {
+    match cell_labels.get_mut(&cell) {
+        Some(existing) => {
+            let joined = existing.join(label);
+            if *existing == joined {
+                false
+            } else {
+                *existing = joined;
+                true
+            }
+        }
+        None => {
+            cell_labels.insert(cell, label.clone());
+            true
+        }
+    }
+}
+
 pub(super) fn fresh_flow_value(label: Label, next_identity: &mut usize) -> FlowValue {
     let identity = *next_identity;
     *next_identity = (*next_identity).saturating_add(1);
@@ -9571,6 +9713,10 @@ pub(super) fn fresh_flow_value(label: Label, next_identity: &mut usize) -> FlowV
         process_operation: None,
         stream: None,
         fs_operation: None,
+        origin_cells: BTreeSet::new(),
+        contained_cells: BTreeSet::new(),
+        opaque_external: false,
+        is_global_root: false,
     }
 }
 
@@ -9594,28 +9740,7 @@ pub(super) fn fresh_crypto_flow_value(
     value
 }
 
-pub(super) fn join_binding_label(
-    binding_labels: &mut BTreeMap<BindingId, Label>,
-    binding_id: BindingId,
-    label: &Label,
-) -> bool {
-    match binding_labels.get_mut(&binding_id) {
-        Some(existing) => {
-            let joined = existing.join(label);
-            if *existing == joined {
-                false
-            } else {
-                *existing = joined;
-                true
-            }
-        }
-        None => {
-            binding_labels.insert(binding_id, label.clone());
-            true
-        }
-    }
-}
-
+#[cfg(test)]
 pub(super) fn infer_function_capture_label(
     free_vars: &[String],
     free_var_ids: &[BindingId],
@@ -9707,10 +9832,39 @@ pub(super) fn canonical_function_capture_origins(
 /// enclosing binding origin. Keeping the two aligned here mirrors runtime
 /// closure setup, which binds each body-local scoped load to that exact outer
 /// cell rather than treating the body ID as a module binding ID.
+pub(super) struct FunctionBodySummaryInput<'a> {
+    pub(super) param_names: &'a [String],
+    pub(super) free_vars: &'a [String],
+    pub(super) free_var_ids: &'a [BindingId],
+    pub(super) child_captured_locals: &'a [(String, BindingId)],
+    pub(super) body_ops: &'a [Ir1Op],
+}
+
+#[cfg(test)]
 pub(super) fn summarize_function_body(
     free_vars: &[String],
     free_var_ids: &[BindingId],
     body_ops: &[Ir1Op],
+    enclosing_labels: &BTreeMap<BindingId, Label>,
+    host_io_exception_provenance: HostIoExceptionProvenance,
+    summary_depth: usize,
+) -> Label {
+    summarize_function_body_with_params(
+        FunctionBodySummaryInput {
+            param_names: &[],
+            free_vars,
+            free_var_ids,
+            child_captured_locals: &[],
+            body_ops,
+        },
+        enclosing_labels,
+        host_io_exception_provenance,
+        summary_depth,
+    )
+}
+
+pub(super) fn summarize_function_body_with_params(
+    input: FunctionBodySummaryInput<'_>,
     enclosing_labels: &BTreeMap<BindingId, Label>,
     host_io_exception_provenance: HostIoExceptionProvenance,
     summary_depth: usize,
@@ -9721,8 +9875,8 @@ pub(super) fn summarize_function_body(
     // the nesting depth. A summary is a function of the body, its captures'
     // enclosing labels, the provenance and the depth; within one analysis
     // (FunctionSummaryMemoScope) the body's address identifies it.
-    let origin_labels =
-        canonical_function_capture_origins(free_vars, free_var_ids).map(|origins| {
+    let origin_labels = canonical_function_capture_origins(input.free_vars, input.free_var_ids)
+        .map(|origins| {
             origins
                 .iter()
                 .map(|origin| {
@@ -9734,8 +9888,11 @@ pub(super) fn summarize_function_body(
                 .collect::<Vec<_>>()
         });
     let key = origin_labels.map(|origin_labels| FunctionSummaryKey {
-        body: (body_ops.as_ptr() as usize, body_ops.len()),
-        free_var_ids: (free_var_ids.as_ptr() as usize, free_var_ids.len()),
+        body: (input.body_ops.as_ptr() as usize, input.body_ops.len()),
+        free_var_ids: (
+            input.free_var_ids.as_ptr() as usize,
+            input.free_var_ids.len(),
+        ),
         summary_depth,
         origin_labels,
     });
@@ -9751,9 +9908,7 @@ pub(super) fn summarize_function_body(
         return label;
     }
     let label = summarize_function_body_uncached(
-        free_vars,
-        free_var_ids,
-        body_ops,
+        input,
         enclosing_labels,
         host_io_exception_provenance,
         summary_depth,
@@ -9821,13 +9976,18 @@ impl Drop for FunctionSummaryMemoScope {
 }
 
 pub(super) fn summarize_function_body_uncached(
-    free_vars: &[String],
-    free_var_ids: &[BindingId],
-    body_ops: &[Ir1Op],
+    input: FunctionBodySummaryInput<'_>,
     enclosing_labels: &BTreeMap<BindingId, Label>,
     host_io_exception_provenance: HostIoExceptionProvenance,
     summary_depth: usize,
 ) -> Label {
+    let FunctionBodySummaryInput {
+        param_names,
+        free_vars,
+        free_var_ids,
+        child_captured_locals,
+        body_ops,
+    } = input;
     const MAX_FUNCTION_SUMMARY_DEPTH: usize = 64;
     const MAX_FUNCTION_SUMMARY_PASSES: usize = 16;
 
@@ -9856,20 +10016,61 @@ pub(super) fn summarize_function_body_uncached(
         return Label::TopSecret;
     };
 
+    // Every external input to this body — both parameters and captured outer
+    // bindings (including parameters captured by inner closures) — can carry
+    // side-effect mutations back to callers. Mutations performed on any of
+    // them (or on `this`) using secrets minted inside this body must be
+    // visible at call sites via the function's summary label (bd-cx8gb).
+    let external_body_ids =
+        own_external_binding_reads(body_ops, param_names, free_var_ids, child_captured_locals);
+
+    // Persist canonical cells, alias edges, and opaque-external marks across
+    // passes so monotonicity terminates cleanly once every alias and label has
+    // converged (bd-cx8gb).
+    let mut cell_labels = body_binding_labels
+        .into_iter()
+        .map(|(bid, label)| ((0usize, bid), label))
+        .collect::<BTreeMap<_, _>>();
+    let mut alias_graph = CellAliasGraph::default();
+    let mut opaque_external_cells = BTreeSet::new();
+    let mut global_root_cells = BTreeSet::new();
+    let mut global_mutation_label = Label::Public;
+    let ceiling = Label::TopSecret;
+
     // The pass that changes no binding label read the fixed point
     // throughout, so its labels are the converged ones: a further pass
     // recomputed exactly them (debug builds still check that).
     let mut fixed_point = None;
+    let mut summary_param_mutation_label = Label::Public;
     for _ in 0..MAX_FUNCTION_SUMMARY_PASSES {
-        let Ok((labels, changed, _, _)) = simulate_ir2_flow_labels(
+        let mut param_mutation = Label::Public;
+        let mut env = FlowSimEnv {
+            scope_index: 0,
+            capture_map: None,
+            propagate_heap_mutations: true,
+            self_free_vars: free_vars,
+            self_free_var_ids: free_var_ids,
+            child_captured_locals,
+            cell_labels: &mut cell_labels,
+            alias_graph: &mut alias_graph,
+            opaque_external_cells: &mut opaque_external_cells,
+            global_root_cells: &mut global_root_cells,
+            global_mutation_label: &mut global_mutation_label,
+            bounded_imports: false,
+            program_label_ceiling: &ceiling,
+            param_body_ids: Some(&external_body_ids),
+            param_mutation_label: Some(&mut param_mutation),
+        };
+        let Ok((labels, changed, _, _)) = simulate_ir2_flow_labels_inner(
             body_ops,
-            &mut body_binding_labels,
+            &mut env,
             &catch_region_events,
             host_io_exception_provenance,
             summary_depth,
         ) else {
             return Label::TopSecret;
         };
+        summary_param_mutation_label = summary_param_mutation_label.join(&param_mutation);
         if !changed {
             fixed_point = Some(labels);
             break;
@@ -9880,9 +10081,27 @@ pub(super) fn summarize_function_body_uncached(
     };
     #[cfg(debug_assertions)]
     {
-        let again = simulate_ir2_flow_labels(
+        let mut again_param_mutation = Label::Public;
+        let mut env = FlowSimEnv {
+            scope_index: 0,
+            capture_map: None,
+            propagate_heap_mutations: true,
+            self_free_vars: free_vars,
+            self_free_var_ids: free_var_ids,
+            child_captured_locals,
+            cell_labels: &mut cell_labels,
+            alias_graph: &mut alias_graph,
+            opaque_external_cells: &mut opaque_external_cells,
+            global_root_cells: &mut global_root_cells,
+            global_mutation_label: &mut global_mutation_label,
+            bounded_imports: false,
+            program_label_ceiling: &ceiling,
+            param_body_ids: Some(&external_body_ids),
+            param_mutation_label: Some(&mut again_param_mutation),
+        };
+        let again = simulate_ir2_flow_labels_inner(
             body_ops,
-            &mut body_binding_labels,
+            &mut env,
             &catch_region_events,
             host_io_exception_provenance,
             summary_depth,
@@ -9897,7 +10116,13 @@ pub(super) fn summarize_function_body_uncached(
         matches!(op, Ir1Op::Return | Ir1Op::Yield { .. }).then_some(label)
     }))
     .unwrap_or(Label::Public);
-    capture_label.join(&return_label)
+    let mut summary = capture_label
+        .join(&return_label)
+        .join(&summary_param_mutation_label);
+    if global_mutation_label > Label::Internal {
+        summary = summary.join(&global_mutation_label);
+    }
+    summary
 }
 
 /// bd-9vouw.153: the IR1 operation a flow-simulation step reads. The
@@ -10458,9 +10683,291 @@ pub(super) fn ir1_exception_flow_label(
 
 type SimulatedIr2FlowLabels = (Vec<Label>, bool, BTreeSet<usize>, BTreeSet<usize>);
 
-pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostcallMutationKind {
+    ReadOnly,
+    MutatesWithResult,
+    MutatesWithOperands,
+}
+
+fn hostcall_mutation_kind(capability: &str) -> HostcallMutationKind {
+    if matches!(capability, "fs:read" | "builtin:CryptoRandomFillSync") {
+        return HostcallMutationKind::MutatesWithResult;
+    }
+    if capability.starts_with("console:")
+        || capability.starts_with("builtin:Console")
+        || capability.starts_with("builtin:instanceof:")
+        || capability.starts_with(STATIC_VALUE_CAPABILITY_PREFIX)
+        || capability.starts_with("builtin:Zlib")
+        || capability.starts_with("builtin:Os")
+        || capability.starts_with("builtin:Url")
+        || capability.starts_with("builtin:Querystring")
+        || capability.starts_with("builtin:Stream")
+        || capability.starts_with("builtin:Net")
+        || capability.starts_with("builtin:Tls")
+        || capability.starts_with("builtin:Http")
+        || capability.starts_with("builtin:TimersPromises")
+        || capability.starts_with("builtin:DestructureIterator")
+        || matches!(
+            capability,
+            "builtin:ObjectKeys"
+                | "builtin:BufferIsBuffer"
+                | "builtin:ArrayIsArrayFunction"
+                | "builtin:BufferObjectToString"
+                | "builtin:BufferObjectReadUInt32LE"
+                | "builtin:BufferObjectEquals"
+                | "builtin:BufferFrom"
+                | "builtin:BufferAlloc"
+                | "builtin:BufferAllocUnsafe"
+                | "builtin:BufferConcat"
+                | "builtin:ArrayBuffer"
+                | "builtin:Uint8Array"
+                | "builtin:Int32Array"
+                | "builtin:Uint32Array"
+                | "builtin:Int8Array"
+                | "builtin:Uint8ClampedArray"
+                | "builtin:Int16Array"
+                | "builtin:Uint16Array"
+                | "builtin:Float32Array"
+                | "builtin:Float64Array"
+                | "builtin:BigInt64Array"
+                | "builtin:BigUint64Array"
+                | "builtin:DataView"
+                | "builtin:Error"
+                | "builtin:TypeError"
+                | "builtin:RangeError"
+                | "builtin:ReferenceError"
+                | "builtin:SyntaxError"
+                | "builtin:EvalError"
+                | "builtin:URIError"
+                | "builtin:String"
+                | "builtin:RequireObjectCoercible"
+                | "builtin:ToPropertyKey"
+                | "builtin:JsonStringify"
+                | "builtin:PathJoin"
+                | "builtin:EventEmitterConstructorRef"
+                | "builtin:EventsAddAbortListener"
+                | "builtin:Proxy"
+                | "builtin:ProxyRevocable"
+                | "builtin:IfcBoundedImportsContract"
+                | "builtin:CryptoCreateHash"
+                | "builtin:CryptoCreateHmac"
+                | "builtin:CryptoCreateCipheriv"
+                | "builtin:CryptoCreateDecipheriv"
+                | "builtin:CryptoCreateSign"
+                | "builtin:CryptoCreateVerify"
+                | "builtin:CryptoObjectDigest"
+                | "builtin:CryptoObjectCopy"
+                | "builtin:CryptoObjectFinal"
+                | "builtin:CryptoObjectGetAuthTag"
+                | "builtin:CryptoObjectSign"
+                | "builtin:CryptoObjectVerify"
+                | "builtin:CryptoSign"
+                | "builtin:CryptoVerify"
+                | "builtin:CryptoTimingSafeEqual"
+                | "builtin:CryptoPbkdf2Sync"
+                | "builtin:CryptoPbkdf2"
+                | "builtin:CryptoScryptSync"
+                | "builtin:CryptoGetHashes"
+                | "builtin:CryptoGetCiphers"
+                | "builtin:CryptoConstants"
+                | "builtin:CryptoRandomUUID"
+                | "builtin:CryptoRandomBytes"
+                | "builtin:CryptoRandomInt"
+                | "builtin:CryptoInvalidRandomInt"
+                | "fs:write"
+        )
+    {
+        return HostcallMutationKind::ReadOnly;
+    }
+    HostcallMutationKind::MutatesWithOperands
+}
+
+fn flow_value_all_cells(value: &FlowValue) -> BTreeSet<CanonicalCell> {
+    let mut cells = value.origin_cells.clone();
+    cells.extend(value.contained_cells.iter().copied());
+    cells
+}
+
+struct FlowSimEnv<'a> {
+    scope_index: usize,
+    capture_map: Option<&'a BTreeMap<BindingId, CanonicalCell>>,
+    /// When `true` (whole-program fixpoints for modules with nested functions
+    /// and per-function side-effect summaries), heap mutations propagate across
+    /// `alias_graph` into `cell_labels` and global/prototype mutations feed
+    /// `global_mutation_label`. When `false` (flat scripts without nested
+    /// functions), heap mutations do not overwrite binding labels so existing
+    /// static-vs-runtime IFC checks stay unchanged (bd-cx8gb).
+    propagate_heap_mutations: bool,
+    self_free_vars: &'a [String],
+    self_free_var_ids: &'a [BindingId],
+    child_captured_locals: &'a [(String, BindingId)],
+    cell_labels: &'a mut BTreeMap<CanonicalCell, Label>,
+    alias_graph: &'a mut CellAliasGraph,
+    opaque_external_cells: &'a mut BTreeSet<CanonicalCell>,
+    global_root_cells: &'a mut BTreeSet<CanonicalCell>,
+    global_mutation_label: &'a mut Label,
+    bounded_imports: bool,
+    program_label_ceiling: &'a Label,
+    param_body_ids: Option<&'a BTreeSet<BindingId>>,
+    param_mutation_label: Option<&'a mut Label>,
+}
+
+impl<'a> FlowSimEnv<'a> {
+    fn resolve(&self, binding_id: BindingId) -> CanonicalCell {
+        self.capture_map
+            .and_then(|map| map.get(&binding_id).copied())
+            .unwrap_or((self.scope_index, binding_id))
+    }
+
+    fn get_label(&self, binding_id: BindingId) -> Label {
+        self.cell_labels
+            .get(&self.resolve(binding_id))
+            .cloned()
+            .unwrap_or(Label::Internal)
+    }
+
+    fn join_label(&mut self, binding_id: BindingId, label: &Label) -> bool {
+        let cell = self.resolve(binding_id);
+        join_cell_label(self.cell_labels, cell, label)
+    }
+
+    fn record_global_mutation(&mut self, write_label: &Label) -> bool {
+        if !self.propagate_heap_mutations {
+            return false;
+        }
+        let joined = self.global_mutation_label.join(write_label);
+        if *self.global_mutation_label == joined {
+            false
+        } else {
+            *self.global_mutation_label = joined;
+            true
+        }
+    }
+
+    fn active_global_poison(&self) -> Option<&Label> {
+        (*self.global_mutation_label > Label::Internal).then_some(&*self.global_mutation_label)
+    }
+
+    fn record_mutation(
+        &mut self,
+        target_origins: &BTreeSet<CanonicalCell>,
+        target_contained: &BTreeSet<CanonicalCell>,
+        write_label: &Label,
+    ) -> bool {
+        let combined;
+        let origins = if target_contained.is_empty() {
+            target_origins
+        } else {
+            combined = target_origins
+                .iter()
+                .chain(target_contained.iter())
+                .copied()
+                .collect();
+            &combined
+        };
+        if let Some(pm) = self.param_mutation_label.as_deref_mut() {
+            let touches_param_or_this = target_origins.is_empty()
+                || self
+                    .alias_graph
+                    .reachable_for_mutation(origins)
+                    .into_iter()
+                    .any(|(scope, bid)| {
+                        scope == self.scope_index
+                            && self
+                                .param_body_ids
+                                .is_some_and(|params| params.contains(&bid))
+                    });
+            if touches_param_or_this {
+                *pm = pm.join(write_label);
+            }
+        }
+        if !self.propagate_heap_mutations {
+            return false;
+        }
+        self.alias_graph
+            .taint_mutated(origins, write_label, self.cell_labels)
+    }
+
+    fn link_contains(
+        &mut self,
+        containers: &BTreeSet<CanonicalCell>,
+        members: &BTreeSet<CanonicalCell>,
+    ) -> bool {
+        let mut changed = false;
+        for &container in containers {
+            for &member in members {
+                changed |= self.alias_graph.add_contains(container, member);
+            }
+        }
+        changed
+    }
+
+    fn resolve_child_capture_cell(&self, runtime_name: &str) -> Option<CanonicalCell> {
+        if self.scope_index > 0
+            || !self.child_captured_locals.is_empty()
+            || !self.self_free_vars.is_empty()
+        {
+            let mut local_match = None;
+            for (name, local_id) in self.child_captured_locals {
+                if name == runtime_name {
+                    if local_match.is_some() {
+                        return None;
+                    }
+                    local_match = Some(*local_id);
+                }
+            }
+            if let Some(local_id) = local_match {
+                return Some(self.resolve(local_id));
+            }
+            let mut fv_match = None;
+            for (name, fv_id) in self.self_free_vars.iter().zip(self.self_free_var_ids) {
+                if name == runtime_name {
+                    if fv_match.is_some() {
+                        return None;
+                    }
+                    fv_match = Some(*fv_id);
+                }
+            }
+            if let Some(fv_id) = fv_match {
+                return Some(self.resolve(fv_id));
+            }
+            return None;
+        }
+        let (origin_id, _) = parse_capture_cell_name(runtime_name)
+            .or_else(|| parse_class_expression_self_capture_name(runtime_name))?;
+        Some((0, origin_id))
+    }
+
+    fn build_child_capture_view(
+        &self,
+        child_free_vars: &[String],
+        child_free_var_ids: &[BindingId],
+    ) -> (BTreeMap<BindingId, Label>, BTreeSet<CanonicalCell>) {
+        let mut enclosing_labels = BTreeMap::new();
+        let mut captured_cells = BTreeSet::new();
+        for (runtime_name, _) in child_free_vars.iter().zip(child_free_var_ids) {
+            if let Some(cell) = self.resolve_child_capture_cell(runtime_name) {
+                captured_cells.insert(cell);
+                if let Some((origin_id, _)) = parse_capture_cell_name(runtime_name)
+                    .or_else(|| parse_class_expression_self_capture_name(runtime_name))
+                {
+                    let label = self
+                        .cell_labels
+                        .get(&cell)
+                        .cloned()
+                        .unwrap_or(Label::Internal);
+                    enclosing_labels.insert(origin_id, label);
+                }
+            }
+        }
+        (enclosing_labels, captured_cells)
+    }
+}
+
+fn simulate_ir2_flow_labels_inner<O: FlowOp>(
     ops: &[O],
-    binding_labels: &mut BTreeMap<BindingId, Label>,
+    env: &mut FlowSimEnv<'_>,
     catch_region_events: &CatchRegionEvents,
     host_io_exception_provenance: HostIoExceptionProvenance,
     summary_depth: usize,
@@ -10510,7 +11017,7 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
         let mut operation_exception_label_override = None;
         let inferred = match op.inner() {
             Ir1Op::LoadLiteral { value } => {
-                let label = infer_data_label_for_op(op.inner(), binding_labels, Label::Public);
+                let label = infer_data_label_for_op(op.inner(), &BTreeMap::new(), Label::Public);
                 let mut flow_value = fresh_shaped_flow_value(
                     label.clone(),
                     FlowValueShape::Primitive,
@@ -10533,22 +11040,28 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                 label
             }
             Ir1Op::LoadBinding { binding_id } => {
+                let cell = env.resolve(*binding_id);
                 let crypto_origin = binding_crypto_origins
                     .get(binding_id)
                     .copied()
                     .flatten()
                     .filter(|origin| crypto_flow_states.contains_key(origin));
+                let cell_label = env.get_label(*binding_id);
                 let label = crypto_origin
                     .and_then(|origin| crypto_flow_states.get(&origin))
-                    .map(|state| state.lifecycle_label.clone())
-                    .or_else(|| binding_labels.get(binding_id).cloned())
-                    .unwrap_or(Label::Internal);
+                    .map(|state| state.lifecycle_label.join(&cell_label))
+                    .unwrap_or(cell_label);
                 let mut value =
                     fresh_crypto_flow_value(label.clone(), crypto_origin, &mut next_identity);
                 value.shape = binding_flow_shapes
                     .get(binding_id)
                     .copied()
                     .unwrap_or(FlowValueShape::Unknown);
+                if value.shape != FlowValueShape::Primitive {
+                    value.origin_cells.insert(cell);
+                }
+                value.opaque_external = env.opaque_external_cells.contains(&cell);
+                value.is_global_root = env.global_root_cells.contains(&cell);
                 // bd-pafik: restore stream provenance across the binding
                 // round-trip, but only while its origin state still exists.
                 value.stream = binding_stream_infos
@@ -10565,7 +11078,9 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                 label
             }
             Ir1Op::LoadName { name, .. } => {
-                let label = Label::Internal;
+                let label = env
+                    .active_global_poison()
+                    .map_or(Label::Internal, |poison| Label::Internal.join(poison));
                 let shape = if name == "Function" {
                     FlowValueShape::FunctionConstructor
                 } else if matches!(name.as_str(), "undefined" | "NaN" | "Infinity") {
@@ -10591,11 +11106,11 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                 } else {
                     FlowValueShape::Unknown
                 };
-                value_stack.push(fresh_shaped_flow_value(
-                    label.clone(),
-                    shape,
-                    &mut next_identity,
-                ));
+                let mut value = fresh_shaped_flow_value(label.clone(), shape, &mut next_identity);
+                if shape != FlowValueShape::Primitive {
+                    value.is_global_root = true;
+                }
+                value_stack.push(value);
                 label
             }
             Ir1Op::ResolveNameStatus { .. } => Label::Internal,
@@ -10616,7 +11131,22 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                 if catch_entry_identities.contains(&value.identity) {
                     catch_entry_store_indexes.insert(op_index);
                 }
-                bindings_changed |= join_binding_label(binding_labels, *binding_id, &value.label);
+                let dst_cell = env.resolve(*binding_id);
+                bindings_changed |= env.join_label(*binding_id, &value.label);
+                if value.opaque_external {
+                    bindings_changed |= env.opaque_external_cells.insert(dst_cell);
+                }
+                if value.is_global_root {
+                    bindings_changed |= env.global_root_cells.insert(dst_cell);
+                }
+                if value.shape != FlowValueShape::Primitive {
+                    for &src_cell in &value.origin_cells {
+                        bindings_changed |= env.alias_graph.add_exact_alias(dst_cell, src_cell);
+                    }
+                    for &member_cell in &value.contained_cells {
+                        bindings_changed |= env.alias_graph.add_contains(dst_cell, member_cell);
+                    }
+                }
                 binding_crypto_origins.insert(*binding_id, value.crypto_origin);
                 binding_flow_shapes.insert(*binding_id, value.shape);
                 // bd-pafik: stream and pipeline-promise provenance survives
@@ -10660,14 +11190,12 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
             Ir1Op::PutName { .. } | Ir1Op::PutNameWithStatus { .. } => {
                 let mut value = pop_flow_value(&mut value_stack)?;
                 let label = value.label.clone();
+                bindings_changed |= env.record_global_mutation(&label);
                 invalidate_nonprimitive_flow_shapes(std::slice::from_mut(&mut value));
                 value_stack.push(value);
                 label
             }
-            Ir1Op::CreatePerIterationBinding { binding_id, .. } => binding_labels
-                .get(binding_id)
-                .cloned()
-                .unwrap_or(Label::Internal),
+            Ir1Op::CreatePerIterationBinding { binding_id, .. } => env.get_label(*binding_id),
             Ir1Op::Call { arg_count } => {
                 let mut inputs = pop_flow_values(&mut value_stack, *arg_count as usize)?;
                 let callee = pop_flow_value(&mut value_stack)?;
@@ -10676,6 +11204,46 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                     callee_shape,
                     FlowValueShape::Callable | FlowValueShape::ArrayIsArrayFunction
                 );
+                let args_label = join_flow_values(&inputs);
+                let mut call_mutation_label = if callee.opaque_external {
+                    env.program_label_ceiling.clone()
+                } else {
+                    callee.label.join(&args_label)
+                };
+                if let Some(poison) = env.active_global_poison() {
+                    call_mutation_label = call_mutation_label.join(poison);
+                }
+                bindings_changed |= env.record_mutation(
+                    &callee.origin_cells,
+                    &callee.contained_cells,
+                    &call_mutation_label,
+                );
+                let mut returned_origins = flow_value_all_cells(&callee);
+                let mut all_arg_cells = BTreeSet::new();
+                for arg in &inputs {
+                    if arg.shape != FlowValueShape::Primitive {
+                        bindings_changed |= env.record_mutation(
+                            &arg.origin_cells,
+                            &arg.contained_cells,
+                            &call_mutation_label,
+                        );
+                        if arg.is_global_root && call_mutation_label > Label::Internal {
+                            bindings_changed |= env.record_global_mutation(&call_mutation_label);
+                        }
+                        let cells = flow_value_all_cells(arg);
+                        returned_origins.extend(cells.iter().copied());
+                        all_arg_cells.extend(cells);
+                    }
+                }
+                if inputs.len() >= 2 && all_arg_cells.len() >= 2 {
+                    for arg in &inputs {
+                        if arg.shape != FlowValueShape::Primitive {
+                            let target_cells = flow_value_all_cells(arg);
+                            bindings_changed |= env.link_contains(&target_cells, &all_arg_cells);
+                        }
+                    }
+                }
+                let result_opaque = callee.opaque_external;
                 inputs.push(callee);
                 let label = if callee_is_summarized {
                     join_flow_values(&inputs)
@@ -10691,11 +11259,13 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                 } else {
                     FlowValueShape::Unknown
                 };
-                value_stack.push(fresh_shaped_flow_value(
-                    label.clone(),
-                    result_shape,
-                    &mut next_identity,
-                ));
+                let mut result =
+                    fresh_shaped_flow_value(label.clone(), result_shape, &mut next_identity);
+                if result_shape != FlowValueShape::Primitive {
+                    result.origin_cells = returned_origins;
+                    result.opaque_external = result_opaque;
+                }
+                value_stack.push(result);
                 label
             }
             Ir1Op::CallMethod { arg_count } => {
@@ -10715,6 +11285,74 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                         receiver_shape
                     );
                 }
+                let args_label = join_flow_values(&inputs);
+                let mut call_mutation_label = if callee.opaque_external || receiver.opaque_external
+                {
+                    env.program_label_ceiling.clone()
+                } else {
+                    callee.label.join(&receiver.label).join(&args_label)
+                };
+                if let Some(poison) = env.active_global_poison() {
+                    call_mutation_label = call_mutation_label.join(poison);
+                }
+                bindings_changed |= env.record_mutation(
+                    &callee.origin_cells,
+                    &callee.contained_cells,
+                    &call_mutation_label,
+                );
+                let mut all_arg_cells = BTreeSet::new();
+                for arg in &inputs {
+                    if arg.shape != FlowValueShape::Primitive {
+                        all_arg_cells.extend(flow_value_all_cells(arg));
+                    }
+                }
+                if receiver_shape != FlowValueShape::Primitive {
+                    bindings_changed |= env.record_mutation(
+                        &receiver.origin_cells,
+                        &receiver.contained_cells,
+                        &call_mutation_label,
+                    );
+                    let receiver_cells = flow_value_all_cells(&receiver);
+                    if !all_arg_cells.is_empty() {
+                        bindings_changed |= env.link_contains(&receiver_cells, &all_arg_cells);
+                    }
+                }
+                if inputs.len() >= 2 && all_arg_cells.len() >= 2 {
+                    for arg in &inputs {
+                        if arg.shape != FlowValueShape::Primitive {
+                            let target_cells = flow_value_all_cells(arg);
+                            bindings_changed |= env.link_contains(&target_cells, &all_arg_cells);
+                        }
+                    }
+                }
+                if callee.opaque_external
+                    || receiver.opaque_external
+                    || call_mutation_label > Label::Public
+                {
+                    for arg in &inputs {
+                        if arg.shape != FlowValueShape::Primitive {
+                            bindings_changed |= env.record_mutation(
+                                &arg.origin_cells,
+                                &arg.contained_cells,
+                                &call_mutation_label,
+                            );
+                            if arg.is_global_root && call_mutation_label > Label::Internal {
+                                bindings_changed |=
+                                    env.record_global_mutation(&call_mutation_label);
+                            }
+                        }
+                    }
+                }
+                let mut returned_origins = flow_value_all_cells(&callee);
+                if receiver_shape != FlowValueShape::Primitive {
+                    returned_origins.extend(flow_value_all_cells(&receiver));
+                }
+                for arg in &inputs {
+                    if arg.shape != FlowValueShape::Primitive {
+                        returned_origins.extend(flow_value_all_cells(arg));
+                    }
+                }
+                let result_opaque = callee.opaque_external || receiver.opaque_external;
                 // bd-l0d6z Node parity: emit("error", payload) with no
                 // listener throws the payload VALUE itself, labeled with the
                 // joined emit-argument labels (runtime
@@ -10779,11 +11417,13 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                     _ if receiver_shape == FlowValueShape::Primitive => FlowValueShape::Primitive,
                     _ => FlowValueShape::Unknown,
                 };
-                value_stack.push(fresh_shaped_flow_value(
-                    label.clone(),
-                    result_shape,
-                    &mut next_identity,
-                ));
+                let mut result =
+                    fresh_shaped_flow_value(label.clone(), result_shape, &mut next_identity);
+                if result_shape != FlowValueShape::Primitive {
+                    result.origin_cells = returned_origins;
+                    result.opaque_external = result_opaque;
+                }
+                value_stack.push(result);
                 label
             }
             Ir1Op::Return => {
@@ -10795,11 +11435,14 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                     pop_flow_value(&mut value_stack)?.label
                 }
             }
-            Ir1Op::ImportModule { .. } => {
+            Ir1Op::ImportModule { specifier, .. } => {
                 let label = Label::Internal;
                 invalidate_nonprimitive_flow_shapes(&mut value_stack);
                 invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
-                value_stack.push(fresh_flow_value(label.clone(), &mut next_identity));
+                let mut value = fresh_flow_value(label.clone(), &mut next_identity);
+                value.opaque_external = !(env.bounded_imports
+                    && specifier.as_str().is_some_and(is_bounded_import_specifier));
+                value_stack.push(value);
                 label
             }
             Ir1Op::ExportBinding { .. } => {
@@ -10834,7 +11477,10 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                 let label = Label::Internal.join(&value.label);
                 invalidate_nonprimitive_flow_shapes(&mut value_stack);
                 invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
-                value_stack.push(fresh_flow_value(label.clone(), &mut next_identity));
+                let mut result = fresh_flow_value(label.clone(), &mut next_identity);
+                result.origin_cells = flow_value_all_cells(&value);
+                result.opaque_external = value.opaque_external;
+                value_stack.push(result);
                 label
             }
             Ir1Op::Nop => {
@@ -10933,16 +11579,29 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                 }
                 let may_coerce = !matches!(operator, AssignmentOperator::Assign);
                 let rhs = pop_flow_value(&mut value_stack)?;
+                let dst_cell = env.resolve(*binding_id);
                 let label = if matches!(operator, AssignmentOperator::Assign) {
-                    rhs.label
+                    rhs.label.clone()
                 } else {
-                    binding_labels
-                        .get(binding_id)
-                        .cloned()
-                        .unwrap_or(Label::Internal)
-                        .join(&rhs.label)
+                    env.get_label(*binding_id).join(&rhs.label)
                 };
-                bindings_changed |= join_binding_label(binding_labels, *binding_id, &label);
+                bindings_changed |= env.join_label(*binding_id, &label);
+                if matches!(operator, AssignmentOperator::Assign) {
+                    if rhs.opaque_external {
+                        bindings_changed |= env.opaque_external_cells.insert(dst_cell);
+                    }
+                    if rhs.is_global_root {
+                        bindings_changed |= env.global_root_cells.insert(dst_cell);
+                    }
+                    if rhs.shape != FlowValueShape::Primitive {
+                        for &src_cell in &rhs.origin_cells {
+                            bindings_changed |= env.alias_graph.add_exact_alias(dst_cell, src_cell);
+                        }
+                        for &member_cell in &rhs.contained_cells {
+                            bindings_changed |= env.alias_graph.add_contains(dst_cell, member_cell);
+                        }
+                    }
+                }
                 binding_crypto_origins.insert(*binding_id, None);
                 binding_flow_shapes.insert(
                     *binding_id,
@@ -10956,7 +11615,16 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                     invalidate_nonprimitive_flow_shapes(&mut value_stack);
                     invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
                 }
-                value_stack.push(fresh_flow_value(label.clone(), &mut next_identity));
+                let mut result = fresh_flow_value(label.clone(), &mut next_identity);
+                if matches!(operator, AssignmentOperator::Assign)
+                    && rhs.shape != FlowValueShape::Primitive
+                {
+                    result.origin_cells = rhs.origin_cells;
+                    result.contained_cells = rhs.contained_cells;
+                    result.opaque_external = rhs.opaque_external;
+                    result.is_global_root = rhs.is_global_root;
+                }
+                value_stack.push(result);
                 label
             }
             Ir1Op::Label { id } => {
@@ -11007,6 +11675,11 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                     inputs.push(pop_flow_value(&mut value_stack)?);
                 }
                 let object = pop_flow_value(&mut value_stack)?;
+                let object_shape = object.shape;
+                let result_origins = flow_value_all_cells(&object);
+                let result_opaque = object.opaque_external;
+                let result_is_global_root = object.is_global_root
+                    || matches!(key, Ir1PropertyKey::Static(k) if matches!(k.as_str(), Some("__proto__" | "prototype")));
                 // bd-kx70h: a static read on an UNFORGEABLE engine-branded
                 // receiver is finite (the runtime owns the layout; guest
                 // Object.defineProperty cannot retrofit accessors onto
@@ -11171,7 +11844,12 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                     _ => FlowValueShape::Unknown,
                 };
                 inputs.push(object);
-                let label = join_flow_values(&inputs);
+                let mut label = join_flow_values(&inputs);
+                if object_shape != FlowValueShape::ConstantsObject
+                    && let Some(poison) = env.active_global_poison()
+                {
+                    label = label.join(poison);
+                }
                 // Finite Object.keys `.join` lookup and engine-owned array
                 // `length` / index / string-method lookups cannot alias-mutate
                 // other closed values; keep FreshAggregate bindings intact
@@ -11189,23 +11867,41 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                     invalidate_nonprimitive_flow_shapes(&mut value_stack);
                     invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
                 }
-                value_stack.push(fresh_shaped_flow_value(
-                    label.clone(),
-                    shape,
-                    &mut next_identity,
-                ));
+                let mut result = fresh_shaped_flow_value(label.clone(), shape, &mut next_identity);
+                if shape != FlowValueShape::Primitive {
+                    result.origin_cells = result_origins;
+                    result.opaque_external = result_opaque;
+                    result.is_global_root = result_is_global_root;
+                }
+                value_stack.push(result);
                 label
             }
             Ir1Op::SetProperty { key, .. } => {
                 let mut value = pop_flow_value(&mut value_stack)?;
                 let value_is_callable = value.shape == FlowValueShape::Callable;
+                let mut write_label = value.label.clone();
                 let mut inputs = vec![value.clone()];
                 if matches!(key, Ir1PropertyKey::Dynamic) {
-                    inputs.push(pop_flow_value(&mut value_stack)?);
+                    let key_val = pop_flow_value(&mut value_stack)?;
+                    write_label = write_label.join(&key_val.label);
+                    inputs.push(key_val);
                 }
                 let mut object = pop_flow_value(&mut value_stack)?;
                 if value_is_callable {
                     object.shape = FlowValueShape::CallableContainer;
+                }
+                bindings_changed |= env.record_mutation(
+                    &object.origin_cells,
+                    &object.contained_cells,
+                    &write_label,
+                );
+                if object.is_global_root {
+                    bindings_changed |= env.record_global_mutation(&write_label);
+                }
+                if value.shape != FlowValueShape::Primitive {
+                    let obj_cells = flow_value_all_cells(&object);
+                    let val_cells = flow_value_all_cells(&value);
+                    bindings_changed |= env.link_contains(&obj_cells, &val_cells);
                 }
                 inputs.push(object);
                 let label = join_flow_values(&inputs);
@@ -11220,14 +11916,30 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
             Ir1Op::DefineAccessor { key, .. } | Ir1Op::DefineMethod { key } => {
                 let function = pop_flow_value(&mut value_stack)?;
                 let function_is_summarized = function.shape == FlowValueShape::Callable;
+                let mut write_label = function.label.clone();
+                let function_cells = flow_value_all_cells(&function);
                 let mut inputs = vec![function];
                 if matches!(key, Ir1PropertyKey::Dynamic) {
-                    inputs.push(pop_flow_value(&mut value_stack)?);
+                    let key_val = pop_flow_value(&mut value_stack)?;
+                    write_label = write_label.join(&key_val.label);
+                    inputs.push(key_val);
                 }
                 let mut object = pop_flow_value(&mut value_stack)?;
                 if function_is_summarized {
                     object.shape = FlowValueShape::CallableContainer;
                 }
+                bindings_changed |= env.record_mutation(
+                    &object.origin_cells,
+                    &object.contained_cells,
+                    &write_label,
+                );
+                if object.is_global_root {
+                    bindings_changed |= env.record_global_mutation(&write_label);
+                }
+                let obj_cells = flow_value_all_cells(&object);
+                bindings_changed |= env.link_contains(&obj_cells, &function_cells);
+                let mut next_contained = object.contained_cells.clone();
+                next_contained.extend(function_cells);
                 inputs.push(object.clone());
                 let label = join_flow_values(&inputs);
                 invalidate_nonprimitive_flow_shapes(&mut value_stack);
@@ -11243,15 +11955,31 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                     // proof it held no longer covers its contents.
                     stream: None,
                     fs_operation: None,
+                    origin_cells: object.origin_cells,
+                    contained_cells: next_contained,
+                    opaque_external: object.opaque_external,
+                    is_global_root: object.is_global_root,
                 });
                 label
             }
             Ir1Op::DeleteProperty { key } => {
                 let mut inputs = Vec::with_capacity(2);
+                let mut write_label = Label::Public;
                 if matches!(key, Ir1PropertyKey::Dynamic) {
-                    inputs.push(pop_flow_value(&mut value_stack)?);
+                    let key_val = pop_flow_value(&mut value_stack)?;
+                    write_label = write_label.join(&key_val.label);
+                    inputs.push(key_val);
                 }
-                inputs.push(pop_flow_value(&mut value_stack)?);
+                let object = pop_flow_value(&mut value_stack)?;
+                bindings_changed |= env.record_mutation(
+                    &object.origin_cells,
+                    &object.contained_cells,
+                    &write_label,
+                );
+                if object.is_global_root {
+                    bindings_changed |= env.record_global_mutation(&write_label);
+                }
+                inputs.push(object);
                 let label = join_flow_values(&inputs);
                 invalidate_nonprimitive_flow_shapes(&mut value_stack);
                 invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
@@ -11268,11 +11996,13 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                 } else {
                     FlowValueShape::Unknown
                 };
-                value_stack.push(fresh_shaped_flow_value(
-                    label.clone(),
-                    shape,
-                    &mut next_identity,
-                ));
+                let mut result = fresh_shaped_flow_value(label.clone(), shape, &mut next_identity);
+                for input in &inputs {
+                    if input.shape != FlowValueShape::Primitive {
+                        result.contained_cells.extend(flow_value_all_cells(input));
+                    }
+                }
+                value_stack.push(result);
                 label
             }
             Ir1Op::NewObject { count } => {
@@ -11296,7 +12026,11 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                 // literal with a supported callback summary; the aggregated
                 // summary joins the function summaries.
                 let mut aggregated = StreamCallbackSummary::Supported(Label::Public);
+                let mut contained = BTreeSet::new();
                 for input in &inputs {
+                    if input.shape != FlowValueShape::Primitive {
+                        contained.extend(flow_value_all_cells(input));
+                    }
                     match &input.stream {
                         Some(StreamFlowInfo::CallbackCarrier(summary)) => {
                             aggregated = aggregated.join(summary);
@@ -11309,6 +12043,7 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                 }
                 let mut value = fresh_shaped_flow_value(label.clone(), shape, &mut next_identity);
                 value.stream = Some(StreamFlowInfo::CallbackCarrier(aggregated));
+                value.contained_cells = contained;
                 value_stack.push(value);
                 label
             }
@@ -11323,6 +12058,22 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                     op.inner(),
                     Ir1Op::ArrayPush | Ir1Op::SpreadIntoArray | Ir1Op::SpreadIntoObject
                 );
+                if preserve_identity {
+                    bindings_changed |=
+                        env.record_mutation(&lhs.origin_cells, &lhs.contained_cells, &rhs.label);
+                    if lhs.is_global_root {
+                        bindings_changed |= env.record_global_mutation(&rhs.label);
+                    }
+                    if rhs.shape != FlowValueShape::Primitive {
+                        let lhs_cells = flow_value_all_cells(&lhs);
+                        let rhs_cells = flow_value_all_cells(&rhs);
+                        bindings_changed |= env.link_contains(&lhs_cells, &rhs_cells);
+                    }
+                }
+                let mut next_contained = lhs.contained_cells.clone();
+                if rhs.shape != FlowValueShape::Primitive {
+                    next_contained.extend(flow_value_all_cells(&rhs));
+                }
                 invalidate_nonprimitive_flow_shapes(&mut value_stack);
                 invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
                 if preserve_identity {
@@ -11334,9 +12085,15 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                         process_operation: None,
                         stream: None,
                         fs_operation: None,
+                        origin_cells: lhs.origin_cells,
+                        contained_cells: next_contained,
+                        opaque_external: lhs.opaque_external || rhs.opaque_external,
+                        is_global_root: lhs.is_global_root,
                     });
                 } else {
-                    value_stack.push(fresh_flow_value(label.clone(), &mut next_identity));
+                    let mut result = fresh_flow_value(label.clone(), &mut next_identity);
+                    result.contained_cells = flow_value_all_cells(&lhs);
+                    value_stack.push(result);
                 }
                 label
             }
@@ -11351,31 +12108,43 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                 rest_param_index,
                 free_vars,
                 free_var_ids,
+                child_captured_locals,
                 body_ops,
                 ..
             } => {
-                let label = infer_function_capture_label(
-                    free_vars,
-                    free_var_ids,
-                    body_ops,
-                    binding_labels,
+                let (enclosing_view, captured_cells) =
+                    env.build_child_capture_view(free_vars, free_var_ids);
+                let label = summarize_function_body_with_params(
+                    FunctionBodySummaryInput {
+                        param_names,
+                        free_vars,
+                        free_var_ids,
+                        child_captured_locals,
+                        body_ops,
+                    },
+                    &enclosing_view,
                     host_io_exception_provenance,
                     summary_depth.saturating_add(1),
                 );
-                bindings_changed |= join_binding_label(binding_labels, *binding_id, &label);
+                let dst_cell = env.resolve(*binding_id);
+                bindings_changed |= env.join_label(*binding_id, &label);
+                for &cell in &captured_cells {
+                    bindings_changed |= env.alias_graph.add_contains(dst_cell, cell);
+                }
                 binding_flow_shapes.insert(*binding_id, FlowValueShape::Callable);
                 let mut value = fresh_shaped_flow_value(
                     label.clone(),
                     FlowValueShape::Callable,
                     &mut next_identity,
                 );
+                value.contained_cells = captured_cells;
                 value.stream = Some(stream_callback_carrier_for_function(
                     param_names,
                     *rest_param_index,
                     body_ops,
                     free_vars,
                     free_var_ids,
-                    binding_labels,
+                    &enclosing_view,
                     &binding_flow_shapes,
                 ));
                 value_stack.push(value);
@@ -11386,14 +12155,21 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                 rest_param_index,
                 free_vars,
                 free_var_ids,
+                child_captured_locals,
                 body_ops,
                 ..
             } => {
-                let label = infer_function_capture_label(
-                    free_vars,
-                    free_var_ids,
-                    body_ops,
-                    binding_labels,
+                let (enclosing_view, captured_cells) =
+                    env.build_child_capture_view(free_vars, free_var_ids);
+                let label = summarize_function_body_with_params(
+                    FunctionBodySummaryInput {
+                        param_names,
+                        free_vars,
+                        free_var_ids,
+                        child_captured_locals,
+                        body_ops,
+                    },
+                    &enclosing_view,
                     host_io_exception_provenance,
                     summary_depth.saturating_add(1),
                 );
@@ -11403,7 +12179,7 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                     body_ops,
                     free_vars,
                     free_var_ids,
-                    binding_labels,
+                    &enclosing_view,
                     &binding_flow_shapes,
                 );
                 let mut value = fresh_shaped_flow_value(
@@ -11411,25 +12187,26 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                     FlowValueShape::Callable,
                     &mut next_identity,
                 );
+                value.contained_cells = captured_cells;
                 value.stream = Some(carrier);
                 value_stack.push(value);
                 label
             }
             Ir1Op::ForInInit | Ir1Op::ForOfInit => {
                 let source = pop_flow_value(&mut value_stack)?;
-                let label = source.label;
+                let label = source.label.clone();
                 let shape = if source.shape.is_closed() {
                     FlowValueShape::ClosedResult
                 } else {
                     FlowValueShape::Unknown
                 };
+                let source_cells = flow_value_all_cells(&source);
                 invalidate_nonprimitive_flow_shapes(&mut value_stack);
                 invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
-                value_stack.push(fresh_shaped_flow_value(
-                    label.clone(),
-                    shape,
-                    &mut next_identity,
-                ));
+                let mut result = fresh_shaped_flow_value(label.clone(), shape, &mut next_identity);
+                result.contained_cells = source_cells;
+                result.opaque_external = source.opaque_external;
+                value_stack.push(result);
                 label
             }
             Ir1Op::ForInNext { done_label } | Ir1Op::ForOfNext { done_label } => {
@@ -11440,7 +12217,7 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                 iterator_cleanup_labels
                     .entry(*done_label)
                     .or_insert(iterator.identity);
-                let label = iterator.label;
+                let label = iterator.label.clone();
                 let shape = if matches!(op.inner(), Ir1Op::ForInNext { .. }) {
                     FlowValueShape::Primitive
                 } else if iterator.shape.is_closed() {
@@ -11449,16 +12226,18 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                     FlowValueShape::Unknown
                 };
                 let iterator_shape = iterator.shape;
+                let iterator_cells = flow_value_all_cells(&iterator);
                 invalidate_nonprimitive_flow_shapes(&mut value_stack);
                 if let Some(top) = value_stack.last_mut() {
                     top.shape = iterator_shape;
                 }
                 invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
-                value_stack.push(fresh_shaped_flow_value(
-                    label.clone(),
-                    shape,
-                    &mut next_identity,
-                ));
+                let mut result = fresh_shaped_flow_value(label.clone(), shape, &mut next_identity);
+                if shape != FlowValueShape::Primitive {
+                    result.origin_cells = iterator_cells;
+                    result.opaque_external = iterator.opaque_external;
+                }
+                value_stack.push(result);
                 label
             }
             Ir1Op::IteratorClose { .. } => {
@@ -11473,10 +12252,51 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                     .ok_or(LoweringPipelineError::ValueStackUnderflow)?;
                 let inputs = pop_flow_values(&mut value_stack, count)?;
                 let label = join_flow_values(&inputs);
-                let callee_shape = inputs
-                    .last()
-                    .map_or(FlowValueShape::Unknown, |callee| callee.shape);
+                let callee = inputs.last();
+                let callee_shape = callee.map_or(FlowValueShape::Unknown, |callee| callee.shape);
+                let callee_opaque = callee.is_some_and(|callee| callee.opaque_external);
                 let arguments = &inputs[..inputs.len().saturating_sub(1)];
+                let mut construct_mutation_label = if callee_opaque {
+                    env.program_label_ceiling.clone()
+                } else {
+                    label.clone()
+                };
+                if let Some(poison) = env.active_global_poison() {
+                    construct_mutation_label = construct_mutation_label.join(poison);
+                }
+                if let Some(callee) = callee {
+                    bindings_changed |= env.record_mutation(
+                        &callee.origin_cells,
+                        &callee.contained_cells,
+                        &construct_mutation_label,
+                    );
+                }
+                let mut result_contained = callee.map(flow_value_all_cells).unwrap_or_default();
+                let mut all_arg_cells = BTreeSet::new();
+                for arg in arguments {
+                    if arg.shape != FlowValueShape::Primitive {
+                        bindings_changed |= env.record_mutation(
+                            &arg.origin_cells,
+                            &arg.contained_cells,
+                            &construct_mutation_label,
+                        );
+                        if arg.is_global_root && construct_mutation_label > Label::Internal {
+                            bindings_changed |=
+                                env.record_global_mutation(&construct_mutation_label);
+                        }
+                        let cells = flow_value_all_cells(arg);
+                        result_contained.extend(cells.iter().copied());
+                        all_arg_cells.extend(cells);
+                    }
+                }
+                if arguments.len() >= 2 && all_arg_cells.len() >= 2 {
+                    for arg in arguments {
+                        if arg.shape != FlowValueShape::Primitive {
+                            let target_cells = flow_value_all_cells(arg);
+                            bindings_changed |= env.link_contains(&target_cells, &all_arg_cells);
+                        }
+                    }
+                }
                 operation_exception_is_operand_derived = match callee_shape {
                     // Callable-only native construction rejects with an
                     // engine-owned TypeError before invoking the builtin.
@@ -11495,11 +12315,11 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                 };
                 invalidate_nonprimitive_flow_shapes(&mut value_stack);
                 invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
-                value_stack.push(fresh_shaped_flow_value(
-                    label.clone(),
-                    result_shape,
-                    &mut next_identity,
-                ));
+                let mut result =
+                    fresh_shaped_flow_value(label.clone(), result_shape, &mut next_identity);
+                result.contained_cells = result_contained;
+                result.opaque_external = callee_opaque;
+                value_stack.push(result);
                 label
             }
             Ir1Op::ConstructSuper { arg_count } => {
@@ -11530,7 +12350,11 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                 let label = join_flow_values(&inputs);
                 invalidate_nonprimitive_flow_shapes(&mut value_stack);
                 invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
-                value_stack.push(fresh_flow_value(label.clone(), &mut next_identity));
+                value_stack.push(fresh_shaped_flow_value(
+                    label.clone(),
+                    FlowValueShape::Primitive,
+                    &mut next_identity,
+                ));
                 label
             }
             Ir1Op::HostCall {
@@ -11613,6 +12437,63 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                 } else {
                     FlowValueShape::Unknown
                 };
+                let is_opaque_loader = matches!(
+                    capability.as_str(),
+                    "module:require" | "module:import" | "module.import" | "module_load"
+                ) || (capability
+                    == crate::capability::DYNAMIC_IMPORT_CAPABILITY
+                    && !env.bounded_imports);
+                let any_input_opaque = inputs.iter().any(|value| value.opaque_external);
+                match hostcall_mutation_kind(capability) {
+                    HostcallMutationKind::ReadOnly => {}
+                    HostcallMutationKind::MutatesWithResult => {
+                        let write_label = operation_data_label.join(&result_label);
+                        for arg in &inputs {
+                            if arg.shape != FlowValueShape::Primitive {
+                                bindings_changed |= env.record_mutation(
+                                    &arg.origin_cells,
+                                    &arg.contained_cells,
+                                    &write_label,
+                                );
+                                if arg.is_global_root && write_label > Label::Internal {
+                                    bindings_changed |= env.record_global_mutation(&write_label);
+                                }
+                            }
+                        }
+                    }
+                    HostcallMutationKind::MutatesWithOperands => {
+                        let write_label = if is_opaque_loader || any_input_opaque {
+                            env.program_label_ceiling.clone()
+                        } else {
+                            operation_data_label.clone()
+                        };
+                        let mut all_arg_cells = BTreeSet::new();
+                        for arg in &inputs {
+                            if arg.shape != FlowValueShape::Primitive {
+                                bindings_changed |= env.record_mutation(
+                                    &arg.origin_cells,
+                                    &arg.contained_cells,
+                                    &write_label,
+                                );
+                                if arg.is_global_root && write_label > Label::Internal {
+                                    bindings_changed |= env.record_global_mutation(&write_label);
+                                }
+                                all_arg_cells.extend(flow_value_all_cells(arg));
+                            }
+                        }
+                        // Hostcalls like Object.assign / Reflect.set can copy
+                        // references from later arguments into an earlier target.
+                        if inputs.len() >= 2 && all_arg_cells.len() >= 2 {
+                            for arg in &inputs {
+                                if arg.shape != FlowValueShape::Primitive {
+                                    let target_cells = flow_value_all_cells(arg);
+                                    bindings_changed |=
+                                        env.link_contains(&target_cells, &all_arg_cells);
+                                }
+                            }
+                        }
+                    }
+                }
 
                 let constructor_kind = match capability.as_str() {
                     "builtin:CryptoCreateHash" => Some(CryptoFlowObjectKind::Hash),
@@ -11664,9 +12545,16 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                                     // `Secret` messages fail `Internal` clearance;
                                     // keep `Secret` on the returned handle and
                                     // on any thrown lifecycle error.
+                                    let receiver_label = inputs
+                                        .last()
+                                        .map(|value| value.label.clone())
+                                        .unwrap_or(Label::Public);
                                     let message_data_label =
                                         join_flow_values(&inputs[..inputs.len().saturating_sub(1)]);
-                                    result_label = prior.lifecycle_label.join(&message_data_label);
+                                    result_label = prior
+                                        .lifecycle_label
+                                        .join(&receiver_label)
+                                        .join(&message_data_label);
                                     operation_exception_label_override = Some(result_label.clone());
                                     operation_data_label = message_data_label;
                                     hmac_update_indexes.insert(op_index);
@@ -12077,6 +12965,70 @@ pub(super) fn simulate_ir2_flow_labels<O: FlowOp>(
                     fresh_crypto_flow_value(result_label, result_origin, &mut next_identity);
                 result.shape = result_shape;
                 result.stream = result_stream;
+                if result_shape != FlowValueShape::Primitive {
+                    if matches!(
+                        capability.as_str(),
+                        "builtin:Proxy"
+                            | "builtin:ProxyRevocable"
+                            | "builtin:RequireObjectCoercible"
+                            // Views and Buffers constructed over an existing
+                            // ArrayBuffer/view share backing bytes, so mutating
+                            // a view through one closure must taint the backing
+                            // cell (and vice versa) across sibling closures.
+                            | "builtin:BufferFrom"
+                            | "builtin:DataView"
+                            | "builtin:Uint8Array"
+                            | "builtin:Int8Array"
+                            | "builtin:Uint8ClampedArray"
+                            | "builtin:Int16Array"
+                            | "builtin:Uint16Array"
+                            | "builtin:Int32Array"
+                            | "builtin:Uint32Array"
+                            | "builtin:Float32Array"
+                            | "builtin:Float64Array"
+                            | "builtin:BigInt64Array"
+                            | "builtin:BigUint64Array"
+                    ) {
+                        for input in &inputs {
+                            if input.shape != FlowValueShape::Primitive {
+                                result
+                                    .origin_cells
+                                    .extend(input.origin_cells.iter().copied());
+                                result
+                                    .contained_cells
+                                    .extend(input.contained_cells.iter().copied());
+                            }
+                        }
+                    } else if hostcall_mutation_kind(capability) != HostcallMutationKind::ReadOnly
+                        || matches!(
+                            capability.as_str(),
+                            "builtin:ArrayFrom"
+                                | "builtin:ObjectCreate"
+                                | "builtin:ObjectGetPrototypeOf"
+                                | "builtin:ReflectGet"
+                                | "builtin:ReflectGetPrototypeOf"
+                                | "builtin:WeakRef"
+                                | "builtin:WeakRefDeref"
+                        )
+                    {
+                        for input in &inputs {
+                            if input.shape != FlowValueShape::Primitive {
+                                result.contained_cells.extend(flow_value_all_cells(input));
+                            }
+                        }
+                    }
+                    result.opaque_external = is_opaque_loader || any_input_opaque;
+                    result.is_global_root =
+                        matches!(
+                            capability.as_str(),
+                            "builtin:ObjectGetPrototypeOf" | "builtin:ReflectGetPrototypeOf"
+                        ) || (matches!(
+                            capability.as_str(),
+                            "builtin:Proxy"
+                                | "builtin:ProxyRevocable"
+                                | "builtin:RequireObjectCoercible"
+                        ) && inputs.iter().any(|value| value.is_global_root));
+                }
                 value_stack.push(result);
                 operation_data_label
             }
@@ -12391,89 +13343,481 @@ pub(super) fn hostcall_flow_label_ceiling(
     result_label.join(&exception_label)
 }
 
-pub(super) fn infer_ir2_flow_annotations(
-    ir2: &mut Ir2Module,
-    host_io_exception_provenance: HostIoExceptionProvenance,
-) -> Result<FlowInferenceMetrics, LoweringPipelineError> {
-    let flow_label_ceiling = ir2_flow_label_ceiling(&ir2.ops, host_io_exception_provenance);
-    infer_ir2_flow_annotations_bounded(
-        ir2,
-        host_io_exception_provenance,
-        &flow_label_ceiling,
-        BTreeMap::new(),
-    )
+pub(super) const MAX_FLOW_INFERENCE_PASSES: usize = 16;
+
+pub(super) fn ir2_ops_contain_nested_functions(ops: &[Ir2Op]) -> bool {
+    ops.iter().any(|op| {
+        matches!(
+            op.inner,
+            Ir1Op::DeclareFunction { .. } | Ir1Op::CreateFunction { .. }
+        )
+    })
 }
 
-/// Flow-annotate `ir2` with every annotation clamped to `flow_label_ceiling`,
-/// starting from `binding_labels` for bindings whose values enter from outside
-/// `ir2.ops` (see [`annotate_nested_body_ops`]).
-pub(super) fn infer_ir2_flow_annotations_bounded(
-    ir2: &mut Ir2Module,
+fn unique_param_binding_count(param_names: &[String]) -> u32 {
+    let mut seen = BTreeSet::<&str>::new();
+    for name in param_names {
+        seen.insert(name.as_str());
+    }
+    seen.len() as u32
+}
+
+/// Bindings directly referenced (or bridged for child captures) in `body_ops`
+/// that enter from outside `body_ops`: function parameters (`0..unique_params`),
+/// explicit `free_var_ids`, and any binding read without a local declaration
+/// (`InitializeBinding`, `StoreBinding`, or `DeclareFunction`). Does not descend
+/// into nested function `body_ops` because child `BindingId`s live in their own
+/// detached namespace (bd-cx8gb).
+pub(super) fn own_external_binding_reads(
+    body_ops: &[Ir1Op],
+    param_names: &[String],
+    free_var_ids: &[BindingId],
+    child_captured_locals: &[(String, BindingId)],
+) -> BTreeSet<BindingId> {
+    let mut reads = BTreeSet::new();
+    for op in body_ops {
+        match op {
+            Ir1Op::LoadBinding { binding_id }
+            | Ir1Op::AssignOp { binding_id, .. }
+            | Ir1Op::CreatePerIterationBinding { binding_id, .. } => {
+                reads.insert(*binding_id);
+            }
+            _ => {}
+        }
+    }
+    reads.extend(free_var_ids.iter().copied());
+    reads.extend(child_captured_locals.iter().map(|(_, id)| *id));
+    for op in body_ops {
+        match op {
+            Ir1Op::InitializeBinding { binding_id }
+            | Ir1Op::StoreBinding { binding_id }
+            | Ir1Op::DeclareFunction { binding_id, .. } => {
+                reads.remove(binding_id);
+            }
+            _ => {}
+        }
+    }
+    let unique_params = unique_param_binding_count(param_names);
+    for param_id in 0..unique_params {
+        reads.insert(param_id);
+    }
+    reads.extend(free_var_ids.iter().copied());
+    reads
+}
+
+type BodySliceKey = (usize, usize);
+
+struct NestedFunctionScope<'a> {
+    scope_index: usize,
+    key: BodySliceKey,
+    body_ops: &'a [Ir1Op],
+    param_names: &'a [String],
+    free_vars: &'a [String],
+    free_var_ids: &'a [BindingId],
+    child_captured_locals: &'a [(String, BindingId)],
+    capture_map: BTreeMap<BindingId, CanonicalCell>,
+    catch_region_events: CatchRegionEvents,
+}
+
+type ScopeSimulationResult = (Vec<Label>, BTreeSet<usize>, BTreeSet<usize>);
+
+/// Converged whole-program flow simulation across a module's top-level ops and
+/// every nested function body (bd-cx8gb). Captured bindings share canonical
+/// cells across scopes so stores and heap mutations performed inside any
+/// closure flow back to the enclosing scope and every sibling closure, while
+/// uncaptured parameters and unmapped externals remain seeded at
+/// `program_label_ceiling`.
+pub(super) struct WholeProgramFlowFixpoint {
+    root_result: ScopeSimulationResult,
+    nested_results: BTreeMap<BodySliceKey, ScopeSimulationResult>,
+}
+
+#[derive(Clone, Copy)]
+struct ParentScopeContext<'a, 'b> {
+    scope_index: usize,
+    capture_map: Option<&'b BTreeMap<BindingId, CanonicalCell>>,
+    free_vars: &'a [String],
+    free_var_ids: &'a [BindingId],
+    child_captured_locals: &'a [(String, BindingId)],
+}
+
+fn resolve_nested_capture_map(
+    parent: &ParentScopeContext<'_, '_>,
+    root_defined_bindings: &BTreeSet<BindingId>,
+    child_free_vars: &[String],
+    child_free_var_ids: &[BindingId],
+) -> BTreeMap<BindingId, CanonicalCell> {
+    let mut map = BTreeMap::new();
+    if child_free_vars.len() != child_free_var_ids.len() {
+        return map;
+    }
+    let mut seen_body_ids = BTreeSet::new();
+    let mut duplicate_body_ids = BTreeSet::new();
+    for (runtime_name, &body_id) in child_free_vars.iter().zip(child_free_var_ids) {
+        if !seen_body_ids.insert(body_id) {
+            duplicate_body_ids.insert(body_id);
+            continue;
+        }
+        if global_object_capture_name(runtime_name).is_some() || runtime_name == "arguments" {
+            continue;
+        }
+        let resolved = if parent.scope_index == 0 {
+            parse_capture_cell_name(runtime_name)
+                .or_else(|| parse_class_expression_self_capture_name(runtime_name))
+                .and_then(|(origin_id, _)| {
+                    root_defined_bindings
+                        .contains(&origin_id)
+                        .then_some((0usize, origin_id))
+                })
+        } else {
+            let resolve_parent = |bid: BindingId| -> CanonicalCell {
+                parent
+                    .capture_map
+                    .and_then(|m| m.get(&bid).copied())
+                    .unwrap_or((parent.scope_index, bid))
+            };
+            let mut local_match = None;
+            let mut local_ambiguous = false;
+            for (name, local_id) in parent.child_captured_locals {
+                if name == runtime_name {
+                    if local_match.is_some() {
+                        local_ambiguous = true;
+                        break;
+                    }
+                    local_match = Some(*local_id);
+                }
+            }
+            if local_ambiguous {
+                None
+            } else if let Some(local_id) = local_match {
+                Some(resolve_parent(local_id))
+            } else {
+                let mut fv_match = None;
+                let mut fv_ambiguous = false;
+                for (name, &fv_id) in parent.free_vars.iter().zip(parent.free_var_ids) {
+                    if name == runtime_name {
+                        if fv_match.is_some() {
+                            fv_ambiguous = true;
+                            break;
+                        }
+                        fv_match = Some(fv_id);
+                    }
+                }
+                if fv_ambiguous {
+                    None
+                } else {
+                    fv_match.map(resolve_parent)
+                }
+            }
+        };
+        if let Some(cell) = resolved {
+            map.insert(body_id, cell);
+        }
+    }
+    for dup in duplicate_body_ids {
+        map.remove(&dup);
+    }
+    map
+}
+
+fn collect_nested_function_scopes<'a, O: FlowOp>(
+    ops: &'a [O],
+    parent: &ParentScopeContext<'a, '_>,
+    root_defined_bindings: &BTreeSet<BindingId>,
+    scopes: &mut Vec<NestedFunctionScope<'a>>,
+) -> Result<(), LoweringPipelineError> {
+    for op in ops {
+        let (body_ops, param_names, free_vars, free_var_ids, child_captured_locals) =
+            match op.inner() {
+                Ir1Op::DeclareFunction {
+                    body_ops,
+                    param_names,
+                    free_vars,
+                    free_var_ids,
+                    child_captured_locals,
+                    ..
+                }
+                | Ir1Op::CreateFunction {
+                    body_ops,
+                    param_names,
+                    free_vars,
+                    free_var_ids,
+                    child_captured_locals,
+                    ..
+                } => (
+                    body_ops.as_slice(),
+                    param_names.as_slice(),
+                    free_vars.as_slice(),
+                    free_var_ids.as_slice(),
+                    child_captured_locals.as_slice(),
+                ),
+                _ => continue,
+            };
+        if body_ops.is_empty() {
+            continue;
+        }
+        let scope_index = scopes.len() + 1;
+        let capture_map =
+            resolve_nested_capture_map(parent, root_defined_bindings, free_vars, free_var_ids);
+        let catch_region_events = ir2_catch_region_events(body_ops)?;
+        let key = (body_ops.as_ptr() as usize, body_ops.len());
+        let child_capture_map_snapshot = capture_map.clone();
+        scopes.push(NestedFunctionScope {
+            scope_index,
+            key,
+            body_ops,
+            param_names,
+            free_vars,
+            free_var_ids,
+            child_captured_locals,
+            capture_map,
+            catch_region_events,
+        });
+        let child_parent = ParentScopeContext {
+            scope_index,
+            capture_map: Some(&child_capture_map_snapshot),
+            free_vars,
+            free_var_ids,
+            child_captured_locals,
+        };
+        collect_nested_function_scopes(body_ops, &child_parent, root_defined_bindings, scopes)?;
+    }
+    Ok(())
+}
+
+pub(super) fn compute_whole_program_flow_fixpoint(
+    ops: &[Ir2Op],
     host_io_exception_provenance: HostIoExceptionProvenance,
-    flow_label_ceiling: &Label,
-    mut binding_labels: BTreeMap<BindingId, Label>,
-) -> Result<FlowInferenceMetrics, LoweringPipelineError> {
-    const MAX_FLOW_INFERENCE_PASSES: usize = 16;
-    let catch_region_events = ir2_catch_region_events(&ir2.ops)?;
+    program_label_ceiling: &Label,
+) -> Result<WholeProgramFlowFixpoint, LoweringPipelineError> {
+    let bounded_imports = ops_assume_bounded_imports(ops);
+    let root_catch_events = ir2_catch_region_events(ops)?;
+    let root_defined_bindings = ops
+        .iter()
+        .filter_map(|op| match &op.inner {
+            Ir1Op::InitializeBinding { binding_id }
+            | Ir1Op::StoreBinding { binding_id }
+            | Ir1Op::AssignOp { binding_id, .. }
+            | Ir1Op::DeclareFunction { binding_id, .. }
+            | Ir1Op::CreatePerIterationBinding { binding_id, .. } => Some(*binding_id),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let mut scopes = Vec::<NestedFunctionScope<'_>>::new();
+    let root_parent = ParentScopeContext {
+        scope_index: 0,
+        capture_map: None,
+        free_vars: &[],
+        free_var_ids: &[],
+        child_captured_locals: &[],
+    };
+    collect_nested_function_scopes(ops, &root_parent, &root_defined_bindings, &mut scopes)?;
+
+    let mut cell_labels = BTreeMap::<CanonicalCell, Label>::new();
+    for scope in &scopes {
+        for binding_id in own_external_binding_reads(
+            scope.body_ops,
+            scope.param_names,
+            scope.free_var_ids,
+            scope.child_captured_locals,
+        ) {
+            if !scope.capture_map.contains_key(&binding_id) {
+                cell_labels.insert(
+                    (scope.scope_index, binding_id),
+                    program_label_ceiling.clone(),
+                );
+            }
+        }
+    }
+
+    let mut alias_graph = CellAliasGraph::default();
+    let mut opaque_external_cells = BTreeSet::<CanonicalCell>::new();
+    let mut global_root_cells = ops
+        .iter()
+        .filter_map(|op| match &op.inner {
+            Ir1Op::LoadBinding { binding_id } if !root_defined_bindings.contains(binding_id) => {
+                Some((0usize, *binding_id))
+            }
+            _ => None,
+        })
+        .collect::<BTreeSet<CanonicalCell>>();
+    for scope in &scopes {
+        for (runtime_name, &body_id) in scope.free_vars.iter().zip(scope.free_var_ids) {
+            if global_object_capture_name(runtime_name).is_some() {
+                global_root_cells.insert((scope.scope_index, body_id));
+            }
+        }
+    }
+    let mut global_mutation_label = Label::Public;
     let memo_scope = FunctionSummaryMemoScope::enter(host_io_exception_provenance);
-    // A reverse binding-dependency chain can otherwise force one complete IR2
-    // rescan per binding, making inference quadratic in attacker-controlled
-    // source size. The strict pass budget bounds work to O(n) and fails closed
-    // when exact propagation would require a dedicated dependency worklist.
-    // The pass that changes no binding label read the fixed point throughout,
-    // so its labels are the converged ones: a further pass recomputed exactly
-    // them (debug builds still check that).
-    let mut fixed_point = None;
+    let mut fixed_point: Option<(
+        ScopeSimulationResult,
+        Vec<(BodySliceKey, ScopeSimulationResult)>,
+    )> = None;
+
     for _ in 0..MAX_FLOW_INFERENCE_PASSES {
-        let (labels, changed, catch_entry_store_indexes, hmac_update_indexes) =
-            simulate_ir2_flow_labels(
-                &ir2.ops,
-                &mut binding_labels,
-                &catch_region_events,
+        let mut any_changed = false;
+        let root_result = {
+            let mut env = FlowSimEnv {
+                scope_index: 0,
+                capture_map: None,
+                propagate_heap_mutations: true,
+                self_free_vars: &[],
+                self_free_var_ids: &[],
+                child_captured_locals: &[],
+                cell_labels: &mut cell_labels,
+                alias_graph: &mut alias_graph,
+                opaque_external_cells: &mut opaque_external_cells,
+                global_root_cells: &mut global_root_cells,
+                global_mutation_label: &mut global_mutation_label,
+                bounded_imports,
+                program_label_ceiling,
+                param_body_ids: None,
+                param_mutation_label: None,
+            };
+            let (labels, changed, catch_stores, hmac_updates) = simulate_ir2_flow_labels_inner(
+                ops,
+                &mut env,
+                &root_catch_events,
                 host_io_exception_provenance,
                 0,
             )?;
-        if !changed {
-            fixed_point = Some((labels, catch_entry_store_indexes, hmac_update_indexes));
+            any_changed |= changed;
+            (labels, catch_stores, hmac_updates)
+        };
+        let mut nested_pass_results = Vec::with_capacity(scopes.len());
+        for scope in &scopes {
+            let mut env = FlowSimEnv {
+                scope_index: scope.scope_index,
+                capture_map: Some(&scope.capture_map),
+                propagate_heap_mutations: true,
+                self_free_vars: scope.free_vars,
+                self_free_var_ids: scope.free_var_ids,
+                child_captured_locals: scope.child_captured_locals,
+                cell_labels: &mut cell_labels,
+                alias_graph: &mut alias_graph,
+                opaque_external_cells: &mut opaque_external_cells,
+                global_root_cells: &mut global_root_cells,
+                global_mutation_label: &mut global_mutation_label,
+                bounded_imports,
+                program_label_ceiling,
+                param_body_ids: None,
+                param_mutation_label: None,
+            };
+            let (labels, changed, catch_stores, hmac_updates) = simulate_ir2_flow_labels_inner(
+                scope.body_ops,
+                &mut env,
+                &scope.catch_region_events,
+                host_io_exception_provenance,
+                0,
+            )?;
+            any_changed |= changed;
+            nested_pass_results.push((scope.key, (labels, catch_stores, hmac_updates)));
+        }
+        if !any_changed {
+            fixed_point = Some((root_result, nested_pass_results));
             break;
         }
     }
-    let Some((inferred_labels, catch_entry_store_indexes, hmac_update_indexes)) = fixed_point
-    else {
+
+    let Some((root_result, nested_pass_results)) = fixed_point else {
         return Err(LoweringPipelineError::InvariantViolation {
             detail: "IR2 flow-label inference exceeded its pass budget",
         });
     };
+
     #[cfg(debug_assertions)]
     {
-        let again = simulate_ir2_flow_labels(
-            &ir2.ops,
-            &mut binding_labels,
-            &catch_region_events,
-            host_io_exception_provenance,
-            0,
-        )?;
+        let mut again_changed = false;
+        let again_root = {
+            let mut env = FlowSimEnv {
+                scope_index: 0,
+                capture_map: None,
+                propagate_heap_mutations: true,
+                self_free_vars: &[],
+                self_free_var_ids: &[],
+                child_captured_locals: &[],
+                cell_labels: &mut cell_labels,
+                alias_graph: &mut alias_graph,
+                opaque_external_cells: &mut opaque_external_cells,
+                global_root_cells: &mut global_root_cells,
+                global_mutation_label: &mut global_mutation_label,
+                bounded_imports,
+                program_label_ceiling,
+                param_body_ids: None,
+                param_mutation_label: None,
+            };
+            let (labels, changed, catch_stores, hmac_updates) = simulate_ir2_flow_labels_inner(
+                ops,
+                &mut env,
+                &root_catch_events,
+                host_io_exception_provenance,
+                0,
+            )?;
+            again_changed |= changed;
+            (labels, catch_stores, hmac_updates)
+        };
         debug_assert!(
-            !again.1
-                && again.0 == inferred_labels
-                && again.2 == catch_entry_store_indexes
-                && again.3 == hmac_update_indexes,
-            "IR2 flow-label binding fixed point changed after convergence"
+            !again_changed && again_root == root_result,
+            "whole-program IR2 flow-label root fixed point changed after convergence"
         );
+        for (scope, (_, expected)) in scopes.iter().zip(nested_pass_results.iter()) {
+            let mut env = FlowSimEnv {
+                scope_index: scope.scope_index,
+                capture_map: Some(&scope.capture_map),
+                propagate_heap_mutations: true,
+                self_free_vars: scope.free_vars,
+                self_free_var_ids: scope.free_var_ids,
+                child_captured_locals: scope.child_captured_locals,
+                cell_labels: &mut cell_labels,
+                alias_graph: &mut alias_graph,
+                opaque_external_cells: &mut opaque_external_cells,
+                global_root_cells: &mut global_root_cells,
+                global_mutation_label: &mut global_mutation_label,
+                bounded_imports,
+                program_label_ceiling,
+                param_body_ids: None,
+                param_mutation_label: None,
+            };
+            let (labels, changed, catch_stores, hmac_updates) = simulate_ir2_flow_labels_inner(
+                scope.body_ops,
+                &mut env,
+                &scope.catch_region_events,
+                host_io_exception_provenance,
+                0,
+            )?;
+            debug_assert!(
+                !changed && (labels, catch_stores, hmac_updates) == *expected,
+                "whole-program IR2 flow-label nested fixed point changed after convergence"
+            );
+        }
     }
-    drop(memo_scope);
 
+    drop(memo_scope);
+    let nested_results = nested_pass_results.into_iter().collect();
+    Ok(WholeProgramFlowFixpoint {
+        root_result,
+        nested_results,
+    })
+}
+
+fn apply_ir2_flow_annotations(
+    ops: &mut [Ir2Op],
+    catch_region_events: &CatchRegionEvents,
+    flow_label_ceiling: &Label,
+    inferred_labels: Vec<Label>,
+    catch_entry_store_indexes: &BTreeSet<usize>,
+    hmac_update_indexes: &BTreeSet<usize>,
+) -> Result<FlowInferenceMetrics, LoweringPipelineError> {
     let mut metrics = FlowInferenceMetrics {
         total_flow_ops: 0,
         static_proven_ops: 0,
         runtime_check_ops: 0,
     };
-    let (catch_region_starts, catch_region_ends, _) = &catch_region_events;
+    let (catch_region_starts, catch_region_ends, _) = catch_region_events;
     let mut active_catch_regions = Vec::<u32>::new();
 
-    for (op_index, (op, simulated_data_label)) in
-        ir2.ops.iter_mut().zip(inferred_labels).enumerate()
-    {
+    for (op_index, (op, simulated_data_label)) in ops.iter_mut().zip(inferred_labels).enumerate() {
         // No operation can hold information above what the program is able
         // to introduce (see `ir2_flow_label_ceiling`); fail-high defaults stop
         // at that bound instead of at `TopSecret`.
@@ -12548,6 +13892,148 @@ pub(super) fn infer_ir2_flow_annotations_bounded(
     }
 
     Ok(metrics)
+}
+
+pub(super) fn infer_ir2_flow_annotations(
+    ir2: &mut Ir2Module,
+    host_io_exception_provenance: HostIoExceptionProvenance,
+) -> Result<FlowInferenceMetrics, LoweringPipelineError> {
+    let flow_label_ceiling = ir2_flow_label_ceiling(&ir2.ops, host_io_exception_provenance);
+    if ir2_ops_contain_nested_functions(&ir2.ops) {
+        let catch_region_events = ir2_catch_region_events(&ir2.ops)?;
+        let fixpoint = compute_whole_program_flow_fixpoint(
+            &ir2.ops,
+            host_io_exception_provenance,
+            &flow_label_ceiling,
+        )?;
+        let (inferred_labels, catch_entry_store_indexes, hmac_update_indexes) =
+            fixpoint.root_result;
+        return apply_ir2_flow_annotations(
+            &mut ir2.ops,
+            &catch_region_events,
+            &flow_label_ceiling,
+            inferred_labels,
+            &catch_entry_store_indexes,
+            &hmac_update_indexes,
+        );
+    }
+    infer_ir2_flow_annotations_bounded(
+        ir2,
+        host_io_exception_provenance,
+        &flow_label_ceiling,
+        BTreeMap::new(),
+    )
+}
+
+/// Flow-annotate `ir2` with every annotation clamped to `flow_label_ceiling`,
+/// starting from `binding_labels` for bindings whose values enter from outside
+/// `ir2.ops` (see [`annotate_nested_body_ops`]).
+pub(super) fn infer_ir2_flow_annotations_bounded(
+    ir2: &mut Ir2Module,
+    host_io_exception_provenance: HostIoExceptionProvenance,
+    flow_label_ceiling: &Label,
+    binding_labels: BTreeMap<BindingId, Label>,
+) -> Result<FlowInferenceMetrics, LoweringPipelineError> {
+    let bounded_imports = ops_assume_bounded_imports(&ir2.ops);
+    let catch_region_events = ir2_catch_region_events(&ir2.ops)?;
+    let memo_scope = FunctionSummaryMemoScope::enter(host_io_exception_provenance);
+    let mut cell_labels = binding_labels
+        .into_iter()
+        .map(|(bid, label)| ((0usize, bid), label))
+        .collect::<BTreeMap<_, _>>();
+    let mut alias_graph = CellAliasGraph::default();
+    let mut opaque_external_cells = BTreeSet::new();
+    let mut global_root_cells = BTreeSet::new();
+    let mut global_mutation_label = Label::Public;
+    // A reverse binding-dependency chain can otherwise force one complete IR2
+    // rescan per binding, making inference quadratic in attacker-controlled
+    // source size. The strict pass budget bounds work to O(n) and fails closed
+    // when exact propagation would require a dedicated dependency worklist.
+    // The pass that changes no binding label read the fixed point throughout,
+    // so its labels are the converged ones: a further pass recomputed exactly
+    // them (debug builds still check that).
+    let mut fixed_point = None;
+    for _ in 0..MAX_FLOW_INFERENCE_PASSES {
+        let mut env = FlowSimEnv {
+            scope_index: 0,
+            capture_map: None,
+            propagate_heap_mutations: false,
+            self_free_vars: &[],
+            self_free_var_ids: &[],
+            child_captured_locals: &[],
+            cell_labels: &mut cell_labels,
+            alias_graph: &mut alias_graph,
+            opaque_external_cells: &mut opaque_external_cells,
+            global_root_cells: &mut global_root_cells,
+            global_mutation_label: &mut global_mutation_label,
+            bounded_imports,
+            program_label_ceiling: flow_label_ceiling,
+            param_body_ids: None,
+            param_mutation_label: None,
+        };
+        let (labels, changed, catch_entry_store_indexes, hmac_update_indexes) =
+            simulate_ir2_flow_labels_inner(
+                &ir2.ops,
+                &mut env,
+                &catch_region_events,
+                host_io_exception_provenance,
+                0,
+            )?;
+        if !changed {
+            fixed_point = Some((labels, catch_entry_store_indexes, hmac_update_indexes));
+            break;
+        }
+    }
+    let Some((inferred_labels, catch_entry_store_indexes, hmac_update_indexes)) = fixed_point
+    else {
+        return Err(LoweringPipelineError::InvariantViolation {
+            detail: "IR2 flow-label inference exceeded its pass budget",
+        });
+    };
+    #[cfg(debug_assertions)]
+    {
+        let mut env = FlowSimEnv {
+            scope_index: 0,
+            capture_map: None,
+            propagate_heap_mutations: false,
+            self_free_vars: &[],
+            self_free_var_ids: &[],
+            child_captured_locals: &[],
+            cell_labels: &mut cell_labels,
+            alias_graph: &mut alias_graph,
+            opaque_external_cells: &mut opaque_external_cells,
+            global_root_cells: &mut global_root_cells,
+            global_mutation_label: &mut global_mutation_label,
+            bounded_imports,
+            program_label_ceiling: flow_label_ceiling,
+            param_body_ids: None,
+            param_mutation_label: None,
+        };
+        let again = simulate_ir2_flow_labels_inner(
+            &ir2.ops,
+            &mut env,
+            &catch_region_events,
+            host_io_exception_provenance,
+            0,
+        )?;
+        debug_assert!(
+            !again.1
+                && again.0 == inferred_labels
+                && again.2 == catch_entry_store_indexes
+                && again.3 == hmac_update_indexes,
+            "IR2 flow-label binding fixed point changed after convergence"
+        );
+    }
+    drop(memo_scope);
+
+    apply_ir2_flow_annotations(
+        &mut ir2.ops,
+        &catch_region_events,
+        flow_label_ceiling,
+        inferred_labels,
+        &catch_entry_store_indexes,
+        &hmac_update_indexes,
+    )
 }
 
 pub(super) fn infer_data_label_for_op(
@@ -12842,25 +14328,106 @@ pub(super) fn nested_function_body_ops(op: &Ir1Op) -> Option<&[Ir1Op]> {
     }
 }
 
+pub(super) fn annotate_nested_body_ops_from_fixpoint(
+    body_ops: &[Ir1Op],
+    host_io_exception_provenance: HostIoExceptionProvenance,
+    program_label_ceiling: &Label,
+    fixpoint: Option<&WholeProgramFlowFixpoint>,
+) -> Result<Vec<Ir2Op>, LoweringPipelineError> {
+    if body_ops.is_empty() {
+        return Ok(Vec::new());
+    }
+    let key = (body_ops.as_ptr() as usize, body_ops.len());
+    if let Some((inferred_labels, catch_entry_store_indexes, hmac_update_indexes)) =
+        fixpoint.and_then(|fp| fp.nested_results.get(&key))
+    {
+        let mut ir2_ops = Vec::with_capacity(body_ops.len());
+        for op in body_ops {
+            let (effect, required_capability, flow) = classify_ir1_op(op);
+            ir2_ops.push(Ir2Op {
+                inner: op.clone(),
+                effect,
+                required_capability,
+                flow,
+                span: None,
+            });
+        }
+        let catch_region_events = ir2_catch_region_events(&ir2_ops)?;
+        apply_ir2_flow_annotations(
+            &mut ir2_ops,
+            &catch_region_events,
+            program_label_ceiling,
+            inferred_labels.clone(),
+            catch_entry_store_indexes,
+            hmac_update_indexes,
+        )?;
+        return Ok(ir2_ops);
+    }
+    annotate_nested_body_ops(
+        body_ops,
+        host_io_exception_provenance,
+        program_label_ceiling,
+    )
+}
+
+fn collect_annotated_nested_from_ir1(
+    ops: &[Ir1Op],
+    host_io_exception_provenance: HostIoExceptionProvenance,
+    program_label_ceiling: &Label,
+    fixpoint: &WholeProgramFlowFixpoint,
+    out: &mut Vec<Ir2Op>,
+) -> Result<(), LoweringPipelineError> {
+    for op in ops {
+        let Some(body_ops) = nested_function_body_ops(op) else {
+            continue;
+        };
+        let annotated = annotate_nested_body_ops_from_fixpoint(
+            body_ops,
+            host_io_exception_provenance,
+            program_label_ceiling,
+            Some(fixpoint),
+        )?;
+        collect_annotated_nested_from_ir1(
+            body_ops,
+            host_io_exception_provenance,
+            program_label_ceiling,
+            fixpoint,
+            out,
+        )?;
+        out.extend(annotated);
+    }
+    Ok(())
+}
+
 pub(super) fn collect_annotated_nested_function_bodies(
     ops: &[Ir2Op],
     host_io_exception_provenance: HostIoExceptionProvenance,
     program_label_ceiling: &Label,
     out: &mut Vec<Ir2Op>,
 ) -> Result<(), LoweringPipelineError> {
+    if !ir2_ops_contain_nested_functions(ops) {
+        return Ok(());
+    }
+    let fixpoint = compute_whole_program_flow_fixpoint(
+        ops,
+        host_io_exception_provenance,
+        program_label_ceiling,
+    )?;
     for op in ops {
         let Some(body_ops) = nested_function_body_ops(&op.inner) else {
             continue;
         };
-        let annotated = annotate_nested_body_ops(
+        let annotated = annotate_nested_body_ops_from_fixpoint(
             body_ops,
             host_io_exception_provenance,
             program_label_ceiling,
+            Some(&fixpoint),
         )?;
-        collect_annotated_nested_function_bodies(
-            &annotated,
+        collect_annotated_nested_from_ir1(
+            body_ops,
             host_io_exception_provenance,
             program_label_ceiling,
+            &fixpoint,
             out,
         )?;
         out.extend(annotated);

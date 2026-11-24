@@ -146,6 +146,10 @@ fn bd_qsiov_exec_file_request_label_excludes_only_callable_callbacks() {
                 process_operation: None,
                 stream: None,
                 fs_operation: None,
+                origin_cells: BTreeSet::new(),
+                contained_cells: BTreeSet::new(),
+                opaque_external: false,
+                is_global_root: false,
             })
             .collect::<Vec<_>>();
         inputs.push(FlowValue {
@@ -156,6 +160,10 @@ fn bd_qsiov_exec_file_request_label_excludes_only_callable_callbacks() {
             process_operation: Some(ChildProcessOperation::ExecFile),
             stream: None,
             fs_operation: None,
+            origin_cells: BTreeSet::new(),
+            contained_cells: BTreeSet::new(),
+            opaque_external: false,
+            is_global_root: false,
         });
         inputs
     };

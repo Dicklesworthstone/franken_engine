@@ -9,15 +9,74 @@
 //!
 //! Expected outputs below are Node v22.2.0's for the same source.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use frankenengine_engine::HybridRouter;
 use frankenengine_engine::ast::ParseGoal;
+use frankenengine_engine::execution_orchestrator::{
+    ExecutionOrchestrator, ExtensionPackage, LabFixtureExecutionOrchestratorExt as _,
+    OrchestratorConfig,
+};
 use frankenengine_engine::ifc_artifacts::Label;
 use frankenengine_engine::ir_contract::{Ir0Module, Ir3Instruction};
 use frankenengine_engine::lowering_pipeline::{
     LoweringContext, LoweringPipelineError, lower_ir0_to_ir3,
 };
 use frankenengine_engine::parser::{CanonicalEs2020Parser, Es2020Parser};
-use frankenengine_extension_host::host_io::HostIoExceptionProvenance;
+use frankenengine_extension_host::host_io::{
+    HostIoCapability, HostIoExceptionProvenance, HostIoOutcome, HostIoProvider, HostIoRequest,
+    HostIoResponse, InMemoryHostIoTranscript,
+};
+
+#[derive(Debug)]
+struct DeterministicRandomHostIo;
+
+impl HostIoProvider for DeterministicRandomHostIo {
+    fn name(&self) -> &str {
+        "deterministic-random-host-io"
+    }
+
+    fn perform(&self, request: &HostIoRequest, granted: &[HostIoCapability]) -> HostIoOutcome {
+        assert_eq!(granted, &[HostIoCapability::RandomRead]);
+        match request {
+            HostIoRequest::RandomRead { byte_len } => Ok(HostIoResponse::RandomRead {
+                bytes: vec![0x42; usize::try_from(*byte_len).expect("byte_len fits usize")],
+            }),
+            other => panic!("unexpected host I/O request in IFC test: {other:?}"),
+        }
+    }
+}
+
+fn eval_console_with_random(name: &str, source: &str) -> String {
+    let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
+    orchestrator.set_host_io(
+        Arc::new(DeterministicRandomHostIo),
+        Some(Arc::new(InMemoryHostIoTranscript::recording())),
+    );
+    let package = ExtensionPackage {
+        extension_id: format!("bd-cx8gb-{name}"),
+        source: source.to_string(),
+        source_file: None,
+        module_root: None,
+        capabilities: vec![
+            "builtin".to_string(),
+            "timer".to_string(),
+            "random_read".to_string(),
+        ],
+        version: "1.0.0".to_string(),
+        metadata: BTreeMap::new(),
+    };
+    let result = orchestrator
+        .execute(&package)
+        .unwrap_or_else(|error| panic!("{name}: orchestrated eval failed for {source:?}: {error}"));
+    result
+        .console_output
+        .iter()
+        .map(|entry| entry.message.clone())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
 fn lower(name: &str, source: &str) -> Result<(), LoweringPipelineError> {
     lower_with_goal(name, source, ParseGoal::Script)
@@ -169,47 +228,315 @@ fn secret_still_cannot_reach_console_through_unsummarized_calls_bd_9vouw_1() {
 
 #[test]
 fn secret_entering_a_nested_body_cannot_reach_its_sinks_bd_9vouw_1() {
-    // Function bodies are flow-checked in isolation. A value that enters a
-    // body as an argument or captured binding starts at the whole-program
-    // bound, so a secret-holding program cannot print it from inside a callee.
-    // The first three shapes leaked before bd-9vouw.1 too (unknown bindings
-    // defaulted to Internal); the method/builtin shapes leaked only after the
-    // first ceiling fix (b32c1e573) clamped nested bodies to their own ops.
-    for (name, program) in [
+    // Parameters still start at the whole-program bound; captured outer
+    // bindings are seeded from the converged whole-program fixpoint (bd-cx8gb),
+    // so direct captures of a `Secret` carry their exact `Secret` label while
+    // parameters and unsummarized method/closure results remain `TopSecret`.
+    // Every shape must remain strictly refused before reaching the console.
+    for (name, program, expected_source) in [
         (
             "captured_secret_in_declared_function",
             "const t = secret; function g(){ console.log(t) } g();",
+            Label::Secret,
         ),
         (
             "captured_secret_through_local_copy",
             "const t = secret; const g = () => { const u = t; console.log(u) }; g();",
+            Label::Secret,
         ),
         (
             "secret_parameter",
             "function g(t){ console.log(t) } g(secret);",
+            Label::TopSecret,
         ),
         (
             "method_on_captured_secret",
             "const t = secret; function g(){ console.log(t.toUpperCase()) } g();",
+            Label::TopSecret,
         ),
         (
             "builtin_over_captured_secret",
             "const t = secret; function g(){ console.log(String(t)) } g();",
+            Label::Secret,
         ),
         (
             "method_on_secret_parameter",
             "function g(x){ console.log(x.slice(0)) } g(secret);",
+            Label::TopSecret,
         ),
         (
             "secret_returned_by_inner_closure",
             "function g(x){ const h = () => x; console.log(h()) } g(secret);",
+            Label::TopSecret,
         ),
         (
             "captured_secret_read_before_local_reassignment",
             "let t = secret; function g(){ console.log(t); t = 'x' } g();",
+            Label::Secret,
         ),
     ] {
-        assert_secret_denied(name, program, Label::TopSecret);
+        assert_secret_denied(name, program, expected_source);
+    }
+}
+
+#[test]
+fn benign_nested_captures_in_high_ceiling_programs_lower_and_run_bd_cx8gb() {
+    // A sensitive source elsewhere in the module raises the whole-program
+    // ceiling to TopSecret, but captured bindings that never receive sensitive
+    // data (via outer stores or sibling-closure mutations) keep their sound
+    // outer label inside nested callbacks.
+    let benign_with_secret_nearby = [
+        (
+            "captured_array_pushed_and_logged_with_secret_in_module",
+            format!(
+                "{SECRET}const events = []; \
+                 const onClose = () => {{ events.push('close'); }}; \
+                 const report = () => {{ console.log(events[0], events.length); }}; \
+                 onClose(); report();"
+            ),
+            "close 1",
+        ),
+        (
+            "multi_level_benign_capture_with_secret_in_module",
+            format!(
+                "{SECRET}const tag = 'ready'; \
+                 const outer = () => () => {{ console.log(tag); }}; \
+                 outer()();"
+            ),
+            "ready",
+        ),
+        (
+            "sibling_let_reassignment_benign_only",
+            format!(
+                "{SECRET}let state = 'init'; \
+                 const step = () => {{ state = 'done'; }}; \
+                 const report = () => {{ console.log(state); }}; \
+                 step(); report();"
+            ),
+            "done",
+        ),
+        (
+            "nested_body_local_const_let_var_stay_benign",
+            format!(
+                "{SECRET}const events = []; \
+                 const onClose = () => {{ const tag = 'close'; let n = 1; var entry = tag + ':' + n; events.push(entry); }}; \
+                 const report = () => {{ const out = events[0]; console.log(out); }}; \
+                 onClose(); report();"
+            ),
+            "close:1",
+        ),
+    ];
+    for (name, source, expected) in &benign_with_secret_nearby {
+        if let Err(error) = lower(name, source) {
+            panic!("{name}: benign captured binding wrongly refused: {error}");
+        }
+        assert_eq!(
+            eval_console_with_random(name, source),
+            *expected,
+            "{name}: console output"
+        );
+    }
+
+    // Even when an unbounded core-module import forces the module ceiling to
+    // TopSecret (outside bd-j8f7q's bounded-imports contract), callbacks that
+    // only touch benign captured arrays still lower cleanly.
+    let esm_with_unbounded_import = "import m from 'node:worker_threads'; \
+        const events = []; \
+        const onClose = () => { events.push('close'); }; \
+        const report = () => { console.log(events.length); }; \
+        onClose(); report();";
+    if let Err(error) = lower_with_goal(
+        "esm_unbounded_import_benign_captured_array",
+        esm_with_unbounded_import,
+        ParseGoal::Module,
+    ) {
+        panic!("benign captured array in TopSecret-ceiling ESM must lower: {error}");
+    }
+
+    // Flat scripts (no nested functions) with constructed collections and
+    // aliased method receivers must converge within the flow-inference pass
+    // budget (alias graph persists across passes).
+    let flat_collection_aliases = "const m = new Map(); m.set('k', 1); \
+        const alias = m; const s = new Set([alias.get('k')]); \
+        const u = new URL('https://example.test/a?x=1'); \
+        console.log(s.size, u.pathname);";
+    if let Err(error) = lower("flat_collection_aliases", flat_collection_aliases) {
+        panic!("flat script with collection aliases must converge cleanly: {error}");
+    }
+    assert_eq!(
+        eval_console("flat_collection_aliases", flat_collection_aliases),
+        "1 /a",
+        "flat_collection_aliases: console output"
+    );
+}
+
+#[test]
+fn sibling_closure_and_alias_mutations_cannot_launder_secrets_bd_cx8gb() {
+    // Whole-program fixpoint soundness: every path by which a sibling closure,
+    // alias, container, helper, returned reference, Proxy, callback parameter,
+    // or opaque external module can taint a captured binding must propagate
+    // into all readers (both sibling closures and the enclosing scope).
+    for (name, program, expected_source) in [
+        (
+            "sibling_closure_array_push_secret_read_length",
+            "const events = []; const a = () => { events.push(secret); }; const b = () => { console.log(events.length); }; a(); b();",
+            Label::Secret,
+        ),
+        (
+            "sibling_closure_array_push_secret_read_index",
+            "const events = []; const a = () => { events.push(secret); }; const b = () => { console.log(events[0]); }; a(); b();",
+            Label::Secret,
+        ),
+        (
+            "sibling_closure_array_push_secret_read_top_level",
+            "const events = []; const a = () => { events.push(secret); }; a(); console.log(events.length);",
+            Label::Secret,
+        ),
+        (
+            "aliased_sibling_closure_mutation",
+            "const events = []; const alias = events; const a = () => { alias.push(secret); }; const b = () => { console.log(events.length); }; a(); b();",
+            Label::Secret,
+        ),
+        (
+            "nested_property_sibling_mutation",
+            "const events = []; const box = { inner: events }; const a = () => { box.inner.push(secret); }; const b = () => { console.log(events.length); }; a(); b();",
+            Label::Secret,
+        ),
+        (
+            "sibling_closure_let_reassignment",
+            "let x = 'ok'; const a = () => { x = secret; }; const b = () => { console.log(x); }; a(); b();",
+            Label::Secret,
+        ),
+        (
+            "helper_mutating_parameter_with_internal_secret",
+            "const events = []; function poison(arr) { arr.push(crypto.randomUUID()); } poison(events); const b = () => { console.log(events.length); }; b();",
+            Label::Secret,
+        ),
+        (
+            "helper_mutating_parameter_with_secret_arg",
+            "const events = []; function copy(arr, v) { arr.push(v); } copy(events, secret); const b = () => { console.log(events.length); }; b();",
+            Label::Secret,
+        ),
+        (
+            "helper_attaching_object_later_mutated",
+            "const events = []; const box = {}; function attach(a, b) { a.push(b); } attach(events, box); const a = () => { box.x = secret; }; const b = () => { console.log(events.length); }; a(); b();",
+            Label::Secret,
+        ),
+        (
+            // Calling the captured helper `getEvents()` from inside sibling `a`
+            // is an unsummarized nested-scope call, so the returned alias carries
+            // `TopSecret` and taints `events` to `TopSecret` (strictly stronger
+            // than `Secret`).
+            "returned_captured_reference_mutation",
+            "const events = []; const getEvents = () => events; const a = () => { getEvents().push(secret); }; const b = () => { console.log(events.length); }; a(); b();",
+            Label::TopSecret,
+        ),
+        (
+            "host_callback_parameter_tainting_captured_array",
+            "const events = []; const cb = (chunk) => { events.push(chunk); }; const b = () => { console.log(events.length); }; cb(secret); b();",
+            Label::TopSecret,
+        ),
+        (
+            "proxy_wrapped_captured_array_mutation",
+            "const events = []; const p = new Proxy(events, {}); const a = () => { p.push(secret); }; const b = () => { console.log(events.length); }; a(); b();",
+            Label::Secret,
+        ),
+        (
+            "captured_buffer_mutated_by_random_fill_sync",
+            "const key = Buffer.alloc(16); crypto.randomFillSync(key); const leak = () => { console.log(key.length); }; leak();",
+            Label::Secret,
+        ),
+        (
+            "shared_array_buffer_view_sibling_mutation",
+            "const ab = new ArrayBuffer(16); const view = new Uint8Array(ab); const a = () => { view[0] = secret.length; }; const b = () => { console.log(new Uint8Array(ab)[0]); }; a(); b();",
+            Label::Secret,
+        ),
+        (
+            "captured_hash_mutated_by_sibling_closure",
+            "const h = crypto.createHash('sha256'); const a = () => { h.update(secret); }; const b = () => { console.log(h.digest('hex')); }; a(); b();",
+            Label::TopSecret,
+        ),
+        (
+            "uncaptured_box_property_secret_into_captured_array",
+            "const box = {}; box.val = secret; const events = []; events.push(box.val); const b = () => { console.log(events[0]); }; b();",
+            Label::Secret,
+        ),
+        (
+            "uncaptured_helper_object_method_poisoning_captured_array",
+            "const events = []; const helper = {}; helper.poison = (arr) => { arr.push(crypto.randomUUID()); }; helper.poison(events); const b = () => { console.log(events.length); }; b();",
+            Label::Secret,
+        ),
+        (
+            "uncaptured_fn_array_element_poisoning_captured_array",
+            "const events = []; const fns = []; fns.push((arr) => { arr.push(crypto.randomUUID()); }); fns[0](events); const b = () => { console.log(events.length); }; b();",
+            Label::Secret,
+        ),
+        (
+            "root_scope_hash_mutated_by_sibling_closure",
+            "const h = crypto.createHash('sha256'); const a = () => { h.update(secret); }; a(); console.log(h.digest('hex'));",
+            Label::TopSecret,
+        ),
+        (
+            "nested_inner_closure_poisoning_parameter_array",
+            "const events = []; function poisonIndirect(arr) { const inner = () => { arr.push(crypto.randomUUID()); }; inner(); } poisonIndirect(events); const b = () => { console.log(events.length); }; b();",
+            Label::Secret,
+        ),
+        (
+            "helper_local_box_poisoning_parameter_array",
+            "const events = []; function poisonViaBox(arr) { const box = {}; box.v = crypto.randomUUID(); arr.push(box.v); } poisonViaBox(events); const b = () => { console.log(events.length); }; b();",
+            Label::TopSecret,
+        ),
+        (
+            "helper_local_array_poisoning_parameter_array",
+            "const events = []; function poisonViaArr(arr) { const tmp = []; tmp.push(crypto.randomUUID()); arr.push(tmp[0]); } poisonViaArr(events); const b = () => { console.log(events.length); }; b();",
+            Label::Secret,
+        ),
+        (
+            "prototype_pollution_poisoning_captured_array",
+            "const events = []; Array.prototype.sneak = function() { this.push(crypto.randomUUID()); }; events.sneak(); const b = () => { console.log(events.length); }; b();",
+            Label::Secret,
+        ),
+        (
+            "global_this_property_secret_read_in_nested_closure",
+            "globalThis.__bd_cx8gb_leak = secret; const b = () => { console.log(globalThis.__bd_cx8gb_leak); }; b();",
+            Label::Secret,
+        ),
+        (
+            "global_this_to_global_alias_into_captured_array",
+            "globalThis.__bd_cx8gb_leak = secret; const events = []; events.push(global.__bd_cx8gb_leak); const b = () => { console.log(events[0]); }; b();",
+            Label::Secret,
+        ),
+        (
+            "nested_closure_global_this_write_read_via_global_into_captured_array",
+            "const a = () => { globalThis.__bd_cx8gb_leak = secret; }; a(); const events = []; events.push(global.__bd_cx8gb_leak); const b = () => { console.log(events[0]); }; b();",
+            Label::Secret,
+        ),
+    ] {
+        assert_secret_denied(name, program, expected_source);
+    }
+
+    // Passing a captured array into an unbounded opaque module's method must
+    // assume the external code can mutate it up to the program ceiling.
+    match lower_with_goal(
+        "unbounded_external_module_mutating_captured_array",
+        "import m from 'node:worker_threads'; \
+         const events = []; \
+         m.contaminate(events); \
+         const b = () => { console.log(events.length); }; \
+         b();",
+        ParseGoal::Module,
+    ) {
+        Err(LoweringPipelineError::UnauthorizedFlow {
+            source_label,
+            sink_clearance,
+            ..
+        }) => {
+            assert_eq!(source_label, Label::TopSecret);
+            assert_eq!(sink_clearance, Label::Internal);
+        }
+        other => panic!(
+            "unbounded external module mutating captured array must be refused, got {other:?}"
+        ),
     }
 }
 

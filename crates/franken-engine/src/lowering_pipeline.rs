@@ -9557,8 +9557,18 @@ fn lower_ir2_to_ir3_with_input_hash(
 ) -> Result<LoweringPassResult<Ir3Module>, LoweringPipelineError> {
     verify_schema_version(&ir2.header).map_err(lowering_error_from_ir_error)?;
     // Nested function bodies are re-annotated below for their runtime flow
-    // guards; they share the whole lowering unit's bound (bd-9vouw.1).
+    // guards; they share the whole lowering unit's bound (bd-9vouw.1) and
+    // whole-program capture fixpoint (bd-cx8gb).
     let program_label_ceiling = ir2_flow_label_ceiling(&ir2.ops, host_io_exception_provenance);
+    let whole_program_flow = ir2_ops_contain_nested_functions(&ir2.ops)
+        .then(|| {
+            compute_whole_program_flow_fixpoint(
+                &ir2.ops,
+                host_io_exception_provenance,
+                &program_label_ceiling,
+            )
+        })
+        .transpose()?;
     verify_ir2_derived_constructor_schema(ir2).map_err(lowering_error_from_ir_error)?;
     verify_ir2_object_method_schema(ir2).map_err(lowering_error_from_ir_error)?;
     verify_ir2_script_global_schema(ir2).map_err(lowering_error_from_ir_error)?;
@@ -12939,10 +12949,11 @@ fn lower_ir2_to_ir3_with_input_hash(
         // inference as the module-level pass so nested HostCalls get the
         // `ifc.check_flow` seam (bd-wyazf). classify_ir1_op alone leaves body
         // HostCalls un-inferred and they would skip the runtime guard.
-        let annotated_body_ops = annotate_nested_body_ops(
+        let annotated_body_ops = annotate_nested_body_ops_from_fixpoint(
             body_ops,
             host_io_exception_provenance,
             &program_label_ceiling,
+            whole_program_flow.as_ref(),
         )?;
         // bd-9vouw.23: register-resident locals get their registers up front,
         // below every temporary, as root bindings do. Pinned lazily, a local

@@ -2688,6 +2688,9 @@ pub(super) fn timers_scan_expr_deep<F: Fn(&Expression) -> bool>(
             let mut right_nodes: Vec<&Expression> = vec![right.as_ref()];
             let mut current = left.as_ref();
             while let Expression::Binary { left, right, .. } = current {
+                if base(current) {
+                    return true;
+                }
                 right_nodes.push(right.as_ref());
                 current = left.as_ref();
             }
@@ -3498,6 +3501,9 @@ pub(super) fn module_alias_expr_contains_unshadowed_usage(
             let mut right_nodes: Vec<&Expression> = vec![right.as_ref()];
             let mut current = left.as_ref();
             while let Expression::Binary { left, right, .. } = current {
+                if is_module_alias_usage(current, alias, surface) {
+                    return true;
+                }
                 right_nodes.push(right.as_ref());
                 current = left.as_ref();
             }
@@ -4007,7 +4013,20 @@ pub(super) fn module_alias_expr_has_rejected_use(
         Expression::Binary { left, right, .. } => {
             let mut right_nodes: Vec<&Expression> = vec![right.as_ref()];
             let mut current = left.as_ref();
-            while let Expression::Binary { left, right, .. } = current {
+            while let Expression::Binary {
+                operator,
+                left,
+                right,
+            } = current
+            {
+                if matches!(
+                    operator,
+                    BinaryOperator::Instanceof
+                        | BinaryOperator::StrictEqual
+                        | BinaryOperator::StrictNotEqual
+                ) {
+                    break;
+                }
                 right_nodes.push(right.as_ref());
                 current = left.as_ref();
             }
@@ -5697,6 +5716,10 @@ pub(super) fn event_emitter_binding_sentinel(name: &str) -> String {
     format!("\0eventemitter\0{name}")
 }
 
+pub(super) fn commonjs_event_emitter_instanceof_sentinel(name: &str) -> String {
+    format!("\0cjs-eventemitter-instanceof\0{name}")
+}
+
 pub(super) fn events_once_binding_sentinel(name: &str) -> String {
     format!("\0eventsonce\0{name}")
 }
@@ -5745,6 +5768,110 @@ pub(super) fn is_require_event_emitter_member_initializer(
     };
     is_require_events_module_initializer(object, binding_lookup)
         && well_formed_static_name(property).is_some_and(|name| name == "EventEmitter")
+}
+
+/// bd-dspwz: In CommonJS wrapper mode, `require('events')` stays on the real
+/// mutable runtime module loader (never elided), and in script mode
+/// `PureModule::Events` rewrites `require('events')` to the engine-owned
+/// `%events_module` binding, while `const cluster = require('cluster')` uses
+/// the authenticated cluster facade. Recognizing unshadowed top-level `const`
+/// bindings initialized from those live `events` providers lets lowering admit
+/// `cluster instanceof EventEmitter` via a runtime strict-equality identity
+/// guard against the canonical `EventEmitter` constructor. Unlike elided
+/// facade bindings, the RHS binding is NEVER elided — lowering always reads
+/// the real lexical binding (preserving TDZ and runtime mutations) and returns
+/// `false` without running `[Symbol.hasInstance]` or leaking `cluster` if
+/// another module mutated `events.EventEmitter`.
+pub(super) fn is_commonjs_require_events_module_initializer(
+    expr: &Expression,
+    binding_lookup: &BTreeMap<String, BindingId>,
+) -> bool {
+    if matches!(expr, Expression::Identifier(name) if name == "%events_module") {
+        return true;
+    }
+    if !require_is_commonjs_wrapper(binding_lookup) {
+        return false;
+    }
+    let Expression::Call {
+        callee, arguments, ..
+    } = expr
+    else {
+        return false;
+    };
+    if !matches!(callee.as_ref(), Expression::Identifier(name)
+        if is_builtin_require_callee(binding_lookup, name))
+    {
+        return false;
+    }
+    matches!(arguments.as_slice(), [specifier]
+        if well_formed_string_literal(specifier).is_some_and(is_events_module_specifier))
+}
+
+pub(super) fn is_commonjs_require_event_emitter_member_initializer(
+    expression: &Expression,
+    binding_lookup: &BTreeMap<String, BindingId>,
+) -> bool {
+    let Expression::Member {
+        object,
+        property,
+        computed: false,
+        ..
+    } = expression
+    else {
+        return false;
+    };
+    is_commonjs_require_events_module_initializer(object, binding_lookup)
+        && well_formed_static_name(property).is_some_and(|name| name == "EventEmitter")
+}
+
+pub(super) fn confirmed_commonjs_event_emitter_instanceof_bindings(
+    body: &[Statement],
+    binding_lookup: &BTreeMap<String, BindingId>,
+) -> BTreeSet<String> {
+    let mut confirmed = BTreeSet::new();
+    for statement in body {
+        if let Statement::VariableDeclaration(declaration) = statement {
+            if declaration.kind != VariableDeclarationKind::Const {
+                continue;
+            }
+            for declarator in &declaration.declarations {
+                let Some(initializer) = &declarator.initializer else {
+                    continue;
+                };
+                match &declarator.pattern {
+                    BindingPattern::Identifier(local)
+                        if is_commonjs_require_event_emitter_member_initializer(
+                            initializer,
+                            binding_lookup,
+                        ) || is_commonjs_require_events_module_initializer(
+                            initializer,
+                            binding_lookup,
+                        ) =>
+                    {
+                        confirmed.insert(local.clone());
+                    }
+                    BindingPattern::ObjectPattern(properties)
+                        if is_commonjs_require_events_module_initializer(
+                            initializer,
+                            binding_lookup,
+                        ) =>
+                    {
+                        for property in properties {
+                            if !property.computed
+                                && well_formed_static_name(&property.key)
+                                    .is_some_and(|name| name == "EventEmitter")
+                                && let BindingPattern::Identifier(local) = &property.value
+                            {
+                                confirmed.insert(local.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    confirmed
 }
 
 pub(super) fn event_emitter_default_max_listeners_member(
@@ -6092,7 +6219,12 @@ pub(super) fn seed_events_module_sentinels(
     seed_prefixed_sentinels(
         body_lookup,
         outer_lookup,
-        &["\0eventemitter\0", "\0eventsonce\0", "\0eventsmod\0"],
+        &[
+            "\0eventemitter\0",
+            "\0cjs-eventemitter-instanceof\0",
+            "\0eventsonce\0",
+            "\0eventsmod\0",
+        ],
     );
 }
 
@@ -6101,6 +6233,7 @@ pub(super) fn suppress_events_module_sentinel(
     name: &str,
 ) {
     binding_lookup.remove(&event_emitter_binding_sentinel(name));
+    binding_lookup.remove(&commonjs_event_emitter_instanceof_sentinel(name));
     binding_lookup.remove(&events_once_binding_sentinel(name));
     binding_lookup.remove(&events_module_alias_sentinel(name));
     suppress_url_module_sentinel(binding_lookup, name);

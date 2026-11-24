@@ -2191,6 +2191,11 @@ fn lower_ir0_to_ir1_on_current_stack(
     for local in confirmed_event_emitter_bindings(&ir0.tree.body, &binding_lookup) {
         binding_lookup.insert(event_emitter_binding_sentinel(&local), 0);
     }
+    for local in
+        confirmed_commonjs_event_emitter_instanceof_bindings(&ir0.tree.body, &binding_lookup)
+    {
+        binding_lookup.insert(commonjs_event_emitter_instanceof_sentinel(&local), 0);
+    }
     for local in confirmed_events_once_destructured_requires(&ir0.tree.body, &binding_lookup) {
         binding_lookup.insert(events_once_binding_sentinel(&local), 0);
     }
@@ -3730,6 +3735,8 @@ fn binding_entry_snapshot(
             let net_module = net_module_alias_sentinel(name);
             let tls_module = tls_module_alias_sentinel(name);
             let event_emitter = event_emitter_binding_sentinel(name);
+            let commonjs_event_emitter_instanceof =
+                commonjs_event_emitter_instanceof_sentinel(name);
             let events_once = events_once_binding_sentinel(name);
             let events_module = events_module_alias_sentinel(name);
             let url_module = url_module_alias_sentinel(name);
@@ -3798,6 +3805,12 @@ fn binding_entry_snapshot(
                 (
                     event_emitter.clone(),
                     binding_lookup.get(&event_emitter).copied(),
+                ),
+                (
+                    commonjs_event_emitter_instanceof.clone(),
+                    binding_lookup
+                        .get(&commonjs_event_emitter_instanceof)
+                        .copied(),
                 ),
                 (
                     events_once.clone(),
@@ -18689,6 +18702,92 @@ fn lower_expression_to_ir1_inner(
                 && !matches!(right.as_ref(), Expression::Identifier(name)
                     if binding_lookup.contains_key(&event_emitter_binding_sentinel(name)))
             {
+                if matches!(right.as_ref(), Expression::Identifier(name)
+                    if binding_lookup.contains_key(&commonjs_event_emitter_instanceof_sentinel(name)))
+                {
+                    // bd-dspwz: In CommonJS wrapper mode, `require('events')`
+                    // remains on the live mutable module loader. Guard
+                    // `cluster instanceof EventEmitter` with a strict-equality
+                    // identity check against the canonical engine
+                    // `EventEmitterConstructorRef` before running `Instanceof`
+                    // so that:
+                    //   1) honest `require('events').EventEmitter` observes
+                    //      the shared EventEmitter prototype (`true`), and
+                    //   2) if another CJS module mutates
+                    //      `require('events').EventEmitter` to a malicious
+                    //      object with `[Symbol.hasInstance]`, this returns
+                    //      `false` without invoking user hooks or leaking
+                    //      the `cluster` facade object.
+                    let result_binding = alloc_internal_binding(
+                        bindings,
+                        binding_lookup,
+                        binding_index,
+                        root_scope_id,
+                        "cjs_cluster_instanceof_ee",
+                    )?;
+                    lower_expression_to_ir1(
+                        right,
+                        ops,
+                        bindings,
+                        binding_lookup,
+                        binding_index,
+                        root_scope_id,
+                        label_counter,
+                        span_table,
+                    )?;
+                    ops.push(Ir1Op::HostCall {
+                        capability: "builtin:EventEmitterConstructorRef".to_string(),
+                        arg_count: 0,
+                    });
+                    ops.push(Ir1Op::BinaryOp {
+                        operator: BinaryOperator::StrictEqual,
+                    });
+                    let not_canonical_label = alloc_label(label_counter);
+                    let done_label = alloc_label(label_counter);
+                    ops.push(Ir1Op::JumpIfFalsyConsume {
+                        label_id: not_canonical_label,
+                    });
+                    lower_expression_to_ir1(
+                        left,
+                        ops,
+                        bindings,
+                        binding_lookup,
+                        binding_index,
+                        root_scope_id,
+                        label_counter,
+                        span_table,
+                    )?;
+                    ops.push(Ir1Op::HostCall {
+                        capability: "builtin:EventEmitterConstructorRef".to_string(),
+                        arg_count: 0,
+                    });
+                    ops.push(Ir1Op::BinaryOp {
+                        operator: BinaryOperator::Instanceof,
+                    });
+                    ops.push(Ir1Op::StoreBinding {
+                        binding_id: result_binding,
+                    });
+                    ops.push(Ir1Op::Discard);
+                    ops.push(Ir1Op::Jump {
+                        label_id: done_label,
+                    });
+                    ops.push(Ir1Op::Label {
+                        id: not_canonical_label,
+                    });
+                    ops.push(Ir1Op::LoadLiteral {
+                        value: Ir1Literal::Boolean(false),
+                    });
+                    ops.push(Ir1Op::StoreBinding {
+                        binding_id: result_binding,
+                    });
+                    ops.push(Ir1Op::Discard);
+                    ops.push(Ir1Op::Label { id: done_label });
+                    ops.push(Ir1Op::LoadBinding {
+                        binding_id: result_binding,
+                    });
+                    return Ok(());
+                }
+
                 // bd-dspwz: the pre-scan admits the syntactic boolean
                 // observation so the cluster require can be elided, but the
                 // scoped lowering lookup is the authority for the RHS. This

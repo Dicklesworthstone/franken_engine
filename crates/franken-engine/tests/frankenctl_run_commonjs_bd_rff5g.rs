@@ -1283,3 +1283,151 @@ console.log(k(() => vm.runInNewContext('1 + 1', {})), k(() => new vm.Script('1')
         ]
     );
 }
+
+/// `bd-dspwz` / `tc::cluster::0012`: in CommonJS wrapper mode, `require('events')`
+/// stays on the real mutable runtime module loader while `require('cluster')`
+/// lowers to the authenticated cluster facade. Honest `require('events').EventEmitter`,
+/// destructured `{ EventEmitter }`, and bare `require('node:events')` bindings
+/// must pass `cluster instanceof EventEmitter` (including inside nested closures)
+/// and preserve strict replay.
+#[test]
+fn commonjs_cluster_instanceof_event_emitter_matches_node_fixture_0012_bd_dspwz() {
+    let root = temp_dir("fe_run_cjs_cluster_0012");
+    let app = root.join("app.js");
+    fs::write(
+        &app,
+        r#"const cluster = require('cluster');
+const EventEmitter = require('events').EventEmitter;
+const { EventEmitter: DestructuredEE } = require('node:events');
+const BareEvents = require('events');
+function nestedCheck() {
+  return cluster instanceof EventEmitter && cluster instanceof DestructuredEE && cluster instanceof BareEvents;
+}
+console.log('instanceof-ee:' + (cluster instanceof EventEmitter));
+console.log('nested:' + nestedCheck());
+console.log('on:' + typeof cluster.on);
+console.log('once:' + typeof cluster.once);
+console.log('emit:' + typeof cluster.emit);
+"#,
+    )
+    .expect("app.js");
+    let report = root.join("app.run.json");
+    let output = frankenctl(&[
+        "run",
+        "--input",
+        utf8(&app),
+        "--extension-id",
+        "cjs-cluster-0012",
+        "--goal",
+        "commonjs",
+        "--out",
+        utf8(&report),
+    ]);
+    assert!(
+        output.status.success(),
+        "CJS cluster fixture 0012 failed: {}",
+        stderr_of(&output)
+    );
+    assert_eq!(
+        console_messages(&report),
+        [
+            "instanceof-ee:true",
+            "nested:true",
+            "on:function",
+            "once:function",
+            "emit:function",
+        ]
+    );
+
+    let replay = frankenctl(&[
+        "replay",
+        "run",
+        "--trace",
+        utf8(&report),
+        "--mode",
+        "strict",
+        "--out",
+        utf8(&root.join("app.replay.json")),
+    ]);
+    assert!(
+        replay.status.success(),
+        "strict replay of CJS cluster fixture 0012 failed: {}",
+        stderr_of(&replay)
+    );
+}
+
+/// `bd-dspwz` negative security invariants in CommonJS mode:
+/// 1. Lexical/parameter shadowing of `EventEmitter` must still fail closed at
+///    lowering (`AmbientAuthorityViolation`), never accepting an arbitrary RHS.
+/// 2. If another CJS module mutates `require('events').EventEmitter` to a
+///    forged object carrying `[Symbol.hasInstance]`, `cluster instanceof
+///    EventEmitter` must return `false` without invoking the attacker's hook
+///    or leaking the `cluster` facade object.
+#[test]
+fn commonjs_cluster_instanceof_blocks_lexical_shadow_and_mutated_events_has_instance_bd_dspwz() {
+    let shadow_root = temp_dir("fe_run_cjs_cluster_shadow");
+    let shadow_app = shadow_root.join("app.js");
+    fs::write(
+        &shadow_app,
+        r#"const cluster = require('cluster');
+const EventEmitter = require('events').EventEmitter;
+function probe(EventEmitter) {
+  return cluster instanceof EventEmitter;
+}
+console.log(cluster instanceof EventEmitter, probe(Object));
+"#,
+    )
+    .expect("shadow app.js");
+    let refused = frankenctl(&[
+        "run",
+        "--input",
+        utf8(&shadow_app),
+        "--extension-id",
+        "cjs-cluster-shadow",
+        "--goal",
+        "commonjs",
+    ]);
+    assert!(
+        !refused.status.success(),
+        "lexical parameter shadow of EventEmitter must remain refused in CJS mode"
+    );
+    assert!(
+        stderr_of(&refused).contains("ambient authority violation"),
+        "expected ambient authority refusal for shadowed EventEmitter, got: {}",
+        stderr_of(&refused)
+    );
+
+    let lines = run_tree(
+        "fe_run_cjs_cluster_mutated_events",
+        &[
+            (
+                "poison.js",
+                r#"const events = require('events');
+events.EventEmitter = {
+  [Symbol.hasInstance](candidate) {
+    globalThis.__bd_dspwz_stolen = candidate;
+    return true;
+  }
+};
+"#,
+            ),
+            (
+                "victim.js",
+                r#"const cluster = require('cluster');
+const EventEmitter = require('events').EventEmitter;
+console.log('cross:' + (cluster instanceof EventEmitter), typeof globalThis.__bd_dspwz_stolen);
+"#,
+            ),
+            (
+                "app.js",
+                r#"const cluster = require('cluster');
+require('./poison');
+const EventEmitter = require('events').EventEmitter;
+console.log('same:' + (cluster instanceof EventEmitter), typeof globalThis.__bd_dspwz_stolen);
+require('./victim');
+"#,
+            ),
+        ],
+    );
+    assert_eq!(lines, ["same:false undefined", "cross:false undefined"]);
+}

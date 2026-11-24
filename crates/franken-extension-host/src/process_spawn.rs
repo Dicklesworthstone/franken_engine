@@ -34,6 +34,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::host_io::HostIoExceptionProvenance;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -958,6 +959,14 @@ impl ProcessSpawnPolicy {
 /// Host-side process effect provider.
 pub trait ProcessSpawnProvider: fmt::Debug + Send + Sync {
     fn name(&self) -> &str;
+
+    /// Declare the provenance floor for guest-visible process-spawn exceptions.
+    /// Decorators must delegate this method to their wrapped provider. Custom
+    /// providers remain fail-high unless they deliberately implement the same
+    /// bounded exception contract as [`NativeProcessSpawn`].
+    fn exception_provenance(&self) -> HostIoExceptionProvenance {
+        HostIoExceptionProvenance::Unknown
+    }
 
     /// Allocation-free, side-effect-free request admission.
     ///
@@ -2196,6 +2205,10 @@ impl NativeProcessSpawn {
 impl ProcessSpawnProvider for NativeProcessSpawn {
     fn name(&self) -> &str {
         "native-process-spawn"
+    }
+
+    fn exception_provenance(&self) -> HostIoExceptionProvenance {
+        HostIoExceptionProvenance::ProviderInternal
     }
 
     fn preflight_request(&self, request: &ProcessSpawnRequest) -> Result<(), ProcessSpawnError> {

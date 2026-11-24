@@ -8,6 +8,7 @@
 use super::{
     EffectScope, ExecutionAdmission, ExecutionWorkPool, HostEffectBudgetError, HostEffectWorkPool,
 };
+use frankenengine_extension_host::host_io::HostIoExceptionProvenance;
 use frankenengine_extension_host::process_spawn::{
     ProcessSpawnCapability, ProcessSpawnControl, ProcessSpawnError, ProcessSpawnOutcome,
     ProcessSpawnProvider, ProcessSpawnRequest, ProcessSpawnResponse,
@@ -133,6 +134,10 @@ impl ProcessSpawnControl for ProcessEffectControl {
 impl ProcessSpawnProvider for BudgetedProcessSpawn {
     fn name(&self) -> &str {
         self.provider.name()
+    }
+
+    fn exception_provenance(&self) -> HostIoExceptionProvenance {
+        self.provider.exception_provenance()
     }
 
     fn preflight_request(&self, request: &ProcessSpawnRequest) -> Result<(), ProcessSpawnError> {

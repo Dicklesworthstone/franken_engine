@@ -495,6 +495,10 @@ impl ProcessSpawnProvider for CellAuthorizedProcessSpawnProvider {
         self.provider.name()
     }
 
+    fn exception_provenance(&self) -> HostIoExceptionProvenance {
+        self.provider.exception_provenance()
+    }
+
     fn preflight_request(&self, request: &ProcessSpawnRequest) -> Result<(), ProcessSpawnError> {
         self.provider.preflight_request(request)
     }
@@ -4539,22 +4543,15 @@ impl ExecutionOrchestrator {
         };
         let mut ir0 = Ir0Module::from_syntax_tree(syntax_tree, ir0_source_label);
         ir0.script_strict = Some(script_strict);
-        // bd-9vouw.115: with no provider, recorder or process-spawn attempt
-        // installed, nothing outside the engine can supply a hostcall's
-        // exceptional completion, so the failures are engine-owned
-        // (ProviderInternal). A recorder alone may replay recorded host state,
-        // and a process-spawn provider declares no provenance yet: both keep
-        // Unknown.
-        let no_host_effect_source = self.host_io.is_none()
-            && self.host_io_recorder.is_none()
-            && self.process_spawn_attempt.is_none();
-        let host_io_exception_provenance = self.host_io.as_ref().map_or(
-            if no_host_effect_source {
-                HostIoExceptionProvenance::ProviderInternal
-            } else {
-                HostIoExceptionProvenance::Unknown
-            },
-            |provider| {
+        // bd-9vouw.115: with no external provider, recorder, or process-spawn
+        // attempt installed, nothing outside the engine can supply a hostcall's
+        // exceptional completion, so failures are engine-owned
+        // (ProviderInternal). A recorder alone may replay unauthenticated host
+        // state and keeps Unknown. Otherwise combine every installed host-I/O,
+        // journal/recorder, and process-spawn provenance floor so any Unknown
+        // source stays fail-high.
+        let host_io_provenance = match (&self.host_io, &self.host_io_recorder) {
+            (Some(provider), _) => {
                 let provider_provenance = provider.filesystem_exception_provenance();
                 let effect_source_provenance = host_effect_journal.map_or_else(
                     || {
@@ -4567,8 +4564,23 @@ impl ExecutionOrchestrator {
                     InMemoryHostEffectJournal::filesystem_exception_provenance,
                 );
                 provider_provenance.combine(effect_source_provenance)
+            }
+            (None, Some(_)) => HostIoExceptionProvenance::Unknown,
+            (None, None) => host_effect_journal.map_or(
+                HostIoExceptionProvenance::ProviderInternal,
+                InMemoryHostEffectJournal::filesystem_exception_provenance,
+            ),
+        };
+        let process_spawn_provenance = self.process_spawn_attempt.as_ref().map_or(
+            HostIoExceptionProvenance::ProviderInternal,
+            |attempt| {
+                attempt
+                    .provider
+                    .exception_provenance()
+                    .combine(attempt.journal.filesystem_exception_provenance())
             },
         );
+        let host_io_exception_provenance = host_io_provenance.combine(process_spawn_provenance);
         let lowering_ctx = LoweringContext::new(trace_id, decision_id, &self.config.policy_id)
             .with_ambient_authority_grant(self.ambient_authority_grant)
             .with_host_io_exception_provenance(host_io_exception_provenance)

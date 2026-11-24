@@ -4,10 +4,37 @@
 //! "127.0.0.1")` allocates a deterministic virtual port, and requests to that
 //! listener never bind an operating-system socket or require a host-I/O
 //! provider. Non-loopback egress remains on the existing capability-gated
-//! `net:request` provider seam. These product-like `HybridRouter::eval` tests
-//! pin the finite CommonJS surface and its fail-closed provenance boundary.
+//! `net:request` provider seam, and `builtin:HttpCreateServer` /
+//! `builtin:HttpGet` / `builtin:HttpRequest` require explicit `network_egress`
+//! authority (`capability.rs`). These acceptance tests verify both the
+//! authorized hermetic loopback facade (with no external `HostIoProvider`
+//! installed) and the default `HybridRouter::default()` fail-closed capability
+//! and provenance boundaries.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use frankenengine_engine::HybridRouter;
+use frankenengine_engine::execution_orchestrator::LabFixtureExecutionOrchestratorExt as _;
+use frankenengine_engine::execution_orchestrator::{
+    ExecutionOrchestrator, ExtensionPackage, OrchestratorConfig,
+};
+use frankenengine_extension_host::host_io::{
+    HostIoCapability, HostIoControl, HostIoError, HostIoExceptionProvenance, HostIoOutcome,
+    HostIoProvider, HostIoRecorder, HostIoRequest, InMemoryHostIoTranscript,
+};
+
+fn http_package(source: &str) -> ExtensionPackage {
+    ExtensionPackage {
+        extension_id: "bd-d0n7u-http-loopback".to_string(),
+        source: source.to_string(),
+        source_file: None,
+        module_root: None,
+        capabilities: vec!["builtin".to_string(), "network_egress".to_string()],
+        version: "1.0.0".to_string(),
+        metadata: BTreeMap::new(),
+    }
+}
 
 fn eval_console(source: &str) -> String {
     let source = source.to_string();
@@ -15,9 +42,9 @@ fn eval_console(source: &str) -> String {
         .name("http-product-stack".to_string())
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
-            let mut engine = HybridRouter::default();
-            let outcome = engine
-                .eval(&source)
+            let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
+            let outcome = orchestrator
+                .execute(&http_package(&source))
                 .unwrap_or_else(|error| panic!("eval failed for {source:?}: {error}"));
             outcome
                 .console_output
@@ -37,8 +64,8 @@ fn eval_error(source: &str) -> String {
         .name("http-product-error-stack".to_string())
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
-            let mut engine = HybridRouter::default();
-            match engine.eval(&source) {
+            let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
+            match orchestrator.execute(&http_package(&source)) {
                 Ok(outcome) => panic!("expected eval error for {source:?}, got {outcome:?}"),
                 Err(error) => error.to_string(),
             }
@@ -46,6 +73,81 @@ fn eval_error(source: &str) -> String {
         .expect("spawn HTTP error acceptance thread")
         .join()
         .expect("HTTP error acceptance thread must not panic")
+}
+
+fn eval_default_console(source: &str) -> String {
+    let source = source.to_string();
+    std::thread::Builder::new()
+        .name("http-default-stack".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let mut engine = HybridRouter::default();
+            let outcome = engine
+                .eval(&source)
+                .unwrap_or_else(|error| panic!("default eval failed for {source:?}: {error}"));
+            outcome
+                .console_output
+                .iter()
+                .map(|entry| entry.message.clone())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .expect("spawn HTTP default acceptance thread")
+        .join()
+        .expect("HTTP default acceptance thread must not panic")
+}
+
+fn eval_default_error(source: &str) -> String {
+    let source = source.to_string();
+    std::thread::Builder::new()
+        .name("http-default-error-stack".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let mut engine = HybridRouter::default();
+            match engine.eval(&source) {
+                Ok(outcome) => {
+                    panic!("expected default eval error for {source:?}, got {outcome:?}")
+                }
+                Err(error) => error.to_string(),
+            }
+        })
+        .expect("spawn HTTP default error acceptance thread")
+        .join()
+        .expect("HTTP default error acceptance thread must not panic")
+}
+
+#[derive(Debug, Default)]
+struct RecordingDenyExternalHostIo {
+    seen: Mutex<Vec<HostIoRequest>>,
+}
+
+impl HostIoProvider for RecordingDenyExternalHostIo {
+    fn name(&self) -> &str {
+        "recording-deny-external-host-io"
+    }
+
+    fn filesystem_exception_provenance(&self) -> HostIoExceptionProvenance {
+        HostIoExceptionProvenance::ProviderInternal
+    }
+
+    fn perform(&self, request: &HostIoRequest, _granted: &[HostIoCapability]) -> HostIoOutcome {
+        self.seen
+            .lock()
+            .expect("recording host-io mutex")
+            .push(request.clone());
+        Err(HostIoError::Denied {
+            reason: "external network egress denied by test policy".to_string(),
+        })
+    }
+
+    fn perform_controlled(
+        &self,
+        request: &HostIoRequest,
+        granted: &[HostIoCapability],
+        _control: Arc<dyn HostIoControl>,
+    ) -> HostIoOutcome {
+        self.perform(request, granted)
+    }
 }
 
 #[test]
@@ -315,35 +417,106 @@ fn refused_connection_emits_node_shaped_error() {
 
 #[test]
 fn unknown_external_targets_still_require_network_egress_authority() {
-    let source = r#"
-        const http = require('http');
-        http.get('http://example.com/', () => console.log('must-not-run'));
-    "#;
-    let error = eval_error(source);
-    assert!(
-        error.contains("NetworkEgress")
-            || error.contains("net:request")
-            || error.contains("ambient authority violation")
-            || error.contains("capability"),
-        "unknown external HTTP targets must stay on the capability-gated provider seam, got: {error}"
-    );
+    for (label, source) in [
+        (
+            "http.get external target",
+            r#"
+                const http = require('http');
+                http.get('http://example.com/', () => console.log('must-not-run'));
+            "#,
+        ),
+        (
+            "http.createServer without network_egress",
+            r#"
+                const http = require('http');
+                http.createServer((req, res) => res.end('must-not-run'));
+            "#,
+        ),
+    ] {
+        let error = eval_default_error(source);
+        assert!(
+            error.contains("NetworkEgress")
+                || error.contains("net:request")
+                || error.contains("ambient authority violation")
+                || error.contains("capability"),
+            "{label} must require network_egress authority on default HybridRouter, got: {error}"
+        );
+    }
 }
 
 #[test]
 fn non_loopback_host_cannot_alias_a_live_virtual_port() {
-    let error = eval_error(
-        r#"
-        const http = require('http');
-        const server = http.createServer((req, res) => res.end('must-not-run'));
-        server.listen(0, '127.0.0.1', () => {
-          http.get({ host: 'example.com', port: server.address().port, path: '/' });
-        });
-        "#,
+    let provider = Arc::new(RecordingDenyExternalHostIo::default());
+    let provider_for_thread = Arc::clone(&provider);
+    let output = std::thread::Builder::new()
+        .name("http-non-loopback-alias-stack".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
+            let recorder: Arc<dyn HostIoRecorder> = Arc::new(InMemoryHostIoTranscript::recording());
+            orchestrator.set_host_io(provider_for_thread, Some(recorder));
+            let outcome = orchestrator
+                .execute(&http_package(
+                    r#"
+                    const http = require('http');
+                    const server = http.createServer((req, res) => {
+                      console.log('must-not-run');
+                      res.end('must-not-run');
+                    });
+                    server.listen(42011, '127.0.0.1', () => {
+                      console.log('listening:' + server.address().port);
+                      const request = http.get(
+                        { host: 'example.com', port: 42011, path: '/' },
+                        () => console.log('must-not-run')
+                      );
+                      request.on('error', err => {
+                        if (err.code !== 'ERR_NETWORK') {
+                          throw err;
+                        }
+                      });
+                      server.close();
+                    });
+                    "#,
+                ))
+                .expect("non-loopback host refusal must not crash the loopback server");
+            outcome
+                .console_output
+                .iter()
+                .map(|entry| entry.message.clone())
+                .collect::<Vec<_>>()
+        })
+        .expect("spawn non-loopback alias test thread")
+        .join()
+        .expect("non-loopback alias test thread must not panic");
+
+    assert_eq!(
+        output,
+        vec!["listening:42011"],
+        "virtual loopback server handler must never run for example.com"
     );
-    assert!(
-        error.contains("NetworkEgress") || error.contains("net:request"),
-        "non-loopback host must cross the external capability seam: {error}"
+    let seen = provider.seen.lock().expect("recording host-io mutex");
+    assert_eq!(
+        seen.len(),
+        1,
+        "non-loopback request must cross the external net:request provider seam once, got: {seen:?}"
     );
+    match &seen[0] {
+        HostIoRequest::NetworkRequest {
+            endpoint,
+            payload,
+            use_tls,
+            ..
+        } => {
+            assert_eq!(endpoint, "example.com:42011");
+            assert!(!use_tls);
+            assert!(
+                payload.starts_with(b"GET / HTTP/1.1\r\n"),
+                "unexpected framed HTTP request: {:?}",
+                String::from_utf8_lossy(payload)
+            );
+        }
+        other => panic!("expected NetworkRequest across provider seam, got {other:?}"),
+    }
 }
 
 #[test]
@@ -424,7 +597,7 @@ fn status_methods_and_agent_are_bounded_pure_compute_surfaces() {
         console.log(typeof agent.protocol === 'string' ? agent.protocol : 'none');
     "#;
     assert_eq!(
-        eval_console(source),
+        eval_default_console(source),
         "Not Found OK\ntrue true true\ntrue\nhttp:"
     );
 }
@@ -462,28 +635,35 @@ fn http_module_provenance_and_unknown_surfaces_fail_closed() {
         ),
     ];
     for (label, source) in rejected {
-        let error = eval_error(source);
-        assert!(
-            error.contains("ambient authority violation")
-                || error.contains("require")
-                || error.contains("lowering"),
-            "{label} must stay fail closed, got: {error}"
-        );
+        for (mode, error) in [
+            ("default", eval_default_error(source)),
+            ("network_egress", eval_error(source)),
+        ] {
+            assert!(
+                error.contains("ambient authority violation")
+                    || error.contains("require")
+                    || error.contains("lowering"),
+                "{label} ({mode}) must stay fail closed, got: {error}"
+            );
+        }
     }
 
-    let shadowed_error = eval_error(
-        r#"
+    // A lexically shadowed `require` parameter invokes the local JavaScript
+    // value without acquiring HTTP builtin provenance or ambient module_load:
+    // running on HybridRouter::default() (no network_egress, no module_load)
+    // proves neither authority was emitted.
+    assert_eq!(
+        eval_default_console(
+            r#"
             function probe(require) {
               const http = require('http');
               return http.createServer();
             }
             const marker = { createServer() { return 'local'; } };
             console.log(probe(() => marker));
-        "#,
-    );
-    assert!(
-        shadowed_error.contains("ambient authority violation")
-            || shadowed_error.contains("require"),
-        "a lexically shadowed `require` name must not acquire HTTP builtin provenance, got: {shadowed_error}"
+            "#,
+        ),
+        "local",
+        "a lexically shadowed `require` name must call the local binding without acquiring HTTP builtin provenance"
     );
 }

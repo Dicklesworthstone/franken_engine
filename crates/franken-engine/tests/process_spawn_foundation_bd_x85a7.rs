@@ -40,14 +40,16 @@ use frankenengine_extension_host::host_effect_journal::{
     HostEffectJournalAttemptRecord, HostEffectJournalEntry, InMemoryHostEffectJournal,
 };
 use frankenengine_extension_host::host_io::{
-    HostIoCapability, HostIoError, HostIoOutcome, HostIoProvider, HostIoRequest, HostIoResponse,
+    HostIoCapability, HostIoError, HostIoExceptionProvenance, HostIoOutcome, HostIoProvider,
+    HostIoRequest, HostIoResponse,
+};
+use frankenengine_extension_host::process_spawn::{
+    DenyAllProcessSpawn, ProcessExit, ProcessLaunch, ProcessSpawnCapability, ProcessSpawnError,
+    ProcessSpawnOutcome, ProcessSpawnProvider, ProcessSpawnRequest, ProcessSpawnResponse,
+    ProcessStdio,
 };
 #[cfg(target_os = "linux")]
 use frankenengine_extension_host::process_spawn::{NativeProcessSpawn, ProcessSpawnPolicy};
-use frankenengine_extension_host::process_spawn::{
-    ProcessExit, ProcessLaunch, ProcessSpawnCapability, ProcessSpawnError, ProcessSpawnOutcome,
-    ProcessSpawnProvider, ProcessSpawnRequest, ProcessSpawnResponse, ProcessStdio,
-};
 
 #[derive(Debug)]
 struct RandomOnlyHostIo;
@@ -109,6 +111,10 @@ impl RecordingProcessSpawn {
 impl ProcessSpawnProvider for RecordingProcessSpawn {
     fn name(&self) -> &str {
         "recording-process-spawn"
+    }
+
+    fn exception_provenance(&self) -> HostIoExceptionProvenance {
+        HostIoExceptionProvenance::ProviderInternal
     }
 
     fn perform(
@@ -709,11 +715,16 @@ fn expected_async_requests() -> Vec<ProcessSpawnRequest> {
 }
 
 fn lower(source: &str) -> Ir3Module {
+    lower_with_provenance(source, HostIoExceptionProvenance::Unknown)
+}
+
+fn lower_with_provenance(source: &str, provenance: HostIoExceptionProvenance) -> Ir3Module {
     let tree = CanonicalEs2020Parser
         .parse_with_options(source, ParseGoal::Script, &ParserOptions::default())
         .expect("child_process specimen should parse");
     let ir0 = Ir0Module::from_syntax_tree(tree, "child-process-foundation.js");
-    let context = LoweringContext::new("trace-bd-x85a7", "decision-bd-x85a7", "policy-bd-x85a7");
+    let context = LoweringContext::new("trace-bd-x85a7", "decision-bd-x85a7", "policy-bd-x85a7")
+        .with_host_io_exception_provenance(provenance);
     lower_ir0_to_ir3(&ir0, &context)
         .expect("child_process specimen should lower")
         .ir3
@@ -1559,20 +1570,24 @@ fn no_mock_native_child_signal_is_audited_and_parent_recovers() {
             "const cp = require('child_process'); cp.execFileSync('native-sh', ['-c', 'ulimit -c 0; kill -SEGV $$']);",
         ))
         .expect_err("a child fatal signal must fail only the guest execution");
-    assert!(matches!(
-        orchestrator.last_failed_host_effect_journal(),
-        [HostEffectJournalEntry::ProcessSpawn {
-            outcome: Ok(ProcessSpawnResponse::Run {
-                exit: ProcessExit {
-                    success: false,
-                    signal: Some(_),
+    let failed_journal = orchestrator.last_failed_host_effect_journal();
+    assert!(
+        matches!(
+            failed_journal,
+            [HostEffectJournalEntry::ProcessSpawn {
+                outcome: Ok(ProcessSpawnResponse::Run {
+                    exit: ProcessExit {
+                        success: false,
+                        signal: Some(_),
+                        ..
+                    },
                     ..
-                },
+                }),
                 ..
-            }),
-            ..
-        }]
-    ));
+            }]
+        ),
+        "expected signal exit in failed host-effect journal, got: {failed_journal:?} (error={error:?})"
+    );
     let failure = error
         .post_cell_failure()
         .expect("the child crash occurred after cell creation");
@@ -2271,11 +2286,14 @@ fn child_stdin_write_and_end_round_trip_bd_m42c2() {
 /// profiles, and the incremental memory charge is checked against a full walk.
 #[cfg(target_os = "linux")]
 fn run_native_process_collection(source: &str, expected: &[&str]) {
-    let module = lower(source);
     for throughput in [false, true] {
         let (provider, _) =
             native_process_provider("native-printf", &["/usr/bin/printf", "/bin/printf"], 30_000);
         let journal = Arc::new(InMemoryHostEffectJournal::recording());
+        let provenance = provider
+            .exception_provenance()
+            .combine(journal.filesystem_exception_provenance());
+        let module = lower_with_provenance(source, provenance);
         journal.begin_execution().expect("begin recording");
         let mut config = if throughput {
             InterpreterConfig::v8_defaults()
@@ -2430,4 +2448,132 @@ fn orchestrator_native_process_collection_respects_the_configured_heap_in_both_p
             .verify()
             .expect("native effects retain their cell authority");
     }
+}
+
+#[derive(Debug)]
+struct UnknownProvenanceProcessSpawn;
+
+impl ProcessSpawnProvider for UnknownProvenanceProcessSpawn {
+    fn name(&self) -> &str {
+        "unknown-provenance-process-spawn"
+    }
+
+    fn perform(
+        &self,
+        _request: &ProcessSpawnRequest,
+        _granted: &[ProcessSpawnCapability],
+    ) -> ProcessSpawnOutcome {
+        Err(ProcessSpawnError::Denied {
+            reason: "custom provider with default Unknown provenance".to_string(),
+        })
+    }
+
+    fn cleanup_handle(&self, _handle: &str) -> ProcessSpawnOutcome {
+        Ok(ProcessSpawnResponse::Cleaned { was_present: false })
+    }
+}
+
+#[derive(Debug)]
+struct BoundedHostIoStub;
+
+impl HostIoProvider for BoundedHostIoStub {
+    fn name(&self) -> &str {
+        "bounded-host-io-stub"
+    }
+
+    fn filesystem_exception_provenance(&self) -> HostIoExceptionProvenance {
+        HostIoExceptionProvenance::ProviderInternal
+    }
+
+    fn perform(&self, _request: &HostIoRequest, _granted: &[HostIoCapability]) -> HostIoOutcome {
+        Err(HostIoError::Denied {
+            reason: "bounded stub".to_string(),
+        })
+    }
+}
+
+#[test]
+fn process_spawn_exception_provenance_is_explicit_and_fail_closed_bd_9vouw_115() {
+    assert_eq!(
+        DenyAllProcessSpawn.exception_provenance(),
+        HostIoExceptionProvenance::Unknown,
+        "DenyAllProcessSpawn must stay fail-closed like DenyAllHostIo"
+    );
+    assert_eq!(
+        UnknownProvenanceProcessSpawn.exception_provenance(),
+        HostIoExceptionProvenance::Unknown,
+        "custom ProcessSpawnProvider must default to Unknown provenance"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let (native, _) =
+            native_process_provider("native-printf", &["/usr/bin/printf", "/bin/printf"], 30_000);
+        assert_eq!(
+            native.exception_provenance(),
+            HostIoExceptionProvenance::ProviderInternal,
+            "NativeProcessSpawn authenticates its bounded provider-internal exception contract"
+        );
+    }
+
+    let callback_package = || {
+        let mut package = process_package(
+            "const cp = require('child_process'); cp.execFile('tool', ['alpha'], { encoding: 'utf8' }, (error, stdout) => console.log(String(error) + ':' + stdout));",
+        );
+        package.capabilities.push("builtin".to_string());
+        package
+    };
+
+    let assert_top_secret_to_internal =
+        |result: Result<_, OrchestratorError>, context: &str| match result {
+            Err(OrchestratorError::Lowering(err)) => match err.as_ref() {
+                LoweringPipelineError::UnauthorizedFlow {
+                    source_label,
+                    sink_clearance,
+                    ..
+                } => {
+                    assert_eq!(*source_label, Label::TopSecret, "{context}");
+                    assert_eq!(*sink_clearance, Label::Internal, "{context}");
+                }
+                other => panic!("{context}: expected UnauthorizedFlow, got {other:?}"),
+            },
+            other => panic!("{context}: expected Lowering(UnauthorizedFlow), got {other:?}"),
+        };
+
+    // 1. Custom provider inheriting default Unknown provenance stays fail-high.
+    let mut unknown_orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
+    unknown_orchestrator.set_process_spawn(
+        Arc::new(UnknownProvenanceProcessSpawn),
+        Arc::new(InMemoryHostEffectJournal::recording()),
+        test_process_authority(),
+    );
+    assert_top_secret_to_internal(
+        unknown_orchestrator.execute(&callback_package()),
+        "custom ProcessSpawnProvider with default Unknown provenance must fail high",
+    );
+
+    // 2. Installing a bounded HostIoProvider alongside an Unknown ProcessSpawnProvider
+    // must STILL fail high (Unknown wins in provenance combination).
+    let mut mixed_orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
+    mixed_orchestrator.set_host_io(Arc::new(BoundedHostIoStub), None);
+    mixed_orchestrator.set_process_spawn(
+        Arc::new(UnknownProvenanceProcessSpawn),
+        Arc::new(InMemoryHostEffectJournal::recording()),
+        test_process_authority(),
+    );
+    assert_top_secret_to_internal(
+        mixed_orchestrator.execute(&callback_package()),
+        "bounded HostIoProvider must not mask an Unknown ProcessSpawnProvider",
+    );
+
+    // 3. Unauthenticated replay journal keeps Unknown provenance even with a bounded provider.
+    let mut replay_orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
+    replay_orchestrator.set_process_spawn(
+        Arc::new(RecordingProcessSpawn::successful(b"replayed")),
+        Arc::new(InMemoryHostEffectJournal::replaying(Vec::new())),
+        test_process_authority(),
+    );
+    assert_top_secret_to_internal(
+        replay_orchestrator.execute(&callback_package()),
+        "unauthenticated replay journal must stay fail-high",
+    );
 }

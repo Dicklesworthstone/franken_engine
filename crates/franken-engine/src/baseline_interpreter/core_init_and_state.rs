@@ -1154,29 +1154,37 @@ impl InterpreterCore {
     /// contract. A module loaded later in the execution must not lose the
     /// provider's authenticated provenance, or trust an unknown replay source.
     pub(super) fn filesystem_exception_provenance(&self) -> HostIoExceptionProvenance {
-        let Some(provider) = self.host_io.as_ref() else {
-            return if self.host_io_recorder.is_none()
-                && self.process_spawn.is_none()
-                && self.host_effect_journal.is_none()
-            {
-                HostIoExceptionProvenance::ProviderInternal
-            } else {
-                HostIoExceptionProvenance::Unknown
-            };
+        let host_io_provenance = match (&self.host_io, &self.host_io_recorder) {
+            (Some(provider), _) => {
+                let effect_source_provenance = self.host_effect_journal.as_ref().map_or_else(
+                    || {
+                        self.host_io_recorder
+                            .as_ref()
+                            .map_or(HostIoExceptionProvenance::ProviderInternal, |recorder| {
+                                recorder.filesystem_exception_provenance()
+                            })
+                    },
+                    |journal| journal.filesystem_exception_provenance(),
+                );
+                provider
+                    .filesystem_exception_provenance()
+                    .combine(effect_source_provenance)
+            }
+            (None, Some(_)) => HostIoExceptionProvenance::Unknown,
+            (None, None) => self
+                .host_effect_journal
+                .as_ref()
+                .map_or(HostIoExceptionProvenance::ProviderInternal, |journal| {
+                    journal.filesystem_exception_provenance()
+                }),
         };
-        let effect_source_provenance = self.host_effect_journal.as_ref().map_or_else(
-            || {
-                self.host_io_recorder
-                    .as_ref()
-                    .map_or(HostIoExceptionProvenance::ProviderInternal, |recorder| {
-                        recorder.filesystem_exception_provenance()
-                    })
-            },
-            |journal| journal.filesystem_exception_provenance(),
-        );
-        provider
-            .filesystem_exception_provenance()
-            .combine(effect_source_provenance)
+        let process_spawn_provenance = self
+            .process_spawn
+            .as_ref()
+            .map_or(HostIoExceptionProvenance::ProviderInternal, |provider| {
+                provider.exception_provenance()
+            });
+        host_io_provenance.combine(process_spawn_provenance)
     }
 
     /// Install the separately admitted process provider and the global journal

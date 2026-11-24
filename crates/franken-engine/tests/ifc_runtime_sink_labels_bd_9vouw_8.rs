@@ -899,12 +899,12 @@ fn console_denies_secret_promise_settlements_before_capturing_output() {
                 core.console_output().is_empty(),
                 "secret text reached console capture"
             );
-            let (outcome, core) =
-                run_settled_public_promise_alias(consumer, Label::Public, rejected);
-            outcome.expect("public settlements remain printable through public aliases");
-            assert_eq!(core.console_output().len(), 1);
+            let (outcome, _) = run_settled_public_promise_alias(consumer, Label::Public, rejected);
+            let result =
+                outcome.expect("public settlements remain printable through public aliases");
+            assert_eq!(result.console_output.len(), 1);
             assert!(
-                core.console_output()[0]
+                result.console_output[0]
                     .message
                     .contains("classified settlement")
             );
@@ -937,12 +937,15 @@ fn network_host_budget_refusals_abort_before_guest_catch_or_continuation() {
         HostIoBudgetError::TooManyInFlight,
         HostIoBudgetError::Revoked,
     ] {
-        for operation in [
-            format!("fetch('{url}');"),
-            format!(
-                "const http = require('http'); const req = http.request('{url}'); \
-                 req.on('error', () => console.log('error-event')); \
-                 req.write('body'); req.end();"
+        for (prologue, operation) in [
+            ("", format!("fetch('{url}');")),
+            (
+                "const http = require('http'); ",
+                format!(
+                    "const req = http.request('{url}'); \
+                     req.on('error', () => console.log('error-event')); \
+                     req.write('body'); req.end();"
+                ),
             ),
         ] {
             let budget = HostIoWorkBudget::new(HostIoBudgetLimits {
@@ -974,7 +977,7 @@ fn network_host_budget_refusals_abort_before_guest_catch_or_continuation() {
             let mut core = InterpreterCore::new(config, "network-host-budget");
             core.set_host_io(Arc::new(provider), Some(transcript.clone()));
             let outcome = core.execute(&lower(&format!(
-                "try {{ {operation} }} catch (error) {{ console.log('caught'); }} \
+                "{prologue}try {{ {operation} }} catch (error) {{ console.log('caught'); }} \
                  console.log('continued');"
             )));
             assert!(
@@ -1045,17 +1048,35 @@ fn ordinary_network_policy_and_transport_failures_preserve_guest_continuation() 
         .collect();
         let mut core = InterpreterCore::new(config, "ordinary-network-failure");
         core.set_host_io(Arc::new(provider), Some(transcript.clone()));
+        // `fetch(url)` lowers to `net:request` wrapped in `promise:resolve`; on
+        // ordinary policy denial or transport timeout, `net:request` yields
+        // `undefined` (no fabricated response), so `fetch` returns a Promise
+        // object fulfilled with `undefined` while guest execution continues.
         let outcome = core.execute(&lower(&format!(
-            "const response = fetch('{url}'); console.log(typeof response); \
-             console.log('continued');"
+            "const response = fetch('{url}'); \
+             console.log(typeof response); \
+             console.log('continued'); \
+             response;"
         )));
-        outcome.expect("ordinary network refusal must not abort guest execution");
-        let messages: Vec<_> = core
-            .console_output()
+        let result = outcome.expect("ordinary network refusal must not abort guest execution");
+        let messages: Vec<_> = result
+            .console_output
             .iter()
             .map(|entry| entry.message.as_str())
             .collect();
-        assert_eq!(messages, ["undefined", "continued"]);
+        assert_eq!(messages, ["object", "continued"]);
+        let Value::Promise(promise_handle) = result.value else {
+            panic!("fetch must return a Promise handle, got {:?}", result.value);
+        };
+        assert_eq!(
+            core.promise_state(promise_handle),
+            Some(
+                frankenengine_engine::promise_model::PromiseState::Fulfilled(
+                    frankenengine_engine::object_model::JsValue::Undefined,
+                )
+            ),
+            "ordinary network refusal must resolve to undefined (no fabricated response)"
+        );
         let entries = transcript.recorded_entries();
         assert_eq!(
             entries.len(),
@@ -1067,7 +1088,15 @@ fn ordinary_network_policy_and_transport_failures_preserve_guest_continuation() 
             HostIoRequest::NetworkRequest { .. }
         ));
         if policy_denial {
-            assert!(matches!(&entries[0].1, Err(HostIoError::Denied { .. })));
+            assert!(
+                matches!(
+                    &entries[0].1,
+                    Err(HostIoError::Io { detail })
+                        if detail.contains("SSRF egress policy blocked non-public destination")
+                ),
+                "expected SSRF egress policy denial, got {:?}",
+                entries[0].1
+            );
             assert_eq!(
                 listener
                     .accept()
@@ -1076,7 +1105,14 @@ fn ordinary_network_policy_and_transport_failures_preserve_guest_continuation() 
                 std::io::ErrorKind::WouldBlock
             );
         } else {
-            assert!(matches!(&entries[0].1, Err(HostIoError::Io { .. })));
+            assert!(
+                matches!(
+                    &entries[0].1,
+                    Err(HostIoError::Io { detail }) if !detail.contains("SSRF egress policy")
+                ),
+                "expected ordinary transport failure, got {:?}",
+                entries[0].1
+            );
             listener.accept().expect("transport reached native socket");
         }
     }

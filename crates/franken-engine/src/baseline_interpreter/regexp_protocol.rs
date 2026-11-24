@@ -42,6 +42,16 @@ const PROTOCOL_PROTOTYPE_NAMES: [&str; 12] = [
     "constructor",
 ];
 
+/// Inputs to ES2024 `GetSubstitution`, bundled to keep helper arity compact.
+struct ProtocolSubstitutionContext<'a> {
+    matched: &'a [u16],
+    string: &'a [u16],
+    position: usize,
+    captures: &'a [Option<Vec<u16>>],
+    named_captures: Option<&'a Value>,
+    template: &'a [u16],
+}
+
 impl InterpreterCore {
     /// Whether the matcher may answer for `receiver`: a RegExp whose only
     /// own property is `lastIndex` (a number), whose prototype is the
@@ -111,20 +121,26 @@ impl InterpreterCore {
         // Guest code runs below while native locals hold values: no
         // collection until this returns.
         self.gc_nested_request = None;
-        let input = self.protocol_to_string(module, string)?;
+        let mut observed = label.clone();
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            observed = observed.join(exec_ctx);
+        }
+        self.observe_pending_protocol_label(&mut observed);
+        self.observe_object_protocol_label(rx, &mut observed);
+        let input = self.protocol_to_string_observed(module, string, &mut observed)?;
         let result = match method {
-            "@@match" => self.regexp_symbol_match_generic(module, rx, &input, label)?,
-            "@@search" => self.regexp_symbol_search_generic(module, rx, &input, label)?,
-            "@@replace" => self.regexp_symbol_replace_generic(module, rx, &input, extra, label)?,
-            "@@matchAll" => self.regexp_symbol_match_all_generic(module, rx, &input, label)?,
-            _ => self.regexp_symbol_split_generic(module, rx, &input, extra, label)?,
+            "@@match" => self.regexp_symbol_match_generic(module, rx, &input, &mut observed)?,
+            "@@search" => self.regexp_symbol_search_generic(module, rx, &input, &mut observed)?,
+            "@@replace" => {
+                self.regexp_symbol_replace_generic(module, rx, &input, extra, &mut observed)?
+            }
+            "@@matchAll" => {
+                self.regexp_symbol_match_all_generic(module, rx, &input, &mut observed)?
+            }
+            _ => self.regexp_symbol_split_generic(module, rx, &input, extra, &mut observed)?,
         };
-        let joined = self
-            .pending_hostcall_result_label
-            .as_ref()
-            .unwrap_or(&Label::Public)
-            .join(label);
-        self.replace_pending_hostcall_result_label(Some(joined))?;
+        self.observe_pending_protocol_label(&mut observed);
+        self.replace_pending_hostcall_result_label(Some(observed))?;
         Ok(Some(result))
     }
 
@@ -140,11 +156,13 @@ impl InterpreterCore {
             return Ok(false);
         }
         self.gc_nested_request = None;
-        let matcher = self.get_v(
-            module,
-            value,
-            &RuntimePropertyKey::Symbol(WellKnownSymbol::Match.id()),
-        )?;
+        let mut observed = Label::Public;
+        self.observe_pending_protocol_label(&mut observed);
+        let key = RuntimePropertyKey::Symbol(WellKnownSymbol::Match.id());
+        let matcher = self.protocol_get_runtime_key_observed(module, value, &key, &mut observed)?;
+        if observed != Label::Public {
+            self.replace_pending_hostcall_result_label(Some(observed))?;
+        }
         if !matches!(matcher, Value::Undefined) {
             return Ok(matcher.is_truthy());
         }
@@ -214,18 +232,26 @@ impl InterpreterCore {
             return Ok(());
         }
         self.gc_nested_request = None;
-        let flags = self.protocol_get(module, &search, "flags")?;
+        let mut observed = Label::Public;
+        self.observe_pending_protocol_label(&mut observed);
+        let flags = self.protocol_get_observed(module, &search, "flags", &mut observed)?;
         if matches!(flags, Value::Undefined | Value::Null) {
+            if observed != Label::Public {
+                self.replace_pending_hostcall_result_label(Some(observed))?;
+            }
             return Err(InterpreterError::TypeError {
                 expected: format!("RegExp flags for String.prototype.{method}"),
                 got: flags.type_name().to_string(),
             });
         }
-        if !self
-            .protocol_to_string(module, flags)?
+        let has_global = self
+            .protocol_to_string_observed(module, flags, &mut observed)?
             .as_utf8_projection()
-            .contains('g')
-        {
+            .contains('g');
+        if observed != Label::Public {
+            self.replace_pending_hostcall_result_label(Some(observed))?;
+        }
+        if !has_global {
             return Err(InterpreterError::TypeError {
                 expected: format!("global RegExp for String.prototype.{method}"),
                 got: "non-global RegExp".to_string(),
@@ -234,17 +260,45 @@ impl InterpreterCore {
         Ok(())
     }
 
-    fn protocol_get(
+    fn observe_pending_protocol_label(&mut self, observed: &mut Label) {
+        if let Some(pending) = self.take_pending_hostcall_result_label() {
+            *observed = observed.join(&pending);
+        }
+    }
+
+    fn observe_object_protocol_label(&self, value: &Value, observed: &mut Label) {
+        if let Value::Object(id) = value
+            && let Some(mutation_label) = self.object_mutation_labels.get(id)
+        {
+            *observed = observed.join(mutation_label);
+        }
+    }
+
+    fn protocol_get_runtime_key_observed(
+        &mut self,
+        module: &Ir3Module,
+        object: &Value,
+        key: &RuntimePropertyKey,
+        observed: &mut Label,
+    ) -> Result<Value, InterpreterError> {
+        self.observe_pending_protocol_label(observed);
+        if let Value::Object(id) = object {
+            *observed = observed.join(&self.runtime_property_label(*id, key));
+        }
+        let value = self.get_v(module, object, key)?;
+        self.observe_pending_protocol_label(observed);
+        Ok(value)
+    }
+
+    fn protocol_get_observed(
         &mut self,
         module: &Ir3Module,
         object: &Value,
         key: &str,
+        observed: &mut Label,
     ) -> Result<Value, InterpreterError> {
-        self.get_v(
-            module,
-            object,
-            &RuntimePropertyKey::String(JsString::from(key)),
-        )
+        let prop_key = RuntimePropertyKey::String(JsString::from(key));
+        self.protocol_get_runtime_key_observed(module, object, &prop_key, observed)
     }
 
     /// ES2020 7.1.12 ToString, running an object's conversion; a Symbol is
@@ -259,6 +313,18 @@ impl InterpreterCore {
             Value::Str(text) => Ok(text),
             other => Ok(JsString::from(self.value_to_string(&other))),
         }
+    }
+
+    fn protocol_to_string_observed(
+        &mut self,
+        module: &Ir3Module,
+        value: Value,
+        observed: &mut Label,
+    ) -> Result<JsString, InterpreterError> {
+        self.observe_pending_protocol_label(observed);
+        let text = self.protocol_to_string(module, value)?;
+        self.observe_pending_protocol_label(observed);
+        Ok(text)
     }
 
     /// ES2020 7.1.5 ToIntegerOrInfinity, after ToNumber (an object's
@@ -279,14 +345,27 @@ impl InterpreterCore {
         Ok(if number.is_nan() { 0.0 } else { number.trunc() })
     }
 
-    /// ES2020 7.1.20 ToLength.
-    fn protocol_to_length(
+    fn protocol_to_integer_observed(
         &mut self,
         module: &Ir3Module,
         value: Value,
+        observed: &mut Label,
+    ) -> Result<f64, InterpreterError> {
+        self.observe_pending_protocol_label(observed);
+        let number = self.protocol_to_integer(module, value)?;
+        self.observe_pending_protocol_label(observed);
+        Ok(number)
+    }
+
+    /// ES2020 7.1.20 ToLength.
+    fn protocol_to_length_observed(
+        &mut self,
+        module: &Ir3Module,
+        value: Value,
+        observed: &mut Label,
     ) -> Result<f64, InterpreterError> {
         Ok(self
-            .protocol_to_integer(module, value)?
+            .protocol_to_integer_observed(module, value, observed)?
             .clamp(0.0, MAX_SAFE_INTEGER as f64))
     }
 
@@ -301,13 +380,15 @@ impl InterpreterCore {
 
     /// Set(O, key, value, true) (ES2020 7.3.4): a failed set is a
     /// TypeError.
-    fn protocol_set(
+    fn protocol_set_observed(
         &mut self,
         module: &Ir3Module,
         object: &Value,
         key: &str,
         value: Value,
+        observed: &mut Label,
     ) -> Result<(), InterpreterError> {
+        self.observe_pending_protocol_label(observed);
         // Functions, promises, generators and iterators are objects too.
         // Resolve their ordinary storage without substituting that backing
         // object for the receiver seen by a setter or Proxy trap.
@@ -317,21 +398,51 @@ impl InterpreterCore {
                 got: object.type_name().to_string(),
             });
         };
+        let prop_key = RuntimePropertyKey::String(JsString::from(key));
         let set = self.proxy_aware_set_runtime_property(
             Some(module),
             id,
-            &RuntimePropertyKey::String(JsString::from(key)),
+            &prop_key,
             value,
             object.clone(),
             0,
         )?;
+        self.observe_pending_protocol_label(observed);
         if !set {
             return Err(InterpreterError::TypeError {
                 expected: format!("a writable {key}"),
                 got: "a property that cannot be set".to_string(),
             });
         }
+        if *observed != Label::Public {
+            self.join_object_mutation_label(id, observed)?;
+            if self
+                .heap
+                .get(id.0 as usize)
+                .is_some_and(|stored| stored.contains_own_runtime_property(&prop_key))
+            {
+                self.set_own_runtime_property_label(id, &prop_key, observed)?;
+            }
+        }
         Ok(())
+    }
+
+    fn alloc_protocol_array_with_label(
+        &mut self,
+        values: &[Value],
+        label: &Label,
+    ) -> Result<ObjectId, InterpreterError> {
+        let array_id = self.alloc_array_from_values(values)?;
+        if *label != Label::Public {
+            self.join_object_mutation_label(array_id, label)?;
+            let length_key = RuntimePropertyKey::String(JsString::from("length"));
+            self.set_own_runtime_property_label(array_id, &length_key, label)?;
+            for index in 0..values.len() {
+                let key = RuntimePropertyKey::String(JsString::from(index.to_string()));
+                self.set_own_runtime_property_label(array_id, &key, label)?;
+            }
+        }
+        Ok(array_id)
     }
 
     /// ES2020 21.2.5.2.1 RegExpExec(R, S): a callable `exec` other than the
@@ -342,14 +453,17 @@ impl InterpreterCore {
         module: &Ir3Module,
         rx: &Value,
         input: &JsString,
-        label: &Label,
+        observed: &mut Label,
     ) -> Result<Value, InterpreterError> {
-        let exec = self.protocol_get(module, rx, "exec")?;
+        let exec = self.protocol_get_observed(module, rx, "exec", observed)?;
         let intrinsic = matches!(&exec, Value::BuiltinFunction(builtin)
             if builtin.kind == BuiltinFunctionKind::RegExpPrototypeExec);
         let subject = Value::Str(input.clone());
         if exec.is_callable() && !intrinsic {
-            return self.regexp_call_user_exec(module, exec, rx, &subject, Some(label.clone()));
+            let result =
+                self.regexp_call_user_exec(module, exec, rx, &subject, Some(observed.clone()))?;
+            self.observe_pending_protocol_label(observed);
+            return Ok(result);
         }
         if self.regexp_source_flags_from_value(rx).is_none() {
             return Err(InterpreterError::TypeError {
@@ -357,8 +471,19 @@ impl InterpreterCore {
                 got: rx.type_name().to_string(),
             });
         }
+        self.observe_object_protocol_label(rx, observed);
+        if let Value::Object(rx_id) = rx {
+            let last_index_key = RuntimePropertyKey::String(JsString::from("lastIndex"));
+            *observed = observed.join(&self.runtime_property_label(*rx_id, &last_index_key));
+        }
         let last_index = self.regexp_coerced_last_index(module, rx)?;
-        self.regexp_prototype_exec_from(rx.clone(), &subject, last_index)
+        self.observe_pending_protocol_label(observed);
+        if *observed != Label::Public {
+            self.replace_pending_hostcall_result_label(Some(observed.clone()))?;
+        }
+        let result = self.regexp_prototype_exec_from(rx.clone(), &subject, last_index)?;
+        self.observe_pending_protocol_label(observed);
+        Ok(result)
     }
 
     /// ES2024 22.2.7.3 AdvanceStringIndex.
@@ -379,10 +504,11 @@ impl InterpreterCore {
         &mut self,
         module: &Ir3Module,
         rx: &Value,
+        observed: &mut Label,
     ) -> Result<String, InterpreterError> {
-        let flags = self.protocol_get(module, rx, "flags")?;
+        let flags = self.protocol_get_observed(module, rx, "flags", observed)?;
         Ok(self
-            .protocol_to_string(module, flags)?
+            .protocol_to_string_observed(module, flags, observed)?
             .as_utf8_projection()
             .to_string())
     }
@@ -395,11 +521,18 @@ impl InterpreterCore {
         rx: &Value,
         units: &[u16],
         full_unicode: bool,
+        observed: &mut Label,
     ) -> Result<(), InterpreterError> {
-        let last_index = self.protocol_get(module, rx, "lastIndex")?;
-        let this_index = self.protocol_to_length(module, last_index)?;
+        let last_index = self.protocol_get_observed(module, rx, "lastIndex", observed)?;
+        let this_index = self.protocol_to_length_observed(module, last_index, observed)?;
         let next = Self::advance_string_index(units, this_index, full_unicode);
-        self.protocol_set(module, rx, "lastIndex", Self::protocol_number(next))
+        self.protocol_set_observed(
+            module,
+            rx,
+            "lastIndex",
+            Self::protocol_number(next),
+            observed,
+        )
     }
 
     /// ES2024 22.2.6.8 RegExp.prototype[@@match].
@@ -408,33 +541,35 @@ impl InterpreterCore {
         module: &Ir3Module,
         rx: &Value,
         input: &JsString,
-        label: &Label,
+        observed: &mut Label,
     ) -> Result<Value, InterpreterError> {
-        let flags = self.regexp_protocol_flags(module, rx)?;
+        let flags = self.regexp_protocol_flags(module, rx, observed)?;
         if !flags.contains('g') {
-            return self.regexp_exec_generic(module, rx, input, label);
+            return self.regexp_exec_generic(module, rx, input, observed);
         }
         let full_unicode = flags.contains('u') || flags.contains('v');
-        self.protocol_set(module, rx, "lastIndex", Value::Int(0))?;
+        self.protocol_set_observed(module, rx, "lastIndex", Value::Int(0), observed)?;
         let units = input.code_units_vec();
         let mut matches = Vec::new();
         loop {
             // A guest exec decides when this ends; each step costs an
             // instruction of the run's budget.
             self.charge_property_copy_work()?;
-            let result = self.regexp_exec_generic(module, rx, input, label)?;
+            let result = self.regexp_exec_generic(module, rx, input, observed)?;
             if matches!(result, Value::Null) {
                 if matches.is_empty() {
                     return Ok(Value::Null);
                 }
-                return Ok(Value::Object(self.alloc_array_from_values(&matches)?));
+                return Ok(Value::Object(
+                    self.alloc_protocol_array_with_label(&matches, observed)?,
+                ));
             }
-            let matched = self.protocol_get(module, &result, "0")?;
-            let matched = self.protocol_to_string(module, matched)?;
+            let matched = self.protocol_get_observed(module, &result, "0", observed)?;
+            let matched = self.protocol_to_string_observed(module, matched, observed)?;
             let empty = matched.utf16_len() == 0;
             matches.push(Value::Str(matched));
             if empty {
-                self.regexp_protocol_step_past_empty(module, rx, &units, full_unicode)?;
+                self.regexp_protocol_step_past_empty(module, rx, &units, full_unicode, observed)?;
             }
         }
     }
@@ -445,26 +580,26 @@ impl InterpreterCore {
         module: &Ir3Module,
         rx: &Value,
         input: &JsString,
-        label: &Label,
+        observed: &mut Label,
     ) -> Result<Value, InterpreterError> {
-        let previous = self.protocol_get(module, rx, "lastIndex")?;
+        let previous = self.protocol_get_observed(module, rx, "lastIndex", observed)?;
         let positive_zero = |value: &Value| match value {
             Value::Int(0) => true,
             Value::Float(number) => number.0 == 0.0 && number.0.is_sign_positive(),
             _ => false,
         };
         if !positive_zero(&previous) {
-            self.protocol_set(module, rx, "lastIndex", Value::Int(0))?;
+            self.protocol_set_observed(module, rx, "lastIndex", Value::Int(0), observed)?;
         }
-        let result = self.regexp_exec_generic(module, rx, input, label)?;
-        let current = self.protocol_get(module, rx, "lastIndex")?;
+        let result = self.regexp_exec_generic(module, rx, input, observed)?;
+        let current = self.protocol_get_observed(module, rx, "lastIndex", observed)?;
         if !Self::same_value(&current, &previous) {
-            self.protocol_set(module, rx, "lastIndex", previous)?;
+            self.protocol_set_observed(module, rx, "lastIndex", previous, observed)?;
         }
         if matches!(result, Value::Null) {
             return Ok(Value::Int(-1));
         }
-        self.protocol_get(module, &result, "index")
+        self.protocol_get_observed(module, &result, "index", observed)
     }
 
     /// ES2024 22.2.6.11 RegExp.prototype[@@replace].
@@ -474,7 +609,7 @@ impl InterpreterCore {
         rx: &Value,
         input: &JsString,
         replace_value: Value,
-        label: &Label,
+        observed: &mut Label,
     ) -> Result<Value, InterpreterError> {
         let units = input.code_units_vec();
         let length = units.len();
@@ -482,19 +617,19 @@ impl InterpreterCore {
         let template = if functional {
             Vec::new()
         } else {
-            self.protocol_to_string(module, replace_value.clone())?
+            self.protocol_to_string_observed(module, replace_value.clone(), observed)?
                 .code_units_vec()
         };
-        let flags = self.regexp_protocol_flags(module, rx)?;
+        let flags = self.regexp_protocol_flags(module, rx, observed)?;
         let global = flags.contains('g');
         let full_unicode = flags.contains('u') || flags.contains('v');
         if global {
-            self.protocol_set(module, rx, "lastIndex", Value::Int(0))?;
+            self.protocol_set_observed(module, rx, "lastIndex", Value::Int(0), observed)?;
         }
         let mut results = Vec::new();
         loop {
             self.charge_property_copy_work()?;
-            let result = self.regexp_exec_generic(module, rx, input, label)?;
+            let result = self.regexp_exec_generic(module, rx, input, observed)?;
             if matches!(result, Value::Null) {
                 break;
             }
@@ -502,37 +637,52 @@ impl InterpreterCore {
             if !global {
                 break;
             }
-            let matched = self.protocol_get(module, &result, "0")?;
-            if self.protocol_to_string(module, matched)?.utf16_len() == 0 {
-                self.regexp_protocol_step_past_empty(module, rx, &units, full_unicode)?;
+            let matched = self.protocol_get_observed(module, &result, "0", observed)?;
+            if self
+                .protocol_to_string_observed(module, matched, observed)?
+                .utf16_len()
+                == 0
+            {
+                self.regexp_protocol_step_past_empty(module, rx, &units, full_unicode, observed)?;
             }
         }
 
         let mut accumulated = Vec::<u16>::new();
         let mut next_source_position = 0usize;
         for result in results {
-            let result_length = self.protocol_get(module, &result, "length")?;
-            let result_length = self.protocol_to_length(module, result_length)?;
+            let result_length = self.protocol_get_observed(module, &result, "length", observed)?;
+            let result_length =
+                self.protocol_to_length_observed(module, result_length, observed)?;
             let capture_count = (result_length - 1.0).max(0.0);
-            let matched = self.protocol_get(module, &result, "0")?;
-            let matched = self.protocol_to_string(module, matched)?.code_units_vec();
-            let position = self.protocol_get(module, &result, "index")?;
+            let matched = self.protocol_get_observed(module, &result, "0", observed)?;
+            let matched = self
+                .protocol_to_string_observed(module, matched, observed)?
+                .code_units_vec();
+            let position = self.protocol_get_observed(module, &result, "index", observed)?;
             let position = self
-                .protocol_to_integer(module, position)?
+                .protocol_to_integer_observed(module, position, observed)?
                 .clamp(0.0, length as f64) as usize;
             let mut captures = Vec::<Option<Vec<u16>>>::new();
             let mut index = 1.0;
             while index <= capture_count {
                 self.charge_property_copy_work()?;
-                let capture = self.protocol_get(module, &result, &(index as u64).to_string())?;
+                let capture = self.protocol_get_observed(
+                    module,
+                    &result,
+                    &(index as u64).to_string(),
+                    observed,
+                )?;
                 captures.push(if matches!(capture, Value::Undefined) {
                     None
                 } else {
-                    Some(self.protocol_to_string(module, capture)?.code_units_vec())
+                    Some(
+                        self.protocol_to_string_observed(module, capture, observed)?
+                            .code_units_vec(),
+                    )
                 });
                 index += 1.0;
             }
-            let named_captures = self.protocol_get(module, &result, "groups")?;
+            let named_captures = self.protocol_get_observed(module, &result, "groups", observed)?;
             let replacement = if functional {
                 let mut arguments = vec![Value::Str(JsString::from_code_units(&matched))];
                 arguments.extend(captures.iter().map(|capture| {
@@ -550,16 +700,14 @@ impl InterpreterCore {
                     replace_value.clone(),
                     Value::Undefined,
                     arguments,
-                    Some(label.clone()),
+                    Some(observed.clone()),
                 )?;
-                let joined = self
-                    .pending_hostcall_result_label
-                    .as_ref()
-                    .unwrap_or(&Label::Public)
-                    .join(&result_label);
-                self.replace_pending_hostcall_result_label(Some(joined))?;
+                *observed = observed.join(&result_label);
+                self.observe_pending_protocol_label(observed);
+                self.replace_pending_hostcall_result_label(Some(observed.clone()))?;
                 self.observe_scoped_callback_result()?;
-                self.protocol_to_string(module, value)?.code_units_vec()
+                self.protocol_to_string_observed(module, value, observed)?
+                    .code_units_vec()
             } else {
                 // ToObject(namedCaptures): null is a TypeError; a primitive
                 // reads its prototype's properties, as its wrapper would.
@@ -575,12 +723,15 @@ impl InterpreterCore {
                 };
                 self.protocol_get_substitution(
                     module,
-                    &matched,
-                    &units,
-                    position,
-                    &captures,
-                    named.as_ref(),
-                    &template,
+                    &ProtocolSubstitutionContext {
+                        matched: &matched,
+                        string: &units,
+                        position,
+                        captures: &captures,
+                        named_captures: named.as_ref(),
+                        template: &template,
+                    },
+                    observed,
                 )?
             };
             if position >= next_source_position {
@@ -599,29 +750,24 @@ impl InterpreterCore {
 
     /// ES2024 22.1.3.19.1 GetSubstitution over UTF-16, with `$<name>` read
     /// from a groups object through [[Get]] and ToString.
-    #[allow(clippy::too_many_arguments)]
     fn protocol_get_substitution(
         &mut self,
         module: &Ir3Module,
-        matched: &[u16],
-        string: &[u16],
-        position: usize,
-        captures: &[Option<Vec<u16>>],
-        named_captures: Option<&Value>,
-        template: &[u16],
+        ctx: &ProtocolSubstitutionContext<'_>,
+        observed: &mut Label,
     ) -> Result<Vec<u16>, InterpreterError> {
         const DOLLAR: u16 = b'$' as u16;
         let is_digit = |unit: u16| (u16::from(b'0')..=u16::from(b'9')).contains(&unit);
-        let tail = (position + matched.len()).min(string.len());
-        let capture_count = captures.len();
-        let mut result = Vec::with_capacity(template.len());
+        let tail = (ctx.position + ctx.matched.len()).min(ctx.string.len());
+        let capture_count = ctx.captures.len();
+        let mut result = Vec::with_capacity(ctx.template.len());
         let mut at = 0usize;
-        while at < template.len() {
+        while at < ctx.template.len() {
             // A template can expand far beyond its own length (`$'`
             // repeated), so the expansion is bounded while it is built.
             self.check_string_limit(result.len())?;
-            let unit = template[at];
-            let Some(&next) = template.get(at + 1).filter(|_| unit == DOLLAR) else {
+            let unit = ctx.template[at];
+            let Some(&next) = ctx.template.get(at + 1).filter(|_| unit == DOLLAR) else {
                 result.push(unit);
                 at += 1;
                 continue;
@@ -632,20 +778,21 @@ impl InterpreterCore {
                     at += 2;
                 }
                 n if n == u16::from(b'&') => {
-                    result.extend_from_slice(matched);
+                    result.extend_from_slice(ctx.matched);
                     at += 2;
                 }
                 n if n == u16::from(b'`') => {
-                    result.extend_from_slice(&string[..position.min(string.len())]);
+                    result.extend_from_slice(&ctx.string[..ctx.position.min(ctx.string.len())]);
                     at += 2;
                 }
                 n if n == u16::from(b'\'') => {
-                    result.extend_from_slice(&string[tail..]);
+                    result.extend_from_slice(&ctx.string[tail..]);
                     at += 2;
                 }
                 n if is_digit(n) => {
                     let first = usize::from(n - u16::from(b'0'));
-                    let two_digit = template
+                    let two_digit = ctx
+                        .template
                         .get(at + 2)
                         .copied()
                         .filter(|unit| is_digit(*unit))
@@ -656,32 +803,37 @@ impl InterpreterCore {
                         None => (first, 1),
                     };
                     if (1..=capture_count).contains(&index) {
-                        if let Some(capture) = &captures[index - 1] {
+                        if let Some(capture) = &ctx.captures[index - 1] {
                             result.extend_from_slice(capture);
                         }
                     } else {
-                        result.extend_from_slice(&template[at..at + 1 + digits]);
+                        result.extend_from_slice(&ctx.template[at..at + 1 + digits]);
                     }
                     at += 1 + digits;
                 }
                 n if n == u16::from(b'<') => {
-                    let Some(groups) = named_captures else {
-                        result.extend_from_slice(&template[at..at + 2]);
+                    let Some(groups) = ctx.named_captures else {
+                        result.extend_from_slice(&ctx.template[at..at + 2]);
                         at += 2;
                         continue;
                     };
-                    let Some(close) = template[at + 2..]
+                    let Some(close) = ctx.template[at + 2..]
                         .iter()
                         .position(|unit| *unit == u16::from(b'>'))
                     else {
-                        result.extend_from_slice(&template[at..at + 2]);
+                        result.extend_from_slice(&ctx.template[at..at + 2]);
                         at += 2;
                         continue;
                     };
-                    let name = JsString::from_code_units(&template[at + 2..at + 2 + close]);
-                    let capture = self.get_v(module, groups, &RuntimePropertyKey::String(name))?;
+                    let name = JsString::from_code_units(&ctx.template[at + 2..at + 2 + close]);
+                    let prop_key = RuntimePropertyKey::String(name);
+                    let capture = self
+                        .protocol_get_runtime_key_observed(module, groups, &prop_key, observed)?;
                     if !matches!(capture, Value::Undefined) {
-                        result.extend(self.protocol_to_string(module, capture)?.code_units_vec());
+                        result.extend(
+                            self.protocol_to_string_observed(module, capture, observed)?
+                                .code_units_vec(),
+                        );
                     }
                     at += 3 + close;
                 }
@@ -699,9 +851,10 @@ impl InterpreterCore {
         &mut self,
         module: &Ir3Module,
         rx: &Value,
+        observed: &mut Label,
     ) -> Result<Value, InterpreterError> {
         let intrinsic = Value::BuiltinFunction(BuiltinFunction::standard_constructor("RegExp"));
-        let constructor = self.protocol_get(module, rx, "constructor")?;
+        let constructor = self.protocol_get_observed(module, rx, "constructor", observed)?;
         if matches!(constructor, Value::Undefined) {
             return Ok(intrinsic);
         }
@@ -711,7 +864,10 @@ impl InterpreterCore {
                 got: constructor.type_name().to_string(),
             });
         }
-        match self.species_of_constructor(module, &constructor)? {
+        self.observe_pending_protocol_label(observed);
+        let species = self.species_of_constructor(module, &constructor)?;
+        self.observe_pending_protocol_label(observed);
+        match species {
             Value::Undefined | Value::Null => Ok(intrinsic),
             species if self.is_constructible_value(&species) => Ok(species),
             other => Err(InterpreterError::TypeError {
@@ -729,7 +885,7 @@ impl InterpreterCore {
         species: Value,
         rx: &Value,
         flags: String,
-        label: &Label,
+        observed: &mut Label,
     ) -> Result<Value, InterpreterError> {
         let (matcher, matcher_label) = self.invoke_inline_construct_with_labels(
             Some(module),
@@ -737,16 +893,13 @@ impl InterpreterCore {
             vec![rx.clone(), Value::str(flags)],
             Some(IsolatedCallLabels {
                 receiver: Label::Public,
-                arguments: IsolatedArgumentLabels::Uniform(label.clone()),
+                arguments: IsolatedArgumentLabels::Uniform(observed.clone()),
             }),
             None,
         )?;
-        let joined = self
-            .pending_hostcall_result_label
-            .as_ref()
-            .unwrap_or(&Label::Public)
-            .join(&matcher_label);
-        self.replace_pending_hostcall_result_label(Some(joined))?;
+        *observed = observed.join(&matcher_label);
+        self.observe_pending_protocol_label(observed);
+        self.replace_pending_hostcall_result_label(Some(observed.clone()))?;
         self.observe_scoped_callback_result()?;
         Ok(matcher)
     }
@@ -760,22 +913,23 @@ impl InterpreterCore {
         module: &Ir3Module,
         rx: &Value,
         input: &JsString,
-        label: &Label,
+        observed: &mut Label,
     ) -> Result<Value, InterpreterError> {
-        let species = self.regexp_species_constructor(module, rx)?;
-        let flags = self.regexp_protocol_flags(module, rx)?;
+        let species = self.regexp_species_constructor(module, rx, observed)?;
+        let flags = self.regexp_protocol_flags(module, rx, observed)?;
         let global = flags.contains('g');
         let full_unicode = flags.contains('u') || flags.contains('v');
-        let matcher = self.regexp_construct_matcher(module, species, rx, flags, label)?;
-        let last_index = self.protocol_get(module, rx, "lastIndex")?;
-        let last_index = self.protocol_to_length(module, last_index)?;
-        self.protocol_set(
+        let matcher = self.regexp_construct_matcher(module, species, rx, flags, observed)?;
+        let last_index = self.protocol_get_observed(module, rx, "lastIndex", observed)?;
+        let last_index = self.protocol_to_length_observed(module, last_index, observed)?;
+        self.protocol_set_observed(
             module,
             &matcher,
             "lastIndex",
             Self::protocol_number(last_index),
+            observed,
         )?;
-        self.create_regexp_string_iterator(matcher, input.clone(), global, full_unicode, label)
+        self.create_regexp_string_iterator(matcher, input.clone(), global, full_unicode, observed)
     }
 
     /// One step of %RegExpStringIteratorPrototype%.next (ES2024 22.2.9.2.1)
@@ -796,12 +950,24 @@ impl InterpreterCore {
         // Guest code runs below while native locals hold values: no
         // collection until this returns.
         self.gc_nested_request = None;
-        let result = self.regexp_exec_generic(module, rx, input, label)?;
+        let mut observed = label.clone();
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            observed = observed.join(exec_ctx);
+        }
+        self.observe_pending_protocol_label(&mut observed);
+        self.observe_object_protocol_label(rx, &mut observed);
+        let result = self.regexp_exec_generic(module, rx, input, &mut observed)?;
         if !matches!(result, Value::Null) && global {
-            let matched = self.protocol_get(module, &result, "0")?;
-            if self.protocol_to_string(module, matched)?.utf16_len() == 0 {
-                let last_index = self.protocol_get(module, rx, "lastIndex")?;
-                let this_index = self.protocol_to_length(module, last_index)?;
+            let matched = self.protocol_get_observed(module, &result, "0", &mut observed)?;
+            if self
+                .protocol_to_string_observed(module, matched, &mut observed)?
+                .utf16_len()
+                == 0
+            {
+                let last_index =
+                    self.protocol_get_observed(module, rx, "lastIndex", &mut observed)?;
+                let this_index =
+                    self.protocol_to_length_observed(module, last_index, &mut observed)?;
                 // AdvanceStringIndex by code unit lookups: the subject's
                 // whole code-unit vector per empty match would make a run
                 // of empty matches quadratic.
@@ -814,15 +980,22 @@ impl InterpreterCore {
                         .code_unit_at(this_index as usize + 1)
                         .is_some_and(|unit| (0xDC00..=0xDFFF).contains(&unit));
                 let next = this_index + if surrogate_pair { 2.0 } else { 1.0 };
-                self.protocol_set(module, rx, "lastIndex", Self::protocol_number(next))?;
+                self.protocol_set_observed(
+                    module,
+                    rx,
+                    "lastIndex",
+                    Self::protocol_number(next),
+                    &mut observed,
+                )?;
             }
         }
-        let joined = self
-            .pending_hostcall_result_label
-            .as_ref()
-            .unwrap_or(&Label::Public)
-            .join(label);
-        self.replace_pending_hostcall_result_label(Some(joined))?;
+        self.observe_pending_protocol_label(&mut observed);
+        if observed != Label::Public
+            && let Value::Object(result_id) = result
+        {
+            self.join_object_mutation_label(result_id, &observed)?;
+        }
+        self.replace_pending_hostcall_result_label(Some(observed))?;
         Ok((!matches!(result, Value::Null)).then_some(result))
     }
 
@@ -844,14 +1017,22 @@ impl InterpreterCore {
         // Guest code runs below while native locals hold values: no
         // collection until this returns.
         self.gc_nested_request = None;
+        let mut observed = label.clone();
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            observed = observed.join(exec_ctx);
+        }
+        self.observe_pending_protocol_label(&mut observed);
         let source = match regexp {
             Value::Undefined => String::new(),
             other => self
-                .protocol_to_string(module, other)?
+                .protocol_to_string_observed(module, other, &mut observed)?
                 .as_utf8_projection()
                 .to_string(),
         };
         let rx = self.alloc_regexp_object(source, "g".to_string())?;
+        if observed != Label::Public {
+            self.join_object_mutation_label(rx, &observed)?;
+        }
         let rx_value = Value::Object(rx);
         let key = RuntimePropertyKey::Symbol(WellKnownSymbol::MatchAll.id());
         if !self.regexp_uses_builtin_symbol_method(rx, &key) {
@@ -861,6 +1042,7 @@ impl InterpreterCore {
                 &key,
                 rx_value.clone(),
             )?;
+            self.observe_pending_protocol_label(&mut observed);
             match method {
                 Value::BuiltinFunction(builtin)
                     if builtin.kind == BuiltinFunctionKind::RegExpSymbolMethod
@@ -872,9 +1054,9 @@ impl InterpreterCore {
                             method,
                             rx_value,
                             vec![Value::Str(input)],
-                            Some(label.clone()),
+                            Some(observed.clone()),
                         )?;
-                    self.replace_pending_hostcall_result_label(Some(label.join(&result_label)))?;
+                    self.replace_pending_hostcall_result_label(Some(observed.join(&result_label)))?;
                     return Ok(result);
                 }
                 other => {
@@ -886,7 +1068,7 @@ impl InterpreterCore {
             }
         }
         if self.regexp_is_pristine(&rx_value) {
-            return self.string_match_all_value(&input, &rx_value, label);
+            return self.string_match_all_value(&input, &rx_value, &observed);
         }
         self.regexp_symbol_method_generic(
             module,
@@ -894,7 +1076,7 @@ impl InterpreterCore {
             &rx_value,
             Value::Str(input),
             Value::Undefined,
-            label,
+            &observed,
         )?
         .ok_or_else(|| InterpreterError::InternalError {
             details: "@@matchAll left the RegExp protocol".to_string(),
@@ -908,22 +1090,22 @@ impl InterpreterCore {
         rx: &Value,
         input: &JsString,
         limit: Value,
-        label: &Label,
+        observed: &mut Label,
     ) -> Result<Value, InterpreterError> {
-        let species = self.regexp_species_constructor(module, rx)?;
-        let flags = self.regexp_protocol_flags(module, rx)?;
+        let species = self.regexp_species_constructor(module, rx, observed)?;
+        let flags = self.regexp_protocol_flags(module, rx, observed)?;
         let unicode_matching = flags.contains('u') || flags.contains('v');
         let new_flags = if flags.contains('y') {
             flags
         } else {
             format!("{flags}y")
         };
-        let splitter = self.regexp_construct_matcher(module, species, rx, new_flags, label)?;
+        let splitter = self.regexp_construct_matcher(module, species, rx, new_flags, observed)?;
         // ToUint32(limit), 2^32 - 1 for undefined.
         let limit = if matches!(limit, Value::Undefined) {
             u64::from(u32::MAX)
         } else {
-            let integer = self.protocol_to_integer(module, limit)?;
+            let integer = self.protocol_to_integer_observed(module, limit, observed)?;
             if integer.is_finite() {
                 integer.rem_euclid(4_294_967_296.0) as u64
             } else {
@@ -932,37 +1114,43 @@ impl InterpreterCore {
         };
         let mut parts = Vec::<Value>::new();
         if limit == 0 {
-            return Ok(Value::Object(self.alloc_array_from_values(&parts)?));
+            return Ok(Value::Object(
+                self.alloc_protocol_array_with_label(&parts, observed)?,
+            ));
         }
         let units = input.code_units_vec();
         let size = units.len();
         if size == 0 {
             if matches!(
-                self.regexp_exec_generic(module, &splitter, input, label)?,
+                self.regexp_exec_generic(module, &splitter, input, observed)?,
                 Value::Null
             ) {
                 parts.push(Value::Str(input.clone()));
             }
-            return Ok(Value::Object(self.alloc_array_from_values(&parts)?));
+            return Ok(Value::Object(
+                self.alloc_protocol_array_with_label(&parts, observed)?,
+            ));
         }
         let mut start = 0usize;
         let mut at = start;
         while at < size {
             self.charge_property_copy_work()?;
-            self.protocol_set(
+            self.protocol_set_observed(
                 module,
                 &splitter,
                 "lastIndex",
                 Self::protocol_number(at as f64),
+                observed,
             )?;
-            let found = self.regexp_exec_generic(module, &splitter, input, label)?;
+            let found = self.regexp_exec_generic(module, &splitter, input, observed)?;
             if matches!(found, Value::Null) {
                 at = Self::advance_string_index(&units, at as f64, unicode_matching) as usize;
                 continue;
             }
-            let last_index = self.protocol_get(module, &splitter, "lastIndex")?;
+            let last_index =
+                self.protocol_get_observed(module, &splitter, "lastIndex", observed)?;
             let end = self
-                .protocol_to_length(module, last_index)?
+                .protocol_to_length_observed(module, last_index, observed)?
                 .min(size as f64) as usize;
             if end == start {
                 at = Self::advance_string_index(&units, at as f64, unicode_matching) as usize;
@@ -970,23 +1158,35 @@ impl InterpreterCore {
             }
             parts.push(Value::Str(JsString::from_code_units(&units[start..at])));
             if parts.len() as u64 == limit {
-                return Ok(Value::Object(self.alloc_array_from_values(&parts)?));
+                return Ok(Value::Object(
+                    self.alloc_protocol_array_with_label(&parts, observed)?,
+                ));
             }
             start = end;
-            let found_length = self.protocol_get(module, &found, "length")?;
-            let capture_count = (self.protocol_to_length(module, found_length)? - 1.0).max(0.0);
+            let found_length = self.protocol_get_observed(module, &found, "length", observed)?;
+            let capture_count =
+                (self.protocol_to_length_observed(module, found_length, observed)? - 1.0).max(0.0);
             let mut index = 1.0;
             while index <= capture_count {
                 self.charge_property_copy_work()?;
-                parts.push(self.protocol_get(module, &found, &(index as u64).to_string())?);
+                parts.push(self.protocol_get_observed(
+                    module,
+                    &found,
+                    &(index as u64).to_string(),
+                    observed,
+                )?);
                 if parts.len() as u64 == limit {
-                    return Ok(Value::Object(self.alloc_array_from_values(&parts)?));
+                    return Ok(Value::Object(
+                        self.alloc_protocol_array_with_label(&parts, observed)?,
+                    ));
                 }
                 index += 1.0;
             }
             at = start;
         }
         parts.push(Value::Str(JsString::from_code_units(&units[start..size])));
-        Ok(Value::Object(self.alloc_array_from_values(&parts)?))
+        Ok(Value::Object(
+            self.alloc_protocol_array_with_label(&parts, observed)?,
+        ))
     }
 }

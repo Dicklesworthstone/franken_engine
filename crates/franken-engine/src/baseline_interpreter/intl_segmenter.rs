@@ -77,6 +77,15 @@ impl InterpreterCore {
         resolved: ObjectId,
         input: String,
     ) -> Result<Value, InterpreterError> {
+        let mut observed = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public);
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            observed = observed.join(exec_ctx);
+        }
+        if let Some(resolved_label) = self.object_mutation_labels.get(&resolved) {
+            observed = observed.join(resolved_label);
+        }
         let granularity = match self
             .heap
             .get(resolved.0 as usize)
@@ -139,6 +148,11 @@ impl InterpreterCore {
             Self::segment_builtin("iterator", storage),
         )?;
         self.set_own_property_attributes(object, &iterator, NON_ENUMERABLE_DATA_ATTRIBUTES)?;
+        if observed != Label::Public {
+            self.join_object_mutation_label(storage, &observed)?;
+            self.join_object_mutation_label(object, &observed)?;
+            self.replace_pending_hostcall_result_label(Some(observed))?;
+        }
         Ok(Value::Object(object))
     }
 
@@ -242,10 +256,27 @@ impl InterpreterCore {
                 })?;
         match method {
             "next" => return self.segment_iterator_next(bound),
-            "self" => return Ok(Value::Object(bound)),
+            "self" => {
+                if let Some(bound_label) = self.object_mutation_labels.get(&bound).cloned()
+                    && bound_label != Label::Public
+                {
+                    self.join_into_pending_hostcall_result_label(Some(bound_label))?;
+                }
+                return Ok(Value::Object(bound));
+            }
             "iterator" => return self.segment_iterator(bound),
             "containing" => {}
             _ => return Err(Self::segment_state_error()),
+        }
+        let mut observed = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public)
+            .join(&self.join_arg_range_label(args)?);
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            observed = observed.join(exec_ctx);
+        }
+        if let Some(storage_label) = self.object_mutation_labels.get(&bound) {
+            observed = observed.join(storage_label);
         }
         let (input, count) = self.segment_storage_info(bound)?;
         // ToIntegerOrInfinity may call guest code. Canonical storage is not
@@ -254,13 +285,26 @@ impl InterpreterCore {
             None | Some(Value::Undefined) => 0.0,
             Some(value) => {
                 let number = self.intl_to_number(module, value)?;
+                if let Some(coercion_label) = self.take_pending_hostcall_result_label() {
+                    observed = observed.join(&coercion_label);
+                }
                 if number.is_nan() { 0.0 } else { number.trunc() }
             }
         };
         if index < 0.0 || index >= input.utf16_len() as f64 {
+            if observed != Label::Public {
+                self.replace_pending_hostcall_result_label(Some(observed))?;
+            }
             return Ok(Value::Undefined);
         }
-        self.segment_containing(bound, &input, count, index as usize)
+        let result = self.segment_containing(bound, &input, count, index as usize)?;
+        if observed != Label::Public {
+            if let Value::Object(record_id) = result {
+                self.taint_intl_object_properties(record_id, &observed)?;
+            }
+            self.replace_pending_hostcall_result_label(Some(observed))?;
+        }
+        Ok(result)
     }
 
     fn segment_containing(
@@ -311,6 +355,14 @@ impl InterpreterCore {
     /// and its IteratorResult, while concurrent iterators keep separate state.
     fn segment_iterator(&mut self, storage: ObjectId) -> Result<Value, InterpreterError> {
         self.segment_storage_info(storage)?;
+        let mut observed = self
+            .object_mutation_labels
+            .get(&storage)
+            .cloned()
+            .unwrap_or(Label::Public);
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            observed = observed.join(exec_ctx);
+        }
         let state = self.alloc_object_with_properties(&[
             ("__storage", Value::Object(storage)),
             ("__cursor", Value::Int(0)),
@@ -344,6 +396,11 @@ impl InterpreterCore {
                 configurable: true,
             },
         )?;
+        if observed != Label::Public {
+            self.join_object_mutation_label(state, &observed)?;
+            self.join_object_mutation_label(iterator, &observed)?;
+            self.join_into_pending_hostcall_result_label(Some(observed))?;
+        }
         Ok(Value::Object(iterator))
     }
 
@@ -351,13 +408,27 @@ impl InterpreterCore {
         &mut self,
         value: Value,
         done: bool,
+        label: &Label,
     ) -> Result<Value, InterpreterError> {
-        self.alloc_object_with_properties(&[("value", value), ("done", Value::Bool(done))])
-            .map(Value::Object)
+        let result =
+            self.alloc_object_with_properties(&[("value", value), ("done", Value::Bool(done))])?;
+        if *label != Label::Public {
+            self.taint_intl_object_properties(result, label)?;
+            self.join_into_pending_hostcall_result_label(Some(label.clone()))?;
+        }
+        Ok(Value::Object(result))
     }
 
     fn segment_iterator_next(&mut self, state: ObjectId) -> Result<Value, InterpreterError> {
         self.json_charge_work()?;
+        let mut observed = self
+            .object_mutation_labels
+            .get(&state)
+            .cloned()
+            .unwrap_or(Label::Public);
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            observed = observed.join(exec_ctx);
+        }
         let slots = self
             .heap
             .get(state.0 as usize)
@@ -369,22 +440,31 @@ impl InterpreterCore {
             })
             .ok_or_else(Self::segment_state_error)?;
         if matches!(&slots.0, Some(Value::Undefined)) {
-            return self.segment_iterator_result(Value::Undefined, true);
+            return self.segment_iterator_result(Value::Undefined, true, &observed);
         }
         let (Some(Value::Object(storage)), Some(Value::Int(cursor))) = slots else {
             return Err(Self::segment_state_error());
         };
+        if let Some(storage_label) = self.object_mutation_labels.get(&storage) {
+            observed = observed.join(storage_label);
+        }
         let cursor = usize::try_from(cursor).map_err(|_| Self::segment_state_error())?;
         let (input, count) = self.segment_storage_info(storage)?;
         if cursor >= count {
             // Exhaustion is sticky and no longer retains the input/records
             // solely for this iterator. Subsequent calls still get fresh results.
             self.set_object_property(state, "__storage".to_string(), Value::Undefined)?;
-            return self.segment_iterator_result(Value::Undefined, true);
+            if observed != Label::Public {
+                self.join_object_mutation_label(state, &observed)?;
+            }
+            return self.segment_iterator_result(Value::Undefined, true, &observed);
         }
         let segment = self.segment_data_at(storage, cursor)?;
         let record = self.segment_record(&segment, &input)?;
-        let result = self.segment_iterator_result(Value::Object(record), false)?;
+        if observed != Label::Public {
+            self.taint_intl_object_properties(record, &observed)?;
+        }
+        let result = self.segment_iterator_result(Value::Object(record), false, &observed)?;
         // cursor < count <= i64::MAX, so advancing cannot overflow.
         self.set_object_property(
             state,

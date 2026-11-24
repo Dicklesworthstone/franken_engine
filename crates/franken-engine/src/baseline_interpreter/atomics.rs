@@ -118,9 +118,20 @@ impl InterpreterCore {
             .as_deref()
             .unwrap_or_default()
             .to_string();
+        let mut observed_label = self.join_arg_range_label(args)?;
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            observed_label = observed_label.join(exec_ctx);
+        }
         if method == "isLockFree" {
             // V8 reports 1, 2, 4 and 8 byte accesses as lock-free.
+            self.clear_pending_hostcall_result_label();
             let size = self.atomics_integer_arg(module, args, 0)?;
+            if let Some(coerce_label) = self.take_pending_hostcall_result_label() {
+                observed_label = observed_label.join(&coerce_label);
+            }
+            if observed_label != Label::Public {
+                self.replace_pending_hostcall_result_label(Some(observed_label))?;
+            }
             return Ok(Value::Bool(matches!(size, 1.0 | 2.0 | 4.0 | 8.0)));
         }
         let waitable = matches!(method.as_str(), "wait" | "waitAsync" | "notify");
@@ -134,23 +145,47 @@ impl InterpreterCore {
                 ),
             });
         }
+        self.clear_pending_hostcall_result_label();
         let index = self.atomics_index(module, args, &view)?;
-        let result = self.atomics_operation(module, &method, args, &view, index)?;
-        // IFC, after any guest conversion code has run: a write joins every
-        // argument's label into the bytes, and an answer read from (or
-        // compared against) the element carries the bytes' label, as the
-        // typed array element paths do.
-        if !matches!(method.as_str(), "load" | "wait" | "waitAsync" | "notify") {
-            let written = self.join_arg_range_label(args)?;
-            self.join_binary_storage_label(view.buffer, &written)?;
+        if let Some(index_label) = self.take_pending_hostcall_result_label() {
+            observed_label = observed_label.join(&index_label);
         }
-        if method != "notify" {
-            let storage = self.binary_storage_label(view.buffer);
-            let pending = self
-                .pending_hostcall_result_label
-                .clone()
-                .unwrap_or(Label::Public)
-                .join(&storage);
+        let result =
+            self.atomics_operation(module, &method, args, &view, index, &mut observed_label)?;
+        // IFC, after any guest conversion code has run: a write joins every
+        // argument, coercion, and active-branch label into the bytes, and an
+        // answer read from (or compared against) the element carries the
+        // bytes' label, as the typed array element paths do.
+        if !matches!(method.as_str(), "load" | "wait" | "waitAsync" | "notify")
+            && observed_label != Label::Public
+        {
+            self.join_binary_storage_label(view.buffer, &observed_label)?;
+            self.join_object_mutation_label(view.buffer, &observed_label)?;
+        }
+        let storage = self.binary_storage_label(view.buffer);
+        let pending = self
+            .pending_hostcall_result_label
+            .clone()
+            .unwrap_or(Label::Public)
+            .join(&observed_label)
+            .join(&storage);
+        if method == "waitAsync"
+            && let Value::Object(result_id) = result
+            && pending != Label::Public
+        {
+            self.join_object_mutation_label(result_id, &pending)?;
+            self.set_own_runtime_property_label(
+                result_id,
+                &RuntimePropertyKey::String(JsString::from("async")),
+                &pending,
+            )?;
+            self.set_own_runtime_property_label(
+                result_id,
+                &RuntimePropertyKey::String(JsString::from("value")),
+                &pending,
+            )?;
+        }
+        if pending != Label::Public {
             self.replace_pending_hostcall_result_label(Some(pending))?;
         }
         Ok(result)
@@ -164,16 +199,25 @@ impl InterpreterCore {
         args: RegRange,
         view: &TypedArrayView,
         index: usize,
+        observed_label: &mut Label,
     ) -> Result<Value, InterpreterError> {
         match method {
             "load" => self.atomics_read(view, index),
             "store" => {
+                self.clear_pending_hostcall_result_label();
                 let value = self.atomics_value_arg(module, args, 2, view.kind)?;
+                if let Some(val_label) = self.take_pending_hostcall_result_label() {
+                    *observed_label = observed_label.join(&val_label);
+                }
                 self.atomics_write(view, index, &value)?;
                 Ok(value)
             }
             "add" | "sub" | "and" | "or" | "xor" | "exchange" => {
+                self.clear_pending_hostcall_result_label();
                 let value = self.atomics_value_arg(module, args, 2, view.kind)?;
+                if let Some(val_label) = self.take_pending_hostcall_result_label() {
+                    *observed_label = observed_label.join(&val_label);
+                }
                 let operand = Self::atomics_bits(view.kind, &value)?;
                 let old = self.atomics_read(view, index)?;
                 let old_bits = Self::atomics_bits(view.kind, &old)?;
@@ -189,8 +233,16 @@ impl InterpreterCore {
                 Ok(old)
             }
             "compareExchange" => {
+                self.clear_pending_hostcall_result_label();
                 let expected = self.atomics_value_arg(module, args, 2, view.kind)?;
+                if let Some(exp_label) = self.take_pending_hostcall_result_label() {
+                    *observed_label = observed_label.join(&exp_label);
+                }
+                self.clear_pending_hostcall_result_label();
                 let replacement = self.atomics_value_arg(module, args, 3, view.kind)?;
+                if let Some(rep_label) = self.take_pending_hostcall_result_label() {
+                    *observed_label = observed_label.join(&rep_label);
+                }
                 let old = self.atomics_read(view, index)?;
                 if Self::atomics_bits(view.kind, &old)? == Self::atomics_bits(view.kind, &expected)?
                 {
@@ -199,8 +251,16 @@ impl InterpreterCore {
                 Ok(old)
             }
             "wait" => {
+                self.clear_pending_hostcall_result_label();
                 let expected = self.atomics_value_arg(module, args, 2, view.kind)?;
+                if let Some(exp_label) = self.take_pending_hostcall_result_label() {
+                    *observed_label = observed_label.join(&exp_label);
+                }
+                self.clear_pending_hostcall_result_label();
                 let timeout = self.atomics_timeout_arg(module, args)?;
+                if let Some(timeout_label) = self.take_pending_hostcall_result_label() {
+                    *observed_label = observed_label.join(&timeout_label);
+                }
                 let current = self.atomics_read(view, index)?;
                 if Self::atomics_bits(view.kind, &current)?
                     != Self::atomics_bits(view.kind, &expected)?
@@ -228,8 +288,16 @@ impl InterpreterCore {
                 Ok(Value::str("timed-out"))
             }
             "waitAsync" => {
+                self.clear_pending_hostcall_result_label();
                 let expected = self.atomics_value_arg(module, args, 2, view.kind)?;
+                if let Some(exp_label) = self.take_pending_hostcall_result_label() {
+                    *observed_label = observed_label.join(&exp_label);
+                }
+                self.clear_pending_hostcall_result_label();
                 let timeout = self.atomics_timeout_arg(module, args)?;
+                if let Some(timeout_label) = self.take_pending_hostcall_result_label() {
+                    *observed_label = observed_label.join(&timeout_label);
+                }
                 let current = self.atomics_read(view, index)?;
                 let settled = if Self::atomics_bits(view.kind, &current)?
                     != Self::atomics_bits(view.kind, &expected)?
@@ -256,11 +324,15 @@ impl InterpreterCore {
             "notify" => {
                 // ES2024 25.4.15 step 3: undefined is +Infinity, else
                 // ToIntegerOrInfinity clamped at 0.
+                self.clear_pending_hostcall_result_label();
                 let count = if matches!(self.builtin_arg(args, 2)?, None | Some(Value::Undefined)) {
                     f64::INFINITY
                 } else {
                     self.atomics_integer_arg(module, args, 2)?.max(0.0)
                 };
+                if let Some(count_label) = self.take_pending_hostcall_result_label() {
+                    *observed_label = observed_label.join(&count_label);
+                }
                 // Count conversion is observable even for an unshared view,
                 // but that view has no waiter list to scan (25.4.10 step 6).
                 if !self
@@ -271,8 +343,7 @@ impl InterpreterCore {
                     return Ok(Value::Int(0));
                 }
                 let byte_index = Self::atomics_byte_index(view, index);
-                let label = self.join_arg_range_label(args)?;
-                self.notify_atomics_waiters(view.buffer, byte_index, count, &label)
+                self.notify_atomics_waiters(view.buffer, byte_index, count, observed_label)
                     .map(Value::Int)
             }
             _ => Err(InterpreterError::TypeError {

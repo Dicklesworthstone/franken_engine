@@ -433,13 +433,28 @@ impl InterpreterCore {
         constructor: Value,
         reason: Value,
     ) -> Result<Value, InterpreterError> {
+        let mut label = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public);
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            label = label.join(exec_ctx);
+        }
+        if let Value::Object(reason_id) = &reason
+            && let Some(reason_label) = self.object_mutation_labels.get(reason_id)
+        {
+            label = label.join(reason_label);
+        }
         let capability =
             self.new_promise_capability_record(module, constructor, vec![reason.clone()])?;
-        self.invoke_inline_method_call(
+        if let Some(pending) = self.pending_hostcall_result_label.as_ref() {
+            label = label.join(pending);
+        }
+        self.invoke_inline_method_call_with_argument_label(
             Some(module),
             capability.reject.clone(),
             Value::Undefined,
             vec![reason],
+            Some(label),
         )?;
         Ok(capability.promise)
     }
@@ -812,7 +827,10 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         let constructor = Self::promise_static_this(receiver, name)?;
         let iterable = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-        let registration_label = self.join_arg_range_with_object_mutation_label(args)?;
+        let mut registration_label = self.join_arg_range_with_object_mutation_label(args)?;
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            registration_label = registration_label.join(exec_ctx);
+        }
         self.replace_pending_hostcall_result_label(Some(
             registration_label.join(
                 self.pending_hostcall_result_label
@@ -1071,6 +1089,15 @@ impl InterpreterCore {
             )?;
         } else {
             let array = self.alloc_array_from_values(&gathered)?;
+            if label != Label::Public {
+                self.join_object_mutation_label(array, &label)?;
+                let length_key = RuntimePropertyKey::String(JsString::from("length"));
+                self.set_own_runtime_property_label(array, &length_key, &label)?;
+                for index in 0..gathered.len() {
+                    let key = RuntimePropertyKey::String(JsString::from(index.to_string()));
+                    self.set_own_runtime_property_label(array, &key, &label)?;
+                }
+            }
             let resolve = self.capability_holder_slot(shared, CAPABILITY_RESOLVE);
             self.invoke_inline_method_call_with_argument_label(
                 Some(module),
@@ -1108,7 +1135,10 @@ impl InterpreterCore {
         // a failed admission must not silently turn a later invocation into a
         // successful no-op with the aggregate permanently pending.
         let value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-        let label = self.join_arg_range_with_object_mutation_label(args)?;
+        let mut label = self.join_arg_range_with_object_mutation_label(args)?;
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            label = label.join(exec_ctx);
+        }
         let (Value::Int(index), Value::Object(shared)) = (
             self.capability_holder_slot(holder, ELEMENT_INDEX),
             self.capability_holder_slot(holder, ELEMENT_SHARED),
@@ -1127,6 +1157,13 @@ impl InterpreterCore {
                     ("status", Value::str("fulfilled")),
                     ("value", value),
                 ])?;
+                if label != Label::Public {
+                    self.join_object_mutation_label(entry, &label)?;
+                    for prop_name in ["status", "value"] {
+                        let key = RuntimePropertyKey::String(JsString::from(prop_name));
+                        self.set_own_runtime_property_label(entry, &key, &label)?;
+                    }
+                }
                 (PromiseCombinatorKind::AllSettled, Value::Object(entry))
             }
             BuiltinFunctionKind::PromiseAllSettledRejectElement => {
@@ -1134,6 +1171,13 @@ impl InterpreterCore {
                     ("status", Value::str("rejected")),
                     ("reason", value),
                 ])?;
+                if label != Label::Public {
+                    self.join_object_mutation_label(entry, &label)?;
+                    for prop_name in ["status", "reason"] {
+                        let key = RuntimePropertyKey::String(JsString::from(prop_name));
+                        self.set_own_runtime_property_label(entry, &key, &label)?;
+                    }
+                }
                 (PromiseCombinatorKind::AllSettled, Value::Object(entry))
             }
             BuiltinFunctionKind::PromiseAnyRejectElement => (PromiseCombinatorKind::Any, value),

@@ -62,6 +62,12 @@ impl InterpreterCore {
         let prototype = self.ensure_builtin_prototype(TEXT_ENCODER_TYPE)?;
         let encoder = self.alloc_object_with_prototype(Some(prototype))?;
         self.set_object_brand(encoder, TEXT_ENCODER_TYPE)?;
+        if let Some(exec_ctx) = self.active_execution_context_label().cloned()
+            && exec_ctx != Label::Public
+        {
+            self.join_object_mutation_label(encoder, &exec_ctx)?;
+            self.join_into_pending_hostcall_result_label(Some(exec_ctx))?;
+        }
         Ok(Value::Object(encoder))
     }
 
@@ -71,6 +77,13 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
+        let mut observed = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public)
+            .join(&self.join_arg_range_label(args)?);
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            observed = observed.join(exec_ctx);
+        }
         let label = match self.arg_or_undefined(args, 0)? {
             Value::Undefined => "utf-8".to_string(),
             Value::Str(label) => label.to_string(),
@@ -82,6 +95,12 @@ impl InterpreterCore {
             })?;
         let (fatal, ignore_bom) = match self.arg_or_undefined(args, 1)? {
             Value::Object(options) => {
+                if let Some(mutation_label) = self.object_mutation_labels.get(&options) {
+                    observed = observed.join(mutation_label);
+                }
+                let fatal_key = RuntimePropertyKey::String(JsString::from("fatal"));
+                observed = observed.join(&self.runtime_property_label(options, &fatal_key));
+                self.clear_pending_hostcall_result_label();
                 let fatal = self.proxy_aware_get_property(
                     module,
                     options,
@@ -89,6 +108,12 @@ impl InterpreterCore {
                     Value::Object(options),
                     0,
                 )?;
+                if let Some(getter_label) = self.take_pending_hostcall_result_label() {
+                    observed = observed.join(&getter_label);
+                }
+                let ignore_bom_key = RuntimePropertyKey::String(JsString::from("ignoreBOM"));
+                observed = observed.join(&self.runtime_property_label(options, &ignore_bom_key));
+                self.clear_pending_hostcall_result_label();
                 let ignore_bom = self.proxy_aware_get_property(
                     module,
                     options,
@@ -96,6 +121,9 @@ impl InterpreterCore {
                     Value::Object(options),
                     0,
                 )?;
+                if let Some(getter_label) = self.take_pending_hostcall_result_label() {
+                    observed = observed.join(&getter_label);
+                }
                 (fatal.is_truthy(), ignore_bom.is_truthy())
             }
             _ => (false, false),
@@ -112,6 +140,10 @@ impl InterpreterCore {
                 state: 0,
             }),
         )?;
+        if observed != Label::Public {
+            self.join_object_mutation_label(decoder, &observed)?;
+            self.replace_pending_hostcall_result_label(Some(observed))?;
+        }
         Ok(Value::Object(decoder))
     }
 
@@ -147,20 +179,38 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         match method {
             "encode" => {
-                self.text_codec_receiver(&receiver, TEXT_ENCODER_TYPE, method)?;
+                let encoder = self.text_codec_receiver(&receiver, TEXT_ENCODER_TYPE, method)?;
                 let text = self.text_codec_input_string(args)?;
-                let label = self.join_arg_range_with_object_mutation_label(args)?;
+                let mut label = self.join_arg_range_with_object_mutation_label(args)?;
+                if let Some(exec_ctx) = self.active_execution_context_label() {
+                    label = label.join(exec_ctx);
+                }
+                if let Some(encoder_label) = self.object_mutation_labels.get(&encoder) {
+                    label = label.join(encoder_label);
+                }
                 // The canonical projection already implements USVString's
                 // lone-surrogate replacement; do not transcode it twice.
                 let bytes = text.as_utf8_projection().as_bytes();
                 let view = self.alloc_uint8_array_from_bytes(bytes)?;
                 if label != Label::Public {
                     self.join_binary_storage_label(view, &label)?;
+                    self.join_object_mutation_label(view, &label)?;
+                    for prop_name in ["length", "byteLength", "byteOffset"] {
+                        let key = RuntimePropertyKey::String(JsString::from(prop_name));
+                        if self
+                            .heap
+                            .get(view.0 as usize)
+                            .is_some_and(|object| object.contains_own_runtime_property(&key))
+                        {
+                            self.set_own_runtime_property_label(view, &key, &label)?;
+                        }
+                    }
+                    self.join_into_pending_hostcall_result_label(Some(label))?;
                 }
                 Ok(Value::Object(view))
             }
             "encodeInto" => {
-                self.text_codec_receiver(&receiver, TEXT_ENCODER_TYPE, method)?;
+                let encoder = self.text_codec_receiver(&receiver, TEXT_ENCODER_TYPE, method)?;
                 let text = self.text_codec_input_string(args)?;
                 let destination = self.arg_or_undefined(args, 1)?;
                 let (dest_id, view) = match &destination {
@@ -201,7 +251,13 @@ impl InterpreterCore {
                         got: "a detached or out-of-bounds view".to_string(),
                     });
                 }
-                let label = self.join_arg_range_with_object_mutation_label(args)?;
+                let mut label = self.join_arg_range_with_object_mutation_label(args)?;
+                if let Some(exec_ctx) = self.active_execution_context_label() {
+                    label = label.join(exec_ctx);
+                }
+                if let Some(encoder_label) = self.object_mutation_labels.get(&encoder) {
+                    label = label.join(encoder_label);
+                }
                 if label != Label::Public {
                     self.join_binary_storage_label(dest_id, &label)?;
                 }
@@ -216,22 +272,50 @@ impl InterpreterCore {
                     "written".to_string(),
                     Value::Int(i64::try_from(written).unwrap_or(i64::MAX)),
                 )?;
+                if label != Label::Public {
+                    self.join_object_mutation_label(result, &label)?;
+                    for prop_name in ["read", "written"] {
+                        let key = RuntimePropertyKey::String(JsString::from(prop_name));
+                        self.set_own_runtime_property_label(result, &key, &label)?;
+                    }
+                    self.join_into_pending_hostcall_result_label(Some(label))?;
+                }
                 Ok(Value::Object(result))
             }
             "decode" => {
                 let decoder = self.text_codec_receiver(&receiver, TEXT_DECODER_TYPE, method)?;
                 let input = self.arg_or_undefined(args, 0)?;
+                let mut observed = self
+                    .take_pending_hostcall_result_label()
+                    .unwrap_or(Label::Public);
+                if let Some(exec_ctx) = self.active_execution_context_label() {
+                    observed = observed.join(exec_ctx);
+                }
+                if let Some(decoder_label) = self.object_mutation_labels.get(&decoder) {
+                    observed = observed.join(decoder_label);
+                }
                 let stream = match self.arg_or_undefined(args, 1)? {
                     Value::Undefined | Value::Null => false,
-                    Value::Object(options) => self
-                        .proxy_aware_get_property(
+                    Value::Object(options) => {
+                        if let Some(opt_label) = self.object_mutation_labels.get(&options) {
+                            observed = observed.join(opt_label);
+                        }
+                        let stream_key = RuntimePropertyKey::String(JsString::from("stream"));
+                        observed =
+                            observed.join(&self.runtime_property_label(options, &stream_key));
+                        self.clear_pending_hostcall_result_label();
+                        let value = self.proxy_aware_get_property(
                             module,
                             options,
                             "stream",
                             Value::Object(options),
                             0,
-                        )?
-                        .is_truthy(),
+                        )?;
+                        if let Some(getter_label) = self.take_pending_hostcall_result_label() {
+                            observed = observed.join(&getter_label);
+                        }
+                        value.is_truthy()
+                    }
                     other => {
                         return Err(InterpreterError::TypeError {
                             expected: "an options object for TextDecoder.prototype.decode"
@@ -247,10 +331,13 @@ impl InterpreterCore {
                 // output, carried streaming state, and fatal/detached TypeErrors
                 // all retain it.
                 if let Value::Object(input_id) = &input {
-                    let input_storage_label = self.binary_storage_label(*input_id);
-                    if input_storage_label != Label::Public {
-                        self.join_into_pending_hostcall_result_label(Some(input_storage_label))?;
+                    observed = observed.join(&self.binary_storage_label(*input_id));
+                    if let Some(input_mut_label) = self.object_mutation_labels.get(input_id) {
+                        observed = observed.join(input_mut_label);
                     }
+                }
+                if observed != Label::Public {
+                    self.join_into_pending_hostcall_result_label(Some(observed.clone()))?;
                 }
                 // Option accessors may reenter decode or mutate the input.
                 // Validate after them, before admitting decoder provenance.
@@ -284,7 +371,9 @@ impl InterpreterCore {
                 // a public suffix must not declassify a secret prefix, and a
                 // secret `options.stream` getter must taint the buffered state.
                 if stream || state.streaming {
-                    let mut label = self.join_arg_range_with_object_mutation_label(args)?;
+                    let mut label = self
+                        .join_arg_range_with_object_mutation_label(args)?
+                        .join(&observed);
                     if let Some(pending) = &self.pending_hostcall_result_label {
                         label = label.join(pending);
                     }
@@ -300,10 +389,10 @@ impl InterpreterCore {
                     }
                 });
                 // Both the decoded text and any fatal decode TypeError depend on
-                // previously buffered bytes, so publish the decoder's provenance
-                // before rejecting invalid data: "\u20ac" (or a fatal error) from
-                // a secret E2 82 and a public suffix must not declassify to Public.
-                if carried {
+                // previously buffered bytes or the decoder's construction
+                // options (encoding/fatal/ignoreBOM), so publish the decoder's
+                // provenance before rejecting invalid data.
+                if carried || self.object_mutation_labels.contains_key(&decoder) {
                     let state_label = self.object_mutation_labels.get(&decoder).cloned();
                     self.join_into_pending_hostcall_result_label(state_label)?;
                 }

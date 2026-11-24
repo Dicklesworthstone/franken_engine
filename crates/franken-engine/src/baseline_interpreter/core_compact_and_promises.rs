@@ -2285,19 +2285,19 @@ impl InterpreterCore {
         let stored_label = self.runtime_property_label(object_id, key);
         // Publish before Get: a getter that throws still carries the property
         // selection provenance. Successful callback labels join this value.
-        let label = self
+        let prior_label = self
             .pending_hostcall_result_label
             .as_ref()
             .unwrap_or(&Label::Public)
             .join(&stored_label);
-        self.replace_pending_hostcall_result_label(Some(label))?;
+        self.replace_pending_hostcall_result_label(Some(prior_label.clone()))?;
         self.observe_scoped_callback_result()?;
         let value = self.proxy_aware_get_runtime_property(module, object_id, key, receiver, 0);
         let label = self
             .pending_hostcall_result_label
             .as_ref()
             .unwrap_or(&Label::Public)
-            .join(&stored_label);
+            .join(&prior_label);
         self.replace_pending_hostcall_result_label(Some(label))?;
         self.observe_scoped_callback_result()?;
         value
@@ -2940,9 +2940,13 @@ impl InterpreterCore {
             start: args.start.saturating_add(1),
             count: args.count.saturating_sub(1),
         };
-        let message = self.error_message_from_args(module, message_args)?;
-        self.initialize_error_object(error_id, message)?;
+        let (message, msg_label) = self.error_message_with_label_from_args(module, message_args)?;
+        self.initialize_error_object_with_label(error_id, message, &msg_label)?;
         self.install_error_cause(error_id, message_args)?;
+        let prior_pending = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public)
+            .join(&msg_label);
         let errors = self.iterable_to_array(
             module,
             RegRange {
@@ -2951,16 +2955,19 @@ impl InterpreterCore {
             },
         )?;
         let key = RuntimePropertyKey::String(JsString::from("errors"));
-        let mut label = if args.count > 0 {
-            self.get_register_label(args.start)?.clone()
-        } else {
-            Label::Public
-        };
+        let mut label = self.clone_active_execution_context_label()?;
+        if args.count > 0 {
+            label = label.join(self.get_register_label(args.start)?);
+        }
         if let Some(iteration_label) = self.take_pending_hostcall_result_label() {
             label = label.join(&iteration_label);
         }
         self.set_own_runtime_property_label(error_id, &key, &label)?;
         self.set_object_property(error_id, "errors".to_string(), errors)?;
+        let combined_pending = prior_pending.join(&label);
+        if combined_pending != Label::Public {
+            self.replace_pending_hostcall_result_label(Some(combined_pending))?;
+        }
         self.set_own_property_attributes(error_id, &key, NON_ENUMERABLE_DATA_ATTRIBUTES)
     }
 
@@ -2971,11 +2978,14 @@ impl InterpreterCore {
         name: &str,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
-        let message = self.error_message_from_args(module, args)?;
+        let (message, msg_label) = self.error_message_with_label_from_args(module, args)?;
         let prototype = self.ensure_builtin_prototype(name)?;
         let error_id = self.alloc_object_with_prototype(Some(prototype))?;
-        self.initialize_error_object(error_id, message)?;
+        self.initialize_error_object_with_label(error_id, message, &msg_label)?;
         self.install_error_cause(error_id, args)?;
+        if msg_label != Label::Public {
+            self.join_into_pending_hostcall_result_label(Some(msg_label))?;
+        }
 
         Ok(Value::Object(error_id))
     }
@@ -3006,10 +3016,50 @@ impl InterpreterCore {
             return Ok(());
         };
         let key = RuntimePropertyKey::String(JsString::from("cause"));
-        let label = self.get_register_label(options_register)?.clone();
+        let mut presence_label = self.get_register_label(options_register)?.clone();
+        if let Some(mut_label) = self.object_mutation_labels.get(&options) {
+            presence_label = presence_label.join(mut_label);
+        }
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            presence_label = presence_label.join(exec_ctx);
+        }
+        let label = presence_label.join(&self.runtime_property_label(options, &key));
         self.set_own_runtime_property_label(object_id, &key, &label)?;
         self.set_object_property(object_id, "cause".to_string(), cause)?;
+        if presence_label != Label::Public {
+            self.join_into_pending_hostcall_result_label(Some(presence_label))?;
+        }
         self.set_own_property_attributes(object_id, &key, NON_ENUMERABLE_DATA_ATTRIBUTES)
+    }
+
+    pub(super) fn initialize_error_object_with_label(
+        &mut self,
+        object_id: ObjectId,
+        message: Option<String>,
+        message_label: &Label,
+    ) -> Result<(), InterpreterError> {
+        let has_message = message.is_some();
+        self.initialize_error_object(object_id, message)?;
+        let name_label = self.runtime_property_label(
+            object_id,
+            &RuntimePropertyKey::String(JsString::from("name")),
+        );
+        if has_message && message_label != &Label::Public {
+            self.set_own_runtime_property_label(
+                object_id,
+                &RuntimePropertyKey::String(JsString::from("message")),
+                message_label,
+            )?;
+        }
+        let stack_label = message_label.join(&name_label);
+        if stack_label != Label::Public {
+            self.set_own_runtime_property_label(
+                object_id,
+                &RuntimePropertyKey::String(JsString::from("stack")),
+                &stack_label,
+            )?;
+        }
+        Ok(())
     }
 
     /// An engine-raised error named `name` (native faults, host errors). Its
@@ -3088,6 +3138,15 @@ impl InterpreterCore {
         &mut self,
         next_value: Option<Value>,
     ) -> Result<Value, InterpreterError> {
+        self.alloc_iterator_result_object_with_label(next_value, &Label::Public, &Label::Public)
+    }
+
+    pub(super) fn alloc_iterator_result_object_with_label(
+        &mut self,
+        next_value: Option<Value>,
+        value_label: &Label,
+        done_label: &Label,
+    ) -> Result<Value, InterpreterError> {
         let result_id = self.alloc_object_with_prototype(None)?;
         let (value, done) = match next_value {
             Some(value) => (value, false),
@@ -3095,6 +3154,22 @@ impl InterpreterCore {
         };
         self.set_object_property(result_id, "value".to_string(), value)?;
         self.set_object_property(result_id, "done".to_string(), Value::Bool(done))?;
+        let combined_value_label = value_label.join(done_label);
+        if combined_value_label != Label::Public {
+            self.set_own_runtime_property_label(
+                result_id,
+                &RuntimePropertyKey::String(JsString::from("value")),
+                &combined_value_label,
+            )?;
+            self.join_object_mutation_label(result_id, &combined_value_label)?;
+        }
+        if done_label != &Label::Public {
+            self.set_own_runtime_property_label(
+                result_id,
+                &RuntimePropertyKey::String(JsString::from("done")),
+                done_label,
+            )?;
+        }
         Ok(Value::Object(result_id))
     }
 
@@ -4720,16 +4795,35 @@ impl InterpreterCore {
         subject: &JsString,
         pattern: &Value,
     ) -> Result<Value, InterpreterError> {
+        let mut observed = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public);
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            observed = observed.join(exec_ctx);
+        }
+        if let Value::Object(pat_id) = pattern
+            && let Some(mutation_label) = self.object_mutation_labels.get(pat_id)
+        {
+            observed = observed.join(mutation_label);
+        }
         if let Some((source, flags)) = self.regexp_source_flags_from_value(pattern) {
             // ES2020 21.2.5.6 @@match: a non-global pattern is one
             // RegExpExec, so a sticky one matches at (and updates)
             // `lastIndex`; a global one first sets `lastIndex` to 0, which
             // is where the exec loop leaves it.
             if !flags.contains('g') {
+                if observed != Label::Public {
+                    self.replace_pending_hostcall_result_label(Some(observed))?;
+                }
                 return self.regexp_prototype_exec(pattern.clone(), &Value::Str(subject.clone()));
             }
             if let Value::Object(regexp_id) = pattern {
                 self.set_regexp_last_index(*regexp_id, 0)?;
+                if observed != Label::Public {
+                    self.join_object_mutation_label(*regexp_id, &observed)?;
+                    let last_index_key = RuntimePropertyKey::String(JsString::from("lastIndex"));
+                    self.set_own_runtime_property_label(*regexp_id, &last_index_key, &observed)?;
+                }
             }
             let regex = self.compile_regexp_pattern(&source, &flags)?;
             let prepared =
@@ -4764,7 +4858,14 @@ impl InterpreterCore {
                     count.to_string(),
                     Value::Str(self.decode_regexp_text(&prepared, &input[from..to])?),
                 )?;
+                if observed != Label::Public {
+                    let key = RuntimePropertyKey::String(JsString::from(count.to_string()));
+                    self.set_own_runtime_property_label(result_id, &key, &observed)?;
+                }
                 count = count.saturating_add(1);
+            }
+            if observed != Label::Public {
+                self.replace_pending_hostcall_result_label(Some(observed.clone()))?;
             }
             if count == 0 {
                 return Ok(Value::Null);
@@ -4774,14 +4875,26 @@ impl InterpreterCore {
                 "length".to_string(),
                 Value::Int(i64::try_from(count).unwrap_or(i64::MAX)),
             )?;
+            if observed != Label::Public {
+                self.join_object_mutation_label(result_id, &observed)?;
+                let length_key = RuntimePropertyKey::String(JsString::from("length"));
+                self.set_own_runtime_property_label(result_id, &length_key, &observed)?;
+            }
             return Ok(Value::Object(result_id));
         }
 
         // ES2020 21.1.3.11 step 3: any other value is `new RegExp(value)`.
         let regex = self.compile_regexp_pattern(&self.regexp_create_source(pattern), "")?;
-        Ok(self
+        let found = self
             .regexp_exec_at(&regex, subject, 0, false, false, false)?
-            .map_or(Value::Null, |(result, _)| result))
+            .map_or(Value::Null, |(result, _)| result);
+        if observed != Label::Public {
+            if let Value::Object(result_id) = found {
+                self.taint_regexp_exec_result(result_id, &observed)?;
+            }
+            self.replace_pending_hostcall_result_label(Some(observed))?;
+        }
+        Ok(found)
     }
 
     /// The pattern `RegExpCreate(value, undefined)` compiles: `undefined` is
@@ -4885,6 +4998,18 @@ impl InterpreterCore {
         };
         let pattern = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         let flags = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
+        let mut observed = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public)
+            .join(&self.join_arg_range_label(args)?);
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            observed = observed.join(exec_ctx);
+        }
+        if let Value::Object(pat_id) = pattern
+            && let Some(mutation_label) = self.object_mutation_labels.get(&pat_id)
+        {
+            observed = observed.join(mutation_label);
+        }
         let (source, flags) = match self.regexp_source_flags_from_value(&pattern) {
             Some(source_and_flags) => {
                 if !matches!(flags, Value::Undefined) {
@@ -4900,11 +5025,25 @@ impl InterpreterCore {
             None => {
                 let source = match pattern {
                     Value::Undefined => String::new(),
-                    _ => self.builtin_arg_text(Some(module), args, 0)?,
+                    _ => {
+                        self.clear_pending_hostcall_result_label();
+                        let text = self.builtin_arg_text(Some(module), args, 0)?;
+                        if let Some(pending) = self.take_pending_hostcall_result_label() {
+                            observed = observed.join(&pending);
+                        }
+                        text
+                    }
                 };
                 let flags = match flags {
                     Value::Undefined => String::new(),
-                    _ => self.builtin_arg_text(Some(module), args, 1)?,
+                    _ => {
+                        self.clear_pending_hostcall_result_label();
+                        let text = self.builtin_arg_text(Some(module), args, 1)?;
+                        if let Some(pending) = self.take_pending_hostcall_result_label() {
+                            observed = observed.join(&pending);
+                        }
+                        text
+                    }
                 };
                 (source, flags)
             }
@@ -4914,6 +5053,12 @@ impl InterpreterCore {
         }
         self.set_regexp_source_and_flags(regexp_id, source, &flags)?;
         self.set_regexp_last_index(regexp_id, 0)?;
+        if observed != Label::Public {
+            self.join_object_mutation_label(regexp_id, &observed)?;
+            let last_index_key = RuntimePropertyKey::String(JsString::from("lastIndex"));
+            self.set_own_runtime_property_label(regexp_id, &last_index_key, &observed)?;
+            self.replace_pending_hostcall_result_label(Some(observed))?;
+        }
         Ok(Value::Object(regexp_id))
     }
 
@@ -4932,6 +5077,21 @@ impl InterpreterCore {
         pattern: &Value,
         label: &Label,
     ) -> Result<Value, InterpreterError> {
+        let mut effective_label = label.clone();
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            effective_label = effective_label.join(exec_ctx);
+        }
+        if let Some(pending) = self.take_pending_hostcall_result_label() {
+            effective_label = effective_label.join(&pending);
+        }
+        if let Value::Object(pat_id) = pattern {
+            if let Some(mutation_label) = self.object_mutation_labels.get(pat_id) {
+                effective_label = effective_label.join(mutation_label);
+            }
+            let last_index_key = RuntimePropertyKey::String(JsString::from("lastIndex"));
+            effective_label =
+                effective_label.join(&self.runtime_property_label(*pat_id, &last_index_key));
+        }
         let (source, flags, last_index) = match self.regexp_source_flags_from_value(pattern) {
             Some((source, flags)) => {
                 if !flags.contains('g') {
@@ -4961,12 +5121,17 @@ impl InterpreterCore {
         let full_unicode = flags.contains('u') || flags.contains('v');
         let clone = self.alloc_regexp_object(source, flags)?;
         self.set_object_property(clone, "lastIndex".to_string(), last_index)?;
+        if effective_label != Label::Public {
+            self.join_object_mutation_label(clone, &effective_label)?;
+            let last_index_key = RuntimePropertyKey::String(JsString::from("lastIndex"));
+            self.set_own_runtime_property_label(clone, &last_index_key, &effective_label)?;
+        }
         self.create_regexp_string_iterator(
             Value::Object(clone),
             input.clone(),
             true,
             full_unicode,
-            label,
+            &effective_label,
         )
     }
 
@@ -4978,6 +5143,17 @@ impl InterpreterCore {
         subject: &JsString,
         pattern: &Value,
     ) -> Result<Value, InterpreterError> {
+        let mut observed = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public);
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            observed = observed.join(exec_ctx);
+        }
+        if let Value::Object(pat_id) = pattern
+            && let Some(mutation_label) = self.object_mutation_labels.get(pat_id)
+        {
+            observed = observed.join(mutation_label);
+        }
         let (source, flags) = self
             .regexp_source_flags_from_value(pattern)
             .unwrap_or_else(|| (self.regexp_create_source(pattern), String::new()));
@@ -4989,6 +5165,9 @@ impl InterpreterCore {
         let found = regex.captures_at(prepared.text(), 0, flags.contains('y'))?;
         if let Some(spans) = &found {
             self.record_legacy_regexp_input_match(subject, &prepared, spans);
+        }
+        if observed != Label::Public {
+            self.replace_pending_hostcall_result_label(Some(observed))?;
         }
         Ok(Value::Int(
             found.and_then(|spans| spans[0]).map_or(-1, |(from, _)| {
@@ -5026,8 +5205,19 @@ impl InterpreterCore {
         search: &Value,
         replace: &Value,
         all: bool,
-        label: Label,
+        mut label: Label,
     ) -> Result<Value, InterpreterError> {
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            label = label.join(exec_ctx);
+        }
+        if let Some(pending) = self.take_pending_hostcall_result_label() {
+            label = label.join(&pending);
+        }
+        if let Value::Object(search_id) = search
+            && let Some(mutation_label) = self.object_mutation_labels.get(search_id)
+        {
+            label = label.join(mutation_label);
+        }
         let regexp = self.regexp_source_flags_from_value(search);
         let full_unicode = regexp
             .as_ref()
@@ -5048,7 +5238,12 @@ impl InterpreterCore {
         let template_value = if callable {
             JsString::from("")
         } else {
-            self.replacement_to_string(module, replace)?
+            self.clear_pending_hostcall_result_label();
+            let text = self.replacement_to_string(module, replace)?;
+            if let Some(coercion_label) = self.take_pending_hostcall_result_label() {
+                label = label.join(&coercion_label);
+            }
+            text
         };
         let template = self.prepare_regexp_input(&template_value, full_unicode)?;
         let mut budget = self.regexp_retention_budget();
@@ -5195,17 +5390,28 @@ impl InterpreterCore {
                     arguments.len(),
                     Some(&label),
                 )?;
-                let (result, _) = self.invoke_inline_method_call_with_argument_label_preflighted(
-                    module,
-                    replace.clone(),
-                    Value::Undefined,
-                    arguments,
-                    Some(label.clone()),
-                )?;
+                let (result, callback_label) = self
+                    .invoke_inline_method_call_with_argument_label_preflighted(
+                        module,
+                        replace.clone(),
+                        Value::Undefined,
+                        arguments,
+                        Some(label.clone()),
+                    )?;
+                label = label.join(&callback_label);
+                if let Some(pending) = self.take_pending_hostcall_result_label() {
+                    label = label.join(&pending);
+                }
+                self.replace_pending_hostcall_result_label(Some(label.clone()))?;
+                self.observe_scoped_callback_result()?;
                 // ToString of the replacer's result (ES2020 21.1.3.17 step
                 // 6.e, 21.2.5.8 step 14.l.iii): an object's own toString
                 // runs, and a Symbol is a TypeError (bd-9vouw.358).
+                self.clear_pending_hostcall_result_label();
                 let text = self.replacement_to_string(module, &result)?;
+                if let Some(coercion_label) = self.take_pending_hostcall_result_label() {
+                    label = label.join(&coercion_label);
+                }
                 let replacement = self.prepare_regexp_input(&text, full_unicode)?;
                 self.append_regexp_output(&mut output, replacement.text())?;
             } else {
@@ -6026,6 +6232,11 @@ impl InterpreterCore {
                     return Ok(value);
                 }
                 if let Some(value) = self.string_wrapper_own_property(id, key) {
+                    if let Some(label) = self.object_mutation_labels.get(&id).cloned()
+                        && label != Label::Public
+                    {
+                        self.join_into_pending_hostcall_result_label(Some(label))?;
+                    }
                     return Ok(value);
                 }
             }
@@ -7516,6 +7727,12 @@ impl InterpreterCore {
         // hold values: no collection until this returns.
         self.gc_nested_request = None;
         let key = RuntimePropertyKey::Symbol(WellKnownSymbol::ToStringTag.id());
+        if let Value::Object(object_id) = receiver
+            && let Some(mut_label) = self.object_mutation_labels.get(object_id).cloned()
+            && mut_label != Label::Public
+        {
+            self.join_into_pending_hostcall_result_label(Some(mut_label))?;
+        }
         Ok(match self.get_v(module, receiver, &key)? {
             Value::Str(tag) => Value::str(format!("[object {tag}]")),
             _ => Value::str(format!("[object {builtin_tag}]")),
@@ -7921,8 +8138,11 @@ impl InterpreterCore {
             },
         )?;
         let mut label = self.join_arg_range_label(args)?;
-        if let Some(source_label) = self.pending_hostcall_result_label.as_ref() {
-            label = label.join(source_label);
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            label = label.join(exec_ctx);
+        }
+        if let Some(source_label) = self.take_pending_hostcall_result_label() {
+            label = label.join(&source_label);
         }
         let Value::Object(list_id) = list else {
             return Err(InterpreterError::InternalError {
@@ -7932,10 +8152,17 @@ impl InterpreterCore {
         if let Some(list_label) = self.object_mutation_labels.get(&list_id) {
             label = label.join(list_label);
         }
+        struct GroupByBucket {
+            identity: String,
+            key: Value,
+            members: Vec<(Value, Label)>,
+        }
         let values = self.array_like_values(list_id)?;
-        let mut groups: Vec<(String, Value, Vec<Value>)> = Vec::new();
+        let mut groups: Vec<GroupByBucket> = Vec::new();
         for (index, value) in values.into_iter().enumerate() {
-            let arg_label = (label != Label::Public).then(|| label.clone());
+            let elem_key = RuntimePropertyKey::String(JsString::from(index.to_string()));
+            let item_label = label.join(&self.runtime_property_label(list_id, &elem_key));
+            let arg_label = (item_label != Label::Public).then(|| item_label.clone());
             let (key, callback_label) = self.invoke_inline_method_call_with_argument_label(
                 module,
                 callback.clone(),
@@ -7950,45 +8177,84 @@ impl InterpreterCore {
             let key = if into_map {
                 Self::collection_canonical_member(key)
             } else {
+                self.clear_pending_hostcall_result_label();
                 let coerced = self.coerce_runtime_property_key(module, key)?;
-                if let Some(coercion_label) = self.pending_hostcall_result_label.as_ref() {
-                    label = label.join(coercion_label);
+                if let Some(coercion_label) = self.take_pending_hostcall_result_label() {
+                    label = label.join(&coercion_label);
                 }
                 coerced
             };
             let identity = Self::collection_key_repr(&key);
-            match groups
-                .iter_mut()
-                .find(|(existing, ..)| *existing == identity)
-            {
-                Some((_, _, members)) => members.push(value),
-                None => groups.push((identity, key, vec![value])),
+            match groups.iter_mut().find(|bucket| bucket.identity == identity) {
+                Some(bucket) => bucket.members.push((value, item_label)),
+                None => groups.push(GroupByBucket {
+                    identity,
+                    key,
+                    members: vec![(value, item_label)],
+                }),
             }
         }
         if into_map {
-            let (map_id, _) = self.alloc_empty_map()?;
-            for (_, key, members) in groups {
-                let array = self.alloc_array_from_values(&members)?;
+            let (map_id, entries_id) = self.alloc_empty_map()?;
+            let mut map_label = label.clone();
+            for GroupByBucket { key, members, .. } in groups {
+                let member_values: Vec<Value> =
+                    members.iter().map(|(value, _)| value.clone()).collect();
+                let array = self.alloc_array_from_values(&member_values)?;
+                let mut group_label = label.clone();
+                for (elem_idx, (_, elem_label)) in members.iter().enumerate() {
+                    let effective_elem = label.join(elem_label);
+                    group_label = group_label.join(&effective_elem);
+                    if effective_elem != Label::Public {
+                        let elem_key =
+                            RuntimePropertyKey::String(JsString::from(elem_idx.to_string()));
+                        self.set_own_runtime_property_label(array, &elem_key, &effective_elem)?;
+                    }
+                }
                 if label != Label::Public {
-                    self.join_object_mutation_label(array, &label)?;
+                    let length_key = RuntimePropertyKey::String(JsString::from("length"));
+                    self.set_own_runtime_property_label(array, &length_key, &label)?;
+                }
+                if group_label != Label::Public {
+                    self.join_object_mutation_label(array, &group_label)?;
+                    map_label = map_label.join(&group_label);
                 }
                 self.map_collection_set(map_id, key, Value::Object(array))?;
             }
-            if label != Label::Public {
-                self.join_object_mutation_label(map_id, &label)?;
-                self.join_into_pending_hostcall_result_label(Some(label))?;
+            if map_label != Label::Public {
+                self.join_object_mutation_label(map_id, &map_label)?;
+                self.join_object_mutation_label(entries_id, &map_label)?;
+                self.join_into_pending_hostcall_result_label(Some(map_label))?;
             }
             return Ok(Value::Object(map_id));
         }
         let object = self.alloc_object_with_prototype(None)?;
         self.store_prototype_link(object, None);
-        for (_, key, members) in groups {
-            let array = self.alloc_array_from_values(&members)?;
+        for GroupByBucket { key, members, .. } in groups {
+            let member_values: Vec<Value> =
+                members.iter().map(|(value, _)| value.clone()).collect();
+            let array = self.alloc_array_from_values(&member_values)?;
+            let mut group_label = label.clone();
+            for (elem_idx, (_, elem_label)) in members.iter().enumerate() {
+                let effective_elem = label.join(elem_label);
+                group_label = group_label.join(&effective_elem);
+                if effective_elem != Label::Public {
+                    let elem_key = RuntimePropertyKey::String(JsString::from(elem_idx.to_string()));
+                    self.set_own_runtime_property_label(array, &elem_key, &effective_elem)?;
+                }
+            }
             if label != Label::Public {
-                self.join_object_mutation_label(array, &label)?;
+                let length_key = RuntimePropertyKey::String(JsString::from("length"));
+                self.set_own_runtime_property_label(array, &length_key, &label)?;
+            }
+            if group_label != Label::Public {
+                self.join_object_mutation_label(array, &group_label)?;
             }
             let key = self.executable_property_key_from_value(&key);
-            self.set_object_runtime_property(object, key, Value::Object(array))?;
+            self.set_object_runtime_property(object, key.clone(), Value::Object(array))?;
+            if group_label != Label::Public {
+                self.set_own_runtime_property_label(object, &key, &group_label)?;
+            }
         }
         if label != Label::Public {
             self.join_object_mutation_label(object, &label)?;
@@ -8196,13 +8462,32 @@ impl InterpreterCore {
         // Guest traps may run while native locals hold pending descriptors:
         // defer nested GC until this returns.
         self.gc_nested_request = None;
+        let prior_pending = self.take_pending_hostcall_result_label();
+        let mut props_structural_label = self.stream_state_label(properties_id);
+        if let Some(storage) = self.binary_storage_label_ref(properties_id) {
+            props_structural_label = props_structural_label.join(storage);
+        }
+        if let Some(ctx) = self.active_execution_context_label() {
+            props_structural_label = props_structural_label.join(ctx);
+        }
         let keys = self.proxy_aware_own_property_keys(module, properties_id, 0)?;
+        if let Some(keys_label) = self.take_pending_hostcall_result_label() {
+            props_structural_label = props_structural_label.join(&keys_label);
+        }
         let mut definitions = Vec::with_capacity(keys.len());
         for key_value in keys {
             let prop_name = self.executable_property_key_from_value(&key_value);
+            self.clear_pending_hostcall_result_label();
             let prop_desc =
                 self.proxy_target_descriptor_fields(module, properties_id, &prop_name, 0)?;
+            let mut entry_label = props_structural_label.clone();
+            if let Some(desc_trap_label) = self.take_pending_hostcall_result_label() {
+                entry_label = entry_label.join(&desc_trap_label);
+            }
             if prop_desc.is_some_and(|fields| fields.enumerable == Some(true)) {
+                entry_label =
+                    entry_label.join(&self.runtime_property_label(properties_id, &prop_name));
+                self.clear_pending_hostcall_result_label();
                 let descriptor_val = self.proxy_aware_get_runtime_property(
                     module,
                     properties_id,
@@ -8210,11 +8495,24 @@ impl InterpreterCore {
                     properties_arg.clone(),
                     0,
                 )?;
-                let descriptor = self.read_property_descriptor(module, &descriptor_val)?;
-                definitions.push((prop_name, descriptor));
+                if let Some(get_label) = self.take_pending_hostcall_result_label() {
+                    entry_label = entry_label.join(&get_label);
+                }
+                let (descriptor, desc_structural_label, desc_value_label) =
+                    self.read_property_descriptor_with_split_labels(module, &descriptor_val)?;
+                let entry_structural_label = entry_label.join(&desc_structural_label);
+                let entry_property_label = entry_structural_label.join(&desc_value_label);
+                definitions.push((
+                    prop_name,
+                    descriptor,
+                    entry_structural_label,
+                    entry_property_label,
+                ));
             }
         }
-        for (prop_name, mut descriptor) in definitions {
+        for (prop_name, mut descriptor, mut entry_structural_label, mut entry_property_label) in
+            definitions
+        {
             // ArraySetLength converts a `length` value as defineProperty
             // does (bd-9vouw.338).
             if prop_name.as_str() == Some("length")
@@ -8224,14 +8522,39 @@ impl InterpreterCore {
                     .is_some_and(|object| object.is_array)
                 && let Some(value) = descriptor.value.take()
             {
-                descriptor.value = Some(self.array_length_definition_value(module, value)?);
+                self.clear_pending_hostcall_result_label();
+                let coerced = self.array_length_definition_value(module, value)?;
+                if let Some(len_label) = self.take_pending_hostcall_result_label() {
+                    entry_structural_label = entry_structural_label.join(&len_label);
+                    entry_property_label = entry_property_label.join(&len_label);
+                }
+                descriptor.value = Some(coerced);
             }
-            if !self.proxy_aware_define_own_property(module, target_id, prop_name, descriptor, 0)? {
+            if !self.proxy_aware_define_own_property_with_label(
+                module,
+                target_id,
+                prop_name,
+                descriptor,
+                &entry_property_label,
+                0,
+            )? {
                 return Err(InterpreterError::TypeError {
                     expected: format!("definable property for {caller}"),
                     got: "non-configurable, non-writable or non-extensible target".to_string(),
                 });
             }
+            if entry_structural_label != Label::Public {
+                self.join_object_mutation_label(target_id, &entry_structural_label)?;
+            }
+        }
+        let restored = match prior_pending {
+            Some(prev) => prev.join(&props_structural_label),
+            None => props_structural_label,
+        };
+        if restored != Label::Public {
+            self.replace_pending_hostcall_result_label(Some(restored))?;
+        } else {
+            self.clear_pending_hostcall_result_label();
         }
         Ok(())
     }
@@ -8536,7 +8859,7 @@ impl InterpreterCore {
         )
     }
 
-    fn call_proxy_trap_with_argument_label(
+    pub(super) fn call_proxy_trap_with_argument_label(
         &mut self,
         module: Option<&Ir3Module>,
         handler_id: ObjectId,
@@ -9190,11 +9513,24 @@ impl InterpreterCore {
                         ..PropertyDescriptorFields::default()
                     }
                 };
-                return self.proxy_aware_define_own_property(
+                let write_label = if self.active_inline_callback_context_label.is_some() {
+                    self.json_parse_context_label()?
+                } else {
+                    let exec_label = self
+                        .active_execution_context_label()
+                        .cloned()
+                        .unwrap_or(Label::Public);
+                    if exec_label != Label::Public {
+                        self.join_object_mutation_label(receiver_id, &exec_label)?;
+                    }
+                    exec_label
+                };
+                return self.proxy_aware_define_own_property_with_label(
                     module,
                     receiver_id,
                     key.clone(),
                     fields,
+                    &write_label,
                     depth + 1,
                 );
             }
@@ -10307,8 +10643,14 @@ impl InterpreterCore {
         if !self.object_has_user_conversion_hook(object_id) {
             // A primitive wrapper's valueOf answers its primitive
             // (bd-9vouw.73); the operator applies ToNumber to it.
-            if let Some(primitive) = self.primitive_wrapper_value(object_id) {
-                return Ok(primitive.clone());
+            if let Some(primitive) = self.primitive_wrapper_value(object_id).cloned() {
+                if let Some(label) = self.object_mutation_labels.get(&object_id).cloned()
+                    && label != Label::Public
+                {
+                    self.join_into_pending_hostcall_result_label(Some(label))?;
+                    self.observe_scoped_callback_result()?;
+                }
+                return Ok(primitive);
             }
             if let Some(time) = self
                 .heap
@@ -10356,11 +10698,17 @@ impl InterpreterCore {
         if !self.object_has_user_conversion_hook(object_id) {
             // A primitive wrapper: valueOf answers its primitive (hint
             // "default"); toString answers its string form (hint "string").
-            if let Some(primitive) = self.primitive_wrapper_value(object_id) {
+            if let Some(primitive) = self.primitive_wrapper_value(object_id).cloned() {
+                if let Some(label) = self.object_mutation_labels.get(&object_id).cloned()
+                    && label != Label::Public
+                {
+                    self.join_into_pending_hostcall_result_label(Some(label))?;
+                    self.observe_scoped_callback_result()?;
+                }
                 return Ok(match primitive {
-                    Value::Str(_) => primitive.clone(),
-                    other if prefer_string => Value::str(self.value_to_string(other)),
-                    other => other.clone(),
+                    Value::Str(_) => primitive,
+                    other if prefer_string => Value::str(self.value_to_string(&other)),
+                    other => other,
                 });
             }
             return self.engine_object_string_primitive(module, object_id);
@@ -10378,7 +10726,7 @@ impl InterpreterCore {
         module: &Ir3Module,
         object_id: ObjectId,
     ) -> Result<Value, InterpreterError> {
-        self.observe_date_value_label(&Value::Object(object_id))?;
+        self.observe_coerced_object_string_label(object_id)?;
         if self
             .heap
             .get(object_id.0 as usize)
@@ -10845,13 +11193,21 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         let prototype = match value {
             Value::Object(object_id) => {
-                return self.proxy_aware_get_runtime_property(
+                let mut stored = self.runtime_property_label(*object_id, key);
+                if let Some(storage) = self.binary_storage_label_ref(*object_id) {
+                    stored = stored.join(storage);
+                }
+                let result = self.proxy_aware_get_runtime_property(
                     Some(module),
                     *object_id,
                     key,
                     receiver,
                     depth,
-                );
+                )?;
+                if stored != Label::Public {
+                    self.join_into_pending_hostcall_result_label(Some(stored))?;
+                }
+                return Ok(result);
             }
             Value::BuiltinFunction(builtin)
                 if matches!(
@@ -10865,13 +11221,18 @@ impl InterpreterCore {
                         got: builtin.display_name().to_string(),
                     }
                 })?;
-                return self.proxy_aware_get_runtime_property(
+                let stored = self.runtime_property_label(backing, key);
+                let result = self.proxy_aware_get_runtime_property(
                     Some(module),
                     backing,
                     key,
                     receiver,
                     depth,
-                );
+                )?;
+                if stored != Label::Public {
+                    self.join_into_pending_hostcall_result_label(Some(stored))?;
+                }
+                return Ok(result);
             }
             Value::Promise(_)
             | Value::Generator(_)

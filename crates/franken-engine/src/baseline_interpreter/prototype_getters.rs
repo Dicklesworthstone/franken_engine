@@ -302,6 +302,15 @@ impl InterpreterCore {
         // flag getter shows in `flags` (bd-9vouw.150 phase 2).
         if owner == "RegExp" && key == "flags" {
             let mut flags = String::new();
+            let mut flags_label = self
+                .take_pending_hostcall_result_label()
+                .unwrap_or(Label::Public);
+            if let Some(mutation_label) = self.object_mutation_labels.get(&id) {
+                flags_label = flags_label.join(mutation_label);
+            }
+            if let Some(storage_label) = self.binary_storage_label_ref(id) {
+                flags_label = flags_label.join(storage_label);
+            }
             for (letter, name) in [
                 ('d', "hasIndices"),
                 ('g', "global"),
@@ -312,14 +321,19 @@ impl InterpreterCore {
                 ('v', "unicodeSets"),
                 ('y', "sticky"),
             ] {
-                let value = self.get_v(
-                    module,
-                    &Value::Object(id),
-                    &RuntimePropertyKey::String(JsString::from(name)),
-                )?;
+                let prop_key = RuntimePropertyKey::String(JsString::from(name));
+                flags_label = flags_label.join(&self.runtime_property_label(id, &prop_key));
+                self.clear_pending_hostcall_result_label();
+                let value = self.get_v(module, &Value::Object(id), &prop_key)?;
+                if let Some(pending) = self.take_pending_hostcall_result_label() {
+                    flags_label = flags_label.join(&pending);
+                }
                 if value.is_truthy() {
                     flags.push(letter);
                 }
+            }
+            if flags_label != Label::Public {
+                self.replace_pending_hostcall_result_label(Some(flags_label))?;
             }
             return Ok(Value::str(flags));
         }

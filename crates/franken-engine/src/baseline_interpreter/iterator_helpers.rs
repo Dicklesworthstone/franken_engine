@@ -126,30 +126,80 @@ impl InterpreterCore {
             .unwrap_or_default()
             .to_string();
         let receiver = receiver.unwrap_or(Value::Undefined);
+        let mut call_label = self.join_arg_range_label(args)?;
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            call_label = call_label.join(exec_ctx);
+        }
         let arg = |core: &Self, index: u32| -> Result<Value, InterpreterError> {
             Ok(core.builtin_arg(args, index)?.unwrap_or(Value::Undefined))
         };
         match specifier.as_str() {
             "Iterator.from" => {
                 let object = arg(self, 0)?;
-                self.iterator_from(module, object)
+                self.iterator_from(module, object, &call_label)
             }
-            "IteratorHelper.next" => self.iterator_helper_next(module, &receiver),
-            "RegExpStringIterator.next" => self.regexp_string_iterator_next(module, &receiver),
-            "IteratorHelper.return" => self.iterator_helper_return(module, &receiver),
+            "IteratorHelper.next" => self.iterator_helper_next(module, &receiver, &call_label),
+            "RegExpStringIterator.next" => {
+                self.regexp_string_iterator_next(module, &receiver, &call_label)
+            }
+            "IteratorHelper.return" => self.iterator_helper_return(module, &receiver, &call_label),
             "WrapForValidIterator.next" => {
                 let wrapper = self.iterator_helper_receiver(&receiver, true, "next")?;
                 let slots = self.iterator_helper_slots_cloned(wrapper)?;
-                self.invoke_inline_method_call(Some(module), slots.next, slots.iterated, Vec::new())
+                let mut wrapper_label = call_label;
+                if let Some(lbl) = self.object_mutation_labels.get(&wrapper) {
+                    wrapper_label = wrapper_label.join(lbl);
+                }
+                let (result, next_label) = self.invoke_inline_method_call_with_argument_label(
+                    Some(module),
+                    slots.next,
+                    slots.iterated,
+                    Vec::new(),
+                    (wrapper_label != Label::Public).then(|| wrapper_label.clone()),
+                )?;
+                let combined = wrapper_label.join(&next_label);
+                if combined != Label::Public {
+                    if let Value::Object(result_id) = result {
+                        self.join_object_mutation_label(result_id, &combined)?;
+                    }
+                    self.replace_pending_hostcall_result_label(Some(combined))?;
+                }
+                Ok(result)
             }
             "WrapForValidIterator.return" => {
                 let wrapper = self.iterator_helper_receiver(&receiver, true, "return")?;
                 let iterated = self.iterator_helper_slots_cloned(wrapper)?.iterated;
-                let return_method = self.get_v(module, &iterated, &string_key("return"))?;
-                if matches!(return_method, Value::Undefined | Value::Null) {
-                    return self.alloc_iterator_result_object(None);
+                let mut wrapper_label = call_label;
+                if let Some(lbl) = self.object_mutation_labels.get(&wrapper) {
+                    wrapper_label = wrapper_label.join(lbl);
                 }
-                self.invoke_inline_method_call(Some(module), return_method, iterated, Vec::new())
+                self.clear_pending_hostcall_result_label();
+                let return_method = self.get_v(module, &iterated, &string_key("return"))?;
+                if let Some(get_label) = self.take_pending_hostcall_result_label() {
+                    wrapper_label = wrapper_label.join(&get_label);
+                }
+                if matches!(return_method, Value::Undefined | Value::Null) {
+                    if wrapper_label != Label::Public {
+                        self.replace_pending_hostcall_result_label(Some(wrapper_label.clone()))?;
+                    }
+                    return self.alloc_iterator_result_object_with_label(
+                        None,
+                        &wrapper_label,
+                        &wrapper_label,
+                    );
+                }
+                let (result, ret_label) = self.invoke_inline_method_call_with_argument_label(
+                    Some(module),
+                    return_method,
+                    iterated,
+                    Vec::new(),
+                    (wrapper_label != Label::Public).then(|| wrapper_label.clone()),
+                )?;
+                let combined = wrapper_label.join(&ret_label);
+                if combined != Label::Public {
+                    self.replace_pending_hostcall_result_label(Some(combined))?;
+                }
+                Ok(result)
             }
             other => {
                 let method = other.strip_prefix("Iterator.prototype.").unwrap_or(other);
@@ -163,17 +213,9 @@ impl InterpreterCore {
                 match method {
                     "map" | "filter" | "flatMap" | "take" | "drop" => {
                         let argument = arg(self, 0)?;
-                        self.iterator_helper_create(module, method, receiver, argument)
+                        self.iterator_helper_create(module, method, receiver, argument, &call_label)
                     }
-                    _ => {
-                        let first = arg(self, 0)?;
-                        let initial = if args.count > 1 {
-                            Some(arg(self, 1)?)
-                        } else {
-                            None
-                        };
-                        self.iterator_eager_method(module, method, receiver, first, initial)
-                    }
+                    _ => self.iterator_eager_method(module, method, receiver, args),
                 }
             }
         }
@@ -276,6 +318,7 @@ impl InterpreterCore {
         &mut self,
         module: &Ir3Module,
         receiver: &Value,
+        call_label: &Label,
     ) -> Result<Value, InterpreterError> {
         let (iterator, rsi) = match receiver {
             Value::Object(id) => match self
@@ -299,8 +342,15 @@ impl InterpreterCore {
                 });
             }
         };
+        let mut step_label = call_label.join(&rsi.subject_label);
+        if let Some(iter_label) = self.object_mutation_labels.get(&iterator) {
+            step_label = step_label.join(iter_label);
+        }
         if rsi.done {
-            return self.alloc_iterator_result_object(None);
+            if step_label != Label::Public {
+                self.replace_pending_hostcall_result_label(Some(step_label.clone()))?;
+            }
+            return self.alloc_iterator_result_object_with_label(None, &step_label, &step_label);
         }
         let regexp = rsi.regexp;
         let text = rsi.subject;
@@ -311,6 +361,7 @@ impl InterpreterCore {
         // one instruction of the run's budget.
         self.charge_property_copy_work()?;
         if !self.regexp_is_pristine(&regexp) {
+            self.clear_pending_hostcall_result_label();
             let found = self.regexp_string_iterator_step_generic(
                 module,
                 &regexp,
@@ -319,20 +370,44 @@ impl InterpreterCore {
                 full_unicode,
                 &label,
             )?;
+            if let Some(exec_label) = self.take_pending_hostcall_result_label() {
+                step_label = step_label.join(&exec_label);
+            }
             if found.is_none() || !global {
                 self.set_regexp_string_iterator_done(iterator)?;
             }
-            return self.alloc_iterator_result_object(found);
+            if step_label != Label::Public {
+                if let Some(Value::Object(found_id)) = found {
+                    self.join_object_mutation_label(found_id, &step_label)?;
+                }
+                self.replace_pending_hostcall_result_label(Some(step_label.clone()))?;
+            }
+            return self.alloc_iterator_result_object_with_label(found, &step_label, &step_label);
         }
         let subject_value = Value::Str(text.clone());
+        self.clear_pending_hostcall_result_label();
         let result = self.regexp_prototype_exec(regexp.clone(), &subject_value)?;
+        if let Some(exec_label) = self.take_pending_hostcall_result_label() {
+            step_label = step_label.join(&exec_label);
+        }
         let Value::Object(result_id) = result else {
             self.set_regexp_string_iterator_done(iterator)?;
-            return self.alloc_iterator_result_object(None);
+            if step_label != Label::Public {
+                self.replace_pending_hostcall_result_label(Some(step_label.clone()))?;
+            }
+            return self.alloc_iterator_result_object_with_label(None, &step_label, &step_label);
         };
+        if step_label != Label::Public {
+            self.join_object_mutation_label(result_id, &step_label)?;
+            self.replace_pending_hostcall_result_label(Some(step_label.clone()))?;
+        }
         if !global {
             self.set_regexp_string_iterator_done(iterator)?;
-            return self.alloc_iterator_result_object(Some(result));
+            return self.alloc_iterator_result_object_with_label(
+                Some(result),
+                &step_label,
+                &step_label,
+            );
         }
         let empty_match = matches!(
             self.heap
@@ -362,8 +437,16 @@ impl InterpreterCore {
                 "lastIndex".to_string(),
                 Value::Int(i64::try_from(next).unwrap_or(i64::MAX)),
             )?;
+            if step_label != Label::Public {
+                self.set_own_runtime_property_label(
+                    *regexp_id,
+                    &RuntimePropertyKey::String(JsString::from("lastIndex")),
+                    &step_label,
+                )?;
+                self.join_object_mutation_label(*regexp_id, &step_label)?;
+            }
         }
-        self.alloc_iterator_result_object(Some(result))
+        self.alloc_iterator_result_object_with_label(Some(result), &step_label, &step_label)
     }
 
     fn set_regexp_string_iterator_done(&mut self, id: ObjectId) -> Result<(), InterpreterError> {
@@ -389,30 +472,60 @@ impl InterpreterCore {
     }
 
     /// IteratorStepValue: call `next`, check the result is an object, and
-    /// read `done` then `value`. `None` once the iterator is done.
+    /// read `done` then `value`. Returns `(Some((value, value_label)), done_label)`
+    /// or `(None, done_label)` once the iterator is done, preserving IFC
+    /// labels from `next()`, `done`, and `value` independently.
     fn iterator_helper_step_value(
         &mut self,
         module: &Ir3Module,
         iterator: &Value,
         next: &Value,
-    ) -> Result<Option<Value>, InterpreterError> {
-        let result = self.invoke_inline_method_call(
+        context_label: &Label,
+    ) -> Result<(Option<(Value, Label)>, Label), InterpreterError> {
+        let mut iter_label = context_label.clone();
+        if let Value::Object(iter_id) = *iterator
+            && let Some(lbl) = self.object_mutation_labels.get(&iter_id)
+        {
+            iter_label = iter_label.join(lbl);
+        }
+        let (result, next_label) = self.invoke_inline_method_call_with_argument_label(
             Some(module),
             next.clone(),
             iterator.clone(),
             Vec::new(),
+            (iter_label != Label::Public).then(|| iter_label.clone()),
         )?;
+        let base_label = iter_label.join(&next_label);
         if !result.is_object_like() {
             return Err(InterpreterError::TypeError {
                 expected: "an iterator result object".to_string(),
                 got: result.type_name().to_string(),
             });
         }
-        if self.iterator_result_done(module, &result)? {
-            return Ok(None);
+        let done_key = string_key("done");
+        let mut done_label = base_label.clone();
+        if let Value::Object(res_id) = result {
+            done_label = done_label.join(&self.runtime_property_label(res_id, &done_key));
         }
-        self.iterator_result_property(module, &result, "value")
-            .map(Some)
+        self.clear_pending_hostcall_result_label();
+        let is_done = self.iterator_result_done(module, &result)?;
+        if let Some(pending) = self.take_pending_hostcall_result_label() {
+            done_label = done_label.join(&pending);
+        }
+        if is_done {
+            return Ok((None, done_label));
+        }
+        let value_key = string_key("value");
+        let mut value_label = done_label.clone();
+        if let Value::Object(res_id) = result {
+            value_label = value_label.join(&self.runtime_property_label(res_id, &value_key));
+        }
+        self.clear_pending_hostcall_result_label();
+        let value = self.iterator_result_property(module, &result, "value")?;
+        if let Some(pending) = self.take_pending_hostcall_result_label() {
+            value_label = value_label.join(&pending);
+        }
+        Ok((Some((value, value_label)), done_label))
     }
 
     /// IteratorClose(iterator, normal completion): call `return` if there is
@@ -514,10 +627,18 @@ impl InterpreterCore {
         kind: &str,
         receiver: Value,
         argument: Value,
+        call_label: &Label,
     ) -> Result<Value, InterpreterError> {
+        let mut helper_label = call_label.clone();
+        if let Value::Object(recv_id) = receiver
+            && let Some(lbl) = self.object_mutation_labels.get(&recv_id)
+        {
+            helper_label = helper_label.join(lbl);
+        }
         let (callback, remaining) = match kind {
             "take" | "drop" => {
                 let mut label = None;
+                self.clear_pending_hostcall_result_label();
                 let number =
                     match self.builtin_argument_to_number(Some(module), argument, &mut label) {
                         Ok(number) => number,
@@ -527,6 +648,12 @@ impl InterpreterCore {
                             );
                         }
                     };
+                if let Some(num_label) = label {
+                    helper_label = helper_label.join(&num_label);
+                }
+                if let Some(pending) = self.take_pending_hostcall_result_label() {
+                    helper_label = helper_label.join(&pending);
+                }
                 let limit = if number.is_infinite() {
                     number
                 } else {
@@ -557,7 +684,11 @@ impl InterpreterCore {
                 (argument, Value::Undefined)
             }
         };
+        self.clear_pending_hostcall_result_label();
         let next = self.iterator_direct_next(module, &receiver)?;
+        if let Some(next_get_label) = self.take_pending_hostcall_result_label() {
+            helper_label = helper_label.join(&next_get_label);
+        }
         let helper_kind =
             helper_kind_from_name(kind).ok_or_else(|| InterpreterError::InternalError {
                 details: format!("unknown iterator helper kind {kind}"),
@@ -579,6 +710,10 @@ impl InterpreterCore {
                 running: false,
             }),
         )?;
+        if helper_label != Label::Public {
+            self.join_object_mutation_label(helper, &helper_label)?;
+            self.replace_pending_hostcall_result_label(Some(helper_label))?;
+        }
         Ok(Value::Object(helper))
     }
 
@@ -586,9 +721,14 @@ impl InterpreterCore {
         &mut self,
         module: &Ir3Module,
         receiver: &Value,
+        call_label: &Label,
     ) -> Result<Value, InterpreterError> {
         let helper = self.iterator_helper_receiver(receiver, false, "next")?;
         let slots = self.iterator_helper_slots_cloned(helper)?;
+        let mut step_label = call_label.clone();
+        if let Some(lbl) = self.object_mutation_labels.get(&helper) {
+            step_label = step_label.join(lbl);
+        }
         if slots.running {
             return Err(InterpreterError::TypeError {
                 expected: "an iterator helper that is not running".to_string(),
@@ -596,16 +736,32 @@ impl InterpreterCore {
             });
         }
         if slots.done {
-            return self.alloc_iterator_result_object(None);
+            if step_label != Label::Public {
+                self.replace_pending_hostcall_result_label(Some(step_label.clone()))?;
+            }
+            return self.alloc_iterator_result_object_with_label(None, &step_label, &step_label);
         }
         self.mutate_iterator_helper_slots(helper, |state| state.running = true)?;
-        let step = self.iterator_helper_step(module, helper);
+        let step = self.iterator_helper_step(module, helper, &step_label);
         self.mutate_iterator_helper_slots(helper, |state| state.running = false)?;
         match step {
-            Ok(Some(value)) => self.alloc_iterator_result_object(Some(value)),
-            Ok(None) => {
+            Ok((Some((value, value_label)), done_label)) => {
+                if done_label != Label::Public {
+                    self.replace_pending_hostcall_result_label(Some(done_label.clone()))?;
+                } else {
+                    self.clear_pending_hostcall_result_label();
+                }
+                self.alloc_iterator_result_object_with_label(Some(value), &value_label, &done_label)
+            }
+            Ok((None, done_label)) => {
                 self.mutate_iterator_helper_slots(helper, |state| state.done = true)?;
-                self.alloc_iterator_result_object(None)
+                if done_label != Label::Public {
+                    self.join_object_mutation_label(helper, &done_label)?;
+                    self.replace_pending_hostcall_result_label(Some(done_label.clone()))?;
+                } else {
+                    self.clear_pending_hostcall_result_label();
+                }
+                self.alloc_iterator_result_object_with_label(None, &done_label, &done_label)
             }
             Err(error) => {
                 self.mutate_iterator_helper_slots(helper, |state| state.done = true)?;
@@ -624,12 +780,14 @@ impl InterpreterCore {
         })
     }
 
-    /// One step of a lazy helper: the value it yields, or `None` when done.
+    /// One step of a lazy helper: `(Some((value, value_label)), done_label)`
+    /// or `(None, done_label)` when done.
     fn iterator_helper_step(
         &mut self,
         module: &Ir3Module,
         helper: ObjectId,
-    ) -> Result<Option<Value>, InterpreterError> {
+        step_label: &Label,
+    ) -> Result<(Option<(Value, Label)>, Label), InterpreterError> {
         let slots = self.iterator_helper_slots_cloned(helper)?;
         let kind = slots.kind;
         let iterated = slots.iterated;
@@ -637,16 +795,21 @@ impl InterpreterCore {
         let callback = slots.callback;
         match kind {
             IteratorHelperKind::Map => {
-                let Some(value) = self.iterator_helper_step_value(module, &iterated, &next)? else {
-                    return Ok(None);
+                let (step, done_label) =
+                    self.iterator_helper_step_value(module, &iterated, &next, step_label)?;
+                let Some((value, value_label)) = step else {
+                    return Ok((None, done_label));
                 };
                 let counter = self.iterator_helper_slots_cloned(helper)?.counter;
-                let mapped = match self.invoke_inline_method_call(
-                    Some(module),
-                    callback,
-                    Value::Undefined,
-                    vec![value, Value::Int(counter)],
-                ) {
+                let arg_label = value_label.join(&done_label);
+                let (mapped, mapped_label) = match self
+                    .invoke_inline_method_call_with_argument_label(
+                        Some(module),
+                        callback,
+                        Value::Undefined,
+                        vec![value, Value::Int(counter)],
+                        (arg_label != Label::Public).then(|| arg_label.clone()),
+                    ) {
                     Ok(mapped) => mapped,
                     Err(error) => {
                         return Err(
@@ -655,46 +818,59 @@ impl InterpreterCore {
                     }
                 };
                 self.iterator_helper_bump(helper, counter)?;
-                Ok(Some(mapped))
+                Ok((Some((mapped, arg_label.join(&mapped_label))), done_label))
             }
-            IteratorHelperKind::Filter => loop {
-                let Some(value) = self.iterator_helper_step_value(module, &iterated, &next)? else {
-                    return Ok(None);
-                };
-                let counter = self.iterator_helper_slots_cloned(helper)?.counter;
-                let selected = match self.invoke_inline_method_call(
-                    Some(module),
-                    callback.clone(),
-                    Value::Undefined,
-                    vec![value.clone(), Value::Int(counter)],
-                ) {
-                    Ok(selected) => selected,
-                    Err(error) => {
-                        return Err(
-                            self.iterator_helper_close_after_throw(module, &iterated, error)
-                        );
+            IteratorHelperKind::Filter => {
+                let mut filter_label = step_label.clone();
+                loop {
+                    let (step, done_label) =
+                        self.iterator_helper_step_value(module, &iterated, &next, &filter_label)?;
+                    filter_label = filter_label.join(&done_label);
+                    let Some((value, value_label)) = step else {
+                        return Ok((None, filter_label));
+                    };
+                    let counter = self.iterator_helper_slots_cloned(helper)?.counter;
+                    let arg_label = value_label.join(&filter_label);
+                    let (selected, selected_label) =
+                        match self.invoke_inline_method_call_with_argument_label(
+                            Some(module),
+                            callback.clone(),
+                            Value::Undefined,
+                            vec![value.clone(), Value::Int(counter)],
+                            (arg_label != Label::Public).then(|| arg_label.clone()),
+                        ) {
+                            Ok(selected) => selected,
+                            Err(error) => {
+                                return Err(self
+                                    .iterator_helper_close_after_throw(module, &iterated, error));
+                            }
+                        };
+                    filter_label = filter_label.join(&selected_label);
+                    if selected_label != Label::Public {
+                        self.join_object_mutation_label(helper, &selected_label)?;
                     }
-                };
-                self.iterator_helper_bump(helper, counter)?;
-                if selected.is_truthy() {
-                    return Ok(Some(value));
+                    self.iterator_helper_bump(helper, counter)?;
+                    if selected.is_truthy() {
+                        return Ok((Some((value, value_label.join(&filter_label))), filter_label));
+                    }
                 }
-            },
+            }
             IteratorHelperKind::Take => {
                 let remaining = self.iterator_helper_remaining(helper)?;
                 if remaining == 0.0 {
                     self.iterator_helper_close(module, &iterated)?;
-                    return Ok(None);
+                    return Ok((None, step_label.clone()));
                 }
                 if remaining.is_finite() {
                     self.mutate_iterator_helper_slots(helper, |state| {
                         state.remaining = Value::Float(Float64::new(remaining - 1.0));
                     })?;
                 }
-                self.iterator_helper_step_value(module, &iterated, &next)
+                self.iterator_helper_step_value(module, &iterated, &next, step_label)
             }
             IteratorHelperKind::Drop => {
                 let mut remaining = self.iterator_helper_remaining(helper)?;
+                let mut drop_label = step_label.clone();
                 while remaining > 0.0 {
                     if remaining.is_finite() {
                         remaining -= 1.0;
@@ -702,63 +878,90 @@ impl InterpreterCore {
                             state.remaining = Value::Float(Float64::new(remaining));
                         })?;
                     }
-                    if self
-                        .iterator_helper_step_value(module, &iterated, &next)?
-                        .is_none()
-                    {
-                        return Ok(None);
+                    let (step, done_label) =
+                        self.iterator_helper_step_value(module, &iterated, &next, &drop_label)?;
+                    drop_label = drop_label.join(&done_label);
+                    if step.is_none() {
+                        return Ok((None, drop_label));
                     }
                 }
-                self.iterator_helper_step_value(module, &iterated, &next)
+                self.iterator_helper_step_value(module, &iterated, &next, &drop_label)
             }
-            IteratorHelperKind::FlatMap => loop {
-                let current = self.iterator_helper_slots_cloned(helper)?;
-                if !matches!(current.inner, Value::Undefined) {
-                    match self.iterator_helper_step_value(
-                        module,
-                        &current.inner,
-                        &current.inner_next,
-                    ) {
-                        Ok(Some(value)) => return Ok(Some(value)),
-                        Ok(None) => {
-                            self.mutate_iterator_helper_slots(helper, |state| {
-                                state.inner = Value::Undefined;
-                                state.inner_next = Value::Undefined;
-                            })?;
+            IteratorHelperKind::FlatMap => {
+                let mut flat_label = step_label.clone();
+                loop {
+                    let current = self.iterator_helper_slots_cloned(helper)?;
+                    if !matches!(current.inner, Value::Undefined) {
+                        match self.iterator_helper_step_value(
+                            module,
+                            &current.inner,
+                            &current.inner_next,
+                            &flat_label,
+                        ) {
+                            Ok((Some((value, value_label)), done_label)) => {
+                                return Ok((
+                                    Some((value, value_label.join(&flat_label))),
+                                    done_label.join(&flat_label),
+                                ));
+                            }
+                            Ok((None, done_label)) => {
+                                flat_label = flat_label.join(&done_label);
+                                if done_label != Label::Public {
+                                    self.join_object_mutation_label(helper, &done_label)?;
+                                }
+                                self.mutate_iterator_helper_slots(helper, |state| {
+                                    state.inner = Value::Undefined;
+                                    state.inner_next = Value::Undefined;
+                                })?;
+                            }
+                            Err(error) => {
+                                return Err(self
+                                    .iterator_helper_close_after_throw(module, &iterated, error));
+                            }
                         }
+                    }
+                    let (step, done_label) =
+                        self.iterator_helper_step_value(module, &iterated, &next, &flat_label)?;
+                    flat_label = flat_label.join(&done_label);
+                    let Some((value, value_label)) = step else {
+                        return Ok((None, flat_label));
+                    };
+                    let counter = self.iterator_helper_slots_cloned(helper)?.counter;
+                    let arg_label = value_label.join(&flat_label);
+                    let flattened = self
+                        .invoke_inline_method_call_with_argument_label(
+                            Some(module),
+                            callback.clone(),
+                            Value::Undefined,
+                            vec![value, Value::Int(counter)],
+                            (arg_label != Label::Public).then(|| arg_label.clone()),
+                        )
+                        .and_then(|(mapped, mapped_label)| {
+                            let inner_label = arg_label.join(&mapped_label);
+                            self.iterator_flattenable(module, mapped, false, &inner_label)
+                        });
+                    let (inner, inner_next, inner_label) = match flattened {
+                        Ok(record) => record,
                         Err(error) => {
                             return Err(
                                 self.iterator_helper_close_after_throw(module, &iterated, error)
                             );
                         }
+                    };
+                    if inner_label != Label::Public {
+                        if let Value::Object(inner_id) = inner {
+                            self.join_object_mutation_label(inner_id, &inner_label)?;
+                        }
+                        self.join_object_mutation_label(helper, &inner_label)?;
+                        flat_label = flat_label.join(&inner_label);
                     }
+                    self.mutate_iterator_helper_slots(helper, |state| {
+                        state.inner = inner;
+                        state.inner_next = inner_next;
+                    })?;
+                    self.iterator_helper_bump(helper, counter)?;
                 }
-                let Some(value) = self.iterator_helper_step_value(module, &iterated, &next)? else {
-                    return Ok(None);
-                };
-                let counter = self.iterator_helper_slots_cloned(helper)?.counter;
-                let flattened = self
-                    .invoke_inline_method_call(
-                        Some(module),
-                        callback.clone(),
-                        Value::Undefined,
-                        vec![value, Value::Int(counter)],
-                    )
-                    .and_then(|mapped| self.iterator_flattenable(module, mapped, false));
-                let (inner, inner_next) = match flattened {
-                    Ok(record) => record,
-                    Err(error) => {
-                        return Err(
-                            self.iterator_helper_close_after_throw(module, &iterated, error)
-                        );
-                    }
-                };
-                self.mutate_iterator_helper_slots(helper, |state| {
-                    state.inner = inner;
-                    state.inner_next = inner_next;
-                })?;
-                self.iterator_helper_bump(helper, counter)?;
-            },
+            }
             IteratorHelperKind::Wrap => Err(InterpreterError::InternalError {
                 details: "unexpected wrap helper in iterator_helper_step".to_string(),
             }),
@@ -779,9 +982,14 @@ impl InterpreterCore {
         &mut self,
         module: &Ir3Module,
         receiver: &Value,
+        call_label: &Label,
     ) -> Result<Value, InterpreterError> {
         let helper = self.iterator_helper_receiver(receiver, false, "return")?;
         let slots = self.iterator_helper_slots_cloned(helper)?;
+        let mut ret_label = call_label.clone();
+        if let Some(lbl) = self.object_mutation_labels.get(&helper) {
+            ret_label = ret_label.join(lbl);
+        }
         if slots.running {
             return Err(InterpreterError::TypeError {
                 expected: "an iterator helper that is not running".to_string(),
@@ -789,7 +997,10 @@ impl InterpreterCore {
             });
         }
         if slots.done {
-            return self.alloc_iterator_result_object(None);
+            if ret_label != Label::Public {
+                self.replace_pending_hostcall_result_label(Some(ret_label.clone()))?;
+            }
+            return self.alloc_iterator_result_object_with_label(None, &ret_label, &ret_label);
         }
         self.mutate_iterator_helper_slots(helper, |state| state.done = true)?;
         let iterated = slots.iterated;
@@ -801,18 +1012,24 @@ impl InterpreterCore {
             }
         }
         self.iterator_helper_close(module, &iterated)?;
-        self.alloc_iterator_result_object(None)
+        if ret_label != Label::Public {
+            self.replace_pending_hostcall_result_label(Some(ret_label.clone()))?;
+        }
+        self.alloc_iterator_result_object_with_label(None, &ret_label, &ret_label)
     }
 
     /// GetIteratorFlattenable(value): its @@iterator result, or the value
     /// itself when it has none; a primitive is refused, except a string when
-    /// `iterate_strings` (Iterator.from). Returns the iterator and its `next`.
+    /// `iterate_strings` (Iterator.from). Returns the iterator, its `next`,
+    /// and any observed IFC label.
     fn iterator_flattenable(
         &mut self,
         module: &Ir3Module,
         value: Value,
         iterate_strings: bool,
-    ) -> Result<(Value, Value), InterpreterError> {
+        input_label: &Label,
+    ) -> Result<(Value, Value, Label), InterpreterError> {
+        let mut label = input_label.clone();
         if !value.is_object_like() && !(iterate_strings && matches!(value, Value::Str(_))) {
             return Err(InterpreterError::TypeError {
                 expected: "an iterable or iterator object".to_string(),
@@ -821,6 +1038,7 @@ impl InterpreterCore {
         }
         // A string iterates with String.prototype's @@iterator, which `get_v`
         // does not reach on a primitive.
+        self.clear_pending_hostcall_result_label();
         let method = if matches!(value, Value::Str(_)) {
             Value::BuiltinFunction(BuiltinFunction::string_iterator())
         } else {
@@ -830,10 +1048,21 @@ impl InterpreterCore {
                 &RuntimePropertyKey::Symbol(WellKnownSymbol::Iterator.id()),
             )?
         };
+        if let Some(get_label) = self.take_pending_hostcall_result_label() {
+            label = label.join(&get_label);
+        }
         let iterator = if matches!(method, Value::Undefined | Value::Null) {
             value
         } else {
-            self.invoke_inline_method_call(Some(module), method, value, Vec::new())?
+            let (iter, iter_call_label) = self.invoke_inline_method_call_with_argument_label(
+                Some(module),
+                method,
+                value,
+                Vec::new(),
+                (label != Label::Public).then(|| label.clone()),
+            )?;
+            label = label.join(&iter_call_label);
+            iter
         };
         if !iterator.is_object_like() {
             return Err(InterpreterError::TypeError {
@@ -841,8 +1070,12 @@ impl InterpreterCore {
                 got: iterator.type_name().to_string(),
             });
         }
+        self.clear_pending_hostcall_result_label();
         let next = self.iterator_direct_next(module, &iterator)?;
-        Ok((iterator, next))
+        if let Some(next_label) = self.take_pending_hostcall_result_label() {
+            label = label.join(&next_label);
+        }
+        Ok((iterator, next, label))
     }
 
     /// Whether `value` inherits from %IteratorPrototype% (OrdinaryHasInstance
@@ -861,9 +1094,17 @@ impl InterpreterCore {
         &mut self,
         module: &Ir3Module,
         object: Value,
+        call_label: &Label,
     ) -> Result<Value, InterpreterError> {
-        let (iterator, next) = self.iterator_flattenable(module, object, true)?;
+        let (iterator, next, label) =
+            self.iterator_flattenable(module, object, true, call_label)?;
         if self.inherits_iterator_prototype(&iterator) {
+            if label != Label::Public {
+                if let Value::Object(iter_id) = iterator {
+                    self.join_object_mutation_label(iter_id, &label)?;
+                }
+                self.replace_pending_hostcall_result_label(Some(label))?;
+            }
             return Ok(iterator);
         }
         let prototype = self.ensure_builtin_prototype(WRAP_FOR_VALID_ITERATOR_PROTOTYPE)?;
@@ -883,6 +1124,10 @@ impl InterpreterCore {
                 running: false,
             }),
         )?;
+        if label != Label::Public {
+            self.join_object_mutation_label(wrapper, &label)?;
+            self.replace_pending_hostcall_result_label(Some(label))?;
+        }
         Ok(Value::Object(wrapper))
     }
 
@@ -892,9 +1137,24 @@ impl InterpreterCore {
         module: &Ir3Module,
         method: &str,
         receiver: Value,
-        callback: Value,
-        initial: Option<Value>,
+        args: RegRange,
     ) -> Result<Value, InterpreterError> {
+        let callback = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        let initial = if args.count > 1 {
+            Some(self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined))
+        } else {
+            None
+        };
+        let callback_label = if args.count > 0 {
+            self.get_register_label(args.start)?.clone()
+        } else {
+            Label::Public
+        };
+        let initial_label = if args.count > 1 {
+            self.get_register_label(args.start + 1)?.clone()
+        } else {
+            Label::Public
+        };
         if method != "toArray" && !callback.is_callable() {
             return Err(self.iterator_helper_argument_error(
                 module,
@@ -906,41 +1166,81 @@ impl InterpreterCore {
                 ),
             ));
         }
+        let mut structural_label = self
+            .active_execution_context_label()
+            .cloned()
+            .unwrap_or(Label::Public)
+            .join(&callback_label);
+        if let Value::Object(recv_id) = receiver
+            && let Some(lbl) = self.object_mutation_labels.get(&recv_id)
+        {
+            structural_label = structural_label.join(lbl);
+        }
+        self.clear_pending_hostcall_result_label();
         let next = self.iterator_direct_next(module, &receiver)?;
+        if let Some(next_label) = self.take_pending_hostcall_result_label() {
+            structural_label = structural_label.join(&next_label);
+        }
         let mut counter: i64 = 0;
         let mut accumulator = Value::Undefined;
-        let mut items = Vec::new();
+        let mut accumulator_label = structural_label.clone();
+        let mut items: Vec<(Value, Label)> = Vec::new();
         if method == "reduce" {
             match initial {
-                Some(initial) => accumulator = initial,
+                Some(initial) => {
+                    accumulator = initial;
+                    accumulator_label = accumulator_label.join(&initial_label);
+                }
                 None => {
-                    let Some(first) = self.iterator_helper_step_value(module, &receiver, &next)?
-                    else {
+                    let (step, done_label) = self.iterator_helper_step_value(
+                        module,
+                        &receiver,
+                        &next,
+                        &structural_label,
+                    )?;
+                    structural_label = structural_label.join(&done_label);
+                    let Some((first, first_label)) = step else {
                         return Err(self.throw_js_error(
                             "TypeError",
                             "Reduce of empty iterator with no initial value".to_string(),
                         ));
                     };
                     accumulator = first;
+                    accumulator_label = first_label.join(&structural_label);
                     counter = 1;
                 }
             }
         }
-        while let Some(value) = self.iterator_helper_step_value(module, &receiver, &next)? {
+        let mut predicate_label = structural_label.clone();
+        loop {
+            let (step, done_label) =
+                self.iterator_helper_step_value(module, &receiver, &next, &structural_label)?;
+            structural_label = structural_label.join(&done_label);
+            predicate_label = predicate_label.join(&done_label);
+            let Some((value, value_label)) = step else {
+                break;
+            };
             if method == "toArray" {
-                items.push(value);
+                items.push((value, value_label.join(&structural_label)));
                 continue;
             }
-            let arguments = if method == "reduce" {
-                vec![accumulator.clone(), value.clone(), Value::Int(counter)]
+            let (arguments, arg_label) = if method == "reduce" {
+                (
+                    vec![accumulator.clone(), value.clone(), Value::Int(counter)],
+                    accumulator_label.join(&value_label).join(&structural_label),
+                )
             } else {
-                vec![value.clone(), Value::Int(counter)]
+                (
+                    vec![value.clone(), Value::Int(counter)],
+                    value_label.join(&structural_label),
+                )
             };
-            let result = match self.invoke_inline_method_call(
+            let (result, result_label) = match self.invoke_inline_method_call_with_argument_label(
                 Some(module),
                 callback.clone(),
                 Value::Undefined,
                 arguments,
+                (arg_label != Label::Public).then(|| arg_label.clone()),
             ) {
                 Ok(result) => result,
                 Err(error) => {
@@ -948,29 +1248,89 @@ impl InterpreterCore {
                 }
             };
             counter = counter.saturating_add(1);
+            predicate_label = predicate_label.join(&result_label);
             match method {
-                "reduce" => accumulator = result,
+                "reduce" => {
+                    accumulator = result;
+                    accumulator_label = arg_label.join(&result_label);
+                }
                 "some" if result.is_truthy() => {
                     self.iterator_helper_close(module, &receiver)?;
+                    if predicate_label != Label::Public {
+                        self.replace_pending_hostcall_result_label(Some(predicate_label))?;
+                    }
                     return Ok(Value::Bool(true));
                 }
                 "every" if !result.is_truthy() => {
                     self.iterator_helper_close(module, &receiver)?;
+                    if predicate_label != Label::Public {
+                        self.replace_pending_hostcall_result_label(Some(predicate_label))?;
+                    }
                     return Ok(Value::Bool(false));
                 }
                 "find" if result.is_truthy() => {
                     self.iterator_helper_close(module, &receiver)?;
+                    let found_label = value_label.join(&predicate_label);
+                    if found_label != Label::Public {
+                        self.replace_pending_hostcall_result_label(Some(found_label))?;
+                    }
                     return Ok(value);
                 }
                 _ => {}
             }
         }
-        Ok(match method {
-            "reduce" => accumulator,
-            "toArray" => Value::Object(self.alloc_array_from_values(&items)?),
-            "some" => Value::Bool(false),
-            "every" => Value::Bool(true),
-            _ => Value::Undefined,
-        })
+        match method {
+            "reduce" => {
+                let final_label = accumulator_label.join(&structural_label);
+                if final_label != Label::Public {
+                    self.replace_pending_hostcall_result_label(Some(final_label))?;
+                }
+                Ok(accumulator)
+            }
+            "toArray" => {
+                let values: Vec<Value> = items.iter().map(|(v, _)| v.clone()).collect();
+                let array_id = self.alloc_array_from_values(&values)?;
+                for (index, (_, elem_label)) in items.iter().enumerate() {
+                    if *elem_label != Label::Public {
+                        self.set_own_runtime_property_label(
+                            array_id,
+                            &RuntimePropertyKey::String(JsString::from(index.to_string())),
+                            elem_label,
+                        )?;
+                        self.join_object_mutation_label(array_id, elem_label)?;
+                    }
+                }
+                if structural_label != Label::Public {
+                    self.set_own_runtime_property_label(
+                        array_id,
+                        &RuntimePropertyKey::String(JsString::from("length")),
+                        &structural_label,
+                    )?;
+                    self.join_object_mutation_label(array_id, &structural_label)?;
+                    self.replace_pending_hostcall_result_label(Some(structural_label))?;
+                } else {
+                    self.clear_pending_hostcall_result_label();
+                }
+                Ok(Value::Object(array_id))
+            }
+            "some" => {
+                if predicate_label != Label::Public {
+                    self.replace_pending_hostcall_result_label(Some(predicate_label))?;
+                }
+                Ok(Value::Bool(false))
+            }
+            "every" => {
+                if predicate_label != Label::Public {
+                    self.replace_pending_hostcall_result_label(Some(predicate_label))?;
+                }
+                Ok(Value::Bool(true))
+            }
+            _ => {
+                if predicate_label != Label::Public {
+                    self.replace_pending_hostcall_result_label(Some(predicate_label))?;
+                }
+                Ok(Value::Undefined)
+            }
+        }
     }
 }

@@ -256,7 +256,10 @@ impl InterpreterCore {
         } else {
             Value::Undefined
         };
-        let context = self.join_arg_range_label(args)?;
+        let mut context = self.join_arg_range_label(args)?;
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            context = context.join(exec_ctx);
+        }
         let saved_bytes = self
             .active_inline_callback_context_label
             .as_ref()
@@ -335,9 +338,35 @@ impl InterpreterCore {
                     // callable/exotic identity. OrdinarySet resolves storage
                     // only after descriptor selection reaches a data write.
                     let receiver = self.reflect_data_property_receiver(target, &key, receiver)?;
-                    Value::Bool(self.proxy_aware_set_runtime_property(
+                    let receiver_object_id = match &receiver {
+                        Value::Object(id) => Some(*id),
+                        _ => None,
+                    };
+                    let written = self.proxy_aware_set_runtime_property(
                         module, target, &key, value, receiver, 0,
-                    )?)
+                    )?;
+                    if written {
+                        let write_label = self.json_parse_context_label()?;
+                        if write_label != Label::Public {
+                            let mut dest = receiver_object_id.unwrap_or(target);
+                            for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
+                                if self
+                                    .heap
+                                    .get(dest.0 as usize)
+                                    .is_some_and(|obj| obj.contains_own_runtime_property(&key))
+                                {
+                                    let prev = self.own_stored_runtime_property_label(dest, &key);
+                                    let next = prev.join(&write_label);
+                                    self.set_own_runtime_property_label(dest, &key, &next)?;
+                                }
+                                match self.proxy_record(dest)? {
+                                    Some((inner, _, false)) => dest = inner,
+                                    _ => break,
+                                }
+                            }
+                        }
+                    }
+                    Value::Bool(written)
                 }
                 ReflectPropertyOperation::Delete => {
                     self.reflect_admit_mutation_label(target)?;
@@ -701,7 +730,10 @@ impl InterpreterCore {
                 count: 0,
             },
         )?;
-        let context = self.join_arg_range_label(args)?;
+        let mut context = self.join_arg_range_label(args)?;
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            context = context.join(exec_ctx);
+        }
         self.invoke_with_argument_list(
             module,
             target,
@@ -771,7 +803,10 @@ impl InterpreterCore {
             frame.new_target_label.clone(),
         );
         let source = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-        let context = self.join_arg_range_label(args)?;
+        let mut context = self.join_arg_range_label(args)?;
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            context = context.join(exec_ctx);
+        }
         let value = self.invoke_with_argument_list(
             module,
             parent,

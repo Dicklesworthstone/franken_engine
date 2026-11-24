@@ -110,7 +110,8 @@ impl InterpreterCore {
         }
         // An array iterated by the builtin %Array.prototype.values% yields
         // its elements (holes as undefined) with no observable step, so read
-        // them without allocating an iterator.
+        // them without allocating an iterator — while preserving the array's
+        // length, mutation, and per-element IFC labels.
         if let Value::Object(array_id) = iterable
             && self
                 .heap
@@ -119,6 +120,42 @@ impl InterpreterCore {
             && !self.array_from_has_explicit_iterator(array_id)?
         {
             let values = self.array_like_values(array_id)?;
+            let mut seed_label = self
+                .object_mutation_labels
+                .get(&array_id)
+                .cloned()
+                .unwrap_or(Label::Public)
+                .join(&self.runtime_property_label(
+                    array_id,
+                    &RuntimePropertyKey::String(JsString::from("length")),
+                ));
+            let mut has_indexed_labels = false;
+            let mut current = Some(array_id);
+            for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
+                let Some(id) = current else {
+                    break;
+                };
+                let Some(object) = self.heap.get(id.0 as usize) else {
+                    break;
+                };
+                if object.property_labels.has_index_keys() {
+                    has_indexed_labels = true;
+                    break;
+                }
+                current = self.observable_prototype_link(object, id);
+            }
+            if has_indexed_labels {
+                for index in 0..values.len() {
+                    let elem_label = self
+                        .runtime_property_label(array_id, &Self::generic_index_key(index as u64));
+                    if elem_label != Label::Public {
+                        seed_label = seed_label.join(&elem_label);
+                    }
+                }
+            }
+            if seed_label != Label::Public {
+                self.join_into_pending_hostcall_result_label(Some(seed_label))?;
+            }
             return Ok(CollectionSeedSource::Values(values.into_iter()));
         }
         Ok(CollectionSeedSource::Iterator(
@@ -270,8 +307,10 @@ impl InterpreterCore {
         iterable: Value,
     ) -> Result<(), InterpreterError> {
         let receiver = Value::Object(collection_id);
-        let mut label = Label::Public;
+        let mut label = self.clone_active_execution_context_label()?;
+        self.observe_collection_seed_label(&mut label);
         let mut source = self.collection_seed_source(module, iterable)?;
+        self.observe_collection_seed_label(&mut label);
         while let Some(element) = self.next_collection_seed(module, &mut source)? {
             self.observe_collection_seed_label(&mut label);
             let arguments = if pairs {
@@ -285,10 +324,20 @@ impl InterpreterCore {
             } else {
                 vec![element]
             };
-            if let Err(error) =
-                self.invoke_inline_method_call(module, adder.clone(), receiver.clone(), arguments)
-            {
-                return self.close_collection_seed(module, source, error);
+            let arg_label = (label != Label::Public).then_some(label.clone());
+            match self.invoke_inline_method_call_with_argument_label(
+                module,
+                adder.clone(),
+                receiver.clone(),
+                arguments,
+                arg_label,
+            ) {
+                Ok((_, call_label)) => {
+                    if call_label != Label::Public {
+                        label = label.join(&call_label);
+                    }
+                }
+                Err(error) => return self.close_collection_seed(module, source, error),
             }
             self.observe_collection_seed_label(&mut label);
         }
@@ -301,8 +350,10 @@ impl InterpreterCore {
         entries_id: ObjectId,
         iterable: Value,
     ) -> Result<(), InterpreterError> {
-        let mut label = Label::Public;
+        let mut label = self.clone_active_execution_context_label()?;
+        self.observe_collection_seed_label(&mut label);
         let mut source = self.collection_seed_source(module, iterable)?;
+        self.observe_collection_seed_label(&mut label);
         while let Some(entry) = self.next_collection_seed(module, &mut source)? {
             self.observe_collection_seed_label(&mut label);
             let (key, value) = match self.collection_seed_entry(module, &entry) {
@@ -328,8 +379,10 @@ impl InterpreterCore {
         values_id: ObjectId,
         iterable: Value,
     ) -> Result<(), InterpreterError> {
-        let mut label = Label::Public;
+        let mut label = self.clone_active_execution_context_label()?;
+        self.observe_collection_seed_label(&mut label);
         let mut source = self.collection_seed_source(module, iterable)?;
+        self.observe_collection_seed_label(&mut label);
         while let Some(value) = self.next_collection_seed(module, &mut source)? {
             self.observe_collection_seed_label(&mut label);
             // Set retains its members for iteration. WeakSet has a separate
@@ -422,7 +475,9 @@ impl InterpreterCore {
         iterable: Value,
     ) -> Result<(), InterpreterError> {
         let mut label = self.clone_active_execution_context_label()?;
+        self.observe_collection_seed_label(&mut label);
         let mut source = self.collection_seed_source(module, iterable)?;
+        self.observe_collection_seed_label(&mut label);
         while let Some(value) = self.next_collection_seed(module, &mut source)? {
             self.observe_collection_seed_label(&mut label);
             let key = match self.weak_collection_key(module, &value, true) {
@@ -471,8 +526,10 @@ impl InterpreterCore {
         iterable: Value,
     ) -> Result<(), InterpreterError> {
         let mut updates = BTreeMap::new();
-        let mut label = Label::Public;
+        let mut label = self.clone_active_execution_context_label()?;
+        self.observe_collection_seed_label(&mut label);
         let mut source = self.collection_seed_source(module, iterable)?;
+        self.observe_collection_seed_label(&mut label);
         while let Some(entry) = self.next_collection_seed(module, &mut source)? {
             self.observe_collection_seed_label(&mut label);
             match self.weakmap_seed_entry(module, &entry) {
@@ -1381,6 +1438,64 @@ impl InterpreterCore {
     /// 23.1.3.13 step 7.c ToString). Nested arrays join recursively on the
     /// same join stack, under the depth cap [`Self::array_join_string`] also
     /// applies; every other element keeps its non-observable rendering.
+    /// Observe every IFC label read by [`Self::object_to_coerced_string`] for
+    /// `object_id` (primitive wrappers, Buffers/TypedArrays, RegExps, Dates,
+    /// Errors, and `@@toStringTag`) so implicit stringification and
+    /// `Array.prototype.join` cannot declassify object-internal secrets.
+    pub(super) fn observe_coerced_object_string_label(
+        &mut self,
+        object_id: ObjectId,
+    ) -> Result<(), InterpreterError> {
+        let mut label = self
+            .object_mutation_labels
+            .get(&object_id)
+            .cloned()
+            .unwrap_or(Label::Public);
+        if let Some(storage) = self.binary_storage_label_ref(object_id) {
+            label = label.join(storage);
+        }
+        if self.regexp_source_flags_from_object(object_id).is_some() {
+            label = label
+                .join(&self.runtime_property_label(
+                    object_id,
+                    &RuntimePropertyKey::String(JsString::from("source")),
+                ))
+                .join(&self.runtime_property_label(
+                    object_id,
+                    &RuntimePropertyKey::String(JsString::from("flags")),
+                ));
+        }
+        if self
+            .builtin_prototypes
+            .get("Error")
+            .copied()
+            .is_some_and(|proto| {
+                self.prototype_chain_contains(object_id, proto)
+                    .unwrap_or(false)
+            })
+        {
+            label = label
+                .join(&self.runtime_property_label(
+                    object_id,
+                    &RuntimePropertyKey::String(JsString::from("name")),
+                ))
+                .join(&self.runtime_property_label(
+                    object_id,
+                    &RuntimePropertyKey::String(JsString::from("message")),
+                ));
+        }
+        label = label.join(&self.runtime_property_label(
+            object_id,
+            &RuntimePropertyKey::Symbol(WellKnownSymbol::ToStringTag.id()),
+        ));
+        if label != Label::Public {
+            self.check_temporary_memory_budget(Self::estimate_label_bytes(&label))?;
+            self.join_into_pending_hostcall_result_label(Some(label))?;
+            self.observe_scoped_callback_result()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn array_join_observable(
         &mut self,
         module: &Ir3Module,
@@ -1498,6 +1613,16 @@ impl InterpreterCore {
                             max: ARRAY_JOIN_MAX_DEPTH,
                         });
                     } else {
+                        if let Some(nested_mut) = self.object_mutation_labels.get(&nested_id) {
+                            observed_label = observed_label.join(nested_mut);
+                        }
+                        let nested_len_label = self.runtime_property_label(
+                            nested_id,
+                            &RuntimePropertyKey::String(JsString::from("length")),
+                        );
+                        if nested_len_label != Label::Public {
+                            observed_label = observed_label.join(&nested_len_label);
+                        }
                         let nested_len = self.array_like_length(nested_id)?;
                         let required = nested.len().checked_add(1).ok_or_else(|| {
                             self.memory_budget_error(u64::MAX, self.heap_object_count_u32())
@@ -1535,7 +1660,15 @@ impl InterpreterCore {
                     }
                 }
                 Value::Symbol(_) => return Err(Self::symbol_to_string_error()),
-                other => JsString::from(self.value_to_string(&other)),
+                other => {
+                    if let Value::Object(object_id) = &other {
+                        self.observe_coerced_object_string_label(*object_id)?;
+                        if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                            observed_label = observed_label.join(label);
+                        }
+                    }
+                    JsString::from(self.value_to_string(&other))
+                }
             };
             nested
                 .last_mut()
@@ -9093,7 +9226,7 @@ impl InterpreterCore {
     ) -> Result<Vec<Value>, InterpreterError> {
         let mut names = match self.own_property_holder(module, function, true)? {
             Some(backing) => {
-                self.join_pending_hostcall_stream_label(backing)?;
+                self.join_pending_hostcall_object_state_label(backing)?;
                 self.proxy_aware_own_property_keys(module, backing, depth)?
             }
             None => Vec::new(),
@@ -9154,7 +9287,7 @@ impl InterpreterCore {
             return Ok(None);
         }
         if let Some(backing) = self.function_own_property_object(module, function)? {
-            self.join_pending_hostcall_stream_label(backing)?;
+            self.join_pending_hostcall_object_state_label(backing)?;
             if let Some(fields) = self.ordinary_own_property_descriptor_fields(
                 backing,
                 &RuntimePropertyKey::String(JsString::from("prototype")),
@@ -10650,14 +10783,24 @@ impl InterpreterCore {
             "AggregateError" => self.initialize_aggregate_error(module, object_id, args)?,
             "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError"
             | "EvalError" | "URIError" => {
-                let message = self.error_message_from_args(module, args)?;
-                self.initialize_error_object(object_id, message)?;
+                let (message, msg_label) = self.error_message_with_label_from_args(module, args)?;
+                self.initialize_error_object_with_label(object_id, message, &msg_label)?;
                 self.install_error_cause(object_id, args)?;
+                if msg_label != Label::Public {
+                    self.join_into_pending_hostcall_result_label(Some(msg_label))?;
+                }
             }
             "Map" => {
                 let entries_id = self.alloc_object_with_prototype(None)?;
                 self.set_object_brand(object_id, "Map")?;
                 self.set_collection_storage(object_id, entries_id)?;
+                let mut input_label = self.join_arg_range_with_object_mutation_label(args)?;
+                if let Some(exec_ctx) = self.active_execution_context_label() {
+                    input_label = input_label.join(exec_ctx);
+                }
+                if input_label != Label::Public {
+                    self.join_object_mutation_label(object_id, &input_label)?;
+                }
                 let iterable = self.arg_or_undefined(args, 0)?;
                 if !matches!(iterable, Value::Undefined | Value::Null) {
                     match self.collection_seed_adder(module, object_id, "Map")? {
@@ -10668,11 +10811,26 @@ impl InterpreterCore {
                             .seed_collection_with_adder(module, object_id, adder, true, iterable)?,
                     }
                 }
+                if let Some(label) = self.pending_hostcall_result_label.clone()
+                    && label != Label::Public
+                {
+                    self.join_object_mutation_label(object_id, &label)?;
+                }
+                if input_label != Label::Public {
+                    self.join_into_pending_hostcall_result_label(Some(input_label))?;
+                }
             }
             "Set" => {
                 let values_id = self.alloc_object_with_prototype(None)?;
                 self.set_object_brand(object_id, "Set")?;
                 self.set_collection_storage(object_id, values_id)?;
+                let mut input_label = self.join_arg_range_with_object_mutation_label(args)?;
+                if let Some(exec_ctx) = self.active_execution_context_label() {
+                    input_label = input_label.join(exec_ctx);
+                }
+                if input_label != Label::Public {
+                    self.join_object_mutation_label(object_id, &input_label)?;
+                }
                 let iterable = self.arg_or_undefined(args, 0)?;
                 if !matches!(iterable, Value::Undefined | Value::Null) {
                     match self.collection_seed_adder(module, object_id, "Set")? {
@@ -10681,6 +10839,14 @@ impl InterpreterCore {
                             module, object_id, adder, false, iterable,
                         )?,
                     }
+                }
+                if let Some(label) = self.pending_hostcall_result_label.clone()
+                    && label != Label::Public
+                {
+                    self.join_object_mutation_label(object_id, &label)?;
+                }
+                if input_label != Label::Public {
+                    self.join_into_pending_hostcall_result_label(Some(input_label))?;
                 }
             }
             _ => {}
@@ -10693,22 +10859,37 @@ impl InterpreterCore {
     /// Symbol is a TypeError and a throwing toString / valueOf /
     /// @@toPrimitive propagates. Objects used the engine's own non-calling
     /// conversion (`new Error(Symbol())` succeeded).
-    pub(super) fn error_message_from_args(
+    pub(super) fn error_message_with_label_from_args(
         &mut self,
         module: Option<&Ir3Module>,
         args: RegRange,
-    ) -> Result<Option<String>, InterpreterError> {
+    ) -> Result<(Option<String>, Label), InterpreterError> {
+        let mut label = self.clone_active_execution_context_label()?;
         if args.count == 0 {
-            return Ok(None);
+            return Ok((None, label));
         }
-        Ok(match self.read_reg(args.start)? {
+        let arg_label = self.get_register_label(args.start)?.clone();
+        label = label.join(&arg_label);
+        let prior_pending = self.take_pending_hostcall_result_label();
+        let message = match self.read_reg(args.start)? {
             Value::Undefined => None,
             Value::Str(s) => Some(s.to_string()),
             other => Some(
                 self.scoped_conversion(|this| this.conversion_to_string(module, other))?
                     .to_string(),
             ),
-        })
+        };
+        if let Some(conv_label) = self.take_pending_hostcall_result_label() {
+            label = label.join(&conv_label);
+        }
+        let restored = match prior_pending {
+            Some(prev) => prev.join(&label),
+            None => label.clone(),
+        };
+        if restored != Label::Public {
+            self.replace_pending_hostcall_result_label(Some(restored))?;
+        }
+        Ok((message, label))
     }
 
     /// Rest-parameter binding (bd-zs4d5): if the callee declares a rest param at
@@ -12164,7 +12345,7 @@ impl InterpreterCore {
         let Some(backing) = self.own_property_holder(module, value, false)? else {
             return Ok(Vec::new());
         };
-        self.join_pending_hostcall_stream_label(backing)?;
+        self.join_pending_hostcall_object_state_label(backing)?;
         self.proxy_aware_own_property_keys(module, backing, 0)
     }
 
@@ -12712,6 +12893,7 @@ impl InterpreterCore {
             }
             "Array" => {
                 let values = self.call_arguments(args)?;
+                let ctx_label = self.clone_active_execution_context_label()?;
                 if let [length @ (Value::Int(_) | Value::Float(_))] = values.as_slice() {
                     // `Array(n)`: an empty array whose length is n (holes),
                     // through the ordinary length-assignment semantics
@@ -12719,9 +12901,41 @@ impl InterpreterCore {
                     let length = length.clone();
                     let array = self.alloc_array_from_values(&[])?;
                     self.set_object_property(array, "length".to_string(), length)?;
+                    let len_label = if args.count > 0 {
+                        self.get_register_label(args.start)?.join(&ctx_label)
+                    } else {
+                        ctx_label
+                    };
+                    if len_label != Label::Public {
+                        self.set_own_runtime_property_label(
+                            array,
+                            &Self::generic_length_key(),
+                            &len_label,
+                        )?;
+                        self.join_object_mutation_label(array, &len_label)?;
+                    }
                     Ok(Value::Object(array))
                 } else {
-                    Ok(Value::Object(self.alloc_array_from_values(&values)?))
+                    let array = self.alloc_array_from_values(&values)?;
+                    for idx in 0..values.len() {
+                        let arg_label = if (idx as u32) < args.count {
+                            self.get_register_label(args.start + idx as u32)?
+                                .join(&ctx_label)
+                        } else {
+                            ctx_label.clone()
+                        };
+                        if arg_label != Label::Public {
+                            self.set_own_runtime_property_label(
+                                array,
+                                &Self::generic_index_key(idx as u64),
+                                &arg_label,
+                            )?;
+                        }
+                    }
+                    if ctx_label != Label::Public {
+                        self.join_object_mutation_label(array, &ctx_label)?;
+                    }
+                    Ok(Value::Object(array))
                 }
             }
             "Object" => {
@@ -12732,7 +12946,17 @@ impl InterpreterCore {
                     }
                     Some(value) if value.is_object_like() => Ok(value),
                     // ES2020 19.1.1.1 step 3: ToObject(value).
-                    Some(value) => Ok(Value::Object(self.alloc_primitive_wrapper(value)?)),
+                    Some(value) => {
+                        let wrapper = self.alloc_primitive_wrapper(value)?;
+                        let mut label = self.clone_active_execution_context_label()?;
+                        if args.count > 0 {
+                            label = label.join(self.get_register_label(args.start)?);
+                        }
+                        if label != Label::Public {
+                            self.join_object_mutation_label(wrapper, &label)?;
+                        }
+                        Ok(Value::Object(wrapper))
+                    }
                 }
             }
             "BigInt" => {
@@ -12927,7 +13151,21 @@ impl InterpreterCore {
                 ObjectIntegrityOperation::PreventExtensions,
                 false,
             )?,
-            "builtin:ObjectSeal" => self.object_seal_value(Some(module), arg(self, 0)?)?,
+            "builtin:ObjectSeal" => {
+                let target = arg(self, 0)?;
+                let seal_arg_label = if args.count > 0 {
+                    self.get_register_label(args.start)?.clone()
+                } else {
+                    Label::Public
+                };
+                let result = self.object_seal_value(Some(module), target)?;
+                if seal_arg_label != Label::Public
+                    && let Some(holder) = self.own_property_holder(Some(module), &result, false)?
+                {
+                    self.join_object_mutation_label(holder, &seal_arg_label)?;
+                }
+                result
+            }
             "builtin:ObjectIsSealed" => {
                 let object = arg(self, 0)?;
                 Value::Bool(self.object_is_sealed_value(Some(module), &object)?)

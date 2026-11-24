@@ -3730,6 +3730,13 @@ impl InterpreterCore {
                     ("enumerable", Value::Bool(true)),
                     ("configurable", Value::Bool(true)),
                 ])?;
+                if let Some(storage) = self.binary_storage_label_ref(object_id).cloned()
+                    && storage != Label::Public
+                {
+                    let val_key = RuntimePropertyKey::String(JsString::from("value"));
+                    self.set_own_runtime_property_label(descriptor, &val_key, &storage)?;
+                    self.join_object_mutation_label(descriptor, &storage)?;
+                }
                 Ok(Some(Value::Object(descriptor)))
             }
         }
@@ -3741,12 +3748,13 @@ impl InterpreterCore {
     /// non-enumerable, non-writable or an accessor; otherwise a given value
     /// is written with TypedArraySetElement. `None` for any other key or
     /// object.
-    pub(super) fn typed_array_define_own_property(
+    pub(super) fn typed_array_define_own_property_with_label(
         &mut self,
         module: Option<&Ir3Module>,
         object_id: ObjectId,
         key: &RuntimePropertyKey,
         fields: &PropertyDescriptorFields,
+        label: &Label,
     ) -> Result<Option<bool>, InterpreterError> {
         let Some(key) = key.as_str() else {
             return Ok(None);
@@ -3768,7 +3776,15 @@ impl InterpreterCore {
         }
         if let Some(value) = fields.value.clone() {
             let converted = self.typed_array_element_value(module, view.kind, value)?;
+            let mut combined = label.clone();
+            if let Some(coercion_label) = self.pending_hostcall_result_label.as_ref() {
+                combined = combined.join(coercion_label);
+            }
             self.typed_array_indexed_set_property(object_id, key, &converted)?;
+            if combined != Label::Public {
+                self.join_binary_storage_label(object_id, &combined)?;
+                self.join_object_mutation_label(object_id, &combined)?;
+            }
         }
         Ok(Some(true))
     }
@@ -11486,6 +11502,18 @@ impl InterpreterCore {
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let method = builtin.display_name();
+        let mut base_label = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public)
+            .join(&self.join_arg_range_label(args)?);
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            base_label = base_label.join(exec_ctx);
+        }
+        if let Value::Object(rx_id) = &receiver
+            && let Some(mutation_label) = self.object_mutation_labels.get(rx_id)
+        {
+            base_label = base_label.join(mutation_label);
+        }
         // bd-9vouw.257: a receiver whose reads are observable (a user exec,
         // an overridden flags getter, a subclass, a plain object) runs the
         // ES2024 22.2.6 algorithms instead of the matcher.
@@ -11499,10 +11527,14 @@ impl InterpreterCore {
         if non_global_match_all || !self.regexp_is_pristine(&receiver) {
             let string = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
             let extra = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
-            let label = self.join_arg_range_label(args)?;
-            if let Some(result) =
-                self.regexp_symbol_method_generic(module, method, &receiver, string, extra, &label)?
-            {
+            if let Some(result) = self.regexp_symbol_method_generic(
+                module,
+                method,
+                &receiver,
+                string,
+                extra,
+                &base_label,
+            )? {
                 return Ok(result);
             }
         }
@@ -11521,7 +11553,12 @@ impl InterpreterCore {
         let input = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         let input = if input.is_object_like() {
             self.gc_nested_request = None;
-            self.coerce_runtime_primitive(Some(module), input, true)?
+            self.clear_pending_hostcall_result_label();
+            let coerced = self.coerce_runtime_primitive(Some(module), input, true)?;
+            if let Some(coercion_label) = self.take_pending_hostcall_result_label() {
+                base_label = base_label.join(&coercion_label);
+            }
+            coerced
         } else {
             input
         };
@@ -11539,12 +11576,19 @@ impl InterpreterCore {
             other => JsString::from(self.value_to_string(&other)),
         };
         match method {
-            "@@match" => self.string_match_value(&input, &receiver),
-            "@@matchAll" => {
-                let label = self.join_arg_range_label(args)?;
-                self.string_match_all_value(&input, &receiver, &label)
+            "@@match" => {
+                if base_label != Label::Public {
+                    self.replace_pending_hostcall_result_label(Some(base_label))?;
+                }
+                self.string_match_value(&input, &receiver)
             }
-            "@@search" => self.string_search_value(&input, &receiver),
+            "@@matchAll" => self.string_match_all_value(&input, &receiver, &base_label),
+            "@@search" => {
+                if base_label != Label::Public {
+                    self.replace_pending_hostcall_result_label(Some(base_label))?;
+                }
+                self.string_search_value(&input, &receiver)
+            }
             "@@split" => {
                 let limit =
                     Self::split_limit(self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined));
@@ -11554,12 +11598,29 @@ impl InterpreterCore {
                     self.regexp_split_pieces(&input, &source, &flags)?
                 };
                 pieces.truncate(limit);
-                Ok(Value::Object(self.alloc_array_from_values(&pieces)?))
+                let array_id = self.alloc_array_from_values(&pieces)?;
+                if base_label != Label::Public {
+                    self.join_object_mutation_label(array_id, &base_label)?;
+                    let length_key = RuntimePropertyKey::String(JsString::from("length"));
+                    self.set_own_runtime_property_label(array_id, &length_key, &base_label)?;
+                    for index in 0..pieces.len() {
+                        let key = RuntimePropertyKey::String(JsString::from(index.to_string()));
+                        self.set_own_runtime_property_label(array_id, &key, &base_label)?;
+                    }
+                    self.replace_pending_hostcall_result_label(Some(base_label))?;
+                }
+                Ok(Value::Object(array_id))
             }
             "@@replace" => {
                 let replacement = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
-                let label = self.join_arg_range_label(args)?;
-                self.string_replace_js(Some(module), &input, &receiver, &replacement, false, label)
+                self.string_replace_js(
+                    Some(module),
+                    &input,
+                    &receiver,
+                    &replacement,
+                    false,
+                    base_label,
+                )
             }
             _ => Err(InterpreterError::TypeError {
                 expected: "RegExp.prototype symbol method".to_string(),
@@ -11916,22 +11977,48 @@ impl InterpreterCore {
             return Ok(None);
         };
         let key = RuntimePropertyKey::Symbol(symbol.id());
+        let mut label = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public)
+            .join(&self.join_arg_range_label(args)?);
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            label = label.join(exec_ctx);
+        }
+        if let Some(mutation_label) = self.object_mutation_labels.get(&pattern_id) {
+            label = label.join(mutation_label);
+        }
+        label = label.join(&self.runtime_property_label(pattern_id, &key));
         if self.regexp_uses_builtin_symbol_method(pattern_id, &key) {
+            if label != Label::Public {
+                self.replace_pending_hostcall_result_label(Some(label))?;
+            }
             return self
                 .string_pattern_builtin_symbol_call(module, receiver, args, symbol, &pattern);
         }
+        self.clear_pending_hostcall_result_label();
         let method = self.prototype_chain_get_with_receiver_runtime(
             Some(module),
             pattern_id,
             &key,
             pattern.clone(),
         )?;
+        if let Some(getter_label) = self.take_pending_hostcall_result_label() {
+            label = label.join(&getter_label);
+        }
         match &method {
-            Value::Undefined | Value::Null => return Ok(None),
+            Value::Undefined | Value::Null => {
+                if label != Label::Public {
+                    self.replace_pending_hostcall_result_label(Some(label))?;
+                }
+                return Ok(None);
+            }
             Value::BuiltinFunction(builtin)
                 if builtin.kind == BuiltinFunctionKind::RegExpSymbolMethod
                     && regexp_symbol_method_key(symbol.id()) == Some(builtin.display_name()) =>
             {
+                if label != Label::Public {
+                    self.replace_pending_hostcall_result_label(Some(label))?;
+                }
                 return self
                     .string_pattern_builtin_symbol_call(module, receiver, args, symbol, &pattern);
             }
@@ -11947,7 +12034,6 @@ impl InterpreterCore {
         for index in 1..args.count {
             arguments.push(self.builtin_arg(args, index)?.unwrap_or(Value::Undefined));
         }
-        let label = self.join_arg_range_label(args)?;
         let (result, result_label) = self.invoke_inline_method_call_with_argument_label(
             Some(module),
             method,
@@ -11978,7 +12064,13 @@ impl InterpreterCore {
             return Ok(None);
         }
         let extra = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
-        let label = self.join_arg_range_label(args)?;
+        let mut label = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public)
+            .join(&self.join_arg_range_label(args)?);
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            label = label.join(exec_ctx);
+        }
         self.regexp_symbol_method_generic(module, method, pattern, receiver.clone(), extra, &label)
     }
 
@@ -12047,6 +12139,17 @@ impl InterpreterCore {
                 got: receiver.type_name().to_string(),
             });
         };
+        let last_index_key = RuntimePropertyKey::String(JsString::from("lastIndex"));
+        let mut exec_label = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public);
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            exec_label = exec_label.join(exec_ctx);
+        }
+        if let Some(mutation_label) = self.object_mutation_labels.get(&regexp_id) {
+            exec_label = exec_label.join(mutation_label);
+        }
+        exec_label = exec_label.join(&self.runtime_property_label(regexp_id, &last_index_key));
         // A string subject is used as it is (shared); copying it, counting
         // its units and mapping lastIndex from its start made each exec of
         // a loop over a long string cost the whole string (bd-9vouw.475).
@@ -12078,16 +12181,135 @@ impl InterpreterCore {
             None => {
                 if tracks_last_index {
                     self.set_regexp_last_index(regexp_id, 0)?;
+                    if exec_label != Label::Public {
+                        self.join_object_mutation_label(regexp_id, &exec_label)?;
+                        self.set_own_runtime_property_label(
+                            regexp_id,
+                            &last_index_key,
+                            &exec_label,
+                        )?;
+                    }
+                }
+                if exec_label != Label::Public {
+                    self.replace_pending_hostcall_result_label(Some(exec_label))?;
                 }
                 Ok(Value::Null)
             }
             Some((result, end)) => {
                 if tracks_last_index {
                     self.set_regexp_last_index(regexp_id, end)?;
+                    if exec_label != Label::Public {
+                        self.join_object_mutation_label(regexp_id, &exec_label)?;
+                        self.set_own_runtime_property_label(
+                            regexp_id,
+                            &last_index_key,
+                            &exec_label,
+                        )?;
+                    }
+                }
+                if exec_label != Label::Public {
+                    if let Value::Object(result_id) = result {
+                        self.taint_regexp_exec_result(result_id, &exec_label)?;
+                    }
+                    self.replace_pending_hostcall_result_label(Some(exec_label))?;
                 }
                 Ok(result)
             }
         }
+    }
+
+    pub(super) fn taint_regexp_exec_result(
+        &mut self,
+        result_id: ObjectId,
+        label: &Label,
+    ) -> Result<(), InterpreterError> {
+        if *label == Label::Public {
+            return Ok(());
+        }
+        self.join_object_mutation_label(result_id, label)?;
+        let (own_keys, groups_id, indices_id) = {
+            let Some(object) = self.heap.get(result_id.0 as usize) else {
+                return Ok(());
+            };
+            let own_keys: Vec<RuntimePropertyKey> = object
+                .properties
+                .keys()
+                .map(|key| RuntimePropertyKey::String(JsString::from(key.as_str())))
+                .collect();
+            let groups_id = match object.properties.get("groups") {
+                Some(Value::Object(id)) => Some(*id),
+                _ => None,
+            };
+            let indices_id = match object.properties.get("indices") {
+                Some(Value::Object(id)) => Some(*id),
+                _ => None,
+            };
+            (own_keys, groups_id, indices_id)
+        };
+        for key in own_keys {
+            self.set_own_runtime_property_label(result_id, &key, label)?;
+        }
+        if let Some(groups_id) = groups_id {
+            self.join_object_mutation_label(groups_id, label)?;
+            let group_keys: Vec<RuntimePropertyKey> = self
+                .heap
+                .get(groups_id.0 as usize)
+                .map(|object| {
+                    object
+                        .properties
+                        .keys()
+                        .map(|key| RuntimePropertyKey::String(JsString::from(key.as_str())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for key in group_keys {
+                self.set_own_runtime_property_label(groups_id, &key, label)?;
+            }
+        }
+        if let Some(indices_id) = indices_id {
+            self.join_object_mutation_label(indices_id, label)?;
+            let (index_keys, child_ids): (Vec<RuntimePropertyKey>, Vec<ObjectId>) = self
+                .heap
+                .get(indices_id.0 as usize)
+                .map(|object| {
+                    let keys = object
+                        .properties
+                        .keys()
+                        .map(|key| RuntimePropertyKey::String(JsString::from(key.as_str())))
+                        .collect();
+                    let children = object
+                        .properties
+                        .values()
+                        .filter_map(|value| match value {
+                            Value::Object(id) => Some(*id),
+                            _ => None,
+                        })
+                        .collect();
+                    (keys, children)
+                })
+                .unwrap_or_default();
+            for key in index_keys {
+                self.set_own_runtime_property_label(indices_id, &key, label)?;
+            }
+            for child_id in child_ids {
+                self.join_object_mutation_label(child_id, label)?;
+                let child_keys: Vec<RuntimePropertyKey> = self
+                    .heap
+                    .get(child_id.0 as usize)
+                    .map(|object| {
+                        object
+                            .properties
+                            .keys()
+                            .map(|key| RuntimePropertyKey::String(JsString::from(key.as_str())))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for key in child_keys {
+                    self.set_own_runtime_property_label(child_id, &key, label)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// ToLength(R.lastIndex) (ES2020 21.2.5.2.2 step 4) as a UTF-16 index:
@@ -12258,7 +12480,7 @@ impl InterpreterCore {
         property: &Value,
     ) -> Result<bool, InterpreterError> {
         if let Value::Object(object_id) = receiver {
-            self.join_pending_hostcall_stream_label(*object_id)?;
+            self.join_pending_hostcall_object_state_label(*object_id)?;
             // A typed array owns exactly its valid integer indices among
             // the numeric keys (ES2024 10.4.5.1).
             let key = self.executable_property_key_from_value(property);
@@ -12307,15 +12529,20 @@ impl InterpreterCore {
             return Ok(true);
         }
         if let Some(own) = self.function_own_property_exists(module, receiver, &key)? {
+            if let Some(backing) = self.own_property_holder(Some(module), receiver, false)? {
+                self.join_pending_hostcall_object_state_label(backing)?;
+            }
             return Ok(own);
         }
         if self.object_own_property_contains(receiver, property) {
             return Ok(true);
         }
         let backing = self.own_property_holder(Some(module), receiver, false)?;
-        Ok(backing.is_some_and(|backing| {
-            self.object_own_property_contains(&Value::Object(backing), property)
-        }))
+        if let Some(backing) = backing {
+            self.join_pending_hostcall_object_state_label(backing)?;
+            return Ok(self.object_own_property_contains(&Value::Object(backing), property));
+        }
+        Ok(false)
     }
 
     /// WeakSet membership is private and weak, including objects represented

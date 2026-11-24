@@ -193,6 +193,12 @@ impl InterpreterCore {
         if state.stage == AsyncDelegateStage::Result {
             let result = self.read_reg(resume_dst)?;
             let done = self.iterator_result_done(module, &result)?;
+            label = label.join(
+                &self
+                    .take_pending_hostcall_result_label()
+                    .unwrap_or(Label::Public),
+            );
+            self.replace_pending_hostcall_result_label(Some(label.clone()))?;
             let value = self.iterator_result_value(module, &result)?;
             label = label.join(
                 &self

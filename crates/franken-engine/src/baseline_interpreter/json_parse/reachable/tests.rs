@@ -1059,3 +1059,120 @@ fn promise_walk_releases_scratch_after_memory_and_work_refusals() {
         assert_accounted(&core, 0);
     }
 }
+
+#[test]
+fn reachable_walk_observes_property_labels_and_keeps_symbol_precision() {
+    // 1. Well-formed string property_labels (with no object_mutation_labels)
+    // must be observed by both Data and Inspect walks.
+    for edges in [ReachableEdges::Data, ReachableEdges::Inspect] {
+        let mut core = core();
+        let obj = core.alloc_object_with_prototype(None).unwrap();
+        core.set_object_property(obj, "secret".into(), Value::str("classified"))
+            .unwrap();
+        core.set_own_property_label(obj, "secret", &Label::Secret)
+            .unwrap();
+        assert!(!core.object_mutation_labels.contains_key(&obj));
+        core.observe_reachable_value(&Value::Object(obj), edges)
+            .unwrap();
+        assert_eq!(
+            core.active_inline_callback_context_label,
+            Some(Label::Secret),
+            "edges={edges:?}: string property_labels must be observed"
+        );
+        assert_accounted(&core, 0);
+    }
+
+    // 2. Exact-only lone-surrogate property_labels must be observed too.
+    for edges in [ReachableEdges::Data, ReachableEdges::Inspect] {
+        let mut core = core();
+        let obj = core.alloc_object_with_prototype(None).unwrap();
+        let exact_key = RuntimePropertyKey::String(JsString::from_code_units(&[0xd800]));
+        core.set_object_runtime_property(obj, exact_key.clone(), Value::Int(7))
+            .unwrap();
+        core.set_own_runtime_property_label(obj, &exact_key, &Label::Secret)
+            .unwrap();
+        core.observe_reachable_value(&Value::Object(obj), edges)
+            .unwrap();
+        assert_eq!(
+            core.active_inline_callback_context_label,
+            Some(Label::Secret),
+            "edges={edges:?}: lone-surrogate property_labels must be observed"
+        );
+        assert_accounted(&core, 0);
+    }
+
+    // 3. Symbol-keyed primitive property_labels are printed by Inspect but
+    // omitted by JSON Data serialization: Inspect observes Secret, Data stays Public.
+    let mut core = core();
+    let obj = core.alloc_object_with_prototype(None).unwrap();
+    let sym = WellKnownSymbol::ToStringTag.id();
+    let sym_key = RuntimePropertyKey::Symbol(sym);
+    core.set_object_runtime_property(obj, sym_key.clone(), Value::str("classified"))
+        .unwrap();
+    core.set_own_runtime_property_label(obj, &sym_key, &Label::Secret)
+        .unwrap();
+    core.json_observe_reachable_value(&Value::Object(obj))
+        .unwrap();
+    assert!(
+        core.active_inline_callback_context_label.is_none(),
+        "Data walk must not over-taint omitted symbol-keyed properties"
+    );
+    core.console_observe_reachable_value(&Value::Object(obj))
+        .unwrap();
+    assert_eq!(
+        core.active_inline_callback_context_label,
+        Some(Label::Secret),
+        "Inspect walk must observe symbol-keyed property_labels"
+    );
+    assert_accounted(&core, 0);
+}
+
+#[test]
+fn inspect_walk_observes_function_own_properties_without_overtainting_prototype() {
+    let source = "function f() {} f.pub = 1; f;";
+    let tree = crate::parser_api_stability::parse_script(source).unwrap();
+    let lowered = crate::lowering_pipeline::lower_ir0_to_ir3(
+        &crate::ir_contract::Ir0Module::from_syntax_tree(tree, "reachable-fn.js"),
+        &crate::lowering_pipeline::LoweringContext::new("reachable", "fn-own", "builtin-only"),
+    )
+    .unwrap();
+    let mut core = core();
+    let result = core.execute(&lowered.ir3).unwrap();
+    let func_val = result.value;
+    let key = core
+        .function_own_property_key(&lowered.ir3, &func_val)
+        .unwrap()
+        .expect("function backing key");
+    let backing = core.function_prototypes[&key];
+    // Mutating f.prototype with Secret must NOT over-taint default console.log(f),
+    // which hides `prototype` when showHidden is false.
+    let proto_id = match core.heap[backing.0 as usize].properties.get("prototype") {
+        Some(Value::Object(id)) => *id,
+        other => panic!("expected function prototype object, got {other:?}"),
+    };
+    core.set_object_property(proto_id, "protoSecret".into(), Value::Int(9))
+        .unwrap();
+    core.set_own_property_label(proto_id, "protoSecret", &Label::Secret)
+        .unwrap();
+    core.console_observe_reachable_value_in_module(Some(&lowered.ir3), &func_val)
+        .unwrap();
+    assert!(
+        core.active_inline_callback_context_label.is_none(),
+        "prototype-only Secret must not over-taint default function inspection"
+    );
+    assert_accounted(&core, 0);
+
+    // An own non-prototype Secret property on `f` MUST be observed.
+    core.set_object_property(backing, "leaked".into(), Value::str("top-secret"))
+        .unwrap();
+    core.set_own_property_label(backing, "leaked", &Label::Secret)
+        .unwrap();
+    core.console_observe_reachable_value_in_module(Some(&lowered.ir3), &func_val)
+        .unwrap();
+    assert_eq!(
+        core.active_inline_callback_context_label,
+        Some(Label::Secret),
+        "own function property_labels must be observed by Inspect walk"
+    );
+    assert_accounted(&core, 0);
+}

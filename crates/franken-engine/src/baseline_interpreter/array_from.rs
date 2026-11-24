@@ -58,6 +58,7 @@ impl InterpreterCore {
         constructor: Value,
     ) -> Result<Value, InterpreterError> {
         let length = u64::from(args.count);
+        let ctx_label = self.clone_active_execution_context_label()?;
         let held = (0..args.count)
             .map(|offset| self.read_reg(args.start + offset))
             .collect::<Result<Vec<_>, _>>()?;
@@ -70,12 +71,15 @@ impl InterpreterCore {
                 None,
             )
         })?;
-        let label = self
+        let base_label = ctx_label.join(&label);
+        let joined_pending = self
             .pending_hostcall_result_label
             .as_ref()
             .unwrap_or(&Label::Public)
-            .join(&label);
-        self.replace_pending_hostcall_result_label(Some(label))?;
+            .join(&base_label);
+        if joined_pending != Label::Public {
+            self.replace_pending_hostcall_result_label(Some(joined_pending))?;
+        }
         let Value::Object(instance_id) = instance else {
             return Err(InterpreterError::TypeError {
                 expected: "object from the Array.of constructor".to_string(),
@@ -84,7 +88,16 @@ impl InterpreterCore {
         };
         for offset in 0..args.count {
             let item = self.read_reg(args.start + offset)?;
-            self.generic_create_data_property(Some(module), instance_id, u64::from(offset), item)?;
+            let elem_label = self
+                .get_register_label(args.start + offset)?
+                .join(&base_label);
+            self.generic_create_labeled_data_property(
+                Some(module),
+                instance_id,
+                u64::from(offset),
+                item,
+                &elem_label,
+            )?;
         }
         self.generic_set(
             Some(module),
@@ -92,6 +105,14 @@ impl InterpreterCore {
             &Self::generic_length_key(),
             Value::Int(length as i64),
         )?;
+        if base_label != Label::Public {
+            self.set_own_runtime_property_label(
+                instance_id,
+                &Self::generic_length_key(),
+                &base_label,
+            )?;
+            self.join_object_mutation_label(instance_id, &base_label)?;
+        }
         Ok(Value::Object(instance_id))
     }
 
@@ -312,12 +333,7 @@ impl InterpreterCore {
         };
         if target.constructed {
             // Set(A, "length", len, true): a setter runs, a refusal throws.
-            self.generic_set(
-                module,
-                target.id,
-                &Self::generic_length_key(),
-                Value::Int(count as i64),
-            )?;
+            self.generic_species_set_length(module, target.id, count)?;
         } else {
             self.json_store_parsed_property(
                 target.id,
@@ -824,6 +840,66 @@ impl InterpreterCore {
         Ok(Value::Promise(promise.0))
     }
 
+    fn with_array_from_async_control_context<T>(
+        &mut self,
+        control_label: &Label,
+        f: impl FnOnce(&mut Self) -> Result<T, InterpreterError>,
+    ) -> Result<T, InterpreterError> {
+        let next_context = (control_label != &Label::Public).then(|| control_label.clone());
+        let saved_bytes = self
+            .active_inline_callback_context_label
+            .as_ref()
+            .map(Self::estimate_label_bytes)
+            .unwrap_or(0);
+        let next_bytes = next_context
+            .as_ref()
+            .map(Self::estimate_label_bytes)
+            .unwrap_or(0);
+        self.json_reserve_temporary(saved_bytes)?;
+        if let Err(error) = self.apply_memory_component_delta(saved_bytes, next_bytes) {
+            self.json_release_temporary(saved_bytes);
+            return Err(error);
+        }
+        let previous =
+            std::mem::replace(&mut self.active_inline_callback_context_label, next_context);
+        let outcome = f(self);
+        let installed_bytes = self
+            .active_inline_callback_context_label
+            .as_ref()
+            .map(Self::estimate_label_bytes)
+            .unwrap_or(0);
+        self.active_inline_callback_context_label = previous;
+        self.estimated_memory_bytes = self
+            .estimated_memory_bytes
+            .saturating_sub(installed_bytes)
+            .saturating_add(saved_bytes);
+        self.json_release_temporary(saved_bytes);
+        outcome
+    }
+
+    fn array_from_async_control_label(&self, holder: ObjectId) -> Label {
+        self.own_stored_runtime_property_label(
+            holder,
+            &RuntimePropertyKey::String(JsString::from("__promise")),
+        )
+    }
+
+    fn array_from_async_join_control_label(
+        &mut self,
+        holder: ObjectId,
+        label: &Label,
+    ) -> Result<Label, InterpreterError> {
+        let joined = self.array_from_async_control_label(holder).join(label);
+        if joined != Label::Public {
+            self.set_own_runtime_property_label(
+                holder,
+                &RuntimePropertyKey::String(JsString::from("__promise")),
+                &joined,
+            )?;
+        }
+        Ok(joined)
+    }
+
     fn array_from_async_start(
         &mut self,
         module: Option<&Ir3Module>,
@@ -854,19 +930,36 @@ impl InterpreterCore {
             expected: "module-backed Array.fromAsync".to_string(),
             got: "missing module context".to_string(),
         })?;
+        let mut control_label = label.clone();
+        if let Value::Object(items_id) = &items {
+            if let Some(mut_label) = self.object_mutation_labels.get(items_id) {
+                control_label = control_label.join(mut_label);
+            }
+            if let Some(storage) = self.binary_storage_label_ref(*items_id) {
+                control_label = control_label.join(storage);
+            }
+        }
+        self.clear_pending_hostcall_result_label();
         let async_method = self.array_from_async_get_method(
             module,
             &items,
             &RuntimePropertyKey::Symbol(WellKnownSymbol::AsyncIterator.id()),
         )?;
+        if let Some(obs) = self.take_pending_hostcall_result_label() {
+            control_label = control_label.join(&obs);
+        }
         if let Some(method) = async_method {
-            let (iterator, _) = self.invoke_inline_method_call_with_argument_label(
+            let (iterator, iter_label) = self.invoke_inline_method_call_with_argument_label(
                 Some(module),
                 method,
                 items,
                 Vec::new(),
-                Some(label.clone()),
+                Some(control_label.clone()),
             )?;
+            control_label = control_label.join(&iter_label);
+            if let Some(obs) = self.take_pending_hostcall_result_label() {
+                control_label = control_label.join(&obs);
+            }
             if !iterator.is_object_like() {
                 return Err(InterpreterError::TypeError {
                     expected: "object returned by @@asyncIterator".to_string(),
@@ -878,15 +971,35 @@ impl InterpreterCore {
                 &iterator,
                 &RuntimePropertyKey::String(JsString::from("next")),
             )?;
-            let target = self.array_from_target(Some(module), constructor.as_ref(), None)?;
+            if let Some(obs) = self.take_pending_hostcall_result_label() {
+                control_label = control_label.join(&obs);
+            }
+            let target = self.scoped_conversion(|core| {
+                core.array_from_target(Some(module), constructor.as_ref(), None)
+            })?;
+            if let Some(obs) = self.take_pending_hostcall_result_label() {
+                control_label = control_label.join(&obs);
+            }
             let holder = self.array_from_async_holder(promise, target, mapper, this_arg)?;
             self.array_from_async_set_source(holder, FromAsyncSource::AsyncIterator)?;
             self.array_from_async_set(holder, "__iterator", iterator)?;
             self.array_from_async_set(holder, "__next", next)?;
-            return self.array_from_async_request_next(module, holder, label);
+            let control_label = self.array_from_async_join_control_label(holder, &control_label)?;
+            return self.array_from_async_request_next(module, holder, &control_label);
         }
-        if let Some(iterator) = self.array_from_async_sync_iterator(module, &items, label)? {
-            let target = self.array_from_target(Some(module), constructor.as_ref(), None)?;
+        self.clear_pending_hostcall_result_label();
+        if let Some(iterator) =
+            self.array_from_async_sync_iterator(module, &items, &control_label)?
+        {
+            if let Some(obs) = self.take_pending_hostcall_result_label() {
+                control_label = control_label.join(&obs);
+            }
+            let target = self.scoped_conversion(|core| {
+                core.array_from_target(Some(module), constructor.as_ref(), None)
+            })?;
+            if let Some(obs) = self.take_pending_hostcall_result_label() {
+                control_label = control_label.join(&obs);
+            }
             let holder = self.array_from_async_holder(promise, target, mapper, this_arg)?;
             match iterator {
                 FromAsyncSyncIterator::Protocol { iterator, next } => {
@@ -899,11 +1012,23 @@ impl InterpreterCore {
                     self.array_from_async_set(holder, "__iterator", iterator)?;
                 }
             }
-            return self.array_from_async_request_next(module, holder, label);
+            let control_label = self.array_from_async_join_control_label(holder, &control_label)?;
+            return self.array_from_async_request_next(module, holder, &control_label);
+        }
+        if let Some(obs) = self.take_pending_hostcall_result_label() {
+            control_label = control_label.join(&obs);
         }
         let length = match self.array_from_source_backing(&items)? {
             Some(backing) => {
-                self.json_reviver_array_length(Some(module), backing, items.clone())?
+                control_label = control_label
+                    .join(&self.runtime_property_label(backing, &Self::generic_length_key()));
+                let len = self.scoped_conversion(|core| {
+                    core.json_reviver_array_length(Some(module), backing, items.clone())
+                })?;
+                if let Some(obs) = self.take_pending_hostcall_result_label() {
+                    control_label = control_label.join(&obs);
+                }
+                len
             }
             None => 0,
         };
@@ -912,12 +1037,18 @@ impl InterpreterCore {
                 message: "invalid Array.fromAsync array length".to_string(),
             });
         }
-        let target = self.array_from_target(Some(module), constructor.as_ref(), Some(length))?;
+        let target = self.scoped_conversion(|core| {
+            core.array_from_target(Some(module), constructor.as_ref(), Some(length))
+        })?;
+        if let Some(obs) = self.take_pending_hostcall_result_label() {
+            control_label = control_label.join(&obs);
+        }
         let holder = self.array_from_async_holder(promise, target, mapper, this_arg)?;
         self.array_from_async_set_source(holder, FromAsyncSource::ArrayLike)?;
         self.array_from_async_set(holder, "__iterator", items)?;
         self.array_from_async_set(holder, "__length", Value::Int(length as i64))?;
-        self.array_from_async_next_element(module, holder, label)
+        let control_label = self.array_from_async_join_control_label(holder, &control_label)?;
+        self.array_from_async_next_element(module, holder, &control_label)
     }
 
     fn array_from_async_holder(
@@ -990,16 +1121,25 @@ impl InterpreterCore {
             None => None,
         };
         if let Some(method) = method {
-            let (iterator, _) = self.invoke_inline_method_call_with_argument_label(
+            let mut obs = self
+                .take_pending_hostcall_result_label()
+                .unwrap_or(Label::Public);
+            let (iterator, iter_label) = self.invoke_inline_method_call_with_argument_label(
                 Some(module),
                 method,
                 items.clone(),
                 Vec::new(),
-                Some(label.clone()),
+                Some(label.join(&obs)),
             )?;
-            return self
-                .array_from_async_capture_sync(module, iterator)
-                .map(Some);
+            obs = obs.join(&iter_label);
+            let captured = self.array_from_async_capture_sync(module, iterator)?;
+            if let Some(next_obs) = self.take_pending_hostcall_result_label() {
+                obs = obs.join(&next_obs);
+            }
+            if obs != Label::Public {
+                self.join_into_pending_hostcall_result_label(Some(obs))?;
+            }
+            return Ok(Some(captured));
         }
         if matches!(items, Value::Iterator(_) | Value::Generator(_)) {
             return self
@@ -1074,6 +1214,7 @@ impl InterpreterCore {
         settled: Value,
         label: &Label,
     ) -> Result<(), InterpreterError> {
+        let control_label = self.array_from_async_control_label(holder);
         match awaiting {
             FromAsyncAwait::Next => {
                 // IteratorComplete / IteratorValue of the awaited result.
@@ -1083,6 +1224,7 @@ impl InterpreterCore {
                         got: settled.type_name().to_string(),
                     });
                 }
+                self.clear_pending_hostcall_result_label();
                 let done = self
                     .get_v(
                         module,
@@ -1090,72 +1232,97 @@ impl InterpreterCore {
                         &RuntimePropertyKey::String(JsString::from("done")),
                     )?
                     .is_truthy();
+                let done_obs = self
+                    .take_pending_hostcall_result_label()
+                    .unwrap_or(Label::Public);
+                let step_control =
+                    self.array_from_async_join_control_label(holder, &label.join(&done_obs))?;
                 if done {
-                    return self.array_from_async_finish(module, holder, label);
+                    return self.array_from_async_finish(module, holder, &step_control);
                 }
+                self.clear_pending_hostcall_result_label();
                 let value = self.get_v(
                     module,
                     &settled,
                     &RuntimePropertyKey::String(JsString::from("value")),
                 )?;
-                self.array_from_async_add(module, holder, value, label)
+                let value_obs = self
+                    .take_pending_hostcall_result_label()
+                    .unwrap_or(Label::Public);
+                let elem_label = step_control.join(&value_obs);
+                self.array_from_async_add(module, holder, value, &elem_label)
             }
             FromAsyncAwait::SyncValue => {
                 // The value wrapper settled the step's promise; the loop's
                 // Await of that promise resumes one tick later.
+                let elem_label = control_label.join(label);
                 self.array_from_async_set(holder, "__value", settled)?;
                 self.array_from_async_await(
                     module,
                     holder,
                     Value::Undefined,
                     FromAsyncAwait::SyncStep,
-                    label,
+                    &elem_label,
                 )
             }
             FromAsyncAwait::SyncStep => {
                 let value = self.array_from_async_slot(holder, "__value")?;
                 self.array_from_async_set(holder, "__value", Value::Undefined)?;
+                let step_label = control_label.join(label);
                 if self.array_from_async_slot(holder, "__done")?.is_truthy() {
-                    return self.array_from_async_finish(module, holder, label);
+                    return self.array_from_async_finish(module, holder, &step_label);
                 }
-                self.array_from_async_add(module, holder, value, label)
+                self.array_from_async_add(module, holder, value, &step_label)
             }
             FromAsyncAwait::Mapped => {
-                if let Err(error) = self.array_from_async_store(module, holder, settled, label) {
-                    return self.array_from_async_close(module, holder, error, label);
+                let elem_label = control_label.join(label);
+                if let Err(error) =
+                    self.array_from_async_store(module, holder, settled, &elem_label)
+                {
+                    return self.array_from_async_close(module, holder, error, &elem_label);
                 }
-                self.array_from_async_request_next(module, holder, label)
+                self.with_array_from_async_control_context(&control_label, |core| {
+                    core.array_from_async_request_next(module, holder, &control_label)
+                })
             }
             FromAsyncAwait::SyncCloseValue => {
                 self.array_from_async_sync_close_settled(module, holder, label)
             }
             FromAsyncAwait::Close => self.array_from_async_reject_closed(holder),
             FromAsyncAwait::Element => {
+                let elem_label = control_label.join(label);
                 let mapper = self.array_from_async_slot(holder, "__mapper")?;
                 if matches!(mapper, Value::Undefined) {
-                    self.array_from_async_store(module, holder, settled, label)?;
-                    return self.array_from_async_next_element(module, holder, label);
+                    self.array_from_async_store(module, holder, settled, &elem_label)?;
+                    return self.with_array_from_async_control_context(&control_label, |core| {
+                        core.array_from_async_next_element(module, holder, &control_label)
+                    });
                 }
                 let this_arg = self.array_from_async_slot(holder, "__this")?;
                 let k = self.array_from_async_slot(holder, "__k")?;
-                let (mapped, _) = self.invoke_inline_method_call_with_argument_label(
+                let arg_label = (elem_label != Label::Public).then_some(elem_label.clone());
+                let (mapped, mapped_label) = self.invoke_inline_method_call_with_argument_label(
                     Some(module),
                     mapper,
                     this_arg,
                     vec![settled, k],
-                    None,
+                    arg_label,
                 )?;
+                let out_label = elem_label.join(&mapped_label);
                 self.array_from_async_await(
                     module,
                     holder,
                     mapped,
                     FromAsyncAwait::MappedElement,
-                    label,
+                    &out_label,
                 )
             }
             FromAsyncAwait::MappedElement => {
-                self.array_from_async_store(module, holder, settled, label)?;
-                self.array_from_async_next_element(module, holder, label)
+                let elem_label = control_label.join(label);
+                self.array_from_async_store(module, holder, settled, &elem_label)?;
+                self.with_array_from_async_control_context(&control_label, |core| {
+                    core.array_from_async_next_element(module, holder, &control_label)
+                })
             }
         }
     }
@@ -1220,26 +1387,38 @@ impl InterpreterCore {
         value: Value,
         label: &Label,
     ) -> Result<(), InterpreterError> {
+        let control_label = self.array_from_async_control_label(holder);
+        let elem_label = control_label.join(label);
         let mapper = self.array_from_async_slot(holder, "__mapper")?;
         if matches!(mapper, Value::Undefined) {
-            if let Err(error) = self.array_from_async_store(module, holder, value, label) {
-                return self.array_from_async_close(module, holder, error, label);
+            if let Err(error) = self.array_from_async_store(module, holder, value, &elem_label) {
+                return self.array_from_async_close(module, holder, error, &elem_label);
             }
-            return self.array_from_async_request_next(module, holder, label);
+            return self.with_array_from_async_control_context(&control_label, |core| {
+                core.array_from_async_request_next(module, holder, &control_label)
+            });
         }
         let this_arg = self.array_from_async_slot(holder, "__this")?;
         let k = self.array_from_async_slot(holder, "__k")?;
+        let arg_label = (elem_label != Label::Public).then_some(elem_label.clone());
         match self.invoke_inline_method_call_with_argument_label(
             Some(module),
             mapper,
             this_arg,
             vec![value, k],
-            None,
+            arg_label,
         ) {
-            Ok((mapped, _)) => {
-                self.array_from_async_await(module, holder, mapped, FromAsyncAwait::Mapped, label)
+            Ok((mapped, mapped_label)) => {
+                let out_label = elem_label.join(&mapped_label);
+                self.array_from_async_await(
+                    module,
+                    holder,
+                    mapped,
+                    FromAsyncAwait::Mapped,
+                    &out_label,
+                )
             }
-            Err(error) => self.array_from_async_close(module, holder, error, label),
+            Err(error) => self.array_from_async_close(module, holder, error, &elem_label),
         }
     }
 
@@ -1252,32 +1431,50 @@ impl InterpreterCore {
         holder: ObjectId,
         label: &Label,
     ) -> Result<(), InterpreterError> {
+        let control_label = self.array_from_async_control_label(holder).join(label);
         let iterator = self.array_from_async_slot(holder, "__iterator")?;
         match self.array_from_async_source(holder)? {
             FromAsyncSource::AsyncIterator => {
                 let next = self.array_from_async_slot(holder, "__next")?;
-                let (result, _) = self.invoke_inline_method_call_with_argument_label(
+                let arg_label = (control_label != Label::Public).then_some(control_label.clone());
+                let (result, next_label) = self.invoke_inline_method_call_with_argument_label(
                     Some(module),
                     next,
                     iterator,
                     Vec::new(),
-                    None,
+                    arg_label,
                 )?;
-                self.array_from_async_await(module, holder, result, FromAsyncAwait::Next, label)
+                let step_label = control_label.join(&next_label);
+                self.array_from_async_await(
+                    module,
+                    holder,
+                    result,
+                    FromAsyncAwait::Next,
+                    &step_label,
+                )
             }
             FromAsyncSource::SyncIterator => {
+                self.clear_pending_hostcall_result_label();
                 let step = self.advance_for_of_iterator(Some(module), iterator)?;
+                let step_obs = self
+                    .take_pending_hostcall_result_label()
+                    .unwrap_or(Label::Public);
+                let step_label = if step.is_none() {
+                    self.array_from_async_join_control_label(holder, &step_obs)?
+                } else {
+                    control_label.join(&step_obs)
+                };
                 self.array_from_async_set(holder, "__done", Value::Bool(step.is_none()))?;
                 self.array_from_async_await(
                     module,
                     holder,
                     step.unwrap_or(Value::Undefined),
                     FromAsyncAwait::SyncValue,
-                    label,
+                    &step_label,
                 )
             }
             FromAsyncSource::SyncProtocol => {
-                self.array_from_async_sync_protocol_next(module, holder, label)
+                self.array_from_async_sync_protocol_next(module, holder, &control_label)
             }
             FromAsyncSource::ArrayLike => Err(InterpreterError::InternalError {
                 details: "Array.fromAsync iterator step on an array-like source".to_string(),
@@ -1292,21 +1489,36 @@ impl InterpreterCore {
         holder: ObjectId,
         label: &Label,
     ) -> Result<(), InterpreterError> {
+        let control_label = self.array_from_async_control_label(holder).join(label);
         let k = self.array_from_async_index(holder, "__k")?;
         if k >= self.array_from_async_index(holder, "__length")? {
-            return self.array_from_async_finish(module, holder, label);
+            return self.array_from_async_finish(module, holder, &control_label);
         }
         let items = self.array_from_async_slot(holder, "__iterator")?;
+        let mut elem_label = control_label;
+        self.clear_pending_hostcall_result_label();
         let element = match self.array_from_source_backing(&items)? {
-            Some(backing) => self.iterator_protocol_property(
-                Some(module),
-                backing,
-                &RuntimePropertyKey::String(JsString::from(k.to_string())),
-                items,
-            )?,
+            Some(backing) => {
+                let key = RuntimePropertyKey::String(JsString::from(k.to_string()));
+                elem_label = elem_label.join(&self.runtime_property_label(backing, &key));
+                if let Some(storage) = self.binary_storage_label_ref(backing) {
+                    elem_label = elem_label.join(storage);
+                }
+                let value = self.iterator_protocol_property(Some(module), backing, &key, items)?;
+                if let Some(obs) = self.take_pending_hostcall_result_label() {
+                    elem_label = elem_label.join(&obs);
+                }
+                value
+            }
             None => Value::Undefined,
         };
-        self.array_from_async_await(module, holder, element, FromAsyncAwait::Element, label)
+        self.array_from_async_await(
+            module,
+            holder,
+            element,
+            FromAsyncAwait::Element,
+            &elem_label,
+        )
     }
 
     /// Await(value): a native promise is awaited as it is; anything else
@@ -1363,7 +1575,7 @@ impl InterpreterCore {
             .array_from_async_slot(holder, "__constructed")?
             .is_truthy()
         {
-            self.generic_create_data_property(Some(module), target, k, value)?;
+            self.generic_create_labeled_data_property(Some(module), target, k, value, label)?;
         } else {
             self.create_data_property_or_throw(target, key.clone(), value)?;
         }
@@ -1382,6 +1594,7 @@ impl InterpreterCore {
         holder: ObjectId,
         label: &Label,
     ) -> Result<(), InterpreterError> {
+        let final_label = self.array_from_async_control_label(holder).join(label);
         let target = self.array_from_async_slot(holder, "__target")?;
         let Value::Object(target_id) = target else {
             return Err(InterpreterError::InternalError {
@@ -1397,8 +1610,16 @@ impl InterpreterCore {
         } else {
             self.set_object_property(target_id, "length".to_string(), k)?;
         }
+        if final_label != Label::Public {
+            self.set_own_runtime_property_label(
+                target_id,
+                &Self::generic_length_key(),
+                &final_label,
+            )?;
+            self.join_object_mutation_label(target_id, &final_label)?;
+        }
         let promise = self.array_from_async_promise(holder)?;
-        self.resolve_promise_with_value(Some(module), promise, target, label.clone())
+        self.resolve_promise_with_value(Some(module), promise, target, final_label)
     }
 
     /// AsyncIteratorClose(iterator, throw completion): call `return()` and
@@ -1440,22 +1661,31 @@ impl InterpreterCore {
             &RuntimePropertyKey::String(JsString::from("return")),
         );
         let inner = match return_method {
-            Ok(Some(method)) => self
-                .invoke_inline_method_call_with_argument_label(
+            Ok(Some(method)) => {
+                let arg_label = (reason_label != Label::Public).then_some(reason_label.clone());
+                self.invoke_inline_method_call_with_argument_label(
                     Some(module),
                     method,
                     iterator,
                     Vec::new(),
-                    None,
+                    arg_label,
                 )
-                .map(|(inner, _)| Some(inner)),
+                .map(|(inner, ret_label)| Some((inner, ret_label)))
+            }
             Ok(None) => Ok(None),
             Err(error) => Err(error),
         };
         match inner {
-            Ok(Some(inner)) => {
-                self.array_from_async_keep_close_reason(holder, reason, &reason_label)?;
-                self.array_from_async_await(module, holder, inner, FromAsyncAwait::Close, label)
+            Ok(Some((inner, ret_label))) => {
+                let close_label = reason_label.join(&ret_label);
+                self.array_from_async_keep_close_reason(holder, reason, &close_label)?;
+                self.array_from_async_await(
+                    module,
+                    holder,
+                    inner,
+                    FromAsyncAwait::Close,
+                    &close_label,
+                )
             }
             Ok(None) => self.array_from_async_reject(holder, reason, reason_label),
             Err(error) => {

@@ -92,7 +92,7 @@ impl InterpreterCore {
             if depth >= MAX_PROTOTYPE_CHAIN_DEPTH {
                 break;
             }
-            self.join_pending_hostcall_stream_label(id)?;
+            self.join_pending_hostcall_object_state_label(id)?;
             let descriptor = self.proxy_aware_own_property_descriptor(Some(module), id, &key, 0)?;
             if let Value::Object(descriptor_id) = descriptor {
                 return self.proxy_aware_get_runtime_property(
@@ -138,7 +138,10 @@ impl InterpreterCore {
         } else {
             Value::Undefined
         };
-        let context = self.join_arg_range_label(args)?;
+        let mut context = self.join_arg_range_label(args)?;
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            context = context.join(exec_ctx);
+        }
         let saved_bytes = self
             .active_inline_callback_context_label
             .as_ref()
@@ -419,20 +422,45 @@ impl InterpreterCore {
         proxy_id: ObjectId,
         frozen: bool,
     ) -> Result<bool, InterpreterError> {
+        let mut observed = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public);
+        let mut result = true;
         if self.object_is_extensible(module, proxy_id, 0)? {
+            if let Some(pending) = self.take_pending_hostcall_result_label() {
+                observed = observed.join(&pending);
+            }
+            if observed != Label::Public {
+                self.replace_pending_hostcall_result_label(Some(observed))?;
+            }
             return Ok(false);
         }
-        for key_value in self.proxy_aware_own_property_keys(module, proxy_id, 0)? {
+        if let Some(pending) = self.take_pending_hostcall_result_label() {
+            observed = observed.join(&pending);
+        }
+        let keys = self.proxy_aware_own_property_keys(module, proxy_id, 0)?;
+        if let Some(pending) = self.take_pending_hostcall_result_label() {
+            observed = observed.join(&pending);
+        }
+        for key_value in keys {
             let key = self.executable_property_key_from_value(&key_value);
-            if let Some(current) = self.proxy_target_descriptor_fields(module, proxy_id, &key, 0)? {
-                if current.configurable == Some(true)
-                    || (frozen && current.is_data() && current.writable == Some(true))
-                {
-                    return Ok(false);
-                }
+            self.clear_pending_hostcall_result_label();
+            let current = self.proxy_target_descriptor_fields(module, proxy_id, &key, 0)?;
+            if let Some(pending) = self.take_pending_hostcall_result_label() {
+                observed = observed.join(&pending);
+            }
+            if let Some(current) = current
+                && (current.configurable == Some(true)
+                    || (frozen && current.is_data() && current.writable == Some(true)))
+            {
+                result = false;
+                break;
             }
         }
-        Ok(true)
+        if observed != Label::Public {
+            self.replace_pending_hostcall_result_label(Some(observed))?;
+        }
+        Ok(result)
     }
 
     /// [[IsExtensible]] of a function, promise, generator or iterator value:
@@ -829,6 +857,10 @@ impl InterpreterCore {
         }
         if self.active_inline_callback_context_label.is_some() {
             self.reflect_admit_mutation_label(id)?;
+        } else if let Some(exec_ctx) = self.active_execution_context_label().cloned()
+            && exec_ctx != Label::Public
+        {
+            self.join_object_mutation_label(id, &exec_ctx)?;
         }
         self.store_prototype_link(id, prototype);
         self.gc_write_barrier(id);
@@ -843,6 +875,7 @@ impl InterpreterCore {
     ) -> Result<bool, InterpreterError> {
         self.integrity_step(id, depth)?;
         let Some((target, handler)) = self.active_proxy_record(id)? else {
+            self.join_pending_hostcall_object_state_label(id)?;
             return Ok(self.heap[id.0 as usize].extensible());
         };
         let Some(result) = self.invoke_proxy_trap(
@@ -875,6 +908,10 @@ impl InterpreterCore {
         let Some((target, handler)) = self.active_proxy_record(id)? else {
             if self.active_inline_callback_context_label.is_some() {
                 self.reflect_admit_mutation_label(id)?;
+            } else if let Some(exec_ctx) = self.active_execution_context_label().cloned()
+                && exec_ctx != Label::Public
+            {
+                self.join_object_mutation_label(id, &exec_ctx)?;
             }
             self.mutate_heap(|heap| heap[id.0 as usize].is_non_extensible = true);
             return Ok(true);
@@ -915,35 +952,55 @@ impl InterpreterCore {
         fields: &PropertyDescriptorFields,
         complete: bool,
     ) -> Result<Value, InterpreterError> {
+        self.descriptor_object_from_fields_with_label(fields, complete, &Label::Public)
+    }
+
+    pub(super) fn descriptor_object_from_fields_with_label(
+        &mut self,
+        fields: &PropertyDescriptorFields,
+        complete: bool,
+        label: &Label,
+    ) -> Result<Value, InterpreterError> {
         let object = self.alloc_object_with_prototype(None)?;
         let accessor = fields.is_accessor();
+        let set_field =
+            |core: &mut Self, name: &str, value: Value| -> Result<(), InterpreterError> {
+                core.set_object_property(object, name.to_string(), value)?;
+                if label != &Label::Public {
+                    core.set_own_runtime_property_label(
+                        object,
+                        &RuntimePropertyKey::String(JsString::from(name)),
+                        label,
+                    )?;
+                }
+                Ok(())
+            };
         if !accessor && (complete || fields.value.is_some()) {
             let value = fields.value.clone().unwrap_or(Value::Undefined);
-            self.set_object_property(object, "value".to_string(), value)?;
+            set_field(self, "value", value)?;
         }
         if !accessor && (complete || fields.writable.is_some()) {
             let writable = fields.writable.unwrap_or(false);
-            self.set_object_property(object, "writable".to_string(), Value::Bool(writable))?;
+            set_field(self, "writable", Value::Bool(writable))?;
         }
         if accessor && (complete || fields.get.is_some()) {
             let get = fields.get.clone().unwrap_or(Value::Undefined);
-            self.set_object_property(object, "get".to_string(), get)?;
+            set_field(self, "get", get)?;
         }
         if accessor && (complete || fields.set.is_some()) {
             let set = fields.set.clone().unwrap_or(Value::Undefined);
-            self.set_object_property(object, "set".to_string(), set)?;
+            set_field(self, "set", set)?;
         }
         for (name, field) in [
             ("enumerable", fields.enumerable),
             ("configurable", fields.configurable),
         ] {
             if complete || field.is_some() {
-                self.set_object_property(
-                    object,
-                    name.to_string(),
-                    Value::Bool(field.unwrap_or(false)),
-                )?;
+                set_field(self, name, Value::Bool(field.unwrap_or(false)))?;
             }
+        }
+        if label != &Label::Public {
+            self.join_object_mutation_label(object, label)?;
         }
         Ok(Value::Object(object))
     }
@@ -1065,6 +1122,10 @@ impl InterpreterCore {
             .join(
                 self.object_mutation_labels
                     .get(&object)
+                    .unwrap_or(&Label::Public),
+            )
+            .join(
+                self.binary_storage_label_ref(object)
                     .unwrap_or(&Label::Public),
             )
             .join(
@@ -1255,6 +1316,9 @@ impl InterpreterCore {
             return self.proxy_aware_own_property_descriptor(module, target, key, depth + 1);
         };
         let trap_target = self.proxy_trap_target(object_id, target);
+        let mut combined_label = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public);
         let result = self.call_proxy_trap(
             module,
             handler,
@@ -1262,6 +1326,9 @@ impl InterpreterCore {
             trap,
             vec![trap_target, key.value()],
         )?;
+        if let Some(trap_label) = self.take_pending_hostcall_result_label() {
+            combined_label = combined_label.join(&trap_label);
+        }
         let invariant = |what: &str| {
             Self::integrity_type_error(
                 "a getOwnPropertyDescriptor trap result the target allows",
@@ -1272,6 +1339,9 @@ impl InterpreterCore {
             return Err(invariant(&format!("{} result", result.type_name())));
         }
         let target_fields = self.proxy_target_descriptor_fields(module, target, key, depth + 1)?;
+        if let Some(target_label) = self.take_pending_hostcall_result_label() {
+            combined_label = combined_label.join(&target_label);
+        }
         if matches!(result, Value::Undefined) {
             if let Some(target_fields) = &target_fields {
                 if target_fields.configurable != Some(true) {
@@ -1282,11 +1352,21 @@ impl InterpreterCore {
                         "a non-extensible target's property reported missing",
                     ));
                 }
+                if let Some(ext_label) = self.take_pending_hostcall_result_label() {
+                    combined_label = combined_label.join(&ext_label);
+                }
+            }
+            if combined_label != Label::Public {
+                self.join_into_pending_hostcall_result_label(Some(combined_label))?;
             }
             return Ok(Value::Undefined);
         }
         let extensible = self.object_is_extensible(module, target, depth + 1)?;
-        let mut fields = self.read_property_descriptor(module, &result)?;
+        if let Some(ext_label) = self.take_pending_hostcall_result_label() {
+            combined_label = combined_label.join(&ext_label);
+        }
+        let (mut fields, desc_label) = self.read_property_descriptor_with_label(module, &result)?;
+        combined_label = combined_label.join(&desc_label);
         // Proxy [[GetOwnProperty]] completes its returned descriptor BEFORE
         // compatibility checks. Missing value/writable/accessor fields must
         // participate in the invariants, including the non-writable report
@@ -1320,7 +1400,10 @@ impl InterpreterCore {
                 _ => {}
             }
         }
-        self.descriptor_object_from_fields(&fields, true)
+        if combined_label != Label::Public {
+            self.join_into_pending_hostcall_result_label(Some(combined_label.clone()))?;
+        }
+        self.descriptor_object_from_fields_with_label(&fields, true, &combined_label)
     }
 
     /// [[DefineOwnProperty]] of `object_id`, through a Proxy's
@@ -1334,35 +1417,79 @@ impl InterpreterCore {
         fields: PropertyDescriptorFields,
         depth: u32,
     ) -> Result<bool, InterpreterError> {
+        self.proxy_aware_define_own_property_with_label(
+            module,
+            object_id,
+            key,
+            fields,
+            &Label::Public,
+            depth,
+        )
+    }
+
+    pub(super) fn proxy_aware_define_own_property_with_label(
+        &mut self,
+        module: Option<&Ir3Module>,
+        object_id: ObjectId,
+        key: RuntimePropertyKey,
+        fields: PropertyDescriptorFields,
+        label: &Label,
+        depth: u32,
+    ) -> Result<bool, InterpreterError> {
         self.integrity_step(object_id, depth)?;
         let Some((target, handler)) = self.active_proxy_record(object_id)? else {
-            if let Some(defined) =
-                self.typed_array_define_own_property(module, object_id, &key, &fields)?
-            {
+            if let Some(defined) = self.typed_array_define_own_property_with_label(
+                module, object_id, &key, &fields, label,
+            )? {
                 return Ok(defined);
             }
-            return self.define_own_property_from_descriptor(object_id, key, fields);
+            return self
+                .define_own_property_from_descriptor_with_label(object_id, key, fields, label);
         };
         let Some(trap) = self.proxy_trap_value(module, handler, "defineProperty")? else {
-            return self.proxy_aware_define_own_property(module, target, key, fields, depth + 1);
+            return self.proxy_aware_define_own_property_with_label(
+                module,
+                target,
+                key,
+                fields,
+                label,
+                depth + 1,
+            );
         };
-        let descriptor = self.descriptor_object_from_fields(&fields, false)?;
+        let descriptor = self.descriptor_object_from_fields_with_label(&fields, false, label)?;
         let trap_target = self.proxy_trap_target(object_id, target);
-        let result = self.call_proxy_trap(
+        let mut combined_label = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public)
+            .join(label);
+        let result = self.call_proxy_trap_with_argument_label(
             module,
             handler,
             "defineProperty",
             trap,
             vec![trap_target, key.value(), descriptor],
+            (label != &Label::Public).then(|| label.clone()),
         )?;
+        if let Some(trap_label) = self.take_pending_hostcall_result_label() {
+            combined_label = combined_label.join(&trap_label);
+        }
         if !result.is_truthy() {
+            if combined_label != Label::Public {
+                self.join_into_pending_hostcall_result_label(Some(combined_label))?;
+            }
             return Ok(false);
         }
         let invariant = |what: &str| {
             Self::integrity_type_error("a defineProperty trap result the target allows", what)
         };
         let target_fields = self.proxy_target_descriptor_fields(module, target, &key, depth + 1)?;
+        if let Some(target_label) = self.take_pending_hostcall_result_label() {
+            combined_label = combined_label.join(&target_label);
+        }
         let extensible = self.object_is_extensible(module, target, depth + 1)?;
+        if let Some(ext_label) = self.take_pending_hostcall_result_label() {
+            combined_label = combined_label.join(&ext_label);
+        }
         let setting_config_false = fields.configurable == Some(false);
         match &target_fields {
             None => {
@@ -1392,6 +1519,12 @@ impl InterpreterCore {
                     ));
                 }
             }
+        }
+        if label != &Label::Public {
+            self.join_object_mutation_label(object_id, label)?;
+        }
+        if combined_label != Label::Public {
+            self.join_into_pending_hostcall_result_label(Some(combined_label))?;
         }
         Ok(true)
     }

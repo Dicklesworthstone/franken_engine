@@ -81,14 +81,29 @@ impl InterpreterCore {
                 if !present {
                     continue;
                 }
+                let prior_pending = self.take_pending_hostcall_result_label();
                 let mut element = self.generic_get(module, from, &key)?;
+                let get_label = self
+                    .pending_hostcall_result_label
+                    .clone()
+                    .unwrap_or(Label::Public);
+                if let Some(prev) = prior_pending {
+                    let merged = prev.join(&get_label);
+                    self.replace_pending_hostcall_result_label(Some(merged))?;
+                }
                 self.observe_scoped_callback_result()?;
                 if mapped && let Some((mapper, this_arg)) = mapper {
-                    let element_label = self.runtime_property_label(from, &key).join(
-                        self.object_mutation_labels
-                            .get(&from)
-                            .unwrap_or(&Label::Public),
-                    );
+                    let mut element_label = self
+                        .runtime_property_label(from, &key)
+                        .join(
+                            self.object_mutation_labels
+                                .get(&from)
+                                .unwrap_or(&Label::Public),
+                        )
+                        .join(&get_label);
+                    if let Some(storage) = self.binary_storage_label_ref(from) {
+                        element_label = element_label.join(storage);
+                    }
                     let argument_label = (element_label != Label::Public).then_some(element_label);
                     // Child frames are never mapped. These are the only
                     // traversal-owned objects outside interpreter state;

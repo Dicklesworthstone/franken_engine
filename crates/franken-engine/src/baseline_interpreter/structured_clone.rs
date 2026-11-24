@@ -128,6 +128,7 @@ enum CloneTask {
     /// Pop a cloned `cause` and define it on the error clone.
     Cause {
         target: ObjectId,
+        label: Label,
     },
 }
 
@@ -146,10 +147,14 @@ impl InterpreterCore {
         }
         let value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         let options = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
+        let mut initial_label = self.join_arg_range_label(args)?;
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            initial_label = initial_label.join(exec_ctx);
+        }
         let mut state = CloneState {
             memory: BTreeMap::new(),
             transfer_sources: BTreeSet::new(),
-            label: Label::Public,
+            label: initial_label,
             charged: 0,
         };
         let mut outcome = self.structured_clone_with_transfer(module, value, options, &mut state);
@@ -173,6 +178,7 @@ impl InterpreterCore {
         value: Value,
         state: &mut CloneState,
     ) -> Result<Value, InterpreterError> {
+        let context_label = state.label.clone();
         let mut tasks = vec![CloneTask::Clone(value)];
         let mut results: Vec<Value> = Vec::new();
         while let Some(task) = tasks.pop() {
@@ -184,7 +190,13 @@ impl InterpreterCore {
             self.json_charge_work()?;
             match task {
                 CloneTask::Clone(value) => {
-                    let clone = self.structured_clone_step(module, value, state, &mut tasks)?;
+                    let clone = self.structured_clone_step(
+                        module,
+                        value,
+                        &context_label,
+                        state,
+                        &mut tasks,
+                    )?;
                     if let Some(clone) = clone {
                         results.push(clone);
                     }
@@ -222,7 +234,12 @@ impl InterpreterCore {
                     if !present {
                         continue;
                     }
-                    let label = self.runtime_property_label(source, &key);
+                    if let Some(prior) = self.take_pending_hostcall_result_label() {
+                        state.label = state.label.join(&prior);
+                    }
+                    let mut label = self
+                        .runtime_property_label(source, &key)
+                        .join(&context_label);
                     let value = self.proxy_aware_get_runtime_property(
                         module,
                         source,
@@ -230,6 +247,9 @@ impl InterpreterCore {
                         Value::Object(source),
                         0,
                     )?;
+                    if let Some(getter_label) = self.take_pending_hostcall_result_label() {
+                        label = label.join(&getter_label);
+                    }
                     state.label = state.label.join(&label);
                     tasks.push(CloneTask::Define { target, key, label });
                     tasks.push(CloneTask::Clone(value));
@@ -309,9 +329,15 @@ impl InterpreterCore {
                         // retain their earlier snapshot instead.
                         let length = self.buffer_backing(source_buffer)?.bytes.len();
                         if self.buffer_backing(buffer)?.bytes.len() != length {
-                            self.resize_buffer_bytes(buffer, length)?;
+                            let buf_label =
+                                self.binary_storage_label(source_buffer).join(&state.label);
+                            self.resize_buffer_bytes_with_label(buffer, length, &buf_label)?;
                         }
                     }
+                    let source_view_label = self
+                        .structured_clone_object_label(source)
+                        .join(&self.binary_storage_label(buffer))
+                        .join(&context_label);
                     let object = self
                         .heap
                         .get(source.0 as usize)
@@ -345,17 +371,38 @@ impl InterpreterCore {
                         }
                     };
                     self.register_buffer_view(clone, bounds)?;
+                    if source_view_label != Label::Public {
+                        self.join_object_mutation_label(clone, &source_view_label)?;
+                        for prop_name in ["length", "byteLength", "byteOffset"] {
+                            let key = RuntimePropertyKey::String(JsString::from(prop_name));
+                            if self
+                                .heap
+                                .get(clone.0 as usize)
+                                .is_some_and(|object| object.contains_own_runtime_property(&key))
+                            {
+                                self.set_own_runtime_property_label(
+                                    clone,
+                                    &key,
+                                    &source_view_label,
+                                )?;
+                            }
+                        }
+                    }
                     state.memory.insert(source, clone);
                     results.push(Value::Object(clone));
                 }
-                CloneTask::Cause { target } => {
+                CloneTask::Cause { target, label } => {
                     let cause = Self::structured_clone_pop(&mut results)?;
+                    let cause_key = RuntimePropertyKey::String(JsString::from("cause"));
                     self.set_object_property(target, "cause".to_string(), cause)?;
                     self.set_own_property_attributes(
                         target,
-                        &RuntimePropertyKey::String(JsString::from("cause")),
+                        &cause_key,
                         NON_ENUMERABLE_DATA_ATTRIBUTES,
                     )?;
+                    if label != Label::Public {
+                        self.set_own_runtime_property_label(target, &cause_key, &label)?;
+                    }
                 }
             }
         }
@@ -383,6 +430,7 @@ impl InterpreterCore {
         &mut self,
         module: Option<&Ir3Module>,
         value: Value,
+        context_label: &Label,
         state: &mut CloneState,
         tasks: &mut Vec<CloneTask>,
     ) -> Result<Option<Value>, InterpreterError> {
@@ -431,7 +479,8 @@ impl InterpreterCore {
         if self.proxy_record(id)?.is_some() {
             return Err(self.throw_data_clone_error("#<Object>", &state.label));
         }
-        state.label = state.label.join(&self.structured_clone_object_label(id));
+        let object_label = self.structured_clone_object_label(id);
+        state.label = state.label.join(&object_label);
         state.reserve(self, CLONE_MEMO_ENTRY_BYTES)?;
         let object = self
             .heap
@@ -473,11 +522,15 @@ impl InterpreterCore {
             );
         }
 
+        let item_label = object_label.join(context_label);
         if let Some(primitive) = primitive {
             if matches!(primitive, Value::Symbol(_)) {
                 return Err(self.throw_data_clone_error("[object Symbol]", &state.label));
             }
             let clone = self.alloc_primitive_wrapper(primitive)?;
+            if item_label != Label::Public {
+                self.join_object_mutation_label(clone, &item_label)?;
+            }
             state.memory.insert(id, clone);
             return Ok(Some(Value::Object(clone)));
         }
@@ -488,6 +541,18 @@ impl InterpreterCore {
         }
         if array_buffer {
             let clone = self.structured_clone_array_buffer(id, max_byte_length)?;
+            if item_label != Label::Public {
+                self.join_binary_storage_label(clone, &item_label)?;
+                self.join_object_mutation_label(clone, &item_label)?;
+                let byte_length_key = RuntimePropertyKey::String(JsString::from("byteLength"));
+                if self
+                    .heap
+                    .get(clone.0 as usize)
+                    .is_some_and(|object| object.contains_own_runtime_property(&byte_length_key))
+                {
+                    self.set_own_runtime_property_label(clone, &byte_length_key, &item_label)?;
+                }
+            }
             state.memory.insert(id, clone);
             return Ok(Some(Value::Object(clone)));
         }
@@ -501,7 +566,9 @@ impl InterpreterCore {
                 let prototype = self.ensure_builtin_prototype("Date")?;
                 let clone = self.alloc_object_with_prototype(Some(prototype))?;
                 self.set_object_brand(clone, "Date")?;
-                self.join_object_mutation_label(clone, &state.label)?;
+                if item_label != Label::Public {
+                    self.join_object_mutation_label(clone, &item_label)?;
+                }
                 self.set_date_value(clone, time)?;
                 state.memory.insert(id, clone);
                 return Ok(Some(Value::Object(clone)));
@@ -509,13 +576,25 @@ impl InterpreterCore {
             Some("RegExp") => {
                 let (source, flags) = self.regexp_source_flags_from_object(id).unwrap_or_default();
                 let clone = self.alloc_regexp_object(source, flags)?;
+                if item_label != Label::Public {
+                    self.join_object_mutation_label(clone, &item_label)?;
+                }
                 state.memory.insert(id, clone);
                 return Ok(Some(Value::Object(clone)));
             }
             Some("Map") => {
-                let (clone, _) = self.alloc_empty_map()?;
+                let (clone, clone_storage) = self.alloc_empty_map()?;
                 state.memory.insert(id, clone);
+                let storage_label = self
+                    .collection_storage_id(id, "Map")
+                    .map(|storage_id| self.structured_clone_object_label(storage_id))
+                    .unwrap_or(Label::Public);
                 let entries = self.structured_clone_collection_entries(id, "Map", state)?;
+                let collection_label = item_label.join(&storage_label);
+                if collection_label != Label::Public {
+                    self.join_object_mutation_label(clone, &collection_label)?;
+                    self.join_object_mutation_label(clone_storage, &collection_label)?;
+                }
                 tasks.push(CloneTask::MapEntries {
                     target: clone,
                     entries,
@@ -526,7 +605,18 @@ impl InterpreterCore {
             Some("Set") => {
                 let clone = self.alloc_empty_set()?;
                 state.memory.insert(id, clone);
+                let storage_label = self
+                    .collection_storage_id(id, "Set")
+                    .map(|storage_id| self.structured_clone_object_label(storage_id))
+                    .unwrap_or(Label::Public);
                 let values = self.structured_clone_collection_entries(id, "Set", state)?;
+                let collection_label = item_label.join(&storage_label);
+                if collection_label != Label::Public {
+                    self.join_object_mutation_label(clone, &collection_label)?;
+                    if let Some(clone_storage) = self.collection_storage_id(clone, "Set") {
+                        self.join_object_mutation_label(clone_storage, &collection_label)?;
+                    }
+                }
                 tasks.push(CloneTask::SetValues {
                     target: clone,
                     values,
@@ -545,7 +635,9 @@ impl InterpreterCore {
             None => {}
         }
         if self.inspect_is_error(id) {
-            return self.structured_clone_error(id, state, tasks).map(Some);
+            return self
+                .structured_clone_error(id, context_label, state, tasks)
+                .map(Some);
         }
 
         let clone = if is_array {
@@ -553,8 +645,19 @@ impl InterpreterCore {
         } else {
             self.alloc_object_with_prototype(None)?
         };
+        if item_label != Label::Public {
+            self.join_object_mutation_label(clone, &item_label)?;
+        }
         if let Some(length) = array_length {
             self.set_object_property(clone, "length".to_string(), length)?;
+            let length_key = RuntimePropertyKey::String(JsString::from("length"));
+            let length_label = self
+                .runtime_property_label(id, &length_key)
+                .join(&item_label);
+            if length_label != Label::Public {
+                self.set_own_runtime_property_label(clone, &length_key, &length_label)?;
+                self.join_object_mutation_label(clone, &length_label)?;
+            }
         }
         state.memory.insert(id, clone);
         let mut keys = self.proxy_aware_own_property_keys(module, id, 0)?;
@@ -667,6 +770,7 @@ impl InterpreterCore {
     fn structured_clone_error(
         &mut self,
         id: ObjectId,
+        context_label: &Label,
         state: &mut CloneState,
         tasks: &mut Vec<CloneTask>,
     ) -> Result<Value, InterpreterError> {
@@ -686,15 +790,46 @@ impl InterpreterCore {
         let message = own(self, "message").map(|message| self.value_to_string(&message));
         let stack = own(self, "stack");
         let cause = own(self, "cause");
+        let message_key = RuntimePropertyKey::String(JsString::from("message"));
+        let stack_key = RuntimePropertyKey::String(JsString::from("stack"));
+        let cause_key = RuntimePropertyKey::String(JsString::from("cause"));
+        let message_label = self
+            .runtime_property_label(id, &message_key)
+            .join(context_label);
+        let stack_label = self
+            .runtime_property_label(id, &stack_key)
+            .join(context_label);
+        let cause_label = self
+            .runtime_property_label(id, &cause_key)
+            .join(context_label);
+        let error_label = self
+            .structured_clone_object_label(id)
+            .join(context_label)
+            .join(&message_label)
+            .join(&stack_label)
+            .join(&cause_label);
+        state.label = state.label.join(&error_label);
         let prototype = self.ensure_builtin_prototype(name)?;
         let clone = self.alloc_object_with_prototype(Some(prototype))?;
         state.memory.insert(id, clone);
         self.initialize_error_object(clone, message)?;
+        if message_label != Label::Public {
+            self.set_own_runtime_property_label(clone, &message_key, &message_label)?;
+        }
         if let Some(stack @ Value::Str(_)) = stack {
             self.set_object_property(clone, "stack".to_string(), stack)?;
+            if stack_label != Label::Public {
+                self.set_own_runtime_property_label(clone, &stack_key, &stack_label)?;
+            }
+        }
+        if error_label != Label::Public {
+            self.join_object_mutation_label(clone, &error_label)?;
         }
         if let Some(cause) = cause {
-            tasks.push(CloneTask::Cause { target: clone });
+            tasks.push(CloneTask::Cause {
+                target: clone,
+                label: cause_label,
+            });
             tasks.push(CloneTask::Clone(cause));
         }
         Ok(Value::Object(clone))

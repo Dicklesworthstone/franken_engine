@@ -268,26 +268,61 @@ impl ReachableVisited {
 enum ReachableNode {
     Object(ObjectId),
     Promise(u32),
-}
-
-impl ReachableNode {
-    fn inspected_value(value: &Value) -> Option<Self> {
-        match value {
-            Value::Object(object) => Some(Self::Object(*object)),
-            Value::Promise(promise) => Some(Self::Promise(*promise)),
-            _ => None,
-        }
-    }
+    FunctionBacking(ObjectId),
 }
 
 impl InterpreterCore {
+    fn inspected_reachable_node(
+        &self,
+        module: Option<&Ir3Module>,
+        value: &Value,
+    ) -> Option<ReachableNode> {
+        match value {
+            Value::Object(object) => Some(ReachableNode::Object(*object)),
+            Value::Promise(promise) => Some(ReachableNode::Promise(*promise)),
+            Value::BuiltinFunction(builtin)
+                if builtin.kind == BuiltinFunctionKind::CallableProxy =>
+            {
+                Self::callable_proxy_record_id(builtin)
+                    .ok()
+                    .map(ReachableNode::Object)
+            }
+            Value::Function(_)
+            | Value::Closure(_)
+            | Value::GeneratorFunction(_)
+            | Value::AsyncFunction(_)
+            | Value::AsyncGeneratorFunction(_) => {
+                let module = module?;
+                let key = self.function_own_property_key(module, value).ok()??;
+                let backing = *self.function_prototypes.get(&key)?;
+                let object = self.heap.get(backing.0 as usize)?;
+                let has_visible_own = object.properties.exact_len()
+                    > usize::from(object.properties.contains_key("prototype"))
+                    || !object.properties.baseline_symbol_key_order().is_empty();
+                has_visible_own.then_some(ReachableNode::FunctionBacking(backing))
+            }
+            _ => None,
+        }
+    }
+
     /// Enumerate the original edge sets in their original order, without a
     /// child vector or a counting pass. This reads storage only, never Get,
     /// accessors, Proxy traps, or other guest code.
+    #[cfg(test)]
     fn visit_reachable_children(
         &self,
         object: ObjectId,
         edges: ReachableEdges,
+        visit: impl FnMut(ReachableNode) -> Result<(), InterpreterError>,
+    ) -> Result<(), InterpreterError> {
+        self.visit_reachable_children_in_module(object, edges, None, visit)
+    }
+
+    fn visit_reachable_children_in_module(
+        &self,
+        object: ObjectId,
+        edges: ReachableEdges,
+        module: Option<&Ir3Module>,
         mut visit: impl FnMut(ReachableNode) -> Result<(), InterpreterError>,
     ) -> Result<(), InterpreterError> {
         let Some(heap_object) = self.heap.get(object.0 as usize) else {
@@ -314,13 +349,13 @@ impl InterpreterCore {
             }
             ReachableEdges::Inspect => {
                 for value in heap_object.properties.all_data_values() {
-                    if let Some(child) = ReachableNode::inspected_value(value) {
+                    if let Some(child) = self.inspected_reachable_node(module, value) {
                         visit(child)?;
                     }
                 }
                 for (_, property) in heap_object.properties.baseline_symbol_properties() {
                     if let BaselineSymbolProperty::Data(value) = property
-                        && let Some(child) = ReachableNode::inspected_value(value)
+                        && let Some(child) = self.inspected_reachable_node(module, value)
                     {
                         visit(child)?;
                     }
@@ -330,8 +365,8 @@ impl InterpreterCore {
                     && let Some(storage) = self.heap.get(storage_id.0 as usize)
                 {
                     for repr in storage.properties.keys() {
-                        if let Some(child) =
-                            ReachableNode::inspected_value(&Self::collection_key_from_repr(repr))
+                        if let Some(child) = self
+                            .inspected_reachable_node(module, &Self::collection_key_from_repr(repr))
                         {
                             visit(child)?;
                         }
@@ -349,14 +384,63 @@ impl InterpreterCore {
         Ok(())
     }
 
+    fn visit_function_backing_children(
+        &self,
+        object: ObjectId,
+        module: Option<&Ir3Module>,
+        mut visit: impl FnMut(ReachableNode) -> Result<(), InterpreterError>,
+    ) -> Result<(), InterpreterError> {
+        let Some(heap_object) = self.heap.get(object.0 as usize) else {
+            return Ok(());
+        };
+        for (key, value) in heap_object.properties.well_formed_data_entries() {
+            if key == "prototype" {
+                continue;
+            }
+            if let Some(child) = self.inspected_reachable_node(module, value) {
+                visit(child)?;
+            }
+        }
+        for (_, value) in heap_object.properties.exact_only_data_entries() {
+            if let Some(child) = self.inspected_reachable_node(module, value) {
+                visit(child)?;
+            }
+        }
+        for (_, property) in heap_object.properties.baseline_symbol_properties() {
+            if let BaselineSymbolProperty::Data(value) = property
+                && let Some(child) = self.inspected_reachable_node(module, value)
+            {
+                visit(child)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::baseline_interpreter) fn console_observe_reachable_value_in_module(
+        &mut self,
+        module: Option<&Ir3Module>,
+        value: &Value,
+    ) -> Result<(), InterpreterError> {
+        self.observe_reachable_value_in_module(module, value, ReachableEdges::Inspect)
+    }
+
     pub(super) fn observe_reachable_value(
         &mut self,
         value: &Value,
         edges: ReachableEdges,
     ) -> Result<(), InterpreterError> {
+        self.observe_reachable_value_in_module(None, value, edges)
+    }
+
+    fn observe_reachable_value_in_module(
+        &mut self,
+        module: Option<&Ir3Module>,
+        value: &Value,
+        edges: ReachableEdges,
+    ) -> Result<(), InterpreterError> {
         let root = match (value, edges) {
             (Value::Object(root), _) => Some(ReachableNode::Object(*root)),
-            (Value::Promise(root), ReachableEdges::Inspect) => Some(ReachableNode::Promise(*root)),
+            (other, ReachableEdges::Inspect) => self.inspected_reachable_node(module, other),
             _ => None,
         };
         let Some(root) = root else {
@@ -369,6 +453,7 @@ impl InterpreterCore {
         // preserving the exact scratch cost of ordinary object-only walks.
         let mut promise_pending = ReachablePending::default();
         let mut promise_visited = ReachableVisited::default();
+        let mut function_pending = ReachablePending::default();
         let mut charged = 0_u64;
         let outcome = (|| {
             match root {
@@ -376,14 +461,18 @@ impl InterpreterCore {
                 ReachableNode::Promise(promise) => {
                     promise_pending.push(self, ObjectId(promise), 0)?;
                 }
+                ReachableNode::FunctionBacking(object) => {
+                    function_pending.push(self, object, 0)?;
+                }
             }
-            let bytes = pending.bytes + promise_pending.bytes;
+            let bytes = pending.bytes + promise_pending.bytes + function_pending.bytes;
             self.json_reserve_temporary(bytes)?;
             charged += bytes;
             while let Some(node) = pending
                 .pop()
                 .map(ReachableNode::Object)
                 .or_else(|| promise_pending.pop().map(|id| ReachableNode::Promise(id.0)))
+                .or_else(|| function_pending.pop().map(ReachableNode::FunctionBacking))
             {
                 // Charge every popped edge, including duplicates, exactly as
                 // before. No deduplication moves work past the budget gate.
@@ -413,7 +502,7 @@ impl InterpreterCore {
                             crate::object_model::JsValue::Function(carrier) => self
                                 .promise_value_carriers
                                 .get(carrier)
-                                .and_then(ReachableNode::inspected_value),
+                                .and_then(|value| self.inspected_reachable_node(module, value)),
                             _ => None,
                         },
                         crate::promise_model::PromiseState::Pending => None,
@@ -427,6 +516,9 @@ impl InterpreterCore {
                             ReachableNode::Promise(promise) => {
                                 (&mut promise_pending, ObjectId(promise))
                             }
+                            ReachableNode::FunctionBacking(object) => {
+                                (&mut function_pending, object)
+                            }
                         };
                         let committed = frontier.0.bytes;
                         frontier.0.push(self, frontier.1, committed)?;
@@ -436,24 +528,79 @@ impl InterpreterCore {
                     }
                     continue;
                 }
-                let ReachableNode::Object(object) = node else {
-                    unreachable!("Promise nodes were handled above");
+                let (object, function_backing) = match node {
+                    ReachableNode::Object(object) => (object, false),
+                    ReachableNode::FunctionBacking(object) => (object, true),
+                    ReachableNode::Promise(_) => {
+                        unreachable!("Promise nodes were handled above");
+                    }
                 };
                 if !visited.insert(self, object)? {
                     continue;
                 }
-                let label = self
-                    .object_mutation_labels
-                    .get(&object)
-                    .into_iter()
-                    .chain(self.binary_storage_label_ref(object))
-                    .chain(
-                        self.heap
-                            .get(object.0 as usize)
-                            .and_then(|object| object.weak_ref_target.as_deref())
-                            .map(|target| &target.label),
-                    )
-                    .max();
+                let heap_object = self.heap.get(object.0 as usize);
+                let label = if function_backing {
+                    self.object_mutation_labels
+                        .get(&object)
+                        .into_iter()
+                        .chain(heap_object.into_iter().flat_map(|object| {
+                            object
+                                .property_labels
+                                .well_formed_data_entries()
+                                .filter(|(key, _)| key.as_str() != "prototype")
+                                .map(|(_, label)| label)
+                                .chain(
+                                    object
+                                        .property_labels
+                                        .exact_only_data_entries()
+                                        .map(|(_, label)| label),
+                                )
+                                .chain(
+                                    object
+                                        .property_labels
+                                        .baseline_symbol_properties()
+                                        .filter_map(|(_, property)| match property {
+                                            BaselineSymbolProperty::Data(label) => Some(label),
+                                            BaselineSymbolProperty::Accessor { .. } => None,
+                                        }),
+                                )
+                        }))
+                        .max()
+                } else {
+                    self.object_mutation_labels
+                        .get(&object)
+                        .into_iter()
+                        .chain(self.binary_storage_label_ref(object))
+                        .chain(self.url_state_label_ref(object))
+                        .chain(self.cluster_state_label_ref(object))
+                        .chain(self.stream_state_label_ref(object))
+                        .chain(
+                            heap_object
+                                .and_then(|object| object.weak_ref_target.as_deref())
+                                .map(|target| &target.label),
+                        )
+                        .chain(
+                            heap_object
+                                .into_iter()
+                                .flat_map(|object| object.property_labels.all_data_values()),
+                        )
+                        .chain(
+                            matches!(edges, ReachableEdges::Inspect)
+                                .then_some(heap_object)
+                                .flatten()
+                                .into_iter()
+                                .flat_map(|object| {
+                                    object
+                                        .property_labels
+                                        .baseline_symbol_properties()
+                                        .filter_map(|(_, property)| match property {
+                                            BaselineSymbolProperty::Data(label) => Some(label),
+                                            BaselineSymbolProperty::Accessor { .. } => None,
+                                        })
+                                }),
+                        )
+                        .max()
+                };
                 if let Some(label) = label {
                     self.check_temporary_memory_budget(Self::estimate_label_bytes(label))?;
                     let label = label.clone();
@@ -461,21 +608,42 @@ impl InterpreterCore {
                 }
                 let committed = pending.bytes;
                 let promises_committed = promise_pending.bytes;
-                self.visit_reachable_children(object, edges, |child| match child {
+                let functions_committed = function_pending.bytes;
+                let mut push_child = |child: ReachableNode| match child {
                     ReachableNode::Object(child) => pending.push_with_temporary(
                         self,
                         child,
                         committed,
-                        promise_pending.bytes - promises_committed,
+                        (promise_pending.bytes - promises_committed)
+                            + (function_pending.bytes - functions_committed),
                     ),
                     ReachableNode::Promise(child) => promise_pending.push_with_temporary(
                         self,
                         ObjectId(child),
                         promises_committed,
-                        pending.bytes - committed,
+                        (pending.bytes - committed)
+                            + (function_pending.bytes - functions_committed),
                     ),
-                })?;
-                let growth = pending.bytes - committed + promise_pending.bytes - promises_committed;
+                    ReachableNode::FunctionBacking(child) => function_pending.push_with_temporary(
+                        self,
+                        child,
+                        functions_committed,
+                        (pending.bytes - committed) + (promise_pending.bytes - promises_committed),
+                    ),
+                };
+                if function_backing {
+                    self.visit_function_backing_children(object, module, &mut push_child)?;
+                } else {
+                    self.visit_reachable_children_in_module(
+                        object,
+                        edges,
+                        module,
+                        &mut push_child,
+                    )?;
+                }
+                let growth = (pending.bytes - committed)
+                    + (promise_pending.bytes - promises_committed)
+                    + (function_pending.bytes - functions_committed);
                 if growth != 0 {
                     // The immutable enumeration checked this entire growth
                     // before allocation. Publish it before the next label or
@@ -488,6 +656,7 @@ impl InterpreterCore {
         })();
         drop(pending);
         drop(promise_pending);
+        drop(function_pending);
         let visited_bytes = visited.bytes;
         drop(visited);
         let promise_visited_bytes = promise_visited.bytes;

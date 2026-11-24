@@ -61,6 +61,9 @@ impl InterpreterCore {
         };
         let other = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         let mut label = self.join_arg_range_label(args)?;
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            label = label.join(exec_ctx);
+        }
         if let Some(collection_label) = self.object_mutation_labels.get(&this_id) {
             label = label.join(collection_label);
         }

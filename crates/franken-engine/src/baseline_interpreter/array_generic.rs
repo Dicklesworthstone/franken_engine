@@ -687,6 +687,7 @@ impl InterpreterCore {
             }
             K::ArrayIndexOf | K::ArrayLastIndexOf => {
                 let len = self.generic_length(m, o)?;
+                self.observe_scoped_callback_result()?;
                 let search = arg(self, 0)?;
                 let forward = kind == K::ArrayIndexOf;
                 if len == 0 {
@@ -704,6 +705,7 @@ impl InterpreterCore {
                 } else {
                     len as f64 - 1.0
                 };
+                self.observe_scoped_callback_result()?;
                 let mut found = -1i64;
                 let (front, back) = if forward {
                     ((from.max(0.0) as u64).min(len), len)
@@ -730,6 +732,7 @@ impl InterpreterCore {
             }
             K::ArrayIncludes => {
                 let len = self.generic_length(m, o)?;
+                self.observe_scoped_callback_result()?;
                 let search = arg(self, 0)?;
                 if len == 0 {
                     return Ok(Some(Value::Bool(false)));
@@ -737,9 +740,11 @@ impl InterpreterCore {
                 let mut k = self
                     .generic_from_index(m, arg(self, 1)?, len, 0.0)?
                     .max(0.0) as u64;
+                self.observe_scoped_callback_result()?;
                 let mut found = false;
                 while k < len {
                     let element = self.generic_get(m, o, &Self::generic_index_key(k))?;
+                    self.observe_scoped_callback_result()?;
                     if Self::generic_same_value_zero(&element, &search) {
                         found = true;
                         break;
@@ -750,9 +755,14 @@ impl InterpreterCore {
             }
             K::ArrayJoin => {
                 let len = self.generic_length(m, o)?;
+                self.observe_scoped_callback_result()?;
                 let separator = match arg(self, 0)? {
                     Value::Undefined => JsString::from(","),
-                    other => self.generic_to_js_string(m, other)?,
+                    other => {
+                        let sep = self.generic_to_js_string(m, other)?;
+                        self.observe_scoped_callback_result()?;
+                        sep
+                    }
                 };
                 let mut out = StringOutputBuffer::default();
                 let outcome = (|| {
@@ -762,8 +772,10 @@ impl InterpreterCore {
                             out.push(self, &separator)?;
                         }
                         let element = self.generic_get(m, o, &Self::generic_index_key(k))?;
+                        self.observe_scoped_callback_result()?;
                         if !element.is_nullish() {
                             let text = self.generic_to_js_string(m, element)?;
+                            self.observe_scoped_callback_result()?;
                             out.push(self, &text)?;
                         }
                     }
@@ -775,16 +787,20 @@ impl InterpreterCore {
             K::ArrayToString => {
                 let join =
                     self.generic_get(m, o, &RuntimePropertyKey::String(JsString::from("join")))?;
+                self.observe_scoped_callback_result()?;
                 if join.is_callable() {
-                    self.invoke_inline_method_call(
+                    let result = self.invoke_inline_method_call(
                         m,
                         join,
                         self.generic_object_value(o),
                         Vec::new(),
-                    )?
+                    )?;
+                    self.observe_scoped_callback_result()?;
+                    result
                 } else if self.generic_is_array(o)? {
                     Value::str("[object Array]")
                 } else {
+                    self.observe_coerced_object_string_label(o)?;
                     self.object_prototype_to_string_value(&self.generic_object_value(o))
                 }
             }
@@ -873,6 +889,7 @@ impl InterpreterCore {
             | K::ArrayFindLast
             | K::ArrayFindLastIndex => {
                 let len = self.generic_length(m, o)?;
+                self.observe_scoped_callback_result()?;
                 let callback = arg(self, 0)?;
                 if !callback.is_callable() {
                     return Err(InterpreterError::TypeError {
@@ -885,6 +902,7 @@ impl InterpreterCore {
             }
             K::ArrayReduce | K::ArrayReduceRight => {
                 let len = self.generic_length(m, o)?;
+                self.observe_scoped_callback_result()?;
                 let callback = arg(self, 0)?;
                 if !callback.is_callable() {
                     return Err(InterpreterError::TypeError {
@@ -894,7 +912,13 @@ impl InterpreterCore {
                 }
                 let backwards = kind == K::ArrayReduceRight;
                 let mut indices = LiveArrayCursor::new(0, len, backwards, false);
+                let mut accumulator_label = Label::Public;
                 let mut accumulator = if args.count > 1 {
+                    let init_label = self.generic_argument_label(args, 1)?;
+                    if init_label != Label::Public {
+                        self.json_observe_label(init_label.clone())?;
+                    }
+                    accumulator_label = init_label;
                     Some(arg(self, 1)?)
                 } else {
                     None
@@ -905,8 +929,10 @@ impl InterpreterCore {
                         let present = self.generic_has(m, o, &key)?;
                         self.observe_scoped_callback_result()?;
                         if present {
-                            accumulator = Some(self.generic_get(m, o, &key)?);
+                            let (elem, elem_label) = self.generic_read_with_label(m, o, &key)?;
                             self.observe_scoped_callback_result()?;
+                            accumulator = Some(elem);
+                            accumulator_label = elem_label;
                             break;
                         }
                     }
@@ -922,15 +948,38 @@ impl InterpreterCore {
                     let present = self.generic_has(m, o, &key)?;
                     self.observe_scoped_callback_result()?;
                     if present {
+                        let prior_pending = self.take_pending_hostcall_result_label();
                         let element = self.generic_get(m, o, &key)?;
+                        let get_label = self
+                            .pending_hostcall_result_label
+                            .clone()
+                            .unwrap_or(Label::Public);
+                        if let Some(prev) = prior_pending {
+                            let merged = prev.join(&get_label);
+                            self.replace_pending_hostcall_result_label(Some(merged))?;
+                        }
                         self.observe_scoped_callback_result()?;
+                        let mut elem_label = self
+                            .runtime_property_label(o, &key)
+                            .join(
+                                self.object_mutation_labels
+                                    .get(&o)
+                                    .unwrap_or(&Label::Public),
+                            )
+                            .join(&get_label);
+                        if let Some(storage) = self.binary_storage_label_ref(o) {
+                            elem_label = elem_label.join(storage);
+                        }
+                        let combined_arg_label = accumulator_label.join(&elem_label);
+                        let argument_label =
+                            (combined_arg_label != Label::Public).then_some(combined_arg_label);
                         // The receiver and the accumulator chain must remain
                         // rooted while a callback's nested run loop collects.
                         // Passing the accumulator as an argument roots it in
                         // the callee; explicitly pin the enclosing receiver.
-                        accumulator =
+                        let (next_acc, outcome_label) =
                             self.with_gc_nested_request(vec![Value::Object(o)], |core| {
-                                core.invoke_inline_method_call(
+                                core.invoke_inline_method_call_with_argument_label(
                                     m,
                                     callback.clone(),
                                     Value::Undefined,
@@ -940,8 +989,12 @@ impl InterpreterCore {
                                         Self::generic_length_value(k),
                                         core.generic_object_value(o),
                                     ],
+                                    argument_label,
                                 )
                             })?;
+                        accumulator = next_acc;
+                        accumulator_label = outcome_label.clone();
+                        self.join_pending_array_result_label(&outcome_label)?;
                         self.observe_scoped_callback_result()?;
                     }
                 }
@@ -1587,16 +1640,31 @@ impl InterpreterCore {
                     continue;
                 }
             }
+            let prior_pending = self.take_pending_hostcall_result_label();
             let element = self.generic_get(m, o, &key)?;
+            let get_label = self
+                .pending_hostcall_result_label
+                .clone()
+                .unwrap_or(Label::Public);
+            if let Some(prev) = prior_pending {
+                let merged = prev.join(&get_label);
+                self.replace_pending_hostcall_result_label(Some(merged))?;
+            }
             self.observe_scoped_callback_result()?;
             if let Some(result) = filter_result {
                 self.generic_filter_admit_prefix(o, result)?;
             }
-            let element_label = self.runtime_property_label(o, &key).join(
-                self.object_mutation_labels
-                    .get(&o)
-                    .unwrap_or(&Label::Public),
-            );
+            let mut element_label = self
+                .runtime_property_label(o, &key)
+                .join(
+                    self.object_mutation_labels
+                        .get(&o)
+                        .unwrap_or(&Label::Public),
+                )
+                .join(&get_label);
+            if let Some(storage) = self.binary_storage_label_ref(o) {
+                element_label = element_label.join(storage);
+            }
             let argument_label = (element_label != Label::Public).then_some(element_label);
             let (outcome, outcome_label) = self.invoke_inline_method_call_with_argument_label(
                 m,
@@ -1818,7 +1886,7 @@ impl InterpreterCore {
         self.generic_create_labeled_data_property(module, object, index, value, &Label::Public)
     }
 
-    fn generic_create_labeled_data_property(
+    pub(super) fn generic_create_labeled_data_property(
         &mut self,
         module: Option<&Ir3Module>,
         object: ObjectId,
@@ -1855,7 +1923,7 @@ impl InterpreterCore {
         })
     }
 
-    fn generic_species_set_length(
+    pub(super) fn generic_species_set_length(
         &mut self,
         module: Option<&Ir3Module>,
         object: ObjectId,
@@ -2070,7 +2138,9 @@ impl InterpreterCore {
         o: ObjectId,
     ) -> Result<u64, InterpreterError> {
         let length = self.generic_get(m, o, &Self::generic_length_key())?;
+        self.observe_scoped_callback_result()?;
         let number = self.generic_to_integer(m, length)?;
+        self.observe_scoped_callback_result()?;
         Ok(number.clamp(0.0, MAX_SAFE_LENGTH as f64) as u64)
     }
 
@@ -2189,16 +2259,37 @@ impl InterpreterCore {
             };
             let locales = core.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
             let options = core.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
+            if let Value::Object(object_id) = &object {
+                let mut receiver_label = core
+                    .object_mutation_labels
+                    .get(object_id)
+                    .cloned()
+                    .unwrap_or(Label::Public);
+                if let Some(storage) = core.binary_storage_label_ref(*object_id) {
+                    receiver_label = receiver_label.join(storage);
+                }
+                if receiver_label != Label::Public {
+                    core.json_observe_label(receiver_label)?;
+                }
+            }
             let len = match (&object, typed_array_method) {
                 (Value::Object(object_id), true) => {
                     core.array_method_length(*object_id, true)? as u64
                 }
                 _ => {
                     let length = core.get_v(module, &object, &Self::generic_length_key())?;
-                    core.generic_to_integer(Some(module), length)?
-                        .clamp(0.0, MAX_SAFE_LENGTH as f64) as u64
+                    core.observe_scoped_callback_result()?;
+                    let n = core
+                        .generic_to_integer(Some(module), length)?
+                        .clamp(0.0, MAX_SAFE_LENGTH as f64) as u64;
+                    core.observe_scoped_callback_result()?;
+                    n
                 }
             };
+            if len > 0 {
+                core.observe_generic_array_argument(args, 0)?;
+                core.observe_generic_array_argument(args, 1)?;
+            }
             // The separators alone must fit: a huge length fails here, not
             // after a long walk. The buffer admits every subsequent growth.
             core.check_string_limit(usize::try_from(len.saturating_sub(1)).unwrap_or(usize::MAX))?;
@@ -2212,10 +2303,12 @@ impl InterpreterCore {
                         out.push(core, &separator)?;
                     }
                     let element = core.get_v(module, &object, &Self::generic_index_key(k))?;
+                    core.observe_scoped_callback_result()?;
                     if matches!(element, Value::Undefined | Value::Null) {
                         continue;
                     }
                     let method = core.get_v(module, &element, &to_locale_string)?;
+                    core.observe_scoped_callback_result()?;
                     if !method.is_callable() {
                         return Err(InterpreterError::TypeError {
                             expected: "callable toLocaleString of an element".to_string(),
@@ -2228,7 +2321,9 @@ impl InterpreterCore {
                         &element,
                         vec![locales.clone(), options.clone()],
                     )?;
+                    core.observe_scoped_callback_result()?;
                     let text = core.generic_to_js_string(Some(module), result)?;
+                    core.observe_scoped_callback_result()?;
                     out.push(core, &text)?;
                 }
                 out.finish(core)

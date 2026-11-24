@@ -529,6 +529,7 @@ impl InterpreterCore {
 
     /// The console sink's walk (bd-39iih): console output is `util.inspect`,
     /// which prints more than the data edges JSON follows.
+    #[cfg(test)]
     pub(super) fn console_observe_reachable_value(
         &mut self,
         value: &Value,

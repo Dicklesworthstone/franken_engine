@@ -174,7 +174,9 @@ blob.bytes().then(bytes => console.log(bytes.join(','), source[0], blob.size));
 
 #[test]
 fn blob_and_collection_prototype_getters_preserve_secret_ifc_labels() {
-    use frankenengine_engine::baseline_interpreter::{InterpreterConfig, InterpreterCore, Value};
+    use frankenengine_engine::baseline_interpreter::{
+        Float64, InterpreterConfig, InterpreterCore, Value,
+    };
     use frankenengine_engine::capability::RuntimeCapability;
     use frankenengine_engine::ifc_artifacts::Label;
     use frankenengine_engine::ir_contract::{Ir0Module, Ir3Instruction};
@@ -1551,6 +1553,1411 @@ fn blob_and_collection_prototype_getters_preserve_secret_ifc_labels() {
             Value::str("secret"),
             Value::str("secret"),
         ),
+        (
+            "object_create_properties_secret_value",
+            r#"
+                const o = Object.create(null, {
+                    a: { value: '__secret_create_prop__', enumerable: true },
+                });
+                o.a;
+            "#,
+            "__secret_create_prop__",
+            Value::str("secret-created"),
+            Value::str("secret-created"),
+        ),
+        (
+            "object_define_properties_nested_desc_secret_value",
+            r#"
+                const desc = { value: '__secret_def_props__', enumerable: true };
+                const props = { a: desc };
+                const o = {};
+                Object.defineProperties(o, props);
+                o.a;
+            "#,
+            "__secret_def_props__",
+            Value::str("secret-def-props"),
+            Value::str("secret-def-props"),
+        ),
+        (
+            "object_define_property_getter_value_secret",
+            r#"
+                globalThis.__secretDefGet = '__secret_def_get__';
+                const o = {};
+                Object.defineProperty(o, 'a', {
+                    get value() { return globalThis.__secretDefGet; },
+                    enumerable: true,
+                });
+                o.a;
+            "#,
+            "__secret_def_get__",
+            Value::str("secret-def-get"),
+            Value::str("secret-def-get"),
+        ),
+        (
+            "reflect_define_property_transparent_proxy_secret",
+            r#"
+                const t = {};
+                const p = new Proxy(t, {});
+                Reflect.defineProperty(p, 'a', {
+                    value: '__secret_proxy_def__',
+                    enumerable: true,
+                });
+                t.a;
+            "#,
+            "__secret_proxy_def__",
+            Value::str("secret-proxy-def"),
+            Value::str("secret-proxy-def"),
+        ),
+        (
+            "object_define_property_typed_array_valueof_secret_alias",
+            r#"
+                globalThis.__secretTaDef = '__secret_ta_def__';
+                const u = new Uint8Array(1);
+                Object.defineProperty(u, '0', {
+                    value: { valueOf() { return globalThis.__secretTaDef; } },
+                });
+                new Uint8Array(u.buffer)[0];
+            "#,
+            "__secret_ta_def__",
+            Value::Int(117),
+            Value::Int(117),
+        ),
+        (
+            "object_get_own_property_descriptor_typed_array_alias_secret",
+            r#"
+                const u = new Uint8Array([1]);
+                u[0] = '__secret_ta_gopd__';
+                const v = new Uint8Array(u.buffer);
+                Object.getOwnPropertyDescriptor(v, '0').value;
+            "#,
+            "__secret_ta_gopd__",
+            Value::Int(118),
+            Value::Int(118),
+        ),
+        (
+            "object_get_own_property_descriptor_proxy_trap_secret",
+            r#"
+                globalThis.__secretProxyGopd = '__secret_proxy_gopd__';
+                const p = new Proxy({}, {
+                    getOwnPropertyDescriptor() {
+                        return {
+                            value: globalThis.__secretProxyGopd,
+                            configurable: true,
+                            enumerable: true,
+                        };
+                    },
+                });
+                Object.getOwnPropertyDescriptor(p, 'a').value;
+            "#,
+            "__secret_proxy_gopd__",
+            Value::str("secret-proxy-gopd"),
+            Value::str("secret-proxy-gopd"),
+        ),
+        (
+            "reflect_define_property_proxy_trap_receives_secret_desc",
+            r#"
+                let leaked;
+                const p = new Proxy({}, {
+                    defineProperty(_t, _k, d) {
+                        leaked = d.value;
+                        return true;
+                    },
+                });
+                Reflect.defineProperty(p, 'a', {
+                    value: '__secret_proxy_trap_desc__',
+                    configurable: true,
+                });
+                leaked;
+            "#,
+            "__secret_proxy_trap_desc__",
+            Value::str("secret-trap-desc"),
+            Value::str("secret-trap-desc"),
+        ),
+        (
+            "object_freeze_secret_branch_taints_is_frozen",
+            r#"
+                const o = {};
+                if ('__secret_freeze_branch__') {
+                    Object.freeze(o);
+                }
+                Object.isFrozen(o);
+            "#,
+            "__secret_freeze_branch__",
+            Value::Bool(true),
+            Value::Bool(true),
+        ),
+        (
+            "object_keys_secret_branch_mutation_taints_keys",
+            r#"
+                const o = {};
+                if ('__secret_keys_branch__') {
+                    o.added = 1;
+                }
+                Object.keys(o)[0];
+            "#,
+            "__secret_keys_branch__",
+            Value::Bool(true),
+            Value::str("added"),
+        ),
+        (
+            "object_get_own_property_names_secret_branch_taints_names",
+            r#"
+                const o = {};
+                if ('__secret_gopn_branch__') {
+                    Object.defineProperty(o, 'hidden', { value: 1, enumerable: false });
+                }
+                Object.getOwnPropertyNames(o)[0];
+            "#,
+            "__secret_gopn_branch__",
+            Value::Bool(true),
+            Value::str("hidden"),
+        ),
+        (
+            "object_seal_secret_branch_taints_is_sealed",
+            r#"
+                const o = {};
+                if ('__secret_seal_branch__') {
+                    Object.seal(o);
+                }
+                Object.isSealed(o);
+            "#,
+            "__secret_seal_branch__",
+            Value::Bool(true),
+            Value::Bool(true),
+        ),
+        (
+            "object_prevent_extensions_secret_branch_taints_is_extensible",
+            r#"
+                const o = {};
+                if ('__secret_prevext_branch__') {
+                    Object.preventExtensions(o);
+                }
+                Object.isExtensible(o);
+            "#,
+            "__secret_prevext_branch__",
+            Value::Bool(true),
+            Value::Bool(false),
+        ),
+        (
+            "object_set_prototype_of_secret_branch_taints_get_prototype_of",
+            r#"
+                const p = {};
+                const o = {};
+                if ('__secret_setproto_branch__') {
+                    Object.setPrototypeOf(o, p);
+                }
+                Object.getPrototypeOf(o) === p;
+            "#,
+            "__secret_setproto_branch__",
+            Value::Bool(true),
+            Value::Bool(true),
+        ),
+        (
+            "object_get_own_property_symbols_secret_branch_taints_result",
+            r#"
+                const s = Symbol('k');
+                const o = {};
+                if ('__secret_sym_branch__') {
+                    o[s] = 1;
+                }
+                Object.getOwnPropertySymbols(o).length;
+            "#,
+            "__secret_sym_branch__",
+            Value::Bool(true),
+            Value::Int(1),
+        ),
+        (
+            "reflect_set_secret_branch_overwrites_existing_public_prop",
+            r#"
+                const o = { a: 'pub', b: 'pub2' };
+                if ('__secret_reflect_set_branch__') {
+                    Reflect.set(o, 'a', 'changed');
+                }
+                o.a;
+            "#,
+            "__secret_reflect_set_branch__",
+            Value::Bool(true),
+            Value::str("changed"),
+        ),
+        (
+            "reflect_set_secret_value_overwrites_existing_public_prop",
+            r#"
+                const o = { a: 'pub' };
+                Reflect.set(o, 'a', '__secret_reflect_set_val__');
+                o.a;
+            "#,
+            "__secret_reflect_set_val__",
+            Value::str("secret-reflect-val"),
+            Value::str("secret-reflect-val"),
+        ),
+        (
+            "reflect_delete_property_secret_branch_taints_has_own",
+            r#"
+                const o = { a: 1 };
+                if ('__secret_reflect_del_branch__') {
+                    Reflect.deleteProperty(o, 'a');
+                }
+                Object.hasOwn(o, 'a');
+            "#,
+            "__secret_reflect_del_branch__",
+            Value::Bool(true),
+            Value::Bool(false),
+        ),
+        (
+            "structured_clone_getter_then_public_getter_preserves_secret",
+            r#"
+                globalThis.__secretScGet = '__secret_sc_get__';
+                const o = {
+                    get a() { return globalThis.__secretScGet; },
+                    get b() { return 'pub'; },
+                };
+                structuredClone(o).a;
+            "#,
+            "__secret_sc_get__",
+            Value::str("secret-clone"),
+            Value::str("secret-clone"),
+        ),
+        (
+            "structured_clone_nested_map_secret_entry",
+            r#"
+                const m = new Map();
+                m.set('k', '__secret_sc_map__');
+                const c = structuredClone({ m });
+                c.m.get('k');
+            "#,
+            "__secret_sc_map__",
+            Value::str("secret-map-clone"),
+            Value::str("secret-map-clone"),
+        ),
+        (
+            "regexp_flags_secret_global_then_public_sticky",
+            r#"
+                globalThis.__secretReFlag = '__secret_re_flag__';
+                const o = {
+                    get global() { return globalThis.__secretReFlag; },
+                    get sticky() { return false; },
+                };
+                Object.getOwnPropertyDescriptor(RegExp.prototype, 'flags').get.call(o);
+            "#,
+            "__secret_re_flag__",
+            Value::Bool(true),
+            Value::str("g"),
+        ),
+        (
+            "custom_event_detail_secret",
+            r#"
+                const ev = new CustomEvent('ping', { detail: '__secret_ce_detail__' });
+                ev.detail;
+            "#,
+            "__secret_ce_detail__",
+            Value::str("secret-detail"),
+            Value::str("secret-detail"),
+        ),
+        (
+            "event_type_secret",
+            r#"
+                const ev = new Event('__secret_ev_type__', { bubbles: true });
+                ev.type;
+            "#,
+            "__secret_ev_type__",
+            Value::str("secret-type"),
+            Value::str("secret-type"),
+        ),
+        (
+            "event_init_flag_secret",
+            r#"
+                const ev = new Event('x', { bubbles: '__secret_ev_bubbles__' });
+                ev.bubbles;
+            "#,
+            "__secret_ev_bubbles__",
+            Value::Bool(true),
+            Value::Bool(true),
+        ),
+        (
+            "dom_exception_message_secret",
+            r#"
+                const err = new DOMException('__secret_dom_msg__', 'CustomError');
+                err.message;
+            "#,
+            "__secret_dom_msg__",
+            Value::str("secret-dom"),
+            Value::str("secret-dom"),
+        ),
+        (
+            "abort_controller_abort_secret_reason",
+            r#"
+                const ac = new AbortController();
+                ac.abort('__secret_abort_reason__');
+                ac.signal.reason;
+            "#,
+            "__secret_abort_reason__",
+            Value::str("secret-abort"),
+            Value::str("secret-abort"),
+        ),
+        (
+            "abort_controller_abort_secret_branch_aborted",
+            r#"
+                const ac = new AbortController();
+                if ('__secret_abort_branch__') {
+                    ac.abort();
+                }
+                ac.signal.aborted;
+            "#,
+            "__secret_abort_branch__",
+            Value::Bool(true),
+            Value::Bool(true),
+        ),
+        (
+            "abort_signal_any_dependent_inherits_secret_abort_reason",
+            r#"
+                const ac = new AbortController();
+                const combined = AbortSignal.any([ac.signal]);
+                ac.abort('__secret_any_reason__');
+                combined.reason;
+            "#,
+            "__secret_any_reason__",
+            Value::str("secret-any"),
+            Value::str("secret-any"),
+        ),
+        (
+            "abort_signal_any_already_aborted_secret_reason",
+            r#"
+                const s = AbortSignal.abort('__secret_any_pre__');
+                AbortSignal.any([s]).reason;
+            "#,
+            "__secret_any_pre__",
+            Value::str("secret-pre"),
+            Value::str("secret-pre"),
+        ),
+        (
+            "abort_signal_throw_if_aborted_preserves_secret_reason",
+            r#"
+                const ac = new AbortController();
+                ac.abort('__secret_throw_aborted__');
+                let caught;
+                try {
+                    ac.signal.throwIfAborted();
+                } catch (e) {
+                    caught = e;
+                }
+                caught;
+            "#,
+            "__secret_throw_aborted__",
+            Value::str("secret-thrown"),
+            Value::str("secret-thrown"),
+        ),
+        (
+            "event_target_dispatch_secret_prevent_default_taints_return",
+            r#"
+                globalThis.__secretPrevDef = '__secret_prev_def__';
+                const et = new EventTarget();
+                et.addEventListener('x', (e) => {
+                    if (globalThis.__secretPrevDef) {
+                        e.preventDefault();
+                    }
+                });
+                const ev = new Event('x', { cancelable: true });
+                et.dispatchEvent(ev);
+            "#,
+            "__secret_prev_def__",
+            Value::Bool(true),
+            Value::Bool(false),
+        ),
+        (
+            "event_target_dispatch_delivers_secret_custom_event_to_listener",
+            r#"
+                let leaked;
+                const et = new EventTarget();
+                et.addEventListener('x', (e) => {
+                    leaked = e.detail;
+                });
+                et.dispatchEvent(new CustomEvent('x', { detail: '__secret_et_detail__' }));
+                leaked;
+            "#,
+            "__secret_et_detail__",
+            Value::str("secret-listener"),
+            Value::str("secret-listener"),
+        ),
+        (
+            "array_buffer_constructor_secret_length_byte_length",
+            r#"
+                const ab = new ArrayBuffer('__secret_ab_ctor__', { maxByteLength: 16 });
+                ab.byteLength;
+            "#,
+            "__secret_ab_ctor__",
+            Value::Int(6),
+            Value::Int(6),
+        ),
+        (
+            "array_buffer_resize_secret_length_taints_buffer_and_view",
+            r#"
+                const ab = new ArrayBuffer(2, { maxByteLength: 16 });
+                const view = new Uint8Array(ab);
+                ab.resize('__secret_ab_resize__');
+                view.length;
+            "#,
+            "__secret_ab_resize__",
+            Value::Int(8),
+            Value::Int(8),
+        ),
+        (
+            "array_buffer_resize_secret_branch_taints_byte_length",
+            r#"
+                const ab = new ArrayBuffer(2, { maxByteLength: 16 });
+                if ('__secret_ab_resize_branch__') {
+                    ab.resize(8);
+                }
+                ab.byteLength;
+            "#,
+            "__secret_ab_resize_branch__",
+            Value::Bool(true),
+            Value::Int(8),
+        ),
+        (
+            "shared_array_buffer_grow_secret_length_taints_byte_length",
+            r#"
+                const sab = new SharedArrayBuffer(2, { maxByteLength: 16 });
+                sab.grow('__secret_sab_grow__');
+                sab.byteLength;
+            "#,
+            "__secret_sab_grow__",
+            Value::Int(8),
+            Value::Int(8),
+        ),
+        (
+            "array_buffer_transfer_secret_branch_taints_detached",
+            r#"
+                const ab = new ArrayBuffer(4);
+                if ('__secret_ab_transfer_branch__') {
+                    ab.transfer();
+                }
+                ab.detached;
+            "#,
+            "__secret_ab_transfer_branch__",
+            Value::Bool(true),
+            Value::Bool(true),
+        ),
+        (
+            "atomics_store_valueof_secret_taints_load",
+            r#"
+                globalThis.__secretAtomVal = '__secret_atom_val__';
+                const ia = new Int32Array(new SharedArrayBuffer(4));
+                Atomics.store(ia, 0, { valueOf() { return globalThis.__secretAtomVal; } });
+                Atomics.load(ia, 0);
+            "#,
+            "__secret_atom_val__",
+            Value::Int(42),
+            Value::Int(42),
+        ),
+        (
+            "atomics_store_secret_branch_taints_load",
+            r#"
+                const ia = new Int32Array(new SharedArrayBuffer(4));
+                if ('__secret_atom_branch__') {
+                    Atomics.store(ia, 0, 9);
+                }
+                Atomics.load(ia, 0);
+            "#,
+            "__secret_atom_branch__",
+            Value::Bool(true),
+            Value::Int(9),
+        ),
+        (
+            "atomics_is_lock_free_valueof_secret",
+            r#"
+                globalThis.__secretAtomLock = '__secret_atom_lock__';
+                Atomics.isLockFree({ valueOf() { return globalThis.__secretAtomLock; } });
+            "#,
+            "__secret_atom_lock__",
+            Value::Int(4),
+            Value::Bool(true),
+        ),
+        (
+            "iterator_from_to_array_preserves_secret_element",
+            r#"
+                Iterator.from(['__secret_iter_arr__']).toArray()[0];
+            "#,
+            "__secret_iter_arr__",
+            Value::str("secret-iter"),
+            Value::str("secret-iter"),
+        ),
+        (
+            "iterator_map_preserves_secret_callback_arg_and_result",
+            r#"
+                Iterator.from(['__secret_iter_map__']).map((x) => x).next().value;
+            "#,
+            "__secret_iter_map__",
+            Value::str("secret-map"),
+            Value::str("secret-map"),
+        ),
+        (
+            "iterator_filter_secret_predicate_taints_output_length",
+            r#"
+                globalThis.__secretIterFilt = '__secret_iter_filt__';
+                Iterator.from([1, 2, 3]).filter((x) => x === globalThis.__secretIterFilt).toArray().length;
+            "#,
+            "__secret_iter_filt__",
+            Value::Int(2),
+            Value::Int(1),
+        ),
+        (
+            "iterator_take_secret_limit_taints_output_length",
+            r#"
+                Iterator.from([1, 2, 3]).take('__secret_iter_take__').toArray().length;
+            "#,
+            "__secret_iter_take__",
+            Value::Int(2),
+            Value::Int(2),
+        ),
+        (
+            "iterator_some_secret_predicate_taints_result",
+            r#"
+                globalThis.__secretIterSome = '__secret_iter_some__';
+                Iterator.from([1, 2]).some((x) => x === globalThis.__secretIterSome);
+            "#,
+            "__secret_iter_some__",
+            Value::Int(2),
+            Value::Bool(true),
+        ),
+        (
+            "iterator_reduce_secret_initial_taints_result",
+            r#"
+                Iterator.from([1]).reduce((a, b) => a + b, '__secret_iter_reduce__');
+            "#,
+            "__secret_iter_reduce__",
+            Value::Int(10),
+            Value::Int(11),
+        ),
+        (
+            "regexp_string_iterator_match_all_preserves_secret_subject",
+            r#"
+                const s = '__secret_match_all__';
+                s.matchAll(/a/g).next().value[0];
+            "#,
+            "__secret_match_all__",
+            Value::str("ab"),
+            Value::str("a"),
+        ),
+        (
+            "structured_clone_array_buffer_secret_branch_byte_length",
+            r#"
+                let out;
+                if ('__secret_sc_ab__' === 's') {
+                    out = structuredClone(new ArrayBuffer(8));
+                } else {
+                    out = structuredClone(new ArrayBuffer(8));
+                }
+                out.byteLength;
+            "#,
+            "__secret_sc_ab__",
+            Value::str("s"),
+            Value::Int(8),
+        ),
+        (
+            "structured_clone_typed_array_view_secret_byte_length",
+            r#"
+                const src = new Uint8Array(4);
+                src[0] = '__secret_sc_ta__'.length;
+                structuredClone(src).byteLength;
+            "#,
+            "__secret_sc_ta__",
+            Value::str("abcd"),
+            Value::Int(4),
+        ),
+        (
+            "structured_clone_array_secret_length",
+            r#"
+                const a = [];
+                a.length = '__secret_sc_arrlen__'.length;
+                structuredClone(a).length;
+            "#,
+            "__secret_sc_arrlen__",
+            Value::str("abc"),
+            Value::Int(3),
+        ),
+        (
+            "structured_clone_date_secret_branch_preserves_label",
+            r#"
+                let d;
+                if ('__secret_sc_date__' === 's') {
+                    d = structuredClone(new Date(1000));
+                } else {
+                    d = structuredClone(new Date(1000));
+                }
+                d.getTime();
+            "#,
+            "__secret_sc_date__",
+            Value::str("s"),
+            Value::Float(Float64(1000.0)),
+        ),
+        (
+            "regexp_protocol_match_secret_first_then_null_preserves_label",
+            r#"
+                globalThis.__secretRxMatch = '__secret_rx_match__';
+                let n = 0;
+                const rx = {
+                    flags: 'g',
+                    lastIndex: 0,
+                    exec() {
+                        if (n === 0) {
+                            n += 1;
+                            return [globalThis.__secretRxMatch];
+                        }
+                        return null;
+                    },
+                };
+                RegExp.prototype[Symbol.match].call(rx, 'ab')[0];
+            "#,
+            "__secret_rx_match__",
+            Value::str("hit"),
+            Value::str("hit"),
+        ),
+        (
+            "regexp_protocol_search_secret_exec_survives_last_index_restore",
+            r#"
+                globalThis.__secretRxSearch = '__secret_rx_search__';
+                const rx = {
+                    lastIndex: 5,
+                    exec() {
+                        return globalThis.__secretRxSearch === 'hit' ? { index: 1 } : null;
+                    },
+                };
+                RegExp.prototype[Symbol.search].call(rx, 'ab');
+            "#,
+            "__secret_rx_search__",
+            Value::str("hit"),
+            Value::Int(1),
+        ),
+        (
+            "regexp_protocol_replace_secret_first_callback_then_public",
+            r#"
+                globalThis.__secretRxRepCb = '__secret_rx_rep_cb__';
+                let n = 0;
+                const rx = {
+                    flags: 'g',
+                    lastIndex: 0,
+                    exec() {
+                        if (n === 0) {
+                            n += 1;
+                            return Object.assign(['a'], { index: 0 });
+                        }
+                        if (n === 1) {
+                            n += 1;
+                            return Object.assign(['b'], { index: 1 });
+                        }
+                        return null;
+                    },
+                };
+                let c = 0;
+                RegExp.prototype[Symbol.replace].call(rx, 'ab', () => {
+                    c += 1;
+                    return c === 1 ? globalThis.__secretRxRepCb : 'Z';
+                });
+            "#,
+            "__secret_rx_rep_cb__",
+            Value::str("X"),
+            Value::str("XZ"),
+        ),
+        (
+            "regexp_protocol_replace_named_group_secret_followed_by_public",
+            r#"
+                globalThis.__secretRxNamed = '__secret_rx_named__';
+                let done = false;
+                const rx = {
+                    flags: 'g',
+                    lastIndex: 0,
+                    exec() {
+                        if (done) {
+                            return null;
+                        }
+                        done = true;
+                        return Object.assign(['a'], {
+                            index: 0,
+                            groups: { sec: globalThis.__secretRxNamed, pub: 'P' },
+                        });
+                    },
+                };
+                RegExp.prototype[Symbol.replace].call(rx, 'a', '$<sec>$<pub>');
+            "#,
+            "__secret_rx_named__",
+            Value::str("S"),
+            Value::str("SP"),
+        ),
+        (
+            "regexp_protocol_split_secret_capture_followed_by_null",
+            r#"
+                globalThis.__secretRxSplit = '__secret_rx_split__';
+                let step = 0;
+                const rx = {
+                    flags: 'y',
+                    lastIndex: 0,
+                    constructor: {
+                        [Symbol.species]: function () {
+                            return {
+                                lastIndex: 0,
+                                exec() {
+                                    if (step === 0) {
+                                        step += 1;
+                                        this.lastIndex = 1;
+                                        return ['-', globalThis.__secretRxSplit];
+                                    }
+                                    return null;
+                                },
+                            };
+                        },
+                    },
+                };
+                RegExp.prototype[Symbol.split].call(rx, '-b')[1];
+            "#,
+            "__secret_rx_split__",
+            Value::str("cap"),
+            Value::str("cap"),
+        ),
+        (
+            "string_match_all_created_regexp_secret_to_string",
+            r#"
+                globalThis.__secretMatchAllPat = '__secret_match_all_pat__';
+                const pat = {
+                    toString() {
+                        return globalThis.__secretMatchAllPat;
+                    },
+                };
+                'aba'.matchAll(pat).next().value[0];
+            "#,
+            "__secret_match_all_pat__",
+            Value::str("a"),
+            Value::str("a"),
+        ),
+        (
+            "string_replace_pristine_regexp_secret_callback",
+            r#"
+                globalThis.__secretPristineRepCb = '__secret_pristine_rep_cb__';
+                'ab'.replace(/a/, () => globalThis.__secretPristineRepCb);
+            "#,
+            "__secret_pristine_rep_cb__",
+            Value::str("X"),
+            Value::str("Xb"),
+        ),
+        (
+            "string_replace_pristine_string_secret_to_string_replacement",
+            r#"
+                globalThis.__secretPristineRepObj = '__secret_pristine_rep_obj__';
+                'ab'.replace('a', {
+                    toString() {
+                        return globalThis.__secretPristineRepObj;
+                    },
+                });
+            "#,
+            "__secret_pristine_rep_obj__",
+            Value::str("X"),
+            Value::str("Xb"),
+        ),
+        (
+            "regexp_compile_secret_pattern_preserves_source_label",
+            r#"
+                const r = /a/;
+                r.compile('__secret_rx_compile__');
+                r.source;
+            "#,
+            "__secret_rx_compile__",
+            Value::str("b"),
+            Value::str("b"),
+        ),
+        (
+            "regexp_exec_secret_last_index_preserves_match_label",
+            r#"
+                const r = /a/g;
+                r.lastIndex = '__secret_rx_last_idx__'.length;
+                r.exec('aaa').index;
+            "#,
+            "__secret_rx_last_idx__",
+            Value::str("x"),
+            Value::Int(1),
+        ),
+        (
+            "object_group_by_secret_array_element_preserves_label",
+            r#"
+                Object.groupBy(['__secret_group_by__'], () => 'k').k[0];
+            "#,
+            "__secret_group_by__",
+            Value::str("val"),
+            Value::str("val"),
+        ),
+        (
+            "map_group_by_secret_array_element_preserves_label",
+            r#"
+                Map.groupBy(['__secret_map_group_by__'], () => 'k').get('k')[0];
+            "#,
+            "__secret_map_group_by__",
+            Value::str("val"),
+            Value::str("val"),
+        ),
+        (
+            "intl_segmenter_containing_segment_preserves_secret",
+            r#"
+                new Intl.Segmenter('en', { granularity: 'word' })
+                    .segment('__secret_seg_cont__')
+                    .containing(0).segment;
+            "#,
+            "__secret_seg_cont__",
+            Value::str("hello"),
+            Value::str("hello"),
+        ),
+        (
+            "intl_segmenter_containing_input_preserves_secret",
+            r#"
+                new Intl.Segmenter('en')
+                    .segment('__secret_seg_inp__')
+                    .containing(0).input;
+            "#,
+            "__secret_seg_inp__",
+            Value::str("ab"),
+            Value::str("ab"),
+        ),
+        (
+            "intl_segmenter_iterator_next_preserves_secret",
+            r#"
+                new Intl.Segmenter('en')
+                    .segment('__secret_seg_iter__')[Symbol.iterator]()
+                    .next().value.segment;
+            "#,
+            "__secret_seg_iter__",
+            Value::str("xy"),
+            Value::str("x"),
+        ),
+        (
+            "intl_segmenter_secret_granularity_option_preserves_label",
+            r#"
+                new Intl.Segmenter('en', { granularity: '__secret_seg_gran__' })
+                    .segment('ab')
+                    .containing(0).segment;
+            "#,
+            "__secret_seg_gran__",
+            Value::str("word"),
+            Value::str("ab"),
+        ),
+        (
+            "intl_list_format_secret_element_preserves_label",
+            r#"
+                new Intl.ListFormat('en').format(['__secret_lf_elem__', 'b']);
+            "#,
+            "__secret_lf_elem__",
+            Value::str("a"),
+            Value::str("a and b"),
+        ),
+        (
+            "intl_list_format_to_parts_secret_element_preserves_label",
+            r#"
+                new Intl.ListFormat('en').formatToParts(['__secret_lf_parts__', 'b'])[0].value;
+            "#,
+            "__secret_lf_parts__",
+            Value::str("a"),
+            Value::str("a"),
+        ),
+        (
+            "intl_number_format_secret_currency_option_preserves_label",
+            r#"
+                new Intl.NumberFormat('en-US', {
+                    style: 'currency',
+                    currency: '__secret_nf_cur__',
+                }).format(12);
+            "#,
+            "__secret_nf_cur__",
+            Value::str("USD"),
+            Value::str("$12.00"),
+        ),
+        (
+            "intl_number_format_resolved_options_secret_currency_preserves_label",
+            r#"
+                new Intl.NumberFormat('en-US', {
+                    style: 'currency',
+                    currency: '__secret_nf_res__',
+                }).resolvedOptions().currency;
+            "#,
+            "__secret_nf_res__",
+            Value::str("EUR"),
+            Value::str("EUR"),
+        ),
+        (
+            "intl_date_time_format_to_parts_secret_date_preserves_label",
+            r#"
+                new Intl.DateTimeFormat('en-US', { year: 'numeric' })
+                    .formatToParts('__secret_dtf_parts__'.length * 1000)[0].value;
+            "#,
+            "__secret_dtf_parts__",
+            Value::str("a"),
+            Value::str("1970"),
+        ),
+        (
+            "intl_collator_secret_sensitivity_option_preserves_label",
+            r#"
+                new Intl.Collator('en-US', { sensitivity: '__secret_col_sens__' }).compare('a', 'A');
+            "#,
+            "__secret_col_sens__",
+            Value::str("base"),
+            Value::Int(0),
+        ),
+        (
+            "intl_plural_rules_secret_type_option_preserves_label",
+            r#"
+                new Intl.PluralRules('en-US', { type: '__secret_pr_type__' }).select(1);
+            "#,
+            "__secret_pr_type__",
+            Value::str("ordinal"),
+            Value::str("one"),
+        ),
+        (
+            "intl_relative_time_format_to_parts_secret_value_preserves_label",
+            r#"
+                new Intl.RelativeTimeFormat('en-US')
+                    .formatToParts('__secret_rtf_val__'.length, 'day')[1].value;
+            "#,
+            "__secret_rtf_val__",
+            Value::str("ab"),
+            Value::str("2"),
+        ),
+        (
+            "intl_get_canonical_locales_secret_array_element_preserves_label",
+            r#"
+                Intl.getCanonicalLocales(['__secret_canon_loc__'])[0];
+            "#,
+            "__secret_canon_loc__",
+            Value::str("en-us"),
+            Value::str("en-US"),
+        ),
+        (
+            "text_decoder_secret_encoding_getter_preserves_label",
+            r#"
+                new TextDecoder('__secret_td_enc__').encoding;
+            "#,
+            "__secret_td_enc__",
+            Value::str("utf-8"),
+            Value::str("utf-8"),
+        ),
+        (
+            "text_decoder_secret_fatal_option_preserves_label",
+            r#"
+                new TextDecoder('utf-8', { fatal: '__secret_td_fatal__' === 'yes' }).fatal;
+            "#,
+            "__secret_td_fatal__",
+            Value::str("yes"),
+            Value::Bool(true),
+        ),
+        (
+            "text_decoder_secret_encoding_non_streaming_decode_preserves_label",
+            r#"
+                new TextDecoder('__secret_td_dec__').decode(new Uint8Array([65]));
+            "#,
+            "__secret_td_dec__",
+            Value::str("utf-8"),
+            Value::str("A"),
+        ),
+        (
+            "text_encoder_encode_into_secret_written_preserves_label",
+            r#"
+                new TextEncoder().encodeInto('__secret_te_into__', new Uint8Array(8)).written;
+            "#,
+            "__secret_te_into__",
+            Value::str("hi"),
+            Value::Int(2),
+        ),
+        (
+            "blob_constructor_secret_options_type_preserves_label",
+            r#"
+                new Blob(['x'], { type: '__secret_blob_type__' }).type;
+            "#,
+            "__secret_blob_type__",
+            Value::str("text/plain"),
+            Value::str("text/plain"),
+        ),
+        (
+            "blob_slice_secret_start_value_of_not_clobbered_by_public_end",
+            r#"
+                globalThis.__secretBlobSliceStart = '__secret_blob_slice_start__';
+                new Blob(['abcd']).slice(
+                    { valueOf() { return globalThis.__secretBlobSliceStart.length; } },
+                    { valueOf() { return 4; } },
+                ).size;
+            "#,
+            "__secret_blob_slice_start__",
+            Value::str("x"),
+            Value::Int(3),
+        ),
+        (
+            "set_algebra_union_secret_branch_preserves_size_label",
+            r#"
+                const a = new Set([1]);
+                const b = new Set([2]);
+                let u;
+                if ('__secret_set_alg__' === 's') {
+                    u = a.union(b);
+                } else {
+                    u = a.union(b);
+                }
+                u.size;
+            "#,
+            "__secret_set_alg__",
+            Value::str("s"),
+            Value::Int(2),
+        ),
+        (
+            "new_set_from_public_array_holding_secret_element_preserves_label",
+            r#"
+                const a = [];
+                a[0] = '__secret_set_arr__';
+                const s = new Set(a);
+                [...s][0];
+            "#,
+            "__secret_set_arr__",
+            Value::str("val"),
+            Value::str("val"),
+        ),
+        (
+            "new_weakset_from_public_array_with_secret_length_preserves_label",
+            r#"
+                const k = {};
+                const a = [k];
+                if ('__secret_ws_arr__' === 's') {
+                    a.length = 1;
+                }
+                const ws = new WeakSet(a);
+                ws.has(k);
+            "#,
+            "__secret_ws_arr__",
+            Value::str("s"),
+            Value::Bool(true),
+        ),
+        (
+            "new_map_from_public_array_with_secret_length_preserves_label",
+            r#"
+                const a = [['k', 'v']];
+                if ('__secret_map_len__' === 's') {
+                    a.length = 1;
+                }
+                const m = new Map(a);
+                m.has('k');
+            "#,
+            "__secret_map_len__",
+            Value::str("s"),
+            Value::Bool(true),
+        ),
+        (
+            "subclass_set_seeded_from_secret_array_preserves_label",
+            r#"
+                class MySet extends Set {}
+                const a = [];
+                a[0] = '__secret_sub_set__';
+                const s = new MySet(a);
+                [...s][0];
+            "#,
+            "__secret_sub_set__",
+            Value::str("sub"),
+            Value::str("sub"),
+        ),
+        (
+            "subclass_map_seeded_from_secret_entry_preserves_label",
+            r#"
+                class MyMap extends Map {}
+                const m = new MyMap([['k', '__secret_sub_map__']]);
+                m.get('k');
+            "#,
+            "__secret_sub_map__",
+            Value::str("sub"),
+            Value::str("sub"),
+        ),
+        (
+            "generic_array_join_secret_first_not_clobbered_by_public_to_string",
+            r#"
+                Array.prototype.join.call(
+                    { length: 2, 0: '__secret_gjoin__', 1: { toString() { return 'ok'; } } },
+                    ',',
+                );
+            "#,
+            "__secret_gjoin__",
+            Value::str("sec"),
+            Value::str("sec,ok"),
+        ),
+        (
+            "array_join_object_separator_secret_element_not_clobbered_by_public_to_string",
+            r#"
+                const a = ['__secret_ajoin_sep__', { toString() { return 'ok'; } }];
+                a.join({ toString() { return '-'; } });
+            "#,
+            "__secret_ajoin_sep__",
+            Value::str("sec"),
+            Value::str("sec-ok"),
+        ),
+        (
+            "array_to_locale_string_secret_first_not_clobbered_by_public_second",
+            r#"
+                globalThis.__secretToLoc = '__secret_toloc__';
+                const a = [
+                    { toLocaleString() { return globalThis.__secretToLoc; } },
+                    { toLocaleString() { return 'ok'; } },
+                ];
+                a.toLocaleString();
+            "#,
+            "__secret_toloc__",
+            Value::str("sec"),
+            Value::str("sec,ok"),
+        ),
+        (
+            "generic_array_includes_secret_getter_not_clobbered_by_public_getter",
+            r#"
+                globalThis.__secretGInc = '__secret_ginc__';
+                Array.prototype.includes.call(
+                    {
+                        length: 2,
+                        get 0() { return globalThis.__secretGInc; },
+                        get 1() { return 'pub'; },
+                    },
+                    'pub',
+                );
+            "#,
+            "__secret_ginc__",
+            Value::str("sec"),
+            Value::Bool(true),
+        ),
+        (
+            "generic_array_index_of_secret_length_not_clobbered_by_public_from_index",
+            r#"
+                globalThis.__secretGIdx = '__secret_gidx__';
+                Array.prototype.indexOf.call(
+                    {
+                        get length() { return globalThis.__secretGIdx.length; },
+                        0: 'a',
+                        1: 'b',
+                    },
+                    'b',
+                    { valueOf() { return 0; } },
+                );
+            "#,
+            "__secret_gidx__",
+            Value::str("ab"),
+            Value::Int(1),
+        ),
+        (
+            "generic_array_reduce_secret_element_propagates_to_callback",
+            r#"
+                globalThis.__secretGRed = '__secret_gred__';
+                let seen = '';
+                Array.prototype.reduce.call(
+                    {
+                        length: 2,
+                        get 0() { return globalThis.__secretGRed; },
+                        1: 'pub',
+                    },
+                    (acc, x) => {
+                        seen = acc + ':' + x;
+                        return 'done';
+                    },
+                );
+                seen;
+            "#,
+            "__secret_gred__",
+            Value::str("sec"),
+            Value::str("sec:pub"),
+        ),
+        (
+            "generic_array_map_secret_getter_propagates_to_callback",
+            r#"
+                globalThis.__secretGMap = '__secret_gmap__';
+                let captured = '';
+                Array.prototype.map.call(
+                    {
+                        length: 1,
+                        get 0() { return globalThis.__secretGMap; },
+                    },
+                    (x) => {
+                        captured = x;
+                        return 'ok';
+                    },
+                );
+                captured;
+            "#,
+            "__secret_gmap__",
+            Value::str("sec"),
+            Value::str("sec"),
+        ),
+        (
+            "buffer_mutated_with_secret_byte_string_concat_preserves_label",
+            r#"
+                const b = Buffer.from('ab');
+                b[0] = '__secret_buf_cat__'.charCodeAt(0);
+                '' + b;
+            "#,
+            "__secret_buf_cat__",
+            Value::str("Z"),
+            Value::str("Zb"),
+        ),
+        (
+            "uint8array_mutated_with_secret_byte_array_join_preserves_label",
+            r#"
+                const u = new Uint8Array([1, 2]);
+                u[0] = '__secret_u8_join__'.charCodeAt(0);
+                [u].join(',');
+            "#,
+            "__secret_u8_join__",
+            Value::str("A"),
+            Value::str("65,2"),
+        ),
+        (
+            "error_mutated_message_string_concat_preserves_label",
+            r#"
+                const e = new Error('pub');
+                e.message = '__secret_err_cat__';
+                '' + e;
+            "#,
+            "__secret_err_cat__",
+            Value::str("sec"),
+            Value::str("Error: sec"),
+        ),
+        (
+            "error_constructor_secret_cause_property_preserves_label",
+            r#"
+                const opts = { cause: '__secret_err_cause__' };
+                const e = new Error('pub', opts);
+                e.cause;
+            "#,
+            "__secret_err_cause__",
+            Value::str("sec"),
+            Value::str("sec"),
+        ),
+        (
+            "error_subclass_secret_message_preserves_message_label",
+            r#"
+                let leaked;
+                class MyError extends Error {
+                    constructor(m) {
+                        super(m);
+                        leaked = this;
+                    }
+                }
+                new MyError('__secret_sub_err__');
+                leaked.message;
+            "#,
+            "__secret_sub_err__",
+            Value::str("sec"),
+            Value::str("sec"),
+        ),
+        (
+            "aggregate_error_secret_message_coercion_not_clobbered_by_public_errors",
+            r#"
+                globalThis.__secretAggMsg = '__secret_agg_msg__';
+                const e = new AggregateError(
+                    [1],
+                    { toString() { return globalThis.__secretAggMsg; } },
+                );
+                e.message;
+            "#,
+            "__secret_agg_msg__",
+            Value::str("sec"),
+            Value::str("sec"),
+        ),
+        (
+            "object_prototype_to_string_secret_to_string_tag_preserves_label",
+            r#"
+                const o = { [Symbol.toStringTag]: '__secret_tag__' };
+                Object.prototype.toString.call(o);
+            "#,
+            "__secret_tag__",
+            Value::str("SecretTag"),
+            Value::str("[object SecretTag]"),
+        ),
+        (
+            "string_concat_secret_to_string_tag_preserves_label",
+            r#"
+                const o = { [Symbol.toStringTag]: '__secret_tag_cat__' };
+                '' + o;
+            "#,
+            "__secret_tag_cat__",
+            Value::str("SecretTag"),
+            Value::str("[object SecretTag]"),
+        ),
+        (
+            "array_constructor_per_element_secret_preserves_label",
+            r#"
+                const a = Array('__secret_arr_ctor__', 'pub');
+                a[0];
+            "#,
+            "__secret_arr_ctor__",
+            Value::str("sec"),
+            Value::str("sec"),
+        ),
+        (
+            "error_constructor_defined_secret_cause_preserves_cause_label",
+            r#"
+                const secretCauseRead = '__secret_prec_cause_read__';
+                const opts = Object.defineProperty({}, 'cause', {
+                    get value() { return secretCauseRead; },
+                    enumerable: true,
+                });
+                const e = new Error('pub', opts);
+                e.cause;
+            "#,
+            "__secret_prec_cause_read__",
+            Value::str("secret"),
+            Value::str("secret"),
+        ),
+        (
+            "plain_object_defined_secret_prop_preserves_prop_label",
+            r#"
+                const secretObjProp = '__secret_prec_obj_cat_read__';
+                const o = Object.defineProperty({}, 'secret', {
+                    get value() { return secretObjProp; },
+                    enumerable: true,
+                });
+                o.secret;
+            "#,
+            "__secret_prec_obj_cat_read__",
+            Value::str("secret"),
+            Value::str("secret"),
+        ),
+        (
+            "object_get_own_property_descriptors_secret_string_preserves_value_label",
+            r#"
+                Object.getOwnPropertyDescriptors('__secret_gopds__')[0].value;
+            "#,
+            "__secret_gopds__",
+            Value::str("S"),
+            Value::str("S"),
+        ),
+        (
+            "array_of_custom_constructor_secret_element_preserves_label",
+            r#"
+                let leaked;
+                class MyArr extends Array {
+                    constructor(n) {
+                        super(n);
+                        leaked = this;
+                    }
+                }
+                MyArr.of('__secret_arr_of__', 'pub');
+                leaked[0];
+            "#,
+            "__secret_arr_of__",
+            Value::str("sec"),
+            Value::str("sec"),
+        ),
+        (
+            "array_from_custom_constructor_secret_branch_preserves_length_label",
+            r#"
+                let leaked;
+                class MyArr extends Array {
+                    constructor(n) {
+                        super(n);
+                        leaked = this;
+                    }
+                }
+                if ('__secret_arr_from_ctor__' === 's') {
+                    MyArr.from([]);
+                }
+                leaked.length;
+            "#,
+            "__secret_arr_from_ctor__",
+            Value::str("s"),
+            Value::Int(0),
+        ),
     ] {
         for label in [Label::Public, Label::Secret] {
             assert_eq!(
@@ -1635,6 +3042,110 @@ fn blob_and_collection_prototype_getters_preserve_secret_ifc_labels() {
             Value::str("secret"),
             Value::str("pub"),
         ),
+        (
+            "object_create_public_sibling_stays_public",
+            r#"
+                const o = Object.create(null, {
+                    a: { value: '__secret_prec_create__', enumerable: true },
+                    b: { value: 'pub', enumerable: true },
+                });
+                o.b;
+            "#,
+            "__secret_prec_create__",
+            Value::str("secret"),
+            Value::str("pub"),
+        ),
+        (
+            "object_create_public_first_trailing_secret_stays_public",
+            r#"
+                const o = Object.create(null, {
+                    b: { value: 'pub', enumerable: true },
+                    a: { value: '__secret_prec_create_trail__', enumerable: true },
+                });
+                o.b;
+            "#,
+            "__secret_prec_create_trail__",
+            Value::str("secret"),
+            Value::str("pub"),
+        ),
+        (
+            "object_define_property_public_sibling_after_secret_stays_public",
+            r#"
+                const o = { sec: '__secret_prec_defprop__' };
+                Object.defineProperty(o, 'pub', { value: 'pub', enumerable: true });
+                o.pub;
+            "#,
+            "__secret_prec_defprop__",
+            Value::str("secret"),
+            Value::str("pub"),
+        ),
+        (
+            "object_define_property_return_value_public_sibling_stays_public",
+            r#"
+                const r = Object.defineProperty(
+                    { pub: 'pub' },
+                    'sec',
+                    { value: '__secret_prec_defprop_ret__', enumerable: true },
+                );
+                r.pub;
+            "#,
+            "__secret_prec_defprop_ret__",
+            Value::str("secret"),
+            Value::str("pub"),
+        ),
+        (
+            "iterator_to_array_custom_public_sibling_stays_public",
+            r#"
+                globalThis.__secretIterPrec = '__secret_iter_prec__';
+                let i = 0;
+                const it = {
+                    next() {
+                        if (i === 0) {
+                            i += 1;
+                            return { value: globalThis.__secretIterPrec, done: false };
+                        }
+                        if (i === 1) {
+                            i += 1;
+                            return { value: 'pub', done: false };
+                        }
+                        return { value: undefined, done: true };
+                    },
+                };
+                Iterator.from(it).toArray()[1];
+            "#,
+            "__secret_iter_prec__",
+            Value::str("secret"),
+            Value::str("pub"),
+        ),
+        (
+            "error_constructor_secret_cause_keeps_public_message_public",
+            r#"
+                const secretCause = '__secret_prec_cause__';
+                const opts = Object.defineProperty({}, 'cause', {
+                    get value() { return secretCause; },
+                    enumerable: true,
+                });
+                const e = new Error('pub', opts);
+                e.message;
+            "#,
+            "__secret_prec_cause__",
+            Value::str("secret"),
+            Value::str("pub"),
+        ),
+        (
+            "plain_object_with_secret_prop_string_concat_stays_public",
+            r#"
+                const secretObjCat = '__secret_prec_obj_cat__';
+                const o = Object.defineProperty({}, 'secret', {
+                    get value() { return secretObjCat; },
+                    enumerable: true,
+                });
+                '' + o;
+            "#,
+            "__secret_prec_obj_cat__",
+            Value::str("secret"),
+            Value::str("[object Object]"),
+        ),
     ] {
         assert_eq!(
             run_seeded(name, source, marker, seed, Label::Secret),
@@ -1642,4 +3153,616 @@ fn blob_and_collection_prototype_getters_preserve_secret_ifc_labels() {
             "{name}: independent Public sibling was over-tainted by Secret peer"
         );
     }
+}
+
+#[test]
+fn array_from_async_and_promise_combinators_preserve_secret_ifc_labels() {
+    use frankenengine_engine::baseline_interpreter::{
+        InterpreterConfig, InterpreterCore, InterpreterError, Value,
+    };
+    use frankenengine_engine::capability::RuntimeCapability;
+    use frankenengine_engine::ifc_artifacts::Label;
+    use frankenengine_engine::ir_contract::{Ir0Module, Ir3Instruction};
+    use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+    use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
+
+    let run_async_seeded =
+        |name: &str, source: &str, marker: &str, seed_value: Value, label: Label| {
+            let tree = CanonicalEs2020Parser
+                .parse_with_options(
+                    ParserSource {
+                        label: format!("{name}.js"),
+                        text: source.into(),
+                    },
+                    ParseGoal::Script,
+                    &ParserOptions::default(),
+                )
+                .unwrap_or_else(|err| panic!("{name} parses: {err}"));
+            let mut module = lower_ir0_to_ir3(
+                &Ir0Module::from_syntax_tree(tree, format!("{name}.js")),
+                &LoweringContext::new(name, "bd-9vouw.226", "builtin-only"),
+            )
+            .unwrap_or_else(|err| panic!("{name} lowers: {err}"))
+            .ir3;
+            let mut patched = 0;
+            for instruction in &mut module.instructions {
+                if let Ir3Instruction::LoadStr { dst, pool_index } = *instruction
+                    && module.constant_pool[pool_index as usize].as_str() == Some(marker)
+                {
+                    *instruction = Ir3Instruction::Move { dst, src: 255 };
+                    patched += 1;
+                }
+            }
+            assert_eq!(patched, 1, "{name}: seed marker must match once");
+            let mut config = InterpreterConfig::quickjs_defaults();
+            config.granted_capabilities = [
+                RuntimeCapability::VmDispatch,
+                RuntimeCapability::HeapAllocate,
+                RuntimeCapability::Builtin,
+                RuntimeCapability::Console,
+            ]
+            .into_iter()
+            .collect();
+            let mut core = InterpreterCore::new(config, name);
+            core.seed_register(255, seed_value).unwrap();
+            core.set_register_label(255, label).unwrap();
+            let outcome = core.execute(&module);
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes(),
+                "{name} memory accounting drift"
+            );
+            let lines: Vec<String> = match &outcome {
+                Ok(result) => result
+                    .console_output
+                    .iter()
+                    .map(|entry| entry.message.clone())
+                    .collect(),
+                Err(_) => core
+                    .console_output()
+                    .iter()
+                    .map(|entry| entry.message.clone())
+                    .collect(),
+            };
+            (outcome, lines)
+        };
+
+    for (name, source, marker, seed, expected_line) in [
+        (
+            "array_from_async_sync_array_secret_element",
+            r#"
+                Array.fromAsync(['__secret_fa_arr__']).then((a) => console.log(a[0]));
+            "#,
+            "__secret_fa_arr__",
+            Value::str("sec"),
+            "sec",
+        ),
+        (
+            "array_from_async_sync_array_secret_mapper",
+            r#"
+                Array.fromAsync(['__secret_fa_map__'], (x) => x + '!').then((a) => console.log(a[0]));
+            "#,
+            "__secret_fa_map__",
+            Value::str("sec"),
+            "sec!",
+        ),
+        (
+            "array_from_async_array_like_secret_data_property",
+            r#"
+                Array.fromAsync({ length: 1, 0: '__secret_fa_al__' }).then((a) => console.log(a[0]));
+            "#,
+            "__secret_fa_al__",
+            Value::str("sec"),
+            "sec",
+        ),
+        (
+            "array_from_async_array_like_secret_getter",
+            r#"
+                globalThis.__secretFaAlGet = '__secret_fa_al_get__';
+                Array.fromAsync({
+                    length: 1,
+                    get 0() { return globalThis.__secretFaAlGet; },
+                }).then((a) => console.log(a[0]));
+            "#,
+            "__secret_fa_al_get__",
+            Value::str("sec"),
+            "sec",
+        ),
+        (
+            "array_from_async_array_like_secret_mapper",
+            r#"
+                Array.fromAsync(
+                    { length: 1, 0: '__secret_fa_al_map__' },
+                    (x) => x + '!',
+                ).then((a) => console.log(a[0]));
+            "#,
+            "__secret_fa_al_map__",
+            Value::str("sec"),
+            "sec!",
+        ),
+        (
+            "array_from_async_async_iterator_secret_value",
+            r#"
+                globalThis.__secretFaAsyncVal = '__secret_fa_async_val__';
+                const src = {
+                    [Symbol.asyncIterator]() {
+                        let i = 0;
+                        return {
+                            next() {
+                                if (i === 0) {
+                                    i += 1;
+                                    return Promise.resolve({
+                                        value: globalThis.__secretFaAsyncVal,
+                                        done: false,
+                                    });
+                                }
+                                return Promise.resolve({ value: undefined, done: true });
+                            },
+                        };
+                    },
+                };
+                Array.fromAsync(src).then((a) => console.log(a[0]));
+            "#,
+            "__secret_fa_async_val__",
+            Value::str("sec"),
+            "sec",
+        ),
+        (
+            "array_from_async_async_iterator_secret_done_taints_length",
+            r#"
+                globalThis.__secretFaAsyncDone = '__secret_fa_async_done__';
+                const src = {
+                    [Symbol.asyncIterator]() {
+                        let i = 0;
+                        return {
+                            next() {
+                                if (i === 0) {
+                                    i += 1;
+                                    return Promise.resolve({
+                                        value: 'pub',
+                                        done: globalThis.__secretFaAsyncDone === 'stop',
+                                    });
+                                }
+                                return Promise.resolve({ value: undefined, done: true });
+                            },
+                        };
+                    },
+                };
+                Array.fromAsync(src).then((a) => console.log(String(a.length)));
+            "#,
+            "__secret_fa_async_done__",
+            Value::str("go"),
+            "1",
+        ),
+        (
+            "array_from_async_array_like_secret_length_getter_taints_length",
+            r#"
+                const secretFaLen = '__secret_fa_al_len__';
+                Array.fromAsync({
+                    get length() { return secretFaLen === 'two' ? 2 : 1; },
+                    0: 'pub0',
+                    1: 'pub1',
+                }).then((a) => console.log(String(a.length)));
+            "#,
+            "__secret_fa_al_len__",
+            Value::str("two"),
+            "2",
+        ),
+        (
+            "array_from_async_set_source_secret_element",
+            r#"
+                Array.fromAsync(new Set(['__secret_fa_set__'])).then((a) => console.log(a[0]));
+            "#,
+            "__secret_fa_set__",
+            Value::str("sec"),
+            "sec",
+        ),
+        (
+            "promise_all_settled_secret_value_egress_denied",
+            r#"
+                Promise.allSettled([Promise.resolve('__secret_pas__')])
+                    .then((r) => console.log(r[0].value));
+            "#,
+            "__secret_pas__",
+            Value::str("sec"),
+            "sec",
+        ),
+        (
+            "promise_all_secret_value_egress_denied",
+            r#"
+                Promise.all([Promise.resolve('__secret_pall__')])
+                    .then((r) => console.log(r[0]));
+            "#,
+            "__secret_pall__",
+            Value::str("sec"),
+            "sec",
+        ),
+        (
+            "async_generator_yield_star_secret_done_getter_not_clobbered_by_value_getter",
+            r#"
+                globalThis.__secretAgDone = '__secret_ag_done__';
+                const inner = {
+                    [Symbol.asyncIterator]() {
+                        let i = 0;
+                        return {
+                            next() {
+                                i += 1;
+                                return Promise.resolve({
+                                    get done() { return i > 1 || globalThis.__secretAgDone === 'stop'; },
+                                    get value() { return 'pub'; },
+                                });
+                            },
+                        };
+                    },
+                };
+                async function* outer() {
+                    return yield* inner;
+                }
+                outer().next().then((r) => console.log(r.value));
+            "#,
+            "__secret_ag_done__",
+            Value::str("go"),
+            "pub",
+        ),
+    ] {
+        let (pub_outcome, pub_lines) =
+            run_async_seeded(name, source, marker, seed.clone(), Label::Public);
+        pub_outcome.unwrap_or_else(|err| panic!("{name} public failed: {err}"));
+        assert_eq!(
+            pub_lines,
+            vec![expected_line.to_string()],
+            "{name}: public output mismatch"
+        );
+
+        let (sec_outcome, sec_lines) = run_async_seeded(name, source, marker, seed, Label::Secret);
+        assert!(
+            matches!(
+                sec_outcome,
+                Err(InterpreterError::CapabilityDenied { ref capability })
+                    if capability == "console:log:confidentiality"
+            ),
+            "{name}: expected Secret console egress denial, got {sec_outcome:?}"
+        );
+        assert!(
+            sec_lines.is_empty(),
+            "{name}: secret output leaked to console: {sec_lines:?}"
+        );
+    }
+
+    // Precision: Array.fromAsync over an array-like with a Secret index 0
+    // getter and independent Public index 1 getter must keep index 1 Public
+    // (capturing a local lexical binding in the getter avoids tainting either
+    // `globalThis` or the array-like's `object_mutation_labels`).
+    let (prec_outcome, prec_lines) = run_async_seeded(
+        "array_from_async_array_like_public_sibling_stays_public",
+        r#"
+            const secretFaPrec = '__secret_fa_prec__';
+            Array.fromAsync({
+                length: 2,
+                get 0() { return secretFaPrec; },
+                get 1() { return 'pub'; },
+            }).then((a) => console.log(a[1]));
+        "#,
+        "__secret_fa_prec__",
+        Value::str("secret"),
+        Label::Secret,
+    );
+    prec_outcome.expect("public sibling in Array.fromAsync must remain printable");
+    assert_eq!(prec_lines, vec!["pub".to_string()]);
+
+    // Paired non-vacuity check: index 0 of the exact same Array.fromAsync
+    // result MUST still be denied at console.log.
+    let (prec_sec_outcome, prec_sec_lines) = run_async_seeded(
+        "array_from_async_array_like_secret_sibling_still_denied",
+        r#"
+            const secretFaPrec2 = '__secret_fa_prec_2__';
+            Array.fromAsync({
+                length: 2,
+                get 0() { return secretFaPrec2; },
+                get 1() { return 'pub'; },
+            }).then((a) => console.log(a[0]));
+        "#,
+        "__secret_fa_prec_2__",
+        Value::str("secret"),
+        Label::Secret,
+    );
+    assert!(
+        matches!(
+            prec_sec_outcome,
+            Err(InterpreterError::CapabilityDenied { ref capability })
+                if capability == "console:log:confidentiality"
+        ),
+        "secret index 0 in Array.fromAsync must be denied, got {prec_sec_outcome:?}"
+    );
+    assert!(prec_sec_lines.is_empty());
+}
+
+#[test]
+fn console_sink_and_util_inspect_format_observe_property_labels_and_hooks() {
+    use frankenengine_engine::baseline_interpreter::{
+        InterpreterConfig, InterpreterCore, InterpreterError, Value,
+    };
+    use frankenengine_engine::capability::RuntimeCapability;
+    use frankenengine_engine::ifc_artifacts::Label;
+    use frankenengine_engine::ir_contract::{Ir0Module, Ir3Instruction};
+    use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+    use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
+
+    let run_console_seeded = |name: &str,
+                              source: &str,
+                              marker: &str,
+                              seed: Value,
+                              label: Label|
+     -> (Result<Vec<String>, InterpreterError>, Vec<String>) {
+        let tree = CanonicalEs2020Parser
+            .parse_with_options(
+                ParserSource {
+                    label: format!("{name}.js"),
+                    text: source.into(),
+                },
+                ParseGoal::Script,
+                &ParserOptions::default(),
+            )
+            .unwrap_or_else(|err| panic!("{name} parses: {err}"));
+        let mut module = lower_ir0_to_ir3(
+            &Ir0Module::from_syntax_tree(tree, format!("{name}.js")),
+            &LoweringContext::new(name, "bd-9vouw.226", "builtin-only"),
+        )
+        .unwrap_or_else(|err| panic!("{name} lowers: {err}"))
+        .ir3;
+        let mut patched = 0;
+        for instruction in &mut module.instructions {
+            if let Ir3Instruction::LoadStr { dst, pool_index } = *instruction
+                && module.constant_pool[pool_index as usize].as_str() == Some(marker)
+            {
+                *instruction = Ir3Instruction::Move { dst, src: 255 };
+                patched += 1;
+            }
+        }
+        assert_eq!(patched, 1, "{name}: seed marker must match once");
+
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.instruction_budget = 2_000_000;
+        config.granted_capabilities = [
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+            RuntimeCapability::Builtin,
+            RuntimeCapability::Console,
+            RuntimeCapability::Timer,
+        ]
+        .into_iter()
+        .collect();
+        let mut core = InterpreterCore::new(config, format!("wave4-sink-ifc-{name}"));
+        core.seed_register(255, seed).expect("seed register");
+        core.set_register_label(255, label).expect("seed label");
+        let outcome = core.execute(&module).map(|res| {
+            res.console_output
+                .into_iter()
+                .map(|entry| entry.message)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes(),
+            "{name} memory accounting drift"
+        );
+        let emitted = core
+            .console_output()
+            .iter()
+            .map(|entry| entry.message.clone())
+            .collect();
+        (outcome, emitted)
+    };
+
+    for (name, source, marker, seed) in [
+        (
+            "console_log_array_literal_with_secret_element",
+            "const arr = [1, '__w4_arr__']; console.log(arr);",
+            "__w4_arr__",
+            Value::str("classified"),
+        ),
+        (
+            "console_log_define_property_secret_value",
+            "const o = Object.defineProperty({ pub: 1 }, 'sec', { value: '__w4_defp__', enumerable: true }); console.log(o);",
+            "__w4_defp__",
+            Value::str("classified"),
+        ),
+        (
+            "console_log_error_with_secret_cause",
+            "const e = new Error('pub', { cause: '__w4_cause__' }); console.log(e);",
+            "__w4_cause__",
+            Value::str("classified"),
+        ),
+        (
+            "console_log_structured_clone_with_secret_sibling",
+            "const c = structuredClone({ pub: 1, sec: '__w4_clone__' }); console.log(c);",
+            "__w4_clone__",
+            Value::str("classified"),
+        ),
+        (
+            "console_log_array_of_with_secret_element",
+            "console.log(Array.of(1, '__w4_aof__'));",
+            "__w4_aof__",
+            Value::str("classified"),
+        ),
+        (
+            "console_log_set_with_secret_primitive",
+            "console.log(new Set(['pub', '__w4_set__']));",
+            "__w4_set__",
+            Value::str("classified"),
+        ),
+        (
+            "console_log_map_with_secret_primitive",
+            "console.log(new Map([['k', '__w4_map__']]));",
+            "__w4_map__",
+            Value::str("classified"),
+        ),
+        (
+            "console_log_symbol_keyed_secret_primitive",
+            "const s = Symbol('k'); const o = {}; Object.defineProperty(o, s, { value: '__w4_sym__', enumerable: true }); console.log(o);",
+            "__w4_sym__",
+            Value::str("classified"),
+        ),
+        (
+            "console_log_url_with_secret_href",
+            "const u = new URL('https://example.com/?k=' + '__w4_url__'); console.log(u);",
+            "__w4_url__",
+            Value::str("classified"),
+        ),
+        (
+            "console_log_function_with_secret_own_property",
+            "function fn() {} fn.sec = '__w4_fn__'; console.log(fn);",
+            "__w4_fn__",
+            Value::str("classified"),
+        ),
+        (
+            "util_format_secret_primitive_egress_denied",
+            "const util = require('util'); console.log(util.format('%s', '__w4_ufmt__'));",
+            "__w4_ufmt__",
+            Value::str("classified"),
+        ),
+        (
+            "util_inspect_array_literal_secret_element_egress_denied",
+            "const util = require('util'); console.log(util.inspect([1, '__w4_uinspect_arr__']));",
+            "__w4_uinspect_arr__",
+            Value::str("classified"),
+        ),
+        (
+            "util_inspect_define_property_secret_egress_denied",
+            "const util = require('util'); const o = Object.defineProperty({ pub: 1 }, 'sec', { value: '__w4_uinspect_dp__', enumerable: true }); console.log(util.inspect(o));",
+            "__w4_uinspect_dp__",
+            Value::str("classified"),
+        ),
+        (
+            "util_inspect_colors_open_code_not_clobbered_by_close",
+            r#"
+                const util = require('util');
+                const openCode = '__w4_ucolor__' === 'classified' ? 31 : 33;
+                const pair = [33, 39];
+                Object.defineProperty(pair, '0', { value: openCode, enumerable: true });
+                util.inspect.colors.yellow = pair;
+                console.log(util.inspect(1, { colors: true }));
+            "#,
+            "__w4_ucolor__",
+            Value::str("classified"),
+        ),
+        (
+            "util_inspect_sorted_comparator_valueof_secret_egress_denied",
+            r#"
+                const util = require('util');
+                const dir = '__w4_usort__' === 'classified' ? 1 : -1;
+                console.log(util.inspect({ b: 1, a: 2 }, {
+                    sorted() { return { valueOf() { return dir; } }; }
+                }));
+            "#,
+            "__w4_usort__",
+            Value::str("classified"),
+        ),
+        (
+            "util_inspect_function_show_hidden_prototype_secret_denied",
+            r#"
+                const util = require('util');
+                function fn() {}
+                fn.prototype.sec = '__w4_ufn_proto__';
+                console.log(util.inspect(fn, { showHidden: true }));
+            "#,
+            "__w4_ufn_proto__",
+            Value::str("classified"),
+        ),
+    ] {
+        let (pub_outcome, _) =
+            run_console_seeded(name, source, marker, seed.clone(), Label::Public);
+        let pub_lines = pub_outcome.unwrap_or_else(|err| panic!("{name} public failed: {err}"));
+        assert_eq!(pub_lines.len(), 1, "{name}: expected 1 public console line");
+
+        let (sec_outcome, sec_emitted) =
+            run_console_seeded(name, source, marker, seed, Label::Secret);
+        assert!(
+            matches!(
+                sec_outcome,
+                Err(InterpreterError::CapabilityDenied { ref capability })
+                    if capability == "console:log:confidentiality"
+            ),
+            "{name}: expected Secret console egress denial, got {sec_outcome:?}"
+        );
+        assert!(
+            sec_emitted.is_empty(),
+            "{name}: secret output leaked to console: {sec_emitted:?}"
+        );
+    }
+
+    // Precision checks:
+    // 1. Default console.log(fn) hides `fn.prototype`, so a Secret on
+    // `fn.prototype` must not over-taint `console.log(fn)`.
+    let (fn_proto_outcome, _) = run_console_seeded(
+        "console_log_function_prototype_secret_not_overtainted",
+        "function fn() {} fn.pub = 1; fn.prototype.sec = '__w4_prec_proto__'; console.log(fn);",
+        "__w4_prec_proto__",
+        Value::str("classified"),
+        Label::Secret,
+    );
+    fn_proto_outcome.expect("fn.prototype Secret must not over-taint default console.log(fn)");
+
+    // 2. JSON.stringify omits Symbol-keyed properties, so a Secret Symbol
+    // data property (installed via a descriptor value getter capturing a local
+    // lexical binding so neither `globalThis` nor the descriptor literal
+    // taints `object_mutation_labels`) must not over-taint JSON.stringify of
+    // an otherwise Public object, while console.log(o) on that exact same
+    // object MUST still be denied.
+    let (json_sym_outcome, _) = run_console_seeded(
+        "json_stringify_symbol_secret_not_overtainted",
+        r#"
+            const secSymVal = '__w4_prec_sym__';
+            const s = Symbol('k');
+            const o = { pub: 1 };
+            Object.defineProperty(o, s, {
+                get value() { return secSymVal; },
+                enumerable: true,
+            });
+            console.log(JSON.stringify(o));
+        "#,
+        "__w4_prec_sym__",
+        Value::str("classified"),
+        Label::Secret,
+    );
+    let json_sym_lines =
+        json_sym_outcome.expect("omitted Symbol property must not over-taint JSON.stringify");
+    assert_eq!(json_sym_lines, vec!["{\"pub\":1}".to_string()]);
+
+    let (json_sym_inspect_outcome, json_sym_inspect_emitted) = run_console_seeded(
+        "json_stringify_symbol_secret_still_denied_by_console_log",
+        r#"
+            const secSymVal2 = '__w4_prec_sym_2__';
+            const s = Symbol('k');
+            const o = { pub: 1 };
+            Object.defineProperty(o, s, {
+                get value() { return secSymVal2; },
+                enumerable: true,
+            });
+            console.log(o);
+        "#,
+        "__w4_prec_sym_2__",
+        Value::str("classified"),
+        Label::Secret,
+    );
+    assert!(
+        matches!(
+            json_sym_inspect_outcome,
+            Err(InterpreterError::CapabilityDenied { ref capability })
+                if capability == "console:log:confidentiality"
+        ),
+        "console.log(o) must still deny the Secret Symbol property on the exact same object, got {json_sym_inspect_outcome:?}"
+    );
+    assert!(json_sym_inspect_emitted.is_empty());
+
+    // 3. Public util.format stays Public.
+    let (ufmt_pub_outcome, _) = run_console_seeded(
+        "util_format_public_stays_public",
+        "const util = require('util'); const unused = '__w4_prec_ufmt__'; console.log(util.format('%s', 'hello'));",
+        "__w4_prec_ufmt__",
+        Value::str("classified"),
+        Label::Secret,
+    );
+    let ufmt_pub_lines = ufmt_pub_outcome.expect("public util.format must remain printable");
+    assert_eq!(ufmt_pub_lines, vec!["hello".to_string()]);
 }

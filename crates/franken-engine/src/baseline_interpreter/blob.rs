@@ -72,7 +72,10 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         let parts = self.arg_or_undefined(args, 0)?;
         let mut bytes = Vec::new();
-        let mut observed_label = Label::Public;
+        let mut observed_label = self
+            .active_execution_context_label()
+            .cloned()
+            .unwrap_or(Label::Public);
         match parts {
             Value::Undefined => {}
             parts if parts.is_object_like() => {
@@ -89,10 +92,33 @@ impl InterpreterCore {
             Value::Undefined | Value::Null => String::new(),
             options if options.is_object_like() => {
                 let key = RuntimePropertyKey::String(JsString::from("type"));
+                if let Value::Object(options_id) = options {
+                    if let Some(mutation_label) = self.object_mutation_labels.get(&options_id) {
+                        observed_label = observed_label.join(mutation_label);
+                    }
+                    observed_label =
+                        observed_label.join(&self.runtime_property_label(options_id, &key));
+                }
+                if let Some(prior) = self.take_pending_hostcall_result_label() {
+                    observed_label = observed_label.join(&prior);
+                }
                 match self.get_v(module, &options, &key) {
-                    Ok(Value::Undefined) => String::new(),
-                    Ok(value) => normalized_blob_type(&self.value_to_string(&value)),
+                    Ok(Value::Undefined) => {
+                        if let Some(getter_label) = self.take_pending_hostcall_result_label() {
+                            observed_label = observed_label.join(&getter_label);
+                        }
+                        String::new()
+                    }
+                    Ok(value) => {
+                        if let Some(getter_label) = self.take_pending_hostcall_result_label() {
+                            observed_label = observed_label.join(&getter_label);
+                        }
+                        normalized_blob_type(&self.value_to_string(&value))
+                    }
                     Err(error) => {
+                        if let Some(getter_label) = self.take_pending_hostcall_result_label() {
+                            observed_label = observed_label.join(&getter_label);
+                        }
                         if observed_label != Label::Public {
                             self.join_into_pending_hostcall_result_label(Some(observed_label))?;
                         }
@@ -366,6 +392,9 @@ impl InterpreterCore {
         let receiver = receiver.unwrap_or(Value::Undefined);
         let len = self.require_blob_data(&receiver, method)?.bytes.len();
         let mut label = self.join_arg_range_label(args)?;
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            label = label.join(exec_ctx);
+        }
         if let Some(register) = receiver_register {
             label = label.join(self.get_register_label(register)?);
         }
@@ -376,14 +405,23 @@ impl InterpreterCore {
         }
         match method {
             "slice" => {
+                if let Some(prior) = self.take_pending_hostcall_result_label() {
+                    label = label.join(&prior);
+                }
                 let start = match self.builtin_number_arg(module, args, 0)? {
                     Some(value) => Self::clamp_relative_index(Self::value_as_integer(&value), len),
                     None => 0,
                 };
+                if let Some(coercion_label) = self.take_pending_hostcall_result_label() {
+                    label = label.join(&coercion_label);
+                }
                 let end = match self.builtin_number_arg(module, args, 1)? {
                     Some(value) => Self::clamp_relative_index(Self::value_as_integer(&value), len),
                     None => len,
                 };
+                if let Some(coercion_label) = self.take_pending_hostcall_result_label() {
+                    label = label.join(&coercion_label);
+                }
                 let content_type = match self.arg_or_undefined(args, 2)? {
                     Value::Undefined => String::new(),
                     value => normalized_blob_type(&self.value_to_string(&value)),
@@ -414,6 +452,16 @@ impl InterpreterCore {
                 self.join_object_mutation_label(buffer, &label)?;
                 if label != Label::Public {
                     self.join_binary_storage_label(buffer, &label)?;
+                    for prop_name in ["length", "byteLength", "byteOffset"] {
+                        let key = RuntimePropertyKey::String(JsString::from(prop_name));
+                        if self
+                            .heap
+                            .get(buffer.0 as usize)
+                            .is_some_and(|object| object.contains_own_runtime_property(&key))
+                        {
+                            self.set_own_runtime_property_label(buffer, &key, &label)?;
+                        }
+                    }
                 }
                 let backing = self
                     .heap
@@ -422,6 +470,16 @@ impl InterpreterCore {
                     .map(|view| view.buffer);
                 if let Some(backing) = backing {
                     self.join_object_mutation_label(backing, &label)?;
+                    if label != Label::Public {
+                        let key = RuntimePropertyKey::String(JsString::from("byteLength"));
+                        if self
+                            .heap
+                            .get(backing.0 as usize)
+                            .is_some_and(|object| object.contains_own_runtime_property(&key))
+                        {
+                            self.set_own_runtime_property_label(backing, &key, &label)?;
+                        }
+                    }
                 }
                 if method == "bytes" {
                     // Node's async byte-view operation observes completion of

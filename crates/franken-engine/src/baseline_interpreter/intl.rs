@@ -141,6 +141,22 @@ impl InterpreterCore {
                 got: "null".to_string(),
             });
         }
+        let mut observed = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public)
+            .join(&self.join_arg_range_label(args)?)
+            .join(&self.intl_locale_list_label(&locales));
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            observed = observed.join(exec_ctx);
+        }
+        if let Value::Object(opt_id) = options
+            && let Some(mutation_label) = self.object_mutation_labels.get(&opt_id)
+        {
+            observed = observed.join(mutation_label);
+        }
+        if observed != Label::Public {
+            self.replace_pending_hostcall_result_label(Some(observed.clone()))?;
+        }
         let requested = self.intl_requested_locale(&locales)?;
         let resolved = match service {
             "NumberFormat" => self.intl_number_format_options(module, requested, &options)?,
@@ -164,6 +180,9 @@ impl InterpreterCore {
                 });
             }
         };
+        if let Some(pending) = self.take_pending_hostcall_result_label() {
+            observed = observed.join(&pending);
+        }
         let resolved_id = self.alloc_object_with_properties(&resolved)?;
         let object = self.alloc_object_with_prototype(None)?;
         self.set_object_brand(object, &format!("Intl.{service}"))?;
@@ -189,6 +208,11 @@ impl InterpreterCore {
         }
         self.hide_internal_slots(object, methods)?;
         self.intl_to_string_tag(object, &format!("Intl.{service}"))?;
+        if observed != Label::Public {
+            self.taint_intl_object_properties(resolved_id, &observed)?;
+            self.join_object_mutation_label(object, &observed)?;
+            self.replace_pending_hostcall_result_label(Some(observed))?;
+        }
         Ok(Value::Object(object))
     }
 
@@ -210,9 +234,8 @@ impl InterpreterCore {
         if service == "Segments" {
             return self.intl_segments_method(module, builtin, method, args);
         }
-        let resolved = builtin
-            .bound_object
-            .map(ObjectId)
+        let bound_id = builtin.bound_object.map(ObjectId);
+        let resolved = bound_id
             .and_then(|object| self.heap.get(object.0 as usize))
             .and_then(HeapObject::intl_resolved_id);
         let Some(resolved) = resolved else {
@@ -221,6 +244,24 @@ impl InterpreterCore {
                 got: "an object without Intl state".to_string(),
             });
         };
+        let mut observed = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public)
+            .join(&self.join_arg_range_label(args)?);
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            observed = observed.join(exec_ctx);
+        }
+        if let Some(bound_id) = bound_id
+            && let Some(bound_label) = self.object_mutation_labels.get(&bound_id)
+        {
+            observed = observed.join(bound_label);
+        }
+        if let Some(resolved_label) = self.object_mutation_labels.get(&resolved) {
+            observed = observed.join(resolved_label);
+        }
+        if observed != Label::Public {
+            self.replace_pending_hostcall_result_label(Some(observed.clone()))?;
+        }
         let arg = |core: &Self, index: u32| -> Result<Value, InterpreterError> {
             Ok(core.builtin_arg(args, index)?.unwrap_or(Value::Undefined))
         };
@@ -244,17 +285,31 @@ impl InterpreterCore {
                         // pluralCategories: a fresh array each call.
                         Value::Object(list) => {
                             let values = self.array_like_values(list)?;
-                            Value::Object(self.alloc_array_from_values(&values)?)
+                            let array = self.alloc_array_from_values(&values)?;
+                            if observed != Label::Public {
+                                self.taint_intl_object_properties(array, &observed)?;
+                            }
+                            Value::Object(array)
                         }
                         other => other,
                     };
                     self.set_object_property(copy, key, value)?;
+                }
+                if observed != Label::Public {
+                    self.taint_intl_object_properties(copy, &observed)?;
+                    self.replace_pending_hostcall_result_label(Some(observed))?;
                 }
                 Ok(Value::Object(copy))
             }
             "segment" if service == "Segmenter" => {
                 let input = arg(self, 0)?;
                 let input = self.intl_to_string(module, input)?;
+                if let Some(pending) = self.take_pending_hostcall_result_label() {
+                    observed = observed.join(&pending);
+                }
+                if observed != Label::Public {
+                    self.replace_pending_hostcall_result_label(Some(observed))?;
+                }
                 self.intl_segment(resolved, input)
             }
             "format" if service == "NumberFormat" => {
@@ -266,10 +321,18 @@ impl InterpreterCore {
                     });
                 }
                 let number = self.intl_to_number(module, value)?;
+                if let Some(pending) = self.take_pending_hostcall_result_label() {
+                    observed = observed.join(&pending);
+                }
                 let (locale, options) = self.intl_number_options_from(resolved)?;
-                number_locale::format_number_locale(number, Some(&locale), &options)
-                    .map(Value::str)
-                    .map_err(Self::intl_number_error)
+                let formatted =
+                    number_locale::format_number_locale(number, Some(&locale), &options)
+                        .map(Value::str)
+                        .map_err(Self::intl_number_error)?;
+                if observed != Label::Public {
+                    self.replace_pending_hostcall_result_label(Some(observed))?;
+                }
+                Ok(formatted)
             }
             // ECMA-402 17.3.3-4: ToNumber(value), ToString(unit), then the
             // pattern for the unit, sign and plural category.
@@ -277,8 +340,11 @@ impl InterpreterCore {
                 let value = self.intl_to_number(module, arg(self, 0)?)?;
                 let unit = arg(self, 1)?;
                 let unit = self.intl_to_string(module, unit)?;
+                if let Some(pending) = self.take_pending_hostcall_result_label() {
+                    observed = observed.join(&pending);
+                }
                 let parts = self.intl_relative_time_parts(resolved, value, &unit, method)?;
-                self.intl_parts_result(method, parts)
+                self.intl_parts_result_with_label(method, parts, &observed)
             }
             // ECMA-402 13.3.3-4: StringListFromIterable, then the patterns.
             "format" | "formatToParts" if service == "ListFormat" => {
@@ -286,8 +352,11 @@ impl InterpreterCore {
                     Value::Undefined => Vec::new(),
                     _ => self.intl_string_list(module, args)?,
                 };
+                if let Some(pending) = self.take_pending_hostcall_result_label() {
+                    observed = observed.join(&pending);
+                }
                 let parts = self.intl_list_parts(resolved, &items)?;
-                self.intl_parts_result(method, parts)
+                self.intl_parts_result_with_label(method, parts, &observed)
             }
             // format and formatToParts (ECMA-402 11.4.3, 11.4.4) lay out
             // the same pieces; formatToParts returns them as { type, value }.
@@ -311,6 +380,9 @@ impl InterpreterCore {
                     // conversion and let plain objects forge a Date value.
                     other => self.intl_to_number(module, other)?,
                 };
+                if let Some(pending) = self.take_pending_hostcall_result_label() {
+                    observed = observed.join(&pending);
+                }
                 if !time.is_finite() || time.abs() > 8.64e15 {
                     return Err(InterpreterError::RangeError {
                         message: "Invalid time value".to_string(),
@@ -324,6 +396,9 @@ impl InterpreterCore {
                         got: what,
                     })?;
                 if method == "format" {
+                    if observed != Label::Public {
+                        self.replace_pending_hostcall_result_label(Some(observed))?;
+                    }
                     return Ok(Value::str(parts.joined()));
                 }
                 let mut list = Vec::with_capacity(parts.0.len());
@@ -332,22 +407,42 @@ impl InterpreterCore {
                         ("type", Value::str(kind.name())),
                         ("value", Value::str(text)),
                     ])?;
+                    if observed != Label::Public {
+                        self.taint_intl_object_properties(part, &observed)?;
+                    }
                     list.push(Value::Object(part));
                 }
-                Ok(Value::Object(self.alloc_array_from_values(&list)?))
+                let array = self.alloc_array_from_values(&list)?;
+                if observed != Label::Public {
+                    self.taint_intl_object_properties(array, &observed)?;
+                    self.replace_pending_hostcall_result_label(Some(observed))?;
+                }
+                Ok(Value::Object(array))
             }
             "compare" => {
                 let (a, b) = (arg(self, 0)?, arg(self, 1)?);
                 let a = self.intl_to_string(module, a)?;
                 let b = self.intl_to_string(module, b)?;
+                if let Some(pending) = self.take_pending_hostcall_result_label() {
+                    observed = observed.join(&pending);
+                }
                 let options = self.intl_collation_options_from(resolved);
                 let ordering = collation::locale_compare(&a, &b, &options);
+                if observed != Label::Public {
+                    self.replace_pending_hostcall_result_label(Some(observed))?;
+                }
                 Ok(Value::Int(ordering as i64))
             }
             "select" => {
                 let number = self.intl_to_number(module, arg(self, 0)?)?;
+                if let Some(pending) = self.take_pending_hostcall_result_label() {
+                    observed = observed.join(&pending);
+                }
                 let locale = self.intl_resolved_string(resolved, "locale");
                 let ordinal = self.intl_resolved_string(resolved, "type") == "ordinal";
+                if observed != Label::Public {
+                    self.replace_pending_hostcall_result_label(Some(observed))?;
+                }
                 Ok(Value::str(intl_plural_category(&locale, ordinal, number)))
             }
             other => Err(InterpreterError::TypeError {
@@ -363,12 +458,68 @@ impl InterpreterCore {
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let locales = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        let mut observed = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public)
+            .join(&self.join_arg_range_label(args)?)
+            .join(&self.intl_locale_list_label(&locales));
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            observed = observed.join(exec_ctx);
+        }
         let list: Vec<Value> = self
             .intl_locale_list(&locales)?
             .into_iter()
             .map(Value::str)
             .collect();
-        Ok(Value::Object(self.alloc_array_from_values(&list)?))
+        let array = self.alloc_array_from_values(&list)?;
+        if observed != Label::Public {
+            self.taint_intl_object_properties(array, &observed)?;
+            self.replace_pending_hostcall_result_label(Some(observed))?;
+        }
+        Ok(Value::Object(array))
+    }
+
+    pub(super) fn taint_intl_object_properties(
+        &mut self,
+        object_id: ObjectId,
+        label: &Label,
+    ) -> Result<(), InterpreterError> {
+        if *label == Label::Public {
+            return Ok(());
+        }
+        self.join_object_mutation_label(object_id, label)?;
+        let keys: Vec<RuntimePropertyKey> = self
+            .heap
+            .get(object_id.0 as usize)
+            .map(|object| {
+                object
+                    .properties
+                    .keys()
+                    .map(|key| RuntimePropertyKey::String(JsString::from(key.as_str())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for key in keys {
+            self.set_own_runtime_property_label(object_id, &key, label)?;
+        }
+        Ok(())
+    }
+
+    fn intl_locale_list_label(&self, locales: &Value) -> Label {
+        let Value::Object(list) = locales else {
+            return Label::Public;
+        };
+        let mut observed = self
+            .object_mutation_labels
+            .get(list)
+            .cloned()
+            .unwrap_or(Label::Public);
+        if let Some(object) = self.heap.get(list.0 as usize) {
+            for prop_label in object.property_labels.values() {
+                observed = observed.join(prop_label);
+            }
+        }
+        observed
     }
 
     /// CanonicalizeLocaleList (ECMA-402 9.2.1): the canonical, unique tags.
@@ -418,11 +569,32 @@ impl InterpreterCore {
         options: &Value,
         key: &str,
     ) -> Result<Value, InterpreterError> {
+        let prior = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public);
         match options {
             Value::Object(id) => {
-                self.proxy_aware_get_property(Some(module), *id, key, options.clone(), 0)
+                let prop_key = RuntimePropertyKey::String(JsString::from(key));
+                let mut observed = prior.join(&self.runtime_property_label(*id, &prop_key));
+                if let Some(mutation_label) = self.object_mutation_labels.get(id) {
+                    observed = observed.join(mutation_label);
+                }
+                let value =
+                    self.proxy_aware_get_property(Some(module), *id, key, options.clone(), 0)?;
+                if let Some(getter_label) = self.take_pending_hostcall_result_label() {
+                    observed = observed.join(&getter_label);
+                }
+                if observed != Label::Public {
+                    self.replace_pending_hostcall_result_label(Some(observed))?;
+                }
+                Ok(value)
             }
-            _ => Ok(Value::Undefined),
+            _ => {
+                if prior != Label::Public {
+                    self.replace_pending_hostcall_result_label(Some(prior))?;
+                }
+                Ok(Value::Undefined)
+            }
         }
     }
 
@@ -718,17 +890,39 @@ impl InterpreterCore {
                 got: "null".to_string(),
             });
         }
+        let mut observed = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public)
+            .join(&self.intl_locale_list_label(locales));
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            observed = observed.join(exec_ctx);
+        }
+        if let Value::Object(opt_id) = options
+            && let Some(mutation_label) = self.object_mutation_labels.get(opt_id)
+        {
+            observed = observed.join(mutation_label);
+        }
+        if observed != Label::Public {
+            self.replace_pending_hostcall_result_label(Some(observed.clone()))?;
+        }
         let requested = self.intl_requested_locale(locales)?;
         let resolved = self.intl_number_format_options(module, requested, options)?;
+        if let Some(pending) = self.take_pending_hostcall_result_label() {
+            observed = observed.join(&pending);
+        }
         let (locale, options) = intl_number_options_from_lookup(|key| {
             resolved
                 .iter()
                 .find(|(name, _)| *name == key)
                 .map(|(_, value)| value.clone())
         });
-        number_locale::format_number_locale(number, Some(&locale), &options)
+        let formatted = number_locale::format_number_locale(number, Some(&locale), &options)
             .map(Value::str)
-            .map_err(Self::intl_number_error)
+            .map_err(Self::intl_number_error)?;
+        if observed != Label::Public {
+            self.replace_pending_hostcall_result_label(Some(observed))?;
+        }
+        Ok(formatted)
     }
 
     fn intl_date_time_format_options(
@@ -922,13 +1116,36 @@ impl InterpreterCore {
                 got: "null".to_string(),
             });
         }
+        let mut observed = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public)
+            .join(&self.intl_locale_list_label(locales));
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            observed = observed.join(exec_ctx);
+        }
+        if let Value::Object(opt_id) = options
+            && let Some(mutation_label) = self.object_mutation_labels.get(opt_id)
+        {
+            observed = observed.join(mutation_label);
+        }
+        if observed != Label::Public {
+            self.replace_pending_hostcall_result_label(Some(observed.clone()))?;
+        }
         let requested = self.intl_locale_list(locales)?.into_iter().next();
         let resolved = self.intl_date_time_format_options(module, requested, options, caller)?;
+        if let Some(pending) = self.take_pending_hostcall_result_label() {
+            observed = observed.join(&pending);
+        }
         let resolved_id = self.alloc_object_with_properties(&resolved)?;
         let request = self.intl_date_request_from(resolved_id)?;
-        self.intl_format_date(time, &request)
+        let formatted = self
+            .intl_format_date(time, &request)
             .map(Value::str)
-            .map_err(|what| Self::intl_refusal("DateTimeFormat", what))
+            .map_err(|what| Self::intl_refusal("DateTimeFormat", what))?;
+        if observed != Label::Public {
+            self.replace_pending_hostcall_result_label(Some(observed))?;
+        }
+        Ok(formatted)
     }
 
     /// What a DateTimeFormat formats, read back from its resolved options.
@@ -1419,6 +1636,9 @@ impl InterpreterCore {
         module: &Ir3Module,
         args: RegRange,
     ) -> Result<Vec<String>, InterpreterError> {
+        let mut observed = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public);
         let list = self.iterable_to_array(
             Some(module),
             RegRange {
@@ -1426,14 +1646,24 @@ impl InterpreterCore {
                 count: 1,
             },
         )?;
+        if let Some(pending) = self.take_pending_hostcall_result_label() {
+            observed = observed.join(&pending);
+        }
         let Value::Object(list) = list else {
             return Err(InterpreterError::TypeError {
                 expected: "an iterable of strings".to_string(),
                 got: list.type_name().to_string(),
             });
         };
+        if let Some(list_label) = self.object_mutation_labels.get(&list) {
+            observed = observed.join(list_label);
+        }
+        let length_key = RuntimePropertyKey::String(JsString::from("length"));
+        observed = observed.join(&self.runtime_property_label(list, &length_key));
         let mut items = Vec::new();
-        for value in self.array_like_values(list)? {
+        for (index, value) in self.array_like_values(list)?.into_iter().enumerate() {
+            let elem_key = RuntimePropertyKey::String(JsString::from(index.to_string()));
+            observed = observed.join(&self.runtime_property_label(list, &elem_key));
             match value {
                 Value::Str(text) => items.push(text.to_string()),
                 other => {
@@ -1443,6 +1673,9 @@ impl InterpreterCore {
                     });
                 }
             }
+        }
+        if observed != Label::Public {
+            self.replace_pending_hostcall_result_label(Some(observed))?;
         }
         Ok(items)
     }
@@ -1488,12 +1721,16 @@ impl InterpreterCore {
 
     /// `format` joins the parts; `formatToParts` returns them as
     /// `{ type, value }` objects (with `unit` for a relative time's number).
-    fn intl_parts_result(
+    fn intl_parts_result_with_label(
         &mut self,
         method: &str,
         parts: FormattedParts,
+        label: &Label,
     ) -> Result<Value, InterpreterError> {
         if method == "format" {
+            if *label != Label::Public {
+                self.replace_pending_hostcall_result_label(Some(label.clone()))?;
+            }
             return Ok(Value::str(
                 parts
                     .iter()
@@ -1507,11 +1744,18 @@ impl InterpreterCore {
             if let Some(unit) = unit {
                 properties.push(("unit", Value::str(unit)));
             }
-            list.push(Value::Object(
-                self.alloc_object_with_properties(&properties)?,
-            ));
+            let part = self.alloc_object_with_properties(&properties)?;
+            if *label != Label::Public {
+                self.taint_intl_object_properties(part, label)?;
+            }
+            list.push(Value::Object(part));
         }
-        Ok(Value::Object(self.alloc_array_from_values(&list)?))
+        let array = self.alloc_array_from_values(&list)?;
+        if *label != Label::Public {
+            self.taint_intl_object_properties(array, label)?;
+            self.replace_pending_hostcall_result_label(Some(label.clone()))?;
+        }
+        Ok(Value::Object(array))
     }
 
     fn intl_resolved_value(&self, resolved: ObjectId, key: &str) -> Option<Value> {
@@ -1532,11 +1776,21 @@ impl InterpreterCore {
         module: &Ir3Module,
         value: Value,
     ) -> Result<f64, InterpreterError> {
+        let mut observed = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public);
         let primitive = if value.is_object_like() {
-            self.coerce_runtime_primitive(Some(module), value, false)?
+            let coerced = self.coerce_runtime_primitive(Some(module), value, false)?;
+            if let Some(coercion_label) = self.take_pending_hostcall_result_label() {
+                observed = observed.join(&coercion_label);
+            }
+            coerced
         } else {
             value
         };
+        if observed != Label::Public {
+            self.replace_pending_hostcall_result_label(Some(observed))?;
+        }
         Self::coerce_to_float(&primitive).ok_or_else(|| InterpreterError::TypeError {
             expected: "a value convertible to a number".to_string(),
             got: primitive.type_name().to_string(),
@@ -1548,11 +1802,21 @@ impl InterpreterCore {
         module: &Ir3Module,
         value: Value,
     ) -> Result<String, InterpreterError> {
+        let mut observed = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public);
         let primitive = if value.is_object_like() {
-            self.coerce_runtime_primitive(Some(module), value, true)?
+            let coerced = self.coerce_runtime_primitive(Some(module), value, true)?;
+            if let Some(coercion_label) = self.take_pending_hostcall_result_label() {
+                observed = observed.join(&coercion_label);
+            }
+            coerced
         } else {
             value
         };
+        if observed != Label::Public {
+            self.replace_pending_hostcall_result_label(Some(observed))?;
+        }
         if matches!(primitive, Value::Symbol(_)) {
             return Err(Self::symbol_to_string_error());
         }

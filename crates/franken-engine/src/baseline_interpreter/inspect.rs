@@ -337,14 +337,14 @@ impl<'m> InspectState<'m> {
 /// rendered `[Symbol(description)]`.
 enum InspectKey {
     String(JsString),
-    Symbol(String),
+    Symbol(SymbolId, String),
 }
 
 impl InspectKey {
     fn text(&self) -> Option<&str> {
         match self {
             Self::String(key) => key.as_str(),
-            Self::Symbol(_) => None,
+            Self::Symbol(_, _) => None,
         }
     }
 }
@@ -1090,6 +1090,7 @@ impl InterpreterCore {
                 &codes,
                 &RuntimePropertyKey::String(JsString::from("0")),
             )?;
+            self.observe_scoped_callback_result()?;
             let close = self.get_v(
                 module,
                 &codes,
@@ -1188,7 +1189,7 @@ impl InterpreterCore {
         };
         let options = self.builtin_arg(args, 2)?.unwrap_or(Value::Undefined);
         let inspect = self.builtin_arg(args, 3)?.unwrap_or(Value::Undefined);
-        self.util_format_exact_labelled(args, &[value.clone(), options.clone()], |core| {
+        self.util_format_exact_labelled(module, args, &[value.clone(), options.clone()], |core| {
             let mut state = InspectState::new(module, depth);
             core.apply_inspect_options(&mut state, module, options, inspect, false)?;
             core.inspect_value_exact(&mut state, &value, 0)
@@ -1321,7 +1322,7 @@ impl InterpreterCore {
         self.json_observe_label(label)?;
         // A hook can return data that was not reachable from the original
         // argument, including a public carrier of a deeply secret property.
-        self.console_observe_reachable_value(&result)?;
+        self.console_observe_reachable_value_in_module(state.module, &result)?;
         if result == *value {
             return Ok(None);
         }
@@ -1374,18 +1375,22 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
-        let values = match self.builtin_arg(args, 0)? {
-            Some(Value::Object(array)) => self.array_like_values(array)?,
+        let values_arg = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        let values = match values_arg {
+            Value::Object(array) => self.array_like_values(array)?,
             _ => Vec::new(),
         };
         let options = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
         let inspect = self.builtin_arg(args, 2)?.unwrap_or(Value::Undefined);
-        let mut observed = Vec::with_capacity(values.len() + 1);
+        let mut observed = Vec::with_capacity(values.len() + 2);
+        if matches!(values_arg, Value::Object(_)) {
+            observed.push(values_arg);
+        }
         observed.extend(values.iter().cloned());
         if matches!(options, Value::Object(_)) {
             observed.push(options.clone());
         }
-        self.util_format_labelled(args, &observed, |core| {
+        self.util_format_labelled(module, args, &observed, |core| {
             core.format_values_with_options(module, &values, options, inspect)
         })
     }
@@ -1396,15 +1401,19 @@ impl InterpreterCore {
     /// the HostCall's result label as JSON.stringify does.
     fn util_format_labelled(
         &mut self,
+        module: Option<&Ir3Module>,
         args: RegRange,
         values: &[Value],
         format: impl FnOnce(&mut Self) -> Result<String, InterpreterError>,
     ) -> Result<Value, InterpreterError> {
-        self.util_format_exact_labelled(args, values, |core| format(core).map(JsString::from))
+        self.util_format_exact_labelled(module, args, values, |core| {
+            format(core).map(JsString::from)
+        })
     }
 
     fn util_format_exact_labelled(
         &mut self,
+        module: Option<&Ir3Module>,
         args: RegRange,
         values: &[Value],
         format: impl FnOnce(&mut Self) -> Result<JsString, InterpreterError>,
@@ -1424,7 +1433,7 @@ impl InterpreterCore {
         let previous = self.active_inline_callback_context_label.replace(context);
         let mut outcome = (|| {
             for value in values {
-                self.console_observe_reachable_value(value)?;
+                self.console_observe_reachable_value_in_module(module, value)?;
             }
             let text = format(self)?;
             self.check_string_limit(text.len())?;
@@ -1813,7 +1822,7 @@ impl InterpreterCore {
         // An earlier hook can settle a promise after the formatter's initial
         // reachable walk. Observe the value again at the point it is shown.
         if self.active_inline_callback_context_label.is_some() {
-            self.console_observe_reachable_value(&Value::Promise(handle))?;
+            self.console_observe_reachable_value_in_module(state.module, &Value::Promise(handle))?;
         }
         let recurse_times = recurse_times + 1;
         state.seen.push(identity);
@@ -1952,8 +1961,13 @@ impl InterpreterCore {
                                         Some(context),
                                     )?;
                                 self.json_observe_label(label)?;
+                                self.console_observe_reachable_value_in_module(
+                                    Some(module),
+                                    &result,
+                                )?;
                                 let primitive =
                                     self.object_to_number_primitive(Some(module), result)?;
+                                self.observe_scoped_callback_result()?;
                                 let order = match primitive {
                                     Value::Int(n) => n as f64,
                                     Value::Float(f) => f.inner(),
@@ -2087,6 +2101,29 @@ impl InterpreterCore {
             .collect();
         if properties.is_empty() {
             return Ok(base);
+        }
+        if self.active_inline_callback_context_label.is_some() {
+            if let Some(mutation_label) = self.object_mutation_labels.get(&backing).cloned() {
+                self.json_observe_label(mutation_label)?;
+            }
+            for (key, property, _) in &properties {
+                let prop_label = match key {
+                    InspectKey::String(name) => self.own_stored_runtime_property_label(
+                        backing,
+                        &RuntimePropertyKey::String(name.clone()),
+                    ),
+                    InspectKey::Symbol(symbol, _) => self.own_stored_runtime_property_label(
+                        backing,
+                        &RuntimePropertyKey::Symbol(*symbol),
+                    ),
+                };
+                if prop_label != Label::Public {
+                    self.json_observe_label(prop_label)?;
+                }
+                if let InspectProperty::Data(val) = property {
+                    self.console_observe_reachable_value_in_module(state.module, val)?;
+                }
+            }
         }
         if state.seen.contains(&identity) {
             let index = state.circular_index(identity);
@@ -2282,8 +2319,9 @@ impl InterpreterCore {
                 }
                 None => continue,
             };
-            let name = format!("[{}]", self.symbol_display_string(engine_symbol_id(symbol)));
-            properties.push((InspectKey::Symbol(name), property, enumerable));
+            let symbol_id = engine_symbol_id(symbol);
+            let name = format!("[{}]", self.symbol_display_string(symbol_id));
+            properties.push((InspectKey::Symbol(symbol_id, name), property, enumerable));
         }
         properties
     }
@@ -2887,7 +2925,7 @@ impl InterpreterCore {
             }
         };
         let name = match key {
-            InspectKey::Symbol(name) => name.clone(),
+            InspectKey::Symbol(_, name) => name.clone(),
             InspectKey::String(key) => {
                 let rendered_key = inspect_key_name(key);
                 if enumerable {
@@ -2932,10 +2970,9 @@ impl InterpreterCore {
         );
         match call_outcome {
             Ok((val, label)) => {
-                if let Err(err) = self
-                    .json_observe_label(label)
-                    .and_then(|()| self.console_observe_reachable_value(&val))
-                {
+                if let Err(err) = self.json_observe_label(label).and_then(|()| {
+                    self.console_observe_reachable_value_in_module(state.module, &val)
+                }) {
                     state.custom_depth -= 1;
                     return Err(err);
                 }
@@ -2972,10 +3009,9 @@ impl InterpreterCore {
                         (Value::str(err_text), label)
                     }
                 };
-                if let Err(err) = self
-                    .json_observe_label(exc_label)
-                    .and_then(|()| self.console_observe_reachable_value(&err_val))
-                {
+                if let Err(err) = self.json_observe_label(exc_label).and_then(|()| {
+                    self.console_observe_reachable_value_in_module(state.module, &err_val)
+                }) {
                     state.custom_depth -= 1;
                     return Err(err);
                 }

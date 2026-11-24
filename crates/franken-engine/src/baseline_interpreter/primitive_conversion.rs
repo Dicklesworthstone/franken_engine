@@ -446,12 +446,22 @@ impl InterpreterCore {
     /// Console is an Internal-clearance sink even when reached through a
     /// first-class builtin. Check live argument/PC and reachable storage labels
     /// before formatting or capturing output, not only the compiler's estimate.
+    #[cfg(test)]
     pub(super) fn check_console_confidentiality(
         &mut self,
         args: RegRange,
         capability: &str,
     ) -> Result<(), InterpreterError> {
-        self.check_sink_confidentiality(args, capability, &Label::Internal)
+        self.check_console_confidentiality_in_module(None, args, capability)
+    }
+
+    pub(super) fn check_console_confidentiality_in_module(
+        &mut self,
+        module: Option<&Ir3Module>,
+        args: RegRange,
+        capability: &str,
+    ) -> Result<(), InterpreterError> {
+        self.check_sink_confidentiality_in_module(module, args, capability, &Label::Internal)
     }
 
     /// bd-9vouw.8: the same live check for any sink, against the clearance
@@ -460,6 +470,16 @@ impl InterpreterCore {
     /// at the boundary.
     pub(super) fn check_sink_confidentiality(
         &mut self,
+        args: RegRange,
+        capability: &str,
+        clearance: &Label,
+    ) -> Result<(), InterpreterError> {
+        self.check_sink_confidentiality_in_module(None, args, capability, clearance)
+    }
+
+    fn check_sink_confidentiality_in_module(
+        &mut self,
+        module: Option<&Ir3Module>,
         args: RegRange,
         capability: &str,
         clearance: &Label,
@@ -482,7 +502,7 @@ impl InterpreterCore {
             self.json_charge_work()?;
             for offset in 0..args.count {
                 let value = self.builtin_arg(args, offset)?.unwrap_or(Value::Undefined);
-                self.console_observe_reachable_value(&value)?;
+                self.console_observe_reachable_value_in_module(module, &value)?;
             }
             let label = self.json_parse_context_label()?;
             self.evaluate_sink_flow_decision(capability, &label, clearance)

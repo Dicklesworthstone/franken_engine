@@ -135,8 +135,19 @@ impl InterpreterCore {
         name: &str,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
+        let mut label = self.join_arg_range_label(args)?;
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            label = label.join(exec_ctx);
+        }
         match name {
-            "EventTarget" => Ok(Value::Object(self.alloc_event_target("EventTarget")?)),
+            "EventTarget" => {
+                let target = self.alloc_event_target("EventTarget")?;
+                if label != Label::Public {
+                    self.join_object_mutation_label(target, &label)?;
+                    self.replace_pending_hostcall_result_label(Some(label))?;
+                }
+                Ok(Value::Object(target))
+            }
             "Event" | "CustomEvent" => {
                 let Some(event_type) = self.builtin_arg(args, 0)? else {
                     return Err(InterpreterError::TypeError {
@@ -144,17 +155,26 @@ impl InterpreterCore {
                         got: "no argument".to_string(),
                     });
                 };
-                let event_type = self.event_family_to_string(module, event_type)?;
+                let event_type =
+                    self.event_family_to_string_observed(module, event_type, &mut label)?;
                 let init = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
-                let bubbles = self.event_init_flag(module, &init, "bubbles")?;
-                let cancelable = self.event_init_flag(module, &init, "cancelable")?;
-                let composed = self.event_init_flag(module, &init, "composed")?;
+                let bubbles =
+                    self.event_init_flag_observed(module, &init, "bubbles", &mut label)?;
+                let cancelable =
+                    self.event_init_flag_observed(module, &init, "cancelable", &mut label)?;
+                let composed =
+                    self.event_init_flag_observed(module, &init, "composed", &mut label)?;
                 let detail = if name == "CustomEvent" && init.is_object_like() {
-                    match self.get_v(
-                        module,
-                        &init,
-                        &RuntimePropertyKey::String(JsString::from("detail")),
-                    )? {
+                    let detail_key = RuntimePropertyKey::String(JsString::from("detail"));
+                    if let Value::Object(init_id) = init {
+                        label = label.join(&self.runtime_property_label(init_id, &detail_key));
+                    }
+                    self.clear_pending_hostcall_result_label();
+                    let raw_detail = self.get_v(module, &init, &detail_key)?;
+                    if let Some(detail_label) = self.take_pending_hostcall_result_label() {
+                        label = label.join(&detail_label);
+                    }
+                    match raw_detail {
                         Value::Undefined => Value::Null,
                         value => value,
                     }
@@ -163,6 +183,12 @@ impl InterpreterCore {
                 };
                 let event =
                     self.alloc_event(name, &event_type, [bubbles, cancelable, composed], detail)?;
+                if label != Label::Public {
+                    self.join_object_mutation_label(event, &label)?;
+                    self.replace_pending_hostcall_result_label(Some(label))?;
+                } else {
+                    self.clear_pending_hostcall_result_label();
+                }
                 Ok(Value::Object(event))
             }
             "AbortController" => {
@@ -170,6 +196,11 @@ impl InterpreterCore {
                 let prototype = self.ensure_builtin_prototype("AbortController")?;
                 let controller = self.alloc_object_with_prototype(Some(prototype))?;
                 self.set_host_slots(controller, HostObjectSlots::AbortController(signal))?;
+                if label != Label::Public {
+                    self.join_object_mutation_label(signal, &label)?;
+                    self.join_object_mutation_label(controller, &label)?;
+                    self.replace_pending_hostcall_result_label(Some(label))?;
+                }
                 Ok(Value::Object(controller))
             }
             "AbortSignal" => Err(InterpreterError::TypeError {
@@ -179,13 +210,27 @@ impl InterpreterCore {
             "DOMException" => {
                 let message = match self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined) {
                     Value::Undefined => String::new(),
-                    value => self.event_family_to_string(module, value)?,
+                    value => self.event_family_to_string_observed(module, value, &mut label)?,
                 };
                 let name = match self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined) {
                     Value::Undefined => "Error".to_string(),
-                    value => self.event_family_to_string(module, value)?,
+                    value => self.event_family_to_string_observed(module, value, &mut label)?,
                 };
-                Ok(Value::Object(self.alloc_dom_exception(&message, &name)?))
+                let error = self.alloc_dom_exception(&message, &name)?;
+                if label != Label::Public {
+                    self.join_object_mutation_label(error, &label)?;
+                    for prop in ["message", "name", "code"] {
+                        self.set_own_runtime_property_label(
+                            error,
+                            &RuntimePropertyKey::String(JsString::from(prop)),
+                            &label,
+                        )?;
+                    }
+                    self.replace_pending_hostcall_result_label(Some(label))?;
+                } else {
+                    self.clear_pending_hostcall_result_label();
+                }
+                Ok(Value::Object(error))
             }
             other => Err(InterpreterError::TypeError {
                 expected: "an EventTarget family constructor".to_string(),
@@ -209,6 +254,10 @@ impl InterpreterCore {
             .unwrap_or_default()
             .to_string();
         let receiver = receiver.unwrap_or(Value::Undefined);
+        let mut call_label = self.join_arg_range_label(args)?;
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            call_label = call_label.join(exec_ctx);
+        }
         let arg = |core: &Self, index: u32| -> Result<Value, InterpreterError> {
             Ok(core.builtin_arg(args, index)?.unwrap_or(Value::Undefined))
         };
@@ -216,27 +265,42 @@ impl InterpreterCore {
             "EventTarget.addEventListener" => {
                 let target = self.event_target_receiver(&receiver, "addEventListener")?;
                 let (event_type, callback, options) = (arg(self, 0)?, arg(self, 1)?, arg(self, 2)?);
-                self.event_target_add_listener(module, target, event_type, callback, options)?;
+                self.event_target_add_listener(
+                    module,
+                    target,
+                    event_type,
+                    callback,
+                    options,
+                    &mut call_label,
+                )?;
+                if call_label != Label::Public {
+                    self.join_object_mutation_label(target, &call_label)?;
+                }
                 Ok(Value::Undefined)
             }
             "EventTarget.removeEventListener" => {
                 let target = self.event_target_receiver(&receiver, "removeEventListener")?;
                 let event_type = arg(self, 0)?;
-                let event_type = self.event_family_to_string(module, event_type)?;
+                let event_type =
+                    self.event_family_to_string_observed(module, event_type, &mut call_label)?;
                 let callback = arg(self, 1)?;
                 let options = arg(self, 2)?;
-                let capture = self.event_listener_capture(module, &options)?;
+                let capture =
+                    self.event_listener_capture_observed(module, &options, &mut call_label)?;
                 if let Some(record) =
                     self.event_target_find_record(target, &event_type, &callback, capture)?
                 {
                     self.event_target_remove_record(target, record)?;
+                }
+                if call_label != Label::Public {
+                    self.join_object_mutation_label(target, &call_label)?;
                 }
                 Ok(Value::Undefined)
             }
             "EventTarget.dispatchEvent" => {
                 self.event_target_receiver(&receiver, "dispatchEvent")?;
                 let event = arg(self, 0)?;
-                self.event_target_dispatch(module, &receiver, &event)
+                self.event_target_dispatch(module, &receiver, &event, &call_label)
             }
             "Event.preventDefault" => {
                 let event = self.event_receiver(&receiver, "preventDefault")?;
@@ -245,6 +309,9 @@ impl InterpreterCore {
                         slots.default_prevented = true;
                     }
                 })?;
+                if call_label != Label::Public {
+                    self.join_object_mutation_label(event, &call_label)?;
+                }
                 Ok(Value::Undefined)
             }
             "Event.stopPropagation" => {
@@ -252,6 +319,9 @@ impl InterpreterCore {
                 self.mutate_event_slots(event, |slots| {
                     slots.stop = true;
                 })?;
+                if call_label != Label::Public {
+                    self.join_object_mutation_label(event, &call_label)?;
+                }
                 Ok(Value::Undefined)
             }
             "Event.stopImmediatePropagation" => {
@@ -260,6 +330,9 @@ impl InterpreterCore {
                     slots.stop = true;
                     slots.stop_immediate = true;
                 })?;
+                if call_label != Label::Public {
+                    self.join_object_mutation_label(event, &call_label)?;
+                }
                 Ok(Value::Undefined)
             }
             "Event.composedPath" => {
@@ -268,16 +341,26 @@ impl InterpreterCore {
                     slots if slots.dispatching => vec![slots.current_target],
                     _ => Vec::new(),
                 };
-                Ok(Value::Object(self.alloc_array_from_values(&path)?))
+                let array = self.alloc_array_from_values(&path)?;
+                let path_label = call_label.join(
+                    self.object_mutation_labels
+                        .get(&event)
+                        .unwrap_or(&Label::Public),
+                );
+                if path_label != Label::Public {
+                    self.join_object_mutation_label(array, &path_label)?;
+                    self.replace_pending_hostcall_result_label(Some(path_label))?;
+                }
+                Ok(Value::Object(array))
             }
             "AbortController.abort" => {
-                let signal = match &receiver {
+                let (controller_id, signal) = match &receiver {
                     Value::Object(id) => match self
                         .heap
                         .get(id.0 as usize)
                         .and_then(HeapObject::abort_controller_signal)
                     {
-                        Some(signal) => signal,
+                        Some(signal) => (*id, signal),
                         None => {
                             return Err(InterpreterError::TypeError {
                                 expected: "AbortController receiver for abort".to_string(),
@@ -292,15 +375,23 @@ impl InterpreterCore {
                         });
                     }
                 };
+                if let Some(ctrl_label) = self.object_mutation_labels.get(&controller_id) {
+                    call_label = call_label.join(ctrl_label);
+                }
                 let reason = arg(self, 0)?;
-                self.abort_signal(module, signal, reason)?;
+                self.abort_signal(module, signal, reason, &call_label)?;
                 Ok(Value::Undefined)
             }
             "AbortSignal.throwIfAborted" => {
                 let signal = self.abort_signal_receiver(&receiver, "throwIfAborted")?;
                 let slots = self.abort_signal_slots_cloned(signal)?;
                 if slots.aborted {
-                    let label = self.clone_active_execution_context_label()?;
+                    let mut label = self
+                        .clone_active_execution_context_label()?
+                        .join(&call_label);
+                    if let Some(sig_label) = self.object_mutation_labels.get(&signal) {
+                        label = label.join(sig_label);
+                    }
                     return Err(self.throw_guest_value(slots.reason, label)?);
                 }
                 Ok(Value::Undefined)
@@ -308,7 +399,10 @@ impl InterpreterCore {
             "AbortSignal.abort" => {
                 let signal = self.alloc_abort_signal()?;
                 let reason = self.abort_reason_or_default(arg(self, 0)?)?;
-                self.signal_mark_aborted(signal, reason)?;
+                self.signal_mark_aborted(signal, reason, &call_label)?;
+                if call_label != Label::Public {
+                    self.replace_pending_hostcall_result_label(Some(call_label))?;
+                }
                 Ok(Value::Object(signal))
             }
             "AbortSignal.timeout" => {
@@ -333,7 +427,12 @@ impl InterpreterCore {
                     iterator_handle: None,
                     bound_object: Some(signal.0),
                 });
-                let label = self.clone_active_execution_context_label()?;
+                let label = self
+                    .clone_active_execution_context_label()?
+                    .join(&call_label);
+                if label != Label::Public {
+                    self.join_object_mutation_label(signal, &label)?;
+                }
                 self.timer_schedule_from_values(
                     fire,
                     Some(Value::Int(delay)),
@@ -353,11 +452,16 @@ impl InterpreterCore {
                         "The operation was aborted due to timeout",
                         "TimeoutError",
                     )?;
-                    self.signal_abort_with(module, signal, Value::Object(reason))?;
+                    let fire_label = call_label.join(
+                        self.object_mutation_labels
+                            .get(&signal)
+                            .unwrap_or(&Label::Public),
+                    );
+                    self.signal_abort_with(module, signal, Value::Object(reason), &fire_label)?;
                 }
                 Ok(Value::Undefined)
             }
-            "AbortSignal.any" => self.abort_signal_any(module, args),
+            "AbortSignal.any" => self.abort_signal_any(module, args, &call_label),
             other => Err(InterpreterError::TypeError {
                 expected: "an EventTarget family method".to_string(),
                 got: other.to_string(),
@@ -565,12 +669,13 @@ impl InterpreterCore {
         module: &Ir3Module,
         signal: ObjectId,
         reason: Value,
+        label: &Label,
     ) -> Result<(), InterpreterError> {
         if self.abort_signal_is_aborted(signal) {
             return Ok(());
         }
         let reason = self.abort_reason_or_default(reason)?;
-        self.signal_abort_with(module, signal, reason)
+        self.signal_abort_with(module, signal, reason, label)
     }
 
     /// Set the reason on the signal and on each not-yet-aborted dependent,
@@ -581,12 +686,18 @@ impl InterpreterCore {
         module: &Ir3Module,
         signal: ObjectId,
         reason: Value,
+        label: &Label,
     ) -> Result<(), InterpreterError> {
-        self.signal_mark_aborted(signal, reason.clone())?;
+        let abort_label = label.join(
+            self.object_mutation_labels
+                .get(&signal)
+                .unwrap_or(&Label::Public),
+        );
+        self.signal_mark_aborted(signal, reason.clone(), &abort_label)?;
         let mut to_abort = Vec::new();
         for dependent in self.event_array_objects(signal, EventArraySlot::SignalDependents)? {
             if !self.abort_signal_is_aborted(dependent) {
-                self.signal_mark_aborted(dependent, reason.clone())?;
+                self.signal_mark_aborted(dependent, reason.clone(), &abort_label)?;
                 to_abort.push(dependent);
             }
         }
@@ -599,7 +710,7 @@ impl InterpreterCore {
         let mut outcome = Ok(());
         for target in std::iter::once(signal).chain(to_abort.iter().copied()) {
             let step = self
-                .signal_run_abort_steps(module, target)
+                .signal_run_abort_steps(module, target, &abort_label)
                 .map(|()| (Value::Undefined, Label::Public));
             // Preserve the existing guest-exception/host-refusal distinction.
             // A guest listener may not skip another signal's abort algorithms;
@@ -694,12 +805,17 @@ impl InterpreterCore {
         &mut self,
         signal: ObjectId,
         reason: Value,
+        label: &Label,
     ) -> Result<(), InterpreterError> {
         // Admit the potentially allocating reason before publishing aborted.
         self.mutate_abort_signal_slots(signal, |slots| {
             slots.reason = reason;
             slots.aborted = true;
-        })
+        })?;
+        if label != &Label::Public {
+            self.join_object_mutation_label(signal, label)?;
+        }
+        Ok(())
     }
 
     /// Remove the listeners added with this signal, then fire `abort`.
@@ -707,6 +823,7 @@ impl InterpreterCore {
         &mut self,
         module: &Ir3Module,
         signal: ObjectId,
+        label: &Label,
     ) -> Result<(), InterpreterError> {
         // No guest code runs while these records are removed. Detach the
         // snapshot first so removing N listeners does not repeatedly rebuild
@@ -720,7 +837,10 @@ impl InterpreterCore {
             }
         }
         let event = self.alloc_event("Event", "abort", [false, false, false], Value::Null)?;
-        self.event_target_dispatch(module, &Value::Object(signal), &Value::Object(event))?;
+        if label != &Label::Public {
+            self.join_object_mutation_label(event, label)?;
+        }
+        self.event_target_dispatch(module, &Value::Object(signal), &Value::Object(event), label)?;
         Ok(())
     }
 
@@ -733,7 +853,9 @@ impl InterpreterCore {
         &mut self,
         module: &Ir3Module,
         args: RegRange,
+        call_label: &Label,
     ) -> Result<Value, InterpreterError> {
+        self.clear_pending_hostcall_result_label();
         let list = self.iterable_to_array(
             Some(module),
             RegRange {
@@ -741,12 +863,19 @@ impl InterpreterCore {
                 count: args.count.min(1),
             },
         )?;
+        let mut any_label = call_label.clone();
+        if let Some(iter_label) = self.take_pending_hostcall_result_label() {
+            any_label = any_label.join(&iter_label);
+        }
         let Value::Object(list) = list else {
             return Err(InterpreterError::TypeError {
                 expected: "an iterable of AbortSignals".to_string(),
                 got: list.type_name().to_string(),
             });
         };
+        if let Some(list_label) = self.object_mutation_labels.get(&list) {
+            any_label = any_label.join(list_label);
+        }
         let mut sources = Vec::new();
         for value in self.array_like_values(list)? {
             match value {
@@ -761,9 +890,15 @@ impl InterpreterCore {
         }
         let result = self.alloc_abort_signal()?;
         for source in &sources {
+            if let Some(src_label) = self.object_mutation_labels.get(source) {
+                any_label = any_label.join(src_label);
+            }
             if self.abort_signal_is_aborted(*source) {
                 let reason = self.abort_signal_reason(*source);
-                self.signal_mark_aborted(result, reason)?;
+                self.signal_mark_aborted(result, reason, &any_label)?;
+                if any_label != Label::Public {
+                    self.replace_pending_hostcall_result_label(Some(any_label))?;
+                }
                 return Ok(Value::Object(result));
             }
         }
@@ -791,7 +926,15 @@ impl InterpreterCore {
             slots.sources = Some(root_list);
         })?;
         for root in roots {
-            self.event_array_push(root, EventArraySlot::SignalDependents, Value::Object(result))?;
+            self.event_array_push(
+                root,
+                EventArraySlot::SignalDependents,
+                Value::Object(result),
+            )?;
+        }
+        if any_label != Label::Public {
+            self.join_object_mutation_label(result, &any_label)?;
+            self.replace_pending_hostcall_result_label(Some(any_label))?;
         }
         Ok(Value::Object(result))
     }
@@ -804,8 +947,9 @@ impl InterpreterCore {
         event_type: Value,
         callback: Value,
         options: Value,
+        label: &mut Label,
     ) -> Result<(), InterpreterError> {
-        let event_type = self.event_family_to_string(module, event_type)?;
+        let event_type = self.event_family_to_string_observed(module, event_type, label)?;
         // A null or undefined listener has no effect (Node warns).
         if matches!(callback, Value::Undefined | Value::Null) {
             return Ok(());
@@ -816,22 +960,31 @@ impl InterpreterCore {
                 got: callback.type_name().to_string(),
             });
         }
-        let capture = self.event_listener_capture(module, &options)?;
+        let capture = self.event_listener_capture_observed(module, &options, label)?;
         let (once, passive, signal) = if options.is_object_like() {
-            let once = self.event_init_flag(module, &options, "once")?;
-            let passive = self.event_init_flag(module, &options, "passive")?;
-            let signal = self.get_v(
-                module,
-                &options,
-                &RuntimePropertyKey::String(JsString::from("signal")),
-            )?;
+            let once = self.event_init_flag_observed(module, &options, "once", label)?;
+            let passive = self.event_init_flag_observed(module, &options, "passive", label)?;
+            let signal_key = RuntimePropertyKey::String(JsString::from("signal"));
+            if let Value::Object(opt_id) = options {
+                *label = label.join(&self.runtime_property_label(opt_id, &signal_key));
+            }
+            self.clear_pending_hostcall_result_label();
+            let signal = self.get_v(module, &options, &signal_key)?;
+            if let Some(sig_get_label) = self.take_pending_hostcall_result_label() {
+                *label = label.join(&sig_get_label);
+            }
             (once, passive, signal)
         } else {
             (false, false, Value::Undefined)
         };
         let signal = match signal {
             Value::Undefined => None,
-            Value::Object(id) if self.is_abort_signal(id) => Some(id),
+            Value::Object(id) if self.is_abort_signal(id) => {
+                if let Some(sig_label) = self.object_mutation_labels.get(&id) {
+                    *label = label.join(sig_label);
+                }
+                Some(id)
+            }
             other => {
                 return Err(InterpreterError::TypeError {
                     expected: "an AbortSignal as the signal option".to_string(),
@@ -865,8 +1018,11 @@ impl InterpreterCore {
         let previous_list = self.event_array_slot_id(target, EventArraySlot::Listeners);
         self.event_array_push(target, EventArraySlot::Listeners, Value::Object(record))?;
         if let Some(signal) = signal
-            && let Err(error) =
-                self.event_array_push(signal, EventArraySlot::SignalAlgorithms, Value::Object(record))
+            && let Err(error) = self.event_array_push(
+                signal,
+                EventArraySlot::SignalAlgorithms,
+                Value::Object(record),
+            )
         {
             // A refusal while adding cancellation must not leave an active,
             // uncancellable listener on the target. Restoring the old list
@@ -927,13 +1083,14 @@ impl InterpreterCore {
     }
 
     /// The `capture` of a listener's options: a boolean, or the option.
-    fn event_listener_capture(
+    fn event_listener_capture_observed(
         &mut self,
         module: &Ir3Module,
         options: &Value,
+        label: &mut Label,
     ) -> Result<bool, InterpreterError> {
         if options.is_object_like() {
-            return self.event_init_flag(module, options, "capture");
+            return self.event_init_flag_observed(module, options, "capture", label);
         }
         Ok(options.is_truthy())
     }
@@ -993,6 +1150,7 @@ impl InterpreterCore {
         module: &Ir3Module,
         target_value: &Value,
         event_value: &Value,
+        call_label: &Label,
     ) -> Result<Value, InterpreterError> {
         let Value::Object(target) = target_value else {
             return Err(InterpreterError::TypeError {
@@ -1010,13 +1168,22 @@ impl InterpreterCore {
                 });
             }
         };
+        let mut dispatch_label = call_label.clone();
+        if let Some(event_label) = self.object_mutation_labels.get(&event) {
+            dispatch_label = dispatch_label.join(event_label);
+        }
+        if let Some(target_label) = self.object_mutation_labels.get(&target) {
+            dispatch_label = dispatch_label.join(target_label);
+        }
         let initial_slots = self.event_slots_cloned(event)?;
         if initial_slots.dispatching {
             let error = self.alloc_dom_exception(
                 "The event is already being dispatched",
                 "InvalidStateError",
             )?;
-            let label = self.clone_active_execution_context_label()?;
+            let label = self
+                .clone_active_execution_context_label()?
+                .join(&dispatch_label);
             return Err(self.throw_guest_value(Value::Object(error), label)?);
         }
         let event_type = initial_slots.event_type.to_string();
@@ -1026,16 +1193,25 @@ impl InterpreterCore {
             slots.phase = 2;
             slots.dispatching = true;
         })?;
+        if dispatch_label != Label::Public {
+            self.join_object_mutation_label(event, &dispatch_label)?;
+        }
         let mut first_error: Option<(Value, Label)> = None;
         if event_type == "abort" && self.is_abort_signal(target) {
             let handler = self.record_slot(target, "onabort");
             if handler.is_callable() {
+                let listener_label = self
+                    .object_mutation_labels
+                    .get(&event)
+                    .cloned()
+                    .unwrap_or(Label::Public)
+                    .join(&dispatch_label);
                 let outcome = self.invoke_inline_method_call_with_argument_label(
                     Some(module),
                     handler,
                     target_value.clone(),
                     vec![event_value.clone()],
-                    None,
+                    (listener_label != Label::Public).then_some(listener_label),
                 );
                 self.event_listener_outcome(outcome, &mut first_error)?;
             }
@@ -1078,6 +1254,12 @@ impl InterpreterCore {
             self.mutate_event_slots(event, |slots| {
                 slots.in_passive = passive;
             })?;
+            let listener_label = self
+                .object_mutation_labels
+                .get(&event)
+                .cloned()
+                .unwrap_or(Label::Public)
+                .join(&dispatch_label);
             let callback = self.record_slot(record, "callback");
             let outcome = if callback.is_callable() {
                 self.invoke_inline_method_call_with_argument_label(
@@ -1085,14 +1267,19 @@ impl InterpreterCore {
                     callback,
                     target_value.clone(),
                     vec![event_value.clone()],
-                    None,
+                    (listener_label != Label::Public).then_some(listener_label),
                 )
             } else {
-                let handle_event = self.get_v(
-                    module,
-                    &callback,
-                    &RuntimePropertyKey::String(JsString::from("handleEvent")),
-                );
+                let handle_key = RuntimePropertyKey::String(JsString::from("handleEvent"));
+                let mut cb_label = listener_label;
+                if let Value::Object(cb_id) = callback {
+                    cb_label = cb_label.join(&self.runtime_property_label(cb_id, &handle_key));
+                }
+                self.clear_pending_hostcall_result_label();
+                let handle_event = self.get_v(module, &callback, &handle_key);
+                if let Some(get_label) = self.take_pending_hostcall_result_label() {
+                    cb_label = cb_label.join(&get_label);
+                }
                 match handle_event {
                     Ok(handle_event) if handle_event.is_callable() => self
                         .invoke_inline_method_call_with_argument_label(
@@ -1100,7 +1287,7 @@ impl InterpreterCore {
                             handle_event,
                             callback,
                             vec![event_value.clone()],
-                            None,
+                            (cb_label != Label::Public).then_some(cb_label),
                         ),
                     Ok(_) => Ok((Value::Undefined, Label::Public)),
                     Err(error) => Err(error),
@@ -1124,6 +1311,16 @@ impl InterpreterCore {
             .get(event.0 as usize)
             .and_then(HeapObject::event_slots)
             .is_some_and(|slots| slots.cancelable && slots.default_prevented);
+        let result_label = dispatch_label.join(
+            self.object_mutation_labels
+                .get(&event)
+                .unwrap_or(&Label::Public),
+        );
+        if result_label != Label::Public {
+            self.replace_pending_hostcall_result_label(Some(result_label))?;
+        } else {
+            self.clear_pending_hostcall_result_label();
+        }
         Ok(Value::Bool(!canceled))
     }
 
@@ -1198,7 +1395,10 @@ impl InterpreterCore {
             })
     }
 
-    fn abort_signal_slots_cloned(&self, id: ObjectId) -> Result<AbortSignalSlots, InterpreterError> {
+    fn abort_signal_slots_cloned(
+        &self,
+        id: ObjectId,
+    ) -> Result<AbortSignalSlots, InterpreterError> {
         self.heap
             .get(id.0 as usize)
             .and_then(HeapObject::abort_signal_slots)
@@ -1272,35 +1472,45 @@ impl InterpreterCore {
         }
     }
 
-    /// ToBoolean of `init[key]`, false for a missing init.
-    fn event_init_flag(
+    /// ToBoolean of `init[key]`, false for a missing init, joining the
+    /// property and getter IFC provenance into `label`.
+    fn event_init_flag_observed(
         &mut self,
         module: &Ir3Module,
         init: &Value,
         key: &str,
+        label: &mut Label,
     ) -> Result<bool, InterpreterError> {
         if !init.is_object_like() {
             return Ok(false);
         }
-        Ok(self
-            .get_v(
-                module,
-                init,
-                &RuntimePropertyKey::String(JsString::from(key)),
-            )?
-            .is_truthy())
+        let prop_key = RuntimePropertyKey::String(JsString::from(key));
+        if let Value::Object(init_id) = *init {
+            *label = label.join(&self.runtime_property_label(init_id, &prop_key));
+        }
+        self.clear_pending_hostcall_result_label();
+        let value = self.get_v(module, init, &prop_key)?;
+        if let Some(get_label) = self.take_pending_hostcall_result_label() {
+            *label = label.join(&get_label);
+        }
+        Ok(value.is_truthy())
     }
 
-    fn event_family_to_string(
+    fn event_family_to_string_observed(
         &mut self,
         module: &Ir3Module,
         value: Value,
+        label: &mut Label,
     ) -> Result<String, InterpreterError> {
+        self.clear_pending_hostcall_result_label();
         let primitive = if value.is_object_like() {
             self.coerce_runtime_primitive(Some(module), value, true)?
         } else {
             value
         };
+        if let Some(coerce_label) = self.take_pending_hostcall_result_label() {
+            *label = label.join(&coerce_label);
+        }
         if matches!(primitive, Value::Symbol(_)) {
             return Err(Self::symbol_to_string_error());
         }
@@ -1464,7 +1674,7 @@ mod abort_graph_tests {
         core.seed_register(0, Value::Object(list))
             .expect("source register");
         match core
-            .abort_signal_any(module, RegRange { start: 0, count: 1 })
+            .abort_signal_any(module, RegRange { start: 0, count: 1 }, &Label::Public)
             .expect("composite signal")
         {
             Value::Object(signal) => signal,
@@ -1514,7 +1724,7 @@ mod abort_graph_tests {
         let first = any(&mut core, &module, &[a, b]);
         let second = any(&mut core, &module, &[first]);
         let live = any(&mut core, &module, &[b]);
-        core.signal_abort_with(&module, a, Value::str("cancel"))
+        core.signal_abort_with(&module, a, Value::str("cancel"), &Label::Public)
             .expect("abort a");
         assert!(
             core.event_array_objects(a, EventArraySlot::SignalDependents)
@@ -1531,7 +1741,7 @@ mod abort_graph_tests {
             assert!(core.signal_source_objects(signal).unwrap().is_empty());
             assert_eq!(core.abort_signal_reason(signal), Value::str("cancel"));
         }
-        core.signal_abort_with(&module, b, Value::str("later"))
+        core.signal_abort_with(&module, b, Value::str("later"), &Label::Public)
             .expect("abort b");
         assert_eq!(core.abort_signal_reason(live), Value::str("later"));
         assert_eq!(core.abort_signal_reason(second), Value::str("cancel"));
@@ -1568,7 +1778,7 @@ mod abort_graph_tests {
             let request = core.alloc_abort_signal().expect("request source");
             let combined = any(&mut core, &module, &[request, shared]);
             let nested = any(&mut core, &module, &[combined]);
-            core.signal_abort_with(&module, request, Value::Int(request_id))
+            core.signal_abort_with(&module, request, Value::Int(request_id), &Label::Public)
                 .expect("finish request");
             assert!(
                 core.event_array_objects(shared, EventArraySlot::SignalDependents)
@@ -1579,7 +1789,7 @@ mod abort_graph_tests {
             assert_eq!(core.abort_signal_reason(nested), Value::Int(request_id));
         }
         let last = any(&mut core, &module, &[shared]);
-        core.signal_abort_with(&module, shared, Value::str("shutdown"))
+        core.signal_abort_with(&module, shared, Value::str("shutdown"), &Label::Public)
             .expect("new subscriptions still work after pruning");
         assert_eq!(core.abort_signal_reason(last), Value::str("shutdown"));
         assert_eq!(
@@ -1632,12 +1842,14 @@ mod abort_graph_tests {
                 ("once", Value::Bool(flags[1])),
             ])
             .expect("listener options");
+        let mut label = Label::Public;
         core.event_target_add_listener(
             module,
             target,
             Value::str("work"),
             callback.clone(),
             Value::Object(options),
+            &mut label,
         )
         .expect("signal-bound listener");
         core.event_target_find_record(target, "work", &callback, flags[0])
@@ -1693,7 +1905,7 @@ mod abort_graph_tests {
             list,
             "idempotent unlink"
         );
-        core.abort_signal(&module, signal, Value::Undefined)
+        core.abort_signal(&module, signal, Value::Undefined, &Label::Public)
             .unwrap();
         assert!(core.record_slot(peer, "removed").is_truthy());
         assert!(
@@ -1724,8 +1936,13 @@ mod abort_graph_tests {
         let event = core
             .alloc_event("Event", "work", [false; 3], Value::Null)
             .unwrap();
-        core.event_target_dispatch(&module, &Value::Object(target), &Value::Object(event))
-            .unwrap();
+        core.event_target_dispatch(
+            &module,
+            &Value::Object(target),
+            &Value::Object(event),
+            &Label::Public,
+        )
+        .unwrap();
         assert!(
             core.event_array_objects(signal, EventArraySlot::SignalAlgorithms)
                 .unwrap()
@@ -1794,7 +2011,8 @@ mod abort_graph_tests {
         );
         core.event_target_remove_record(target, old).unwrap();
         let new = listen(&mut core, &module, target, second, callback, [false, false]);
-        core.abort_signal(&module, first, Value::Undefined).unwrap();
+        core.abort_signal(&module, first, Value::Undefined, &Label::Public)
+            .unwrap();
         assert_eq!(
             core.event_array_objects(target, EventArraySlot::Listeners)
                 .unwrap(),
@@ -1805,7 +2023,7 @@ mod abort_graph_tests {
                 .unwrap(),
             vec![new]
         );
-        core.abort_signal(&module, second, Value::Undefined)
+        core.abort_signal(&module, second, Value::Undefined, &Label::Public)
             .unwrap();
         assert!(
             core.event_array_objects(target, EventArraySlot::Listeners)
@@ -1851,7 +2069,7 @@ mod abort_graph_tests {
                 .unwrap(),
             vec![capture]
         );
-        core.abort_signal(&module, signal, Value::Undefined)
+        core.abort_signal(&module, signal, Value::Undefined, &Label::Public)
             .unwrap();
         assert!(
             core.event_array_objects(target, EventArraySlot::Listeners)
@@ -1871,7 +2089,7 @@ mod abort_graph_tests {
             listen(&mut core, &module, target, signal, callback, [false, false]);
             targets.push(target);
         }
-        core.abort_signal(&module, signal, Value::Undefined)
+        core.abort_signal(&module, signal, Value::Undefined, &Label::Public)
             .unwrap();
         assert_eq!(
             core.event_array_slot_id(signal, EventArraySlot::SignalAlgorithms),
@@ -1907,12 +2125,14 @@ mod abort_graph_tests {
         // the third allocation: its cancellation registration's new array.
         let before = core.heap.live_len();
         core.config.max_heap_objects = u32::try_from(before + 2).unwrap();
+        let mut label = Label::Public;
         core.event_target_add_listener(
             &module,
             target,
             Value::str("work"),
             callback,
             Value::Object(options),
+            &mut label,
         )
         .expect_err("cancellation registration must fail at the object limit");
         assert_eq!(
@@ -1952,12 +2172,14 @@ mod abort_graph_tests {
                 ("__type", Value::str(PROTECTED_ABORT_LISTENER_BRAND)),
             ])
             .unwrap();
+        let mut label = Label::Public;
         core.event_target_add_listener(
             &module,
             signal,
             Value::str("abort"),
             ordinary,
             Value::Object(options),
+            &mut label,
         )
         .unwrap();
         let ordinary = core
@@ -1992,8 +2214,13 @@ mod abort_graph_tests {
             slots.stop_immediate = true;
         })
         .unwrap();
-        core.event_target_dispatch(&module, &Value::Object(signal), &Value::Object(event))
-            .unwrap();
+        core.event_target_dispatch(
+            &module,
+            &Value::Object(signal),
+            &Value::Object(event),
+            &Label::Public,
+        )
+        .unwrap();
         assert!(!core.record_slot(ordinary, "removed").is_truthy());
         assert!(core.record_slot(protected, "removed").is_truthy());
         assert_eq!(
@@ -2013,12 +2240,14 @@ mod abort_graph_tests {
         let signal = core.alloc_abort_signal().unwrap();
         let callback =
             Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::ArrayIsArray));
+        let mut label = Label::Public;
         core.event_target_add_listener(
             &module,
             signal,
             Value::str("abort"),
             callback.clone(),
             Value::Undefined,
+            &mut label,
         )
         .unwrap();
         let original = core

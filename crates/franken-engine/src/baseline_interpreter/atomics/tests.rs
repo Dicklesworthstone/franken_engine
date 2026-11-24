@@ -86,7 +86,7 @@ fn partial_notifications_preserve_fifo_across_interleaved_buffers_and_offsets() 
                 _ => (&a, 1),
             };
             original.push(
-                core.atomics_add_async_waiter(view, offset, f64::INFINITY)
+                core.atomics_add_async_waiter(view, offset, f64::INFINITY, &Label::Public)
                     .unwrap(),
             );
         }
@@ -138,7 +138,10 @@ fn notification_reuses_the_queue_allocation_and_releases_all_waiter_charges() {
         let (mut core, a, _) = fixture(throughput);
         let mut promises = Vec::new();
         for _ in 0..512 {
-            promises.push(core.atomics_add_async_waiter(&a, 0, f64::INFINITY).unwrap());
+            promises.push(
+                core.atomics_add_async_waiter(&a, 0, f64::INFINITY, &Label::Public)
+                    .unwrap(),
+            );
         }
         let pointer = core.atomics_async_waiters.as_ptr();
         let capacity = core.atomics_async_waiters.capacity();
@@ -165,11 +168,17 @@ fn notification_reuses_the_queue_allocation_and_releases_all_waiter_charges() {
 fn completed_waiters_retire_both_timer_indexes_but_leave_live_timeouts_owned() {
     for throughput in [false, true] {
         let (mut core, a, b) = fixture(throughput);
-        let first = core.atomics_add_async_waiter(&a, 0, 100_000.0).unwrap();
+        let first = core
+            .atomics_add_async_waiter(&a, 0, 100_000.0, &Label::Public)
+            .unwrap();
         let first_timer = core.atomics_async_waiters.last().unwrap().timer_id.unwrap();
-        let other = core.atomics_add_async_waiter(&b, 0, 100_000.0).unwrap();
+        let other = core
+            .atomics_add_async_waiter(&b, 0, 100_000.0, &Label::Public)
+            .unwrap();
         let other_timer = core.atomics_async_waiters.last().unwrap().timer_id.unwrap();
-        let expired = core.atomics_add_async_waiter(&a, 0, 100_000.0).unwrap();
+        let expired = core
+            .atomics_add_async_waiter(&a, 0, 100_000.0, &Label::Public)
+            .unwrap();
         let expired_timer = core.atomics_async_waiters.last().unwrap().timer_id.unwrap();
         // Inject the timer's actual terminal promise state, without relying on
         // wall-clock sleeps or pretending this unit test drives the event loop.
@@ -209,7 +218,9 @@ fn completed_waiters_retire_both_timer_indexes_but_leave_live_timeouts_owned() {
 fn work_refusal_does_not_unlink_a_pending_waiter_or_cancel_its_timeout() {
     for throughput in [false, true] {
         let (mut core, a, _) = fixture(throughput);
-        let promise = core.atomics_add_async_waiter(&a, 0, 100_000.0).unwrap();
+        let promise = core
+            .atomics_add_async_waiter(&a, 0, 100_000.0, &Label::Public)
+            .unwrap();
         let timer = core.atomics_async_waiters[0].timer_id.unwrap();
         let limit = core.config.instruction_budget;
         core.config.instruction_budget = 0;
@@ -238,7 +249,9 @@ fn work_refusal_does_not_unlink_a_pending_waiter_or_cancel_its_timeout() {
 fn settlement_admission_failure_keeps_the_waiter_available_for_retry() {
     for throughput in [false, true] {
         let (mut core, a, _) = fixture(throughput);
-        let promise = core.atomics_add_async_waiter(&a, 0, 100_000.0).unwrap();
+        let promise = core
+            .atomics_add_async_waiter(&a, 0, 100_000.0, &Label::Public)
+            .unwrap();
         let timer = core.atomics_async_waiters[0].timer_id.unwrap();
         let limit = core.config.max_total_memory_bytes;
         core.config.max_total_memory_bytes = core.estimated_memory_bytes();
@@ -274,7 +287,9 @@ fn settlement_admission_failure_keeps_the_waiter_available_for_retry() {
 #[test]
 fn zero_count_never_settles_a_live_waiter() {
     let (mut core, a, _) = fixture(false);
-    let promise = core.atomics_add_async_waiter(&a, 0, f64::INFINITY).unwrap();
+    let promise = core
+        .atomics_add_async_waiter(&a, 0, f64::INFINITY, &Label::Public)
+        .unwrap();
     assert_eq!(
         core.notify_atomics_waiters(a.buffer, 0, 0.0, &Label::Public)
             .unwrap(),
@@ -321,6 +336,57 @@ fn enormous_finite_wait_timeout_cannot_saturate_the_virtual_clock() {
         assert!(
             (ATOMICS_MAX_TIMEOUT_MS..ATOMICS_MAX_TIMEOUT_MS + 1000).contains(&now),
             "large finite wait advanced virtual time to {now}"
+        );
+        accounted(&core);
+    }
+}
+
+#[test]
+fn wait_async_timeout_and_notify_preserve_ifc_labels() {
+    for expected_label in [Label::Public, Label::Secret] {
+        // 1. Timeout path: PendingTimerTaskKind::PromiseResolve must carry the
+        //    waiter's creation label when fulfilling with "timed-out".
+        let (mut core, a, _) = fixture(false);
+        let timed_out_promise = core
+            .atomics_add_async_waiter(&a, 0, 10.0, &expected_label)
+            .unwrap();
+        accounted(&core);
+        assert_eq!(
+            core.promise_store.get(timed_out_promise).unwrap().label,
+            expected_label
+        );
+        let (&seq, _) = core
+            .pending_timer_tasks
+            .iter()
+            .next()
+            .expect("scheduled timeout task");
+        let task = core.pending_timer_tasks.remove(&seq).unwrap();
+        core.execute_pending_timer_task(task, None).unwrap();
+        fulfilled(&core, timed_out_promise, "timed-out");
+        assert_eq!(
+            core.promise_store.get(timed_out_promise).unwrap().label,
+            expected_label,
+            "waitAsync timeout must preserve waiter IFC label"
+        );
+        core.prune_settled_atomics_waiters();
+        accounted(&core);
+
+        // 2. Notify path: a Public Atomics.notify waking a Secret waiter must
+        //    preserve the waiter's Secret label on the fulfilled "ok" promise.
+        let (mut core, a, _) = fixture(false);
+        let notified_promise = core
+            .atomics_add_async_waiter(&a, 0, f64::INFINITY, &expected_label)
+            .unwrap();
+        assert_eq!(
+            core.notify_atomics_waiters(a.buffer, 0, 1.0, &Label::Public)
+                .unwrap(),
+            1
+        );
+        fulfilled(&core, notified_promise, "ok");
+        assert_eq!(
+            core.promise_store.get(notified_promise).unwrap().label,
+            expected_label,
+            "Public notify must not erase waiter IFC label"
         );
         accounted(&core);
     }

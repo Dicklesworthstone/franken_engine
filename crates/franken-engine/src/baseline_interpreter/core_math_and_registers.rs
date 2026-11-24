@@ -3625,7 +3625,13 @@ impl InterpreterCore {
                 };
                 (handler_id, label.clone())
             }
-            PendingTimerTaskKind::PromiseResolve { .. } => (u32::MAX, Label::Public),
+            PendingTimerTaskKind::PromiseResolve { promise, .. } => (
+                u32::MAX,
+                self.promise_store
+                    .get(*promise)
+                    .map(|record| record.label.clone())
+                    .unwrap_or(Label::Public),
+            ),
         };
         let previous_promise_bytes = self.promise_runtime_memory_bytes();
         let closure_handle = crate::closure_model::ClosureHandle(handler_id);

@@ -2470,6 +2470,16 @@ impl InterpreterCore {
                 self.check_temporary_memory_budget(Self::estimate_url_search_params_state_bytes(
                     state,
                 ))?;
+                let label = self.join_arg_range_label(args)?;
+                let label =
+                    self.join_owned_label_with_temporary_budget(label, &state.lifecycle_label)?;
+                let label = match self.object_mutation_labels.get(&object_id) {
+                    Some(mutation_label) => {
+                        self.join_owned_label_with_temporary_budget(label, mutation_label)?
+                    }
+                    None => label,
+                };
+                lifecycle_label = Some(label);
                 state.pairs.clone()
             }
             Some(value) if value.is_object_like() => {
@@ -17137,7 +17147,8 @@ impl InterpreterCore {
                 } else {
                     Value::Undefined
                 };
-                self.timers_promises_schedule_from_values(delay_val, &value, false)
+                let label = self.join_arg_range_label(args)?;
+                self.timers_promises_schedule_from_values(delay_val, &value, false, label)
             }
 
             "builtin:TimersPromisesSetImmediate" => {
@@ -17147,7 +17158,8 @@ impl InterpreterCore {
                 } else {
                     Value::Undefined
                 };
-                self.timers_promises_schedule_from_values(None, &value, true)
+                let label = self.join_arg_range_label(args)?;
+                self.timers_promises_schedule_from_values(None, &value, true, label)
             }
 
             "builtin:TimersPromisesSetInterval" => {
@@ -17165,6 +17177,8 @@ impl InterpreterCore {
                 } else {
                     Value::Undefined
                 };
+                let label = self.join_arg_range_label(args)?;
+                let label = self.join_value_intrinsic_ifc_label(label, &value)?;
                 let object_id = self.alloc_branded_object(
                     TIMERS_PROMISES_INTERVAL_TYPE,
                     &[
@@ -17199,6 +17213,9 @@ impl InterpreterCore {
                         BuiltinFunction::new_kind(BuiltinFunctionKind::AsyncGeneratorIteratorSelf),
                     )),
                 )?;
+                if label != Label::Public {
+                    self.join_object_mutation_label(object_id, &label)?;
+                }
                 Ok(Value::Object(object_id))
             }
 

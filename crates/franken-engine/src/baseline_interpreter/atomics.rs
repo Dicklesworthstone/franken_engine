@@ -311,7 +311,10 @@ impl InterpreterCore {
                 let (is_async, value) = match settled {
                     Some(outcome) => (false, Value::str(outcome)),
                     None => {
-                        let promise = self.atomics_add_async_waiter(view, index, timeout)?;
+                        let waiter_label =
+                            observed_label.join(&self.binary_storage_label(view.buffer));
+                        let promise =
+                            self.atomics_add_async_waiter(view, index, timeout, &waiter_label)?;
                         (true, Value::Promise(promise.0))
                     }
                 };
@@ -343,7 +346,8 @@ impl InterpreterCore {
                     return Ok(Value::Int(0));
                 }
                 let byte_index = Self::atomics_byte_index(view, index);
-                self.notify_atomics_waiters(view.buffer, byte_index, count, observed_label)
+                let notify_label = observed_label.join(&self.binary_storage_label(view.buffer));
+                self.notify_atomics_waiters(view.buffer, byte_index, count, &notify_label)
                     .map(Value::Int)
             }
             _ => Err(InterpreterError::TypeError {
@@ -385,10 +389,15 @@ impl InterpreterCore {
                 }
                 let promise = waiter.promise;
                 attempted_settlement = true;
+                let waiter_label = self
+                    .promise_store
+                    .get(promise)
+                    .map(|record| record.label.join(label))
+                    .unwrap_or_else(|_| label.clone());
                 self.fulfill_promise(
                     promise,
                     crate::object_model::JsValue::Str("ok".to_string()),
-                    label.clone(),
+                    waiter_label,
                 )?;
                 woken += 1;
             }
@@ -592,9 +601,16 @@ impl InterpreterCore {
         view: &TypedArrayView,
         index: usize,
         timeout: f64,
+        observed_label: &Label,
     ) -> Result<crate::promise_model::PromiseHandle, InterpreterError> {
         self.prune_settled_atomics_waiters();
         let promise = self.create_promise()?;
+        if *observed_label != Label::Public
+            && let Err(error) = self.join_pending_promise_label(promise, observed_label)
+        {
+            self.rollback_fresh_promise(promise);
+            return Err(error);
+        }
         if let Err(error) = self.apply_memory_component_delta(0, ATOMICS_WAITER_BYTES) {
             self.rollback_fresh_promise(promise);
             return Err(error);

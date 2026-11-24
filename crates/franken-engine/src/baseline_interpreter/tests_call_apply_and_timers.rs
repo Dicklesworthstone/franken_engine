@@ -7984,6 +7984,194 @@ mod event_loop_timer_microtask_tests {
     }
 
     #[test]
+    fn timers_promises_preserve_ifc_labels_across_timeout_immediate_and_interval() {
+        for expected_label in [Label::Public, Label::Secret] {
+            // 1. timers/promises setTimeout(delay, value)
+            let mut core = test_core("timers-promises-timeout-ifc");
+            core.sync_estimated_memory_bytes().unwrap();
+            core.write_reg_with_label(0, Value::Int(5), Label::Public)
+                .unwrap();
+            core.write_reg_with_label(1, Value::str("token"), expected_label.clone())
+                .unwrap();
+            let Value::Promise(promise_id) = core
+                .dispatch_builtin_hostcall(
+                    "builtin:TimersPromisesSetTimeout",
+                    RegRange { start: 0, count: 2 },
+                    None,
+                )
+                .unwrap()
+            else {
+                panic!("TimersPromisesSetTimeout must return a Promise");
+            };
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+            let (&seq, _) = core.pending_timer_tasks.iter().next().unwrap();
+            let task = core.pending_timer_tasks.remove(&seq).unwrap();
+            core.execute_pending_timer_task(task, None).unwrap();
+            let record = core
+                .promise_store
+                .get(crate::promise_model::PromiseHandle(promise_id))
+                .unwrap();
+            assert_eq!(
+                record.state,
+                crate::promise_model::PromiseState::Fulfilled(crate::object_model::JsValue::Str(
+                    "token".to_string()
+                ))
+            );
+            assert_eq!(
+                record.label, expected_label,
+                "timers/promises setTimeout must preserve argument provenance"
+            );
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+
+            // 2. timers/promises setImmediate(value)
+            let mut core = test_core("timers-promises-immediate-ifc");
+            core.sync_estimated_memory_bytes().unwrap();
+            core.write_reg_with_label(0, Value::str("now"), expected_label.clone())
+                .unwrap();
+            let Value::Promise(promise_id) = core
+                .dispatch_builtin_hostcall(
+                    "builtin:TimersPromisesSetImmediate",
+                    RegRange { start: 0, count: 1 },
+                    None,
+                )
+                .unwrap()
+            else {
+                panic!("TimersPromisesSetImmediate must return a Promise");
+            };
+            let (&seq, _) = core.pending_timer_tasks.iter().next().unwrap();
+            let task = core.pending_timer_tasks.remove(&seq).unwrap();
+            core.execute_pending_timer_task(task, None).unwrap();
+            let record = core
+                .promise_store
+                .get(crate::promise_model::PromiseHandle(promise_id))
+                .unwrap();
+            assert_eq!(
+                record.label, expected_label,
+                "timers/promises setImmediate must preserve argument provenance"
+            );
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+
+            // 3. timers/promises setInterval(delay, value) with unlabeled receiver
+            let mut core = test_core("timers-promises-interval-ifc");
+            core.sync_estimated_memory_bytes().unwrap();
+            core.write_reg_with_label(0, Value::Int(5), Label::Public)
+                .unwrap();
+            core.write_reg_with_label(1, Value::str("tick"), expected_label.clone())
+                .unwrap();
+            let interval = core
+                .dispatch_builtin_hostcall(
+                    "builtin:TimersPromisesSetInterval",
+                    RegRange { start: 0, count: 2 },
+                    None,
+                )
+                .unwrap();
+            let Value::Promise(step_promise) = core
+                .timers_promises_interval_step(
+                    Some(interval),
+                    None,
+                    RegRange { start: 0, count: 0 },
+                    false,
+                )
+                .unwrap()
+            else {
+                panic!("timers_promises_interval_step must return a Promise");
+            };
+            let record = core
+                .promise_store
+                .get(crate::promise_model::PromiseHandle(step_promise))
+                .unwrap();
+            assert_eq!(
+                record.label, expected_label,
+                "timers/promises setInterval step must preserve creation provenance"
+            );
+            let crate::promise_model::PromiseState::Fulfilled(
+                crate::object_model::JsValue::Object(result_obj),
+            ) = record.state
+            else {
+                panic!("setInterval step must fulfill with iterator result object");
+            };
+            let result_id = ObjectId(result_obj.0);
+            assert_eq!(
+                core.own_property_label(result_id, "value"),
+                expected_label,
+                "iterator result value property must preserve setInterval provenance"
+            );
+            assert_eq!(
+                core.own_property_label(result_id, "done"),
+                expected_label,
+                "iterator result done property must preserve setInterval provenance"
+            );
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn url_search_params_clone_preserves_lifecycle_label() {
+        for expected_label in [Label::Public, Label::Secret] {
+            let mut core = test_core("url-search-params-clone-ifc");
+            core.sync_estimated_memory_bytes().unwrap();
+            let Value::Object(source_id) = core
+                .construct_url_search_params(None, RegRange { start: 0, count: 0 })
+                .unwrap()
+            else {
+                panic!("construct_url_search_params must return an object");
+            };
+            core.mutate_url_search_params(
+                source_id,
+                UrlSearchParamsMutation::Set("token".to_string(), "value".to_string()),
+                &expected_label,
+            )
+            .unwrap();
+            assert_eq!(
+                core.url_search_params[&source_id].lifecycle_label,
+                expected_label
+            );
+
+            // Pass the mutated URLSearchParams via an unlabeled Public register
+            // so cloning must observe state.lifecycle_label directly.
+            core.write_reg_with_label(0, Value::Object(source_id), Label::Public)
+                .unwrap();
+            let Value::Object(cloned_id) = core
+                .construct_url_search_params(None, RegRange { start: 0, count: 1 })
+                .unwrap()
+            else {
+                panic!("cloned URLSearchParams must be an object");
+            };
+            assert_ne!(cloned_id, source_id);
+            assert_eq!(
+                core.url_search_params[&cloned_id].pairs,
+                vec![("token".to_string(), "value".to_string())]
+            );
+            assert_eq!(
+                core.url_search_params[&cloned_id].lifecycle_label, expected_label,
+                "new URLSearchParams(existing) must preserve existing lifecycle_label"
+            );
+            assert_eq!(
+                core.take_pending_hostcall_result_label()
+                    .unwrap_or(Label::Public),
+                expected_label,
+                "cloned URLSearchParams result register label must reflect lifecycle_label"
+            );
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+        }
+    }
+
+    #[test]
     fn timer_ordering() {
         // Shorter-delay timers must fire before longer-delay timers, even when
         // scheduled in the opposite order. Observed via the deterministic

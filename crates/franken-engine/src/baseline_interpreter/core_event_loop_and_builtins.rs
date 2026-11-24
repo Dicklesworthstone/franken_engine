@@ -1058,7 +1058,7 @@ impl InterpreterCore {
     }
 
     /// Enqueue a PromiseResolveThenableJob (memory-preflighted, mirroring
-    /// [`Self::queue_microtask_from_value`]).
+    /// [`Self::queue_microtask_from_value_with_label`]).
     pub(super) fn enqueue_resolve_thenable(
         &mut self,
         promise: crate::promise_model::PromiseHandle,
@@ -2123,8 +2123,12 @@ impl InterpreterCore {
             PendingTimerTaskKind::PromiseResolve { promise, value } => {
                 self.active_timers.remove(&task.timer_id);
                 self.unref_timer_ids.remove(&task.timer_id);
-                let result =
-                    self.fulfill_promise(promise, value, crate::ifc_artifacts::Label::Public);
+                let label = self
+                    .promise_store
+                    .get(promise)
+                    .map(|record| record.label.clone())
+                    .unwrap_or(Label::Public);
+                let result = self.fulfill_promise(promise, value, label);
                 self.estimated_memory_bytes =
                     self.estimated_memory_bytes.saturating_sub(retained_bytes);
                 result
@@ -2565,6 +2569,7 @@ impl InterpreterCore {
         delay: Option<Value>,
         value: &Value,
         immediate: bool,
+        registration_label: Label,
     ) -> Result<Value, InterpreterError> {
         let delay_ms = if immediate {
             0
@@ -2574,8 +2579,19 @@ impl InterpreterCore {
                 None => 1,
             }
         };
+        let mut label = registration_label;
+        if let Some(exec_ctx) = self.active_execution_context_label() {
+            label = self.join_owned_label_with_temporary_budget(label, exec_ctx)?;
+        }
+        label = self.join_value_intrinsic_ifc_label(label, value)?;
         let timer_id = self.next_timer_id;
         let promise = self.create_promise()?;
+        if label != Label::Public
+            && let Err(error) = self.join_pending_promise_label(promise, &label)
+        {
+            self.rollback_fresh_promise(promise);
+            return Err(error);
+        }
         let task = PendingTimerTask {
             timer_id,
             kind: PendingTimerTaskKind::PromiseResolve {
@@ -2652,6 +2668,10 @@ impl InterpreterCore {
                 label = receiver_label.clone();
             }
         }
+        if let Some(interval_label) = self.object_mutation_labels.get(&interval) {
+            label = self.join_owned_label_with_temporary_budget(label, interval_label)?;
+        }
+        label = self.join_value_intrinsic_ifc_label(label, &value)?;
         let next_value = if finish || done {
             if !done {
                 self.mutate_heap(|heap| {
@@ -2670,9 +2690,48 @@ impl InterpreterCore {
                 .advance_to(now.saturating_add(delay_ms));
             Some(value)
         };
-        let result = self.alloc_iterator_result_object(next_value)?;
+        let result = self.alloc_iterator_result_object_with_label(next_value, &label, &label)?;
         let promise = self.create_fulfilled_promise(Self::value_to_js_value(&result), label)?;
         Ok(Value::Promise(promise.0))
+    }
+
+    /// Join any intrinsic/backing IFC label carried by an object or promise
+    /// value onto `base`, preflighting any label growth against the temporary
+    /// memory budget.
+    pub(super) fn join_value_intrinsic_ifc_label(
+        &self,
+        mut base: Label,
+        value: &Value,
+    ) -> Result<Label, InterpreterError> {
+        match value {
+            Value::Object(object_id) => {
+                if let Some(object_label) = self.object_mutation_labels.get(object_id) {
+                    base = self.join_owned_label_with_temporary_budget(base, object_label)?;
+                }
+                if let Some(binary_label) = self.binary_storage_label_ref(*object_id) {
+                    base = self.join_owned_label_with_temporary_budget(base, binary_label)?;
+                }
+                if let Some(url_label) = self.url_state_label_ref(*object_id) {
+                    base = self.join_owned_label_with_temporary_budget(base, url_label)?;
+                }
+                if let Some(stream_label) = self.stream_state_label_ref(*object_id) {
+                    base = self.join_owned_label_with_temporary_budget(base, stream_label)?;
+                }
+                if let Some(cluster_label) = self.cluster_state_label_ref(*object_id) {
+                    base = self.join_owned_label_with_temporary_budget(base, cluster_label)?;
+                }
+            }
+            Value::Promise(handle) => {
+                if let Ok(record) = self
+                    .promise_store
+                    .get(crate::promise_model::PromiseHandle(*handle))
+                {
+                    base = self.join_owned_label_with_temporary_budget(base, &record.label)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(base)
     }
 
     /// bd-suwvw: true when every pending macrotask is a timer whose handle was

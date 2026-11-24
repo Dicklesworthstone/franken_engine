@@ -11978,17 +11978,30 @@ impl InterpreterCore {
         result_promise: crate::promise_model::PromiseHandle,
         label: &Label,
     ) -> Result<(), InterpreterError> {
+        self.join_pending_promise_label(result_promise, label)
+    }
+
+    /// Join an IFC label onto a pending Promise record with exact memory
+    /// preflight accounting before mutating the store.
+    pub(super) fn join_pending_promise_label(
+        &mut self,
+        promise: crate::promise_model::PromiseHandle,
+        label: &Label,
+    ) -> Result<(), InterpreterError> {
+        if *label == Label::Public {
+            return Ok(());
+        }
         let previous_store_bytes = self.promise_store.estimated_memory_bytes();
         let next_store_bytes = self
             .promise_store
-            .projected_join_label_memory_bytes(result_promise, label)
+            .projected_join_label_memory_bytes(promise, label)
             .map_err(|error| InterpreterError::InternalError {
-                details: format!("missing native combinator result: {error}"),
+                details: format!("missing pending promise for label join: {error}"),
             })?;
         self.apply_memory_component_delta(previous_store_bytes, next_store_bytes)?;
         self.promise_store
-            .join_label(result_promise, label)
-            .expect("preflighted combinator result remains valid");
+            .join_label(promise, label)
+            .expect("preflighted pending promise remains valid");
         Ok(())
     }
 

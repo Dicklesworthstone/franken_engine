@@ -1408,10 +1408,8 @@ impl InterpreterCore {
                                 self.release_await_carrier(*result_promise);
                                 return outcome;
                             }
-                            if let Some(context) = self
-                                .async_generator_runtime
-                                .continuations
-                                .remove(&result_promise.0)
+                            if let Some(context) =
+                                self.take_async_generator_continuation(result_promise.0)
                             {
                                 self.resume_async_generator_task(
                                     context,
@@ -1570,10 +1568,8 @@ impl InterpreterCore {
                             self.release_await_carrier(*result_promise);
                             return outcome;
                         }
-                        if let Some(context) = self
-                            .async_generator_runtime
-                            .continuations
-                            .remove(&result_promise.0)
+                        if let Some(context) =
+                            self.take_async_generator_continuation(result_promise.0)
                         {
                             self.resume_async_generator_task(
                                 context,

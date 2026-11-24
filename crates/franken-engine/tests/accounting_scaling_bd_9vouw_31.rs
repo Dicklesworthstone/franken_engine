@@ -190,3 +190,21 @@ fn pending_timers_do_not_make_each_turn_walk_the_heap_bd_j9r60() {
         |n| n.to_string(),
     );
 }
+
+#[test]
+fn async_generator_resumes_do_not_rederive_the_whole_estimate() {
+    // Every async generator await/settlement used to call
+    // sync_estimated_memory_bytes(), re-walking interpreter state on every
+    // yield and walking all pending continuations on every request/await.
+    // Node v22.2.0 prints n*(n-1)/2.
+    assert_linear(
+        "async_gen_loop",
+        |n| {
+            format!(
+                "async function* ag(n){{ for (let i=0;i<n;i++) yield i }} \
+                 (async()=>{{ let s=0; for await (const v of ag({n})) s+=v; console.log(s) }})();"
+            )
+        },
+        |n| (n * (n - 1) / 2).to_string(),
+    );
+}

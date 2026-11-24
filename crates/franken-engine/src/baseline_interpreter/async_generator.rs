@@ -72,7 +72,8 @@ pub(super) struct AsyncGeneratorContinuation {
 #[derive(Debug, Default)]
 pub(super) struct AsyncGeneratorRuntime {
     pub(super) active: Option<u32>,
-    pub(super) continuations: BTreeMap<u32, AsyncGeneratorContinuation>,
+    continuations: BTreeMap<u32, AsyncGeneratorContinuation>,
+    continuations_bytes: u64,
 }
 
 impl AsyncGeneratorObject {
@@ -116,6 +117,62 @@ impl AsyncGeneratorObject {
 }
 
 impl AsyncGeneratorRuntime {
+    pub(super) fn insert_continuation(&mut self, ticket: u32, context: AsyncGeneratorContinuation) {
+        let added = InterpreterCore::async_generator_continuation_bytes(&context);
+        if let Some(previous) = self.continuations.insert(ticket, context) {
+            self.continuations_bytes = self.continuations_bytes.saturating_sub(
+                InterpreterCore::async_generator_continuation_bytes(&previous),
+            );
+        }
+        self.continuations_bytes = self.continuations_bytes.saturating_add(added);
+    }
+
+    pub(super) fn remove_continuation(
+        &mut self,
+        ticket: u32,
+    ) -> Option<AsyncGeneratorContinuation> {
+        let context = self.continuations.remove(&ticket)?;
+        self.continuations_bytes = self.continuations_bytes.saturating_sub(
+            InterpreterCore::async_generator_continuation_bytes(&context),
+        );
+        Some(context)
+    }
+
+    pub(super) fn retain_continuations(
+        &mut self,
+        mut keep: impl FnMut(&u32, &mut AsyncGeneratorContinuation) -> bool,
+    ) {
+        let mut released = 0u64;
+        self.continuations.retain(|ticket, context| {
+            if keep(ticket, context) {
+                true
+            } else {
+                released = released
+                    .saturating_add(InterpreterCore::async_generator_continuation_bytes(context));
+                false
+            }
+        });
+        self.continuations_bytes = self.continuations_bytes.saturating_sub(released);
+    }
+
+    pub(super) fn continuations_memory_bytes(&self) -> u64 {
+        #[cfg(test)]
+        debug_assert_eq!(
+            self.continuations_bytes,
+            self.continuations_memory_bytes_by_walk(),
+            "async generator continuations running total drifted from full walk"
+        );
+        self.continuations_bytes
+    }
+
+    pub(super) fn continuations_memory_bytes_by_walk(&self) -> u64 {
+        InterpreterCore::saturating_sum(
+            self.continuations
+                .values()
+                .map(InterpreterCore::async_generator_continuation_bytes),
+        )
+    }
+
     /// Visit the async generator each pending await continuation resumes
     /// (collector roots, bd-9vouw.57).
     pub(super) fn for_each_generator(&self, mut visit: impl FnMut(u32)) {
@@ -351,7 +408,7 @@ impl InterpreterCore {
         self.json_release_temporary(saved_label_bytes);
         match outcome {
             Ok((result, result_label)) => {
-                if let Some(awaited) = self.async_generators[id as usize].awaited.take() {
+                if let Some(awaited) = self.take_async_generator_awaited(id) {
                     if matches!(
                         self.async_generators[id as usize].awaited_kind,
                         AwaitKind::DelegateYield
@@ -492,6 +549,8 @@ impl InterpreterCore {
                 owned_source,
                 exact_value,
             };
+            #[cfg(test)]
+            let entry_drift = self.memory_walk_drift();
             let context_bytes = Self::async_generator_continuation_bytes(&context);
             // A mere temporary check lets the Promise reaction consume the
             // same headroom before the context is installed. Reserve ownership
@@ -507,12 +566,16 @@ impl InterpreterCore {
             };
             context.ticket = Some(ticket);
             self.async_generator_runtime
-                .continuations
-                .insert(ticket.0, context);
+                .insert_continuation(ticket.0, context);
             self.async_generators[id as usize].phase = AsyncGeneratorPhase::SuspendedAwait;
-            // The reserved bytes now belong to the published continuation.
-            // Reconcile any operand ownership transferred out of the activation.
-            self.sync_estimated_memory_bytes()?;
+            // The reserved bytes now belong to the published continuation, and
+            // any activation-owned `awaited` operand was released on transfer.
+            #[cfg(test)]
+            debug_assert_eq!(
+                self.memory_walk_drift(),
+                entry_drift,
+                "async generator await accounting drifted"
+            );
             Ok(())
         })();
         if outcome.is_err() {
@@ -855,13 +918,24 @@ impl InterpreterCore {
                 self.reject_promise(promise, reason, label)?;
             }
         }
-        self.async_generators[id as usize].requests.pop_front();
+        #[cfg(test)]
+        let entry_drift = self.memory_walk_drift();
+        if let Some(settled) = self.async_generators[id as usize].requests.pop_front() {
+            self.estimated_memory_bytes = self
+                .estimated_memory_bytes
+                .saturating_sub(Self::async_generator_request_bytes(&settled));
+        }
         self.async_generators[id as usize].phase = if done {
             AsyncGeneratorPhase::Completed
         } else {
             AsyncGeneratorPhase::SuspendedYield
         };
-        self.sync_estimated_memory_bytes()?;
+        #[cfg(test)]
+        debug_assert_eq!(
+            self.memory_walk_drift(),
+            entry_drift,
+            "async generator settlement accounting drifted"
+        );
         Ok(())
     }
 
@@ -911,26 +985,82 @@ impl InterpreterCore {
         Ok(Value::Object(object))
     }
 
+    pub(super) fn take_async_generator_continuation(
+        &mut self,
+        ticket: u32,
+    ) -> Option<AsyncGeneratorContinuation> {
+        #[cfg(test)]
+        let entry_drift = self.memory_walk_drift();
+        let context = self.async_generator_runtime.remove_continuation(ticket)?;
+        self.estimated_memory_bytes = self
+            .estimated_memory_bytes
+            .saturating_sub(Self::async_generator_continuation_bytes(&context));
+        #[cfg(test)]
+        debug_assert_eq!(
+            self.memory_walk_drift(),
+            entry_drift,
+            "async generator continuation release accounting drifted"
+        );
+        Some(context)
+    }
+
+    fn take_async_generator_awaited(&mut self, id: u32) -> Option<LabeledReturn> {
+        #[cfg(test)]
+        let entry_drift = self.memory_walk_drift();
+        let awaited = self.async_generators[id as usize].awaited.take()?;
+        self.estimated_memory_bytes = self
+            .estimated_memory_bytes
+            .saturating_sub(Self::estimate_labeled_return_bytes(&awaited));
+        #[cfg(test)]
+        debug_assert_eq!(
+            self.memory_walk_drift(),
+            entry_drift,
+            "async generator awaited release accounting drifted"
+        );
+        Some(awaited)
+    }
+
     pub(super) fn complete_async_generator_activation(&mut self, id: u32) {
+        #[cfg(test)]
+        let entry_drift = self.memory_walk_drift();
+        let backing_index = self.async_generators[id as usize].generator_id as usize;
+        // A backing generator started through its parameter prologue at the
+        // call (bd-9vouw.49) holds an activation even before the first
+        // next(); release it, any cold-cell ledger entries, and any async
+        // generator awaited/delegation state as one delta.
+        let previous_bytes =
+            Self::estimate_async_generator_bytes(&self.async_generators[id as usize])
+                .saturating_add(Self::estimate_generator_bytes(
+                    &self.generators[backing_index],
+                ))
+                .saturating_add(self.closures_memory_bytes())
+                .saturating_add(self.scope_chain_memory_bytes());
         let generator = &mut self.async_generators[id as usize];
         generator.phase = AsyncGeneratorPhase::Completed;
         generator.awaited = None;
         generator.delegation = None;
-        let backing_index = generator.generator_id as usize;
-        // A backing generator started through its parameter prologue at the
-        // call (bd-9vouw.49) holds an activation even before the first
-        // next(); release it and any pending invocation as one delta.
-        let retained_bytes = Self::estimate_generator_bytes(&self.generators[backing_index]);
         let backing = &mut self.generators[backing_index];
         backing.phase = GeneratorPhase::Completed;
         backing.invocation = None;
         backing.resume_dst = None;
         self.closures
             .replace_activation(&mut self.generators[backing_index].execution, None);
-        let released_bytes = retained_bytes.saturating_sub(Self::estimate_generator_bytes(
-            &self.generators[backing_index],
-        ));
-        self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_sub(released_bytes);
+        let next_bytes = Self::estimate_async_generator_bytes(&self.async_generators[id as usize])
+            .saturating_add(Self::estimate_generator_bytes(
+                &self.generators[backing_index],
+            ))
+            .saturating_add(self.closures_memory_bytes())
+            .saturating_add(self.scope_chain_memory_bytes());
+        self.estimated_memory_bytes = self
+            .estimated_memory_bytes
+            .saturating_sub(previous_bytes)
+            .saturating_add(next_bytes);
+        #[cfg(test)]
+        debug_assert_eq!(
+            self.memory_walk_drift(),
+            entry_drift,
+            "async generator activation completion accounting drifted"
+        );
     }
 
     /// Async requests may finish or suspend without executing enough bytecode
@@ -975,8 +1105,7 @@ impl InterpreterCore {
         // another generator or ordinary Promise reaction may share a source.
         let promise_store = &mut self.promise_store;
         self.async_generator_runtime
-            .continuations
-            .retain(|ticket, context| {
+            .retain_continuations(|ticket, context| {
                 if context.generator_id != id {
                     return true;
                 }
@@ -1049,11 +1178,11 @@ impl InterpreterCore {
     }
 
     pub(super) fn async_generators_memory_bytes(&self) -> u64 {
-        // The table keeps its entries' running total, so this does not walk
-        // every async generator ever created.
+        // Both tables keep running totals, so this does not walk every async
+        // generator or pending continuation.
         self.async_generators
             .estimated_bytes()
-            .saturating_add(self.async_generator_continuations_memory_bytes())
+            .saturating_add(self.async_generator_runtime.continuations_memory_bytes())
     }
 
     /// [`Self::async_generators_memory_bytes`] re-derived by walking every
@@ -1064,15 +1193,9 @@ impl InterpreterCore {
                 .iter()
                 .map(Self::estimate_async_generator_bytes),
         )
-        .saturating_add(self.async_generator_continuations_memory_bytes())
-    }
-
-    fn async_generator_continuations_memory_bytes(&self) -> u64 {
-        Self::saturating_sum(
+        .saturating_add(
             self.async_generator_runtime
-                .continuations
-                .values()
-                .map(Self::async_generator_continuation_bytes),
+                .continuations_memory_bytes_by_walk(),
         )
     }
 
@@ -1540,12 +1663,8 @@ mod tests {
                 .unwrap();
             // Mirror the dispatcher's ownership transfer before it invokes
             // resume_async_generator_task, including the no-longer-indexed ticket.
-            let context = core
-                .async_generator_runtime
-                .continuations
-                .remove(&ticket)
-                .unwrap();
-            core.sync_estimated_memory_bytes().unwrap();
+            let context = core.take_async_generator_continuation(ticket).unwrap();
+            assert_accounting(&core);
             cancel_token(&mut core);
             assert!(matches!(
                 core.resume_async_generator_task(
@@ -2477,5 +2596,54 @@ async function* values() {
     #[test]
     fn event_job_getters_keep_the_receiver_and_unpublished_source_promise_rooted() {
         assert_callable_then_fixture(EVENT_GETTER_ROOTS_SOURCE, EVENT_GETTER_ROOTS_EXPECTED, &[]);
+    }
+
+    const CONCURRENT_ACCOUNTING_SOURCE: &str = r#"
+let total = 0;
+function makeGen(base) {
+  let captured = base * 10;
+  async function* inner() {
+    yield captured + 1;
+    await 0;
+    return captured + 2;
+  }
+  async function* outer() {
+    const doneVal = yield* inner();
+    yield doneVal;
+    return captured + 3;
+  }
+  return outer();
+}
+(async () => {
+  const gens = [];
+  for (let i = 0; i < 16; i++) gens.push(makeGen(i));
+  const p1 = gens.map(g => g.next());
+  const p2 = gens.map(g => g.next());
+  const p3 = gens.map(g => g.next());
+  const r1 = await Promise.all(p1);
+  const r2 = await Promise.all(p2);
+  const r3 = await Promise.all(p3);
+  for (let i = 0; i < 16; i++) {
+    total += r1[i].value + r2[i].value + r3[i].value;
+  }
+  // Exercise abandoned delegation via rejected awaited promise inside yield*.
+  const bad = { [Symbol.asyncIterator]() { return { next() { return Promise.reject('boom'); } }; } };
+  async function* catcher() {
+    let local = 'captured-in-catcher';
+    try { yield* bad; } catch (e) { yield e + ':' + local; }
+  }
+  const caught = await catcher().next();
+  console.log(total, caught.value);
+})().catch(error => console.log('FAIL', error));
+"#;
+    const CONCURRENT_ACCOUNTING_EXPECTED: &str = "3696 boom:captured-in-catcher";
+
+    #[test]
+    fn concurrent_async_generator_continuations_and_delegation_maintain_exact_accounting() {
+        assert_callable_then_fixture(
+            CONCURRENT_ACCOUNTING_SOURCE,
+            CONCURRENT_ACCOUNTING_EXPECTED,
+            &[],
+        );
     }
 }

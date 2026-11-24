@@ -32,7 +32,9 @@ impl InterpreterCore {
     ) -> Result<Option<LabeledReturn>, InterpreterError> {
         let result = self.step_async_generator_delegation(module, id, source, resume_dst);
         if result.is_err() {
-            self.async_generators[id as usize].delegation = None;
+            #[cfg(test)]
+            let entry_drift = self.memory_walk_drift();
+            self.clear_async_generator_delegation_state(id);
             if let Some(delegation) = self.take_generator_delegation() {
                 let label = delegation.label.join(
                     self.pending_hostcall_result_label
@@ -44,7 +46,12 @@ impl InterpreterCore {
                 }
                 self.replace_pending_hostcall_result_label(Some(label))?;
             }
-            self.sync_estimated_memory_bytes()?;
+            #[cfg(test)]
+            debug_assert_eq!(
+                self.memory_walk_drift(),
+                entry_drift,
+                "async delegation error cleanup accounting drifted"
+            );
         }
         result
     }
@@ -149,13 +156,29 @@ impl InterpreterCore {
                 resume_kind: GeneratorResumeKind::Next,
                 started: false,
             })?;
-            self.async_generators[id as usize].delegation = Some(AsyncDelegateState {
-                synchronous,
-                stage: AsyncDelegateStage::Ready,
-                method: GeneratorResumeKind::Next,
-                done: false,
-            });
-            self.sync_estimated_memory_bytes()?;
+            #[cfg(test)]
+            let entry_drift = self.memory_walk_drift();
+            let previous = self.async_generators_memory_bytes();
+            let previous_state =
+                self.async_generators[id as usize]
+                    .delegation
+                    .replace(AsyncDelegateState {
+                        synchronous,
+                        stage: AsyncDelegateStage::Ready,
+                        method: GeneratorResumeKind::Next,
+                        done: false,
+                    });
+            let next = self.async_generators_memory_bytes();
+            if let Err(error) = self.apply_memory_component_delta(previous, next) {
+                self.async_generators[id as usize].delegation = previous_state;
+                return Err(error);
+            }
+            #[cfg(test)]
+            debug_assert_eq!(
+                self.memory_walk_drift(),
+                entry_drift,
+                "async delegation init accounting drifted"
+            );
         }
         let state = self.async_generators[id as usize]
             .delegation
@@ -438,27 +461,56 @@ impl InterpreterCore {
         Ok(())
     }
 
+    fn clear_async_generator_delegation_state(&mut self, id: u32) {
+        if self.async_generators[id as usize]
+            .delegation
+            .take()
+            .is_some()
+        {
+            self.estimated_memory_bytes = self
+                .estimated_memory_bytes
+                .saturating_sub(std::mem::size_of::<AsyncDelegateState>() as u64);
+        }
+    }
+
     fn clear_active_async_delegation(&mut self, id: u32) -> Result<(), InterpreterError> {
+        #[cfg(test)]
+        let entry_drift = self.memory_walk_drift();
         self.take_generator_delegation();
-        self.async_generators[id as usize].delegation = None;
-        self.sync_estimated_memory_bytes().map(|_| ())
+        self.clear_async_generator_delegation_state(id);
+        #[cfg(test)]
+        debug_assert_eq!(
+            self.memory_walk_drift(),
+            entry_drift,
+            "clear active async delegation accounting drifted"
+        );
+        Ok(())
     }
 
     pub(super) fn abandon_suspended_async_delegation(
         &mut self,
         id: u32,
     ) -> Result<(), InterpreterError> {
-        let generator = &mut self.async_generators[id as usize];
-        generator.delegation = None;
-        if let Some(execution) = self.generators[generator.generator_id as usize]
-            .execution
-            .as_mut()
+        #[cfg(test)]
+        let entry_drift = self.memory_walk_drift();
+        let backing_index = self.async_generators[id as usize].generator_id as usize;
+        self.clear_async_generator_delegation_state(id);
+        if let Some(execution) = self.generators[backing_index].execution.as_mut()
+            && let Some(delegation) = execution.delegation.take()
         {
-            execution.delegation = None;
+            self.estimated_memory_bytes = self
+                .estimated_memory_bytes
+                .saturating_sub(Self::estimate_generator_delegation_bytes(&delegation));
         }
         // This runs in the resumer, not inside the generator. Never clear the
         // caller's own delegation or its saved abrupt-completion state.
-        self.sync_estimated_memory_bytes().map(|_| ())
+        #[cfg(test)]
+        debug_assert_eq!(
+            self.memory_walk_drift(),
+            entry_drift,
+            "abandon suspended async delegation accounting drifted"
+        );
+        Ok(())
     }
 
     fn suspend_async_delegate(

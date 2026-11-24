@@ -1009,6 +1009,8 @@ fn apply_failing_report_does_not_add_theorem_proofs() {
     .proof(make_proof(&cap_w))
     .build()
     .unwrap();
+    trust_theorem_report_signer(&mut witness, &test_signing_key());
+    rebind_witness(&mut witness, &test_signing_key());
     let input = PromotionTheoremInput {
         source_capability_sets: vec![SourceCapabilitySet {
             source_id: "partial".to_string(),
@@ -2159,7 +2161,7 @@ fn end_to_end_witness_lifecycle_through_publication() {
 
     // 6. Index in WitnessIndexStore
     let adapter = InMemoryStorageAdapter::new();
-    let mut index_store = WitnessIndexStore::new(adapter);
+    let mut index_store = WitnessIndexStore::with_trust_root(adapter, test_trust_root());
     let ctx = test_event_context();
     let record = index_store.index_witness(&witness, 5000, &ctx).unwrap();
     assert_eq!(record.lifecycle_state, LifecycleState::Promoted);

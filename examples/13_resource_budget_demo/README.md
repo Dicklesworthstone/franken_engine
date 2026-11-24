@@ -4,7 +4,12 @@ This example demonstrates the deterministic resource-exhaustion escalation contr
 
 ## Status
 
-**IMPLEMENTED**: This demo now uses a real runtime implementation via the `resource_escalation_control` module. The `ResourceEscalationController` provides a first-class public API that drives the full four-step escalation sequence and emits replay-stable artifacts. The API gap tracked in `bd-g61cl` has been resolved.
+**IMPLEMENTED (live subsystem wiring)**: `franken_resource_budget_demo` drives all four real runtime governance/control modules and assembles the replay-stable `EscalationLog` via `ResourceEscalationController::execute_escalation_from_inputs` (not the scripted template method):
+
+- **Throttle**: invokes `queueing_admission_control::AdmissionController::check_admission` under real stage backlog and 88% utilization, emitting a content-hashed `AdmissionReceipt` (`adm-*`) and `AdmissionDecision::Queue`.
+- **Sandbox**: invokes `resource_certificate_governance::GovernanceEvaluator::evaluate` with over-budget CPU/heap `CertificateEvidence` and a CPU regression, emitting a content-hashed `GovernanceReceipt` with `GovernanceVerdict::MultipleViolations`.
+- **Suspend**: feeds the observed compute and memory usage into `runtime_decision_theory::DecisionContext::record_compute` / `record_memory` so `DecisionContext::decide` genuinely triggers `LaneAction::SuspendAdaptive` with `DemotionReason::BudgetExhausted`.
+- **Terminate**: records `TerminationReason::PersistentExhaustion` and measured utilization/final measurements through `ResourceEscalationController::execute_escalation_from_inputs`.
 
 ## Run
 
@@ -15,12 +20,7 @@ From the repository root:
 ./examples/13_resource_budget_demo/verify.sh
 ```
 
-## How The Sequence Maps To Modules
-
-- `throttle` maps to `queueing_admission_control`: overload moves work from immediate admission to a queued receipt, which is the deterministic throttle boundary.
-- `sandbox` maps to `resource_certificate_governance`: repeated CPU and heap over-budget evidence blocks normal publication/governance and is the right isolation boundary.
-- `suspend` maps to `runtime_decision_theory`: once the budget controller exhausts, `DecisionContext` already returns `suspend_adaptive`.
-- `terminate` maps to `resource_escalation_control`: **NEW** - provides deterministic termination with audit trails for exhausted extensions after escalation attempts fail.
+`verify.sh` fails closed unless the sequence order, monotonic timestamps, `queueing_admission_control` receipt hash, `resource_certificate_governance` `MultipleViolations` receipt hash and violation count, `DecisionContext::decide` `SuspendAdaptive`/`budget_exhausted` outcome, and measured final exhaustion values are all present.
 
 ## Why This Is Impossible By Default In Node Or Bun
 
@@ -31,4 +31,4 @@ Node and Bun do not provide per-extension deterministic resource semantics as a 
 - replay-stable adaptive suspension on budget exhaustion,
 - or a unified deterministic escalation artifact that moves one extension from throttle to terminate.
 
-FrankenEngine is aiming at exactly that kind of extension-scoped resource governance. The checked-in [`sample_exhaustion_log.json`](./sample_exhaustion_log.json) is a fixed-timestamp capture of the same `EscalationLog` schema emitted by `franken_resource_budget_demo`, including the implemented terminate step from `resource_escalation_control`.
+The checked-in [`sample_exhaustion_log.json`](./sample_exhaustion_log.json) is a historical fixed-timestamp schema illustration; live verification always runs `franken_resource_budget_demo`.

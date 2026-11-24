@@ -366,6 +366,10 @@ name = "live_ifc_declassification_example"
 path = "../../examples/live_ifc_declassification_example.rs"
 
 [[example]]
+name = "live_signed_decision_receipt_example"
+path = "../../examples/live_signed_decision_receipt_example.rs"
+
+[[example]]
 name = "self_replacement_lineage_replay"
 path = "../../examples/self_replacement_lineage_replay.rs"
 required-features = ["governance-surfaces"]

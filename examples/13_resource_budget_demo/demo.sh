@@ -4,7 +4,6 @@ set -euo pipefail
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "${script_dir}/../.." && pwd)"
 RCH_BIN="${RCH_BIN:-rch}"
-RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly}"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
 CARGO_TARGET_DIR="${RESOURCE_BUDGET_DEMO_CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_resource_budget_demo_$(date +%s)_$$}"
 EVIDENCE_DIR="${RESOURCE_BUDGET_DEMO_EVIDENCE_DIR:-${repo_root}/artifacts/resource_budget_demo/$(date -u +%Y%m%dT%H%M%SZ)-$$}"
@@ -23,11 +22,13 @@ fi
 set +e
 (
   cd "${repo_root}"
-  "${RCH_BIN}" exec -- env \
-    "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" \
-    "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" \
-    "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" \
-    cargo run --bin franken_resource_budget_demo -- "demo:budget-exhaustion"
+  CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}" \
+  CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}" \
+  CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}" \
+  CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS}" \
+  CARGO_TARGET_DIR="${CARGO_TARGET_DIR}" \
+  "${RCH_BIN}" exec --require-remote -- \
+    cargo run -p frankenengine-engine --no-default-features --features governance-surfaces --bin franken_resource_budget_demo -- "demo:budget-exhaustion"
 ) >"${stdout_path}" 2>"${stderr_path}"
 status=$?
 set -e

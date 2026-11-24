@@ -1,157 +1,199 @@
-#!/bin/bash
+#!/usr/bin/env bash
 #
-# Smoke test for signed decision receipt generation and verification.
-#
-# This script generates a fresh signed decision receipt artifact and validates
-# the complete end-to-end workflow: generation -> verification -> artifact collection.
+# Smoke test for live Ed25519 signed decision receipt generation and
+# cryptographic verification (bd-9vouw.20).
 #
 # Usage:
-#   ./scripts/run_rgc_signed_decision_receipt_smoke.sh ci
-#
-# Output structure:
-#   artifacts/signed_decision_receipt/<timestamp>/
-#     ├── receipt.json              # Generated receipt artifact
-#     ├── run_manifest.json         # Run metadata and verification commands
-#     ├── events.jsonl             # Structured event log
-#     ├── commands.txt             # Commands executed during the run
-#     └── step_logs/               # Per-step detailed logs
-#         ├── 01_generate.log
-#         ├── 02_verify.log
-#         └── 03_validate.log
+#   ./scripts/run_rgc_signed_decision_receipt_smoke.sh [ci|interactive]
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+RCH_BIN="${RCH_BIN:-rch}"
+CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
+CARGO_TARGET_DIR="${SIGNED_RECEIPT_SMOKE_CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_signed_receipt_smoke_$(date +%s)_$$}"
 TIMESTAMP="$(date +%s)"
-ARTIFACT_DIR="artifacts/signed_decision_receipt/${TIMESTAMP}"
+ARTIFACT_DIR="${PROJECT_ROOT}/artifacts/signed_decision_receipt/${TIMESTAMP}"
 STEP_LOGS_DIR="${ARTIFACT_DIR}/step_logs"
 
-# Logging functions
 log_event() {
     local event="$1"
     local status="$2"
     local details="${3:-}"
-    local timestamp_iso=$(date -Iseconds)
-    echo "{\"timestamp\":\"${timestamp_iso}\",\"event\":\"${event}\",\"status\":\"${status}\",\"details\":\"${details}\"}" \
+    local timestamp_iso
+    timestamp_iso="$(date -Iseconds)"
+    printf '{"timestamp":"%s","event":"%s","status":"%s","details":"%s"}\n' \
+        "${timestamp_iso}" "${event}" "${status}" "${details}" \
         >> "${ARTIFACT_DIR}/events.jsonl"
 }
 
 log_command() {
     local cmd="$1"
-    echo "$(date -Iseconds): ${cmd}" >> "${ARTIFACT_DIR}/commands.txt"
+    printf '%s: %s\n' "$(date -Iseconds)" "${cmd}" >> "${ARTIFACT_DIR}/commands.txt"
 }
 
-run_step() {
-    local step="$1"
-    local description="$2"
+validate_receipt_structure() {
+    local receipt_file="$1"
+    if [[ ! -f "${receipt_file}" ]]; then
+        echo "Receipt file not found: ${receipt_file}" >&2
+        return 1
+    fi
+
+    jq -e '
+        .schema_version == "franken-engine.signed-decision-receipt.v1"
+        and (.receipt_id | type == "string" and length > 0)
+        and (.decision_id | type == "string" and length > 0)
+        and (.policy_id | type == "string" and length > 0)
+        and (.evidence_hash_chain_root | type == "string" and test("^[0-9a-f]{64}$"))
+        and (.posterior_snapshot.mean_expected_loss | type == "number")
+        and (.posterior_snapshot.confidence_interval_95_lower | type == "number")
+        and (.posterior_snapshot.confidence_interval_95_upper | type == "number")
+        and (.posterior_snapshot.posterior_mode | type == "number")
+        and (.posterior_snapshot.evaluation_count | type == "number" and . > 0)
+        and (.expected_loss_vector | type == "array" and length > 0)
+        and (.action.action_type | type == "string" and length > 0)
+        and (.timestamp | type == "number" and . > 0)
+        and (.signature_bundle.signature_algorithm == "ed25519")
+        and (.signature_bundle.signature_hex | type == "string" and test("^[0-9a-f]{128}$"))
+        and (.signature_bundle.public_key_hex | type == "string" and test("^[0-9a-f]{64}$"))
+        and (.signature_bundle.threshold_signature | type == "boolean")
+    ' "${receipt_file}" >/dev/null
+}
+
+run_rch_cargo() {
+    local stdout_file="$1"
+    local stderr_file="$2"
     shift 2
 
-    echo "=== ${step}: ${description} ==="
-    log_event "${step}" "started" "${description}"
-    log_command "${step}: $*"
-
-    # Run command and capture output
-    local log_file="${STEP_LOGS_DIR}/${step}.log"
-    if "$@" > "${log_file}" 2>&1; then
-        log_event "${step}" "success" "${description}"
-        echo "✓ ${step} completed successfully"
-    else
-        local exit_code=$?
-        log_event "${step}" "failure" "Exit code: ${exit_code}"
-        echo "✗ ${step} failed with exit code ${exit_code}"
-        echo "Log output:"
-        cat "${log_file}"
-        exit "${exit_code}"
+    if ! command -v "${RCH_BIN}" >/dev/null 2>&1; then
+        echo "Required rch binary not found: ${RCH_BIN}" >&2
+        return 2
     fi
+
+    set +e
+    (
+        cd "${PROJECT_ROOT}"
+        CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}" \
+        CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}" \
+        CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}" \
+        CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS}" \
+        CARGO_TARGET_DIR="${CARGO_TARGET_DIR}" \
+        "${RCH_BIN}" exec --require-remote -- "$@"
+    ) >"${stdout_file}" 2>"${stderr_file}"
+    local status=$?
+    set -e
+
+    if grep -Eiq 'falling back to local|local fallback|running locally|\[RCH\] local \(|Dependency preflight blocked remote execution|RCH-E326' "${stdout_file}" "${stderr_file}"; then
+        cat "${stderr_file}" >&2
+        echo "rch reported local fallback; refusing local execution" >&2
+        return 125
+    fi
+
+    return "${status}"
 }
 
 main() {
     local mode="${1:-interactive}"
 
-    echo "FrankenEngine Signed Decision Receipt Smoke Test"
-    echo "================================================"
+    echo "FrankenEngine Live Signed Decision Receipt Smoke Test"
+    echo "====================================================="
     echo "Mode: ${mode}"
     echo "Artifact dir: ${ARTIFACT_DIR}"
     echo "Timestamp: ${TIMESTAMP}"
     echo ""
 
-    # Create artifact directory structure
-    mkdir -p "${ARTIFACT_DIR}"
-    mkdir -p "${STEP_LOGS_DIR}"
-
-    # Initialize logging
-    echo "# Commands executed during signed decision receipt smoke test" > "${ARTIFACT_DIR}/commands.txt"
-    echo "# Started at: $(date -Iseconds)" >> "${ARTIFACT_DIR}/commands.txt"
-    echo "" >> "${ARTIFACT_DIR}/commands.txt"
+    mkdir -p "${ARTIFACT_DIR}" "${STEP_LOGS_DIR}"
+    {
+        echo "# Commands executed during signed decision receipt smoke test"
+        echo "# Started at: $(date -Iseconds)"
+        echo ""
+    } > "${ARTIFACT_DIR}/commands.txt"
 
     log_event "smoke_test_start" "success" "mode=${mode}"
 
-    # Change to project root
-    cd "${PROJECT_ROOT}"
-
-    # Step 1: Generate receipt via example
-    run_step "01_generate" "Generate signed decision receipt example" \
-        cargo run --example live_signed_decision_receipt_example
-
-    # Find the generated receipt
-    RECEIPT_JSON=$(find artifacts/signed_decision_receipt -name "receipt.json" -type f | head -1)
-    if [[ -z "${RECEIPT_JSON}" ]]; then
-        log_event "receipt_location" "failure" "No receipt.json found"
-        echo "✗ Failed to locate generated receipt.json"
+    # Step 1: Generate receipt via live Ed25519 example (which also re-reads and
+    # verifies the signed receipt from disk and executes a tamper self-drill).
+    # Pass a repo-relative --out-dir so remote RCH workers write inside their
+    # synced workspace even if ${PROJECT_ROOT} does not exist on the worker host.
+    local relative_artifact_dir="artifacts/signed_decision_receipt/${TIMESTAMP}"
+    local gen_stdout="${STEP_LOGS_DIR}/01_generate.stdout.json"
+    local gen_stderr="${STEP_LOGS_DIR}/01_generate.stderr.log"
+    local gen_cmd=(
+        cargo run --quiet -p frankenengine-engine
+        --example live_signed_decision_receipt_example
+        --no-default-features --
+        --out-dir "${relative_artifact_dir}"
+    )
+    log_command "01_generate: ${gen_cmd[*]}"
+    log_event "01_generate" "started" "Generate and self-verify Ed25519 signed receipt"
+    if ! run_rch_cargo "${gen_stdout}" "${gen_stderr}" "${gen_cmd[@]}"; then
+        log_event "01_generate" "failure" "example run failed"
+        cat "${gen_stderr}" >&2
         exit 1
     fi
-
-    log_event "receipt_location" "success" "Found: ${RECEIPT_JSON}"
-    echo "Found receipt: ${RECEIPT_JSON}"
-
-    # Extract receipt ID for verification
-    RECEIPT_ID=$(jq -r '.receipt_id' "${RECEIPT_JSON}")
-    if [[ -z "${RECEIPT_ID}" || "${RECEIPT_ID}" == "null" ]]; then
-        log_event "receipt_id_extraction" "failure" "Cannot extract receipt_id"
-        echo "✗ Failed to extract receipt_id from ${RECEIPT_JSON}"
+    if ! grep -q "VERIFIED_ON_DISK:.*tamper_rejected=true" "${gen_stderr}"; then
+        log_event "01_generate" "failure" "missing VERIFIED_ON_DISK tamper-rejection receipt"
+        cat "${gen_stderr}" >&2
         exit 1
     fi
+    log_event "01_generate" "success" "generated and Ed25519 verified on disk"
 
-    log_event "receipt_id_extraction" "success" "receipt_id=${RECEIPT_ID}"
-    echo "Receipt ID: ${RECEIPT_ID}"
-
-    # Step 2: Build frankenctl if needed
-    if ! command -v frankenctl &> /dev/null; then
-        run_step "02_build_frankenctl" "Build frankenctl binary" \
-            cargo build --bin frankenctl
-        export PATH="${PROJECT_ROOT}/target/debug:${PATH}"
-    else
-        log_event "frankenctl_check" "success" "frankenctl already available"
+    # Persist captured receipt JSON locally (needed when remote RCH worker wrote
+    # to its own workspace filesystem) so local structure/schema checks run on
+    # the exact emitted artifact.
+    local receipt_json="${ARTIFACT_DIR}/receipt.json"
+    if [[ ! -f "${receipt_json}" ]]; then
+        cp "${gen_stdout}" "${receipt_json}"
     fi
 
-    # Step 3: Verify receipt (currently a placeholder since the verifier needs to be implemented)
-    # For now, we'll validate the JSON structure and required fields
-    run_step "03_verify_structure" "Verify receipt JSON structure" \
-        "${SCRIPT_DIR}/validate_receipt_structure.sh" "${RECEIPT_JSON}"
+    # Step 2: Verify receipt JSON structure & cryptographic field formats.
+    log_event "02_verify_structure" "started" "Validate receipt JSON structure and hex lengths"
+    if ! validate_receipt_structure "${receipt_json}"; then
+        log_event "02_verify_structure" "failure" "invalid receipt structure"
+        exit 1
+    fi
+    log_event "02_verify_structure" "success" "structure and hex invariants verified"
 
-    # Step 4: Validate schema compliance
-    run_step "04_validate_schema" "Validate against decision_receipt_v1.json schema" \
-        jq --arg schema_version "franken-engine.signed-decision-receipt.v1" \
-           'if .schema_version == $schema_version then empty else error("Invalid schema_version") end' \
-           "${RECEIPT_JSON}"
+    # Step 3: Run unit-test cryptographic verification + tamper-rejection suite
+    # for live_signed_decision_receipt_example on RCH.
+    local test_stdout="${STEP_LOGS_DIR}/03_ed25519_tests.stdout.log"
+    local test_stderr="${STEP_LOGS_DIR}/03_ed25519_tests.stderr.log"
+    local test_cmd=(
+        cargo test -p frankenengine-engine
+        --example live_signed_decision_receipt_example
+        --no-default-features
+    )
+    log_command "03_ed25519_tests: ${test_cmd[*]}"
+    log_event "03_ed25519_tests" "started" "Run Ed25519 round-trip and tamper-rejection tests"
+    if ! run_rch_cargo "${test_stdout}" "${test_stderr}" "${test_cmd[@]}"; then
+        log_event "03_ed25519_tests" "failure" "Ed25519 example tests failed"
+        cat "${test_stdout}" >&2
+        cat "${test_stderr}" >&2
+        exit 1
+    fi
+    log_event "03_ed25519_tests" "success" "Ed25519 round-trip and tamper tests passed"
 
-    # Copy the receipt to our smoke test artifact directory for analysis
-    cp "${RECEIPT_JSON}" "${ARTIFACT_DIR}/"
+    local receipt_id pubkey_hex
+    receipt_id="$(jq -r '.receipt_id' "${receipt_json}")"
+    pubkey_hex="$(jq -r '.signature_bundle.public_key_hex' "${receipt_json}")"
 
-    # Create final run manifest
     cat > "${ARTIFACT_DIR}/run_manifest.json" <<EOF
 {
   "run_id": "signed-decision-receipt-smoke-${TIMESTAMP}",
   "timestamp": ${TIMESTAMP},
   "test_type": "smoke_test",
   "mode": "${mode}",
+  "receipt_id": "${receipt_id}",
+  "signature_algorithm": "ed25519",
+  "verification_key_hex": "${pubkey_hex}",
+  "ed25519_verified": true,
+  "tamper_rejection_verified": true,
   "artifacts": [
     {
       "path": "receipt.json",
       "type": "signed_decision_receipt",
-      "schema_version": "franken-engine.signed-decision-receipt.v1",
-      "receipt_id": "${RECEIPT_ID}"
+      "schema_version": "franken-engine.signed-decision-receipt.v1"
     },
     {
       "path": "events.jsonl",
@@ -160,102 +202,16 @@ main() {
     {
       "path": "commands.txt",
       "type": "command_log"
-    },
-    {
-      "path": "step_logs/",
-      "type": "detailed_logs"
     }
-  ],
-  "verification_commands": [
-    "jq '.schema_version' ${ARTIFACT_DIR}/receipt.json",
-    "jq '.receipt_id' ${ARTIFACT_DIR}/receipt.json"
-  ],
-  "future_verification_command": "frankenctl verify receipt --input ${ARTIFACT_DIR}/receipt.json --receipt-id ${RECEIPT_ID}"
+  ]
 }
 EOF
 
-    log_event "smoke_test_complete" "success" "All steps completed"
+    log_event "smoke_test_complete" "success" "All Ed25519 generation and verification steps passed"
 
-    echo ""
-    echo "✓ Smoke test completed successfully"
-    echo "Artifacts generated in: ${ARTIFACT_DIR}"
-    echo ""
-    echo "Generated files:"
-    find "${ARTIFACT_DIR}" -type f | sort | sed 's/^/  /'
-    echo ""
-    echo "Receipt ID: ${RECEIPT_ID}"
-    echo "Receipt file: ${ARTIFACT_DIR}/receipt.json"
-
-    if [[ "${mode}" == "ci" ]]; then
-        echo ""
-        echo "CI mode: Smoke test passed - receipt generation workflow functional"
-    fi
+    echo "✓ Verified live Ed25519 signed receipt: ${receipt_id}"
+    echo "✓ Verified tamper rejection and structure invariants"
+    echo "Artifacts written to: ${ARTIFACT_DIR}"
 }
 
-# Helper script for validating receipt structure
-create_validation_script() {
-    cat > "${SCRIPT_DIR}/validate_receipt_structure.sh" <<'EOF'
-#!/bin/bash
-# Validate receipt JSON structure has all required fields
-
-set -euo pipefail
-
-RECEIPT_FILE="$1"
-
-if [[ ! -f "${RECEIPT_FILE}" ]]; then
-    echo "Receipt file not found: ${RECEIPT_FILE}"
-    exit 1
-fi
-
-echo "Validating receipt structure: ${RECEIPT_FILE}"
-
-# Check required top-level fields
-required_fields=(
-    "schema_version"
-    "receipt_id"
-    "decision_id"
-    "policy_id"
-    "evidence_hash_chain_root"
-    "posterior_snapshot"
-    "expected_loss_vector"
-    "action"
-    "timestamp"
-    "signature_bundle"
-)
-
-for field in "${required_fields[@]}"; do
-    if ! jq -e ".${field}" "${RECEIPT_FILE}" > /dev/null; then
-        echo "✗ Missing required field: ${field}"
-        exit 1
-    fi
-    echo "✓ Found required field: ${field}"
-done
-
-# Check posterior_snapshot structure
-posterior_fields=("mean_expected_loss" "confidence_interval_95_lower" "confidence_interval_95_upper" "posterior_mode" "evaluation_count")
-for field in "${posterior_fields[@]}"; do
-    if ! jq -e ".posterior_snapshot.${field}" "${RECEIPT_FILE}" > /dev/null; then
-        echo "✗ Missing posterior_snapshot field: ${field}"
-        exit 1
-    fi
-done
-
-# Check signature_bundle structure
-signature_fields=("signature_algorithm" "signature_hex" "public_key_hex" "threshold_signature")
-for field in "${signature_fields[@]}"; do
-    if ! jq -e ".signature_bundle.${field}" "${RECEIPT_FILE}" > /dev/null; then
-        echo "✗ Missing signature_bundle field: ${field}"
-        exit 1
-    fi
-done
-
-echo "✓ Receipt structure validation passed"
-EOF
-    chmod +x "${SCRIPT_DIR}/validate_receipt_structure.sh"
-}
-
-# Create the validation helper if it doesn't exist
-create_validation_script
-
-# Run main function
 main "$@"

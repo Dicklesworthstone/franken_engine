@@ -4,12 +4,11 @@ set -euo pipefail
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "${script_dir}/../.." && pwd)"
 RCH_BIN="${RCH_BIN:-rch}"
-RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly}"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
 CARGO_TARGET_DIR="${RESOURCE_BUDGET_DEMO_CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_resource_budget_demo_$(date +%s)_$$}"
 EVIDENCE_DIR="${RESOURCE_BUDGET_DEMO_EVIDENCE_DIR:-${repo_root}/artifacts/resource_budget_demo/$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 
-echo "Running escalation demo and verifying output..."
+echo "Running live resource budget escalation demo and verifying subsystem evidence..."
 
 if ! command -v "$RCH_BIN" >/dev/null 2>&1; then
   echo "Required rch binary not found: $RCH_BIN" >&2
@@ -25,11 +24,13 @@ run_resource_budget_demo() {
   set +e
   (
     cd "${repo_root}"
-    "$RCH_BIN" exec -- env \
-      "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" \
-      "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
-      "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
-      cargo run --quiet --bin franken_resource_budget_demo -- "demo:budget-exhaustion"
+    CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}" \
+    CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}" \
+    CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}" \
+    CARGO_BUILD_JOBS="$CARGO_BUILD_JOBS" \
+    CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+    "$RCH_BIN" exec --require-remote -- \
+      cargo run --quiet -p frankenengine-engine --no-default-features --features governance-surfaces --bin franken_resource_budget_demo -- "demo:budget-exhaustion"
   ) >"${stdout_path}" 2>"${stderr_path}"
   local status=$?
   set -e
@@ -50,10 +51,10 @@ run_resource_budget_demo() {
   cat "${stdout_path}"
 }
 
-# Generate the log
+# Generate the live log from real subsystems (no scripted template).
 log_json="$(run_resource_budget_demo)"
 
-# Parse and verify the log
+# Verify the deterministic action sequence matches expected_sequence.
 expected="$(printf '%s\n' "${log_json}" | jq -r '.expected_sequence | join(",")')"
 actual="$(printf '%s\n' "${log_json}" | jq -r '.events | sort_by(.timestamp_ns) | map(.action | keys[0]) | join(",")')"
 
@@ -62,6 +63,7 @@ if [[ "${actual}" != "${expected}" ]]; then
   exit 1
 fi
 
+# Verify monotonic timestamps.
 timestamps_are_sorted="$(
   printf '%s\n' "${log_json}" | jq -r '
     [.events | sort_by(.timestamp_ns) | .[].timestamp_ns]
@@ -77,26 +79,55 @@ if [[ "${timestamps_are_sorted}" != "true" ]]; then
   exit 1
 fi
 
-# Verify the terminate step now has a real implementation (not api_gap)
-terminate_source="$(printf '%s\n' "${log_json}" | jq -r '.events[-1].source_module')"
-if [[ "${terminate_source}" == "conceptual_operator_contract" ]]; then
-  echo "terminate step still uses conceptual implementation" >&2
+# Verify Step 1: real queueing_admission_control receipt & Queue decision.
+printf '%s\n' "${log_json}" | jq -e '
+  .events[0].source_module == "queueing_admission_control"
+  and (.events[0].action.throttle.decision.queue.position >= 1)
+  and (.events[0].basis.admission_receipt_id | type == "string" and startswith("adm-"))
+  and (.events[0].basis.admission_receipt_hash | type == "string" and length == 64)
+' >/dev/null || {
+  echo "throttle step missing live queueing_admission_control receipt evidence" >&2
   exit 1
-fi
+}
 
-if [[ "${terminate_source}" != "resource_escalation_control" ]]; then
-  echo "expected terminate step from resource_escalation_control, got ${terminate_source}" >&2
+# Verify Step 2: real resource_certificate_governance receipt & non-approved verdict.
+printf '%s\n' "${log_json}" | jq -e '
+  .events[1].source_module == "resource_certificate_governance"
+  and (.events[1].action.sandbox.verdict == "multiple_violations")
+  and (.events[1].basis.governance_receipt_hash | type == "string" and length == 64)
+  and (.events[1].basis.violation_count >= 2)
+  and ((.events[1].basis.certificates | length) >= 2)
+' >/dev/null || {
+  echo "sandbox step missing live resource_certificate_governance receipt evidence" >&2
   exit 1
-fi
+}
 
-# Verify we have a real terminate action
-terminate_action="$(printf '%s\n' "${log_json}" | jq -r '.events[-1].action | keys[0]')"
-if [[ "${terminate_action}" != "terminate" ]]; then
-  echo "expected terminate action, got ${terminate_action}" >&2
+# Verify Step 3: real runtime_decision_theory DecisionContext::decide suspend outcome.
+printf '%s\n' "${log_json}" | jq -e '
+  .events[2].source_module == "runtime_decision_theory"
+  and (.events[2].action.suspend.action == "SuspendAdaptive")
+  and (.events[2].basis.lane_action == "suspend_adaptive")
+  and (.events[2].basis.demotion_reason == "budget_exhausted")
+' >/dev/null || {
+  echo "suspend step did not emit DecisionContext::decide SuspendAdaptive/budget_exhausted" >&2
   exit 1
-fi
+}
+
+# Verify Step 4: real resource_escalation_control termination with measured dimensions.
+printf '%s\n' "${log_json}" | jq -e '
+  .events[3].source_module == "resource_escalation_control"
+  and (.events[3].action.terminate.reason.persistent_exhaustion.utilization_millionths > 1000000)
+  and (.events[3].action.terminate.final_measurements.cpu_time > 0)
+  and (.events[3].action.terminate.final_measurements.heap_memory > 0)
+' >/dev/null || {
+  echo "terminate step missing live resource_escalation_control exhaustion evidence" >&2
+  exit 1
+}
 
 echo "✓ verified deterministic sequence: ${actual}"
 echo "✓ verified monotonic timestamps"
-echo "✓ verified real terminate implementation (${terminate_source})"
+echo "✓ verified live queueing_admission_control receipt"
+echo "✓ verified live resource_certificate_governance MultipleViolations receipt"
+echo "✓ verified live DecisionContext::decide SuspendAdaptive (budget_exhausted)"
+echo "✓ verified live resource_escalation_control termination measurements"
 echo "✓ all checks passed!"

@@ -61,13 +61,15 @@ fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Collect every Rust source file under every workspace crate directory.
+/// Collect every Rust source file under every workspace crate directory and
+/// top-level workspace examples directory.
 fn workspace_rust_sources() -> Vec<PathBuf> {
     let root = workspace_root();
     let mut sources = Vec::new();
     for crate_dir in WORKSPACE_CRATE_DIRS {
         rust_sources(&root.join(crate_dir), &mut sources);
     }
+    rust_sources(&root.join("examples"), &mut sources);
     sources
 }
 
@@ -278,30 +280,80 @@ fn no_source_file_contains_unsafe_constructs() {
     );
 }
 
-/// Every workspace crate root retains the unconditional prohibition (not
-/// merely the absence of the weakened form — the attribute must be present).
+/// Every workspace library, binary, and example crate root retains the
+/// unconditional prohibition (not merely the absence of the weakened form — the
+/// attribute must be present).
 #[test]
 fn crate_roots_declare_unconditional_forbid() {
     let root = workspace_root();
+    let mut roots = Vec::new();
     for crate_dir in WORKSPACE_CRATE_DIRS {
-        let lib_rs = root.join(crate_dir).join("src").join("lib.rs");
-        if !lib_rs.exists() {
-            // Binary-only crates may legitimately lack src/lib.rs; their
-            // main.rs is still covered by the construct scans above.
-            continue;
+        let crate_path = root.join(crate_dir);
+        let lib_rs = crate_path.join("src").join("lib.rs");
+        if lib_rs.exists() {
+            roots.push(lib_rs);
         }
-        let lib = std::fs::read_to_string(&lib_rs).expect("read crate lib.rs");
-        assert!(
-            lib.contains("#![forbid(unsafe_code)]"),
-            "{} must declare an unconditional #![forbid(unsafe_code)]",
-            lib_rs.display()
-        );
-        assert!(
-            !weakens_prohibition(&lib),
-            "{} must not exempt test builds from the unsafe prohibition",
-            lib_rs.display()
-        );
+        let main_rs = crate_path.join("src").join("main.rs");
+        if main_rs.exists() {
+            roots.push(main_rs);
+        }
+        let bin_dir = crate_path.join("src").join("bin");
+        if let Ok(entries) = std::fs::read_dir(&bin_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+                    roots.push(path);
+                } else if path.is_dir() {
+                    let subdir_main = path.join("main.rs");
+                    if subdir_main.exists() {
+                        roots.push(subdir_main);
+                    }
+                }
+            }
+        }
+        let crate_examples_dir = crate_path.join("examples");
+        if let Ok(entries) = std::fs::read_dir(&crate_examples_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+                    roots.push(path);
+                }
+            }
+        }
     }
+    let top_examples_dir = root.join("examples");
+    if let Ok(entries) = std::fs::read_dir(&top_examples_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+                roots.push(path);
+            }
+        }
+    }
+    roots.sort();
+    assert!(!roots.is_empty(), "expected workspace crate roots");
+
+    let mut missing = Vec::new();
+    for root_path in roots {
+        let text = std::fs::read_to_string(&root_path).expect("read crate root");
+        if !text.contains("#![forbid(unsafe_code)]") {
+            missing.push(format!(
+                "{} (missing #![forbid(unsafe_code)])",
+                root_path.display()
+            ));
+        }
+        if weakens_prohibition(&text) {
+            missing.push(format!(
+                "{} (weakens unsafe prohibition)",
+                root_path.display()
+            ));
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "every library, binary, and example root must declare unconditional #![forbid(unsafe_code)], violations:\n  {}",
+        missing.join("\n  ")
+    );
 }
 
 // ---------------------------------------------------------------------------

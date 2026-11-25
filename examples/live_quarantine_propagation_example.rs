@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 // Live quarantine propagation example with convergence evidence.
 //
 // This example demonstrates FrankenEngine's fleet-wide quarantine propagation,

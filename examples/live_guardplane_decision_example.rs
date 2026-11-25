@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 // Live guardplane posterior and expected-loss decision example.
 //
 // This example demonstrates the FrankenEngine's probabilistic guardplane

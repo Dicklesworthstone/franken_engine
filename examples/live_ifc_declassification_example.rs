@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 // Live Information Flow Control (IFC) declassification example.
 //
 // Demonstrates FrankenEngine's runtime IFC system with actual source-to-sink

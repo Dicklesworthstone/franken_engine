@@ -51,6 +51,32 @@ pub(super) fn is_legacy_regexp_static(key: &str) -> bool {
 }
 
 impl InterpreterCore {
+    /// Record a zero-group UTF-8 match of `input`, reusing the existing
+    /// `spans` allocation when present so tight `.test()` loops perform zero
+    /// heap allocations.
+    pub(super) fn record_legacy_regexp_single_span(
+        &mut self,
+        input: &JsString,
+        span: (usize, usize),
+        label: Option<Label>,
+    ) {
+        if let Some(record) = self.legacy_regexp_match.as_mut() {
+            record.input = input.clone();
+            record.spans.clear();
+            record.spans.push(Some(span));
+            record.utf16_spans = false;
+            record.label = label;
+        } else {
+            self.legacy_regexp_match = Some(LegacyRegExpMatch {
+                input: input.clone(),
+                spans: vec![Some(span)],
+                utf16_spans: false,
+                label,
+            });
+        }
+        self.legacy_regexp_generation = self.legacy_regexp_generation.wrapping_add(1);
+    }
+
     /// Record a match of `input`, sharing the string instead of copying it;
     /// spans are byte offsets in its UTF-8 projection.
     pub(super) fn record_legacy_regexp_match_shared(

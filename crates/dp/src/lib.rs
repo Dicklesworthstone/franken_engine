@@ -1,12 +1,15 @@
 #![forbid(unsafe_code)]
-//! Secure aggregation (Bonawitz et al. 2017 pairwise-cancelling masks) and
-//! discrete differential-privacy mechanisms (`DiscreteLaplace`, `DiscreteGaussian`).
+//! Secure aggregation (Bonawitz et al. 2017 double-masking + GF(256) Shamir
+//! threshold dropout recovery) and discrete differential-privacy mechanisms
+//! (`DiscreteLaplace`, `DiscreteGaussian`).
 //!
-//! Independent participants use [`key_exchange::ParticipantKeySetup`] and a
-//! trusted [`key_exchange::AuthenticatedAggregationRound`] to agree pairwise
-//! masks with signed ephemeral X25519 keys. The coordinator verifies and sums
-//! signed masked vectors without receiving any participant's secrets. This
-//! complete-roster protocol rejects missing participants.
+//! For full threshold dropout-resilient secure aggregation with active
+//! consistency checks, use [`bonawitz`] (`BonawitzRound0Participant` through
+//! `BonawitzRound3Participant` + `BonawitzCoordinator`).
+//!
+//! For complete-roster pairwise masking without dropout recovery, independent
+//! participants may use [`key_exchange::ParticipantKeySetup`] and
+//! [`key_exchange::AuthenticatedAggregationRound`].
 //!
 //! [`PairwiseMaskParticipant`] exposes the lower-level masking arithmetic; its
 //! shared-seed helper holds both participants' private states in one process.
@@ -20,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod bonawitz;
 pub mod error;
 pub mod key_exchange;
 pub mod participant;

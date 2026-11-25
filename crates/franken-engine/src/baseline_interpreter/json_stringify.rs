@@ -595,6 +595,12 @@ impl InterpreterCore {
         replacer: Value,
         space: Value,
     ) -> Result<Value, InterpreterError> {
+        if matches!(replacer, Value::Undefined)
+            && matches!(space, Value::Undefined)
+            && let Some(fast) = self.try_fast_json_stringify_plain(&input)?
+        {
+            return Ok(fast);
+        }
         let mut state = StringifyState::default();
         let outcome = (|| {
             self.json_charge_work()?;
@@ -780,6 +786,544 @@ impl InterpreterCore {
         })();
         let charged = state.charged;
         drop(state);
+        self.json_release_temporary(charged);
+        outcome
+    }
+
+    /// Direct UTF-8 fast path for `JSON.stringify(value)` with no `replacer`,
+    /// no `space`, strictly `Label::Public` context, and plain acyclic JS
+    /// objects/arrays/primitives. Avoids holder-object allocation, per-object
+    /// key cloning, `toJSON` lookups, and `Vec<u16>` transcoding. Performs zero
+    /// heap mutations and falls back cleanly (`Ok(None)`) on any non-plain
+    /// value, prototype hook, accessor, cycle, `BigInt`, lone surrogate, rope,
+    /// or budget boundary so the canonical serializer handles all edge cases
+    /// identically.
+    fn try_fast_json_stringify_plain(
+        &mut self,
+        input: &Value,
+    ) -> Result<Option<Value>, InterpreterError> {
+        if self.active_execution_context_label().is_some()
+            || self
+                .active_inline_callback_context_label
+                .as_ref()
+                .is_some_and(|label| *label != Label::Public)
+            || self
+                .pending_hostcall_result_label
+                .as_ref()
+                .is_some_and(|label| *label != Label::Public)
+        {
+            return Ok(None);
+        }
+        let object_proto = self.builtin_prototypes.get("Object").copied();
+        let array_proto = self.builtin_prototypes.get("Array").copied();
+        if let Some(proto_id) = object_proto {
+            let Some(proto) = self.heap.get(proto_id.0 as usize) else {
+                return Ok(None);
+            };
+            if proto.brand() == Some(PROXY_TYPE_TAG)
+                || proto.properties.get("toJSON").is_some()
+                || !proto.property_labels.exact_is_empty()
+                || self.object_mutation_labels.contains_key(&proto_id)
+                || proto.prototype.is_some()
+            {
+                return Ok(None);
+            }
+        }
+        if let Some(proto_id) = array_proto {
+            let Some(proto) = self.heap.get(proto_id.0 as usize) else {
+                return Ok(None);
+            };
+            if proto.brand() == Some(PROXY_TYPE_TAG)
+                || proto.properties.get("toJSON").is_some()
+                || !proto.property_labels.exact_is_empty()
+                || self.object_mutation_labels.contains_key(&proto_id)
+                || (proto.prototype.is_some() && proto.prototype != object_proto)
+            {
+                return Ok(None);
+            }
+        }
+
+        // Fast-handle root primitives without touching Vec<u8> for omitted values.
+        if matches!(input, Value::Undefined | Value::Symbol(_)) || input.is_callable() {
+            self.json_charge_work()?;
+            return Ok(Some(Value::Undefined));
+        }
+
+        const MAX_FAST_DEPTH: usize = 64;
+        enum FastContainer {
+            Array {
+                object: ObjectId,
+                next: u32,
+                len: u32,
+                emitted: bool,
+            },
+            Object {
+                entries: Vec<(String, Value)>,
+                next: usize,
+                emitted: bool,
+            },
+        }
+
+        let max_string_size = self.config.max_string_size;
+        let mut out: Vec<u8> = Vec::new();
+        let mut charged: u64 = 0;
+        let mut last_work_len: usize = 0;
+        let mut frames: Vec<FastContainer> = Vec::new();
+        let mut ancestors: Vec<ObjectId> = Vec::new();
+
+        macro_rules! ensure_out_capacity {
+            ($extra:expr) => {{
+                let needed = out.len().saturating_add($extra);
+                if needed > max_string_size {
+                    return Ok(());
+                }
+                if needed > out.capacity() {
+                    let old_cap = out.capacity();
+                    let desired = old_cap
+                        .saturating_mul(2)
+                        .max(needed)
+                        .max(128)
+                        .min(max_string_size);
+                    let add = desired.saturating_sub(old_cap);
+                    if self.json_reserve_temporary(add as u64).is_err() {
+                        return Ok(());
+                    }
+                    charged = charged.saturating_add(add as u64);
+                    if out.try_reserve_exact(add).is_err() {
+                        return Ok(());
+                    }
+                    let actual_add = out.capacity().saturating_sub(old_cap);
+                    if actual_add > add {
+                        let extra_bytes = (actual_add - add) as u64;
+                        if self.json_reserve_temporary(extra_bytes).is_err() {
+                            return Ok(());
+                        }
+                        charged = charged.saturating_add(extra_bytes);
+                    }
+                }
+            }};
+        }
+
+        let push_quoted_str = |core: &mut InterpreterCore,
+                               out: &mut Vec<u8>,
+                               charged: &mut u64,
+                               last_work_len: &mut usize,
+                               s: &str|
+         -> Result<bool, InterpreterError> {
+            let bytes = s.as_bytes();
+            let grow = |core: &mut InterpreterCore,
+                        out: &mut Vec<u8>,
+                        charged: &mut u64,
+                        extra: usize|
+             -> bool {
+                let needed = out.len().saturating_add(extra);
+                if needed > max_string_size {
+                    return false;
+                }
+                if needed > out.capacity() {
+                    let old_cap = out.capacity();
+                    let desired = old_cap
+                        .saturating_mul(2)
+                        .max(needed)
+                        .max(128)
+                        .min(max_string_size);
+                    let add = desired.saturating_sub(old_cap);
+                    if core.json_reserve_temporary(add as u64).is_err() {
+                        return false;
+                    }
+                    *charged = charged.saturating_add(add as u64);
+                    if out.try_reserve_exact(add).is_err() {
+                        return false;
+                    }
+                    let actual_add = out.capacity().saturating_sub(old_cap);
+                    if actual_add > add {
+                        let extra_bytes = (actual_add - add) as u64;
+                        if core.json_reserve_temporary(extra_bytes).is_err() {
+                            return false;
+                        }
+                        *charged = charged.saturating_add(extra_bytes);
+                    }
+                }
+                true
+            };
+            if !grow(core, out, charged, bytes.len().saturating_add(2)) {
+                return Ok(false);
+            }
+            out.push(b'"');
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let start = i;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if b < 0x20 || b == b'"' || b == b'\\' {
+                        break;
+                    }
+                    i += 1;
+                }
+                if i > start {
+                    if !grow(core, out, charged, i - start) {
+                        return Ok(false);
+                    }
+                    out.extend_from_slice(&bytes[start..i]);
+                }
+                if i < bytes.len() {
+                    let b = bytes[i];
+                    i += 1;
+                    if !grow(core, out, charged, 6) {
+                        return Ok(false);
+                    }
+                    match b {
+                        b'"' => out.extend_from_slice(b"\\\""),
+                        b'\\' => out.extend_from_slice(b"\\\\"),
+                        0x08 => out.extend_from_slice(b"\\b"),
+                        0x0c => out.extend_from_slice(b"\\f"),
+                        b'\n' => out.extend_from_slice(b"\\n"),
+                        b'\r' => out.extend_from_slice(b"\\r"),
+                        b'\t' => out.extend_from_slice(b"\\t"),
+                        ctrl => {
+                            const HEX: &[u8; 16] = b"0123456789abcdef";
+                            out.extend_from_slice(&[
+                                b'\\',
+                                b'u',
+                                b'0',
+                                b'0',
+                                HEX[usize::from(ctrl >> 4)],
+                                HEX[usize::from(ctrl & 0x0f)],
+                            ]);
+                        }
+                    }
+                }
+                if out.len().saturating_sub(*last_work_len) >= 256 {
+                    core.json_charge_work()?;
+                    *last_work_len = out.len();
+                }
+            }
+            if !grow(core, out, charged, 1) {
+                return Ok(false);
+            }
+            out.push(b'"');
+            Ok(true)
+        };
+
+        let mut completed = false;
+        let result: Result<(), InterpreterError> = (|| {
+            self.json_charge_work()?;
+            let mut current_key: Option<String> = None;
+            let mut current_val: Option<Value> = Some(input.clone());
+            loop {
+                if let Some(val) = current_val.take() {
+                    let in_array = frames
+                        .last()
+                        .is_some_and(|frame| matches!(frame, FastContainer::Array { .. }));
+                    let omitted =
+                        matches!(val, Value::Undefined | Value::Symbol(_)) || val.is_callable();
+                    if omitted {
+                        if frames.is_empty() {
+                            return Ok(());
+                        }
+                        if in_array {
+                            let need_comma = match frames.last_mut() {
+                                Some(FastContainer::Array { emitted, .. }) => {
+                                    let prev = *emitted;
+                                    *emitted = true;
+                                    prev
+                                }
+                                _ => false,
+                            };
+                            ensure_out_capacity!(5);
+                            if need_comma {
+                                out.push(b',');
+                            }
+                            out.extend_from_slice(b"null");
+                        }
+                    } else {
+                        // Validate value before emitting prefix so we never leave
+                        // a partial key/comma if we bail on a non-plain value.
+                        if matches!(val, Value::BigInt(_) | Value::Accessor { .. }) {
+                            break;
+                        }
+                        if let Value::Str(ref s) = val
+                            && (!s.is_well_formed()
+                                || s.concat_parts().nodes != 0
+                                || s.as_str().is_none())
+                        {
+                            break;
+                        }
+                        // Emit prefix (comma + object key if in object).
+                        if let Some(frame) = frames.last_mut() {
+                            let need_comma = match frame {
+                                FastContainer::Array { emitted, .. }
+                                | FastContainer::Object { emitted, .. } => {
+                                    let prev = *emitted;
+                                    *emitted = true;
+                                    prev
+                                }
+                            };
+                            if need_comma {
+                                ensure_out_capacity!(1);
+                                out.push(b',');
+                            }
+                            if let Some(key) = current_key.take() {
+                                if !push_quoted_str(
+                                    self,
+                                    &mut out,
+                                    &mut charged,
+                                    &mut last_work_len,
+                                    &key,
+                                )? {
+                                    break;
+                                }
+                                ensure_out_capacity!(1);
+                                out.push(b':');
+                            }
+                        }
+
+                        match val {
+                            Value::Null => {
+                                ensure_out_capacity!(4);
+                                out.extend_from_slice(b"null");
+                            }
+                            Value::Bool(b) => {
+                                let lit = if b { &b"true"[..] } else { &b"false"[..] };
+                                ensure_out_capacity!(lit.len());
+                                out.extend_from_slice(lit);
+                            }
+                            Value::Int(n) => {
+                                if (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&n) {
+                                    let mut buf = [0u8; 24];
+                                    let neg = n < 0;
+                                    let mut mag = n.unsigned_abs();
+                                    let mut pos = buf.len();
+                                    if mag == 0 {
+                                        pos -= 1;
+                                        buf[pos] = b'0';
+                                    } else {
+                                        while mag > 0 {
+                                            pos -= 1;
+                                            buf[pos] = b'0' + (mag % 10) as u8;
+                                            mag /= 10;
+                                        }
+                                    }
+                                    if neg {
+                                        pos -= 1;
+                                        buf[pos] = b'-';
+                                    }
+                                    let slice = &buf[pos..];
+                                    ensure_out_capacity!(slice.len());
+                                    out.extend_from_slice(slice);
+                                } else {
+                                    let mut rbuf = ryu_js::Buffer::new();
+                                    let slice = rbuf.format(n as f64).as_bytes();
+                                    ensure_out_capacity!(slice.len());
+                                    out.extend_from_slice(slice);
+                                }
+                            }
+                            Value::Float(f) => {
+                                let n = f.inner();
+                                if n.is_finite() {
+                                    let mut rbuf = ryu_js::Buffer::new();
+                                    let slice = rbuf.format(n).as_bytes();
+                                    ensure_out_capacity!(slice.len());
+                                    out.extend_from_slice(slice);
+                                } else {
+                                    ensure_out_capacity!(4);
+                                    out.extend_from_slice(b"null");
+                                }
+                            }
+                            Value::Str(s) => {
+                                let Some(text) = s.as_str() else {
+                                    break;
+                                };
+                                if !push_quoted_str(
+                                    self,
+                                    &mut out,
+                                    &mut charged,
+                                    &mut last_work_len,
+                                    text,
+                                )? {
+                                    break;
+                                }
+                            }
+                            Value::Object(oid) => {
+                                if frames.len() >= MAX_FAST_DEPTH || ancestors.contains(&oid) {
+                                    break;
+                                }
+                                let container_kind = {
+                                    let Some(obj) = self.heap.get(oid.0 as usize) else {
+                                        break;
+                                    };
+                                    if obj.brand().is_some()
+                                        || obj.primitive_value.is_some()
+                                        || obj.array_buffer.is_some()
+                                        || obj.typed_array.is_some()
+                                        || obj.data_view.is_some()
+                                        || obj.is_import_meta
+                                        || !obj.property_labels.exact_is_empty()
+                                        || obj.properties.exact_len() != obj.properties.len()
+                                        || self.object_mutation_labels.contains_key(&oid)
+                                        || self.is_module_namespace(oid)
+                                        || !self.object_is_free_of_host_tables(oid)
+                                        || obj.properties.get("toJSON").is_some()
+                                    {
+                                        break;
+                                    }
+                                    if obj.is_array {
+                                        if obj.prototype.is_some() && obj.prototype != array_proto {
+                                            break;
+                                        }
+                                        let Some(len) = obj.cached_dense_length else {
+                                            break;
+                                        };
+                                        let length_matches = match obj.properties.get("length") {
+                                            Some(Value::Int(cur)) => *cur == i64::from(len),
+                                            None => len == 0,
+                                            _ => false,
+                                        };
+                                        if !length_matches {
+                                            break;
+                                        }
+                                        Ok(len)
+                                    } else {
+                                        if obj.prototype.is_some() && obj.prototype != object_proto
+                                        {
+                                            break;
+                                        }
+                                        let prop_count = obj.properties.len();
+                                        if prop_count > 2048 {
+                                            break;
+                                        }
+                                        Err(prop_count)
+                                    }
+                                };
+                                self.json_charge_work()?;
+                                match container_kind {
+                                    Ok(len) => {
+                                        ensure_out_capacity!(1);
+                                        out.push(b'[');
+                                        ancestors.push(oid);
+                                        frames.push(FastContainer::Array {
+                                            object: oid,
+                                            next: 0,
+                                            len,
+                                            emitted: false,
+                                        });
+                                    }
+                                    Err(prop_count) => {
+                                        let entries_bytes = (prop_count as u64).saturating_mul(
+                                            std::mem::size_of::<(String, Value)>() as u64,
+                                        );
+                                        if self.json_reserve_temporary(entries_bytes).is_err() {
+                                            break;
+                                        }
+                                        charged = charged.saturating_add(entries_bytes);
+                                        let Some(obj) = self.heap.get(oid.0 as usize) else {
+                                            break;
+                                        };
+                                        let default_attrs = obj.property_attributes.is_empty();
+                                        let mut entries = Vec::with_capacity(prop_count);
+                                        for (k, v) in obj.properties.iter() {
+                                            if !default_attrs
+                                                && !obj
+                                                    .property_attributes
+                                                    .get(&RuntimePropertyKey::String(
+                                                        JsString::from(k),
+                                                    ))
+                                                    .is_none_or(|a| a.enumerable)
+                                            {
+                                                continue;
+                                            }
+                                            entries.push((k.to_string(), v.clone()));
+                                        }
+                                        ensure_out_capacity!(1);
+                                        out.push(b'{');
+                                        ancestors.push(oid);
+                                        frames.push(FastContainer::Object {
+                                            entries,
+                                            next: 0,
+                                            emitted: false,
+                                        });
+                                    }
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    if out.len().saturating_sub(last_work_len) >= 256 {
+                        self.json_charge_work()?;
+                        last_work_len = out.len();
+                    }
+                }
+
+                // Advance top frame or finish.
+                loop {
+                    let Some(frame) = frames.last_mut() else {
+                        completed = true;
+                        return Ok(());
+                    };
+                    match frame {
+                        FastContainer::Array {
+                            object, next, len, ..
+                        } if *next < *len => {
+                            let idx = *next;
+                            *next += 1;
+                            let Some(elem) = self
+                                .heap
+                                .get(object.0 as usize)
+                                .and_then(|o| o.properties.get_index(idx))
+                                .cloned()
+                            else {
+                                return Ok(());
+                            };
+                            current_key = None;
+                            current_val = Some(elem);
+                            break;
+                        }
+                        FastContainer::Object { entries, next, .. } if *next < entries.len() => {
+                            let idx = *next;
+                            *next += 1;
+                            let key = std::mem::take(&mut entries[idx].0);
+                            let val = std::mem::replace(&mut entries[idx].1, Value::Undefined);
+                            current_key = Some(key);
+                            current_val = Some(val);
+                            break;
+                        }
+                        _ => {
+                            let is_arr = matches!(frame, FastContainer::Array { .. });
+                            ensure_out_capacity!(1);
+                            out.push(if is_arr { b']' } else { b'}' });
+                            frames.pop();
+                            ancestors.pop();
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        drop(frames);
+        drop(ancestors);
+        let outcome = match result {
+            Err(error) => Err(error),
+            Ok(()) if completed => {
+                if self.check_string_limit(out.len()).is_err()
+                    || self.memory_request_exceeds_budget(
+                        self.estimated_memory_bytes.saturating_add(out.len() as u64),
+                        self.config.max_total_memory_bytes,
+                    )
+                {
+                    Ok(None)
+                } else {
+                    match String::from_utf8(out) {
+                        Ok(s) => Ok(Some(Value::Str(JsString::from(s)))),
+                        Err(_) => Ok(None),
+                    }
+                }
+            }
+            Ok(()) => {
+                drop(out);
+                Ok(None)
+            }
+        };
         self.json_release_temporary(charged);
         outcome
     }

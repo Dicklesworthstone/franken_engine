@@ -86,6 +86,13 @@ impl InterpreterCore {
         // replace the pending-result slot with a different callback result.
         self.observe_scoped_callback_result()?;
         let in_place = kind == BuiltinFunctionKind::ArraySort;
+        if in_place
+            && !matches!(comparator, Value::Undefined)
+            && let Some(sorted) =
+                self.try_fast_generic_sort_dense_leaf(module, object, len, &comparator)?
+        {
+            return Ok(sorted);
+        }
         if !in_place {
             Self::generic_array_create_length(len)?;
         }
@@ -175,6 +182,167 @@ impl InterpreterCore {
         // including comparator throws, refused setters and resource failures.
         drop(items);
         self.json_release_temporary(retained);
+        outcome
+    }
+
+    /// Fast in-place sort for a plain Public dense array of static primitive
+    /// values (`Int`/`Float`/`Bool`/`Null`/`Undefined`) with a verified pure
+    /// scope-inert leaf comparator (e.g. `(a, b) => a - b`). Avoids per-element
+    /// `generic_index_key` formatting, `generic_has`/`generic_get`/`generic_set`
+    /// dispatch, and per-comparison callback trampoline overhead while keeping
+    /// exact budget, memory, GC-barrier, and stability invariants.
+    fn try_fast_generic_sort_dense_leaf(
+        &mut self,
+        module: &Ir3Module,
+        object: ObjectId,
+        len: u64,
+        comparator: &Value,
+    ) -> Result<Option<Value>, InterpreterError> {
+        let Ok(len_u32) = u32::try_from(len) else {
+            return Ok(None);
+        };
+        if len_u32 < 2
+            || !self.all_register_labels_public
+            || self.active_execution_context_label().is_some()
+            || self
+                .active_inline_callback_context_label
+                .as_ref()
+                .is_some_and(|label| *label != Label::Public)
+            || self
+                .pending_hostcall_result_label
+                .as_ref()
+                .is_some_and(|label| *label != Label::Public)
+            || !self.object_mutation_labels.is_empty()
+            || !self.mapped_argument_bindings.is_empty()
+            || self.profiling_data.is_some()
+            || self.state_capture_tick.is_some()
+            || self.active_generated_function_artifact.is_some()
+            || self
+                .hook
+                .as_ref()
+                .is_some_and(|hook| hook.instruction_hooks_enabled())
+        {
+            return Ok(None);
+        }
+        // Ensure hole-read charges for read + write fit strictly inside budget;
+        // otherwise let canonical path produce the exact budget error point.
+        let hole_reads_needed = u64::from(len_u32).saturating_mul(2);
+        let projected_reads = self
+            .native_hole_reads
+            .get()
+            .saturating_add(hole_reads_needed);
+        if self.instructions_executed.saturating_add(projected_reads)
+            > self.config.instruction_budget
+        {
+            return Ok(None);
+        }
+        if !self.is_pure_leaf_sort_comparator(module, comparator) {
+            return Ok(None);
+        }
+        let is_plain_dense_static = self.heap.get(object.0 as usize).is_some_and(|obj| {
+            obj.is_array
+                && !obj.is_frozen
+                && obj.brand() != Some(PROXY_TYPE_TAG)
+                && obj.typed_array.is_none()
+                && obj.cached_dense_length == Some(len_u32)
+                && obj.properties.exact_len() == obj.properties.len()
+                && obj.property_labels.exact_is_empty()
+                && obj
+                    .property_attributes
+                    .iter()
+                    .all(|(k, attrs)| attrs.writable || k.as_str() == Some("length"))
+                && (0..len_u32).all(|idx| {
+                    obj.properties.get_index(idx).is_some_and(|val| {
+                        matches!(
+                            val,
+                            Value::Int(_)
+                                | Value::Float(_)
+                                | Value::Bool(_)
+                                | Value::Null
+                                | Value::Undefined
+                        )
+                    })
+                })
+        });
+        if !is_plain_dense_static {
+            return Ok(None);
+        }
+
+        let len_usize = len_u32 as usize;
+        let reserved = buffer_bytes::<Value>(len_usize);
+        self.json_reserve_temporary(reserved)?;
+        let mut non_undefined = Vec::new();
+        let outcome = (|| -> Result<Option<Value>, InterpreterError> {
+            non_undefined
+                .try_reserve_exact(len_usize)
+                .map_err(|_| self.memory_budget_error(u64::MAX, self.heap_object_count_u32()))?;
+            let mut undefined_count = 0usize;
+            if let Some(obj) = self.heap.get(object.0 as usize) {
+                for idx in 0..len_u32 {
+                    match obj.properties.get_index(idx) {
+                        Some(Value::Undefined) => undefined_count += 1,
+                        Some(val) => non_undefined.push(val.clone()),
+                        None => return Ok(None),
+                    }
+                }
+            } else {
+                return Ok(None);
+            }
+            let sorted = if non_undefined.len() >= 2 {
+                match self.try_fast_merge_sort_with_leaf_comparator(
+                    module,
+                    comparator,
+                    std::mem::take(&mut non_undefined),
+                    &Label::Public,
+                )? {
+                    Ok(sorted) => sorted,
+                    Err(returned) => {
+                        non_undefined = returned;
+                        return Ok(None);
+                    }
+                }
+            } else {
+                std::mem::take(&mut non_undefined)
+            };
+            non_undefined = sorted;
+            for _ in 0..undefined_count {
+                non_undefined.push(Value::Undefined);
+            }
+            if non_undefined.len() != len_usize {
+                return Ok(None);
+            }
+            // Re-verify the target array remained plain writable dense (pure
+            // leaf comparators cannot mutate it, and fallback comparators might).
+            let still_plain = self.heap.get(object.0 as usize).is_some_and(|obj| {
+                obj.is_array
+                    && !obj.is_frozen
+                    && obj.brand() != Some(PROXY_TYPE_TAG)
+                    && obj.typed_array.is_none()
+                    && obj.cached_dense_length == Some(len_u32)
+                    && obj.properties.exact_len() == obj.properties.len()
+                    && obj.property_labels.exact_is_empty()
+            });
+            if !still_plain {
+                return Ok(None);
+            }
+            for (idx, value) in non_undefined.drain(..).enumerate() {
+                if !self.heap.value.overwrite_plain_dense_index(
+                    object.0 as usize,
+                    idx as u32,
+                    value,
+                ) {
+                    // Never reached for verified static primitives on plain dense arrays.
+                    return Ok(None);
+                }
+            }
+            self.native_hole_reads.set(projected_reads);
+            self.last_post_run_epoch = None;
+            self.seed_epoch = self.seed_epoch.wrapping_add(1);
+            self.gc_write_barrier(object);
+            Ok(Some(self.generic_object_value(object)))
+        })();
+        drop(non_undefined);
+        self.json_release_temporary(reserved);
         outcome
     }
 

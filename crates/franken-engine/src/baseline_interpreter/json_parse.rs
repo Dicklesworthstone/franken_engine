@@ -252,6 +252,43 @@ impl InterpreterCore {
             other => JsString::from(self.value_to_string(&other)),
         };
         self.check_string_limit(text.len())?;
+        if !reviver.is_callable()
+            && text.is_ascii()
+            && let Some(ascii_text) = text.as_str()
+            && self.json_parse_context_label()? == Label::Public
+        {
+            // Only materialize prototypes when the root token is a container,
+            // matching canonical `json_parse_document` and keeping them outside
+            // the rollback checkpoint so rollback cannot dangle cached ids.
+            let first_non_ws = ascii_text
+                .as_bytes()
+                .iter()
+                .copied()
+                .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
+            let protos = if matches!(first_non_ws, Some(b'{' | b'[')) {
+                Some((
+                    self.ensure_builtin_prototype("Object")?,
+                    self.ensure_builtin_prototype("Array")?,
+                ))
+            } else {
+                None
+            };
+            let heap_checkpoint = self.heap.len();
+            let memory_checkpoint = self.estimated_memory_bytes;
+            let seed_checkpoint = self.seed_epoch;
+            match self.try_json_parse_ascii_document(ascii_text, protos) {
+                Ok(Some(value)) => return Ok(value),
+                Ok(None) => {
+                    self.rollback_json_parse(heap_checkpoint, memory_checkpoint);
+                    self.seed_epoch = seed_checkpoint;
+                }
+                Err(error) => {
+                    self.rollback_json_parse(heap_checkpoint, memory_checkpoint);
+                    self.seed_epoch = seed_checkpoint;
+                    return Err(error);
+                }
+            }
+        }
         let unit_count = text.utf16_len();
         let unit_bytes = u64::try_from(unit_count)
             .unwrap_or(u64::MAX)

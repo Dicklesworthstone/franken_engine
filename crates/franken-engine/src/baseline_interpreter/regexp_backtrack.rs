@@ -1922,6 +1922,30 @@ impl CompiledRegExp {
         }
     }
 
+    /// Fast zero-capture-group match at or after byte offset `start`.
+    /// Returns `Ok(Some(Some((from, to))))` on match, `Ok(Some(None))` on
+    /// definite non-match, or `Ok(None)` when the pattern has capture groups
+    /// or uses the backtracking engine (caller falls back to `captures_at`).
+    pub(super) fn find_single_span_at(
+        &self,
+        text: &str,
+        start: usize,
+        sticky: bool,
+    ) -> Result<Option<Option<(usize, usize)>>, InterpreterError> {
+        match self {
+            Self::Automaton(regex) if regex.captures_len() == 1 => {
+                let Some(matched) = regex.find_at(text, start) else {
+                    return Ok(Some(None));
+                };
+                if sticky && matched.start() != start {
+                    return Ok(Some(None));
+                }
+                Ok(Some(Some((matched.start(), matched.end()))))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// The first match at or after byte offset `start` (only at `start` when
     /// `sticky`), as byte spans.
     pub(super) fn captures_at(
@@ -1932,6 +1956,15 @@ impl CompiledRegExp {
     ) -> Result<Option<Captures>, InterpreterError> {
         match self {
             Self::Automaton(regex) => {
+                if regex.captures_len() == 1 {
+                    let Some(matched) = regex.find_at(text, start) else {
+                        return Ok(None);
+                    };
+                    if sticky && matched.start() != start {
+                        return Ok(None);
+                    }
+                    return Ok(Some(vec![Some((matched.start(), matched.end()))]));
+                }
                 let Some(captures) = regex.captures_at(text, start) else {
                     return Ok(None);
                 };
@@ -1984,6 +2017,21 @@ impl CompiledRegExp {
             Ok::<(), GlobalMatchError>(())
         };
         match self {
+            Self::Automaton(regex) if regex.captures_len() == 1 => {
+                let mut at = 0;
+                while at <= text.len() {
+                    let Some(matched) = regex.find_at(text, at) else {
+                        break;
+                    };
+                    let (from, to) = (matched.start(), matched.end());
+                    at = if from == to {
+                        to + text[to..].chars().next().map_or(1, char::len_utf8)
+                    } else {
+                        to
+                    };
+                    keep(&mut all, vec![Some((from, to))])?;
+                }
+            }
             Self::Automaton(regex) => {
                 let mut at = 0;
                 while at <= text.len() {

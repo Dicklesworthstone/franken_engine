@@ -527,3 +527,214 @@ fn fast_call_respects_stack_overflow_and_budget_exhaustion_parity() {
         "mid-recursion BudgetExhausted must match Tier-R at exact tick"
     );
 }
+
+#[test]
+fn fast_wave5_array_push_pop_shift_and_string_substr_match_tier_r() {
+    let queue_src = r#"
+        var q = [];
+        var acc = 0;
+        for (var i = 0; i < 120; i++) {
+            q.push(i * 3 + 1);
+            if ((i & 1) === 1) {
+                acc = acc + q.shift();
+            }
+        }
+        while (q.length > 0) {
+            acc = acc + q.pop();
+        }
+        acc;
+    "#;
+    let q_mod = lower_script(queue_src);
+    let q_r = InterpreterCore::new(quickjs_config(500_000), "queue-r")
+        .execute(&q_mod)
+        .expect("Tier-R queue");
+    assert_tier_i_matches_tier_r(queue_src, q_r.value, 500_000);
+
+    let scan_src = r#"
+        var text = "alpha-beta-gamma-alpha-delta-alpha-epsilon-alpha";
+        var count = 0;
+        var len = text.length;
+        for (var i = 0; i <= len - 5; i++) {
+            if (text.substr(i, 5) === "alpha") {
+                count = count + 1;
+            }
+        }
+        count;
+    "#;
+    assert_tier_i_matches_tier_r(scan_src, Value::Int(4), 500_000);
+
+    // Mutating Array.prototype.push mid-loop must invalidate ProtoMethod IC.
+    let inv_src = r#"
+        var a = [];
+        var out = 0;
+        for (var i = 0; i < 10; i++) {
+            if (i === 5) {
+                Array.prototype.push = function(x) { return x * 100; };
+            }
+            out = out + a.push(i);
+        }
+        out;
+    "#;
+    let inv_mod = lower_script(inv_src);
+    let inv_r = InterpreterCore::new(quickjs_config(200_000), "inv-push-r")
+        .execute(&inv_mod)
+        .expect("Tier-R invalidated push");
+    let inv_i = build_orchestrator(200_000)
+        .execute(&script_package(inv_src))
+        .expect("Tier-I invalidated push");
+    assert_eq!(inv_i.execution_value, inv_r.value.to_string());
+}
+
+#[test]
+fn fast_wave5_regexp_test_and_legacy_statics_match_tier_r() {
+    let src = r#"
+        var re = /fox\d+bar/;
+        var hits = 0;
+        var s0 = "the quick brown fox123bar jumps";
+        var s1 = "no match here at all";
+        for (var i = 0; i < 200; i++) {
+            var s = (i & 1) === 0 ? s0 : s1;
+            if (re.test(s)) {
+                hits = hits + 1;
+            }
+        }
+        hits + ":" + RegExp.lastMatch + ":" + RegExp.leftContext;
+    "#;
+    assert_tier_i_matches_tier_r(
+        src,
+        Value::Str("100:fox123bar:the quick brown ".into()),
+        500_000,
+    );
+
+    // Global regex & overridden exec must keep exact ES2020 semantics.
+    let custom_src = r#"
+        var g = /a\d/g;
+        var c = 0;
+        while (g.test("a1 a2 a3")) {
+            c = c + 1;
+        }
+        var r = /foo/;
+        r.exec = function() { return ["override"]; };
+        c * 10 + (r.test("zzz") ? 1 : 0);
+    "#;
+    let cm = lower_script(custom_src);
+    let cr = InterpreterCore::new(quickjs_config(200_000), "re-custom-r")
+        .execute(&cm)
+        .expect("Tier-R custom regexp");
+    let ci = build_orchestrator(200_000)
+        .execute(&script_package(custom_src))
+        .expect("Tier-I custom regexp");
+    assert_eq!(cr.value, Value::Int(31));
+    assert_eq!(ci.execution_value, "31");
+}
+
+#[test]
+fn fast_wave5_try_catch_loop_begin_end_try_matches_tier_r() {
+    let src = r#"
+        var sum = 0;
+        var i = 0;
+        while (i < 400) {
+            try {
+                if ((i & 31) === 0) {
+                    throw i;
+                }
+                sum = sum + i;
+            } catch (err) {
+                sum = sum + err + 1;
+            }
+            i = i + 1;
+        }
+        sum;
+    "#;
+    let m = lower_script(src);
+    let r = InterpreterCore::new(quickjs_config(500_000), "try-r")
+        .execute(&m)
+        .expect("Tier-R try/catch loop");
+    assert_tier_i_matches_tier_r(src, r.value, 500_000);
+}
+
+#[test]
+fn fast_wave5_json_roundtrip_and_edge_cases_match_tier_r() {
+    let src = r#"
+        var payload = {
+            id: 42,
+            neg: -17,
+            flt: 3.25,
+            ok: true,
+            nil: null,
+            omitted: undefined,
+            text: "hello \"world\"\nline2\\end",
+            items: [1, 2, undefined, "a", { nested: [10, 20] }]
+        };
+        var sum = 0;
+        for (var i = 0; i < 20; i++) {
+            var encoded = JSON.stringify(payload);
+            var parsed = JSON.parse(encoded);
+            sum = sum + parsed.id + parsed.items[4].nested[1] + parsed.text.length;
+        }
+        var withToJson = JSON.stringify({ toJSON: function() { return "custom"; } });
+        var withProto = JSON.parse('{"__proto__":7,"x":3}');
+        var withUnicode = JSON.parse('{"s":"\\u0041"}');
+        var cycleCaught = 0;
+        try {
+            var cyc = {};
+            cyc.self = cyc;
+            JSON.stringify(cyc);
+        } catch (e) {
+            cycleCaught = 1;
+        }
+        var syntaxCaught = 0;
+        try {
+            JSON.parse('{"a": [1, 2, }');
+        } catch (e) {
+            syntaxCaught = 1;
+        }
+        sum + ":" + withToJson + ":" + withProto.x + ":" + withUnicode.s + ":" + cycleCaught + ":" + syntaxCaught;
+    "#;
+    let m = lower_script(src);
+    let r = InterpreterCore::new(quickjs_config(1_000_000), "json-r")
+        .execute(&m)
+        .expect("Tier-R json");
+    let i = build_orchestrator(1_000_000)
+        .execute(&script_package(src))
+        .expect("Tier-I json");
+    assert_eq!(i.execution_value, r.value.to_string());
+    assert!(
+        i.execution_value.ends_with(":\"custom\":3:A:1:1"),
+        "unexpected JSON result: {}",
+        i.execution_value
+    );
+}
+
+#[test]
+fn fast_wave5_class_instantiation_and_dense_sort_with_undefined_match_tier_r() {
+    let src = r#"
+        class Counter {
+            constructor(v) {
+                this.v = v;
+            }
+            bump(d) {
+                this.v = this.v + d;
+                return this.v;
+            }
+        }
+        var total = 0;
+        for (var i = 0; i < 150; i++) {
+            var c = new Counter(i);
+            total = total + c.bump(2);
+        }
+        var xs = [undefined, 9, 2, undefined, 7, 1, 5];
+        xs.sort(function(a, b) {
+            return a - b;
+        });
+        total + xs[0] * 1000 + xs[4] * 10 + (xs[5] === undefined && xs[6] === undefined ? 1 : 0);
+    "#;
+    let m = lower_script(src);
+    let r = InterpreterCore::new(quickjs_config(1_000_000), "class-sort-r")
+        .execute(&m)
+        .expect("Tier-R class+sort");
+    let i = build_orchestrator(1_000_000)
+        .execute(&script_package(src))
+        .expect("Tier-I class+sort");
+    assert_eq!(i.execution_value, r.value.to_string());
+}

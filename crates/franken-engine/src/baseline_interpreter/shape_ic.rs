@@ -72,16 +72,17 @@ fn fold_property_resolution_bytes_into(witness: &mut DeterministicEventWitness, 
     witness.event_count = witness.event_count.saturating_add(1);
 }
 
-/// Fold a found own string property resolution (`depth == 0`) using a stack
+/// Fold a found string property resolution at arbitrary `depth` using a stack
 /// buffer when it fits (99.9% of JS keys), with zero heap allocations.
 #[inline]
-pub(super) fn fold_own_string_property_found(
+pub(super) fn fold_string_property_found_at_depth(
     witness: &mut DeterministicEventWitness,
     key: &str,
     object_id: ObjectId,
+    depth: u32,
 ) {
-    // "property_found:key=" (19) + key + ",object_id=" (11) + <=10 digits + ",depth=0" (8) = 48 + key.len()
-    let needed = 48 + key.len();
+    // "property_found:key=" (19) + key + ",object_id=" (11) + <=10 digits + ",depth=" (7) + <=10 digits = 57 + key.len()
+    let needed = 57 + key.len();
     if needed <= 128 {
         let mut buf = [0u8; 128];
         let mut pos = 0usize;
@@ -94,9 +95,10 @@ pub(super) fn fold_own_string_property_found(
         buf[pos..pos + mid.len()].copy_from_slice(mid);
         pos += mid.len();
         pos = write_u32_decimal(&mut buf, pos, object_id.0);
-        let suffix = b",depth=0";
-        buf[pos..pos + suffix.len()].copy_from_slice(suffix);
-        pos += suffix.len();
+        let depth_prefix = b",depth=";
+        buf[pos..pos + depth_prefix.len()].copy_from_slice(depth_prefix);
+        pos += depth_prefix.len();
+        pos = write_u32_decimal(&mut buf, pos, depth);
         fold_property_resolution_bytes_into(witness, &buf[..pos]);
     } else {
         let mut payload = Vec::with_capacity(needed);
@@ -106,9 +108,22 @@ pub(super) fn fold_own_string_property_found(
         let mut digits = [0u8; 10];
         let dlen = write_u32_decimal(&mut digits, 0, object_id.0);
         payload.extend_from_slice(&digits[..dlen]);
-        payload.extend_from_slice(b",depth=0");
+        payload.extend_from_slice(b",depth=");
+        let ddlen = write_u32_decimal(&mut digits, 0, depth);
+        payload.extend_from_slice(&digits[..ddlen]);
         witness.fold(NondeterminismSource::PropertyResolution, &payload);
     }
+}
+
+/// Fold a found own string property resolution (`depth == 0`) using a stack
+/// buffer when it fits (99.9% of JS keys), with zero heap allocations.
+#[inline]
+pub(super) fn fold_own_string_property_found(
+    witness: &mut DeterministicEventWitness,
+    key: &str,
+    object_id: ObjectId,
+) {
+    fold_string_property_found_at_depth(witness, key, object_id, 0);
 }
 
 /// Fold a found own canonical array index resolution (`depth == 0`) entirely
@@ -166,14 +181,20 @@ pub(super) struct PropertyWitnessWords {
 
 impl PropertyWitnessWords {
     pub(super) fn for_own_string(key: &str, object_id: ObjectId) -> Self {
-        let mut payload = Vec::with_capacity(48 + key.len());
+        Self::for_string_at_depth(key, object_id, 0)
+    }
+
+    pub(super) fn for_string_at_depth(key: &str, object_id: ObjectId, depth: u32) -> Self {
+        let mut payload = Vec::with_capacity(57 + key.len());
         payload.extend_from_slice(b"property_found:key=");
         payload.extend_from_slice(key.as_bytes());
         payload.extend_from_slice(b",object_id=");
         let mut digits = [0u8; 10];
         let dlen = write_u32_decimal(&mut digits, 0, object_id.0);
         payload.extend_from_slice(&digits[..dlen]);
-        payload.extend_from_slice(b",depth=0");
+        payload.extend_from_slice(b",depth=");
+        let ddlen = write_u32_decimal(&mut digits, 0, depth);
+        payload.extend_from_slice(&digits[..ddlen]);
 
         let (chunks, tail) = payload.as_chunks::<8>();
         let total_words = 1 + chunks.len() + usize::from(!tail.is_empty());
@@ -401,6 +422,27 @@ pub(super) enum IpIcSlot {
         cell: Weak<RefCell<ScopeBindingState>>,
         immutable: bool,
     },
+    /// Monomorphic depth-1 prototype method read (`GetProperty`) for plain
+    /// objects/arrays/RegExps. When `proto_id` is `None`, represents the
+    /// unmaterialized implicit `Array.prototype` fallback (witness folds
+    /// `(key, receiver_id, depth=1)`).
+    ProtoMethod {
+        receiver_shape_id: u32,
+        receiver_proto: Option<ObjectId>,
+        proto_id: Option<ObjectId>,
+        proto_shape_id: u32,
+        key: JsString,
+        value: Value,
+        witness: Option<PropertyWitnessWords>,
+    },
+    /// Monomorphic `String.prototype` method read (`GetProperty` on `Value::Str`).
+    StringProtoMethod {
+        key: JsString,
+        proto_id: Option<ObjectId>,
+        proto_shape_id: u32,
+        value: Value,
+        witness: Option<PropertyWitnessWords>,
+    },
 }
 
 /// Per-module table of per-IP inline cache slots and loop-header bail cooldowns.
@@ -599,6 +641,24 @@ mod tests {
                     stack, canonical,
                     "fold_own_string mismatch for key={key:?} oid={oid:?}"
                 );
+                for depth in [1u32, 2, 7] {
+                    let mut canon_d = DeterministicEventWitness::default();
+                    let payload_d =
+                        format!("property_found:key={key},object_id={},depth={depth}", oid.0);
+                    canon_d.fold(
+                        NondeterminismSource::PropertyResolution,
+                        payload_d.as_bytes(),
+                    );
+
+                    let mut pre_d = DeterministicEventWitness::default();
+                    PropertyWitnessWords::for_string_at_depth(key, oid, depth)
+                        .fold_into(&mut pre_d);
+                    assert_eq!(pre_d, canon_d);
+
+                    let mut stack_d = DeterministicEventWitness::default();
+                    fold_string_property_found_at_depth(&mut stack_d, key, oid, depth);
+                    assert_eq!(stack_d, canon_d);
+                }
             }
         }
     }

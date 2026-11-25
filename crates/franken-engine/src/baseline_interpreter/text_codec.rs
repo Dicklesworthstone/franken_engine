@@ -84,7 +84,9 @@ impl InterpreterCore {
         if let Some(exec_ctx) = self.active_execution_context_label() {
             observed = observed.join(exec_ctx);
         }
-        let label = match self.arg_or_undefined(args, 0)? {
+        let label_arg = self.arg_or_undefined(args, 0)?;
+        observed = self.join_value_intrinsic_ifc_label(observed, &label_arg)?;
+        let label = match label_arg {
             Value::Undefined => "utf-8".to_string(),
             Value::Str(label) => label.to_string(),
             other => self.value_to_string(&other),
@@ -205,6 +207,21 @@ impl InterpreterCore {
                             self.set_own_runtime_property_label(view, &key, &label)?;
                         }
                     }
+                    if let Some(backing) = self
+                        .heap
+                        .get(view.0 as usize)
+                        .and_then(|object| object.typed_array.as_deref())
+                        .map(|typed_array| typed_array.buffer)
+                    {
+                        self.join_object_mutation_label(backing, &label)?;
+                        let byte_length_key =
+                            RuntimePropertyKey::String(JsString::from("byteLength"));
+                        if self.heap.get(backing.0 as usize).is_some_and(|object| {
+                            object.contains_own_runtime_property(&byte_length_key)
+                        }) {
+                            self.set_own_runtime_property_label(backing, &byte_length_key, &label)?;
+                        }
+                    }
                     self.join_into_pending_hostcall_result_label(Some(label))?;
                 }
                 Ok(Value::Object(view))
@@ -258,6 +275,7 @@ impl InterpreterCore {
                 if let Some(encoder_label) = self.object_mutation_labels.get(&encoder) {
                     label = label.join(encoder_label);
                 }
+                label = label.join(&self.binary_storage_label(dest_id));
                 if label != Label::Public {
                     self.join_binary_storage_label(dest_id, &label)?;
                 }
@@ -986,5 +1004,124 @@ mod streaming_decoder_tests {
             core.estimated_memory_bytes(),
             core.recompute_estimated_memory_bytes()
         );
+    }
+
+    #[test]
+    fn text_encoder_backing_and_encode_into_preserve_binary_storage_ifc() {
+        for expected_label in [Label::Public, Label::Secret] {
+            let mut config = InterpreterConfig::quickjs_defaults();
+            config.granted_capabilities = [
+                RuntimeCapability::VmDispatch,
+                RuntimeCapability::HeapAllocate,
+                RuntimeCapability::Builtin,
+            ]
+            .into_iter()
+            .collect();
+            let mut core = InterpreterCore::new(config, "text-codec-ifc-hardening");
+            core.sync_estimated_memory_bytes().unwrap();
+
+            // 1. TextEncoder.encode propagates provenance to both the Uint8Array view
+            //    and its backing ArrayBuffer.
+            let encoder = core.construct_text_encoder().unwrap();
+            core.write_reg_with_label(0, Value::str("hello"), expected_label.clone())
+                .unwrap();
+            core.clear_pending_hostcall_result_label();
+            let Value::Object(view_id) = core
+                .text_codec_method(
+                    None,
+                    "encode",
+                    encoder.clone(),
+                    RegRange { start: 0, count: 1 },
+                )
+                .unwrap()
+            else {
+                panic!("TextEncoder.encode must return a Uint8Array");
+            };
+            let backing_id = core.heap[view_id.0 as usize]
+                .typed_array
+                .as_deref()
+                .expect("Uint8Array view")
+                .buffer;
+            assert_eq!(
+                core.object_mutation_labels
+                    .get(&backing_id)
+                    .cloned()
+                    .unwrap_or(Label::Public),
+                expected_label,
+                "TextEncoder.encode must propagate provenance to backing ArrayBuffer"
+            );
+            assert_eq!(
+                core.binary_storage_label(backing_id),
+                expected_label,
+                "TextEncoder.encode must propagate binary storage provenance"
+            );
+
+            // 2. TextEncoder.encodeInto with Public text & Public dest register
+            //    whose backing ArrayBuffer carries binary_storage_label == expected_label.
+            let dest_id = core.alloc_uint8_array_from_bytes(&[0; 4]).unwrap();
+            if expected_label != Label::Public {
+                core.join_binary_storage_label(dest_id, &expected_label)
+                    .unwrap();
+            }
+            core.write_reg_with_label(0, Value::str("abc"), Label::Public)
+                .unwrap();
+            core.write_reg_with_label(1, Value::Object(dest_id), Label::Public)
+                .unwrap();
+            core.clear_pending_hostcall_result_label();
+            let Value::Object(res_id) = core
+                .text_codec_method(None, "encodeInto", encoder, RegRange { start: 0, count: 2 })
+                .unwrap()
+            else {
+                panic!("TextEncoder.encodeInto must return an object");
+            };
+            assert_eq!(
+                core.object_mutation_labels
+                    .get(&res_id)
+                    .cloned()
+                    .unwrap_or(Label::Public),
+                expected_label,
+                "TextEncoder.encodeInto result must reflect destination binary_storage_label"
+            );
+            assert_eq!(
+                core.take_pending_hostcall_result_label()
+                    .unwrap_or(Label::Public),
+                expected_label,
+                "TextEncoder.encodeInto pending label must reflect destination binary_storage_label"
+            );
+
+            // 3. TextDecoder constructor preserves intrinsic IFC label of arg 0.
+            let label_obj = core.alloc_primitive_wrapper(Value::str("utf-8")).unwrap();
+            if expected_label != Label::Public {
+                core.join_object_mutation_label(label_obj, &expected_label)
+                    .unwrap();
+            }
+            core.write_reg_with_label(0, Value::Object(label_obj), Label::Public)
+                .unwrap();
+            core.clear_pending_hostcall_result_label();
+            let Value::Object(decoder_id) = core
+                .construct_text_decoder(None, RegRange { start: 0, count: 1 })
+                .unwrap()
+            else {
+                panic!("TextDecoder constructor must return an object");
+            };
+            assert_eq!(
+                core.object_mutation_labels
+                    .get(&decoder_id)
+                    .cloned()
+                    .unwrap_or(Label::Public),
+                expected_label,
+                "TextDecoder must preserve intrinsic IFC label of label argument"
+            );
+            assert_eq!(
+                core.take_pending_hostcall_result_label()
+                    .unwrap_or(Label::Public),
+                expected_label,
+                "TextDecoder result label must reflect intrinsic IFC label of label argument"
+            );
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+        }
     }
 }

@@ -30,6 +30,107 @@ struct ModuleExportDependents {
 }
 
 impl InterpreterCore {
+    /// Zero-allocation fast path for `RegExp.prototype.test(str)` on a cached,
+    /// non-global, non-sticky, zero-capture-group automaton RegExp with a
+    /// well-formed flat `JsString` argument and unmodified `RegExp.prototype.exec`.
+    /// Shared by `BuiltinFunctionKind::RegExpTest` and FastOp `Op::CallMethod`
+    /// so Tier-I and Tier-R keep identical replay witnesses and legacy statics.
+    pub(super) fn try_fast_regexp_test_public(
+        &mut self,
+        regexp_id: ObjectId,
+        subject: &JsString,
+        label_public_directly: bool,
+    ) -> Result<Option<bool>, InterpreterError> {
+        if !subject.is_well_formed() {
+            return Ok(None);
+        }
+        let Some(text) = subject.as_str() else {
+            return Ok(None);
+        };
+        if self.object_mutation_labels.contains_key(&regexp_id) {
+            return Ok(None);
+        }
+        let Some(obj) = self.heap.get(regexp_id.0 as usize) else {
+            return Ok(None);
+        };
+        if obj.brand() != Some("RegExp")
+            || !obj.property_labels.exact_is_empty()
+            || obj.properties.exact_len() != obj.properties.len()
+            || obj.properties.get("exec").is_some()
+            || obj
+                .properties
+                .get("lastIndex")
+                .is_some_and(Value::is_object_like)
+            || obj.is_null_prototype
+        {
+            return Ok(None);
+        }
+        let Some(slots) = obj.regexp.as_deref() else {
+            return Ok(None);
+        };
+        if slots.flags.contains('g') || slots.flags.contains('y') {
+            return Ok(None);
+        }
+        if (slots.flags.contains('u') || slots.flags.contains('v')) && !subject.is_ascii() {
+            return Ok(None);
+        }
+        let regexp_proto = self.builtin_prototypes.get("RegExp").copied();
+        if obj.prototype != regexp_proto {
+            return Ok(None);
+        }
+        if let Some(proto_id) = regexp_proto {
+            if self.object_mutation_labels.contains_key(&proto_id) {
+                return Ok(None);
+            }
+            let Some(proto) = self.heap.get(proto_id.0 as usize) else {
+                return Ok(None);
+            };
+            if proto.brand() == Some(PROXY_TYPE_TAG)
+                || !proto.property_labels.exact_is_empty()
+                || proto.properties.exact_len() != proto.properties.len()
+            {
+                return Ok(None);
+            }
+            match proto.properties.get("exec") {
+                None => {
+                    if proto
+                        .deleted_virtual_keys
+                        .contains(&RuntimePropertyKey::String(JsString::from("exec")))
+                    {
+                        return Ok(None);
+                    }
+                }
+                Some(Value::BuiltinFunction(b))
+                    if b.kind == BuiltinFunctionKind::RegExpPrototypeExec => {}
+                Some(_) => return Ok(None),
+            }
+        }
+
+        let match_result = {
+            let cache = self.regexp_cache.borrow();
+            cache
+                .iter()
+                .find(|(p, f, _)| p == &slots.source && f == &slots.flags)
+                .map(|(_, _, compiled)| compiled.find_single_span_at(text, 0, false))
+        };
+        let Some(match_result) = match_result else {
+            return Ok(None);
+        };
+        let Some(opt_span) = match_result? else {
+            return Ok(None);
+        };
+        if let Some(span) = opt_span {
+            self.record_legacy_regexp_single_span(
+                subject,
+                span,
+                label_public_directly.then_some(Label::Public),
+            );
+            Ok(Some(true))
+        } else {
+            Ok(Some(false))
+        }
+    }
+
     #[inline(never)]
     pub(super) fn dispatch_builtin_function_inner(
         &mut self,
@@ -1239,14 +1340,25 @@ impl InterpreterCore {
                             && obj.properties.exact_len() == obj.properties.len()
                             && obj.property_labels.exact_is_empty()
                             && obj.property_attributes.values().all(|a| a.writable)
-                            && matches!(
-                                obj.properties.get("length"),
-                                Some(Value::Int(cur)) if *cur == i64::from(start_u32)
-                            )
+                            && match obj.properties.get("length") {
+                                Some(Value::Int(cur)) => *cur == i64::from(start_u32),
+                                None => start_u32 == 0,
+                                _ => false,
+                            }
                     })
                 {
+                    let length_entry_bytes =
+                        Self::estimate_property_entry_bytes("length", &Value::Int(1));
+                    let needs_length_init = self
+                        .heap
+                        .get(arr_id.0 as usize)
+                        .is_some_and(|obj| obj.properties.get("length").is_none());
                     let mut fast_elems_ok = true;
-                    let mut total_added_bytes = 0u64;
+                    let mut total_added_bytes = if needs_length_init {
+                        length_entry_bytes
+                    } else {
+                        0u64
+                    };
                     for i in 0..args.count {
                         let reg = args.start.checked_add(i).ok_or(
                             InterpreterError::RegisterOutOfBounds {
@@ -1296,23 +1408,23 @@ impl InterpreterCore {
                                 cur_idx,
                                 Self::estimate_value_bytes(&element),
                             );
-                            if self
-                                .heap
-                                .value
-                                .append_plain_dense_index(
-                                    arr_id.0 as usize,
-                                    cur_idx,
-                                    element,
-                                    entry_bytes,
-                                )
-                                .is_err()
-                            {
-                                pushed_all = false;
-                                break;
+                            match self.heap.value.append_plain_dense_index_or_init(
+                                arr_id.0 as usize,
+                                cur_idx,
+                                element,
+                                entry_bytes,
+                                length_entry_bytes,
+                            ) {
+                                Ok(added) => {
+                                    self.estimated_memory_bytes =
+                                        self.estimated_memory_bytes.saturating_add(added);
+                                    cur_idx += 1;
+                                }
+                                Err(_) => {
+                                    pushed_all = false;
+                                    break;
+                                }
                             }
-                            self.estimated_memory_bytes =
-                                self.estimated_memory_bytes.saturating_add(entry_bytes);
-                            cur_idx += 1;
                         }
                         if pushed_all {
                             self.last_post_run_epoch = None;
@@ -1470,6 +1582,27 @@ impl InterpreterCore {
                 let len = self.array_like_length(arr_id)?;
                 if len == 0 {
                     return Ok(Value::Undefined);
+                }
+                if self.all_register_labels_public
+                    && self.active_execution_context_label().is_none()
+                    && self.mapped_argument_bindings.is_empty()
+                    && self.object_mutation_labels.is_empty()
+                    && self.iterators.len() == 0
+                    && self.heap.get(arr_id.0 as usize).is_some_and(|obj| {
+                        obj.brand() != Some(PROXY_TYPE_TAG) && obj.typed_array.is_none()
+                    })
+                    && let Ok(len_u32) = u32::try_from(len)
+                    && let Some((shifted, removed_bytes)) = self
+                        .heap
+                        .value
+                        .shift_plain_dense_index(arr_id.0 as usize, len_u32)
+                {
+                    self.estimated_memory_bytes =
+                        self.estimated_memory_bytes.saturating_sub(removed_bytes);
+                    self.last_post_run_epoch = None;
+                    self.seed_epoch = self.seed_epoch.wrapping_add(1);
+                    self.gc_write_barrier(arr_id);
+                    return Ok(shifted);
                 }
                 if let Some(first) = self.shift_dense_array_in_place(arr_id, len)? {
                     return Ok(first);
@@ -5050,6 +5183,17 @@ impl InterpreterCore {
                         expected: "object receiver for RegExp.prototype.test".to_string(),
                         got: receiver.type_name().to_string(),
                     });
+                }
+                // Fast zero-alloc path for plain cached non-global/non-sticky
+                // zero-group automaton RegExps with direct JsString argument
+                // (shared with FastOp CallMethod for bit-for-bit Tier-I == Tier-R parity).
+                if let Value::Object(regexp_id) = receiver
+                    && args.count >= 1
+                    && let Some(Value::Str(subject)) = self.builtin_arg(args, 0)?
+                    && let Some(matched) =
+                        self.try_fast_regexp_test_public(regexp_id, &subject, false)?
+                {
+                    return Ok(Value::Bool(matched));
                 }
                 // ToString keeping the string itself, as exec takes it
                 // (bd-9vouw.475).
@@ -17142,7 +17286,7 @@ impl InterpreterCore {
                     }
 
                     // Resolve function index and optional captured environment.
-                    let (func_idx, captured_env) = match &callee_val {
+                    let (func_idx, mut captured_env) = match &callee_val {
                         Value::Function(idx) => (*idx, None),
                         Value::Closure(closure_id) => {
                             let closure =
@@ -17227,25 +17371,36 @@ impl InterpreterCore {
                                 }
                             }
 
-                            let mut arg_vals = Vec::new();
-                            let mut arg_labels = Vec::new();
-                            for i in 0..args.count.min(func.arity) {
-                                let reg = args.start.checked_add(i).ok_or(
-                                    InterpreterError::RegisterOutOfBounds {
-                                        register: args.start,
-                                        max: self.config.max_registers,
-                                    },
+                            let (mut arg_vals, mut arg_labels) = self.take_call_argument_scratch();
+                            let bound = (|| -> Result<(), InterpreterError> {
+                                for i in 0..args.count.min(func.arity) {
+                                    let reg = args.start.checked_add(i).ok_or(
+                                        InterpreterError::RegisterOutOfBounds {
+                                            register: args.start,
+                                            max: self.config.max_registers,
+                                        },
+                                    )?;
+                                    arg_vals.push(self.read_reg(reg)?);
+                                    arg_labels.push(self.get_register_label(reg)?.clone());
+                                }
+                                self.apply_rest_param(&mut arg_vals, func.rest_param_index, args)?;
+                                self.apply_rest_param_labels(
+                                    &mut arg_labels,
+                                    func.rest_param_index,
+                                    args,
                                 )?;
-                                arg_vals.push(self.read_reg(reg)?);
-                                arg_labels.push(self.get_register_label(reg)?.clone());
+                                self.stage_arguments_object(
+                                    module,
+                                    func,
+                                    func_idx,
+                                    &callee_val,
+                                    args,
+                                )
+                            })();
+                            if let Err(err) = bound {
+                                self.restore_call_argument_scratch(arg_vals, arg_labels);
+                                return Err(err);
                             }
-                            self.apply_rest_param(&mut arg_vals, func.rest_param_index, args)?;
-                            self.apply_rest_param_labels(
-                                &mut arg_labels,
-                                func.rest_param_index,
-                                args,
-                            )?;
-                            self.stage_arguments_object(module, func, func_idx, &callee_val, args)?;
 
                             self.run_pre_call_hook(module, &callee_val, func_idx, &arg_vals)?;
                             let super_home_object = self.constructor_super_home_object(
@@ -17254,21 +17409,45 @@ impl InterpreterCore {
                                 default_prototype,
                             )?;
 
-                            // Push constructor frame with `construct_this`.
+                            // Push constructor frame with `construct_this`, using
+                            // verified scope-inert activation when eligible so
+                            // leaf constructors (`class C { constructor(x){this.x=x;} }`)
+                            // skip O(N) scope-chain / closure memory walks.
+                            let scope_inert_activation = compact_tier1
+                                .is_some_and(|plan| plan.scope_inert_leaf_function(func_idx));
+                            let has_captured_env = captured_env.is_some();
                             let scope_depth = self.scope_chain.depth();
+                            let virtual_scope_depth = captured_env
+                                .as_ref()
+                                .map_or(scope_depth, |environment| environment.len());
                             let captured_env_bytes = captured_env
                                 .as_ref()
                                 .map(|env| Self::estimate_scope_chain_bytes(env))
                                 .unwrap_or(0);
-                            let saved_chain = if captured_env.is_some() {
-                                Some(self.snapshot_scope_chain_with_temporary_budget(
-                                    captured_env_bytes,
-                                )?)
+                            let saved_chain = if has_captured_env {
+                                if scope_inert_activation {
+                                    self.preflight_scope_chain_snapshot_with_temporary_budget(
+                                        captured_env_bytes,
+                                    )?;
+                                    captured_env.take()
+                                } else {
+                                    Some(self.snapshot_scope_chain_with_temporary_budget(
+                                        captured_env_bytes,
+                                    )?)
+                                }
                             } else {
                                 None
                             };
-                            let previous_scope_bytes = self.scope_chain_memory_bytes();
-                            let previous_closure_bytes = self.closures_memory_bytes();
+                            if scope_inert_activation {
+                                ScopeChain::preflight_push_depth(
+                                    virtual_scope_depth,
+                                    self.config.max_scope_depth,
+                                )?;
+                            }
+                            let previous_scope_bytes =
+                                (!scope_inert_activation).then(|| self.scope_chain_memory_bytes());
+                            let previous_closure_bytes =
+                                (!scope_inert_activation).then(|| self.closures_memory_bytes());
                             let previous_call_stack_bytes = self.call_stack_memory_bytes();
                             let construct_this_label = match self.active_execution_context_label() {
                                 Some(active) => active.join(&callee_label),
@@ -17307,28 +17486,42 @@ impl InterpreterCore {
                                 saved_finally_mode_depth: self.finally_frames.len(),
                                 saved_scope_depth: scope_depth,
                                 saved_scope_chain: saved_chain,
-                                scope_inert_virtual_scope_bytes: 0,
+                                scope_inert_virtual_scope_bytes: if scope_inert_activation {
+                                    MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES
+                                } else {
+                                    0
+                                },
                                 async_function_id: None,
                                 native_boundary: false,
                             };
                             self.call_stack
                                 .push(pushed_frame, &mut self.closures.cold_cells);
 
-                            // If calling a closure, restore its captured environment.
-                            if let Some(env) = captured_env {
-                                self.scope_chain.frames = env;
-                            }
-                            if let Err(err) = self.scope_chain.push(self.config.max_scope_depth) {
-                                self.rollback_call_setup_state();
-                                return Err(err);
-                            }
-                            if let Err(err) = self.apply_scope_closure_call_stack_memory_delta(
-                                previous_scope_bytes,
-                                previous_closure_bytes,
-                                previous_call_stack_bytes,
-                            ) {
-                                self.rollback_call_setup_state();
-                                return Err(err);
+                            if scope_inert_activation {
+                                if let Err(err) =
+                                    self.apply_call_stack_memory_delta(previous_call_stack_bytes)
+                                {
+                                    self.rollback_call_setup_state();
+                                    return Err(err);
+                                }
+                            } else {
+                                // If calling a closure, restore its captured environment.
+                                if let Some(env) = captured_env {
+                                    self.scope_chain.frames = env;
+                                }
+                                if let Err(err) = self.scope_chain.push(self.config.max_scope_depth)
+                                {
+                                    self.rollback_call_setup_state();
+                                    return Err(err);
+                                }
+                                if let Err(err) = self.apply_scope_closure_call_stack_memory_delta(
+                                    previous_scope_bytes.expect("ordinary scope accounting"),
+                                    previous_closure_bytes.expect("ordinary closure accounting"),
+                                    previous_call_stack_bytes,
+                                ) {
+                                    self.rollback_call_setup_state();
+                                    return Err(err);
+                                }
                             }
 
                             self.enter_stacked_register_frame_for_function(
@@ -17350,13 +17543,14 @@ impl InterpreterCore {
                             // `this.field = paramName` bodies (bd-a7kpw).
                             let _ = this_val;
                             for (i, (val, label)) in
-                                arg_vals.into_iter().zip(arg_labels).enumerate()
+                                arg_vals.drain(..).zip(arg_labels.drain(..)).enumerate()
                             {
                                 let reg = i as u32;
                                 if reg < self.config.max_registers {
                                     self.write_reg_with_label(reg, val, label)?;
                                 }
                             }
+                            self.restore_call_argument_scratch(arg_vals, arg_labels);
 
                             self.ip = func.entry as usize;
                         }

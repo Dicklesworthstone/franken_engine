@@ -8458,8 +8458,22 @@ fn execute_claims(args: ClaimsArgs) -> Result<i32, String> {
 #[derive(Debug, Clone, Deserialize)]
 struct ClaimMatrixDocument {
     max_observed_freshness_days: Option<u64>,
+    max_authored_freshness_days: Option<u64>,
     stale_threshold_days: Option<u64>,
+    #[serde(default)]
+    freshness_tier_policy: Option<ClaimFreshnessTierPolicy>,
     claims: Vec<ClaimMatrixRow>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ClaimFreshnessTierPolicy {
+    #[serde(default)]
+    tiers: BTreeMap<String, ClaimFreshnessTierSpec>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ClaimFreshnessTierSpec {
+    days: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -8481,6 +8495,8 @@ struct ClaimMatrixRow {
     )]
     expected_hash: Option<String>,
     freshness_days: Option<u64>,
+    #[serde(default)]
+    freshness_tier: Option<String>,
     owning_bead: String,
     reason: String,
     source_path: String,
@@ -8718,9 +8734,16 @@ fn build_claim_explanation(
         }
     };
     let max_observed_freshness_days = matrix.max_observed_freshness_days.unwrap_or(30);
+    let max_authored_freshness_days = matrix
+        .max_authored_freshness_days
+        .unwrap_or(max_observed_freshness_days);
     let stale_threshold_days = matrix
         .stale_threshold_days
         .unwrap_or(max_observed_freshness_days);
+    let freshness_tiers = matrix
+        .freshness_tier_policy
+        .map(|policy| policy.tiers)
+        .unwrap_or_default();
     let mut matching_claim_rows = matrix
         .claims
         .into_iter()
@@ -8745,15 +8768,27 @@ fn build_claim_explanation(
     }
 
     let bead = load_bead_status(beads_jsonl, row.owning_bead.as_str())?;
+    let freshness_policy = ClaimFreshnessPolicy {
+        stale_threshold_days,
+        max_observed_freshness_days,
+        max_authored_freshness_days,
+        tiers: &freshness_tiers,
+    };
     Ok(explain_claim_row(
         claim_id,
         matrix_path,
         matrix_schema_version,
         row,
         bead,
-        stale_threshold_days,
-        max_observed_freshness_days,
+        freshness_policy,
     ))
+}
+
+struct ClaimFreshnessPolicy<'a> {
+    stale_threshold_days: u64,
+    max_observed_freshness_days: u64,
+    max_authored_freshness_days: u64,
+    tiers: &'a BTreeMap<String, ClaimFreshnessTierSpec>,
 }
 
 fn explain_claim_row(
@@ -8762,20 +8797,22 @@ fn explain_claim_row(
     matrix_schema_version: String,
     row: ClaimMatrixRow,
     bead: Option<ClaimExplanationBead>,
-    stale_threshold_days: u64,
-    max_observed_freshness_days: u64,
+    freshness_policy: ClaimFreshnessPolicy<'_>,
 ) -> ClaimExplanationOutput {
     let mut reason_codes = Vec::new();
     let mut remediation = Vec::new();
     let artifact_path = row.artifact_path.clone().unwrap_or_default();
     let resolved_artifact_path = resolve_claim_artifact_path(matrix_path, &artifact_path);
+    let effective_stale_threshold_days = row
+        .freshness_days
+        .unwrap_or(freshness_policy.stale_threshold_days);
     let artifact = explain_claim_artifact(
         &artifact_path,
         &resolved_artifact_path,
         row.allowed_state.as_str(),
         row.expected_hash.as_deref(),
-        stale_threshold_days,
-        max_observed_freshness_days,
+        effective_stale_threshold_days,
+        freshness_policy.max_observed_freshness_days,
     );
 
     let missing_fields = claim_row_missing_required_fields(&row);
@@ -8841,14 +8878,49 @@ fn explain_claim_row(
     if row.allowed_state == "observed"
         && row
             .freshness_days
-            .is_some_and(|days| days > max_observed_freshness_days)
+            .is_some_and(|days| days > freshness_policy.max_authored_freshness_days)
     {
         push_reason(
             &mut reason_codes,
             &mut remediation,
             "stale_artifact",
-            "Declared claim freshness exceeds the matrix max_observed_freshness_days budget.",
+            "Declared claim freshness exceeds the matrix max_authored_freshness_days budget.",
         );
+    }
+    if row.allowed_state == "observed"
+        && let Some(tier) = row
+            .freshness_tier
+            .as_deref()
+            .map(str::trim)
+            .filter(|tier| !tier.is_empty())
+    {
+        match freshness_policy.tiers.get(tier) {
+            None => {
+                let fix = format!(
+                    "Declare freshness_tier `{tier}` in freshness_tier_policy.tiers or use a defined tier."
+                );
+                push_reason(
+                    &mut reason_codes,
+                    &mut remediation,
+                    "invalid_freshness_tier",
+                    &fix,
+                );
+            }
+            Some(spec) if row.freshness_days.is_some_and(|days| days != spec.days) => {
+                let declared = row.freshness_days.unwrap_or_default();
+                let fix = format!(
+                    "Align freshness_days ({declared}) with freshness_tier `{tier}` ({}d).",
+                    spec.days
+                );
+                push_reason(
+                    &mut reason_codes,
+                    &mut remediation,
+                    "freshness_tier_mismatch",
+                    &fix,
+                );
+            }
+            Some(_) => {}
+        }
     }
     if row.allowed_state == "observed"
         && matches!(artifact.freshness_status.as_str(), "stale" | "unknown")
@@ -9390,6 +9462,12 @@ fn normalize_claim_expected_hash(value: &str) -> Option<String> {
     }
 }
 
+enum ManifestFreshness {
+    Days(u64),
+    Missing,
+    Malformed,
+}
+
 fn derive_artifact_freshness_days(path: &Path) -> Option<u64> {
     if path.is_file() {
         return fs::metadata(path)
@@ -9401,16 +9479,43 @@ fn derive_artifact_freshness_days(path: &Path) -> Option<u64> {
     if path.is_dir() {
         let mut manifests = Vec::new();
         collect_artifact_manifest_candidates(path, &mut manifests).ok()?;
-        manifests.sort();
+        let mut canonical = Vec::new();
+        let mut specific = Vec::new();
         for manifest in manifests {
+            let mtime = fs::metadata(&manifest)
+                .ok()
+                .and_then(|metadata| metadata.modified().ok());
+            let is_canonical = manifest
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name == "manifest.json");
+            if is_canonical {
+                canonical.push((mtime, manifest));
+            } else {
+                specific.push((mtime, manifest));
+            }
+        }
+        // Match scripts/run_claim_to_proof_matrix_gate.sh: canonical manifest.json
+        // precedes *_manifest.json, with newest filesystem mtime first in each group.
+        let sort_newest_first = |items: &mut Vec<(Option<SystemTime>, PathBuf)>| {
+            items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        };
+        sort_newest_first(&mut canonical);
+        sort_newest_first(&mut specific);
+
+        for (_, manifest) in canonical.into_iter().chain(specific) {
             let Ok(contents) = fs::read_to_string(&manifest) else {
                 continue;
             };
             let Ok(value) = serde_json::from_str::<serde_json::Value>(&contents) else {
                 continue;
             };
-            if let Some(days) = freshness_days_from_manifest(&value) {
-                return Some(days);
+            match freshness_days_from_manifest(&value) {
+                ManifestFreshness::Days(days) => return Some(days),
+                // A malformed timestamp on the selected receipt stays unknown/fail-closed
+                // instead of falling through to an older manifest.
+                ManifestFreshness::Malformed => return None,
+                ManifestFreshness::Missing => continue,
             }
         }
     }
@@ -9445,18 +9550,32 @@ fn collect_artifact_manifest_candidates(
     Ok(())
 }
 
-fn freshness_days_from_manifest(value: &serde_json::Value) -> Option<u64> {
-    let generated_utc = value
-        .pointer("/freshness/generated_utc")
-        .or_else(|| value.get("generated_utc"))
-        .or_else(|| value.get("generated_at_utc"))
-        .and_then(serde_json::Value::as_str)?;
-    let generated_epoch = parse_claim_artifact_timestamp_epoch(generated_utc)?;
+fn freshness_days_from_manifest(value: &serde_json::Value) -> ManifestFreshness {
+    let raw = [
+        value.pointer("/freshness/generated_utc"),
+        value.get("generated_utc"),
+        value.get("generated_at_utc"),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|candidate| !candidate.is_null() && candidate.as_bool() != Some(false));
+    let Some(raw_value) = raw else {
+        return ManifestFreshness::Missing;
+    };
+    let Some(generated_utc) = raw_value.as_str() else {
+        return ManifestFreshness::Malformed;
+    };
+    if generated_utc.is_empty() || generated_utc == "null" {
+        return ManifestFreshness::Missing;
+    }
+    let Some(generated_epoch) = parse_claim_artifact_timestamp_epoch(generated_utc) else {
+        return ManifestFreshness::Malformed;
+    };
     let now_epoch = Utc::now().timestamp();
     if now_epoch <= generated_epoch {
-        return Some(0);
+        return ManifestFreshness::Days(0);
     }
-    Some(((now_epoch - generated_epoch) as u64) / 86_400)
+    ManifestFreshness::Days(((now_epoch - generated_epoch) as u64) / 86_400)
 }
 
 fn parse_claim_artifact_timestamp_epoch(value: &str) -> Option<i64> {
@@ -9657,6 +9776,8 @@ fn claim_explanation_decision(allowed_state: &str, reason_codes: &[String]) -> S
                 | "artifact_hash_mismatch"
                 | "contradictory_bead_status"
                 | "duplicate_claim_row"
+                | "freshness_tier_mismatch"
+                | "invalid_freshness_tier"
                 | "invalid_matrix_schema"
                 | "invalid_expected_hash"
                 | "invalid_wording_state"
@@ -19898,6 +20019,190 @@ mod tests {
         assert_eq!(
             output.artifact.as_ref().expect("artifact").freshness_status,
             "stale"
+        );
+    }
+
+    #[test]
+    fn claim_explainer_prefers_canonical_manifest_over_stale_evidence_manifest() {
+        let dir = frankenctl_test_temp_dir("claim-canonical-manifest-precedence");
+        let artifact_dir = dir.join("artifact");
+        fs::create_dir_all(&artifact_dir).expect("create fixture dir");
+        fs::write(
+            artifact_dir.join("evidence_manifest.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "generated_at_utc": "2026-01-01T00:00:00Z"
+            }))
+            .expect("stale specific manifest JSON serializes"),
+        )
+        .expect("write stale evidence_manifest.json");
+        let recent_utc = (Utc::now() - chrono::Duration::days(10)).to_rfc3339();
+        fs::write(
+            artifact_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "generated_at_utc": recent_utc
+            }))
+            .expect("canonical manifest JSON serializes"),
+        )
+        .expect("write canonical manifest.json");
+        fs::write(artifact_dir.join("repro.lock"), b"fixture repro lock\n")
+            .expect("write repro lock");
+
+        let mut row = claim_row_fixture(
+            "FE-CLAIM-CANONICAL",
+            "observed",
+            "observed",
+            artifact_dir.display().to_string(),
+            "bd-canonical",
+        );
+        row["freshness_days"] = serde_json::json!(30);
+        let matrix_path = dir.join("matrix.json");
+        write_claim_matrix_fixture(&matrix_path, serde_json::json!([row]));
+
+        let output = build_claim_explanation("FE-CLAIM-CANONICAL", &matrix_path, None)
+            .expect("canonical manifest should explain");
+        assert_eq!(output.decision, "supported");
+        let artifact = output.artifact.as_ref().expect("artifact");
+        assert_eq!(artifact.freshness_status, "fresh");
+        assert_eq!(artifact.actual_freshness_days, Some(10));
+    }
+
+    #[test]
+    fn claim_explainer_honors_per_claim_adr0012_freshness_tier_and_rejects_mismatch() {
+        let dir = frankenctl_test_temp_dir("claim-adr0012-tier");
+        let artifact_dir = dir.join("artifact");
+        fs::create_dir_all(&artifact_dir).expect("create fixture dir");
+        let age_60d_utc = (Utc::now() - chrono::Duration::days(60)).to_rfc3339();
+        fs::write(
+            artifact_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "generated_at_utc": age_60d_utc
+            }))
+            .expect("manifest JSON serializes"),
+        )
+        .expect("write 60d manifest");
+        fs::write(artifact_dir.join("repro.lock"), b"fixture repro lock\n")
+            .expect("write repro lock");
+
+        let mut standard_row = claim_row_fixture(
+            "FE-CLAIM-STD",
+            "observed",
+            "observed",
+            artifact_dir.display().to_string(),
+            "bd-std",
+        );
+        standard_row["freshness_days"] = serde_json::json!(90);
+        standard_row["freshness_tier"] = serde_json::json!("standard");
+
+        let mut mismatched_row = claim_row_fixture(
+            "FE-CLAIM-MISMATCH",
+            "observed",
+            "observed",
+            artifact_dir.display().to_string(),
+            "bd-mismatch",
+        );
+        mismatched_row["freshness_days"] = serde_json::json!(90);
+        mismatched_row["freshness_tier"] = serde_json::json!("volatile");
+
+        let mut over_cap_row = claim_row_fixture(
+            "FE-CLAIM-OVER-CAP",
+            "observed",
+            "observed",
+            artifact_dir.display().to_string(),
+            "bd-overcap",
+        );
+        over_cap_row["freshness_days"] = serde_json::json!(365);
+
+        let matrix_path = dir.join("matrix.json");
+        let matrix = serde_json::json!({
+            "schema_version": CLAIM_MATRIX_SCHEMA_VERSION,
+            "max_observed_freshness_days": 30,
+            "max_authored_freshness_days": 180,
+            "freshness_tier_policy": {
+                "tiers": {
+                    "volatile": { "days": 30 },
+                    "standard": { "days": 90 },
+                    "frozen": { "days": 180 }
+                }
+            },
+            "claims": [standard_row, mismatched_row, over_cap_row],
+        });
+        fs::write(
+            &matrix_path,
+            serde_json::to_vec_pretty(&matrix).expect("matrix JSON serializes"),
+        )
+        .expect("write matrix");
+
+        let std_out = build_claim_explanation("FE-CLAIM-STD", &matrix_path, None)
+            .expect("standard-tier claim should explain");
+        assert_eq!(std_out.decision, "supported");
+        assert_eq!(std_out.exit_code(), 0);
+        let std_art = std_out.artifact.as_ref().expect("artifact");
+        assert_eq!(std_art.freshness_status, "fresh");
+        assert_eq!(std_art.stale_threshold_days, 90);
+        assert_eq!(std_art.actual_freshness_days, Some(60));
+
+        let mismatch_out = build_claim_explanation("FE-CLAIM-MISMATCH", &matrix_path, None)
+            .expect("tier mismatch should render fail-closed receipt");
+        assert_eq!(mismatch_out.decision, "fail_closed");
+        assert!(
+            mismatch_out
+                .reason_codes
+                .contains(&"freshness_tier_mismatch".to_string())
+        );
+
+        let over_cap_out = build_claim_explanation("FE-CLAIM-OVER-CAP", &matrix_path, None)
+            .expect("over-cap freshness should render fail-closed receipt");
+        assert_eq!(over_cap_out.decision, "fail_closed");
+        assert!(
+            over_cap_out
+                .reason_codes
+                .contains(&"stale_artifact".to_string())
+        );
+    }
+
+    #[test]
+    fn claim_explainer_malformed_canonical_timestamp_fails_closed_without_fallback() {
+        let dir = frankenctl_test_temp_dir("claim-malformed-canonical-ts");
+        let artifact_dir = dir.join("artifact");
+        fs::create_dir_all(&artifact_dir).expect("create fixture dir");
+        let fresh_utc = Utc::now().to_rfc3339();
+        fs::write(
+            artifact_dir.join("evidence_manifest.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "generated_at_utc": fresh_utc
+            }))
+            .expect("specific manifest JSON serializes"),
+        )
+        .expect("write fresh evidence_manifest.json");
+        fs::write(
+            artifact_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "generated_at_utc": "not-a-timestamp"
+            }))
+            .expect("malformed manifest JSON serializes"),
+        )
+        .expect("write malformed manifest.json");
+        fs::write(artifact_dir.join("repro.lock"), b"fixture repro lock\n")
+            .expect("write repro lock");
+
+        let mut row = claim_row_fixture(
+            "FE-CLAIM-MALFORMED-TS",
+            "observed",
+            "observed",
+            artifact_dir.display().to_string(),
+            "bd-malformed-ts",
+        );
+        row["freshness_days"] = serde_json::json!(30);
+        let matrix_path = dir.join("matrix.json");
+        write_claim_matrix_fixture(&matrix_path, serde_json::json!([row]));
+
+        let output = build_claim_explanation("FE-CLAIM-MALFORMED-TS", &matrix_path, None)
+            .expect("malformed canonical timestamp should render fail-closed receipt");
+        assert_eq!(output.decision, "fail_closed");
+        assert!(output.reason_codes.contains(&"stale_artifact".to_string()));
+        assert_eq!(
+            output.artifact.as_ref().expect("artifact").freshness_status,
+            "unknown"
         );
     }
 

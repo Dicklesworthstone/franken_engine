@@ -5,7 +5,8 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${root_dir}/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
 target_dir="${CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_parser_phase0_gate}"
 artifact_root="${PARSER_PHASE0_GATE_ARTIFACT_ROOT:-artifacts/parser_phase0_gate}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -21,11 +22,21 @@ component="parser_phase0_gate"
 
 mkdir -p "$run_dir"
 
-run_rch() {
-  if command -v rch >/dev/null 2>&1; then
-    rch exec -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "$@"
+use_local_ci_runner=false
+if ! command -v rch >/dev/null 2>&1; then
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" ]]; then
+    use_local_ci_runner=true
   else
+    echo "rch is required for parser phase0 gate Cargo commands" >&2
+    exit 2
+  fi
+fi
+
+run_rch() {
+  if [[ "$use_local_ci_runner" == true ]]; then
     env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "$@"
+  else
+    rch exec -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "$@"
   fi
 }
 

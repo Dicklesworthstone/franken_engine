@@ -54,10 +54,10 @@ jobs:
           (root / 'source-hashes.json').write_text(json.dumps(hashes, indent=2))
           PY
       - name: Install Rust
-        run: rustup toolchain install nightly --profile minimal --component rustfmt
+        run: rustup toolchain install nightly-2026-09-21 --profile minimal --component rustfmt
       - name: Check committed conversion and invocation formatting
         run: |
-          rustfmt +nightly --edition 2024 --check --config skip_children=true crates/franken-engine/src/baseline_interpreter.rs crates/franken-engine/src/baseline_interpreter/primitive_conversion.rs crates/franken-engine/src/baseline_interpreter/reflect_invocation.rs crates/franken-engine/src/lowering_pipeline.rs crates/franken-engine/tests/primitive_conversion_execution.rs crates/franken-engine/tests/reflect_invocation_execution.rs
+          rustfmt +nightly-2026-09-21 --edition 2024 --check --config skip_children=true crates/franken-engine/src/baseline_interpreter.rs crates/franken-engine/src/baseline_interpreter/primitive_conversion.rs crates/franken-engine/src/baseline_interpreter/reflect_invocation.rs crates/franken-engine/src/lowering_pipeline.rs crates/franken-engine/tests/primitive_conversion_execution.rs crates/franken-engine/tests/reflect_invocation_execution.rs
       - name: Select existing production runtime dependency closure
         run: |
           python3 - <<'PY'
@@ -70,15 +70,15 @@ jobs:
       - name: Run native conversion and reflection regressions
         run: |
           set -o pipefail
-          cargo +nightly test --locked -p frankenengine-engine --no-default-features --no-fail-fast --test primitive_conversion_execution --test reflect_invocation_execution -- --nocapture 2>&1 | tee conversion-validation/tests.log
+          cargo +nightly-2026-09-21 test --locked -p frankenengine-engine --no-default-features --no-fail-fast --test primitive_conversion_execution --test reflect_invocation_execution -- --nocapture 2>&1 | tee conversion-validation/tests.log
       - name: Check shared Function.apply argument extraction
         run: |
           set -o pipefail
-          cargo +nightly test --locked -p frankenengine-engine --no-default-features --test function_prototype_invocation_regression apply_ -- --nocapture 2>&1 | tee conversion-validation/apply.log
+          cargo +nightly-2026-09-21 test --locked -p frankenengine-engine --no-default-features --test function_prototype_invocation_regression apply_ -- --nocapture 2>&1 | tee conversion-validation/apply.log
       - name: Check production runtime dependency closure
         run: |
           set -o pipefail
-          cargo +nightly check --locked -p frankenengine-engine --no-default-features --lib 2>&1 | tee conversion-validation/check.log
+          cargo +nightly-2026-09-21 check --locked -p frankenengine-engine --no-default-features --lib 2>&1 | tee conversion-validation/check.log
       - name: Retain complete validation output
         if: always()
         uses: actions/upload-artifact@v4

@@ -67,15 +67,15 @@ jobs:
           (root / 'source-hashes.json').write_text(json.dumps(hashes, indent=2))
           PY
       - name: Install Rust
-        run: rustup toolchain install nightly --profile minimal --component rustfmt --component clippy
+        run: rustup toolchain install nightly-2026-09-21 --profile minimal --component rustfmt --component clippy
       - name: Check committed runtime module formatting
         run: |
-          rustfmt +nightly --edition 2024 --check --config skip_children=true crates/franken-engine/src/baseline_interpreter/json_parse.rs crates/franken-engine/src/baseline_interpreter/json_stringify.rs crates/franken-engine/src/baseline_interpreter/array_from.rs crates/franken-engine/tests/json_parse_execution.rs crates/franken-engine/tests/json_stringify_execution.rs crates/franken-engine/tests/array_from_execution.rs
+          rustfmt +nightly-2026-09-21 --edition 2024 --check --config skip_children=true crates/franken-engine/src/baseline_interpreter/json_parse.rs crates/franken-engine/src/baseline_interpreter/json_stringify.rs crates/franken-engine/src/baseline_interpreter/array_from.rs crates/franken-engine/tests/json_parse_execution.rs crates/franken-engine/tests/json_stringify_execution.rs crates/franken-engine/tests/array_from_execution.rs
       - name: Check complete native engine library
         if: matrix.mode == 'full-engine-check'
         run: |
           set -o pipefail
-          cargo +nightly check --locked -p frankenengine-engine --no-default-features --lib 2>&1 | tee json-validation/full-engine-check.log
+          cargo +nightly-2026-09-21 check --locked -p frankenengine-engine --no-default-features --lib 2>&1 | tee json-validation/full-engine-check.log
       - name: Select existing production runtime dependency closure
         if: matrix.mode == 'runtime-tests'
         run: |
@@ -90,12 +90,12 @@ jobs:
         if: matrix.mode == 'runtime-tests'
         run: |
           set -o pipefail
-          cargo +nightly test --locked -p frankenengine-engine --no-default-features --no-fail-fast --test json_parse_execution --test json_stringify_execution --test js_string_integration --test array_from_execution -- --nocapture 2>&1 | tee json-validation/source-tests.log
+          cargo +nightly-2026-09-21 test --locked -p frankenengine-engine --no-default-features --no-fail-fast --test json_parse_execution --test json_stringify_execution --test js_string_integration --test array_from_execution -- --nocapture 2>&1 | tee json-validation/source-tests.log
       - name: Check full-engine strict lint
         if: matrix.mode == 'full-engine-check'
         run: |
           set -o pipefail
-          cargo +nightly clippy --locked -p frankenengine-engine --no-default-features --lib -- -D warnings 2>&1 | tee json-validation/full-engine-clippy.log
+          cargo +nightly-2026-09-21 clippy --locked -p frankenengine-engine --no-default-features --lib -- -D warnings 2>&1 | tee json-validation/full-engine-clippy.log
       - name: Retain complete validation output
         if: always()
         uses: actions/upload-artifact@v4

@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
-      RUSTUP_TOOLCHAIN: nightly
+      RUSTUP_TOOLCHAIN: nightly-2026-09-21
       CARGO_INCREMENTAL: 0
       CARGO_BUILD_JOBS: 1
       NODE_VERSION: 26.8.1
@@ -40,7 +40,9 @@ jobs:
           fetch-depth: 0
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: nightly-2026-09-21
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2

@@ -18,17 +18,28 @@ provenance_json="$artifact_dir/provenance.json"
 hash_validation_error_json="$artifact_dir/deterministic_hash_validation_error.json"
 fixture_catalog="crates/franken-engine/tests/fixtures/parser_phase0_semantic_fixtures.json"
 
+use_local_ci_runner=false
 if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for parser phase0 baseline Cargo execution" >&2
-  exit 2
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" ]]; then
+    use_local_ci_runner=true
+  else
+    echo "rch is required for parser phase0 baseline Cargo execution" >&2
+    exit 2
+  fi
 fi
 
+default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${repo_root}/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
 export RUSTC_WRAPPER="${RUSTC_WRAPPER:-}"
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${repo_root}/target/parser_phase0_artifacts}"
 
-phase0_report_command=(rch exec -- env "RUSTC_WRAPPER=${RUSTC_WRAPPER}" "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}" "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" cargo run -p frankenengine-engine --bin franken_parser_phase0_report --quiet)
+if [[ "$use_local_ci_runner" == true ]]; then
+  phase0_report_command=(env "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" "RUSTC_WRAPPER=${RUSTC_WRAPPER}" "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}" "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" cargo run -p frankenengine-engine --bin franken_parser_phase0_report --quiet)
+else
+  phase0_report_command=(rch exec -- env "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" "RUSTC_WRAPPER=${RUSTC_WRAPPER}" "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}" "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" cargo run -p frankenengine-engine --bin franken_parser_phase0_report --quiet)
+fi
 
 # Generate baseline report or fallback to degraded state
 if "${phase0_report_command[@]}" > "$baseline_json" 2>/dev/null; then

@@ -41,7 +41,7 @@ jobs:
         run: |
           set -euo pipefail
           git init .
-          git -c http.userAgent='OpenAI File Downloader, XaiImageApiFetch/1.0' fetch --depth=1 \
+          git -c http.userAgent='franken_engine-ci (+https://github.com/Dicklesworthstone/franken_engine)' fetch --depth=1 \
             "https://github.com/${GITHUB_REPOSITORY}.git" "${GITHUB_SHA}"
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "${GITHUB_SHA}"

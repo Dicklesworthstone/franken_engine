@@ -171,7 +171,7 @@ fn bonawitz_worker_process_entry() {
 
 struct SpawnedPeer {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
 }
 
@@ -194,13 +194,14 @@ impl SpawnedPeer {
         send_json(&mut stdin, &ParentToWorker::Init(init));
         Self {
             child,
-            stdin,
+            stdin: Some(stdin),
             stdout,
         }
     }
 
     fn send(&mut self, msg: &ParentToWorker) {
-        send_json(&mut self.stdin, msg);
+        let stdin = self.stdin.as_mut().expect("worker stdin open");
+        send_json(stdin, msg);
     }
 
     fn recv(&mut self) -> WorkerToParent {
@@ -220,7 +221,7 @@ impl SpawnedPeer {
     }
 
     fn terminate(mut self) {
-        drop(self.stdin);
+        drop(self.stdin.take());
         let _ = self.child.wait();
     }
 }
@@ -541,16 +542,16 @@ fn separate_process_split_view_equivocation_and_subthreshold_collusion_are_defea
 
     let mut acks_a = Vec::new();
     let mut acks_b = Vec::new();
-    for idx in 0..2 {
-        let peer = peers.get_mut(&fleet.ids[idx]).unwrap();
+    for id in &fleet.ids[..2] {
+        let peer = peers.get_mut(id).unwrap();
         peer.send(&ParentToWorker::Round3Survivors(view_a.clone()));
         let WorkerToParent::Round3ConsistencyAck(ack) = peer.recv() else {
             panic!("expected ack");
         };
         acks_a.push(ack);
     }
-    for idx in 2..5 {
-        let peer = peers.get_mut(&fleet.ids[idx]).unwrap();
+    for id in &fleet.ids[2..5] {
+        let peer = peers.get_mut(id).unwrap();
         peer.send(&ParentToWorker::Round3Survivors(view_b.clone()));
         let WorkerToParent::Round3ConsistencyAck(ack) = peer.recv() else {
             panic!("expected ack");
@@ -591,12 +592,12 @@ fn separate_process_split_view_equivocation_and_subthreshold_collusion_are_defea
     // released b_0 shares for view_b, and peers in view_b only reveal s_0^SK
     // (NEVER b_0!), so peer 0's masked input y_0 remains blinded by PRG(b_0).
     let mut view_b_unmasking = Vec::new();
-    for idx in 2..5 {
-        let peer = peers.get_mut(&fleet.ids[idx]).unwrap();
+    for id in &fleet.ids[2..5] {
+        let peer = peers.get_mut(id).unwrap();
         peer.send(&ParentToWorker::Round4Acks(acks_b.clone()));
         match peer.recv() {
             WorkerToParent::Round4UnmaskingShares(shares) => view_b_unmasking.push(shares),
-            other => panic!("expected view_b unmasking shares from peer {idx}, got: {other:?}"),
+            other => panic!("expected view_b unmasking shares from peer {id:?}, got: {other:?}"),
         }
     }
     for pkg in &view_b_unmasking {

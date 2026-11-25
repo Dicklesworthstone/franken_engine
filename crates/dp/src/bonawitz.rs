@@ -1400,7 +1400,7 @@ fn is_canonical_x25519_scalar(bytes: &[u8; 32]) -> bool {
 fn generate_x25519_secret<R: RngCore + CryptoRng>(rng: &mut R) -> Zeroizing<[u8; 32]> {
     let mut secret = Zeroizing::new([0u8; 32]);
     rng.fill_bytes(secret.as_mut());
-    clamp_x25519_scalar(secret.as_mut());
+    clamp_x25519_scalar(&mut secret);
     secret
 }
 
@@ -1416,13 +1416,15 @@ fn x25519_dh(secret: &[u8; 32], peer_pk: &[u8; 32], err_msg: &str) -> Result<Zer
     Ok(shared)
 }
 
+type ChannelAeadKeys = (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>);
+
 fn derive_channel_aead_keys(
     my_channel_secret: &[u8; 32],
     peer_channel_pk: &[u8; 32],
     u1_binding: &[u8; 32],
     sender_id: &ParticipantId,
     recipient_id: &ParticipantId,
-) -> Result<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>)> {
+) -> Result<ChannelAeadKeys> {
     let shared = x25519_dh(
         my_channel_secret,
         peer_channel_pk,
@@ -1624,10 +1626,8 @@ fn expand_uniform_field_vector(
             h.update(attempt.to_le_bytes());
             let block = h.finalize();
             let mut accepted = None;
-            for chunk in block.chunks_exact(8) {
-                let candidate = u64::from_le_bytes([
-                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-                ]);
+            for &chunk in block.as_chunks::<8>().0 {
+                let candidate = u64::from_le_bytes(chunk);
                 if candidate < reject_above {
                     accepted = Some((candidate % field_modulus) as i64);
                     break;

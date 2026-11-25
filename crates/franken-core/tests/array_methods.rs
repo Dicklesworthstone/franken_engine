@@ -951,3 +951,32 @@ fn generic_callback_methods_use_javascript_numeric_string_lengths() {
         &["10,14", "10,14", "10,14", "10,14", "", "", "", ""],
     );
 }
+
+#[test]
+fn species_default_map_and_filter_preserve_exotic_length_descriptor() {
+    assert_output(
+        r#"
+        const nums = [3, 1, 4, 1, 5, 9];
+        const mapped = nums.map(x => x * 2);
+        const filtered = mapped.filter(x => x > 4);
+        const md = Object.getOwnPropertyDescriptor(mapped, 'length');
+        const fd = Object.getOwnPropertyDescriptor(filtered, 'length');
+        const sparseMapped = [, 2, ,].map(x => x + 1);
+        const sd = Object.getOwnPropertyDescriptor(sparseMapped, 'length');
+        console.log(mapped.join(','));
+        console.log(filtered.join(','));
+        console.log(md.value + ':' + md.writable + ':' + md.enumerable + ':' + md.configurable);
+        console.log(fd.value + ':' + fd.writable + ':' + fd.enumerable + ':' + fd.configurable);
+        console.log(sd.value + ':' + sd.writable + ':' + sd.enumerable + ':' + sd.configurable);
+        console.log((0 in sparseMapped) + ':' + sparseMapped[1] + ':' + (2 in sparseMapped));
+    "#,
+        &[
+            "6,2,8,2,10,18",
+            "6,8,10,18",
+            "6:true:false:false",
+            "4:true:false:false",
+            "3:true:false:false",
+            "false:3:false",
+        ],
+    );
+}

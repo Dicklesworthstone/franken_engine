@@ -514,12 +514,16 @@ impl InterpreterCore {
             }
             self.run_pre_allocation_hook(module, AllocKind::Array, length as usize)?;
             let result = Value::Object(self.alloc_array_with_prototype(None)?);
-            self.create_array_method_property(
+            // ES2020 ArrayCreate(length): a fresh Array already owns its exotic
+            // non-enumerable, non-configurable `length` property, so updating it
+            // via `Set` preserves `PropertyAttributes::ARRAY_LENGTH` instead of
+            // failing `CreateDataPropertyOrThrow`'s `{enumerable: true, configurable: true}` check.
+            self.write_array_method_property(
                 module,
                 &result,
                 "length",
                 Value::Int(length as i64),
-                label,
+                label.clone(),
             )?;
             return Ok(result);
         }

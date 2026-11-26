@@ -303,6 +303,8 @@ pub fn produce_lean_proof_artifact(
     let combined_build_log = format!("{}\n{}", build.stdout, build.stderr);
     if combined_build_log.contains("declaration uses 'sorry'")
         || combined_build_log.contains("sorryAx")
+        || combined_build_log.contains("Lean.ofReduceBool")
+        || combined_build_log.contains("Lean.trustCompiler")
     {
         let artifact = proof_artifact(
             config,
@@ -310,7 +312,7 @@ pub fn produce_lean_proof_artifact(
             output_hashes,
             tool_version,
             ProofCheckerResult::Failed {
-                reason: "lake build reported unproven sorry/sorryAx axiom usage".to_string(),
+                reason: "lake build reported unproven sorry/sorryAx or untrusted compiler-evaluation axiom usage".to_string(),
             },
         );
         return Ok(LeanProofProducerReport {
@@ -541,7 +543,7 @@ fn collect_registered_lean_libs(
     let libs = parse_lakefile_lean_libs(&strip_lean_comments(&lakefile_src));
     if libs.is_empty() {
         return Ok(Err(
-            "lakefile.lean declares no lean_lib targets; refusing to credit unbuilt files"
+            "lakefile.lean declares no @[default_target] lean_lib targets; refusing to credit unbuilt files"
                 .to_string(),
         ));
     }
@@ -557,7 +559,7 @@ fn collect_registered_lean_libs(
     }
     if !unregistered.is_empty() {
         return Ok(Err(format!(
-            "unregistered Lean proof module(s) not declared in lakefile.lean: {}",
+            "unregistered Lean proof module(s) not declared as @[default_target] lean_lib in lakefile.lean: {}",
             unregistered.join(", ")
         )));
     }
@@ -566,12 +568,42 @@ fn collect_registered_lean_libs(
 
 fn parse_lakefile_lean_libs(sanitized_lakefile: &str) -> Vec<String> {
     let mut libs = Vec::new();
+    let mut pending_default_target = false;
     for line in sanitized_lakefile.lines() {
-        let trimmed = line.trim_start();
-        let Some(rest) = trimmed.strip_prefix("lean_lib") else {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Handle inline `@[default_target] lean_lib ...` as well as multi-line
+        // `@[default_target]\nlean_lib ...` (with optional extra `@[...]` attrs).
+        let after_attr = if let Some(rest) = trimmed.strip_prefix("@[") {
+            let Some((attrs, remainder)) = rest.split_once(']') else {
+                pending_default_target = false;
+                continue;
+            };
+            if attrs.split(',').any(|attr| attr.trim() == "default_target") {
+                pending_default_target = true;
+            }
+            let remainder = remainder.trim_start();
+            if remainder.is_empty() {
+                continue;
+            }
+            remainder
+        } else {
+            trimmed
+        };
+
+        let Some(rest) = after_attr.strip_prefix("lean_lib") else {
+            pending_default_target = false;
             continue;
         };
         if !rest.starts_with(char::is_whitespace) {
+            pending_default_target = false;
+            continue;
+        }
+        let is_default_target = pending_default_target;
+        pending_default_target = false;
+        if !is_default_target {
             continue;
         }
         let rest = rest.trim_start();
@@ -613,7 +645,16 @@ fn verify_no_unproven_escapes(
             .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '\''))
             .filter(|tok| !tok.is_empty())
         {
-            if matches!(token, "sorry" | "sorryAx" | "admit" | "axiom") {
+            if matches!(
+                token,
+                "sorry"
+                    | "sorryAx"
+                    | "admit"
+                    | "axiom"
+                    | "native_decide"
+                    | "ofReduceBool"
+                    | "trustCompiler"
+            ) {
                 return Ok(Err(format!(
                     "Lean proof module `{rel}` contains forbidden unproven escape `{token}`"
                 )));
@@ -1131,6 +1172,105 @@ mod tests {
             ProofCheckerResult::Failed { ref reason } if reason.contains("axiom")
         ));
         assert!(validate_proof_producer_artifact(&axiomatized.artifact).is_err());
+    }
+
+    #[test]
+    fn produce_lean_proof_artifact_rejects_non_default_target_lean_lib() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            temp.path().join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\n\npackage test\n\n@[default_target]\nlean_lib «IFCLatticeSpecification» where\n\nlean_lib «UnbuiltShadow» where\n",
+        )
+        .expect("write lakefile");
+        fs::write(
+            temp.path().join("lean-toolchain"),
+            "leanprover/lean4:4.7.0\n",
+        )
+        .expect("write toolchain");
+        fs::write(
+            temp.path().join("IFCLatticeSpecification.lean"),
+            "theorem built_ok : True := by trivial\n",
+        )
+        .expect("write built module");
+        fs::write(
+            temp.path().join("UnbuiltShadow.lean"),
+            "theorem never_compiled_by_default_lake_build : False := by trivial\n",
+        )
+        .expect("write non-default-target module");
+
+        let report = produce_lean_proof_artifact(&success_config(temp.path()))
+            .expect("non-default-target module yields fail-closed report");
+        assert!(report.theorem_ids.is_empty());
+        assert!(matches!(
+            report.artifact.checker_result,
+            ProofCheckerResult::Unavailable { ref reason }
+                if reason.contains("UnbuiltShadow.lean") && reason.contains("@[default_target]")
+        ));
+        assert!(validate_proof_producer_artifact(&report.artifact).is_err());
+    }
+
+    #[test]
+    fn produce_lean_proof_artifact_accepts_inline_default_target_attribute() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            temp.path().join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\n\npackage test\n\n@[default_target] lean_lib «IFCLatticeSpecification» where\n",
+        )
+        .expect("write lakefile");
+        fs::write(
+            temp.path().join("lean-toolchain"),
+            "leanprover/lean4:4.7.0\n",
+        )
+        .expect("write toolchain");
+        fs::write(
+            temp.path().join("IFCLatticeSpecification.lean"),
+            "theorem inline_ok : True := by trivial\n",
+        )
+        .expect("write module");
+
+        let report = produce_lean_proof_artifact(&success_config(temp.path())).expect("artifact");
+        assert_eq!(report.artifact.checker_result, ProofCheckerResult::Passed);
+        assert_eq!(report.theorem_ids, vec!["inline_ok"]);
+    }
+
+    #[test]
+    fn produce_lean_proof_artifact_rejects_native_decide_and_compiler_trust_escapes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        write_fixture_proofs(
+            temp.path(),
+            "-- comment mentioning native_decide and ofReduceBool\ntheorem ok : True := by trivial\n",
+        );
+        let clean = produce_lean_proof_artifact(&success_config(temp.path())).expect("clean");
+        assert_eq!(clean.artifact.checker_result, ProofCheckerResult::Passed);
+
+        for (escape, src) in [
+            (
+                "native_decide",
+                "theorem fast : 1 + 1 = 2 := by native_decide\n",
+            ),
+            (
+                "ofReduceBool",
+                "theorem raw_rb : True := Lean.ofReduceBool\n",
+            ),
+            (
+                "trustCompiler",
+                "theorem raw_tc : True := Lean.trustCompiler\n",
+            ),
+        ] {
+            write_fixture_proofs(temp.path(), src);
+            let rejected = produce_lean_proof_artifact(&success_config(temp.path()))
+                .expect("escape yields fail-closed report");
+            assert!(rejected.theorem_ids.is_empty());
+            assert!(
+                matches!(
+                    rejected.artifact.checker_result,
+                    ProofCheckerResult::Failed { ref reason } if reason.contains(escape)
+                ),
+                "expected Failed mentioning `{escape}`, got {:?}",
+                rejected.artifact.checker_result
+            );
+            assert!(validate_proof_producer_artifact(&rejected.artifact).is_err());
+        }
     }
 
     #[test]

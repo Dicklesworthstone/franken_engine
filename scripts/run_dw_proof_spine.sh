@@ -17,12 +17,11 @@
 #     Proven.
 #
 # In ci/test mode it ALSO drives the real `franken_lean_proof_producer` binary
-# over the repo Lean corpus (proofs/lean4/) when the lake/lean toolchain and
-# the mathlib package cache are present: the emitted proof.json must read
-# verdict=passed, bind exactly FE-CLAIM-016, and be byte-identical across two
-# fixed-input passes. When the toolchain is absent the live leg is recorded as
-# skipped (the test steps already prove the library path), never silently
-# passed.
+# over the repo Lean corpus (proofs/lean4/) when the lake/lean toolchain is
+# present: the emitted proof.json must read verdict=passed, bind exactly
+# FE-CLAIM-016, and be byte-identical across two fixed-input passes. When the
+# toolchain is absent the live leg is recorded as skipped (the test steps
+# already prove the library path), never silently passed.
 #
 # Heavy Cargo work routes through rch by default (the franken_engine session
 # policy for shared Rust builds). Set DW_RUN_LOCAL=1 to fall back to a local
@@ -107,12 +106,21 @@ dw_locate_lean_producer() {
 
 # Live leg: real lake/lean over proofs/lean4/ via the operator binary.
 run_live_e2e() {
+  if [[ -d "${HOME:-}/.elan/bin" ]]; then
+    export PATH="${HOME}/.elan/bin:${PATH}"
+  fi
   if ! command -v lake >/dev/null 2>&1 || ! command -v lean >/dev/null 2>&1; then
     dw_log_event "live_e2e" "skip" \
       '{"reason":"lake/lean toolchain not on PATH (scripts/install_lean_toolchain.sh); test steps already prove the library path"}'
     return 0
   fi
-  if [[ ! -d proofs/lean4/.lake/packages/mathlib ]]; then
+  if [[ ! -f proofs/lean4/lakefile.lean ]]; then
+    dw_log_event "live_e2e" "skip" \
+      '{"reason":"proofs/lean4/lakefile.lean missing"}'
+    return 0
+  fi
+  if grep -Eq '^[[:space:]]*require[[:space:]]+mathlib\b' proofs/lean4/lakefile.lean \
+      && [[ ! -d proofs/lean4/.lake/packages/mathlib ]]; then
     dw_log_event "live_e2e" "skip" \
       '{"reason":"mathlib package cache absent under proofs/lean4/.lake — cold fetch is a network dependency this gate refuses; run lake build there once"}'
     return 0

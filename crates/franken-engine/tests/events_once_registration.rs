@@ -323,3 +323,65 @@ console.log('sync');
 fn preaborted_listener_keeps_queued_delivery_even_after_disposal() {
     assert_events_shape(PREABORT, "sync\nlater true true", "pre-aborted", true);
 }
+
+const REMOVE_LISTENER: &str = r#"
+const E = require('node:events');
+function label(name, sym) { return name === sym ? 'sym' : String(name); }
+
+const e1 = new E();
+const seen1 = [];
+const added1 = new Map();
+e1.on('removeListener', (name, fn) => {
+  seen1.push('rm:' + name + ':' + (added1.get(name) === fn));
+});
+e1.on('newListener', (name, fn) => { added1.set(name, fn); seen1.push('new:' + name); });
+const p1 = E.once(e1, 'go');
+const c1 = e1.listenerCount('go') + '/' + e1.listenerCount('error');
+e1.emit('go', 7);
+
+const e2 = new E();
+const sym = Symbol('ready');
+const seen2 = [];
+const added2 = new Map();
+e2.on('removeListener', (name, fn) => {
+  seen2.push('rm:' + label(name, sym) + ':' + (added2.get(name) === fn));
+});
+e2.on('newListener', (name, fn) => { added2.set(name, fn); seen2.push('new:' + label(name, sym)); });
+const p2 = E.once(e2, sym);
+e2.emit('error', 'boom');
+
+const e3 = new E();
+const seen3 = [];
+const controller = new AbortController();
+e3.on('removeListener', name => seen3.push('rm:' + name));
+e3.on('newListener', name => seen3.push('new:' + name));
+const p3 = E.once(e3, 'wait', { signal: controller.signal });
+controller.abort('stop');
+
+const e4 = new E();
+const seen4 = [];
+e4.on('removeListener', name => seen4.push('rm:' + name));
+e4.on('newListener', name => seen4.push('new:' + name));
+const p4 = E.once(e4, 'error');
+e4.emit('error', 'ok');
+
+Promise.all([
+  p1.then(values => ['go', seen1.join(','), c1, e1.listenerCount('go'), e1.listenerCount('error'), values[0]].join(' ')),
+  p2.catch(err => ['sym-err', seen2.join(','), e2.listenerCount(sym), e2.listenerCount('error'), err].join(' ')),
+  p3.catch(err => ['abort', seen3.join(','), e3.listenerCount('wait'), e3.listenerCount('error'), err.name].join(' ')),
+  p4.then(values => ['err-target', seen4.join(','), e4.listenerCount('error'), values[0]].join(' ')),
+]).then(lines => {
+  for (const line of lines) { console.log(line); }
+});
+"#;
+
+#[test]
+fn once_notifies_remove_listener_on_settle_and_abort() {
+    assert_events(
+        REMOVE_LISTENER,
+        "go new:go,new:error,rm:go:true,rm:error:true 1/1 0 0 7\n\
+         sym-err new:sym,new:error,rm:error:true,rm:sym:true 0 0 boom\n\
+         abort new:wait,new:error,rm:wait,rm:error 0 0 AbortError\n\
+         err-target new:error,rm:error 0 ok",
+    );
+}

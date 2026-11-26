@@ -7,33 +7,41 @@
 //! expected participant roster, round identifier and security epoch.
 //!
 //! ## Cryptographic property
-//! [`SecureAggregationRound::run_authenticated`] accepts only signed public
-//! announcements and signed masked contributions. Participant-local X25519
-//! agreement and HKDF derive pairwise masks, which cancel in the complete sum.
-//! The trusted identity roster must be independently provisioned, and privacy
-//! requires at least two non-colluding participants. This is a complete-roster
-//! protocol, not a claim of implemented Bonawitz threshold dropout recovery.
-//!
-//! The older [`SecureAggregationRound::run`] entry point accepts plaintext and
-//! creates every participant centrally. It remains a local arithmetic driver;
-//! it does not provide confidentiality from its caller or coordinator.
+//! - [`SecureAggregationRound::run_bonawitz_authenticated`] runs the full
+//!   5-round Bonawitz et al. (2017) double-masking + GF(256) Shamir threshold
+//!   dropout-recovery + active consistency-check protocol via [`dp::bonawitz`].
+//!   The coordinator receives only signed public wire messages and never
+//!   observes any participant's plaintext vector, private keys, or active
+//!   survivor masking secrets `s_v^SK` — tolerating up to `n - t` dropouts
+//!   across any round while preserving confidentiality and equivocation
+//!   resistance against coordinator + up to `k = floor((n - 1) / 3)` colluders
+//!   (`t = ceil((n + k + 1) / 2)`).
+//! - [`SecureAggregationRound::run_authenticated`] runs the complete-roster
+//!   signed pairwise-masking path via [`dp::key_exchange`], rejecting any
+//!   missing peer fail-closed.
+//! - The older [`SecureAggregationRound::run`] entry point accepts plaintext
+//!   and creates every participant centrally. It remains a local arithmetic
+//!   driver; it does not provide confidentiality from its caller or coordinator.
 //!
 //! ## Collusion policy (operator runbook)
 //! Fleet policy declares `k = floor((n - 1) / 3)` as its maximum colluding
-//! participant count. This is a conservative deployment assumption, not a
-//! property that signatures can enforce. Pairwise masking requires at least
-//! two non-colluding participants; signatures authenticate membership but do
-//! not prove that a malicious member supplied an honest update.
+//! participant count and derives the Bonawitz active-security Shamir threshold
+//! `t = ceil((n + k + 1) / 2)` so BOTH `t > k` (information-theoretic Shamir
+//! confidentiality) and `2*t - n >= k + 1` (active quorum intersection against
+//! split-view equivocation) hold. If the fleet is fully byzantine (`> k`
+//! colluders), even Bonawitz 2017 cannot protect honest peers.
 //!
 //! ## Fail-closed failure modes
-//! Per the acceptance contract, protocol failure modes do **not** silently
-//! degrade into a partial aggregate. A dropped peer, an unexpected peer, a
-//! duplicated peer, a malformed contribution, or an explicitly flagged
-//! malicious peer all cause the round to be [`SecureAggregationOutcome::Rejected`]
-//! with a machine-readable [`SecureAggregationReject`] reason. Bonawitz's
-//! dropout-recovery unmasking path is intentionally *not* used to paper over a
-//! missing peer; a missing peer is a rejection.
+//! Protocol failure modes (below-threshold dropouts, strict-mode dropouts,
+//! unexpected/duplicate peers, forged signatures, tampered share MACs,
+//! split-view equivocation, corrupted Shamir shares, or malformed dimensions/
+//! field bounds) all cause [`SecureAggregationOutcome::Rejected`] with a
+//! machine-readable [`SecureAggregationReject`] reason and zero aggregate.
 
+use dp::bonawitz::{
+    BonawitzConsistencyAck, BonawitzCoordinator, BonawitzKeyAnnouncement, BonawitzMaskedInput,
+    BonawitzRoundConfig, BonawitzSharePackage, BonawitzUnmaskingShares,
+};
 use dp::key_exchange::{AuthenticatedAggregationRound, KeyAnnouncement, SignedMaskedContribution};
 use dp::participant::SecretShare;
 use dp::protocol::SecurityParameters;
@@ -71,6 +79,38 @@ pub fn collusion_threshold_k(participant_count: usize) -> u32 {
         return 0;
     }
     ((participant_count - 1) / 3) as u32
+}
+
+/// Minimum Bonawitz et al. (2017) Shamir reconstruction threshold `t` required
+/// for active security (Shamir confidentiality AND split-view equivocation
+/// resistance) against a malicious coordinator colluding with up to
+/// `k = collusion_threshold_k(n)` participants: `t = ceil((n + k + 1) / 2)`.
+///
+/// Guarantees BOTH `t > k` and `2*t - n >= k + 1` (any two valid `U_3` quorums
+/// intersect in at least `k + 1` members, so at least one honest participant
+/// refuses equivocation). Examples: `n = 3 -> t = 2`, `n = 7 -> t = 5`,
+/// `n = 25 -> t = 17`. Returns `0` when `n < HONEST_MAJORITY_MIN_PARTICIPANTS`.
+#[must_use]
+pub fn bonawitz_threshold_t(participant_count: usize) -> usize {
+    if participant_count < HONEST_MAJORITY_MIN_PARTICIPANTS {
+        return 0;
+    }
+    let k = collusion_threshold_k(participant_count) as usize;
+    (participant_count + k + 1).div_ceil(2)
+}
+
+/// Strictly public wire transcript for one Bonawitz et al. (2017) 5-round
+/// secure-aggregation execution.
+///
+/// Contains zero plaintext vectors, zero private signing keys, zero X25519
+/// secrets, and zero active-survivor pairwise mask key shares (`s_v^SK`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BonawitzTranscript {
+    pub announcements: Vec<BonawitzKeyAnnouncement>,
+    pub share_packages: Vec<BonawitzSharePackage>,
+    pub masked_inputs: Vec<BonawitzMaskedInput>,
+    pub consistency_acks: Vec<BonawitzConsistencyAck>,
+    pub unmasking_shares: Vec<BonawitzUnmaskingShares>,
 }
 
 /// A single peer's cleartext contribution to a secure-aggregation round.
@@ -384,6 +424,206 @@ impl SecureAggregationRound {
         collusion_threshold_k(self.expected_participants.len())
     }
 
+    /// The Bonawitz et al. (2017) active-security Shamir reconstruction
+    /// threshold `t = ceil((n + k + 1) / 2)` for this round's `n`.
+    #[must_use]
+    pub fn bonawitz_threshold_t(&self) -> usize {
+        bonawitz_threshold_t(self.expected_participants.len())
+    }
+
+    /// Build the trusted public [`BonawitzRoundConfig`] shared by independent
+    /// participants for the full 5-round Bonawitz et al. (2017) double-masking
+    /// + GF(256) Shamir threshold dropout-recovery protocol.
+    ///
+    /// Enforces exact roster membership, binds epoch/round/dimension/modulus
+    /// into the canonical `round_binding`, and refuses any `threshold_override`
+    /// below [`Self::bonawitz_threshold_t`] (preventing silent weakening of
+    /// Shamir confidentiality or active equivocation resistance).
+    pub fn bonawitz_configuration(
+        &self,
+        trusted_identity_keys: &BTreeMap<ParticipantId, [u8; 32]>,
+        threshold_override: Option<usize>,
+    ) -> Result<BonawitzRoundConfig, SecureAggregationReject> {
+        if self.round_id.trim().is_empty() {
+            return Err(SecureAggregationReject::EmptyRoundId);
+        }
+        if self.expected_participants.is_empty() {
+            return Err(SecureAggregationReject::EmptyExpectedSet);
+        }
+        if self.expected_count() < HONEST_MAJORITY_MIN_PARTICIPANTS {
+            return Err(SecureAggregationReject::HonestMajorityViolated {
+                participant_count: self.expected_count(),
+            });
+        }
+        for id in &self.expected_participants {
+            if !trusted_identity_keys.contains_key(&ParticipantId(id.clone())) {
+                return Err(SecureAggregationReject::DroppedPeer {
+                    participant_id: id.clone(),
+                });
+            }
+        }
+        for id in trusted_identity_keys.keys() {
+            if !self.expected_participants.contains(&id.0) {
+                return Err(SecureAggregationReject::UnexpectedPeer {
+                    participant_id: id.0.clone(),
+                });
+            }
+        }
+        let min_threshold = self.bonawitz_threshold_t();
+        let threshold = threshold_override.unwrap_or(min_threshold);
+        if threshold < min_threshold || threshold > self.expected_count() {
+            return Err(SecureAggregationReject::PrimitiveError {
+                detail: format!(
+                    "Bonawitz threshold {threshold} must lie within honest-majority active-security range {min_threshold}..={}",
+                    self.expected_count()
+                ),
+            });
+        }
+        let session_id = format!(
+            "franken-engine.secagg.bonawitz.v1:{}:{}:{}",
+            self.epoch.as_u64(),
+            self.round_id.len(),
+            self.round_id
+        );
+        BonawitzRoundConfig::new(
+            session_id,
+            trusted_identity_keys.clone(),
+            threshold,
+            self.dimension,
+            self.field_modulus,
+        )
+        .map_err(|error| SecureAggregationReject::PrimitiveError {
+            detail: error.to_string(),
+        })
+    }
+
+    /// Execute the full 5-round Bonawitz et al. (2017) double-masking +
+    /// GF(256) Shamir threshold dropout-recovery coordinator strictly over a
+    /// verified public [`BonawitzTranscript`].
+    ///
+    /// - When `allow_threshold_dropouts` is `false`, any missing expected peer
+    ///   rejects the round fail-closed with [`SecureAggregationReject::DroppedPeer`].
+    /// - When `allow_threshold_dropouts` is `true`, up to `n - t` dropouts
+    ///   across Rounds 0..4 are recovered via GF(256) Shamir reconstruction of
+    ///   `b_v` (for `v in U_3`) and `s_w^SK` (for `w in U_2 \ U_3`, verified
+    ///   against Round 0 signed `mask_pk_w`), while dropping below `t` at any
+    ///   round, equivocating on `U_3`, tampering any signature/MAC/share, or
+    ///   submitting out-of-field values rejects fail-closed with zero aggregate.
+    #[must_use]
+    pub fn run_bonawitz_authenticated(
+        &self,
+        trusted_identity_keys: &BTreeMap<ParticipantId, [u8; 32]>,
+        transcript: &BonawitzTranscript,
+        allow_threshold_dropouts: bool,
+    ) -> SecureAggregationOutcome {
+        let expected_count = self.expected_count() as u32;
+        let k = self.collusion_threshold_k();
+
+        let result = self
+            .bonawitz_configuration(trusted_identity_keys, None)
+            .and_then(|config| {
+                let mut coordinator = BonawitzCoordinator::new(config);
+                let map_err =
+                    |error: dp::SecureAggregationError| SecureAggregationReject::PrimitiveError {
+                        detail: error.to_string(),
+                    };
+                coordinator
+                    .accept_round0_announcements(&transcript.announcements)
+                    .map_err(map_err)?;
+                coordinator
+                    .accept_round1_share_packages(&transcript.share_packages)
+                    .map_err(map_err)?;
+                coordinator
+                    .accept_round2_masked_inputs(&transcript.masked_inputs)
+                    .map_err(map_err)?;
+                coordinator
+                    .accept_round3_consistency_acks(&transcript.consistency_acks)
+                    .map_err(map_err)?;
+                let output = coordinator
+                    .finalize(&transcript.unmasking_shares)
+                    .map_err(map_err)?;
+                if !allow_threshold_dropouts {
+                    if output.survivors.len() != self.expected_count() {
+                        let missing = self
+                            .expected_participants
+                            .iter()
+                            .find(|id| !output.survivors.contains(&ParticipantId((*id).clone())))
+                            .cloned()
+                            .unwrap_or_default();
+                        return Err(SecureAggregationReject::DroppedPeer {
+                            participant_id: missing,
+                        });
+                    }
+                    let acked: BTreeSet<&str> = transcript
+                        .consistency_acks
+                        .iter()
+                        .map(|ack| ack.participant_id.as_str())
+                        .collect();
+                    if let Some(missing) = self
+                        .expected_participants
+                        .iter()
+                        .find(|id| !acked.contains(id.as_str()))
+                    {
+                        return Err(SecureAggregationReject::DroppedPeer {
+                            participant_id: missing.clone(),
+                        });
+                    }
+                    let unmasked: BTreeSet<&str> = transcript
+                        .unmasking_shares
+                        .iter()
+                        .map(|msg| msg.participant_id.as_str())
+                        .collect();
+                    if let Some(missing) = self
+                        .expected_participants
+                        .iter()
+                        .find(|id| !unmasked.contains(id.as_str()))
+                    {
+                        return Err(SecureAggregationReject::DroppedPeer {
+                            participant_id: missing.clone(),
+                        });
+                    }
+                }
+                Ok(output)
+            });
+
+        match result {
+            Ok(output) => SecureAggregationOutcome::Aggregated {
+                round_id: self.round_id.clone(),
+                epoch: self.epoch,
+                participant_count: output.survivors.len() as u32,
+                expected_count,
+                collusion_threshold_k: k,
+                aggregate: output.aggregate,
+            },
+            Err(reject) => SecureAggregationOutcome::Rejected {
+                round_id: self.round_id.clone(),
+                epoch: self.epoch,
+                participant_count: 0,
+                expected_count,
+                collusion_threshold_k: k,
+                reject,
+            },
+        }
+    }
+
+    /// Execute [`Self::run_bonawitz_authenticated`] and emit the structured
+    /// `bd-cixqu.45` [`SecureAggregationEvent`] JSONL record.
+    #[must_use]
+    pub fn run_bonawitz_logged(
+        &self,
+        trusted_identity_keys: &BTreeMap<ParticipantId, [u8; 32]>,
+        transcript: &BonawitzTranscript,
+        allow_threshold_dropouts: bool,
+    ) -> (SecureAggregationOutcome, SecureAggregationEvent) {
+        let outcome = self.run_bonawitz_authenticated(
+            trusted_identity_keys,
+            transcript,
+            allow_threshold_dropouts,
+        );
+        let event = SecureAggregationEvent::from_outcome(&outcome);
+        (outcome, event)
+    }
+
     /// Build the public configuration shared by independent participants.
     ///
     /// Identity verification keys must come from a trusted provisioning path,
@@ -487,6 +727,20 @@ impl SecureAggregationRound {
                 reject,
             },
         }
+    }
+
+    /// Execute [`Self::run_authenticated`] and emit the structured `bd-cixqu.45`
+    /// [`SecureAggregationEvent`] JSONL record.
+    #[must_use]
+    pub fn run_authenticated_logged(
+        &self,
+        trusted_identity_keys: &BTreeMap<ParticipantId, [u8; 32]>,
+        announcements: &[KeyAnnouncement],
+        contributions: &[SignedMaskedContribution],
+    ) -> (SecureAggregationOutcome, SecureAggregationEvent) {
+        let outcome = self.run_authenticated(trusted_identity_keys, announcements, contributions);
+        let event = SecureAggregationEvent::from_outcome(&outcome);
+        (outcome, event)
     }
 
     /// Run the local arithmetic driver over plaintext peer inputs.
@@ -1332,5 +1586,65 @@ mod tests {
         let json = serde_json::to_string(&outcome).unwrap();
         let parsed: SecureAggregationOutcome = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, outcome);
+    }
+
+    // ----- Bonawitz 2017 active-security threshold & config invariants ---
+
+    #[test]
+    fn bonawitz_threshold_t_matches_documented_fleet_sizes_and_quorum_invariants() {
+        assert_eq!(bonawitz_threshold_t(0), 0);
+        assert_eq!(bonawitz_threshold_t(1), 0);
+        assert_eq!(bonawitz_threshold_t(2), 0);
+        assert_eq!(bonawitz_threshold_t(3), 2);
+        assert_eq!(bonawitz_threshold_t(7), 5);
+        assert_eq!(bonawitz_threshold_t(25), 17);
+
+        for n in HONEST_MAJORITY_MIN_PARTICIPANTS..=255 {
+            let k = collusion_threshold_k(n) as usize;
+            let t = bonawitz_threshold_t(n);
+            assert!((2..=n).contains(&t), "t={t} out of [2, {n}]");
+            assert!(t > k, "Shamir privacy violated at n={n}: t={t} <= k={k}");
+            assert!(
+                2 * t >= n + k + 1,
+                "active equivocation quorum violated at n={n}: 2*{t} < {n} + {k} + 1"
+            );
+        }
+    }
+
+    #[test]
+    fn bonawitz_configuration_refuses_threshold_weakening_and_roster_mismatch() {
+        use ed25519_dalek::SigningKey;
+        let n = 7;
+        let round = round(n, 4);
+        assert_eq!(round.bonawitz_threshold_t(), 5);
+        let identities: BTreeMap<ParticipantId, [u8; 32]> = ids(n)
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let sk = SigningKey::from_bytes(&[(i + 1) as u8; 32]);
+                (ParticipantId(id), sk.verifying_key().to_bytes())
+            })
+            .collect();
+
+        // Default active-security threshold t = 5 succeeds.
+        let cfg = round.bonawitz_configuration(&identities, None).unwrap();
+        assert_eq!(cfg.threshold(), 5);
+        // Stricter override t = 6 or t = 7 succeeds.
+        assert_eq!(
+            round
+                .bonawitz_configuration(&identities, Some(6))
+                .unwrap()
+                .threshold(),
+            6
+        );
+        // Lowering threshold below active-security quorum floor t = 5 MUST reject.
+        assert!(matches!(
+            round.bonawitz_configuration(&identities, Some(4)),
+            Err(SecureAggregationReject::PrimitiveError { .. })
+        ));
+        assert!(matches!(
+            round.bonawitz_configuration(&identities, Some(8)),
+            Err(SecureAggregationReject::PrimitiveError { .. })
+        ));
     }
 }

@@ -1741,6 +1741,58 @@ fn ed25519_sign_rejects_non_null_algorithm_and_foreign_keys_bd_53l89() {
     );
 }
 
+#[test]
+fn key_object_metadata_properties_and_sha256_case_aliases_bd_53l89() {
+    let source = r#"
+        const crypto = require('crypto');
+        const ec = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+        if (ec.publicKey.type !== 'public' || ec.privateKey.type !== 'private') {
+            throw new Error('unexpected ec key types');
+        }
+        if (ec.publicKey.asymmetricKeyType !== 'ec' || ec.privateKey.asymmetricKeyType !== 'ec') {
+            throw new Error('unexpected ec asymmetricKeyType');
+        }
+        if (Object.keys(ec.publicKey).length !== 0 || Object.keys(ec.privateKey).length !== 0) {
+            throw new Error('KeyObject metadata properties must be non-enumerable');
+        }
+        if (!('type' in ec.publicKey) || !('asymmetricKeyType' in ec.publicKey)) {
+            throw new Error('KeyObject metadata properties must exist');
+        }
+        if (Reflect.set(ec.publicKey, 'type', 'private') !== false || ec.publicKey.type !== 'public') {
+            throw new Error('KeyObject.type must be non-writable');
+        }
+        const data = Buffer.from('signed payload');
+        const sigUpper = crypto.sign('SHA256', data, ec.privateKey);
+        const sigLower = crypto.sign('sha256', data, ec.privateKey);
+        if (!sigUpper.equals(sigLower)) {
+            throw new Error('RFC 6979 P-256 signatures must match across SHA256 casing aliases');
+        }
+        if (!crypto.verify('SHA-256', data, ec.publicKey, sigUpper)) {
+            throw new Error('verify must accept SHA-256 alias');
+        }
+
+        const ed = crypto.generateKeyPairSync('ed25519');
+        if (ed.publicKey.type !== 'public' || ed.privateKey.type !== 'private') {
+            throw new Error('unexpected ed25519 key types');
+        }
+        if (ed.publicKey.asymmetricKeyType !== 'ed25519' || ed.privateKey.asymmetricKeyType !== 'ed25519') {
+            throw new Error('unexpected ed25519 asymmetricKeyType');
+        }
+        if (Object.keys(ed.publicKey).length !== 0) {
+            throw new Error('ed25519 KeyObject metadata properties must be non-enumerable');
+        }
+    "#;
+    let provider = Arc::new(ScriptedRandomHostIo::bytes([
+        vec![0x42; 32],
+        vec![0x24; 32],
+    ]));
+    let recorder = Arc::new(InMemoryHostIoTranscript::recording());
+    let result = execute_crypto(source, provider.clone(), recorder.clone());
+    assert_eq!(provider.calls.load(Ordering::Acquire), 2);
+    assert_eq!(result.host_effect_transcript, recorder.recorded_entries());
+    assert_eq!(result.host_effect_transcript.len(), 2);
+}
+
 /// bd-9vouw.113: a legacy RegExp static holds a copy of the last matched
 /// string, so it carries that match's label. A secret matched by `test`
 /// cannot reach the console through `RegExp.$1`: the static check sees a

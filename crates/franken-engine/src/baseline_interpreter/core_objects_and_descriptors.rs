@@ -6128,15 +6128,37 @@ impl InterpreterCore {
         lifecycle_label: Label,
     ) -> Result<Value, InterpreterError> {
         let label_bytes = Self::estimate_label_bytes(&lifecycle_label);
+        let asymmetric_key_type = match algorithm {
+            CryptoKeyPairAlgorithm::Ed25519 => "ed25519",
+            CryptoKeyPairAlgorithm::EcP256 => "ec",
+        };
+        let public_type_value = Value::Str(JsString::from("public"));
+        let private_type_value = Value::Str(JsString::from("private"));
+        let asymmetric_type_value = Value::Str(JsString::from(asymmetric_key_type));
         self.check_temporary_memory_budget(
             CRYPTO_STATE_BASE_BYTES
                 .saturating_mul(2)
-                .saturating_add(MEMORY_ESTIMATE_MAP_ENTRY_BYTES.saturating_mul(4))
+                .saturating_add(MEMORY_ESTIMATE_MAP_ENTRY_BYTES.saturating_mul(12))
                 .saturating_add(MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES.saturating_mul(3))
                 .saturating_add(u64::try_from(private_key.capacity()).unwrap_or(u64::MAX))
                 .saturating_add(u64::try_from(public_key.capacity()).unwrap_or(u64::MAX))
                 .saturating_add(u64::try_from(public_key.len()).unwrap_or(u64::MAX))
                 .saturating_add(label_bytes.saturating_mul(4))
+                .saturating_add(Self::estimate_property_entry_bytes(
+                    "type",
+                    &public_type_value,
+                ))
+                .saturating_add(Self::estimate_property_entry_bytes(
+                    "type",
+                    &private_type_value,
+                ))
+                .saturating_add(
+                    Self::estimate_property_entry_bytes(
+                        "asymmetricKeyType",
+                        &asymmetric_type_value,
+                    )
+                    .saturating_mul(2),
+                )
                 .saturating_add(Self::estimate_property_entry_bytes(
                     "publicKey",
                     &Value::Undefined,
@@ -6161,12 +6183,22 @@ impl InterpreterCore {
                 lifecycle_label: lifecycle_label.clone(),
             };
             let public_id = self.alloc_object_with_properties(&[])?;
+            self.install_crypto_key_metadata_properties(
+                public_id,
+                public_type_value,
+                asymmetric_type_value.clone(),
+            )?;
             self.apply_memory_component_delta(
                 0,
                 Self::estimate_crypto_object_state_bytes(&public_state),
             )?;
             self.crypto_objects.insert(public_id, public_state);
             let private_id = self.alloc_object_with_properties(&[])?;
+            self.install_crypto_key_metadata_properties(
+                private_id,
+                private_type_value,
+                asymmetric_type_value,
+            )?;
             self.apply_memory_component_delta(
                 0,
                 Self::estimate_crypto_object_state_bytes(&private_state),
@@ -6188,6 +6220,41 @@ impl InterpreterCore {
             self.estimated_memory_bytes = previous_estimated_bytes;
         }
         outcome
+    }
+
+    /// Install Node-compatible non-writable, non-enumerable `KeyObject`
+    /// metadata properties (`type`, `asymmetricKeyType`). These properties are
+    /// purely informational; branding and signing authority remain exclusively
+    /// authenticated by `self.crypto_objects` membership (contract §1).
+    fn install_crypto_key_metadata_properties(
+        &mut self,
+        object_id: ObjectId,
+        key_type: Value,
+        asymmetric_key_type: Value,
+    ) -> Result<(), InterpreterError> {
+        for (name, value) in [
+            ("type", key_type),
+            ("asymmetricKeyType", asymmetric_key_type),
+        ] {
+            let defined = self.define_own_property_from_descriptor(
+                object_id,
+                RuntimePropertyKey::String(JsString::from(name)),
+                PropertyDescriptorFields {
+                    value: Some(value),
+                    writable: Some(false),
+                    get: None,
+                    set: None,
+                    enumerable: Some(false),
+                    configurable: Some(true),
+                },
+            )?;
+            if !defined {
+                return Err(InterpreterError::InternalError {
+                    details: format!("failed to install KeyObject.{name} metadata property"),
+                });
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn crypto_sign_sync(&mut self, args: RegRange) -> Result<Value, InterpreterError> {
@@ -6354,19 +6421,25 @@ impl InterpreterCore {
         }
     }
 
-    /// bd-53l89 slice 3: ECDSA over P-256 pins SHA-256 as the only digest in
-    /// this slice; anything else is a typed argument error.
+    /// bd-53l89 slice 3-4: ECDSA over P-256 pins SHA-256 as the only digest in
+    /// this slice (accepting standard Node casing aliases `sha256`, `SHA256`,
+    /// `sha-256`, `SHA-256`); anything else is a typed argument error.
     pub(super) fn require_sha256_p256_algorithm(
         &mut self,
         value: Option<Value>,
         _invocation_label: &Label,
     ) -> Result<(), InterpreterError> {
         match value {
-            Some(Value::Str(name)) if name.as_str() == Some("sha256") => Ok(()),
+            Some(Value::Str(name))
+                if name.as_str().is_some_and(|raw| {
+                    CryptoHashAlgorithm::parse(raw) == Some(CryptoHashAlgorithm::Sha256)
+                }) =>
+            {
+                Ok(())
+            }
             other => Err(InterpreterError::TypeError {
-                expected:
-                    "the literal \"sha256\" digest for P-256 sign/verify in this engine slice"
-                        .to_string(),
+                expected: "a SHA-256 digest (\"sha256\" / \"SHA256\") for P-256 sign/verify in this engine slice"
+                    .to_string(),
                 got: other
                     .map(|value| value.type_name().to_string())
                     .unwrap_or_else(|| "null".to_string()),

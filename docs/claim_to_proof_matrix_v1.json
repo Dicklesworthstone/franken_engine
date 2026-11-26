@@ -374,14 +374,14 @@
       "downgrade_text": "Hypothesis: security decisions may use mathematically explicit specifications after formal modeling artifacts land.",
       "freshness_days": null,
       "owning_bead": "bd-bbs2p",
-      "reason": "STAY_HYPOTHESIS (G.10, docs/operator-gates/FE_CLAIM_016_021_PROMOTION_DECISION.md): the default lake build checks only its declared default targets and omits the capability-algebra targets, which fail when checked directly. The Lean producer inventories theorem names from every Lean source rather than only successfully checked targets, so it cannot soundly certify the full target set; no qualifying current .proof.json exists. Promotion to observed is deferred to bd-cixqu.7.17.",
+      "reason": "STAY_HYPOTHESIS (G.10, docs/operator-gates/FE_CLAIM_016_021_PROMOTION_DECISION.md): FE-CLAIM-016's E6/G.9 Lean 4.32.2 producer is now sound and verified live — scripts/run_lean_proof_check.sh ci and franken_lean_proof_producer enforce disk-to-lakefile @[default_target] closure over all 9 modules (including CapabilityAlgebraSpecification and CapabilityAlgebraIsomorphism), run independent leanchecker verification and kernel Lean.collectAxioms closure (581 verified theorems, zero sorryAx/custom axioms/native_decide/Lean.ofReduceBool), verify byte-for-byte finite truth-vector parity against Rust, and emit a fresh non-fixture FE-CLAIM-016.proof.json (verdict=proven) that passes the neutral G.10 validator. The row remains hypothesis under the G.10 simultaneous 6-claim umbrella because FE-CLAIM-018..021 still lack current live Z3/optimization/end-to-end bundles (no committed 6-claim bundle or repro.lock exists and z3 is absent on the reference host), and the 9 Lean modules cover the formal IFC/capability/SME/soundness/convergence models rather than every runtime security decision. Promotion is owned by bd-bbs2p.",
       "source_path": "docs/plans/PLAN_TO_CREATE_FRANKEN_ENGINE.md",
       "source_span": {
         "end_line": 50,
         "must_contain": "mathematically explicit security decisions",
         "start_line": 50
       },
-      "verification_command": "TBD: formal mathematical specification for security decisions"
+      "verification_command": "./scripts/run_lean_proof_check.sh ci && ./scripts/run_fe_claim_016_021_promotion_gate.sh ci"
     },
     {
       "actual_wording_state": "hypothesis",
@@ -394,14 +394,14 @@
       "downgrade_text": "Hypothesis: compilation may include proof-carrying contracts after formal verification infrastructure lands.",
       "freshness_days": null,
       "owning_bead": "bd-bbs2p",
-      "reason": "STAY_HYPOTHESIS (G.10, docs/operator-gates/FE_CLAIM_016_021_PROMOTION_DECISION.md): the G.6 differential translation validators and a .proof.json helper exist, but no product/operator producer drives that helper over a real non-empty compiler transformation and emits a qualifying current witness into the G.9 bundle. Promotion to observed is deferred to bd-cixqu.7.17.",
+      "reason": "STAY_HYPOTHESIS (G.10, docs/operator-gates/FE_CLAIM_016_021_PROMOTION_DECISION.md): FE-CLAIM-017 now has a live non-fixture producer (crates/franken-engine/src/translation_validation_proof_carrier.rs::live_producer and CLI binary franken_translation_validation_producer) that drives 6 real JS modules through parse_module -> Ir0Module -> lower_ir0_to_ir3 (verifying deterministic byte-identical lowering and non-empty IR3/witnesses/isomorphism_ledger) plus all 6 G.6 differential abstract-interpreter validators (exception, async, generator, iterator, hostcall, ifc) across faithful-lowering corpora and negative semantics-breaking mutation controls, emitting both the strict E6 ProofProducerArtifact and a fresh non-fixture G.9 FE-CLAIM-017.proof.json (verdict=proven, verified by fe_claim_017_live_producer_integration). The row remains hypothesis under the G.10 simultaneous 6-claim umbrella because FE-CLAIM-018..021 still lack current live bundles (no committed 6-claim bundle or repro.lock exists), and the producer covers the 6-module lowering corpus + 6 validator classes rather than full whole-compiler/optimization-pass proof-carrying compilation. Promotion is owned by bd-bbs2p.",
       "source_path": "docs/plans/PLAN_TO_CREATE_FRANKEN_ENGINE.md",
       "source_span": {
         "end_line": 593,
         "must_contain": "proof-carrying compilation contract",
         "start_line": 593
       },
-      "verification_command": "TBD: implement formal proof-carrying compilation with Lean/Coq verification"
+      "verification_command": "cargo run -p frankenengine-engine --no-default-features --features governance-surfaces --bin franken_translation_validation_producer -- --g9-out-dir artifacts/rgc_theorem_backed_compiler_inputs && ./scripts/run_fe_claim_016_021_promotion_gate.sh ci"
     },
     {
       "actual_wording_state": "hypothesis",

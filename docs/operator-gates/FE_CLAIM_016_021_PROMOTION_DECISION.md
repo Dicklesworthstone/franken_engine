@@ -49,32 +49,52 @@ over-claim `bd-reality-005` exists to prevent.
 
 ## Current decision: STAY_HYPOTHESIS
 
-As of the 2026-08-14 reality check, **none of the six claims carries a qualifying
-current theorem proof.** The live gate finds zero of six proof files in
-`artifacts/rgc_theorem_backed_compiler_inputs/`. Source-level producers and
-verification machinery have advanced since the original G.10 decision, but
-machinery is not a re-runnable artifact and cannot promote a claim by itself:
+As of the 2026-11-26 E6/G.9 recertification (`bd-performance-conformance-bridge-tu32j.1.10`),
+**two of six claims (`FE-CLAIM-016` and `FE-CLAIM-017`) now have live, sound,
+non-fixture producers capable of emitting qualifying `proven` proof bundles on
+demand, while four of six (`FE-CLAIM-018..021`) still lack live bundles and no
+committed 6-claim `repro.lock` bundle exists.** Under the G.10 simultaneous
+6-claim umbrella rule, all six rows honestly stay `hypothesis`:
 
-- **FE-CLAIM-016 (G.2/G.3) — unsound target-closure boundary.** The default
-  `lake build` checks the IFC, SME, and claim-evidence targets declared in
-  `proofs/lean4/lakefile.lean`; it does not include the capability-algebra
-  files. Direct checks of `CapabilityAlgebraSpecification.lean` and
-  `CapabilityAlgebraIsomorphism.lean` fail. The Lean proof producer nonetheless
-  enumerates theorem declarations from every `*.lean` source after the narrower
-  default build, so an emitted bundle would overstate which targets were
-  successfully checked. The producer must bind theorem enumeration to the exact
-  successful target set, every claim-relevant target must check, and the result
-  must survive the independent bundle rechecker.
+- **FE-CLAIM-016 (G.2/G.3) — live sound Lean 4.32.2 producer verified; held by
+  G.10 umbrella & scope bounds.** Both `./scripts/run_lean_proof_check.sh ci`
+  and `franken_lean_proof_producer` (plus `scripts/run_dw_proof_spine.sh`)
+  now enforce disk-to-lakefile `@[default_target]` closure over all 9 modules
+  in `proofs/lean4/` — including `CapabilityAlgebraSpecification.lean`,
+  `CapabilityAlgebraIsomorphism.lean`, `IFCLatticeSpecification.lean`,
+  `IFCLatticeIsomorphism.lean`, `SmeLabelPropagationEquivalence.lean`,
+  `ClaimEvidenceSoundness.lean`, `PureExprSemantics.lean`,
+  `translation_validation.lean`, and `FleetConvergenceTheorem.lean` — run
+  independent `leanchecker` verification across all 9 modules, run kernel
+  `Lean.collectAxioms` closure over `.thmInfo` and `.defnInfo` (581 verified
+  theorems using only standard axioms, zero `sorryAx`/custom axioms/
+  `native_decide`/`Lean.ofReduceBool`), verify byte-for-byte `#eval` finite
+  truth-vector parity against Rust, and emit a fresh non-fixture
+  `artifacts/rgc_theorem_backed_compiler_inputs/FE-CLAIM-016.proof.json`
+  (`verdict: "proven"`) that passes `./scripts/run_fe_claim_016_021_promotion_gate.sh ci`
+  as `proof=proven`. The claim stays `hypothesis` because the G.10 umbrella
+  requires all six claims simultaneously, the emitted artifact lives under
+  untracked `artifacts/` (no committed 6-claim bundle with `repro.lock`), and
+  the 9 Lean modules cover the formal IFC/capability/SME/soundness/convergence
+  models rather than every runtime security decision across the engine.
 
-- **FE-CLAIM-017 (G.6) — validators and an emitter helper, no live producer.** The
-  translation validators (`exception_translation_validator.rs`,
-  `iterator_protocol*`, `hostcall_capability*`, `async_translation_validation.rs`,
-  `generator_translation_validator.rs`, `ifc_label_translation_validator.rs`,
-  `full_ir_translation_validator.rs`) run real differential abstract
-  interpreters that reject covered semantics-breaking transforms, and
-  `translation_validation_proof_carrier.rs` can serialize a bundle from a
-  supplied result. No product/operator producer currently drives that helper
-  over a real non-empty compiler transformation and emits a qualifying witness.
+- **FE-CLAIM-017 (G.6) — live non-fixture translation-validation producer
+  verified; held by G.10 umbrella & scope bounds.**
+  `crates/franken-engine/src/translation_validation_proof_carrier.rs::live_producer`
+  and the operator binary `franken_translation_validation_producer` (verified
+  by `fe_claim_017_live_producer_integration`) drive 6 real JS modules through
+  `parse_module -> Ir0Module -> lower_ir0_to_ir3` (checking deterministic
+  byte-identical lowering and non-empty IR3/witnesses/isomorphism_ledger) plus
+  all 6 G.6 differential abstract-interpreter validators (`exception`, `async`,
+  `generator`, `iterator`, `hostcall`, `ifc`) over both faithful-lowering
+  corpora and negative semantics-breaking mutation controls, emitting both the
+  strict E6 `ProofProducerArtifact` (accepted by `proof_spine_claim_gate`) and
+  a fresh non-fixture G.9 `FE-CLAIM-017.proof.json` (`verdict: "proven"`). The
+  claim stays `hypothesis` because the G.10 umbrella requires all six claims
+  simultaneously, emitted bundles live under untracked `artifacts/` without a
+  committed `repro.lock`, and the producer covers the 6-module lowering corpus
+  and 6 validator classes rather than full whole-compiler and optimization-pass
+  proof-carrying compilation (`FE-CLAIM-019`/`FE-CLAIM-020`).
 
 - **FE-CLAIM-018 / 021 (G.7) — real Z3 path, no qualifying live bundle.**
   `policy_theorem_engine.rs::verify_single_theorem` now defaults to
@@ -147,17 +167,23 @@ The gate is bidirectional but conservative:
 
 To promote FE-CLAIM-016..021 to `observed`:
 
-1. Complete the remaining producer and target-closure work and emit a real
+1. Complete the remaining producer and bundle-closure work and emit a real
    `<claim>.proof.json` per claim into
-   `artifacts/rgc_theorem_backed_compiler_inputs/` with `verdict: "proven"`, a
+   `artifacts/rgc_theorem_backed_compiler_inputs/` (backed by a committed
+   reproducibility bundle with `repro.lock`) with `verdict: "proven"`, a
    correct `content_hash`, a fresh `generated_utc`, and a non-fixture
    `source_module`:
-   - 016: make every claim-relevant Lean target explicit, make them all pass,
-     and bind the emitted theorem inventory to exactly those checked targets;
-   - 017: drive the existing helper from a product/operator producer over a
-     real non-empty compiler transformation;
-   - 018/021: execute the Z3-backed producer and independently recheck the
-     emitted theorem bundles against the exact source revision;
+   - 016: **producer landed & verified live** (`./scripts/run_lean_proof_check.sh ci`,
+     `franken_lean_proof_producer`, all 9 `@[default_target]` modules,
+     `leanchecker`, 581 kernel-verified theorems); still needs committed
+     reproducibility bundle + scope alignment for full engine security decisions;
+   - 017: **producer landed & verified live** (`franken_translation_validation_producer`,
+     6 real JS modules through `IR0->IR3` lowering + all 6 G.6 differential
+     validators with positive & negative controls); still needs committed
+     reproducibility bundle + whole-compiler / optimization-pass composition;
+   - 018/021: install/pin Z3 in the verification environment, execute the
+     Z3-backed producer, and independently recheck the emitted theorem bundles
+     against the exact source revision;
    - 019: emit and independently recheck a non-fixture bundle from the bounded
      Z3 and differential/property runner paths over product obligations;
    - 020: compose the above end-to-end.

@@ -3669,12 +3669,14 @@ impl InterpreterCore {
             }
             BuiltinFunctionKind::AtomicsMethod => self.atomics_method_call(module, builtin, args),
             BuiltinFunctionKind::WebAssemblyMethod => {
-                self.wasm_method_call(builtin, args, receiver, receiver_register)
+                self.wasm_method_call(module, builtin, args, receiver, receiver_register)
             }
             BuiltinFunctionKind::WebAssemblyConstructor => {
-                self.call_wasm_constructor(builtin, args)
+                self.call_wasm_constructor(module, builtin, args)
             }
-            BuiltinFunctionKind::WebAssemblyExportCall => self.wasm_export_call(builtin, args),
+            BuiltinFunctionKind::WebAssemblyExportCall => {
+                self.wasm_export_call(module, builtin, args)
+            }
             BuiltinFunctionKind::SharedArrayBufferMethod => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
                 if builtin.module_specifier.0.as_deref() == Some("grow") {

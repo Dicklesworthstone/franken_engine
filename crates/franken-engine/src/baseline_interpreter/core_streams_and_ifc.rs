@@ -8135,7 +8135,8 @@ impl InterpreterCore {
                     hasher.update([4u8]);
                     hasher.update((ip as u64).to_le_bytes());
                     hasher.update(catch_target.to_le_bytes());
-                    hasher.update(finally_target.unwrap_or(u32::MAX).to_le_bytes());
+                    hasher.update([u8::from(finally_target.is_some())]);
+                    hasher.update(finally_target.unwrap_or(0).to_le_bytes());
                 }
                 Ir3Instruction::EndTry => {
                     hasher.update([5u8]);

@@ -418,26 +418,57 @@ impl WasmNumericVm {
         arguments: &[WasmBoundaryValue],
         state: &mut state::InstanceState,
     ) -> Result<WasmNumericExecution, WasmNumericVmError> {
+        self.call_export_in_instance_with_budget(
+            name,
+            arguments,
+            state,
+            self.limits.max_instructions,
+        )
+        .0
+    }
+
+    fn call_export_in_instance_with_budget(
+        &self,
+        name: &str,
+        arguments: &[WasmBoundaryValue],
+        state: &mut state::InstanceState,
+        max_instructions: u64,
+    ) -> (Result<WasmNumericExecution, WasmNumericVmError>, u64) {
         if let Some(kind) = self.state.export_kind(name) {
-            return Err(WasmNumericVmError::ExportIsNotFunction {
-                name: name.into(),
-                kind,
-            });
+            return (
+                Err(WasmNumericVmError::ExportIsNotFunction {
+                    name: name.into(),
+                    kind,
+                }),
+                0,
+            );
         }
-        let export = self
-            .exports
-            .get(name)
-            .ok_or_else(|| WasmNumericVmError::UnknownExport {
-                name: name.to_string(),
-            })?;
-        let mut meter = ExecutionMeter::new(&self.limits);
-        let results = self.invoke(export.function_index, arguments, 1, &mut meter, state)?;
-        Ok(WasmNumericExecution {
-            results,
-            instructions_executed: meter.instructions,
-            peak_stack_values: meter.peak_stack_values,
-            max_call_depth: meter.max_call_depth,
-        })
+        let Some(export) = self.exports.get(name) else {
+            return (
+                Err(WasmNumericVmError::UnknownExport {
+                    name: name.to_string(),
+                }),
+                0,
+            );
+        };
+        let mut effective_limits = self.limits.clone();
+        effective_limits.max_instructions = self.limits.max_instructions.min(max_instructions);
+        let mut meter = ExecutionMeter::new(&effective_limits);
+        match self.invoke(export.function_index, arguments, 1, &mut meter, state) {
+            Ok(results) => {
+                let executed = meter.instructions;
+                (
+                    Ok(WasmNumericExecution {
+                        results,
+                        instructions_executed: executed,
+                        peak_stack_values: meter.peak_stack_values,
+                        max_call_depth: meter.max_call_depth,
+                    }),
+                    executed,
+                )
+            }
+            Err(error) => (Err(error), meter.instructions),
+        }
     }
 
     pub fn export_names(&self) -> impl Iterator<Item = &str> {

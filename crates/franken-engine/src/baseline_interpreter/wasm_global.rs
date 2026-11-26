@@ -25,6 +25,7 @@
 //! - Unsatisfied imports fail closed with `WebAssembly.LinkError` (no ambient
 //!   host authority).
 
+use super::primitive_conversion::is_js_whitespace;
 use super::*;
 use crate::wasm_runtime_lane::numeric::{
     WasmNumericLimits, WasmNumericVm, WasmNumericVmError, WasmOwnedNumericInstance, WasmStateError,
@@ -58,6 +59,49 @@ pub(super) struct WasmPrototypes {
 }
 
 #[derive(Debug, Clone)]
+pub(super) struct WasmConstructors {
+    pub(super) module: Value,
+    pub(super) instance: Value,
+    pub(super) memory: Value,
+    pub(super) global: Value,
+    pub(super) compile_error: Value,
+    pub(super) link_error: Value,
+    pub(super) runtime_error: Value,
+}
+
+impl WasmConstructors {
+    fn get(&self, name: &str) -> Option<Value> {
+        match name {
+            "Module" => Some(self.module.clone()),
+            "Instance" => Some(self.instance.clone()),
+            "Memory" => Some(self.memory.clone()),
+            "Global" => Some(self.global.clone()),
+            "CompileError" => Some(self.compile_error.clone()),
+            "LinkError" => Some(self.link_error.clone()),
+            "RuntimeError" => Some(self.runtime_error.clone()),
+            _ => None,
+        }
+    }
+
+    fn bound_objects(&self) -> impl Iterator<Item = ObjectId> + '_ {
+        [
+            &self.module,
+            &self.instance,
+            &self.memory,
+            &self.global,
+            &self.compile_error,
+            &self.link_error,
+            &self.runtime_error,
+        ]
+        .into_iter()
+        .filter_map(|val| match val {
+            Value::BuiltinFunction(builtin) => builtin.bound_object.map(ObjectId),
+            _ => None,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct WasmModuleRecord {
     vm: Arc<WasmNumericVm>,
     source_byte_len: usize,
@@ -77,6 +121,7 @@ pub(super) struct WasmInstanceRecord {
 #[derive(Debug, Clone)]
 pub(super) enum WasmMemoryBacking {
     Standalone {
+        current_pages: u32,
         max_pages: u32,
         buffer_object: ObjectId,
     },
@@ -115,6 +160,7 @@ pub(super) struct WasmGlobalRecord {
 pub(super) struct WasmRuntimeState {
     pub(super) global_object: Option<ObjectId>,
     pub(super) prototypes: WasmPrototypes,
+    pub(super) constructors: Option<WasmConstructors>,
     pub(super) modules: BTreeMap<ObjectId, WasmModuleRecord>,
     pub(super) instances: BTreeMap<ObjectId, WasmInstanceRecord>,
     pub(super) memories: BTreeMap<ObjectId, WasmMemoryRecord>,
@@ -125,6 +171,7 @@ impl WasmRuntimeState {
     pub(super) fn clear(&mut self) {
         self.global_object = None;
         self.prototypes = WasmPrototypes::default();
+        self.constructors = None;
         self.modules.clear();
         self.instances.clear();
         self.memories.clear();
@@ -164,6 +211,9 @@ impl WasmRuntimeState {
         .flatten()
         {
             roots.push(id);
+        }
+        if let Some(constructors) = &self.constructors {
+            roots.extend(constructors.bound_objects());
         }
         for &module_id in self.modules.keys() {
             roots.push(module_id);
@@ -287,10 +337,61 @@ pub(super) fn wasm_method_home_object(specifier: Option<&str>) -> &'static str {
     }
 }
 
-fn bigint_decimal_to_i64_wrapping(digits: &str) -> Option<i64> {
-    let trimmed = digits.trim();
+fn bigint_string_to_i64_wrapping(input: &str) -> Option<i64> {
+    let trimmed = input.trim_matches(is_js_whitespace);
     if trimmed.is_empty() {
-        return None;
+        return Some(0);
+    }
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        if hex.is_empty() {
+            return None;
+        }
+        let mut acc: u64 = 0;
+        for byte in hex.bytes() {
+            let digit = match byte {
+                b'0'..=b'9' => u64::from(byte - b'0'),
+                b'a'..=b'f' => u64::from(byte - b'a' + 10),
+                b'A'..=b'F' => u64::from(byte - b'A' + 10),
+                _ => return None,
+            };
+            acc = acc.wrapping_mul(16).wrapping_add(digit);
+        }
+        return Some(acc as i64);
+    }
+    if let Some(oct) = trimmed
+        .strip_prefix("0o")
+        .or_else(|| trimmed.strip_prefix("0O"))
+    {
+        if oct.is_empty() {
+            return None;
+        }
+        let mut acc: u64 = 0;
+        for byte in oct.bytes() {
+            if !(b'0'..=b'7').contains(&byte) {
+                return None;
+            }
+            acc = acc.wrapping_mul(8).wrapping_add(u64::from(byte - b'0'));
+        }
+        return Some(acc as i64);
+    }
+    if let Some(bin) = trimmed
+        .strip_prefix("0b")
+        .or_else(|| trimmed.strip_prefix("0B"))
+    {
+        if bin.is_empty() {
+            return None;
+        }
+        let mut acc: u64 = 0;
+        for byte in bin.bytes() {
+            if byte != b'0' && byte != b'1' {
+                return None;
+            }
+            acc = acc.wrapping_mul(2).wrapping_add(u64::from(byte - b'0'));
+        }
+        return Some(acc as i64);
     }
     let (negative, rest) = if let Some(stripped) = trimmed.strip_prefix('-') {
         (true, stripped)
@@ -693,7 +794,18 @@ impl InterpreterCore {
         let runtime_error_ctor =
             self.alloc_wasm_error_constructor("RuntimeError", runtime_error_proto)?;
 
-        if let Some(target_wasm) = target_wasm {
+        self.wasm_runtime.constructors = Some(WasmConstructors {
+            module: module_ctor.clone(),
+            instance: instance_ctor.clone(),
+            memory: memory_ctor.clone(),
+            global: global_ctor.clone(),
+            compile_error: compile_error_ctor.clone(),
+            link_error: link_error_ctor.clone(),
+            runtime_error: runtime_error_ctor.clone(),
+        });
+
+        let wasm_global = target_wasm.or(self.wasm_runtime.global_object);
+        if let Some(target_wasm) = wasm_global {
             for (name, ctor_val) in [
                 ("Module", module_ctor),
                 ("Instance", instance_ctor),
@@ -772,10 +884,16 @@ impl InterpreterCore {
         &mut self,
         error: InterpreterError,
         label: &Label,
-    ) -> Result<Value, InterpreterError> {
+    ) -> Result<(Value, Label), InterpreterError> {
         if let Some(thrown) = self.pending_exception.take() {
-            self.pending_exception_label = Label::Public;
-            return Ok(thrown);
+            let exc_label = std::mem::replace(&mut self.pending_exception_label, Label::Public);
+            let combined_label = label.join(&exc_label);
+            if combined_label != Label::Public
+                && let Value::Object(error_id) = &thrown
+            {
+                self.join_object_mutation_label(*error_id, &combined_label)?;
+            }
+            return Ok((thrown, combined_label));
         }
         let (name, msg) = match error {
             InterpreterError::TypeError { expected, got } => {
@@ -792,7 +910,7 @@ impl InterpreterCore {
         if *label != Label::Public {
             self.join_object_mutation_label(error_id, label)?;
         }
-        Ok(Value::Object(error_id))
+        Ok((Value::Object(error_id), label.clone()))
     }
 
     fn charge_wasm_instructions(&mut self, count: u64) -> Result<(), InterpreterError> {
@@ -855,14 +973,12 @@ impl InterpreterCore {
         Ok((bytes, label))
     }
 
-    fn wasm_to_int32(&mut self, value: &Value) -> Result<i32, InterpreterError> {
-        if matches!(value, Value::Symbol(_) | Value::BigInt(_)) {
-            return Err(InterpreterError::TypeError {
-                expected: "Number for wasm i32 parameter".to_string(),
-                got: value.type_name().to_string(),
-            });
-        }
-        let num = self.value_to_number_raw(value);
+    fn wasm_to_int32(
+        &mut self,
+        module: &Ir3Module,
+        value: &Value,
+    ) -> Result<i32, InterpreterError> {
+        let num = self.conversion_to_number(Some(module), value.clone(), false)?;
         if !num.is_finite() || num == 0.0 {
             return Ok(0);
         }
@@ -871,74 +987,82 @@ impl InterpreterCore {
         Ok(u32_val as i32)
     }
 
-    fn wasm_to_number(&self, value: &Value) -> Result<f64, InterpreterError> {
-        if matches!(value, Value::Symbol(_) | Value::BigInt(_)) {
-            return Err(InterpreterError::TypeError {
-                expected: "Number for wasm floating-point parameter".to_string(),
-                got: value.type_name().to_string(),
-            });
-        }
-        Ok(self.value_to_number_raw(value))
+    fn wasm_to_number(
+        &mut self,
+        module: &Ir3Module,
+        value: &Value,
+    ) -> Result<f64, InterpreterError> {
+        self.conversion_to_number(Some(module), value.clone(), false)
     }
 
-    fn value_to_number_raw(&self, value: &Value) -> f64 {
-        match value {
-            Value::Undefined => f64::NAN,
-            Value::Null => 0.0,
-            Value::Bool(b) => {
-                if *b {
-                    1.0
-                } else {
-                    0.0
-                }
+    fn wasm_to_enforce_range_u32(
+        &mut self,
+        module: &Ir3Module,
+        value: &Value,
+        api: &str,
+    ) -> Result<u32, InterpreterError> {
+        let num = self.wasm_to_number(module, value)?;
+        if !num.is_finite() {
+            return Err(InterpreterError::TypeError {
+                expected: format!("finite unsigned integer for {api}"),
+                got: num.to_string(),
+            });
+        }
+        let trunc = num.trunc();
+        if trunc < 0.0 || trunc > f64::from(u32::MAX) {
+            return Err(InterpreterError::TypeError {
+                expected: format!("non-negative u32 for {api}"),
+                got: trunc.to_string(),
+            });
+        }
+        Ok(trunc as u32)
+    }
+
+    fn wasm_to_bigint_i64(
+        &mut self,
+        module: &Ir3Module,
+        value: &Value,
+    ) -> Result<i64, InterpreterError> {
+        let primitive = self.coerce_runtime_primitive(Some(module), value.clone(), false)?;
+        match primitive {
+            Value::BigInt(digits) => {
+                bigint_string_to_i64_wrapping(&digits).ok_or_else(|| InterpreterError::TypeError {
+                    expected: "BigInt for wasm i64".to_string(),
+                    got: digits.to_string(),
+                })
             }
-            Value::Int(i) => *i as f64,
-            Value::Float(f) => f.inner(),
-            Value::Str(s) => {
-                let trimmed = s.as_utf8_projection();
-                let trimmed = trimmed.trim();
-                if trimmed.is_empty() {
-                    0.0
-                } else if trimmed == "Infinity" || trimmed == "+Infinity" {
-                    f64::INFINITY
-                } else if trimmed == "-Infinity" {
-                    f64::NEG_INFINITY
-                } else {
-                    trimmed.parse::<f64>().unwrap_or(f64::NAN)
-                }
+            Value::Bool(b) => Ok(if b { 1 } else { 0 }),
+            Value::Str(text) => {
+                let utf8 = text.as_utf8_projection();
+                bigint_string_to_i64_wrapping(utf8).ok_or_else(|| InterpreterError::TypeError {
+                    expected: "BigInt-parseable string for wasm i64".to_string(),
+                    got: utf8.to_owned(),
+                })
             }
-            _ => f64::NAN,
+            other => Err(InterpreterError::TypeError {
+                expected: "BigInt for wasm i64 parameter".to_string(),
+                got: other.type_name().to_string(),
+            }),
         }
     }
 
     fn js_value_to_wasm(
         &mut self,
+        module: &Ir3Module,
         value: &Value,
         ty: WasmValueType,
     ) -> Result<WasmBoundaryValue, InterpreterError> {
         match ty {
-            WasmValueType::I32 => Ok(WasmBoundaryValue::I32(self.wasm_to_int32(value)?)),
-            WasmValueType::I64 => match value {
-                Value::BigInt(digits) => {
-                    let parsed = bigint_decimal_to_i64_wrapping(digits).ok_or_else(|| {
-                        InterpreterError::TypeError {
-                            expected: "BigInt for wasm i64".to_string(),
-                            got: digits.to_string(),
-                        }
-                    })?;
-                    Ok(WasmBoundaryValue::I64(parsed))
-                }
-                _ => Err(InterpreterError::TypeError {
-                    expected: "BigInt for wasm i64 parameter".to_string(),
-                    got: value.type_name().to_string(),
-                }),
-            },
+            WasmValueType::I32 => Ok(WasmBoundaryValue::I32(self.wasm_to_int32(module, value)?)),
+            WasmValueType::I64 => Ok(WasmBoundaryValue::I64(
+                self.wasm_to_bigint_i64(module, value)?,
+            )),
             WasmValueType::F32 => {
-                let n = self.wasm_to_number(value)?;
+                let n = self.wasm_to_number(module, value)?;
                 Ok(WasmBoundaryValue::F32Bits((n as f32).to_bits()))
             }
             WasmValueType::F64 => {
-                let n = self.wasm_to_number(value)?;
+                let n = self.wasm_to_number(module, value)?;
                 Ok(WasmBoundaryValue::F64Bits(n.to_bits()))
             }
         }
@@ -1012,7 +1136,7 @@ impl InterpreterCore {
                 });
             }
         };
-        if !matches!(import_obj, Value::Undefined | Value::Object(_)) {
+        if !matches!(import_obj, Value::Undefined) && !import_obj.is_object_like() {
             return Err(InterpreterError::TypeError {
                 expected: "undefined or importObject for WebAssembly.Instance".to_string(),
                 got: import_obj.type_name().to_string(),
@@ -1047,23 +1171,34 @@ impl InterpreterCore {
             ));
         }
 
-        let owned_instance = match Arc::clone(&vm).instantiate_owned() {
-            Ok(instance) => instance,
+        let remaining_budget = self
+            .config
+            .instruction_budget
+            .saturating_sub(self.instructions_executed);
+        let (inst_result, start_executed) =
+            Arc::clone(&vm).instantiate_owned_with_budget(remaining_budget);
+        let owned_instance = match inst_result {
+            Ok(instance) => {
+                if start_executed > 0 {
+                    self.charge_wasm_instructions(start_executed)?;
+                }
+                instance
+            }
             Err(error) => {
                 if matches!(error, WasmNumericVmError::InstructionBudgetExceeded { .. }) {
+                    self.instructions_executed = self.config.instruction_budget;
                     return Err(InterpreterError::BudgetExhausted {
                         executed: self.config.instruction_budget,
                         budget: self.config.instruction_budget,
                     });
                 }
+                if start_executed > 0 {
+                    self.charge_wasm_instructions(start_executed)?;
+                }
                 let kind = classify_wasm_error(&error);
                 return Err(self.throw_wasm_error(kind, error.to_string(), label));
             }
         };
-
-        if let Some(start_exec) = owned_instance.start_execution() {
-            self.charge_wasm_instructions(start_exec.instructions_executed)?;
-        }
 
         let instance_proto = prototype_override
             .or(self.wasm_runtime.prototypes.instance)
@@ -1082,42 +1217,52 @@ impl InterpreterCore {
                     instance_obj,
                 )),
                 "memory" => {
-                    let mem_bytes = owned_instance.memory_export(&desc.name).unwrap_or_default();
-                    let buf_obj = self.alloc_array_buffer_object(mem_bytes.len())?;
-                    if !mem_bytes.is_empty() {
-                        self.with_array_buffer_bytes_mut(buf_obj, |backing| {
-                            backing[..mem_bytes.len()].copy_from_slice(mem_bytes);
-                        })?;
-                    }
-                    if label != Label::Public {
-                        self.join_object_mutation_label(buf_obj, &label)?;
-                        self.join_binary_storage_label(buf_obj, &label)?;
-                    }
-                    let mem_proto = self
-                        .wasm_runtime
-                        .prototypes
-                        .memory
-                        .unwrap_or(self.ensure_builtin_prototype("Object")?);
-                    let mem_obj = self.alloc_object_with_prototype(Some(mem_proto))?;
-                    let prev_bytes = self.wasm_runtime_memory_bytes();
-                    self.wasm_runtime.memories.insert(
-                        mem_obj,
-                        WasmMemoryRecord {
-                            backing: WasmMemoryBacking::InstanceBacked {
-                                instance_object: instance_obj,
-                                export_name: desc.name.clone(),
-                                buffer_object: buf_obj,
+                    if let Some((_, existing_mem_obj)) = &memory_export {
+                        Value::Object(*existing_mem_obj)
+                    } else {
+                        let mem_bytes =
+                            owned_instance.memory_export(&desc.name).unwrap_or_default();
+                        let buf_obj = self.alloc_array_buffer_object(mem_bytes.len())?;
+                        if !mem_bytes.is_empty() {
+                            self.with_array_buffer_bytes_mut(buf_obj, |backing| {
+                                backing[..mem_bytes.len()].copy_from_slice(mem_bytes);
+                            })?;
+                        }
+                        if label != Label::Public {
+                            self.join_object_mutation_label(buf_obj, &label)?;
+                            self.join_binary_storage_label(buf_obj, &label)?;
+                        }
+                        let mem_proto = self
+                            .wasm_runtime
+                            .prototypes
+                            .memory
+                            .unwrap_or(self.ensure_builtin_prototype("Object")?);
+                        let mem_obj = self.alloc_object_with_prototype(Some(mem_proto))?;
+                        let prev_bytes = self.wasm_runtime_memory_bytes();
+                        self.wasm_runtime.memories.insert(
+                            mem_obj,
+                            WasmMemoryRecord {
+                                backing: WasmMemoryBacking::InstanceBacked {
+                                    instance_object: instance_obj,
+                                    export_name: desc.name.clone(),
+                                    buffer_object: buf_obj,
+                                },
+                                label: label.clone(),
                             },
-                            label: label.clone(),
-                        },
-                    );
-                    let next_bytes = self.wasm_runtime_memory_bytes();
-                    self.apply_memory_component_delta(prev_bytes, next_bytes)?;
-                    if label != Label::Public {
-                        self.join_object_mutation_label(mem_obj, &label)?;
+                        );
+                        let next_bytes = self.wasm_runtime_memory_bytes();
+                        if let Err(error) =
+                            self.apply_memory_component_delta(prev_bytes, next_bytes)
+                        {
+                            self.wasm_runtime.memories.remove(&mem_obj);
+                            return Err(error);
+                        }
+                        if label != Label::Public {
+                            self.join_object_mutation_label(mem_obj, &label)?;
+                        }
+                        memory_export = Some((desc.name.clone(), mem_obj));
+                        Value::Object(mem_obj)
                     }
-                    memory_export = Some((desc.name.clone(), mem_obj));
-                    Value::Object(mem_obj)
                 }
                 "global" => {
                     let global_proto = self
@@ -1138,7 +1283,10 @@ impl InterpreterCore {
                         },
                     );
                     let next_bytes = self.wasm_runtime_memory_bytes();
-                    self.apply_memory_component_delta(prev_bytes, next_bytes)?;
+                    if let Err(error) = self.apply_memory_component_delta(prev_bytes, next_bytes) {
+                        self.wasm_runtime.globals.remove(&global_obj);
+                        return Err(error);
+                    }
                     if label != Label::Public {
                         self.join_object_mutation_label(global_obj, &label)?;
                     }
@@ -1158,6 +1306,14 @@ impl InterpreterCore {
                 },
             )?;
         }
+
+        // Per WebAssembly JS API §4.3, `instance.exports` is a frozen null-prototype object.
+        self.mutate_heap(|heap| {
+            if let Some(obj) = heap.get_mut(exports_obj.0 as usize) {
+                obj.is_non_extensible = true;
+                obj.is_frozen = true;
+            }
+        });
 
         self.set_object_property(
             instance_obj,
@@ -1181,14 +1337,24 @@ impl InterpreterCore {
                 instance: owned_instance,
                 module_object: module_obj,
                 exports_object: exports_obj,
-                memory_export,
-                global_objects,
+                memory_export: memory_export.clone(),
+                global_objects: global_objects.clone(),
                 label: label.clone(),
             },
         );
         let next_bytes = self.wasm_runtime_memory_bytes();
         if let Err(error) = self.apply_memory_component_delta(prev_bytes, next_bytes) {
             self.wasm_runtime.instances.remove(&instance_obj);
+            if let Some((_, mem_obj)) = memory_export {
+                let prev_m = self.wasm_runtime_memory_bytes();
+                self.wasm_runtime.memories.remove(&mem_obj);
+                let _ = self.apply_memory_component_delta(prev_m, self.wasm_runtime_memory_bytes());
+            }
+            for g_obj in global_objects {
+                let prev_g = self.wasm_runtime_memory_bytes();
+                self.wasm_runtime.globals.remove(&g_obj);
+                let _ = self.apply_memory_component_delta(prev_g, self.wasm_runtime_memory_bytes());
+            }
             return Err(error);
         }
 
@@ -1251,6 +1417,7 @@ impl InterpreterCore {
         &mut self,
         instance_obj: ObjectId,
         label: &Label,
+        force_detach: bool,
     ) -> Result<Option<ObjectId>, InterpreterError> {
         let Some((export_name, mem_obj)) = self
             .wasm_runtime
@@ -1288,7 +1455,7 @@ impl InterpreterCore {
             .filter(|ab| !ab.detached)
             .map(|ab| ab.bytes.len());
 
-        let active_buf = if existing_len == Some(wasm_bytes.len()) {
+        let active_buf = if !force_detach && existing_len == Some(wasm_bytes.len()) {
             if !wasm_bytes.is_empty() {
                 self.with_array_buffer_bytes_mut(old_buf, |backing| {
                     backing[..wasm_bytes.len()].copy_from_slice(&wasm_bytes);
@@ -1325,6 +1492,7 @@ impl InterpreterCore {
     /// Call an exported WebAssembly function (`BuiltinFunctionKind::WebAssemblyExportCall`).
     pub(super) fn wasm_export_call(
         &mut self,
+        module: &Ir3Module,
         builtin: &BuiltinFunction,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
@@ -1374,29 +1542,38 @@ impl InterpreterCore {
                 .builtin_arg(args, idx as u32)?
                 .unwrap_or(Value::Undefined);
             call_label = call_label.join(&self.wasm_observe_input_label(&js_arg));
-            wasm_args.push(self.js_value_to_wasm(&js_arg, param_ty)?);
+            wasm_args.push(self.js_value_to_wasm(module, &js_arg, param_ty)?);
+            if let Some(coercion_label) = &self.pending_hostcall_result_label {
+                call_label = call_label.join(coercion_label);
+            }
         }
 
         // Sync any JS mutations made to `instance.exports.memory.buffer` into Wasm linear memory.
         let mem_in_label = self.sync_instance_memory_js_to_wasm(instance_obj)?;
         call_label = call_label.join(&mem_in_label);
 
+        let remaining_budget = self
+            .config
+            .instruction_budget
+            .saturating_sub(self.instructions_executed);
         let prev_bytes = self.wasm_runtime_memory_bytes();
-        let exec_result = {
+        let (exec_result, executed_instructions) = {
             let record = self
                 .wasm_runtime
                 .instances
                 .get_mut(&instance_obj)
                 .ok_or(InterpreterError::ObjectNotFound { id: instance_obj.0 })?;
             record.label = record.label.join(&call_label);
-            record.instance.call_export(&export_name, &wasm_args)
+            record
+                .instance
+                .call_export_with_budget(&export_name, &wasm_args, remaining_budget)
         };
         let next_bytes = self.wasm_runtime_memory_bytes();
         self.apply_memory_component_delta(prev_bytes, next_bytes)?;
 
         // Sync Wasm memory writes back to JS even if a trap occurred (per Wasm spec,
         // completed stores before a trap remain visible).
-        let _ = self.sync_instance_memory_wasm_to_js(instance_obj, &call_label)?;
+        let _ = self.sync_instance_memory_wasm_to_js(instance_obj, &call_label, false)?;
         if call_label != Label::Public {
             self.join_object_mutation_label(instance_obj, &call_label)?;
             if let Some(rec) = self.wasm_runtime.instances.get(&instance_obj) {
@@ -1411,20 +1588,27 @@ impl InterpreterCore {
         }
 
         let execution = match exec_result {
-            Ok(exec) => exec,
+            Ok(exec) => {
+                self.charge_wasm_instructions(executed_instructions)?;
+                exec
+            }
             Err(error) => {
                 if matches!(error, WasmNumericVmError::InstructionBudgetExceeded { .. }) {
+                    self.instructions_executed = self.config.instruction_budget;
                     return Err(InterpreterError::BudgetExhausted {
                         executed: self.config.instruction_budget,
                         budget: self.config.instruction_budget,
                     });
                 }
+                // Always charge executed Wasm instructions even on trap so
+                // `try { burn_then_trap(); } catch {}` cannot bypass instruction budgets.
+                if executed_instructions > 0 {
+                    self.charge_wasm_instructions(executed_instructions)?;
+                }
                 let kind = classify_wasm_error(&error);
                 return Err(self.throw_wasm_error(kind, error.to_string(), call_label));
             }
         };
-
-        self.charge_wasm_instructions(execution.instructions_executed)?;
 
         let result_value = match execution.results.as_slice() {
             [] => Value::Undefined,
@@ -1467,7 +1651,10 @@ impl InterpreterCore {
                 };
                 let message = match self.builtin_arg(args, 0)? {
                     None | Some(Value::Undefined) => String::new(),
-                    Some(v) => self.value_to_string(&v),
+                    Some(v) => self
+                        .conversion_to_string(Some(module), v)?
+                        .as_utf8_projection()
+                        .to_owned(),
                 };
                 let err_id = self.alloc_wasm_error_object(kind, message, Some(prototype))?;
                 if arg_label != Label::Public {
@@ -1511,6 +1698,7 @@ impl InterpreterCore {
     /// Handle calling `WebAssembly.<Constructor>(...)` WITHOUT `new`.
     pub(super) fn call_wasm_constructor(
         &mut self,
+        module: &Ir3Module,
         builtin: &BuiltinFunction,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
@@ -1525,7 +1713,10 @@ impl InterpreterCore {
                 let arg_label = self.join_arg_range_label(args)?;
                 let message = match self.builtin_arg(args, 0)? {
                     None | Some(Value::Undefined) => String::new(),
-                    Some(v) => self.value_to_string(&v),
+                    Some(v) => self
+                        .conversion_to_string(Some(module), v)?
+                        .as_utf8_projection()
+                        .to_owned(),
                 };
                 let err_id = self.alloc_wasm_error_object(kind, message, None)?;
                 if arg_label != Label::Public {
@@ -1549,7 +1740,7 @@ impl InterpreterCore {
         arg_label: &Label,
     ) -> Result<Value, InterpreterError> {
         let desc = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-        if !matches!(desc, Value::Object(_)) {
+        if !desc.is_object_like() {
             return Err(InterpreterError::TypeError {
                 expected: "MemoryDescriptor object".to_string(),
                 got: desc.type_name().to_string(),
@@ -1560,14 +1751,13 @@ impl InterpreterCore {
             &desc,
             &RuntimePropertyKey::String(JsString::from("initial")),
         )?;
-        let initial_num = self.wasm_to_number(&initial_val)?;
-        if !initial_num.is_finite() || initial_num < 0.0 || initial_num > f64::from(WASM_MAX_PAGES)
-        {
+        let initial =
+            self.wasm_to_enforce_range_u32(module, &initial_val, "WebAssembly.Memory.initial")?;
+        if initial > WASM_MAX_PAGES {
             return Err(InterpreterError::RangeError {
-                message: format!("WebAssembly.Memory initial pages {initial_num} out of range"),
+                message: format!("WebAssembly.Memory initial pages {initial} out of range"),
             });
         }
-        let initial = initial_num as u32;
 
         let max_val = self.get_v(
             module,
@@ -1577,13 +1767,13 @@ impl InterpreterCore {
         let maximum = if matches!(max_val, Value::Undefined) {
             WASM_MAX_PAGES
         } else {
-            let max_num = self.wasm_to_number(&max_val)?;
-            if !max_num.is_finite() || max_num < 0.0 || max_num > f64::from(WASM_MAX_PAGES) {
+            let max_pages =
+                self.wasm_to_enforce_range_u32(module, &max_val, "WebAssembly.Memory.maximum")?;
+            if max_pages > WASM_MAX_PAGES {
                 return Err(InterpreterError::RangeError {
-                    message: format!("WebAssembly.Memory maximum pages {max_num} out of range"),
+                    message: format!("WebAssembly.Memory maximum pages {max_pages} out of range"),
                 });
             }
-            let max_pages = max_num as u32;
             if max_pages < initial {
                 return Err(InterpreterError::RangeError {
                     message: format!(
@@ -1607,6 +1797,7 @@ impl InterpreterCore {
             mem_obj,
             WasmMemoryRecord {
                 backing: WasmMemoryBacking::Standalone {
+                    current_pages: initial,
                     max_pages: maximum,
                     buffer_object: buf_obj,
                 },
@@ -1635,7 +1826,7 @@ impl InterpreterCore {
         arg_label: &Label,
     ) -> Result<Value, InterpreterError> {
         let desc = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-        if !matches!(desc, Value::Object(_)) {
+        if !desc.is_object_like() {
             return Err(InterpreterError::TypeError {
                 expected: "GlobalDescriptor object".to_string(),
                 got: desc.type_name().to_string(),
@@ -1646,7 +1837,10 @@ impl InterpreterCore {
             &desc,
             &RuntimePropertyKey::String(JsString::from("value")),
         )?;
-        let type_str = self.value_to_string(&type_val);
+        let type_str = self
+            .conversion_to_string(Some(module), type_val)?
+            .as_utf8_projection()
+            .to_owned();
         let value_type =
             wasm_value_type_from_str(&type_str).ok_or_else(|| InterpreterError::TypeError {
                 expected: "wasm value type ('i32', 'i64', 'f32', 'f64')".to_string(),
@@ -1668,7 +1862,7 @@ impl InterpreterCore {
                 WasmValueType::F64 => WasmBoundaryValue::F64Bits(0),
             }
         } else {
-            self.js_value_to_wasm(&init_arg, value_type)?
+            self.js_value_to_wasm(module, &init_arg, value_type)?
         };
 
         let label = arg_label
@@ -1701,6 +1895,7 @@ impl InterpreterCore {
     /// Dispatch `BuiltinFunctionKind::WebAssemblyMethod`.
     pub(super) fn wasm_method_call(
         &mut self,
+        module: &Ir3Module,
         builtin: &BuiltinFunction,
         args: RegRange,
         receiver: Option<Value>,
@@ -1717,19 +1912,16 @@ impl InterpreterCore {
         match method {
             spec if spec.starts_with("WebAssembly.get:") => {
                 let ctor_name = spec.strip_prefix("WebAssembly.get:").unwrap_or_default();
-                let wasm_obj = match receiver {
-                    Some(Value::Object(id)) => id,
-                    _ => match self.wasm_runtime.global_object {
-                        Some(id) => id,
-                        None => return Ok(Value::Undefined),
-                    },
-                };
-                self.materialize_webassembly_constructors(Some(wasm_obj))?;
-                let key = RuntimePropertyKey::String(JsString::from(ctor_name));
+                // Always materialize onto the canonical `WebAssembly` global
+                // object (never an arbitrary `Object.create(WebAssembly)` child
+                // receiver) and return directly from `self.wasm_runtime.constructors`
+                // so detached or inherited reads never leak `undefined`/`Accessor`.
+                self.materialize_webassembly_constructors(self.wasm_runtime.global_object)?;
                 let val = self
-                    .heap
-                    .get(wasm_obj.0 as usize)
-                    .and_then(|o| o.own_runtime_property_value(&key))
+                    .wasm_runtime
+                    .constructors
+                    .as_ref()
+                    .and_then(|ctors| ctors.get(ctor_name))
                     .unwrap_or(Value::Undefined);
                 Ok(val)
             }
@@ -1775,16 +1967,23 @@ impl InterpreterCore {
                     Ok((module_obj, out_label)) => {
                         let promise = self.create_fulfilled_promise(
                             Self::value_to_js_value(&Value::Object(module_obj)),
-                            out_label,
+                            out_label.clone(),
                         )?;
+                        if out_label != Label::Public {
+                            self.join_into_pending_hostcall_result_label(Some(out_label))?;
+                        }
                         Ok(Value::Promise(promise.0))
                     }
                     Err(error) => {
-                        let reason = self.wasm_error_to_rejection_value(error, &input_label)?;
+                        let (reason, reject_label) =
+                            self.wasm_error_to_rejection_value(error, &input_label)?;
                         let promise = self.create_rejected_promise(
                             Self::value_to_js_value(&reason),
-                            input_label,
+                            reject_label.clone(),
                         )?;
+                        if reject_label != Label::Public {
+                            self.join_into_pending_hostcall_result_label(Some(reject_label))?;
+                        }
                         Ok(Value::Promise(promise.0))
                     }
                 }
@@ -1826,16 +2025,23 @@ impl InterpreterCore {
                     Ok((resolved, out_label)) => {
                         let promise = self.create_fulfilled_promise(
                             Self::value_to_js_value(&resolved),
-                            out_label,
+                            out_label.clone(),
                         )?;
+                        if out_label != Label::Public {
+                            self.join_into_pending_hostcall_result_label(Some(out_label))?;
+                        }
                         Ok(Value::Promise(promise.0))
                     }
                     Err(error) => {
-                        let reason = self.wasm_error_to_rejection_value(error, &input_label)?;
+                        let (reason, reject_label) =
+                            self.wasm_error_to_rejection_value(error, &input_label)?;
                         let promise = self.create_rejected_promise(
                             Self::value_to_js_value(&reason),
-                            input_label,
+                            reject_label.clone(),
                         )?;
+                        if reject_label != Label::Public {
+                            self.join_into_pending_hostcall_result_label(Some(reject_label))?;
+                        }
                         Ok(Value::Promise(promise.0))
                     }
                 }
@@ -1868,6 +2074,9 @@ impl InterpreterCore {
                         ("name", Value::str(desc.name)),
                         ("kind", Value::str(desc.kind)),
                     ])?;
+                    if out_label != Label::Public {
+                        self.join_object_mutation_label(entry, &out_label)?;
+                    }
                     self.set_object_property(arr, idx.to_string(), Value::Object(entry))?;
                 }
                 if out_label != Label::Public {
@@ -1905,6 +2114,9 @@ impl InterpreterCore {
                         ("name", Value::str(desc.name)),
                         ("kind", Value::str(desc.kind)),
                     ])?;
+                    if out_label != Label::Public {
+                        self.join_object_mutation_label(entry, &out_label)?;
+                    }
                     self.set_object_property(arr, idx.to_string(), Value::Object(entry))?;
                 }
                 if out_label != Label::Public {
@@ -1932,7 +2144,7 @@ impl InterpreterCore {
                         .ok_or(InterpreterError::ObjectNotFound { id: mem_obj.0 })?;
                     (rec.backing.clone(), rec.label.clone())
                 };
-                let out_label = label
+                let mut out_label = label
                     .join(&rec_label)
                     .join(&self.wasm_observe_input_label(&receiver));
                 let buf_obj = match backing {
@@ -1941,11 +2153,41 @@ impl InterpreterCore {
                         instance_object,
                         buffer_object,
                         ..
-                    } => self
-                        .sync_instance_memory_wasm_to_js(instance_object, &out_label)?
-                        .unwrap_or(buffer_object),
+                    } => {
+                        if let Some(inst) = self.wasm_runtime.instances.get(&instance_object) {
+                            out_label = out_label.join(&inst.label);
+                        }
+                        // Return the live ArrayBuffer directly when attached so JS
+                        // mutations made since the last Wasm call are NEVER clobbered;
+                        // only re-materialize from Wasm if externally detached.
+                        let is_detached = self
+                            .heap
+                            .get(buffer_object.0 as usize)
+                            .and_then(|obj| obj.array_buffer.as_deref())
+                            .is_none_or(|ab| ab.detached);
+                        if is_detached {
+                            self.sync_instance_memory_wasm_to_js(
+                                instance_object,
+                                &out_label,
+                                false,
+                            )?
+                            .unwrap_or(buffer_object)
+                        } else {
+                            buffer_object
+                        }
+                    }
                 };
+                if let Some(buf_mut) = self.object_mutation_labels.get(&buf_obj) {
+                    out_label = out_label.join(buf_mut);
+                }
+                if let Some(buf_store) = self.binary_storage_label_ref(buf_obj) {
+                    out_label = out_label.join(buf_store);
+                }
                 if out_label != Label::Public {
+                    if let Some(rec) = self.wasm_runtime.memories.get_mut(&mem_obj) {
+                        rec.label = rec.label.join(&out_label);
+                    }
+                    self.join_object_mutation_label(mem_obj, &out_label)?;
                     self.join_object_mutation_label(buf_obj, &out_label)?;
                     self.join_binary_storage_label(buf_obj, &out_label)?;
                     self.join_into_pending_hostcall_result_label(Some(out_label))?;
@@ -1964,33 +2206,39 @@ impl InterpreterCore {
                     }
                 };
                 let delta_val = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-                let delta_num = self.wasm_to_number(&delta_val)?;
-                if !delta_num.is_finite()
-                    || delta_num < 0.0
-                    || delta_num > f64::from(WASM_MAX_PAGES)
-                {
+                let delta =
+                    self.wasm_to_enforce_range_u32(module, &delta_val, "WebAssembly.Memory.grow")?;
+                if delta > WASM_MAX_PAGES {
                     return Err(InterpreterError::RangeError {
-                        message: format!("WebAssembly.Memory.grow delta {delta_num} out of range"),
+                        message: format!("WebAssembly.Memory.grow delta {delta} out of range"),
                     });
                 }
-                let delta = delta_num as u32;
-                let out_label = label.join(&self.wasm_observe_input_label(&receiver));
-                let backing = self
-                    .wasm_runtime
-                    .memories
-                    .get(&mem_obj)
-                    .ok_or(InterpreterError::ObjectNotFound { id: mem_obj.0 })?
-                    .backing
-                    .clone();
+                let (backing, rec_label) = {
+                    let rec = self
+                        .wasm_runtime
+                        .memories
+                        .get(&mem_obj)
+                        .ok_or(InterpreterError::ObjectNotFound { id: mem_obj.0 })?;
+                    (rec.backing.clone(), rec.label.clone())
+                };
+                let mut out_label = label
+                    .join(&rec_label)
+                    .join(&self.wasm_observe_input_label(&receiver));
                 let old_pages = match backing {
                     WasmMemoryBacking::Standalone {
+                        current_pages,
                         max_pages,
                         buffer_object,
                     } => {
-                        let old_bytes = self
-                            .with_array_buffer_bytes(buffer_object, <[u8]>::to_vec)
-                            .unwrap_or_default();
-                        let old_pages = (old_bytes.len() / WASM_PAGE_BYTES) as u32;
+                        // Preserve IFC taint from the old ArrayBuffer into the new
+                        // grown buffer (prevents Secret->Public taint laundering).
+                        if let Some(buf_mut) = self.object_mutation_labels.get(&buffer_object) {
+                            out_label = out_label.join(buf_mut);
+                        }
+                        if let Some(buf_store) = self.binary_storage_label_ref(buffer_object) {
+                            out_label = out_label.join(buf_store);
+                        }
+                        let old_pages = current_pages;
                         let new_pages = old_pages.checked_add(delta).ok_or_else(|| {
                             InterpreterError::RangeError {
                                 message: "WebAssembly.Memory.grow overflow".to_string(),
@@ -2008,22 +2256,31 @@ impl InterpreterCore {
                             .ok_or_else(|| InterpreterError::RangeError {
                                 message: "WebAssembly.Memory.grow byte size overflow".to_string(),
                             })?;
+                        let old_bytes = self
+                            .with_array_buffer_bytes(buffer_object, <[u8]>::to_vec)
+                            .unwrap_or_default();
                         let new_buf = self.alloc_array_buffer_object(new_byte_len)?;
-                        if !old_bytes.is_empty() {
+                        let copy_len = old_bytes.len().min(new_byte_len);
+                        if copy_len > 0 {
                             self.with_array_buffer_bytes_mut(new_buf, |backing| {
-                                backing[..old_bytes.len()].copy_from_slice(&old_bytes);
+                                backing[..copy_len].copy_from_slice(&old_bytes[..copy_len]);
                             })?;
                         }
                         let _ = self.detach_array_buffer(buffer_object);
                         if let Some(rec) = self.wasm_runtime.memories.get_mut(&mem_obj) {
                             rec.label = rec.label.join(&out_label);
-                            if let WasmMemoryBacking::Standalone { buffer_object, .. } =
-                                &mut rec.backing
+                            if let WasmMemoryBacking::Standalone {
+                                current_pages,
+                                buffer_object,
+                                ..
+                            } = &mut rec.backing
                             {
+                                *current_pages = new_pages;
                                 *buffer_object = new_buf;
                             }
                         }
                         if out_label != Label::Public {
+                            self.join_object_mutation_label(mem_obj, &out_label)?;
                             self.join_object_mutation_label(new_buf, &out_label)?;
                             self.join_binary_storage_label(new_buf, &out_label)?;
                         }
@@ -2034,7 +2291,39 @@ impl InterpreterCore {
                         export_name,
                         ..
                     } => {
-                        let _ = self.sync_instance_memory_js_to_wasm(instance_object)?;
+                        let mem_in_label = self.sync_instance_memory_js_to_wasm(instance_object)?;
+                        out_label = out_label.join(&mem_in_label);
+                        if let Some(inst) = self.wasm_runtime.instances.get(&instance_object) {
+                            out_label = out_label.join(&inst.label);
+                        }
+                        let (cur_pages, max_pages) = self
+                            .wasm_runtime
+                            .instances
+                            .get(&instance_object)
+                            .map(|rec| {
+                                let cur = rec
+                                    .instance
+                                    .memory_export(&export_name)
+                                    .map_or(0u32, |b| (b.len() / WASM_PAGE_BYTES) as u32);
+                                let max = rec
+                                    .instance
+                                    .memory_export_max_pages(&export_name)
+                                    .unwrap_or(WASM_MAX_PAGES);
+                                (cur, max)
+                            })
+                            .unwrap_or((0, WASM_MAX_PAGES));
+                        if cur_pages.checked_add(delta).is_none_or(|n| n > max_pages) {
+                            return Err(InterpreterError::RangeError {
+                                message: "WebAssembly.Memory.grow failed: maximum exceeded"
+                                    .to_string(),
+                            });
+                        }
+                        let growth_bytes = (delta as u64)
+                            .saturating_mul(WASM_PAGE_BYTES as u64)
+                            .saturating_mul(2);
+                        if growth_bytes > 0 {
+                            self.check_temporary_memory_budget(growth_bytes)?;
+                        }
                         let prev_bytes = self.wasm_runtime_memory_bytes();
                         let grown = {
                             let rec = self
@@ -2044,6 +2333,7 @@ impl InterpreterCore {
                                 .ok_or(InterpreterError::ObjectNotFound {
                                     id: instance_object.0,
                                 })?;
+                            rec.label = rec.label.join(&out_label);
                             rec.instance.grow_memory_export(&export_name, delta)
                         };
                         let next_bytes = self.wasm_runtime_memory_bytes();
@@ -2064,8 +2354,16 @@ impl InterpreterCore {
                                 ));
                             }
                         };
-                        let _ =
-                            self.sync_instance_memory_wasm_to_js(instance_object, &out_label)?;
+                        // Per WebAssembly JS API §5.2, `Memory.prototype.grow` MUST
+                        // detach the old ArrayBuffer even when `delta == 0`.
+                        let _ = self.sync_instance_memory_wasm_to_js(
+                            instance_object,
+                            &out_label,
+                            true,
+                        )?;
+                        if out_label != Label::Public {
+                            self.join_object_mutation_label(instance_object, &out_label)?;
+                        }
                         old_pages
                     }
                 };
@@ -2171,7 +2469,7 @@ impl InterpreterCore {
                         got: "immutable WebAssembly.Global".to_string(),
                     });
                 }
-                let converted = self.js_value_to_wasm(&next_js, value_type)?;
+                let converted = self.js_value_to_wasm(module, &next_js, value_type)?;
                 match backing {
                     WasmGlobalBacking::Standalone { .. } => {
                         if let Some(rec) = self.wasm_runtime.globals.get_mut(&global_obj) {

@@ -654,24 +654,49 @@ impl WasmNumericVm {
     pub fn instantiate_owned(
         self: Arc<Self>,
     ) -> Result<WasmOwnedNumericInstance, WasmNumericVmError> {
-        let mut state = self.state.instantiate(&self.limits)?;
+        let max_instructions = self.limits.max_instructions;
+        self.instantiate_owned_with_budget(max_instructions).0
+    }
+
+    /// Owned instantiation with an explicit per-call instruction ceiling,
+    /// returning both the result and exact Wasm instructions executed (including
+    /// any instructions consumed before a `start`-function trap).
+    pub fn instantiate_owned_with_budget(
+        self: Arc<Self>,
+        max_instructions: u64,
+    ) -> (Result<WasmOwnedNumericInstance, WasmNumericVmError>, u64) {
+        let mut state = match self.state.instantiate(&self.limits) {
+            Ok(state) => state,
+            Err(error) => return (Err(error), 0),
+        };
+        let mut start_instructions = 0u64;
         let start_execution = if let Some(start) = self.state.start {
-            let mut meter = ExecutionMeter::new(&self.limits);
-            let results = self.invoke(start, &[], 1, &mut meter, &mut state)?;
-            Some(WasmNumericExecution {
-                results,
-                instructions_executed: meter.instructions,
-                peak_stack_values: meter.peak_stack_values,
-                max_call_depth: meter.max_call_depth,
-            })
+            let mut effective_limits = self.limits.clone();
+            effective_limits.max_instructions = self.limits.max_instructions.min(max_instructions);
+            let mut meter = ExecutionMeter::new(&effective_limits);
+            match self.invoke(start, &[], 1, &mut meter, &mut state) {
+                Ok(results) => {
+                    start_instructions = meter.instructions;
+                    Some(WasmNumericExecution {
+                        results,
+                        instructions_executed: meter.instructions,
+                        peak_stack_values: meter.peak_stack_values,
+                        max_call_depth: meter.max_call_depth,
+                    })
+                }
+                Err(error) => return (Err(error), meter.instructions),
+            }
         } else {
             None
         };
-        Ok(WasmOwnedNumericInstance {
-            vm: self,
-            state,
-            start_execution,
-        })
+        (
+            Ok(WasmOwnedNumericInstance {
+                vm: self,
+                state,
+                start_execution,
+            }),
+            start_instructions,
+        )
     }
 
     fn instantiate_with_host_bindings(
@@ -731,6 +756,22 @@ impl WasmNumericInstance<'_> {
             .call_export_in_instance(name, arguments, &mut self.state)
     }
 
+    /// Call an exported function bounded by `max_instructions`, returning both
+    /// the outcome and exact Wasm instructions consumed even on trap.
+    pub fn call_export_with_budget(
+        &mut self,
+        name: &str,
+        arguments: &[WasmBoundaryValue],
+        max_instructions: u64,
+    ) -> (Result<WasmNumericExecution, WasmNumericVmError>, u64) {
+        self.vm.call_export_in_instance_with_budget(
+            name,
+            arguments,
+            &mut self.state,
+            max_instructions,
+        )
+    }
+
     /// Read only a declared memory export. No memory is exposed under an
     /// undeclared name, and inspection grants no imported host capabilities.
     pub fn memory_export(&self, name: &str) -> Option<&[u8]> {
@@ -781,6 +822,22 @@ impl WasmOwnedNumericInstance {
     ) -> Result<WasmNumericExecution, WasmNumericVmError> {
         self.vm
             .call_export_in_instance(name, arguments, &mut self.state)
+    }
+
+    /// Call an exported function bounded by `max_instructions`, returning both
+    /// the outcome and exact Wasm instructions consumed even on trap.
+    pub fn call_export_with_budget(
+        &mut self,
+        name: &str,
+        arguments: &[WasmBoundaryValue],
+        max_instructions: u64,
+    ) -> (Result<WasmNumericExecution, WasmNumericVmError>, u64) {
+        self.vm.call_export_in_instance_with_budget(
+            name,
+            arguments,
+            &mut self.state,
+            max_instructions,
+        )
     }
 
     pub fn memory_export(&self, name: &str) -> Option<&[u8]> {

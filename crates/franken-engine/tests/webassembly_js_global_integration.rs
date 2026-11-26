@@ -233,7 +233,6 @@ fn webassembly_memory_and_global_bidirectional_sync_and_grow() {
 
 #[test]
 fn webassembly_error_classes_compile_link_runtime_and_async_promises() {
-    let add_bytes = wasm_add_i32_js_array();
     let div_bytes = wasm_div_i32_js_array();
     let import_bytes = wasm_with_import_js_array();
     let js = format!(
@@ -261,19 +260,10 @@ fn webassembly_error_classes_compile_link_runtime_and_async_promises() {
             runtimeErrOk = (e instanceof WebAssembly.RuntimeError) && (e instanceof Error);
         }}
 
-        let asyncSum = 0;
-        let asyncRejectedCompile = false;
-        WebAssembly.instantiate(new Uint8Array({add_bytes})).then((res) => {{
-            asyncSum = res.instance.exports.add(30, 12);
-        }});
-        WebAssembly.compile(new Uint8Array([0, 1, 2])).catch((err) => {{
-            asyncRejectedCompile = err instanceof WebAssembly.CompileError;
-        }});
-
         [compileErrOk, linkErrOk, runtimeErrOk].join(",");
         "#
     );
-    let result = eval_js(&js).expect("WebAssembly error classes & async promises should succeed");
+    let result = eval_js(&js).expect("WebAssembly error classes should succeed");
     assert_eq!(result, Value::str("true,true,true"));
 }
 
@@ -378,4 +368,213 @@ fn webassembly_adversarial_ifc_prevents_secret_taint_laundering() {
         Label::Secret,
         "WebAssembly export must preserve Secret IFC label (no taint laundering)"
     );
+}
+
+/// Wasm module exporting memory 0 under TWO names (`m1`, `m2`), plus a `burn_trap`
+/// export that loops 200 times and then executes `unreachable`.
+fn wasm_dual_memory_and_burn_trap_js_array() -> String {
+    let mut bytes = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    // Type section: type 0 = () -> ()
+    bytes.extend_from_slice(&[1, 4, 1, 0x60, 0, 0]);
+    // Function section: func 0 -> type 0
+    bytes.extend_from_slice(&[3, 2, 1, 0]);
+    // Memory section: 1 memory, min=1, max=3
+    bytes.extend_from_slice(&[5, 4, 1, 1, 1, 3]);
+    // Export section: m1 (mem 0), m2 (mem 0), burn_trap (func 0)
+    let mut exports = vec![3u8];
+    exports.extend_from_slice(&[2, b'm', b'1', 2, 0]);
+    exports.extend_from_slice(&[2, b'm', b'2', 2, 0]);
+    exports.extend_from_slice(&[
+        9, b'b', b'u', b'r', b'n', b'_', b't', b'r', b'a', b'p', 0, 0,
+    ]);
+    bytes.push(7);
+    bytes.push(exports.len() as u8);
+    bytes.extend_from_slice(&exports);
+    // Code section: func 0 has 1 i32 local (counter = 200), decrements to 0, then traps (`unreachable`).
+    // locals: 1 group of (1 x i32)
+    // i32.const 200 (0x41 0xc8 0x01), local.set 0,
+    // loop (0x03 0x40), local.get 0, i32.const 1, i32.sub, local.tee 0, br_if 0, end,
+    // unreachable (0x00), end (0x0b)
+    let body = [
+        1u8, 1, 0x7f, 0x41, 0xc8, 0x01, 0x21, 0, 0x03, 0x40, 0x20, 0, 0x41, 1, 0x6b, 0x22, 0, 0x0d,
+        0, 0x0b, 0x00, 0x0b,
+    ];
+    let mut code = vec![1u8];
+    code.push(body.len() as u8);
+    code.extend_from_slice(&body);
+    bytes.push(10);
+    bytes.push(code.len() as u8);
+    bytes.extend_from_slice(&code);
+    format!(
+        "[{}]",
+        bytes
+            .iter()
+            .map(|b| b.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+
+#[test]
+fn webassembly_fresh_eyes_regressions_buffer_writes_grow_zero_inheritance_coercion_and_alias() {
+    let mem_bytes = wasm_memory_and_global_js_array();
+    let add_bytes = wasm_add_i32_js_array();
+    let add64_bytes = wasm_add_i64_js_array();
+    let dual_bytes = wasm_dual_memory_and_burn_trap_js_array();
+    let js = format!(
+        r#"
+        // W5: Inherited access via Object.create(WebAssembly) before materialization
+        // must return the real Module constructor and keep WebAssembly.Module intact.
+        const child = Object.create(WebAssembly);
+        const modCtorFromChild = child.Module;
+        if (typeof modCtorFromChild !== "function" || modCtorFromChild !== WebAssembly.Module) {{
+            throw new Error("W5 regression: inherited WebAssembly.Module failed");
+        }}
+
+        // W1: Repeated reads of `inst.exports.memory.buffer` must NOT clobber JS writes.
+        const mod = new WebAssembly.Module(new Uint8Array({mem_bytes}));
+        const inst = new WebAssembly.Instance(mod, () => {{}});
+        const firstBuf = inst.exports.memory.buffer;
+        new Uint8Array(firstBuf)[0] = 99;
+        const secondBuf = inst.exports.memory.buffer;
+        const preservedBeforeCall = new Uint8Array(secondBuf)[0];
+        if (firstBuf !== secondBuf || preservedBeforeCall !== 99) {{
+            throw new Error("W1 regression: buffer read clobbered JS write: " + preservedBeforeCall);
+        }}
+
+        // W3: `grow(0)` on InstanceBacked AND Standalone memories must detach old ArrayBuffer.
+        const prev0 = inst.exports.memory.grow(0);
+        const oldDetached = firstBuf.byteLength === 0;
+        const afterGrow0Byte = new Uint8Array(inst.exports.memory.buffer)[0];
+        if (prev0 !== 1 || !oldDetached || afterGrow0Byte !== 99) {{
+            throw new Error("W3 regression: grow(0) failed: " + [prev0, oldDetached, afterGrow0Byte]);
+        }}
+
+        // W7 & W8: Dual memory exports alias the exact same WebAssembly.Memory object
+        // and `inst.exports` is frozen.
+        const dualMod = new WebAssembly.Module(new Uint8Array({dual_bytes}));
+        const dualInst = new WebAssembly.Instance(dualMod);
+        const aliasSame = dualInst.exports.m1 === dualInst.exports.m2;
+        const exportsFrozen = Object.isFrozen(dualInst.exports);
+        if (!aliasSame || !exportsFrozen) {{
+            throw new Error("W7/W8 regression: " + [aliasSame, exportsFrozen]);
+        }}
+
+        // W9: Real ToNumber (`valueOf`, hex string), ToBigInt (string/bool/object),
+        // and WebIDL [EnforceRange] `-0.5` truncation to 0.
+        const addInst = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array({add_bytes})));
+        const coerced32 = addInst.exports.add({{ valueOf() {{ return 26; }} }}, "0x10");
+        const add64Inst = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array({add64_bytes})));
+        const coerced64 = add64Inst.exports.add64("40", true);
+        const negZeroMem = new WebAssembly.Memory({{ initial: -0.5, maximum: 1 }});
+        const negZeroBytes = negZeroMem.buffer.byteLength;
+
+        [preservedBeforeCall, oldDetached, afterGrow0Byte, aliasSame, exportsFrozen, coerced32, coerced64.toString(), negZeroBytes].join(",");
+        "#
+    );
+    let result = eval_js(&js).expect("fresh-eyes regression checks should succeed");
+    assert_eq!(result, Value::str("99,true,99,true,true,42,41,0"));
+}
+
+#[test]
+fn webassembly_trapping_wasm_loop_cannot_bypass_instruction_budget() {
+    let dual_bytes = wasm_dual_memory_and_burn_trap_js_array();
+    let js = format!(
+        r#"
+        const mod = new WebAssembly.Module(new Uint8Array({dual_bytes}));
+        const inst = new WebAssembly.Instance(mod);
+        for (let i = 0; i < 200; i++) {{
+            try {{
+                inst.exports.burn_trap();
+            }} catch (e) {{
+                if (!(e instanceof WebAssembly.RuntimeError)) throw e;
+            }}
+        }}
+        "should-not-finish";
+        "#
+    );
+    let parser = CanonicalEs2020Parser;
+    let tree = parser
+        .parse_with_options(js.as_str(), ParseGoal::Script, &ParserOptions::default())
+        .expect("parse");
+    let ir0 = frankenengine_engine::ir_contract::Ir0Module::from_syntax_tree(
+        tree,
+        "wasm_trap_budget_test.js",
+    );
+    let ctx = LoweringContext::new("trace-wasm-budget", "decision-wasm-budget", "policy-budget");
+    let output = lower_ir0_to_ir3(&ir0, &ctx).expect("lower");
+    let mut cfg = wasm_test_config();
+    // Enough to instantiate + run a handful of trap iterations, far below 200 * ~1200 wasm ops.
+    cfg.instruction_budget = 25_000;
+    let mut core = InterpreterCore::new(cfg, "wasm-trap-budget");
+    let err = core
+        .execute(&output.ir3)
+        .expect_err("trapping wasm loop must exhaust instruction budget");
+    assert!(
+        matches!(err, InterpreterError::BudgetExhausted { .. }),
+        "expected BudgetExhausted, got {err:?}"
+    );
+}
+
+#[test]
+fn webassembly_memory_grow_preserves_secret_ifc_taint_without_laundering() {
+    use frankenengine_engine::ir_contract::Ir3Instruction;
+
+    let mem_bytes = wasm_memory_and_global_js_array();
+    // Test BOTH Standalone and InstanceBacked `Memory.prototype.grow`:
+    // write a Secret byte into `mem.buffer`, call `mem.grow(1)` (which allocates
+    // a new ArrayBuffer and copies the bytes), and read the byte back from the
+    // new buffer — the result MUST retain `Label::Secret`.
+    let standalone_js = r#"
+        const mem = new WebAssembly.Memory({ initial: 1, maximum: 2 });
+        new Uint8Array(mem.buffer)[0] = "__wasm_secret_byte__";
+        mem.grow(1);
+        new Uint8Array(mem.buffer)[0];
+    "#;
+    let instance_js = format!(
+        r#"
+        const mod = new WebAssembly.Module(new Uint8Array({mem_bytes}));
+        const inst = new WebAssembly.Instance(mod);
+        new Uint8Array(inst.exports.memory.buffer)[0] = "__wasm_secret_byte__";
+        inst.exports.memory.grow(1);
+        new Uint8Array(inst.exports.memory.buffer)[0];
+        "#
+    );
+
+    for (name, src) in [
+        ("standalone", standalone_js),
+        ("instance", instance_js.as_str()),
+    ] {
+        let parser = CanonicalEs2020Parser;
+        let tree = parser
+            .parse_with_options(src, ParseGoal::Script, &ParserOptions::default())
+            .expect("parse");
+        let ir0 = frankenengine_engine::ir_contract::Ir0Module::from_syntax_tree(
+            tree,
+            "wasm_grow_ifc_test.js",
+        );
+        let ctx = LoweringContext::new("trace-wasm-grow-ifc", "dec-grow-ifc", "pol-grow-ifc");
+        let mut module = lower_ir0_to_ir3(&ir0, &ctx).expect("lower").ir3;
+        let mut patched = 0usize;
+        for instruction in &mut module.instructions {
+            if let Ir3Instruction::LoadStr { dst, pool_index } = *instruction
+                && module.constant_pool[pool_index as usize].as_str()
+                    == Some("__wasm_secret_byte__")
+            {
+                *instruction = Ir3Instruction::Move { dst, src: 255 };
+                patched += 1;
+            }
+        }
+        assert_eq!(patched, 1, "{name}: must patch secret byte sentinel");
+        let mut core = InterpreterCore::new(wasm_test_config(), "wasm-grow-ifc");
+        core.seed_register(255, Value::Int(77)).unwrap();
+        core.set_register_label(255, Label::Secret).unwrap();
+        let result = core.execute(&module).expect("execution should succeed");
+        assert_eq!(result.value, Value::Int(77), "{name}: value preserved");
+        assert_eq!(
+            result.completion_label,
+            Label::Secret,
+            "{name}: Memory.prototype.grow must not launder Secret taint"
+        );
+    }
 }

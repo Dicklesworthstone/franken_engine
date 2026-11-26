@@ -348,7 +348,8 @@ impl Test262Harness {
         }
 
         let frontmatter = raw_frontmatter.replace("\r\n", "\n");
-        let source = after_open[close_offset + CLOSE.len()..].replace("\r\n", "\n");
+        // Preserve raw test source verbatim (do not mutate `\r\n` inside `raw` tests).
+        let source = after_open[close_offset + CLOSE.len()..].to_string();
 
         Ok((frontmatter, source))
     }
@@ -392,7 +393,9 @@ impl Test262Harness {
             let mut in_double = false;
             let mut escaped = false;
             let bytes = input.as_bytes();
-            for (idx, &b) in bytes.iter().enumerate() {
+            let mut idx = 0usize;
+            while idx < bytes.len() {
+                let b = bytes[idx];
                 if in_double {
                     if escaped {
                         escaped = false;
@@ -401,15 +404,18 @@ impl Test262Harness {
                     } else if b == b'"' {
                         in_double = false;
                     }
+                    idx += 1;
                     continue;
                 }
                 if in_single {
                     if b == b'\'' {
                         if bytes.get(idx + 1) == Some(&b'\'') {
+                            idx += 2;
                             continue;
                         }
                         in_single = false;
                     }
+                    idx += 1;
                     continue;
                 }
                 match b {
@@ -420,6 +426,7 @@ impl Test262Harness {
                     }
                     _ => {}
                 }
+                idx += 1;
             }
             if in_single || in_double {
                 return Err(Test262HarnessError::ParseError(
@@ -498,7 +505,9 @@ impl Test262Harness {
             let mut in_double = false;
             let mut escaped = false;
             let bytes = line.as_bytes();
-            for (idx, &b) in bytes.iter().enumerate() {
+            let mut idx = 0usize;
+            while idx < bytes.len() {
+                let b = bytes[idx];
                 if in_double {
                     if escaped {
                         escaped = false;
@@ -507,12 +516,18 @@ impl Test262Harness {
                     } else if b == b'"' {
                         in_double = false;
                     }
+                    idx += 1;
                     continue;
                 }
                 if in_single {
                     if b == b'\'' {
+                        if bytes.get(idx + 1) == Some(&b'\'') {
+                            idx += 2;
+                            continue;
+                        }
                         in_single = false;
                     }
+                    idx += 1;
                     continue;
                 }
                 match b {
@@ -523,6 +538,7 @@ impl Test262Harness {
                     }
                     _ => {}
                 }
+                idx += 1;
             }
             if in_single || in_double {
                 return Err(Test262HarnessError::ParseError(
@@ -539,7 +555,8 @@ impl Test262Harness {
             let mut in_double = false;
             let mut escaped = false;
             let mut depth = 0usize;
-            for ch in inner.chars() {
+            let mut chars = inner.chars().peekable();
+            while let Some(ch) = chars.next() {
                 if in_double {
                     current.push(ch);
                     if escaped {
@@ -554,6 +571,12 @@ impl Test262Harness {
                 if in_single {
                     current.push(ch);
                     if ch == '\'' {
+                        if chars.peek() == Some(&'\'') {
+                            if let Some(next_q) = chars.next() {
+                                current.push(next_q);
+                            }
+                            continue;
+                        }
                         in_single = false;
                     }
                     continue;
@@ -613,6 +636,7 @@ impl Test262Harness {
         let mut seen_negative_keys: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
         let mut current_section: Option<String> = None;
+        let mut open_flow_seq: Option<(String, String)> = None;
         let mut block_scalar: Option<BlockScalarState> = None;
         let mut block_lines: Vec<String> = Vec::new();
         let mut line_count = 0usize;
@@ -709,6 +733,22 @@ impl Test262Harness {
 
             let cleaned = strip_unquoted_comment(raw_line.trim_start())?;
             if cleaned.is_empty() {
+                continue;
+            }
+
+            if let Some((flow_key, mut flow_buf)) = open_flow_seq.take() {
+                flow_buf.push(' ');
+                flow_buf.push_str(cleaned);
+                if let Some(inner) = flow_buf.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                    let items = split_flow_items(inner)?;
+                    let mut decoded = Vec::with_capacity(items.len());
+                    for item in items {
+                        decoded.push(unquote_yaml_scalar(&item)?);
+                    }
+                    metadata.insert(flow_key, decoded.join(", "));
+                } else {
+                    open_flow_seq = Some((flow_key, flow_buf));
+                }
                 continue;
             }
 
@@ -820,9 +860,8 @@ impl Test262Harness {
 
             if value.starts_with('[') {
                 if !value.ends_with(']') {
-                    return Err(Test262HarnessError::ParseError(format!(
-                        "unclosed YAML flow sequence for `{key}`"
-                    )));
+                    open_flow_seq = Some((key, value.to_string()));
+                    continue;
                 }
                 let items = split_flow_items(&value[1..value.len() - 1])?;
                 let mut decoded = Vec::with_capacity(items.len());
@@ -844,6 +883,12 @@ impl Test262Harness {
                                 "malformed pair in flow `negative` mapping: `{pair}`"
                             )));
                         };
+                        if k == "<<" {
+                            return Err(Test262HarnessError::ParseError(
+                                "YAML merge keys (`<<`) are forbidden in Test262 frontmatter"
+                                    .to_string(),
+                            ));
+                        }
                         let k = unquote_yaml_scalar(k)?;
                         if !seen_negative_keys.insert(k.clone()) {
                             return Err(Test262HarnessError::ParseError(format!(
@@ -858,8 +903,18 @@ impl Test262Harness {
                     metadata.insert(key, value.to_string());
                 }
             } else {
-                metadata.insert(key, unquote_yaml_scalar(value)?);
+                let unquoted = unquote_yaml_scalar(value)?;
+                if matches!(key.as_str(), "description" | "info") {
+                    current_section = Some(key.clone());
+                }
+                metadata.insert(key, unquoted);
             }
+        }
+
+        if let Some((flow_key, _)) = open_flow_seq {
+            return Err(Test262HarnessError::ParseError(format!(
+                "unclosed YAML flow sequence for `{flow_key}`"
+            )));
         }
 
         flush_block_scalar(
@@ -1009,7 +1064,7 @@ impl Test262Harness {
     throw new TypeError("$262.detachArrayBuffer requires an ArrayBuffer");
   },
   gc: function() {},
-  evalScript: function(code) { return Function(String(code))(); }
+  evalScript: function(code) { return (0, eval)(String(code)); }
 };
 "#;
         const ASYNC_DONE_PRELUDE: &str = r#"var __franken_t262_done = { called: 0, error: undefined };
@@ -1429,16 +1484,33 @@ negative:
             .expect_err("negative without type must fail closed");
         assert!(err.to_string().contains("negative.type"));
 
-        // BOM + CRLF + quoted colon + inline comment
+        // BOM + CRLF + quoted colon + inline comment + escaped single-quote `''`
+        // + multiline plain description + multiline flow features + raw CRLF source.
         let (front, src) = h
-            .split_frontmatter("\u{feff}/*---\r\ndescription: \"a: b\" # trailing comment\r\nflags: [async]\r\n---*/\r\n$DONE();\r\n")
+            .split_frontmatter(
+                "\u{feff}/*---\r\ndescription: 'don''t throw: ok'\r\n  continuation line\r\nflags: [async] # trailing comment\r\nfeatures: [\r\n  BigInt,\r\n  'Symbol'\r\n]\r\n---*/\r\n$DONE();\r\n",
+            )
             .expect("BOM + CRLF frontmatter splits");
         let meta = h.parse_frontmatter(&front).expect("parses cleanly");
-        assert_eq!(meta.get("description").map(String::as_str), Some("a: b"));
+        assert_eq!(
+            meta.get("description").map(String::as_str),
+            Some("don't throw: ok continuation line")
+        );
         assert_eq!(
             h.parse_list_field(&meta, "flags"),
             vec!["async".to_string()]
         );
-        assert_eq!(src.trim(), "$DONE();");
+        assert_eq!(
+            h.parse_list_field(&meta, "features"),
+            vec!["BigInt".to_string(), "Symbol".to_string()]
+        );
+        // Raw source CRLF must be preserved verbatim.
+        assert!(src.contains("\r\n$DONE();\r\n"));
+
+        // Reject merge key inside flow negative map as well.
+        let err = h
+            .parse_frontmatter("negative: { <<: base, phase: parse, type: SyntaxError }\n")
+            .expect_err("merge key inside flow negative map must fail closed");
+        assert!(err.to_string().contains("merge"));
     }
 }

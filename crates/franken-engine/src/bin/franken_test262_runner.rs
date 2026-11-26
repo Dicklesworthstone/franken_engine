@@ -601,9 +601,43 @@ fn negative_error_matches(
         return true;
     }
     // Never treat `Error` as a wildcard for specific native error subclasses
-    // (`tu32j.13.2`): match `Error` only when no more-specific error subclass
-    // was thrown.
+    // (`tu32j.13.2`): inspect the thrown error name prefix when available so
+    // `new Error("expected TypeError")` still matches `Error` while genuine
+    // native subclasses (`TypeError`, `CompileError`, lowercase engine errors,
+    // etc.) never falsely satisfy `Error`.
     if expected_error_type == "Error" {
+        // `EvalError::diagnostic_summary()` formats as:
+        // `<stable_namespace> [<class>]: <message> [@ loc] [trace_id=...]`.
+        // Peel the outer diagnostic envelope and runtime/uncaught prefixes to
+        // inspect the actual thrown error constructor name.
+        let mut body = summary.trim();
+        if let Some((_, after_header)) = body.split_once("]:") {
+            body = after_header.trim();
+        }
+        loop {
+            let next = body
+                .strip_prefix("runtime error:")
+                .or_else(|| body.strip_prefix("uncaught exception:"))
+                .or_else(|| body.strip_prefix("interpreter error:"))
+                .or_else(|| body.strip_prefix("evaluation failed:"))
+                .map(str::trim);
+            match next {
+                Some(stripped) => body = stripped,
+                None => break,
+            }
+        }
+        if let Some((leading_name, _)) = body.split_once(':') {
+            let leading = leading_name.trim();
+            if leading == "Error" {
+                return true;
+            }
+            if leading.ends_with("Error") || leading.ends_with("error") {
+                return false;
+            }
+        }
+        if body == "Error" || body.starts_with("Error ") || body.starts_with("Error[") {
+            return true;
+        }
         let is_specific_subclass = [
             "SyntaxError",
             "TypeError",
@@ -613,6 +647,17 @@ fn negative_error_matches(
             "EvalError",
             "AggregateError",
             "Test262Error",
+            "CompileError",
+            "LinkError",
+            "RuntimeError",
+            "InternalError",
+            "type error:",
+            "reference error:",
+            "range error:",
+            "uri error:",
+            "eval error:",
+            "assignment to constant variable",
+            "call stack overflow:",
         ]
         .iter()
         .any(|sub| summary.contains(sub));
@@ -1345,6 +1390,25 @@ mod tests {
             obs_mismatch.outcome,
             Test262ObservedOutcome::Fail,
             "TypeError must not satisfy NEGATIVE:runtime:Error"
+        );
+
+        // Conversely, a genuine `Error` whose message mentions `"TypeError"` MUST
+        // still satisfy `NEGATIVE:runtime:Error`.
+        let neg_error_exact = Test262CaseVector {
+            test_id: "language/neg_error_exact_message.js".to_string(),
+            es2020_clause: "19.5.1".to_string(),
+            source: "throw new Error('expected TypeError message');".to_string(),
+            expected_value: "NEGATIVE:runtime:Error".to_string(),
+            runtime_lane: RuntimeLane::Hybrid,
+            deterministic_seed: 5,
+            origin_commit: None,
+            origin_url: None,
+        };
+        let (obs_exact, _) = execute_case_vector(&neg_error_exact, "rerun".to_string());
+        assert_eq!(
+            obs_exact.outcome,
+            Test262ObservedOutcome::Pass,
+            "genuine Error with subclass name in message must satisfy NEGATIVE:runtime:Error"
         );
     }
 }

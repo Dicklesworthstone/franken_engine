@@ -1116,8 +1116,10 @@ fn analyze_statement(
             check_await_in_expression(state, &for_in_stmt.object, &for_in_stmt.span);
             // ES2020 §13.7.5.1 + Annex B.3.6: a for-in binding may not have an
             // initializer, except Annex B sloppy-mode `for (var <ident> = expr in obj)`.
-            if let crate::ast::BindingPattern::AssignmentPattern { left, .. } = &for_in_stmt.binding
+            if let crate::ast::BindingPattern::AssignmentPattern { left, right } =
+                &for_in_stmt.binding
             {
+                check_await_in_expression(state, right, &for_in_stmt.span);
                 let annex_b_sloppy_var_ident = !state.in_strict_mode
                     && for_in_stmt.binding_kind == Some(VariableDeclarationKind::Var)
                     && matches!(left.as_ref(), crate::ast::BindingPattern::Identifier(_));
@@ -1201,6 +1203,18 @@ fn analyze_statement(
 
         Statement::ForOf(for_of_stmt) => {
             check_await_in_expression(state, &for_of_stmt.iterable, &for_of_stmt.span);
+            // ES2020 §13.7.5.1: for-of bindings may NEVER have an initializer
+            // (Annex B.3.6 applies exclusively to sloppy-mode `for-in`).
+            if let crate::ast::BindingPattern::AssignmentPattern { right, .. } =
+                &for_of_stmt.binding
+            {
+                check_await_in_expression(state, right, &for_of_stmt.span);
+                state.errors.push(StaticError::new(
+                    StaticErrorKind::ForInInitializer,
+                    "for-of loop variable declaration may not have an initializer",
+                    for_of_stmt.span,
+                ));
+            }
             // Check binding names for reserved words
             for bound_name in for_of_stmt.binding.binding_names() {
                 check_reserved(state, bound_name, &for_of_stmt.span);
@@ -6938,5 +6952,34 @@ mod tests {
                 res.errors
             );
         }
+
+        // ES2020 §13.7.5.1: `for-of` NEVER permits an initializer, even `var` in sloppy mode.
+        let for_of_tree = SyntaxTree {
+            goal: ParseGoal::Script,
+            body: vec![Statement::ForOf(crate::ast::ForOfStatement {
+                binding: BindingPattern::AssignmentPattern {
+                    left: Box::new(BindingPattern::Identifier("x".to_string())),
+                    right: Expression::NumericLiteral(1),
+                },
+                binding_kind: Some(VariableDeclarationKind::Var),
+                assignment_strictness: AssignmentStrictness::Sloppy,
+                iterable: Expression::Identifier("arr".to_string()),
+                body: Box::new(Statement::Block(BlockStatement {
+                    body: vec![],
+                    span: span.clone(),
+                })),
+                span: span.clone(),
+            })],
+            span: span.clone(),
+        };
+        let for_of_res = analyze_with_strict_mode(&for_of_tree, false);
+        assert!(
+            for_of_res
+                .errors
+                .iter()
+                .any(|e| e.kind == StaticErrorKind::ForInInitializer),
+            "sloppy `for (var x = 1 of arr)` must emit ForInInitializer, got {:?}",
+            for_of_res.errors
+        );
     }
 }

@@ -50,7 +50,7 @@ readonly CLAIM_ID="FE-CLAIM-016"
 readonly BUNDLE_SCHEMA="franken-engine.theorem-backed-compiler.proof.v1"
 readonly BUNDLE_KIND="lean-mechanised"
 readonly BUNDLE_SOURCE="frankenengine.proofs.lean4"
-readonly LEAN_PROOFS_DIR="${PROJECT_DIR}/proofs/lean4"
+readonly LEAN_PROOFS_DIR="${LEAN_PROOFS_DIR:-${PROJECT_DIR}/proofs/lean4}"
 readonly DEFAULT_BUNDLE_DIR="${PROJECT_DIR}/artifacts/rgc_theorem_backed_compiler_inputs"
 readonly ELAN_BIN_DIR="${HOME}/.elan/bin"
 readonly TIMEOUT_SECONDS="${LEAN_PROOF_TIMEOUT_SECONDS:-300}"
@@ -198,6 +198,156 @@ PY
 }
 
 #-------------------------------------------------------------------------
+# Target-closure audit (bd-performance-conformance-bridge-tu32j.1.10):
+# Every .lean module under proofs/lean4/ (other than lakefile.lean) MUST be
+# declared as a @[default_target] lean_lib in lakefile.lean, and vice versa.
+# Prints the sorted list of default target module names on success; exits 2
+# on any mismatch so unbuilt or omitted Lean files can never be inventoried.
+#-------------------------------------------------------------------------
+verify_lean_target_closure() {
+    LEAN_INPUT_DIR="$LEAN_PROOFS_DIR" python3 <<'PY'
+import os
+import re
+import sys
+
+root = os.environ["LEAN_INPUT_DIR"]
+lakefile = os.path.join(root, "lakefile.lean")
+if not os.path.isfile(lakefile):
+    print(f"[lean-runner] ERROR: missing {lakefile}", file=sys.stderr)
+    sys.exit(2)
+
+with open(lakefile, "r", encoding="utf-8") as fh:
+    content = fh.read()
+
+# Match `@[default_target]` followed by `lean_lib «Name»` or `lean_lib Name`.
+target_re = re.compile(
+    r"@\[default_target\]\s+lean_lib\s+(?:«([^»]+)»|([A-Za-z_][A-Za-z0-9_]*))",
+    re.MULTILINE,
+)
+declared = []
+for m in target_re.finditer(content):
+    declared.append(m.group(1) or m.group(2))
+
+if not declared:
+    print("[lean-runner] ERROR: no @[default_target] lean_lib targets in lakefile.lean", file=sys.stderr)
+    sys.exit(2)
+
+if len(declared) != len(set(declared)):
+    print(f"[lean-runner] ERROR: duplicate @[default_target] entries in lakefile.lean: {declared}", file=sys.stderr)
+    sys.exit(2)
+
+declared_set = set(declared)
+
+disk_modules = set()
+for entry in os.listdir(root):
+    full = os.path.join(root, entry)
+    if os.path.isfile(full) and entry.endswith(".lean") and entry != "lakefile.lean":
+        disk_modules.add(entry[:-5])
+
+unbuilt = sorted(disk_modules - declared_set)
+missing_files = sorted(declared_set - disk_modules)
+
+if unbuilt:
+    print(
+        f"[lean-runner] ERROR: Lean module(s) present on disk but NOT declared as @[default_target] in lakefile.lean: {unbuilt}",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+if missing_files:
+    print(
+        f"[lean-runner] ERROR: @[default_target] lean_lib(s) missing corresponding .lean file: {missing_files}",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+for name in sorted(declared_set):
+    print(name)
+PY
+}
+
+#-------------------------------------------------------------------------
+# Kernel-level axiom-closure check + verified theorem extraction:
+# Imports every built @[default_target] module into Lean's kernel Environment,
+# rejects any module-local custom axiom declarations, runs CollectAxioms
+# on every module-local theorem, and fails closed if any axiom outside
+# {propext, Classical.choice, Quot.sound} (e.g., sorryAx, Lean.ofReduceBool,
+# Lean.trustCompiler) appears. Emits sorted verified theorem names to stdout.
+#-------------------------------------------------------------------------
+verify_lean_axiom_closure_and_extract_theorems() {
+    local modules=("$@")
+    local lean_src
+    lean_src="import Lean"$'\n'
+    local m
+    for m in "${modules[@]}"; do
+        lean_src+="import ${m}"$'\n'
+    done
+    lean_src+='open Lean'$'\n'
+    lean_src+='def allowedAxioms : List Name := [Name.mkSimple "propext", Name.mkStr2 "Classical" "choice", Name.mkStr2 "Quot" "sound"]'$'\n'
+    lean_src+='def targetModuleNames : List Name := ['$'\n'
+    local first=1
+    for m in "${modules[@]}"; do
+        if (( first == 1 )); then
+            lean_src+="  Name.mkSimple \"${m}\""$'\n'
+            first=0
+        else
+            lean_src+="  , Name.mkSimple \"${m}\""$'\n'
+        fi
+    done
+    lean_src+=']'$'\n'
+    lean_src+='#eval show MetaM Unit from do'$'\n'
+    lean_src+='  let env ← getEnv'$'\n'
+    lean_src+='  let mut targetIdxs : Array ModuleIdx := #[]'$'\n'
+    lean_src+='  for modName in targetModuleNames do'$'\n'
+    lean_src+='    match env.getModuleIdx? modName with'$'\n'
+    lean_src+='    | some idx => targetIdxs := targetIdxs.push idx'$'\n'
+    lean_src+='    | none => throwError s!"target module {modName} not loaded in kernel environment"'$'\n'
+    lean_src+='  let isTargetMod (idx : ModuleIdx) : Bool := targetIdxs.contains idx'$'\n'
+    lean_src+='  let mut customAxioms : Array String := #[]'$'\n'
+    lean_src+='  let mut forbiddenUses : Array String := #[]'$'\n'
+    lean_src+='  let mut verifiedTheorems : Array String := #[]'$'\n'
+    lean_src+='  for (name, cinfo) in env.constants.map₁.toList do'$'\n'
+    lean_src+='    if name.isInternal then'$'\n'
+    lean_src+='      continue'$'\n'
+    lean_src+='    let some modIdx := env.getModuleIdxFor? name'$'\n'
+    lean_src+='      | continue'$'\n'
+    lean_src+='    if !isTargetMod modIdx then'$'\n'
+    lean_src+='      continue'$'\n'
+    lean_src+='    match cinfo with'$'\n'
+    lean_src+='    | .axiomInfo _ =>'$'\n'
+    lean_src+='      customAxioms := customAxioms.push s!"{name}"'$'\n'
+    lean_src+='    | .defnInfo _ =>'$'\n'
+    lean_src+='      let axioms ← Lean.collectAxioms name'$'\n'
+    lean_src+='      let bad := axioms.toList.filter (fun ax => !allowedAxioms.contains ax)'$'\n'
+    lean_src+='      if !bad.isEmpty then'$'\n'
+    lean_src+='        let badStr := ", ".intercalate (bad.map (fun ax => s!"{ax}"))'$'\n'
+    lean_src+='        forbiddenUses := forbiddenUses.push s!"{name}: [{badStr}]"'$'\n'
+    lean_src+='    | .thmInfo _ =>'$'\n'
+    lean_src+='      let axioms ← Lean.collectAxioms name'$'\n'
+    lean_src+='      let bad := axioms.toList.filter (fun ax => !allowedAxioms.contains ax)'$'\n'
+    lean_src+='      if !bad.isEmpty then'$'\n'
+    lean_src+='        let badStr := ", ".intercalate (bad.map (fun ax => s!"{ax}"))'$'\n'
+    lean_src+='        forbiddenUses := forbiddenUses.push s!"{name}: [{badStr}]"'$'\n'
+    lean_src+='      else'$'\n'
+    lean_src+='        verifiedTheorems := verifiedTheorems.push s!"{name}"'$'\n'
+    lean_src+='    | _ => pure ()'$'\n'
+    lean_src+='  if !customAxioms.isEmpty then'$'\n'
+    lean_src+='    throwError s!"custom axiom declaration(s) forbidden: {", ".intercalate customAxioms.toList}"'$'\n'
+    lean_src+='  if !forbiddenUses.isEmpty then'$'\n'
+    lean_src+='    throwError s!"theorem(s) depend on forbidden axiom(s) (sorryAx/ofReduceBool/custom): {"; ".intercalate forbiddenUses.toList}"'$'\n'
+    lean_src+='  for thm in verifiedTheorems do'$'\n'
+    lean_src+='    IO.println s!"VERIFIED_THM:{thm}"'$'\n'
+
+    local raw_out rc=0
+    raw_out="$(cd "$LEAN_PROOFS_DIR" && printf '%s' "$lean_src" | lake env lean --stdin 2>&1)" || rc=$?
+    if (( rc != 0 )); then
+        printf '%s\n' "$raw_out" >&2
+        return 2
+    fi
+    printf '%s\n' "$raw_out" | grep '^VERIFIED_THM:' | sed 's/^VERIFIED_THM://' | sort -u
+}
+
+#-------------------------------------------------------------------------
 # selftest — emits a fixture bundle to a tempdir and round-trips it through
 # the gate's canonical_body_hash recompute. No lake required.
 #-------------------------------------------------------------------------
@@ -206,6 +356,7 @@ if [[ "$MODE" == "selftest" ]]; then
     [[ -d "$LEAN_PROOFS_DIR" ]] || refuse "proofs/lean4/ missing"
     [[ -f "$LEAN_PROOFS_DIR/lean-toolchain" ]] || refuse "proofs/lean4/lean-toolchain missing"
     command -v python3 >/dev/null 2>&1 || refuse "python3 required for canonical-body hashing"
+    verify_lean_target_closure >/dev/null || refuse "target-closure check failed in selftest"
 
     tmp_dir="$(mktemp -d -t lean-runner-selftest.XXXXXXXX)"
     trap 'rm -rf "$tmp_dir"' EXIT
@@ -314,6 +465,13 @@ if (( TIMEOUT_SECONDS > 0 )) && command -v timeout >/dev/null 2>&1; then
     command_desc="cd ${LEAN_PROOFS_DIR} && timeout ${TIMEOUT_SECONDS}s lake build"
 fi
 
+log "verifying lakefile @[default_target] closure against ${LEAN_PROOFS_DIR}/*.lean"
+mapfile -t default_target_modules < <(verify_lean_target_closure)
+if (( ${#default_target_modules[@]} == 0 )); then
+    refuse "no verified @[default_target] Lean modules found"
+fi
+log "target-closure OK: ${#default_target_modules[@]} @[default_target] module(s): ${default_target_modules[*]}"
+
 log "running lake build in ${LEAN_PROOFS_DIR} (${timeout_policy})"
 build_log="$(mktemp -t lake-build.XXXXXXXX.log)"
 trap 'rm -f "$build_log"' EXIT
@@ -334,7 +492,26 @@ if (( build_status != 0 )); then
     exit "$build_status"
 fi
 
-log "lake build succeeded; verifying Lean #eval finite truth vectors and extracting top-level theorem names"
+log "lake build succeeded; running independent leanchecker over all ${#default_target_modules[@]} module(s)"
+for mod in "${default_target_modules[@]}"; do
+    if (( TIMEOUT_SECONDS > 0 )) && command -v timeout >/dev/null 2>&1; then
+        (cd "$LEAN_PROOFS_DIR" && timeout "${TIMEOUT_SECONDS}s" lake env leanchecker "$mod") \
+            || refuse "leanchecker failed for module ${mod}"
+    else
+        (cd "$LEAN_PROOFS_DIR" && lake env leanchecker "$mod") \
+            || refuse "leanchecker failed for module ${mod}"
+    fi
+done
+log "leanchecker verified all ${#default_target_modules[@]} module(s)"
+
+log "running kernel axiom-closure check (zero sorryAx / custom axioms / native_decide)"
+mapfile -t theorem_ids < <(verify_lean_axiom_closure_and_extract_theorems "${default_target_modules[@]}")
+if (( ${#theorem_ids[@]} == 0 )); then
+    refuse "kernel axiom-closure check produced 0 verified theorems — refusing to emit empty bundle"
+fi
+log "kernel axiom-closure OK: ${#theorem_ids[@]} verified theorem(s) using only standard axioms"
+
+log "verifying Lean #eval finite truth vectors"
 
 readonly TRUTH_FIXTURE_PATH="${PROJECT_DIR}/crates/franken-engine/tests/fixtures/lean_finite_truth_vectors_v1.json"
 eval_vectors_tmp="$(mktemp -t lean-truth-vectors.XXXXXXXX.json)"
@@ -352,22 +529,7 @@ if [[ -f "$TRUTH_FIXTURE_PATH" ]]; then
     log "verified byte-for-byte parity with ${TRUTH_FIXTURE_PATH}"
 fi
 
-# Pull `theorem <name>` declarations from each .lean module in proofs/lean4/.
-# A `theorem` line that survived `lake build` was successfully checked; the
-# extracted names are the per-module proof identifiers we surface in
-# `theorem_ids`.
-mapfile -t theorem_ids < <(
-    grep -hE '^\s*theorem\s+[A-Za-z_][A-Za-z0-9_.]+' "$LEAN_PROOFS_DIR"/*.lean 2>/dev/null \
-        | awk '{print $2}' \
-        | sed 's/[^A-Za-z0-9_.].*$//' \
-        | sort -u
-)
-
-if (( ${#theorem_ids[@]} == 0 )); then
-    refuse "no \`theorem\` declarations found in proofs/lean4/*.lean — refusing to emit empty bundle"
-fi
-
-log "found ${#theorem_ids[@]} top-level theorem(s)"
+log "found ${#theorem_ids[@]} kernel-verified theorem(s)"
 
 PROOF_PRODUCER_TOOL="lean4" \
 PROOF_PRODUCER_VERSION="$producer_version" \

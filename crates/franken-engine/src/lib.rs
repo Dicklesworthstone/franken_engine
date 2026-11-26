@@ -190,9 +190,8 @@ pub mod compounding_red_team_campaign;
 pub mod compression_residual_gate;
 #[cfg(feature = "governance-surfaces")]
 pub mod compromise_rate_disruptive_floor_metric_gate;
-#[cfg(feature = "governance-surfaces")]
 pub mod conformal_calibration;
-#[cfg(feature = "governance-surfaces")]
+pub mod conformal_calibration_operator;
 pub mod conformal_split_independence;
 #[cfg(feature = "governance-surfaces")]
 pub mod conformance_catalog;

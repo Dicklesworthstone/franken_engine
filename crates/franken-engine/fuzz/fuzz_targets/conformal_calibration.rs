@@ -1,12 +1,19 @@
 #![no_main]
 
 use arbitrary::{Arbitrary, Unstructured};
-use frankenengine_engine::runtime_decision_theory::{ConformalCalibrator, ConformalConfig};
+use frankenengine_engine::conformal_calibration_operator::{
+    TrackGgInvariantInput, verify_track_gg_invariants,
+};
+use frankenengine_engine::runtime_decision_theory::{
+    CalibrationStatus, ConformalCalibrator, ConformalConfig,
+};
 use frankenengine_engine::security_epoch::SecurityEpoch;
 use libfuzzer_sys::fuzz_target;
 
 const MAX_INPUT_BYTES: usize = 32 * 1024;
 const MAX_EVENTS: usize = 512;
+const MAX_SCORES: usize = 256;
+const MAX_DIGESTS: usize = 64;
 const MILLION: i64 = 1_000_000;
 const MAX_E_VALUE_MILLIONTHS: i64 = 1_000_000_000_000;
 
@@ -18,10 +25,23 @@ struct FuzzConfig {
 }
 
 #[derive(Debug)]
+struct FuzzTrackGg {
+    calibration_scores: Vec<i64>,
+    probe_scores: Vec<i64>,
+    calibration_epoch: u64,
+    decision_epoch: u64,
+    max_staleness_epochs: u64,
+    min_calibration_size: u64,
+    cal_digest_seeds: Vec<u8>,
+    test_digest_seeds: Vec<u8>,
+}
+
+#[derive(Debug)]
 struct FuzzCase {
     config: FuzzConfig,
     events: Vec<bool>,
     reset_points: Vec<u16>,
+    track_gg: FuzzTrackGg,
 }
 
 impl<'a> Arbitrary<'a> for FuzzConfig {
@@ -34,12 +54,28 @@ impl<'a> Arbitrary<'a> for FuzzConfig {
     }
 }
 
+impl<'a> Arbitrary<'a> for FuzzTrackGg {
+    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        Ok(Self {
+            calibration_scores: Vec::<i64>::arbitrary(u)?,
+            probe_scores: Vec::<i64>::arbitrary(u)?,
+            calibration_epoch: u64::arbitrary(u)?,
+            decision_epoch: u64::arbitrary(u)?,
+            max_staleness_epochs: u64::arbitrary(u)?,
+            min_calibration_size: u64::arbitrary(u)?,
+            cal_digest_seeds: Vec::<u8>::arbitrary(u)?,
+            test_digest_seeds: Vec::<u8>::arbitrary(u)?,
+        })
+    }
+}
+
 impl<'a> Arbitrary<'a> for FuzzCase {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
         Ok(Self {
             config: FuzzConfig::arbitrary(u)?,
             events: Vec::<bool>::arbitrary(u)?,
             reset_points: Vec::<u16>::arbitrary(u)?,
+            track_gg: FuzzTrackGg::arbitrary(u)?,
         })
     }
 }
@@ -71,6 +107,11 @@ fn normalize_case(mut case: FuzzCase) -> FuzzCase {
     case.reset_points.truncate(MAX_EVENTS);
     case.reset_points.sort_unstable();
     case.reset_points.dedup();
+    case.track_gg.calibration_scores.truncate(MAX_SCORES);
+    case.track_gg.probe_scores.truncate(MAX_SCORES);
+    case.track_gg.min_calibration_size = case.track_gg.min_calibration_size.min(MAX_SCORES as u64);
+    case.track_gg.cal_digest_seeds.truncate(MAX_DIGESTS);
+    case.track_gg.test_digest_seeds.truncate(MAX_DIGESTS);
     case
 }
 
@@ -80,6 +121,7 @@ fn normalize_alpha(raw: i64) -> i64 {
 }
 
 fn exercise_case(case: FuzzCase) {
+    // 1. Sequential anytime-valid conformal calibrator (runtime_decision_theory / CEI-E.1).
     let config = ConformalConfig {
         alpha_millionths: case.config.alpha_millionths,
         min_calibration_observations: case.config.min_calibration_observations,
@@ -122,6 +164,21 @@ fn exercise_case(case: FuzzCase) {
         assert_eq!(decoded.violation_flagged(), calibrator.violation_flagged());
         assert_eq!(decoded.ledger(), calibrator.ledger());
     }
+
+    // 2. Track GG split-conformal substrate (GG.1/GG.2), split-independence
+    //    refusal gate (GG.4), and drift operator surface (GG.5).
+    verify_track_gg_invariants(&TrackGgInvariantInput {
+        alpha_millionths: case.config.alpha_millionths as u32,
+        calibration_scores: &case.track_gg.calibration_scores,
+        probe_scores: &case.track_gg.probe_scores,
+        calibration_epoch: case.track_gg.calibration_epoch,
+        decision_epoch: case.track_gg.decision_epoch,
+        max_staleness_epochs: case.track_gg.max_staleness_epochs,
+        min_calibration_size: case.track_gg.min_calibration_size,
+        cal_digest_seeds: &case.track_gg.cal_digest_seeds,
+        test_digest_seeds: &case.track_gg.test_digest_seeds,
+        sequential_events: &case.events,
+    });
 }
 
 fn assert_calibrator_invariants(
@@ -146,11 +203,23 @@ fn assert_calibrator_invariants(
 
     let target_coverage = MILLION - config.alpha_millionths;
     if expected_total < config.min_calibration_observations {
-        assert!(calibrator.is_calibrated());
-    } else {
+        // CEI-E.1 (bd-sde5e.5.1): fail closed when coverage cannot yet be measured.
+        assert!(!calibrator.is_calibrated());
         assert_eq!(
-            calibrator.is_calibrated(),
-            calibrator.coverage_millionths() >= target_coverage
+            calibrator.calibration_status(),
+            CalibrationStatus::InsufficientData
+        );
+    } else if calibrator.coverage_millionths() >= target_coverage {
+        assert!(calibrator.is_calibrated());
+        assert_eq!(
+            calibrator.calibration_status(),
+            CalibrationStatus::Calibrated
+        );
+    } else {
+        assert!(!calibrator.is_calibrated());
+        assert_eq!(
+            calibrator.calibration_status(),
+            CalibrationStatus::OutOfTolerance
         );
     }
 

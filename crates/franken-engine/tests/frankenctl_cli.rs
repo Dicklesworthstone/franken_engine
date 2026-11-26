@@ -5779,3 +5779,194 @@ export default function Card(props: Props) {
         );
     }
 }
+
+mod conformal_drift_cli_tests {
+    use super::*;
+    use frankenengine_engine::conformal_calibration_operator::{
+        ConformalDriftSnapshot, ConformalDriftThresholds, SequentialObservation,
+        WARN_COVERAGE_BELOW_TARGET, WARN_SPLIT_LEAKAGE, WARN_STALE_CALIBRATION,
+        WARN_VILLE_E_VALUE_CROSSED, WARN_WARMUP_OR_SATURATED,
+    };
+    use serde_json::Value;
+
+    fn digest(seed: u8) -> ContentHash {
+        ContentHash::from_bytes([seed; 32])
+    }
+
+    fn base_snapshot() -> ConformalDriftSnapshot {
+        ConformalDriftSnapshot {
+            trace_id: "trace-cli-gg5".to_string(),
+            decision_id: "dec-cli-gg5".to_string(),
+            alpha_millionths: 50_000,
+            calibration_epoch: 10,
+            decision_epoch: 12,
+            max_staleness_epochs: 10,
+            min_calibration_size: 20,
+            calibration_scores_millionths: (1..=25).map(|i| i * 10_000).collect(),
+            calibration_digests: (1..=25).map(digest).collect(),
+            test_digests: vec![digest(220)],
+            sequential_observations: (0..25)
+                .map(|i| SequentialObservation {
+                    epoch: 10 + (i % 3),
+                    covered: true,
+                })
+                .collect(),
+            thresholds: ConformalDriftThresholds::default(),
+        }
+    }
+
+    fn write_snapshot(dir: &Path, name: &str, snapshot: &ConformalDriftSnapshot) -> PathBuf {
+        let path = dir.join(name);
+        let bytes = serde_json::to_vec_pretty(snapshot).expect("serialize conformal snapshot");
+        fs::write(&path, bytes).expect("write conformal snapshot");
+        path
+    }
+
+    #[test]
+    fn frankenctl_runtime_conformal_drift_certified_exits_zero_and_writes_report() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let input = write_snapshot(dir.path(), "certified.json", &base_snapshot());
+        let output_report = dir.path().join("out/drift_report.json");
+
+        let output = Command::new(env!("CARGO_BIN_EXE_frankenctl"))
+            .args(["runtime", "conformal-drift", "--input"])
+            .arg(&input)
+            .arg("--output")
+            .arg(&output_report)
+            .output()
+            .expect("execute frankenctl runtime conformal-drift");
+
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "certified snapshot must exit 0, stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout_json: Value =
+            serde_json::from_slice(&output.stdout).expect("parse conformal-drift stdout json");
+        assert_eq!(stdout_json["action"].as_str(), Some("continue_certified"));
+        assert_eq!(stdout_json["safe_mode_required"].as_bool(), Some(false));
+        assert!(stdout_json["certified_bound"].is_object());
+        assert!(output_report.exists(), "output report file must be written");
+        let written_json: Value = serde_json::from_slice(
+            &fs::read(&output_report).expect("read written conformal-drift report"),
+        )
+        .expect("parse written report");
+        assert_eq!(written_json["report_hash"], stdout_json["report_hash"]);
+    }
+
+    #[test]
+    fn frankenctl_runtime_conformal_drift_stale_exits_two_and_renders_summary() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut snap = base_snapshot();
+        snap.decision_epoch = 30; // lag=20 > max_staleness=10
+        let input = write_snapshot(dir.path(), "stale.json", &snap);
+
+        let output = Command::new(env!("CARGO_BIN_EXE_frankenctl"))
+            .args(["runtime", "conformal-drift", "--input"])
+            .arg(&input)
+            .arg("--summary")
+            .output()
+            .expect("execute stale conformal-drift summary");
+
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "stale calibration must fail closed with exit 2"
+        );
+        let summary = String::from_utf8_lossy(&output.stdout);
+        assert!(summary.contains("RETRAIN_CALIBRATION"), "got: {summary}");
+        assert!(summary.contains(WARN_STALE_CALIBRATION), "got: {summary}");
+        assert!(summary.contains("retrain: required=true"), "got: {summary}");
+    }
+
+    #[test]
+    fn frankenctl_runtime_conformal_drift_ville_and_coverage_drop_exits_two() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut snap = base_snapshot();
+        snap.sequential_observations[23].covered = false;
+        snap.sequential_observations[24].covered = false;
+        let input = write_snapshot(dir.path(), "ville_drift.json", &snap);
+
+        let output = Command::new(env!("CARGO_BIN_EXE_frankenctl"))
+            .args(["runtime", "conformal-drift", "--input"])
+            .arg(&input)
+            .output()
+            .expect("execute ville drift check");
+
+        assert_eq!(output.status.code(), Some(2));
+        let json: Value = serde_json::from_slice(&output.stdout).expect("parse json");
+        assert_eq!(json["action"].as_str(), Some("retrain_calibration"));
+        assert_eq!(json["retrain_decision"]["required"].as_bool(), Some(true));
+        let codes: Vec<&str> = json["warnings"]
+            .as_array()
+            .expect("warnings array")
+            .iter()
+            .filter_map(|w| w["code"].as_str())
+            .collect();
+        assert!(codes.contains(&WARN_VILLE_E_VALUE_CROSSED));
+        assert!(codes.contains(&WARN_COVERAGE_BELOW_TARGET));
+    }
+
+    #[test]
+    fn frankenctl_runtime_conformal_drift_warmup_holds_without_purge() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut snap = base_snapshot();
+        snap.calibration_scores_millionths.truncate(12);
+        snap.calibration_digests.truncate(12);
+        snap.sequential_observations.truncate(12);
+        let input = write_snapshot(dir.path(), "warmup.json", &snap);
+
+        let output = Command::new(env!("CARGO_BIN_EXE_frankenctl"))
+            .args(["runtime", "conformal-drift", "--input"])
+            .arg(&input)
+            .output()
+            .expect("execute warmup check");
+
+        assert_eq!(output.status.code(), Some(2));
+        let json: Value = serde_json::from_slice(&output.stdout).expect("parse json");
+        assert_eq!(json["action"].as_str(), Some("hold_warmup_safe_mode"));
+        assert_eq!(json["retrain_decision"]["required"].as_bool(), Some(false));
+        assert_eq!(
+            json["retrain_decision"]["must_purge_existing_calibration"].as_bool(),
+            Some(false)
+        );
+        let codes: Vec<&str> = json["warnings"]
+            .as_array()
+            .expect("warnings array")
+            .iter()
+            .filter_map(|w| w["code"].as_str())
+            .collect();
+        assert!(codes.contains(&WARN_WARMUP_OR_SATURATED));
+    }
+
+    #[test]
+    fn frankenctl_runtime_conformal_drift_split_leakage_quarantines_fail_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut snap = base_snapshot();
+        snap.test_digests = vec![digest(3)]; // leaks calibration digest(3)
+        let input = write_snapshot(dir.path(), "leak.json", &snap);
+
+        let output = Command::new(env!("CARGO_BIN_EXE_frankenctl"))
+            .args(["runtime", "conformal-drift", "--input"])
+            .arg(&input)
+            .output()
+            .expect("execute leakage check");
+
+        assert_eq!(output.status.code(), Some(2));
+        let json: Value = serde_json::from_slice(&output.stdout).expect("parse json");
+        assert_eq!(json["action"].as_str(), Some("quarantine_split_leakage"));
+        assert_eq!(
+            json["retrain_decision"]["must_purge_existing_calibration"].as_bool(),
+            Some(true)
+        );
+        assert!(json["certified_bound"].is_null());
+        let codes: Vec<&str> = json["warnings"]
+            .as_array()
+            .expect("warnings array")
+            .iter()
+            .filter_map(|w| w["code"].as_str())
+            .collect();
+        assert!(codes.contains(&WARN_SPLIT_LEAKAGE));
+    }
+}

@@ -45,6 +45,9 @@ use frankenengine_engine::capability_witness::{
     PromotionTheoremInput, PromotionTheoremReport, ProofKind, ProofObligation, WitnessBuilder,
     WitnessSchemaVersion, WitnessValidator,
 };
+use frankenengine_engine::conformal_calibration_operator::{
+    ConformalDriftSnapshot, assess_conformal_drift,
+};
 use frankenengine_engine::data_contract::{
     DEFAULT_DATA_CONTRACT_PURPOSE, DataContract, DataContractIfcIngress, DataContractRunBinding,
     E8_REFUSAL_LEDGER_SCHEMA_VERSION, E8RefusalLedgerReceipt,
@@ -1033,6 +1036,11 @@ enum RuntimeMode {
     Diagnostics {
         input: PathBuf,
         out_dir: Option<PathBuf>,
+        summary: bool,
+    },
+    ConformalDrift {
+        input: PathBuf,
+        output: Option<PathBuf>,
         summary: bool,
     },
 }
@@ -5123,6 +5131,44 @@ fn parse_runtime_command(args: &[String]) -> Result<CommandSpec, String> {
                 mode: RuntimeMode::Diagnostics {
                     input,
                     out_dir,
+                    summary,
+                },
+            }))
+        }
+        "conformal-drift" => {
+            if args.len() == 1 {
+                return Err("runtime conformal-drift requires --input <file>".to_string());
+            }
+            if has_help_flag(&args[1..]) {
+                return Ok(CommandSpec::HelpTopic(HelpTopic::Runtime));
+            }
+
+            let mut input: Option<PathBuf> = None;
+            let mut output: Option<PathBuf> = None;
+            let mut summary = false;
+
+            let mut index = 1; // Skip "conformal-drift"
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--input" => {
+                        input = Some(PathBuf::from(next_arg(args, &mut index, "--input")?))
+                    }
+                    "--output" | "--out" => {
+                        output = Some(PathBuf::from(next_arg(args, &mut index, "--output")?))
+                    }
+                    "--summary" => summary = true,
+                    flag => return Err(format!("unknown conformal-drift flag `{flag}`")),
+                }
+                index += 1;
+            }
+
+            let input = input
+                .ok_or_else(|| "runtime conformal-drift requires --input <file>".to_string())?;
+
+            Ok(CommandSpec::Runtime(RuntimeArgs {
+                mode: RuntimeMode::ConformalDrift {
+                    input,
+                    output,
                     summary,
                 },
             }))
@@ -17243,6 +17289,37 @@ fn execute_runtime(args: RuntimeArgs) -> Result<i32, String> {
             // Return 0 for success, 1 if there are blockers
             Ok(if preflight.blockers.is_empty() { 0 } else { 1 })
         }
+        RuntimeMode::ConformalDrift {
+            input,
+            output,
+            summary,
+        } => {
+            let snapshot = load_json_file::<ConformalDriftSnapshot>(&input)?;
+            let assessment = assess_conformal_drift(&snapshot)
+                .map_err(|error| format!("conformal drift assessment failed: {error}"))?;
+
+            if let Some(output_path) = output {
+                if let Some(parent) = output_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent).map_err(|error| {
+                        format!(
+                            "failed to create output directory `{}`: {error}",
+                            parent.display()
+                        )
+                    })?;
+                }
+                write_json_file(&output_path, &assessment)?;
+            }
+
+            if summary {
+                println!("{}", assessment.render_summary());
+            } else {
+                print_json(&assessment)?;
+            }
+
+            Ok(assessment.action.exit_code())
+        }
     }
 }
 
@@ -19087,9 +19164,10 @@ fn runtime_usage() -> String {
     [
         "runtime usage:",
         "  frankenctl runtime diagnostics --input <file> [--out-dir <dir>] [--summary]",
+        "  frankenctl runtime conformal-drift --input <file> [--output <file>] [--summary]",
         "",
         "behavior:",
-        "  runtime diagnostic and analysis tools.",
+        "  runtime diagnostic and Track GG conformal calibration drift analysis tools.",
     ]
     .join("\n")
 }

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Integration tests for convergence SLO measurement and artifact publication.
 //!
 //! These tests verify the end-to-end convergence measurement workflow including
@@ -508,4 +510,204 @@ fn test_end_to_end_workflow() {
     let slo_summary_content = std::fs::read_to_string(slo_summary_file).unwrap();
     let summary: serde_json::Value = serde_json::from_str(&slo_summary_content).unwrap();
     assert_eq!(summary["slo_compliance_percentage"], 50.0);
+}
+
+#[test]
+fn oo3_proof_derived_slo_matches_lean4_oo2_bounds_and_implies_b2_slos() {
+    use frankenengine_engine::convergence_slo::{
+        ConvergenceError, OO2_CONVERGENCE_THEOREM, OO2_PROOF_MODULE, Oo2TopologyParameters,
+        oo2_guaranteed_rounds, oo2_max_byzantine_faults,
+    };
+
+    // Exact parity with Lean 4 concrete_bounds_n10 / n100 / n1000
+    assert_eq!(oo2_max_byzantine_faults(10), 3);
+    assert_eq!(oo2_max_byzantine_faults(100), 33);
+    assert_eq!(oo2_max_byzantine_faults(1000), 333);
+    assert_eq!(oo2_guaranteed_rounds(1), 2);
+    assert_eq!(oo2_guaranteed_rounds(7), 8);
+    assert_eq!(oo2_guaranteed_rounds(10), 11);
+    assert_eq!(oo2_guaranteed_rounds(18), 19);
+
+    // B.2 normal SLO (docs/fleet_convergence_slo_v1.json): N=100, 5.0s (5000ms)
+    let normal_n100 = Oo2TopologyParameters {
+        profile_name: "normal-hypercube-n100".to_string(),
+        fleet_size: 100,
+        byzantine_faults: 33,
+        honest_subgraph_diameter: 7,
+        per_round_message_delay_ms: 250,
+        processing_variance_ms: 100,
+        clock_skew_ms: 200,
+        partition_recovery_budget_ms: 0,
+    };
+    let normal_slo = normal_n100
+        .derive_slo()
+        .expect("valid OO.2 normal topology");
+    assert_eq!(normal_slo.proof_module, OO2_PROOF_MODULE);
+    assert_eq!(normal_slo.theorem_id, OO2_CONVERGENCE_THEOREM);
+    assert_eq!(normal_slo.min_honest_nodes, 67);
+    assert_eq!(normal_slo.guaranteed_rounds, 8);
+    assert_eq!(normal_slo.derived_max_convergence_ms, 3_000);
+    assert!(normal_slo.implies_operational_slo(5_000));
+
+    // B.2 degraded SLO: N=100, 15.0s (15000ms)
+    let degraded_n100 = Oo2TopologyParameters {
+        profile_name: "degraded-mesh-n100".to_string(),
+        fleet_size: 100,
+        byzantine_faults: 33,
+        honest_subgraph_diameter: 18,
+        per_round_message_delay_ms: 500,
+        processing_variance_ms: 150,
+        clock_skew_ms: 500,
+        partition_recovery_budget_ms: 0,
+    };
+    let degraded_slo = degraded_n100
+        .derive_slo()
+        .expect("valid OO.2 degraded topology");
+    assert_eq!(degraded_slo.guaranteed_rounds, 19);
+    assert_eq!(degraded_slo.derived_max_convergence_ms, 12_850);
+    assert!(degraded_slo.implies_operational_slo(15_000));
+
+    // B.2 healing SLO: N=100, 30.0s (30000ms)
+    let healing_n100 = Oo2TopologyParameters {
+        profile_name: "healing-mesh-n100".to_string(),
+        fleet_size: 100,
+        byzantine_faults: 33,
+        honest_subgraph_diameter: 18,
+        per_round_message_delay_ms: 500,
+        processing_variance_ms: 150,
+        clock_skew_ms: 500,
+        partition_recovery_budget_ms: 10_000,
+    };
+    let healing_slo = healing_n100
+        .derive_slo()
+        .expect("valid OO.2 healing topology");
+    assert_eq!(healing_slo.derived_max_convergence_ms, 22_850);
+    assert!(healing_slo.implies_operational_slo(30_000));
+
+    // Fail-closed rejections: 3 * f >= N, D >= N - f, N = 0, zero round delay
+    let byz_violation = Oo2TopologyParameters {
+        byzantine_faults: 34,
+        ..normal_n100.clone()
+    };
+    assert!(matches!(
+        byz_violation.derive_slo(),
+        Err(ConvergenceError::InvalidOo2Topology { .. })
+    ));
+    let impossible_diameter = Oo2TopologyParameters {
+        honest_subgraph_diameter: 67, // H = 100 - 33 = 67 => max connected diameter is 66
+        ..normal_n100.clone()
+    };
+    assert!(matches!(
+        impossible_diameter.derive_slo(),
+        Err(ConvergenceError::InvalidOo2Topology { .. })
+    ));
+    let zero_fleet = Oo2TopologyParameters {
+        fleet_size: 0,
+        byzantine_faults: 0,
+        ..normal_n100.clone()
+    };
+    assert!(matches!(
+        zero_fleet.derive_slo(),
+        Err(ConvergenceError::InvalidOo2Topology { .. })
+    ));
+    let zero_delay = Oo2TopologyParameters {
+        per_round_message_delay_ms: 0,
+        ..normal_n100.clone()
+    };
+    assert!(matches!(
+        zero_delay.derive_slo(),
+        Err(ConvergenceError::InvalidOo2Topology { .. })
+    ));
+
+    // Distinct (delay, variance) with identical sum must yield distinct derivation_hash
+    let alt_split = Oo2TopologyParameters {
+        per_round_message_delay_ms: 200,
+        processing_variance_ms: 150,
+        ..normal_n100
+    };
+    let alt_slo = alt_split.derive_slo().expect("valid split");
+    assert_eq!(
+        alt_slo.derived_max_convergence_ms,
+        normal_slo.derived_max_convergence_ms
+    );
+    assert_ne!(alt_slo.derivation_hash, normal_slo.derivation_hash);
+}
+
+#[test]
+fn oo3_empirical_validation_accepts_within_bound_and_flags_exceedance() {
+    use frankenengine_engine::convergence_slo::{
+        ConvergenceMeasurement, OO3_VALIDATION_SCHEMA_VERSION, Oo2TopologyParameters,
+    };
+
+    let params = Oo2TopologyParameters {
+        profile_name: "normal-clique-n10".to_string(),
+        fleet_size: 10,
+        byzantine_faults: 3,
+        honest_subgraph_diameter: 1,
+        per_round_message_delay_ms: 80,
+        processing_variance_ms: 20,
+        clock_skew_ms: 50,
+        partition_recovery_budget_ms: 0,
+    };
+    let temp_dir = TempDir::new().unwrap();
+    let (mut config, derived) =
+        ConvergenceSloConfig::from_oo2_proof(&params, temp_dir.path().to_path_buf())
+            .expect("from_oo2_proof succeeds");
+    // (1 + 1) * (80 + 20) + 50 = 250ms
+    assert_eq!(derived.derived_max_convergence_ms, 250);
+    assert_eq!(config.max_convergence_time_ms, 250);
+    config.statistical_analysis.min_sample_size = 5;
+
+    let mut meter = ConvergenceMeter::new(config.clone());
+    for dur_ms in [120u64, 130, 140, 150, 160] {
+        let mut m = ConvergenceMeasurement::new(&test_decision(), 10);
+        m.convergence_time = Some(Instant::now());
+        m.convergence_duration_ms = Some(dur_ms);
+        m.evaluate_slo(config.max_convergence_time_ms);
+        meter.completed_measurements.push(m);
+    }
+
+    let ok_val = meter
+        .validate_against_oo2_bound(&derived)
+        .expect("empirical validation succeeds");
+    assert_eq!(ok_val.schema_version, OO3_VALIDATION_SCHEMA_VERSION);
+    assert!(ok_val.within_proof_bound);
+    assert_eq!(ok_val.total_measurements, 5);
+    assert_eq!(ok_val.sample_count, 5);
+    assert_eq!(ok_val.unconverged_count, 0);
+    assert_eq!(ok_val.observed_max_ms, 160);
+    assert!(ok_val.mean_ci95_upper_ms >= 140 && ok_val.mean_ci95_upper_ms <= 250);
+    assert_eq!(ok_val.safety_margin_ms, 90);
+    assert_eq!(ok_val.slo_violations, 0);
+    assert_eq!(ok_val.proof_bound_violations, 0);
+    let json = serde_json::to_string(&ok_val).expect("JSONL serialize");
+    assert!(json.contains("oo2_convergence_in_D_plus_one_rounds"));
+
+    // Inject an unconverged measurement: must fail closed even though all converged samples <= 250ms
+    let mut meter_unconverged = ConvergenceMeter::new(config.clone());
+    meter_unconverged.completed_measurements = meter.completed_measurements.clone();
+    let timed_out = ConvergenceMeasurement::new(&test_decision(), 10);
+    meter_unconverged.completed_measurements.push(timed_out);
+    let unconverged_val = meter_unconverged
+        .validate_against_oo2_bound(&derived)
+        .expect("empirical validation records unconverged measurement");
+    assert!(!unconverged_val.within_proof_bound);
+    assert_eq!(unconverged_val.unconverged_count, 1);
+    assert_eq!(unconverged_val.proof_bound_violations, 1);
+
+    // Inject an out-of-envelope observation (310ms > 250ms) and verify fail-closed flag
+    let mut outlier = ConvergenceMeasurement::new(&test_decision(), 10);
+    outlier.convergence_time = Some(Instant::now());
+    outlier.convergence_duration_ms = Some(310);
+    outlier.evaluate_slo(config.max_convergence_time_ms);
+    meter.completed_measurements.push(outlier);
+
+    let bad_val = meter
+        .validate_against_oo2_bound(&derived)
+        .expect("empirical validation records exceedance");
+    assert!(!bad_val.within_proof_bound);
+    assert_eq!(bad_val.observed_max_ms, 310);
+    assert_eq!(bad_val.safety_margin_ms, -60);
+    assert_eq!(bad_val.slo_violations, 1);
+    assert_eq!(bad_val.proof_bound_violations, 1);
 }

@@ -554,6 +554,401 @@ pub enum ConvergenceError {
     },
     #[error("Failed to load partition profiles: {reason}")]
     PartitionProfileLoadError { reason: String },
+    #[error("Invalid OO.2 topology parameters for proof-derived SLO: {reason}")]
+    InvalidOo2Topology { reason: String },
+}
+
+// ---------------------------------------------------------------------------
+// OO.3: Proof-Derived Convergence SLO (Consequence of Lean 4 OO.2 Theorem)
+// ---------------------------------------------------------------------------
+
+/// Lean 4 module containing the mechanized OO.2 O(D)-round convergence proof.
+pub const OO2_PROOF_MODULE: &str = "proofs/lean4/FleetConvergenceTheorem.lean";
+
+/// Fully qualified Lean 4 theorem establishing convergence in `D + 1` rounds.
+pub const OO2_CONVERGENCE_THEOREM: &str =
+    "FrankenEngine.FleetConvergence.oo2_convergence_in_D_plus_one_rounds";
+
+/// Schema version for structured OO.3 proof-derived SLO validation records.
+pub const OO3_VALIDATION_SCHEMA_VERSION: &str = "franken-engine.oo3-convergence-slo-validation.v1";
+
+/// Maximum Byzantine fault count satisfying OO.2's `3 * f < N` precondition
+/// (matches `FrankenEngine.FleetConvergence.maxByzantineFaults`).
+#[must_use]
+pub const fn oo2_max_byzantine_faults(fleet_size: usize) -> usize {
+    fleet_size.saturating_sub(1) / 3
+}
+
+/// Guaranteed worst-case synchronous convergence rounds `D + 1` from OO.2
+/// (matches `FrankenEngine.FleetConvergence.convergenceRoundBound`).
+#[must_use]
+pub const fn oo2_guaranteed_rounds(honest_subgraph_diameter: usize) -> usize {
+    honest_subgraph_diameter.saturating_add(1)
+}
+
+/// Physical and topological parameters translating OO.2's abstract `D + 1`
+/// synchronous round bound into a wall-clock convergence SLO envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Oo2TopologyParameters {
+    /// Human-readable topology / profile label (e.g., `"normal-hypercube-n100"`).
+    pub profile_name: String,
+    /// Total fleet node count `N` (must satisfy `N >= 1`).
+    pub fleet_size: usize,
+    /// Assumed Byzantine fault budget `f` (must satisfy `3 * f < N`).
+    pub byzantine_faults: usize,
+    /// Diameter `D` of the connected honest subgraph.
+    pub honest_subgraph_diameter: usize,
+    /// Upper bound on single-hop synchronous message propagation delay (ms).
+    pub per_round_message_delay_ms: u64,
+    /// Upper bound on per-round local verification and decision processing variance (ms).
+    pub processing_variance_ms: u64,
+    /// Upper bound on inter-node clock skew across the fleet (ms).
+    pub clock_skew_ms: u64,
+    /// Additional bounded recovery budget for partition healing / detection (ms; `0` in normal mode).
+    pub partition_recovery_budget_ms: u64,
+}
+
+/// Deterministic wall-clock convergence SLO derived from OO.2's mechanized
+/// Lean 4 `O(D)` round bound (`T_rounds = D + 1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Oo2DerivedSlo {
+    /// Profile name from the originating [`Oo2TopologyParameters`].
+    pub profile_name: String,
+    /// Lean 4 proof module path.
+    pub proof_module: String,
+    /// Lean 4 keystone theorem identifier.
+    pub theorem_id: String,
+    /// Total fleet size `N`.
+    pub fleet_size: usize,
+    /// Byzantine fault budget `f` verified to satisfy `3 * f < N`.
+    pub byzantine_faults: usize,
+    /// Minimum honest node count `N - f`.
+    pub min_honest_nodes: usize,
+    /// Honest-subgraph diameter `D`.
+    pub honest_subgraph_diameter: usize,
+    /// Mechanized OO.2 synchronous round upper bound `D + 1`.
+    pub guaranteed_rounds: usize,
+    /// Per-round budget `per_round_message_delay_ms + processing_variance_ms`.
+    pub per_round_budget_ms: u64,
+    /// Clock skew allowance (ms).
+    pub clock_skew_ms: u64,
+    /// Partition detection/healing allowance (ms).
+    pub partition_recovery_budget_ms: u64,
+    /// Proven wall-clock convergence upper bound:
+    /// `partition_recovery_budget_ms + (D + 1) * per_round_budget_ms + clock_skew_ms`.
+    pub derived_max_convergence_ms: u64,
+    /// Canonical content hash committing theorem ID, parameters, and bound.
+    pub derivation_hash: ContentHash,
+}
+
+impl Oo2TopologyParameters {
+    /// Validate OO.2 preconditions (`N >= 1`, `3 * f < N`, positive round delay)
+    /// and derive the wall-clock convergence SLO envelope.
+    pub fn derive_slo(&self) -> Result<Oo2DerivedSlo, ConvergenceError> {
+        if self.profile_name.trim().is_empty() {
+            return Err(ConvergenceError::InvalidOo2Topology {
+                reason: "profile_name must be non-empty".to_string(),
+            });
+        }
+        if self.fleet_size == 0 {
+            return Err(ConvergenceError::InvalidOo2Topology {
+                reason: "fleet_size must be >= 1".to_string(),
+            });
+        }
+        let three_f = self.byzantine_faults.checked_mul(3).ok_or_else(|| {
+            ConvergenceError::InvalidOo2Topology {
+                reason: "3 * byzantine_faults overflowed usize".to_string(),
+            }
+        })?;
+        if three_f >= self.fleet_size {
+            return Err(ConvergenceError::InvalidOo2Topology {
+                reason: format!(
+                    "Byzantine assumption 3 * f < N violated: 3 * {} = {} >= {} (max f = {})",
+                    self.byzantine_faults,
+                    three_f,
+                    self.fleet_size,
+                    oo2_max_byzantine_faults(self.fleet_size)
+                ),
+            });
+        }
+        if self.per_round_message_delay_ms == 0 {
+            return Err(ConvergenceError::InvalidOo2Topology {
+                reason: "per_round_message_delay_ms must be > 0".to_string(),
+            });
+        }
+        let min_honest_nodes = self.fleet_size - self.byzantine_faults;
+        if self.honest_subgraph_diameter >= min_honest_nodes {
+            return Err(ConvergenceError::InvalidOo2Topology {
+                reason: format!(
+                    "honest_subgraph_diameter ({}) must be < min_honest_nodes ({}) for a connected honest subgraph",
+                    self.honest_subgraph_diameter, min_honest_nodes
+                ),
+            });
+        }
+        let guaranteed_rounds = self
+            .honest_subgraph_diameter
+            .checked_add(1)
+            .ok_or_else(|| ConvergenceError::InvalidOo2Topology {
+                reason: "honest_subgraph_diameter + 1 overflowed usize".to_string(),
+            })?;
+        let rounds_u64 =
+            u64::try_from(guaranteed_rounds).map_err(|_| ConvergenceError::InvalidOo2Topology {
+                reason: "guaranteed_rounds does not fit in u64".to_string(),
+            })?;
+        let per_round_budget_ms = self
+            .per_round_message_delay_ms
+            .checked_add(self.processing_variance_ms)
+            .ok_or_else(|| ConvergenceError::InvalidOo2Topology {
+                reason: "per_round_budget_ms overflowed u64".to_string(),
+            })?;
+        let rounds_total_ms = rounds_u64.checked_mul(per_round_budget_ms).ok_or_else(|| {
+            ConvergenceError::InvalidOo2Topology {
+                reason: "(D + 1) * per_round_budget_ms overflowed u64".to_string(),
+            }
+        })?;
+        let derived_max_convergence_ms = self
+            .partition_recovery_budget_ms
+            .checked_add(rounds_total_ms)
+            .and_then(|v| v.checked_add(self.clock_skew_ms))
+            .ok_or_else(|| ConvergenceError::InvalidOo2Topology {
+                reason: "derived_max_convergence_ms overflowed u64".to_string(),
+            })?;
+
+        let mut canonical = Vec::new();
+        for s in [
+            OO3_VALIDATION_SCHEMA_VERSION,
+            OO2_PROOF_MODULE,
+            OO2_CONVERGENCE_THEOREM,
+            self.profile_name.as_str(),
+        ] {
+            canonical.extend_from_slice(&(s.len() as u64).to_be_bytes());
+            canonical.extend_from_slice(s.as_bytes());
+        }
+        for n in [
+            self.fleet_size as u64,
+            self.byzantine_faults as u64,
+            min_honest_nodes as u64,
+            self.honest_subgraph_diameter as u64,
+            rounds_u64,
+            self.per_round_message_delay_ms,
+            self.processing_variance_ms,
+            per_round_budget_ms,
+            self.clock_skew_ms,
+            self.partition_recovery_budget_ms,
+            derived_max_convergence_ms,
+        ] {
+            canonical.extend_from_slice(&n.to_be_bytes());
+        }
+        let derivation_hash = ContentHash::compute(&canonical);
+
+        Ok(Oo2DerivedSlo {
+            profile_name: self.profile_name.clone(),
+            proof_module: OO2_PROOF_MODULE.to_string(),
+            theorem_id: OO2_CONVERGENCE_THEOREM.to_string(),
+            fleet_size: self.fleet_size,
+            byzantine_faults: self.byzantine_faults,
+            min_honest_nodes,
+            honest_subgraph_diameter: self.honest_subgraph_diameter,
+            guaranteed_rounds,
+            per_round_budget_ms,
+            clock_skew_ms: self.clock_skew_ms,
+            partition_recovery_budget_ms: self.partition_recovery_budget_ms,
+            derived_max_convergence_ms,
+            derivation_hash,
+        })
+    }
+}
+
+impl Oo2DerivedSlo {
+    /// Returns `true` iff OO.2's mathematically derived worst-case bound
+    /// implies (is at or below) the operational target SLO in milliseconds.
+    #[must_use]
+    pub const fn implies_operational_slo(&self, operational_target_ms: u64) -> bool {
+        self.derived_max_convergence_ms <= operational_target_ms
+    }
+}
+
+/// Structured validation record comparing empirical convergence measurements
+/// against an OO.2 proof-derived SLO envelope (`bd-cixqu.41.3`, `bd-cixqu.45`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Oo2EmpiricalValidation {
+    pub schema_version: String,
+    pub profile_name: String,
+    pub theorem_id: String,
+    pub derivation_hash: ContentHash,
+    pub total_measurements: usize,
+    pub sample_count: usize,
+    pub unconverged_count: usize,
+    pub derived_bound_ms: u64,
+    pub configured_slo_ms: u64,
+    pub observed_min_ms: u64,
+    pub observed_p50_ms: u64,
+    pub observed_p95_ms: u64,
+    pub observed_p99_ms: u64,
+    pub observed_max_ms: u64,
+    /// Conservative deterministic 95% Student-t upper confidence bound on the
+    /// sample mean convergence duration (ms, rounded up).
+    pub mean_ci95_upper_ms: u64,
+    pub slo_violations: usize,
+    /// Measurements that either failed to converge or exceeded `derived_bound_ms`.
+    pub proof_bound_violations: usize,
+    /// True iff every completed measurement converged AND `observed_max_ms <= derived_bound_ms`
+    /// AND `mean_ci95_upper_ms <= derived_bound_ms`.
+    pub within_proof_bound: bool,
+    pub safety_margin_ms: i64,
+}
+
+/// Conservative two-sided 95% Student-t critical value `t_{0.975, df}` scaled by 1000.
+const fn student_t_95_milli(df: usize) -> u128 {
+    match df {
+        0 | 1 => 12_706,
+        2 => 4_303,
+        3 => 3_182,
+        4 => 2_776,
+        5 => 2_571,
+        6 => 2_447,
+        7 => 2_365,
+        8 => 2_306,
+        9 => 2_262,
+        10..=14 => 2_228,
+        15..=19 => 2_131,
+        20..=29 => 2_086,
+        30..=59 => 2_042,
+        60..=119 => 2_000,
+        _ => 1_980,
+    }
+}
+
+/// Deterministic ceiling integer square root (`ceil(sqrt(n))`).
+const fn isqrt_ceil_u128(n: u128) -> u128 {
+    if n == 0 {
+        return 0;
+    }
+    let floor = n.isqrt();
+    if floor * floor == n { floor } else { floor + 1 }
+}
+
+/// Compute a deterministic, conservative 95% Student-t upper confidence bound
+/// (in whole milliseconds, rounded up) for the mean of `samples_ms`.
+fn mean_ci95_upper_bound_ms(samples_ms: &[u64]) -> u64 {
+    let n = samples_ms.len() as u128;
+    if n == 0 {
+        return 0;
+    }
+    let sum_ms: u128 = samples_ms.iter().map(|&v| u128::from(v)).sum();
+    if n == 1 {
+        return samples_ms[0];
+    }
+    // Work in microseconds (1 ms = 1000 us) so integer rounding is sub-millisecond.
+    let mean_us = (sum_ms * 1_000) / n;
+    let sum_sq_diff_us: u128 = samples_ms
+        .iter()
+        .map(|&v| {
+            let v_us = u128::from(v) * 1_000;
+            let diff = v_us.abs_diff(mean_us);
+            diff.saturating_mul(diff)
+        })
+        .fold(0u128, u128::saturating_add);
+    let df = samples_ms.len() - 1;
+    let denom = (df as u128).saturating_mul(n);
+    let se_sq_us = sum_sq_diff_us.div_ceil(denom);
+    let se_us = isqrt_ceil_u128(se_sq_us);
+    let margin_us = se_us.saturating_mul(student_t_95_milli(df)).div_ceil(1_000);
+    let upper_us = mean_us.saturating_add(margin_us);
+    let upper_ms = upper_us.div_ceil(1_000);
+    u64::try_from(upper_ms).unwrap_or(u64::MAX)
+}
+
+impl ConvergenceSloConfig {
+    /// Construct a [`ConvergenceSloConfig`] whose `max_convergence_time_ms` is
+    /// mathematically derived from OO.2's Lean 4 `O(D)` convergence theorem.
+    pub fn from_oo2_proof(
+        params: &Oo2TopologyParameters,
+        artifacts_directory: PathBuf,
+    ) -> Result<(Self, Oo2DerivedSlo), ConvergenceError> {
+        let derived = params.derive_slo()?;
+        let config = Self {
+            max_convergence_time_ms: derived.derived_max_convergence_ms,
+            artifacts_directory,
+            detailed_tracking: true,
+            statistical_analysis: StatisticalAnalysisConfig::default(),
+        };
+        Ok((config, derived))
+    }
+}
+
+impl ConvergenceMeter {
+    /// Validate completed empirical convergence measurements against an
+    /// OO.2 proof-derived convergence envelope.
+    pub fn validate_against_oo2_bound(
+        &mut self,
+        derived: &Oo2DerivedSlo,
+    ) -> Result<Oo2EmpiricalValidation, ConvergenceError> {
+        let stats = self.compute_statistics()?;
+        let observed_durations: Vec<u64> = self
+            .completed_measurements
+            .iter()
+            .filter(|m| m.is_converged())
+            .filter_map(|m| m.convergence_duration_ms)
+            .collect();
+        let unconverged_count = self
+            .completed_measurements
+            .len()
+            .saturating_sub(observed_durations.len());
+        if observed_durations.is_empty() {
+            return Err(ConvergenceError::NoConvergedMeasurements);
+        }
+        let observed_p50_ms = stats
+            .percentiles
+            .get("p50")
+            .copied()
+            .unwrap_or(stats.max_convergence_ms);
+        let observed_p95_ms = stats
+            .percentiles
+            .get("p95")
+            .copied()
+            .unwrap_or(stats.max_convergence_ms);
+        let observed_p99_ms = stats
+            .percentiles
+            .get("p99")
+            .copied()
+            .unwrap_or(stats.max_convergence_ms);
+        let mean_ci95_upper_ms = mean_ci95_upper_bound_ms(&observed_durations);
+        let duration_exceedances = observed_durations
+            .iter()
+            .filter(|&&d| d > derived.derived_max_convergence_ms)
+            .count();
+        let proof_bound_violations = unconverged_count.saturating_add(duration_exceedances);
+        let within_proof_bound = proof_bound_violations == 0
+            && stats.max_convergence_ms <= derived.derived_max_convergence_ms
+            && mean_ci95_upper_ms <= derived.derived_max_convergence_ms;
+        let safety_margin_ms = i128::from(derived.derived_max_convergence_ms)
+            .saturating_sub(i128::from(stats.max_convergence_ms))
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+            as i64;
+
+        Ok(Oo2EmpiricalValidation {
+            schema_version: OO3_VALIDATION_SCHEMA_VERSION.to_string(),
+            profile_name: derived.profile_name.clone(),
+            theorem_id: derived.theorem_id.clone(),
+            derivation_hash: derived.derivation_hash,
+            total_measurements: stats.total_measurements,
+            sample_count: observed_durations.len(),
+            unconverged_count,
+            derived_bound_ms: derived.derived_max_convergence_ms,
+            configured_slo_ms: self.config.max_convergence_time_ms,
+            observed_min_ms: stats.min_convergence_ms,
+            observed_p50_ms,
+            observed_p95_ms,
+            observed_p99_ms,
+            observed_max_ms: stats.max_convergence_ms,
+            mean_ci95_upper_ms,
+            slo_violations: stats.slo_violations,
+            proof_bound_violations,
+            within_proof_bound,
+            safety_margin_ms,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------

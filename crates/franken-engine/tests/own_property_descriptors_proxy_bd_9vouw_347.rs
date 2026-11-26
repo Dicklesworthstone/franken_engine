@@ -731,3 +731,333 @@ console.log(out.join(' '));
         ]
     );
 }
+
+#[test]
+fn define_property_invariant_checks_preserve_labels_and_memory_accounting() {
+    use frankenengine_engine::ast::ParseGoal;
+    use frankenengine_engine::baseline_interpreter::{InterpreterConfig, InterpreterCore, Value};
+    use frankenengine_engine::capability::RuntimeCapability;
+    use frankenengine_engine::ifc_artifacts::Label;
+    use frankenengine_engine::ir_contract::{
+        CapabilityTag, Ir0Module, Ir3FunctionDesc, Ir3Instruction, RegRange,
+    };
+    use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+    use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
+
+    let tree = CanonicalEs2020Parser
+        .parse_with_options(
+            ParserSource {
+                label: "define-property-labels.js".into(),
+                text: "0;".into(),
+            },
+            ParseGoal::Script,
+            &ParserOptions::default(),
+        )
+        .unwrap();
+    let template = lower_ir0_to_ir3(
+        &Ir0Module::from_syntax_tree(tree, "define-property-labels.js"),
+        &LoweringContext::new(
+            "define-property-trace",
+            "define-property-decision",
+            "define-property-policy",
+        ),
+    )
+    .unwrap()
+    .ir3;
+
+    for reflect in [false, true] {
+        for property_label in [Label::Public, Label::Secret] {
+            for guess in [7, 8] {
+                for mut config in [
+                    InterpreterConfig::quickjs_defaults(),
+                    InterpreterConfig::v8_defaults(),
+                ] {
+                    config.granted_capabilities = [
+                        RuntimeCapability::VmDispatch,
+                        RuntimeCapability::HeapAllocate,
+                        RuntimeCapability::Builtin,
+                    ]
+                    .into_iter()
+                    .collect();
+                    let mut core = InterpreterCore::new(config, "define-property-labels");
+                    let target = core.alloc_object_with_prototype(None).unwrap();
+                    let handler = core.alloc_object_with_prototype(None).unwrap();
+                    let descriptor = core.alloc_object_with_prototype(None).unwrap();
+                    for (name, value) in [
+                        ("value", Value::Int(guess)),
+                        ("writable", Value::Bool(false)),
+                        ("enumerable", Value::Bool(true)),
+                        ("configurable", Value::Bool(false)),
+                    ] {
+                        core.set_object_property(descriptor, name.into(), value)
+                            .unwrap();
+                    }
+                    core.set_object_property(handler, "defineProperty".into(), Value::Function(0))
+                        .unwrap();
+                    for (register, value) in [
+                        (0, Value::Object(target)),
+                        (1, Value::Object(handler)),
+                        (2, Value::Int(7)),
+                        (3, Value::str("x")),
+                        (6, Value::str("x")),
+                        (7, Value::Object(descriptor)),
+                        (9, Value::str("name")),
+                    ] {
+                        core.seed_register(register, value).unwrap();
+                    }
+                    core.set_register_label(2, property_label.clone()).unwrap();
+                    let mut module = template.clone();
+                    module.instructions = vec![
+                        Ir3Instruction::HostCall {
+                            capability: CapabilityTag("builtin:Proxy".into()),
+                            args: RegRange { start: 0, count: 2 },
+                            dst: 5,
+                        },
+                        Ir3Instruction::SetProperty {
+                            obj: 0,
+                            key: 3,
+                            val: 2,
+                        },
+                        Ir3Instruction::HostCall {
+                            capability: CapabilityTag("builtin:ObjectFreeze".into()),
+                            args: RegRange { start: 0, count: 1 },
+                            dst: 4,
+                        },
+                        Ir3Instruction::BeginTry {
+                            catch_target: 7,
+                            finally_target: None,
+                        },
+                        Ir3Instruction::HostCall {
+                            capability: CapabilityTag(if reflect {
+                                "builtin:ReflectDefineProperty".into()
+                            } else {
+                                "builtin:ObjectDefineProperty".into()
+                            }),
+                            args: RegRange { start: 5, count: 3 },
+                            dst: 8,
+                        },
+                        Ir3Instruction::EndTry,
+                        Ir3Instruction::Return { value: 8 },
+                        Ir3Instruction::EnterCatch { dst: 8 },
+                        Ir3Instruction::GetProperty {
+                            obj: 8,
+                            key: 9,
+                            dst: 10,
+                        },
+                        Ir3Instruction::Return { value: 10 },
+                        // defineProperty trap always returns true; invariant check
+                        // compares guess against frozen Secret target value 7.
+                        Ir3Instruction::LoadBool {
+                            dst: 0,
+                            value: true,
+                        },
+                        Ir3Instruction::Return { value: 0 },
+                    ];
+                    module.function_table = vec![Ir3FunctionDesc {
+                        entry: 10,
+                        arity: 3,
+                        frame_size: 3,
+                        name: Some("always_true".into()),
+                        is_generator: false,
+                        rest_param_index: None,
+                    }];
+
+                    let result = core.execute(&module).unwrap();
+                    if guess != 7 {
+                        assert_eq!(
+                            result.value,
+                            Value::str("TypeError"),
+                            "reflect={reflect}, guess={guess}"
+                        );
+                    } else if reflect {
+                        assert_eq!(
+                            result.value,
+                            Value::Bool(true),
+                            "reflect={reflect}, guess={guess}"
+                        );
+                    } else {
+                        assert!(
+                            matches!(result.value, Value::Object(_)),
+                            "reflect={reflect}, guess={guess}, got={:?}",
+                            result.value
+                        );
+                    }
+                    assert_eq!(
+                        result.completion_label, property_label,
+                        "reflect={reflect}, guess={guess}"
+                    );
+                    assert_eq!(core.get_register_label(5).unwrap(), &Label::Public);
+                    assert_eq!(
+                        core.estimated_memory_bytes(),
+                        core.recompute_estimated_memory_bytes(),
+                        "reflect={reflect}, guess={guess}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn is_frozen_proxy_invariant_checks_preserve_labels_and_memory_accounting() {
+    use frankenengine_engine::ast::ParseGoal;
+    use frankenengine_engine::baseline_interpreter::{InterpreterConfig, InterpreterCore, Value};
+    use frankenengine_engine::capability::RuntimeCapability;
+    use frankenengine_engine::ifc_artifacts::Label;
+    use frankenengine_engine::ir_contract::{
+        CapabilityTag, Ir0Module, Ir3FunctionDesc, Ir3Instruction, RegRange,
+    };
+    use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+    use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
+
+    let tree = CanonicalEs2020Parser
+        .parse_with_options(
+            ParserSource {
+                label: "is-frozen-proxy-labels.js".into(),
+                text: "0;".into(),
+            },
+            ParseGoal::Script,
+            &ParserOptions::default(),
+        )
+        .unwrap();
+    let template = lower_ir0_to_ir3(
+        &Ir0Module::from_syntax_tree(tree, "is-frozen-proxy-labels.js"),
+        &LoweringContext::new(
+            "is-frozen-proxy-trace",
+            "is-frozen-proxy-decision",
+            "is-frozen-proxy-policy",
+        ),
+    )
+    .unwrap()
+    .ir3;
+
+    // Property "a" is frozen with `property_label` (observed first by
+    // proxy_test_integrity_level); property "b" is Public and fails its
+    // descriptor invariant when guess != 9. The earlier Secret observation on
+    // "a" must still propagate onto the caught TypeError from "b".
+    for property_label in [Label::Public, Label::Secret] {
+        for guess in [9, 10] {
+            for mut config in [
+                InterpreterConfig::quickjs_defaults(),
+                InterpreterConfig::v8_defaults(),
+            ] {
+                config.granted_capabilities = [
+                    RuntimeCapability::VmDispatch,
+                    RuntimeCapability::HeapAllocate,
+                    RuntimeCapability::Builtin,
+                ]
+                .into_iter()
+                .collect();
+                let mut core = InterpreterCore::new(config, "is-frozen-proxy-labels");
+                let target = core.alloc_object_with_prototype(None).unwrap();
+                let handler = core.alloc_object_with_prototype(None).unwrap();
+                let desc_a = core.alloc_object_with_prototype(None).unwrap();
+                let desc_b = core.alloc_object_with_prototype(None).unwrap();
+                for (desc, value) in [(desc_a, 7), (desc_b, guess)] {
+                    for (name, field) in [
+                        ("value", Value::Int(value)),
+                        ("writable", Value::Bool(false)),
+                        ("enumerable", Value::Bool(true)),
+                        ("configurable", Value::Bool(false)),
+                    ] {
+                        core.set_object_property(desc, name.into(), field).unwrap();
+                    }
+                }
+                core.set_object_property(handler, "a".into(), Value::Object(desc_a))
+                    .unwrap();
+                core.set_object_property(handler, "b".into(), Value::Object(desc_b))
+                    .unwrap();
+                core.set_object_property(
+                    handler,
+                    "getOwnPropertyDescriptor".into(),
+                    Value::Function(0),
+                )
+                .unwrap();
+                for (register, value) in [
+                    (0, Value::Object(target)),
+                    (1, Value::Object(handler)),
+                    (2, Value::Int(7)),
+                    (3, Value::str("a")),
+                    (6, Value::Int(9)),
+                    (7, Value::str("b")),
+                    (9, Value::str("name")),
+                ] {
+                    core.seed_register(register, value).unwrap();
+                }
+                core.set_register_label(2, property_label.clone()).unwrap();
+                let mut module = template.clone();
+                module.instructions = vec![
+                    Ir3Instruction::HostCall {
+                        capability: CapabilityTag("builtin:Proxy".into()),
+                        args: RegRange { start: 0, count: 2 },
+                        dst: 5,
+                    },
+                    Ir3Instruction::SetProperty {
+                        obj: 0,
+                        key: 3,
+                        val: 2,
+                    },
+                    Ir3Instruction::SetProperty {
+                        obj: 0,
+                        key: 7,
+                        val: 6,
+                    },
+                    Ir3Instruction::HostCall {
+                        capability: CapabilityTag("builtin:ObjectFreeze".into()),
+                        args: RegRange { start: 0, count: 1 },
+                        dst: 4,
+                    },
+                    Ir3Instruction::BeginTry {
+                        catch_target: 8,
+                        finally_target: None,
+                    },
+                    Ir3Instruction::HostCall {
+                        capability: CapabilityTag("builtin:ObjectIsFrozen".into()),
+                        args: RegRange { start: 5, count: 1 },
+                        dst: 8,
+                    },
+                    Ir3Instruction::EndTry,
+                    Ir3Instruction::Return { value: 8 },
+                    Ir3Instruction::EnterCatch { dst: 8 },
+                    Ir3Instruction::GetProperty {
+                        obj: 8,
+                        key: 9,
+                        dst: 10,
+                    },
+                    Ir3Instruction::Return { value: 10 },
+                    // getOwnPropertyDescriptor(target, key) -> this[key]
+                    Ir3Instruction::LoadThis { dst: 2 },
+                    Ir3Instruction::GetProperty {
+                        obj: 2,
+                        key: 1,
+                        dst: 3,
+                    },
+                    Ir3Instruction::Return { value: 3 },
+                ];
+                module.function_table = vec![Ir3FunctionDesc {
+                    entry: 11,
+                    arity: 2,
+                    frame_size: 4,
+                    name: Some("descriptor_by_key".into()),
+                    is_generator: false,
+                    rest_param_index: None,
+                }];
+
+                let result = core.execute(&module).unwrap();
+                let expected = if guess != 9 {
+                    Value::str("TypeError")
+                } else {
+                    Value::Bool(true)
+                };
+                assert_eq!(result.value, expected, "guess={guess}");
+                assert_eq!(result.completion_label, property_label, "guess={guess}");
+                assert_eq!(core.get_register_label(5).unwrap(), &Label::Public);
+                assert_eq!(
+                    core.estimated_memory_bytes(),
+                    core.recompute_estimated_memory_bytes(),
+                    "guess={guess}"
+                );
+            }
+        }
+    }
+}

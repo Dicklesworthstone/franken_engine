@@ -425,42 +425,41 @@ impl InterpreterCore {
         let mut observed = self
             .take_pending_hostcall_result_label()
             .unwrap_or(Label::Public);
-        let mut result = true;
-        if self.object_is_extensible(module, proxy_id, 0)? {
+        let outcome: Result<bool, InterpreterError> = (|| {
+            if self.object_is_extensible(module, proxy_id, 0)? {
+                if let Some(pending) = self.take_pending_hostcall_result_label() {
+                    observed = observed.join(&pending);
+                }
+                return Ok(false);
+            }
             if let Some(pending) = self.take_pending_hostcall_result_label() {
                 observed = observed.join(&pending);
             }
-            if observed != Label::Public {
-                self.replace_pending_hostcall_result_label(Some(observed))?;
-            }
-            return Ok(false);
-        }
-        if let Some(pending) = self.take_pending_hostcall_result_label() {
-            observed = observed.join(&pending);
-        }
-        let keys = self.proxy_aware_own_property_keys(module, proxy_id, 0)?;
-        if let Some(pending) = self.take_pending_hostcall_result_label() {
-            observed = observed.join(&pending);
-        }
-        for key_value in keys {
-            let key = self.executable_property_key_from_value(&key_value);
-            self.clear_pending_hostcall_result_label();
-            let current = self.proxy_target_descriptor_fields(module, proxy_id, &key, 0)?;
+            let keys = self.proxy_aware_own_property_keys(module, proxy_id, 0)?;
             if let Some(pending) = self.take_pending_hostcall_result_label() {
                 observed = observed.join(&pending);
             }
-            if let Some(current) = current
-                && (current.configurable == Some(true)
-                    || (frozen && current.is_data() && current.writable == Some(true)))
-            {
-                result = false;
-                break;
+            for key_value in keys {
+                let key = self.executable_property_key_from_value(&key_value);
+                self.clear_pending_hostcall_result_label();
+                let current = self.proxy_target_descriptor_fields(module, proxy_id, &key, 0)?;
+                if let Some(pending) = self.take_pending_hostcall_result_label() {
+                    observed = observed.join(&pending);
+                }
+                if let Some(current) = current
+                    && (current.configurable == Some(true)
+                        || (frozen && current.is_data() && current.writable == Some(true)))
+                {
+                    return Ok(false);
+                }
             }
-        }
+            Ok(true)
+        })();
         if observed != Label::Public {
-            self.replace_pending_hostcall_result_label(Some(observed))?;
+            self.join_into_pending_hostcall_result_label(Some(observed))?;
+            self.observe_scoped_callback_result()?;
         }
-        Ok(result)
+        outcome
     }
 
     /// [[IsExtensible]] of a function, promise, generator or iterator value:
@@ -1319,91 +1318,99 @@ impl InterpreterCore {
         let mut combined_label = self
             .take_pending_hostcall_result_label()
             .unwrap_or(Label::Public);
-        let result = self.call_proxy_trap(
-            module,
-            handler,
-            "getOwnPropertyDescriptor",
-            trap,
-            vec![trap_target, key.value()],
-        )?;
-        if let Some(trap_label) = self.take_pending_hostcall_result_label() {
-            combined_label = combined_label.join(&trap_label);
-        }
-        let invariant = |what: &str| {
-            Self::integrity_type_error(
-                "a getOwnPropertyDescriptor trap result the target allows",
-                what,
-            )
-        };
-        if !matches!(result, Value::Undefined | Value::Object(_)) && !result.is_callable() {
-            return Err(invariant(&format!("{} result", result.type_name())));
-        }
-        let target_fields = self.proxy_target_descriptor_fields(module, target, key, depth + 1)?;
-        if let Some(target_label) = self.take_pending_hostcall_result_label() {
-            combined_label = combined_label.join(&target_label);
-        }
-        if matches!(result, Value::Undefined) {
-            if let Some(target_fields) = &target_fields {
-                if target_fields.configurable != Some(true) {
-                    return Err(invariant("a non-configurable property reported missing"));
+        let outcome: Result<Value, InterpreterError> = (|| {
+            let result = self.call_proxy_trap(
+                module,
+                handler,
+                "getOwnPropertyDescriptor",
+                trap,
+                vec![trap_target, key.value()],
+            )?;
+            if let Some(trap_label) = self.take_pending_hostcall_result_label() {
+                combined_label = combined_label.join(&trap_label);
+            }
+            let invariant = |what: &str| {
+                Self::integrity_type_error(
+                    "a getOwnPropertyDescriptor trap result the target allows",
+                    what,
+                )
+            };
+            if !matches!(result, Value::Undefined | Value::Object(_)) && !result.is_callable() {
+                return Err(invariant(&format!("{} result", result.type_name())));
+            }
+            let target_fields =
+                self.proxy_target_descriptor_fields(module, target, key, depth + 1)?;
+            if let Some(target_label) = self.take_pending_hostcall_result_label() {
+                combined_label = combined_label.join(&target_label);
+            }
+            if matches!(result, Value::Undefined) {
+                if let Some(target_fields) = &target_fields {
+                    if target_fields.configurable != Some(true) {
+                        return Err(invariant("a non-configurable property reported missing"));
+                    }
+                    let extensible = self.object_is_extensible(module, target, depth + 1)?;
+                    if let Some(ext_label) = self.take_pending_hostcall_result_label() {
+                        combined_label = combined_label.join(&ext_label);
+                    }
+                    if !extensible {
+                        return Err(invariant(
+                            "a non-extensible target's property reported missing",
+                        ));
+                    }
                 }
-                if !self.object_is_extensible(module, target, depth + 1)? {
-                    return Err(invariant(
-                        "a non-extensible target's property reported missing",
-                    ));
-                }
-                if let Some(ext_label) = self.take_pending_hostcall_result_label() {
-                    combined_label = combined_label.join(&ext_label);
+                return Ok(Value::Undefined);
+            }
+            let extensible = self.object_is_extensible(module, target, depth + 1)?;
+            if let Some(ext_label) = self.take_pending_hostcall_result_label() {
+                combined_label = combined_label.join(&ext_label);
+            }
+            let (mut fields, desc_label) =
+                self.read_property_descriptor_with_label(module, &result)?;
+            combined_label = combined_label.join(&desc_label);
+            // Proxy [[GetOwnProperty]] completes its returned descriptor BEFORE
+            // compatibility checks. Missing value/writable/accessor fields must
+            // participate in the invariants, including the non-writable report
+            // of a still-writable non-configurable target property (bd-9vouw.513).
+            // [[DefineOwnProperty]] deliberately retains partial descriptors.
+            if fields.is_accessor() {
+                fields.get.get_or_insert(Value::Undefined);
+                fields.set.get_or_insert(Value::Undefined);
+            } else {
+                fields.value.get_or_insert(Value::Undefined);
+                fields.writable.get_or_insert(false);
+            }
+            fields.enumerable.get_or_insert(false);
+            fields.configurable.get_or_insert(false);
+            if !Self::descriptor_is_compatible(extensible, &fields, target_fields.as_ref()) {
+                return Err(invariant("a descriptor incompatible with the target's"));
+            }
+            if fields.configurable != Some(true) {
+                match &target_fields {
+                    None => return Err(invariant("a missing property reported non-configurable")),
+                    Some(target_fields) if target_fields.configurable == Some(true) => {
+                        return Err(invariant(
+                            "a configurable property reported non-configurable",
+                        ));
+                    }
+                    Some(target_fields)
+                        if fields.writable == Some(false)
+                            && target_fields.writable == Some(true) =>
+                    {
+                        return Err(invariant("a writable property reported non-writable"));
+                    }
+                    _ => {}
                 }
             }
-            if combined_label != Label::Public {
-                self.join_into_pending_hostcall_result_label(Some(combined_label))?;
-            }
-            return Ok(Value::Undefined);
-        }
-        let extensible = self.object_is_extensible(module, target, depth + 1)?;
-        if let Some(ext_label) = self.take_pending_hostcall_result_label() {
-            combined_label = combined_label.join(&ext_label);
-        }
-        let (mut fields, desc_label) = self.read_property_descriptor_with_label(module, &result)?;
-        combined_label = combined_label.join(&desc_label);
-        // Proxy [[GetOwnProperty]] completes its returned descriptor BEFORE
-        // compatibility checks. Missing value/writable/accessor fields must
-        // participate in the invariants, including the non-writable report
-        // of a still-writable non-configurable target property (bd-9vouw.513).
-        // [[DefineOwnProperty]] deliberately retains partial descriptors.
-        if fields.is_accessor() {
-            fields.get.get_or_insert(Value::Undefined);
-            fields.set.get_or_insert(Value::Undefined);
-        } else {
-            fields.value.get_or_insert(Value::Undefined);
-            fields.writable.get_or_insert(false);
-        }
-        fields.enumerable.get_or_insert(false);
-        fields.configurable.get_or_insert(false);
-        if !Self::descriptor_is_compatible(extensible, &fields, target_fields.as_ref()) {
-            return Err(invariant("a descriptor incompatible with the target's"));
-        }
-        if fields.configurable != Some(true) {
-            match &target_fields {
-                None => return Err(invariant("a missing property reported non-configurable")),
-                Some(target_fields) if target_fields.configurable == Some(true) => {
-                    return Err(invariant(
-                        "a configurable property reported non-configurable",
-                    ));
-                }
-                Some(target_fields)
-                    if fields.writable == Some(false) && target_fields.writable == Some(true) =>
-                {
-                    return Err(invariant("a writable property reported non-writable"));
-                }
-                _ => {}
-            }
-        }
+            self.descriptor_object_from_fields_with_label(&fields, true, &combined_label)
+        })();
+        // Restore observed labels across both success and invariant-violation
+        // error exits so a caught TypeError cannot launder a Secret target
+        // descriptor into a Public oracle.
         if combined_label != Label::Public {
-            self.join_into_pending_hostcall_result_label(Some(combined_label.clone()))?;
+            self.join_into_pending_hostcall_result_label(Some(combined_label))?;
+            self.observe_scoped_callback_result()?;
         }
-        self.descriptor_object_from_fields_with_label(&fields, true, &combined_label)
+        outcome
     }
 
     /// [[DefineOwnProperty]] of `object_id`, through a Proxy's
@@ -1462,71 +1469,75 @@ impl InterpreterCore {
             .take_pending_hostcall_result_label()
             .unwrap_or(Label::Public)
             .join(label);
-        let result = self.call_proxy_trap_with_argument_label(
-            module,
-            handler,
-            "defineProperty",
-            trap,
-            vec![trap_target, key.value(), descriptor],
-            (label != &Label::Public).then(|| label.clone()),
-        )?;
-        if let Some(trap_label) = self.take_pending_hostcall_result_label() {
-            combined_label = combined_label.join(&trap_label);
-        }
-        if !result.is_truthy() {
-            if combined_label != Label::Public {
-                self.join_into_pending_hostcall_result_label(Some(combined_label))?;
+        let outcome: Result<bool, InterpreterError> = (|| {
+            let result = self.call_proxy_trap_with_argument_label(
+                module,
+                handler,
+                "defineProperty",
+                trap,
+                vec![trap_target, key.value(), descriptor],
+                (label != &Label::Public).then(|| label.clone()),
+            )?;
+            if let Some(trap_label) = self.take_pending_hostcall_result_label() {
+                combined_label = combined_label.join(&trap_label);
             }
-            return Ok(false);
-        }
-        let invariant = |what: &str| {
-            Self::integrity_type_error("a defineProperty trap result the target allows", what)
-        };
-        let target_fields = self.proxy_target_descriptor_fields(module, target, &key, depth + 1)?;
-        if let Some(target_label) = self.take_pending_hostcall_result_label() {
-            combined_label = combined_label.join(&target_label);
-        }
-        let extensible = self.object_is_extensible(module, target, depth + 1)?;
-        if let Some(ext_label) = self.take_pending_hostcall_result_label() {
-            combined_label = combined_label.join(&ext_label);
-        }
-        let setting_config_false = fields.configurable == Some(false);
-        match &target_fields {
-            None => {
-                if !extensible {
-                    return Err(invariant("a new property on a non-extensible target"));
+            if !result.is_truthy() {
+                return Ok(false);
+            }
+            let invariant = |what: &str| {
+                Self::integrity_type_error("a defineProperty trap result the target allows", what)
+            };
+            let target_fields =
+                self.proxy_target_descriptor_fields(module, target, &key, depth + 1)?;
+            if let Some(target_label) = self.take_pending_hostcall_result_label() {
+                combined_label = combined_label.join(&target_label);
+            }
+            let extensible = self.object_is_extensible(module, target, depth + 1)?;
+            if let Some(ext_label) = self.take_pending_hostcall_result_label() {
+                combined_label = combined_label.join(&ext_label);
+            }
+            let setting_config_false = fields.configurable == Some(false);
+            match &target_fields {
+                None => {
+                    if !extensible {
+                        return Err(invariant("a new property on a non-extensible target"));
+                    }
+                    if setting_config_false {
+                        return Err(invariant("a non-configurable property the target lacks"));
+                    }
                 }
-                if setting_config_false {
-                    return Err(invariant("a non-configurable property the target lacks"));
+                Some(target_fields) => {
+                    if !Self::descriptor_is_compatible(extensible, &fields, Some(target_fields)) {
+                        return Err(invariant("a descriptor incompatible with the target's"));
+                    }
+                    if setting_config_false && target_fields.configurable == Some(true) {
+                        return Err(invariant(
+                            "a configurable property defined non-configurable",
+                        ));
+                    }
+                    if target_fields.is_data()
+                        && target_fields.configurable != Some(true)
+                        && target_fields.writable == Some(true)
+                        && fields.writable == Some(false)
+                    {
+                        return Err(invariant(
+                            "a non-configurable writable property made non-writable",
+                        ));
+                    }
                 }
             }
-            Some(target_fields) => {
-                if !Self::descriptor_is_compatible(extensible, &fields, Some(target_fields)) {
-                    return Err(invariant("a descriptor incompatible with the target's"));
-                }
-                if setting_config_false && target_fields.configurable == Some(true) {
-                    return Err(invariant(
-                        "a configurable property defined non-configurable",
-                    ));
-                }
-                if target_fields.is_data()
-                    && target_fields.configurable != Some(true)
-                    && target_fields.writable == Some(true)
-                    && fields.writable == Some(false)
-                {
-                    return Err(invariant(
-                        "a non-configurable writable property made non-writable",
-                    ));
-                }
+            if label != &Label::Public {
+                self.join_object_mutation_label(object_id, label)?;
             }
-        }
-        if label != &Label::Public {
-            self.join_object_mutation_label(object_id, label)?;
-        }
+            Ok(true)
+        })();
+        // Restore observed labels on both success and invariant-violation
+        // error exits so a caught TypeError cannot leak Secret target state.
         if combined_label != Label::Public {
             self.join_into_pending_hostcall_result_label(Some(combined_label))?;
+            self.observe_scoped_callback_result()?;
         }
-        Ok(true)
+        outcome
     }
 }
 

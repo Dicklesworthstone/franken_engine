@@ -1069,7 +1069,7 @@ impl InterpreterCore {
             ModuleResolutionTarget::Native(_) => Err(InterpreterError::ModuleResolutionFailed {
                 specifier: specifier.to_string(),
                 reason: ModuleResolutionFailureReason::Other(
-                    "ERR_INVALID_URL_SCHEME: a CommonJS package import must resolve to a file"
+                    "ERR_INVALID_URL_SCHEME: a CommonJS package import cannot target a Node core module; it must resolve to a file"
                         .to_string(),
                 ),
             }),
@@ -1663,6 +1663,7 @@ mod tests {
         // URLs. Adding ESM support must not widen this separate boundary.
         let error = core.resolve_bare_require_specifier("#path").unwrap_err();
         assert!(error.to_string().contains("ERR_INVALID_URL_SCHEME"));
+        assert!(error.to_string().contains("Node core module"));
         let invalid = core.resolve_bare_import_specifier("#invalid").unwrap_err();
         assert!(invalid.to_string().contains("ERR_INVALID_PACKAGE_TARGET"));
         let opaque = core.resolve_bare_import_specifier("#opaque").unwrap_err();

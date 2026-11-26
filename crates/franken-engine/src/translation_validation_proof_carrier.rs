@@ -1306,6 +1306,752 @@ fn civil_from_days(days: i64) -> (i32, u32, u32) {
     (year, month, day)
 }
 
+/// Live, non-fixture FE-CLAIM-017 translation-validation producer
+/// (`bd-performance-conformance-bridge-tu32j.1.10`).
+///
+/// Drives:
+/// 1. Real end-to-end JavaScript compiler lowering (`parse_module` ->
+///    `Ir0Module` -> `lower_ir0_to_ir3`), checking non-empty IR3 output,
+///    pass witnesses, isomorphism ledger entries, and byte-identical repeat
+///    lowering.
+/// 2. All six G.6 differential abstract-interpreter validators (exceptions,
+///    async/await, generators, iterator protocol, hostcall capabilities, and
+///    IFC label propagation) across BOTH their positive faithful-lowering
+///    corpora AND their negative semantics-breaking mutation controls.
+///
+/// Fails closed if ANY compiler lowering, positive differential check, or
+/// negative mutation-rejection soundness control fails — refusing to emit a
+/// `Proven` / `Passed` artifact or G.9 proof bundle.
+#[cfg(feature = "governance-surfaces")]
+pub mod live_producer {
+    use std::path::Path;
+
+    use serde::{Deserialize, Serialize};
+
+    use super::{
+        SlotSpecification, TranslationValidationError, TranslationValidationProof,
+        TranslationValidationWitnessArtifact, ValidationResult, append_str,
+        create_slot_specification, emit_fe_claim_017_proof_bundle,
+        emit_translation_validation_witness_artifact, sha256_hex,
+    };
+    use crate::async_translation_validation::{
+        self as async_val, LoweringMutation as AsyncMutation,
+    };
+    use crate::exception_translation_validator::{
+        self as exc_val, ExceptionValidationContext, SemanticsBreakingTransform as ExcBreak,
+    };
+    use crate::generator_translation_validator::{
+        self as gen_val, LoweringMutation as GenMutation,
+    };
+    use crate::hostcall_capability_translation_validator::{
+        self as host_val, HostValidationContext, SemanticsBreakingTransform as HostBreak,
+    };
+    use crate::ifc_label_translation_validator::{
+        self as ifc_val, IfcValidationContext, SemanticsBreakingTransform as IfcBreak,
+    };
+    use crate::ir_contract::Ir0Module;
+    use crate::iterator_protocol_translation_validator::{
+        self as iter_val, IterValidationContext, SemanticsBreakingTransform as IterBreak,
+    };
+    use crate::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+    use crate::parser_api_stability::parse_module;
+    use crate::proof_schema::ProofProducerArtifact;
+    use crate::security_epoch::SecurityEpoch;
+    use crate::slot_registry::SlotId;
+
+    /// Stable validator identifier for the live FE-CLAIM-017 producer.
+    pub const LIVE_TRANSLATION_VALIDATOR_ID: &str =
+        "franken-live-differential-translation-validator";
+
+    /// Configuration for a live FE-CLAIM-017 translation-validation run.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct LiveFeClaim017Config {
+        pub zone: String,
+        pub timestamp_ns: u64,
+        pub security_epoch: SecurityEpoch,
+        /// Non-empty `(program_name, javascript_source)` entries lowered through
+        /// the live `parse_module` -> `lower_ir0_to_ir3` compiler pipeline.
+        pub compiler_sources: Vec<(String, String)>,
+    }
+
+    impl LiveFeClaim017Config {
+        /// Default non-empty JavaScript corpus exercising every G.6 feature class.
+        pub fn default_corpus() -> Self {
+            Self {
+                zone: "fe-claim-017-live".to_string(),
+                timestamp_ns: 0,
+                security_epoch: SecurityEpoch::from_raw(1),
+                compiler_sources: vec![
+                    (
+                        "exception_try_catch_finally".to_string(),
+                        "let out = 0; try { out = 1; throw 7; } catch (e) { out = out + e; } finally { out = out + 10; } out;".to_string(),
+                    ),
+                    (
+                        "async_await_sequence".to_string(),
+                        "async function fetchSteps(x) { const a = await x; return a + 1; } fetchSteps(41);".to_string(),
+                    ),
+                    (
+                        "generator_yield_state_machine".to_string(),
+                        "function* seq(n) { yield n; yield n + 1; return n + 2; } seq(10);".to_string(),
+                    ),
+                    (
+                        "iterator_for_of_break".to_string(),
+                        "function sumUntil(xs) { let s = 0; for (const x of xs) { if (x < 0) { break; } s = s + x; } return s; } sumUntil([1, 2, -1, 9]);".to_string(),
+                    ),
+                    (
+                        "control_flow_and_arithmetic".to_string(),
+                        "let acc = 0; for (let i = 0; i < 4; i = i + 1) { if (i % 2 === 0) { acc = acc + i * 3; } else { acc = acc + 1; } } acc;".to_string(),
+                    ),
+                    (
+                        "closure_and_lexical_scope".to_string(),
+                        "function makeAdder(base) { return function(x) { return base + x; }; } const add5 = makeAdder(5); add5(12);".to_string(),
+                    ),
+                ],
+            }
+        }
+    }
+
+    /// Summary of one real JS -> IR0 -> IR1 -> IR2 -> IR3 compiler lowering check.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct CompilerLoweringSummary {
+        pub program_name: String,
+        pub ir1_ops: usize,
+        pub ir2_ops: usize,
+        pub ir3_instructions: usize,
+        pub pass_witnesses: usize,
+        pub isomorphism_entries: usize,
+        pub source_digest: String,
+        pub ir3_digest: String,
+        pub deterministic_replay_ok: bool,
+    }
+
+    /// Summary of one G.6 differential abstract-interpreter validator class.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ValidatorClassSummary {
+        pub class_name: String,
+        pub positive_passed: u32,
+        pub positive_total: u32,
+        pub negative_mutations_rejected: u32,
+        pub negative_mutation_classes_verified: u32,
+        pub failures: Vec<String>,
+    }
+
+    /// Complete live FE-CLAIM-017 run report binding the proof carrier, witness,
+    /// and strict E6 `ProofProducerArtifact`.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct LiveFeClaim017Report {
+        pub proof: TranslationValidationProof,
+        pub witness: TranslationValidationWitnessArtifact,
+        pub e6_artifact: ProofProducerArtifact,
+        pub compiler_lowerings: Vec<CompilerLoweringSummary>,
+        pub validator_summaries: Vec<ValidatorClassSummary>,
+    }
+
+    /// Execute live compiler lowering (IR0->IR3) plus all six G.6 differential
+    /// translation validators (positive + negative soundness controls) and build
+    /// the fail-closed FE-CLAIM-017 proof & E6 artifacts.
+    pub fn run_live_fe_claim_017_validation(
+        config: &LiveFeClaim017Config,
+    ) -> Result<LiveFeClaim017Report, TranslationValidationError> {
+        let mut failures: Vec<String> = Vec::new();
+        let mut logs: Vec<String> = Vec::new();
+        let mut source_preimage: Vec<u8> = Vec::new();
+        let mut target_preimage: Vec<u8> = Vec::new();
+        let mut compiler_lowerings: Vec<CompilerLoweringSummary> = Vec::new();
+
+        let mut total_cases: u32 = 0;
+        let mut passed_cases: u32 = 0;
+
+        if config.compiler_sources.is_empty() {
+            failures.push(
+                "compiler_sources must be non-empty; refusing to certify empty transformation set"
+                    .to_string(),
+            );
+        }
+
+        // Stage 1: real non-empty JS -> IR0 -> IR1 -> IR2 -> IR3 lowering + replay determinism.
+        for (name, source) in &config.compiler_sources {
+            total_cases = total_cases.saturating_add(1);
+            append_str(&mut source_preimage, name);
+            append_str(&mut source_preimage, source);
+            let src_digest = sha256_hex(source.as_bytes());
+            if source.trim().is_empty() {
+                failures.push(format!("compiler program `{name}` is empty"));
+                continue;
+            }
+            let tree = match parse_module(source) {
+                Ok(t) => t,
+                Err(err) => {
+                    failures.push(format!("parse_module failed for `{name}`: {err}"));
+                    continue;
+                }
+            };
+            let ir0 = Ir0Module::from_syntax_tree(tree, name.as_str());
+            let ctx = LoweringContext::new(
+                format!("trace-fe-claim-017-{name}"),
+                format!("decision-fe-claim-017-{name}"),
+                "policy-fe-claim-017-live",
+            );
+            let out_a = match lower_ir0_to_ir3(&ir0, &ctx) {
+                Ok(o) => o,
+                Err(err) => {
+                    failures.push(format!("lower_ir0_to_ir3 failed for `{name}`: {err}"));
+                    continue;
+                }
+            };
+            let out_b = match lower_ir0_to_ir3(&ir0, &ctx) {
+                Ok(o) => o,
+                Err(err) => {
+                    failures.push(format!(
+                        "repeat lower_ir0_to_ir3 failed for `{name}`: {err}"
+                    ));
+                    continue;
+                }
+            };
+
+            let ir3_bytes_a = serde_json::to_vec(&out_a.ir3).unwrap_or_default();
+            let ir3_bytes_b = serde_json::to_vec(&out_b.ir3).unwrap_or_default();
+            let witness_bytes_a = serde_json::to_vec(&out_a.witnesses).unwrap_or_default();
+            let witness_bytes_b = serde_json::to_vec(&out_b.witnesses).unwrap_or_default();
+            let iso_bytes_a = serde_json::to_vec(&out_a.isomorphism_ledger).unwrap_or_default();
+
+            let deterministic_replay_ok =
+                ir3_bytes_a == ir3_bytes_b && witness_bytes_a == witness_bytes_b;
+            let non_empty_ok = !out_a.ir3.instructions.is_empty()
+                && !out_a.witnesses.is_empty()
+                && !out_a.isomorphism_ledger.is_empty();
+
+            let mut target_hash_buf = Vec::new();
+            target_hash_buf.extend_from_slice(&ir3_bytes_a);
+            target_hash_buf.extend_from_slice(&witness_bytes_a);
+            target_hash_buf.extend_from_slice(&iso_bytes_a);
+            let ir3_digest = sha256_hex(&target_hash_buf);
+            append_str(&mut target_preimage, name);
+            append_str(&mut target_preimage, &ir3_digest);
+
+            if !non_empty_ok {
+                failures.push(format!(
+                    "lowering `{name}` produced empty IR3/witness/isomorphism artifacts"
+                ));
+            } else if !deterministic_replay_ok {
+                failures.push(format!(
+                    "lowering `{name}` drifted between two identical IR0->IR3 runs"
+                ));
+            } else {
+                passed_cases = passed_cases.saturating_add(1);
+            }
+
+            compiler_lowerings.push(CompilerLoweringSummary {
+                program_name: name.clone(),
+                ir1_ops: out_a.ir1.ops.len(),
+                ir2_ops: out_a.ir2.ops.len(),
+                ir3_instructions: out_a.ir3.instructions.len(),
+                pass_witnesses: out_a.witnesses.len(),
+                isomorphism_entries: out_a.isomorphism_ledger.len(),
+                source_digest: src_digest,
+                ir3_digest,
+                deterministic_replay_ok,
+            });
+        }
+        logs.push(format!(
+            "compiler_lowering: {}/{} real JS->IR3 programs lowered deterministically",
+            compiler_lowerings
+                .iter()
+                .filter(|c| c.deterministic_replay_ok && c.ir3_instructions > 0)
+                .count(),
+            config.compiler_sources.len()
+        ));
+
+        // Stage 2: all six real G.6 differential abstract-interpreter validators.
+        let validator_summaries = vec![
+            run_exception_validator(&mut source_preimage, &mut target_preimage),
+            run_async_validator(&mut source_preimage, &mut target_preimage),
+            run_generator_validator(&mut source_preimage, &mut target_preimage),
+            run_iterator_validator(&mut source_preimage, &mut target_preimage),
+            run_hostcall_validator(&mut source_preimage, &mut target_preimage),
+            run_ifc_validator(&mut source_preimage, &mut target_preimage),
+        ];
+
+        for summary in &validator_summaries {
+            total_cases = total_cases
+                .saturating_add(summary.positive_total)
+                .saturating_add(summary.negative_mutation_classes_verified);
+            passed_cases = passed_cases
+                .saturating_add(summary.positive_passed)
+                .saturating_add(summary.negative_mutation_classes_verified);
+            if !summary.failures.is_empty() {
+                failures.extend(summary.failures.iter().cloned());
+            }
+            logs.push(format!(
+                "g6_validator[{}]: positive={}/{}, negative_mutations_rejected={}, classes_verified={}",
+                summary.class_name,
+                summary.positive_passed,
+                summary.positive_total,
+                summary.negative_mutations_rejected,
+                summary.negative_mutation_classes_verified
+            ));
+        }
+
+        let source_spec: SlotSpecification = create_slot_specification(
+            SlotId::new("fe-claim-017-source-ir0")
+                .map_err(|e| TranslationValidationError::InternalError(e.to_string()))?,
+            &source_preimage,
+            "javascript+ir0",
+        );
+        let target_spec: SlotSpecification = create_slot_specification(
+            SlotId::new("fe-claim-017-target-ir3")
+                .map_err(|e| TranslationValidationError::InternalError(e.to_string()))?,
+            &target_preimage,
+            "ir3+differential-validators",
+        );
+
+        let success_rate_percent = (u64::from(passed_cases) * 100)
+            .checked_div(u64::from(total_cases))
+            .unwrap_or(0) as u32;
+        let validation_result =
+            if failures.is_empty() && total_cases > 0 && passed_cases == total_cases {
+                ValidationResult::Success {
+                    test_cases_passed: passed_cases,
+                    test_cases_total: total_cases,
+                    success_rate_percent: 100,
+                }
+            } else {
+                ValidationResult::Failed {
+                    test_cases_passed: passed_cases,
+                    test_cases_total: total_cases.max(1),
+                    success_rate_percent: success_rate_percent.min(99),
+                    failure_reasons: failures,
+                }
+            };
+
+        let proof_id = TranslationValidationProof::derive_proof_id(
+            &source_spec.code_digest,
+            &target_spec.code_digest,
+            config.timestamp_ns,
+            &config.zone,
+        )
+        .map_err(|e| TranslationValidationError::InternalError(e.to_string()))?;
+
+        let mut test_case_buf = Vec::new();
+        append_str(&mut test_case_buf, &source_spec.code_digest);
+        append_str(&mut test_case_buf, &target_spec.code_digest);
+        let test_case_digest = sha256_hex(&test_case_buf);
+
+        let transformation_witness =
+            serde_json::to_vec(&(&compiler_lowerings, &validator_summaries))
+                .map_err(|e| TranslationValidationError::InternalError(e.to_string()))?;
+
+        let proof = TranslationValidationProof {
+            proof_id,
+            source_spec,
+            target_spec,
+            validation_result,
+            validation_logs: logs,
+            formal_proof_ref: Some("proofs/lean4/TranslationValidation.lean".to_string()),
+            transformation_witness,
+            test_case_digest,
+            validation_timestamp_ns: config.timestamp_ns,
+            security_epoch: config.security_epoch,
+            zone: config.zone.clone(),
+        };
+
+        let witness =
+            TranslationValidationWitnessArtifact::from_proof(LIVE_TRANSLATION_VALIDATOR_ID, &proof);
+        let e6_artifact = witness.to_proof_producer_artifact();
+
+        Ok(LiveFeClaim017Report {
+            proof,
+            witness,
+            e6_artifact,
+            compiler_lowerings,
+            validator_summaries,
+        })
+    }
+
+    /// Run live FE-CLAIM-017 validation and materialize:
+    /// - `e6_proof_out` (optional): strict E6 `ProofProducerArtifact` JSON
+    ///   (written on both pass and fail so triage sees counterexamples, while
+    ///   strict validators still reject non-`Passed` artifacts).
+    /// - `g9_bundle_dir` (optional): witness artifact + G.9/G.10
+    ///   `FE-CLAIM-017.proof.json` bundle (refused fail-closed unless `proof.is_valid()`).
+    pub fn write_live_fe_claim_017_artifacts(
+        config: &LiveFeClaim017Config,
+        e6_proof_out: Option<&Path>,
+        g9_bundle_dir: Option<&Path>,
+    ) -> Result<LiveFeClaim017Report, TranslationValidationError> {
+        let report = run_live_fe_claim_017_validation(config)?;
+
+        if let Some(out_path) = e6_proof_out {
+            if let Some(parent) = out_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    TranslationValidationError::StorageFailed(format!(
+                        "creating parent dir {}: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+            let json = serde_json::to_string_pretty(&report.e6_artifact).map_err(|e| {
+                TranslationValidationError::StorageFailed(format!("serializing E6 artifact: {e}"))
+            })?;
+            std::fs::write(out_path, format!("{json}\n")).map_err(|e| {
+                TranslationValidationError::StorageFailed(format!(
+                    "writing E6 artifact {}: {e}",
+                    out_path.display()
+                ))
+            })?;
+        }
+
+        if let Some(bundle_dir) = g9_bundle_dir {
+            emit_translation_validation_witness_artifact(
+                &report.proof,
+                bundle_dir,
+                LIVE_TRANSLATION_VALIDATOR_ID,
+            )?;
+            // Fail closed if validation did not succeed — refuses to mint FE-CLAIM-017.proof.json.
+            emit_fe_claim_017_proof_bundle(&report.proof, bundle_dir)?;
+        }
+
+        Ok(report)
+    }
+
+    fn run_exception_validator(
+        source_preimage: &mut Vec<u8>,
+        target_preimage: &mut Vec<u8>,
+    ) -> ValidatorClassSummary {
+        let programs = exc_val::generate_exception_test_programs();
+        let mut positive_passed = 0u32;
+        let mut failures = Vec::new();
+        for p in &programs {
+            append_str(source_preimage, &p.name);
+            let ctx = ExceptionValidationContext::faithful(p.program.clone());
+            let res = ctx.validate();
+            if res.validation_successful && res.flow_equivalence_proven {
+                positive_passed = positive_passed.saturating_add(1);
+                append_str(target_preimage, &format!("exc:ok:{}", p.name));
+            } else {
+                failures.push(format!("exception positive `{}` failed", p.name));
+            }
+        }
+        let mut neg_rejected = 0u32;
+        let mut neg_classes_verified = 0u32;
+        for transform in [
+            ExcBreak::DropEnterFinally,
+            ExcBreak::DropCatchTarget,
+            ExcBreak::DropBeginTry,
+            ExcBreak::DropEndFinallyRethrow,
+        ] {
+            let mut caught_for_class = 0u32;
+            for p in &programs {
+                let lowered = exc_val::faithful_lower(&p.program);
+                if let Some(broken) = exc_val::apply_transform(&lowered, transform) {
+                    let res = ExceptionValidationContext::new(p.program.clone(), broken).validate();
+                    if !res.validation_successful {
+                        caught_for_class = caught_for_class.saturating_add(1);
+                    }
+                }
+            }
+            if caught_for_class == 0 {
+                failures.push(format!(
+                    "exception negative control `{transform:?}` failed to reject any mutated lowering"
+                ));
+            } else {
+                neg_rejected = neg_rejected.saturating_add(caught_for_class);
+                neg_classes_verified = neg_classes_verified.saturating_add(1);
+            }
+        }
+        ValidatorClassSummary {
+            class_name: "exception_g6a".to_string(),
+            positive_passed,
+            positive_total: programs.len() as u32,
+            negative_mutations_rejected: neg_rejected,
+            negative_mutation_classes_verified: neg_classes_verified,
+            failures,
+        }
+    }
+
+    fn run_async_validator(
+        source_preimage: &mut Vec<u8>,
+        target_preimage: &mut Vec<u8>,
+    ) -> ValidatorClassSummary {
+        let programs = async_val::generate_async_programs();
+        let mut positive_passed = 0u32;
+        let mut failures = Vec::new();
+        for p in &programs {
+            append_str(source_preimage, &p.name);
+            match async_val::verify_program(p) {
+                Ok(_) => {
+                    positive_passed = positive_passed.saturating_add(1);
+                    append_str(target_preimage, &format!("async:ok:{}", p.name));
+                }
+                Err(err) => {
+                    failures.push(format!("async positive `{}` failed: {err:?}", p.name));
+                }
+            }
+        }
+        let mut neg_rejected = 0u32;
+        let mut neg_classes_verified = 0u32;
+        for mutation in AsyncMutation::ALL {
+            let mut caught_for_class = 0u32;
+            for p in &programs {
+                let lowered = async_val::lower(&p.source);
+                if let Some(broken) = async_val::break_lowering(&lowered, mutation)
+                    && async_val::verify_async_translation(&p.name, p.category, &p.source, &broken)
+                        .is_err()
+                {
+                    caught_for_class = caught_for_class.saturating_add(1);
+                }
+            }
+            if caught_for_class == 0 {
+                failures.push(format!(
+                    "async negative control `{mutation:?}` failed to reject any mutated lowering"
+                ));
+            } else {
+                neg_rejected = neg_rejected.saturating_add(caught_for_class);
+                neg_classes_verified = neg_classes_verified.saturating_add(1);
+            }
+        }
+        ValidatorClassSummary {
+            class_name: "async_g6b".to_string(),
+            positive_passed,
+            positive_total: programs.len() as u32,
+            negative_mutations_rejected: neg_rejected,
+            negative_mutation_classes_verified: neg_classes_verified,
+            failures,
+        }
+    }
+
+    fn run_generator_validator(
+        source_preimage: &mut Vec<u8>,
+        target_preimage: &mut Vec<u8>,
+    ) -> ValidatorClassSummary {
+        let corpus = gen_val::generate_generator_corpus();
+        let mut failures = Vec::new();
+        for src in &corpus {
+            append_str(source_preimage, &src.program_id);
+        }
+        let positive_passed = match gen_val::validate_corpus(&corpus) {
+            Ok(report) => {
+                if !report.all_equivalent() {
+                    failures.push(format!(
+                        "generator positive corpus had {}/{} equivalent",
+                        report.equivalent, report.total
+                    ));
+                }
+                for ev in &report.events {
+                    append_str(target_preimage, &ev.trace_digest_hex);
+                }
+                report.equivalent as u32
+            }
+            Err(err) => {
+                failures.push(format!("generator validate_corpus error: {err:?}"));
+                0
+            }
+        };
+
+        let mut neg_rejected = 0u32;
+        let mut neg_classes_verified = 0u32;
+        for mutation in [
+            GenMutation::DropState(0),
+            GenMutation::CorruptReturn(Some(999_999)),
+        ] {
+            let mut caught_for_class = 0u32;
+            for src in &corpus {
+                let sm = gen_val::lower_to_state_machine(src);
+                let broken = gen_val::apply_mutation(&sm, &mutation);
+                match gen_val::validate_lowering(src, &broken) {
+                    Ok(w) if !w.equivalent => {
+                        caught_for_class = caught_for_class.saturating_add(1);
+                    }
+                    Err(_) => {
+                        caught_for_class = caught_for_class.saturating_add(1);
+                    }
+                    Ok(_) => {}
+                }
+            }
+            if caught_for_class == 0 {
+                failures.push(format!(
+                    "generator negative control `{mutation:?}` failed to reject any mutated lowering"
+                ));
+            } else {
+                neg_rejected = neg_rejected.saturating_add(caught_for_class);
+                neg_classes_verified = neg_classes_verified.saturating_add(1);
+            }
+        }
+        ValidatorClassSummary {
+            class_name: "generator_g6c".to_string(),
+            positive_passed,
+            positive_total: corpus.len() as u32,
+            negative_mutations_rejected: neg_rejected,
+            negative_mutation_classes_verified: neg_classes_verified,
+            failures,
+        }
+    }
+
+    fn run_iterator_validator(
+        source_preimage: &mut Vec<u8>,
+        target_preimage: &mut Vec<u8>,
+    ) -> ValidatorClassSummary {
+        let programs = iter_val::generate_iterator_test_programs();
+        let mut positive_passed = 0u32;
+        let mut failures = Vec::new();
+        for p in &programs {
+            append_str(source_preimage, &p.name);
+            let res = IterValidationContext::faithful(p.program.clone()).validate();
+            if res.validation_successful && res.flow_equivalence_proven {
+                positive_passed = positive_passed.saturating_add(1);
+                append_str(target_preimage, &format!("iter:ok:{}", p.name));
+            } else {
+                failures.push(format!("iterator positive `{}` failed", p.name));
+            }
+        }
+        let mut neg_rejected = 0u32;
+        let mut neg_classes_verified = 0u32;
+        for transform in [
+            IterBreak::DropIteratorClose,
+            IterBreak::DropGetIterator,
+            IterBreak::DropForInProtoKeys,
+        ] {
+            let mut caught_for_class = 0u32;
+            for p in &programs {
+                let lowered = iter_val::faithful_lower(&p.program);
+                if let Some(broken) = iter_val::apply_transform(&lowered, transform) {
+                    let res = IterValidationContext::new(p.program.clone(), broken).validate();
+                    if !res.validation_successful {
+                        caught_for_class = caught_for_class.saturating_add(1);
+                    }
+                }
+            }
+            if caught_for_class == 0 {
+                failures.push(format!(
+                    "iterator negative control `{transform:?}` failed to reject any mutated lowering"
+                ));
+            } else {
+                neg_rejected = neg_rejected.saturating_add(caught_for_class);
+                neg_classes_verified = neg_classes_verified.saturating_add(1);
+            }
+        }
+        ValidatorClassSummary {
+            class_name: "iterator_g6d".to_string(),
+            positive_passed,
+            positive_total: programs.len() as u32,
+            negative_mutations_rejected: neg_rejected,
+            negative_mutation_classes_verified: neg_classes_verified,
+            failures,
+        }
+    }
+
+    fn run_hostcall_validator(
+        source_preimage: &mut Vec<u8>,
+        target_preimage: &mut Vec<u8>,
+    ) -> ValidatorClassSummary {
+        let programs = host_val::generate_hostcall_test_programs();
+        let mut positive_passed = 0u32;
+        let mut failures = Vec::new();
+        for p in &programs {
+            append_str(source_preimage, &p.name);
+            let res = HostValidationContext::faithful(p.program.clone()).validate();
+            if res.validation_successful && res.flow_equivalence_proven {
+                positive_passed = positive_passed.saturating_add(1);
+                append_str(target_preimage, &format!("host:ok:{}", p.name));
+            } else {
+                failures.push(format!("hostcall positive `{}` failed", p.name));
+            }
+        }
+        let mut neg_rejected = 0u32;
+        let mut neg_classes_verified = 0u32;
+        for transform in [
+            HostBreak::DropCapabilityWitness,
+            HostBreak::DropPostCallState,
+            HostBreak::MutateArgs,
+        ] {
+            let mut caught_for_class = 0u32;
+            for p in &programs {
+                let lowered = host_val::faithful_lower(&p.program);
+                if let Some(broken) = host_val::apply_transform(&lowered, transform) {
+                    let res = HostValidationContext::new(p.program.clone(), broken).validate();
+                    if !res.validation_successful {
+                        caught_for_class = caught_for_class.saturating_add(1);
+                    }
+                }
+            }
+            if caught_for_class == 0 {
+                failures.push(format!(
+                    "hostcall negative control `{transform:?}` failed to reject any mutated lowering"
+                ));
+            } else {
+                neg_rejected = neg_rejected.saturating_add(caught_for_class);
+                neg_classes_verified = neg_classes_verified.saturating_add(1);
+            }
+        }
+        ValidatorClassSummary {
+            class_name: "hostcall_g6e".to_string(),
+            positive_passed,
+            positive_total: programs.len() as u32,
+            negative_mutations_rejected: neg_rejected,
+            negative_mutation_classes_verified: neg_classes_verified,
+            failures,
+        }
+    }
+
+    fn run_ifc_validator(
+        source_preimage: &mut Vec<u8>,
+        target_preimage: &mut Vec<u8>,
+    ) -> ValidatorClassSummary {
+        let programs = ifc_val::generate_ifc_test_programs();
+        let mut positive_passed = 0u32;
+        let mut failures = Vec::new();
+        for p in &programs {
+            append_str(source_preimage, &p.name);
+            let res =
+                IfcValidationContext::faithful(p.program.clone(), p.trusted.clone()).validate();
+            if res.validation_successful && res.flow_equivalence_proven {
+                positive_passed = positive_passed.saturating_add(1);
+                append_str(target_preimage, &format!("ifc:ok:{}", p.name));
+            } else {
+                failures.push(format!("ifc positive `{}` failed", p.name));
+            }
+        }
+        let mut neg_rejected = 0u32;
+        let mut neg_classes_verified = 0u32;
+        for transform in [
+            IfcBreak::DropJoinInput,
+            IfcBreak::WeakenJoinResult,
+            IfcBreak::OverclassifyJoinResult,
+        ] {
+            let mut caught_for_class = 0u32;
+            for p in &programs {
+                let lowered = ifc_val::faithful_lower(&p.program);
+                if let Some(broken) = ifc_val::apply_transform(&lowered, transform) {
+                    let res =
+                        IfcValidationContext::new(p.program.clone(), broken, p.trusted.clone())
+                            .validate();
+                    if !res.validation_successful {
+                        caught_for_class = caught_for_class.saturating_add(1);
+                    }
+                }
+            }
+            if caught_for_class == 0 {
+                failures.push(format!(
+                    "ifc negative control `{transform:?}` failed to reject any mutated lowering"
+                ));
+            } else {
+                neg_rejected = neg_rejected.saturating_add(caught_for_class);
+                neg_classes_verified = neg_classes_verified.saturating_add(1);
+            }
+        }
+        ValidatorClassSummary {
+            class_name: "ifc_g6f".to_string(),
+            positive_passed,
+            positive_total: programs.len() as u32,
+            negative_mutations_rejected: neg_rejected,
+            negative_mutation_classes_verified: neg_classes_verified,
+            failures,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

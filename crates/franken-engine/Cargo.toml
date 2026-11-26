@@ -209,6 +209,11 @@ path = "src/bin/franken_lean_proof_producer.rs"
 required-features = ["governance-surfaces"]
 
 [[bin]]
+name = "franken_translation_validation_producer"
+path = "src/bin/franken_translation_validation_producer.rs"
+required-features = ["governance-surfaces"]
+
+[[bin]]
 name = "franken_lowering_gap_inventory"
 path = "src/bin/franken_lowering_gap_inventory.rs"
 required-features = ["governance-surfaces"]

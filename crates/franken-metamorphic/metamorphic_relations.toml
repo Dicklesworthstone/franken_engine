@@ -101,18 +101,18 @@ enabled = true
 [[relations]]
 id = "execution_gc_timing_independence"
 subsystem = "execution"
-description = "DISABLED: historical toy gc_schedule relation; real-engine evaluation does not expose a configurable GC schedule yet (bd-x9t1n.5)."
+description = "GC stress schedule (set_gc_stress_interval) and dead-object churn preserve observable execution outcomes on the real engine."
 oracle = "canonical_output_equality"
 budget_pairs = 1000
-enabled = false
+enabled = true
 
 [[relations]]
 id = "execution_stack_depth_independence"
 subsystem = "execution"
-description = "DISABLED: historical toy stack_limit relation; real-engine evaluation does not expose a per-run stack-limit override yet (bd-x9t1n.5)."
+description = "Per-run call-depth limits (max_call_depth) and recursive-vs-iterative lowering preserve observable execution outcomes on the real engine."
 oracle = "canonical_output_equality"
 budget_pairs = 1000
-enabled = false
+enabled = true
 
 [[relations]]
 id = "execution_prototype_chain_equivalence"
@@ -125,7 +125,7 @@ enabled = true
 [[relations]]
 id = "execution_promise_resolution_order_stability"
 subsystem = "execution"
-description = "DISABLED: historical toy promise_batch relation; real-engine evaluation does not expose promise batching or scheduler overrides yet (bd-x9t1n.5)."
+description = "Promise microtask resolution order and side-effect traces remain deterministic across QuickJS/V8 lanes and equivalent Promise compositions."
 oracle = "side_effect_trace_equality"
 budget_pairs = 1000
-enabled = false
+enabled = true

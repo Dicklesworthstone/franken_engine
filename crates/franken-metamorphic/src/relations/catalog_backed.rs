@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::engine_adapter::{EngineEval, EngineEvalAdapter, ParseOutcome};
+use crate::engine_adapter::{
+    ConfiguredEngineEval, EngineEval, EngineEvalAdapter, EvalProfile, ParseOutcome, RealExecOptions,
+};
 use crate::relation::{
     ChoiceStream, Equivalence, GeneratedCase, GeneratedPair, GenerationChoice, MetamorphicRelation,
     PropertyContract, RelationSpec, default_generator_id,
@@ -87,19 +89,32 @@ impl CatalogBackedRelation {
         Ok(result)
     }
 
-    fn unsupported_real_engine_option_relation(relation_id: &str) -> Option<&'static str> {
-        match relation_id {
-            "execution_gc_timing_independence" => {
-                Some("real engine evaluation does not expose a configurable GC schedule")
-            }
-            "execution_stack_depth_independence" => {
-                Some("real engine evaluation does not expose a per-run stack-limit override")
-            }
-            "execution_promise_resolution_order_stability" => Some(
-                "real engine evaluation does not expose a promise batching or scheduler override",
-            ),
-            _ => None,
+    fn real_configured_execution_or_diverge(
+        result: ConfiguredEngineEval,
+        side: &str,
+    ) -> Result<ConfiguredEngineEval, Equivalence> {
+        if result.parse_outcome == ParseOutcome::Rejected {
+            return Err(Equivalence::Diverged {
+                detail: format!(
+                    "{side} real-engine parse rejected execution relation source; corpus must be engine-valid (bd-x9t1n.7)"
+                ),
+            });
         }
+        if result.ir_digest.is_none() {
+            return Err(Equivalence::Diverged {
+                detail: format!(
+                    "{side} real lowering pipeline failed for execution relation source"
+                ),
+            });
+        }
+        if result.exec_value.is_none() {
+            return Err(Equivalence::Diverged {
+                detail: format!(
+                    "{side} real-engine execution failed for execution relation source"
+                ),
+            });
+        }
+        Ok(result)
     }
 
     fn parser_oracle(&self, pair: &GeneratedPair) -> Equivalence {
@@ -222,34 +237,228 @@ impl CatalogBackedRelation {
     }
 
     fn execution_oracle(&self, pair: &GeneratedPair) -> Equivalence {
+        let adapter = EngineEvalAdapter::new();
         match self.relation_id() {
-            "execution_gc_timing_independence"
-            | "execution_stack_depth_independence"
-            | "execution_promise_resolution_order_stability" => {
-                let reason = Self::unsupported_real_engine_option_relation(self.relation_id())
-                    .expect("relation id matched unsupported option relation");
-                Equivalence::Diverged {
-                    detail: format!(
-                        "relation {} is disabled until its historical toy ExecOptions knob is mapped to real engine configuration or retired from the catalog: {reason} (bd-x9t1n.5)",
-                        self.relation_id()
-                    ),
+            "execution_gc_timing_independence" => {
+                let normal_opts = RealExecOptions::default();
+                let stress_opts = RealExecOptions {
+                    gc_stress_interval: Some(8),
+                    ..RealExecOptions::default()
+                };
+                let input_normal = match Self::real_configured_execution_or_diverge(
+                    adapter.evaluate_with_options(&pair.input_source, normal_opts),
+                    "input_normal_gc",
+                ) {
+                    Ok(result) => result,
+                    Err(error) => return error,
+                };
+                let input_stress = match Self::real_configured_execution_or_diverge(
+                    adapter.evaluate_with_options(&pair.input_source, stress_opts),
+                    "input_stress_gc",
+                ) {
+                    Ok(result) => result,
+                    Err(error) => return error,
+                };
+                let input_replay = match Self::real_configured_execution_or_diverge(
+                    adapter.evaluate_with_options(&pair.input_source, stress_opts),
+                    "input_stress_gc_replay",
+                ) {
+                    Ok(result) => result,
+                    Err(error) => return error,
+                };
+                let variant_normal = match Self::real_configured_execution_or_diverge(
+                    adapter.evaluate_with_options(&pair.variant_source, normal_opts),
+                    "variant_normal_gc",
+                ) {
+                    Ok(result) => result,
+                    Err(error) => return error,
+                };
+                let variant_stress = match Self::real_configured_execution_or_diverge(
+                    adapter.evaluate_with_options(&pair.variant_source, stress_opts),
+                    "variant_stress_gc",
+                ) {
+                    Ok(result) => result,
+                    Err(error) => return error,
+                };
+
+                if input_stress != input_replay {
+                    return Equivalence::Diverged {
+                        detail: format!(
+                            "real-engine GC stress replay is nondeterministic: first={input_stress:?} replay={input_replay:?}"
+                        ),
+                    };
                 }
+                if input_stress.gc_collections <= input_normal.gc_collections
+                    || variant_stress.gc_collections <= variant_normal.gc_collections
+                {
+                    return Equivalence::Diverged {
+                        detail: format!(
+                            "GC stress schedule did not trigger additional real collections: input(stress={}, normal={}) variant(stress={}, normal={})",
+                            input_stress.gc_collections,
+                            input_normal.gc_collections,
+                            variant_stress.gc_collections,
+                            variant_normal.gc_collections,
+                        ),
+                    };
+                }
+                if input_normal.exec_value != input_stress.exec_value
+                    || input_normal.exec_value != variant_normal.exec_value
+                    || input_normal.exec_value != variant_stress.exec_value
+                {
+                    return Equivalence::Diverged {
+                        detail: format!(
+                            "real-engine GC schedule or dead-object churn changed observable value: input_normal={:?} input_stress={:?} variant_normal={:?} variant_stress={:?}",
+                            input_normal.exec_value,
+                            input_stress.exec_value,
+                            variant_normal.exec_value,
+                            variant_stress.exec_value,
+                        ),
+                    };
+                }
+                Equivalence::Equivalent
+            }
+            "execution_stack_depth_independence" => {
+                let tight_opts = RealExecOptions {
+                    max_call_depth: Some(32),
+                    ..RealExecOptions::default()
+                };
+                let spacious_opts = RealExecOptions {
+                    max_call_depth: Some(256),
+                    ..RealExecOptions::default()
+                };
+                let input_tight = match Self::real_configured_execution_or_diverge(
+                    adapter.evaluate_with_options(&pair.input_source, tight_opts),
+                    "input_tight_stack",
+                ) {
+                    Ok(result) => result,
+                    Err(error) => return error,
+                };
+                let input_spacious = match Self::real_configured_execution_or_diverge(
+                    adapter.evaluate_with_options(&pair.input_source, spacious_opts),
+                    "input_spacious_stack",
+                ) {
+                    Ok(result) => result,
+                    Err(error) => return error,
+                };
+                let input_replay = match Self::real_configured_execution_or_diverge(
+                    adapter.evaluate_with_options(&pair.input_source, tight_opts),
+                    "input_tight_stack_replay",
+                ) {
+                    Ok(result) => result,
+                    Err(error) => return error,
+                };
+                let variant_tight = match Self::real_configured_execution_or_diverge(
+                    adapter.evaluate_with_options(&pair.variant_source, tight_opts),
+                    "variant_tight_stack",
+                ) {
+                    Ok(result) => result,
+                    Err(error) => return error,
+                };
+                let variant_spacious = match Self::real_configured_execution_or_diverge(
+                    adapter.evaluate_with_options(&pair.variant_source, spacious_opts),
+                    "variant_spacious_stack",
+                ) {
+                    Ok(result) => result,
+                    Err(error) => return error,
+                };
+
+                if input_tight != input_replay {
+                    return Equivalence::Diverged {
+                        detail: format!(
+                            "real-engine stack-depth replay is nondeterministic: first={input_tight:?} replay={input_replay:?}"
+                        ),
+                    };
+                }
+                if input_tight.exec_value != input_spacious.exec_value
+                    || input_tight.exec_value != variant_tight.exec_value
+                    || input_tight.exec_value != variant_spacious.exec_value
+                {
+                    return Equivalence::Diverged {
+                        detail: format!(
+                            "real-engine call-depth limit or recursive/iterative form changed observable value: input_tight={:?} input_spacious={:?} variant_tight={:?} variant_spacious={:?}",
+                            input_tight.exec_value,
+                            input_spacious.exec_value,
+                            variant_tight.exec_value,
+                            variant_spacious.exec_value,
+                        ),
+                    };
+                }
+                Equivalence::Equivalent
+            }
+            "execution_promise_resolution_order_stability" => {
+                let input_qjs = match Self::real_configured_execution_or_diverge(
+                    adapter.evaluate_lane(&pair.input_source, EvalProfile::QuickJs),
+                    "input_quickjs_promise",
+                ) {
+                    Ok(result) => result,
+                    Err(error) => return error,
+                };
+                let input_v8 = match Self::real_configured_execution_or_diverge(
+                    adapter.evaluate_lane(&pair.input_source, EvalProfile::V8),
+                    "input_v8_promise",
+                ) {
+                    Ok(result) => result,
+                    Err(error) => return error,
+                };
+                let input_replay = match Self::real_configured_execution_or_diverge(
+                    adapter.evaluate_lane(&pair.input_source, EvalProfile::QuickJs),
+                    "input_quickjs_promise_replay",
+                ) {
+                    Ok(result) => result,
+                    Err(error) => return error,
+                };
+                let variant_qjs = match Self::real_configured_execution_or_diverge(
+                    adapter.evaluate_lane(&pair.variant_source, EvalProfile::QuickJs),
+                    "variant_quickjs_promise",
+                ) {
+                    Ok(result) => result,
+                    Err(error) => return error,
+                };
+                let variant_v8 = match Self::real_configured_execution_or_diverge(
+                    adapter.evaluate_lane(&pair.variant_source, EvalProfile::V8),
+                    "variant_v8_promise",
+                ) {
+                    Ok(result) => result,
+                    Err(error) => return error,
+                };
+
+                if input_qjs != input_replay {
+                    return Equivalence::Diverged {
+                        detail: format!(
+                            "real-engine promise microtask replay is nondeterministic: first={input_qjs:?} replay={input_replay:?}"
+                        ),
+                    };
+                }
+                if input_qjs.console_output.is_empty() {
+                    return Equivalence::Diverged {
+                        detail: "promise resolution stability relation produced an empty microtask side-effect trace".to_string(),
+                    };
+                }
+                let expected = (&input_qjs.exec_value, &input_qjs.console_output);
+                if (&input_v8.exec_value, &input_v8.console_output) != expected
+                    || (&variant_qjs.exec_value, &variant_qjs.console_output) != expected
+                    || (&variant_v8.exec_value, &variant_v8.console_output) != expected
+                {
+                    return Equivalence::Diverged {
+                        detail: format!(
+                            "real-engine promise resolution trace diverged across lanes or compositions: input_qjs={:?} input_v8={:?} variant_qjs={:?} variant_v8={:?}",
+                            (&input_qjs.exec_value, &input_qjs.console_output),
+                            (&input_v8.exec_value, &input_v8.console_output),
+                            (&variant_qjs.exec_value, &variant_qjs.console_output),
+                            (&variant_v8.exec_value, &variant_v8.console_output),
+                        ),
+                    };
+                }
+                Equivalence::Equivalent
             }
             "execution_evaluation_order_determinism" | "execution_prototype_chain_equivalence" => {
-                // bd-x9t1n.4/.5: execution relations must exercise the REAL engine,
+                // bd-x9t1n.4/.5: execution relations exercise the REAL engine,
                 // not the historical toy execute_program/eval_binary stack. The
                 // adapter runs CanonicalEs2020Parser -> real lowering ->
                 // HybridRouter::eval and returns normalized values. We require
                 // input replay determinism, real parse/lower/exec success on both
                 // sides, and equal observable execution values for the generated
                 // value-preserving pair.
-                //
-                // Relations whose historical meaning depended on toy ExecOptions
-                // (`gc_schedule`, `stack_limit`, `promise_batch`) fail closed above
-                // and are disabled in the default catalog until the real engine
-                // exposes matching configuration. Keeping them green here would
-                // recreate the bd-q90jg false-assurance class.
-                let adapter = EngineEvalAdapter::new();
                 let input =
                     match Self::real_execution_or_diverge(&adapter, &pair.input_source, "input") {
                         Ok(result) => result,
@@ -540,26 +749,27 @@ fn generate_pair_for_relation(
             variant_source: "let second = 2; let first = 1; first + second;".to_string(),
         }),
         "execution_gc_timing_independence" => {
-            let base =
-                generate_arithmetic_program(machine, "execution_gc_timing_independence.base")?;
-            let variant =
-                inject_whitespace(&base, machine, "execution_gc_timing_independence.variant")?;
+            let iterations =
+                machine.int_inclusive("execution_gc_timing_independence.iterations", 12, 24)?;
+            let offset = machine.int_inclusive("execution_gc_timing_independence.offset", 1, 9)?;
             Some(GeneratedPair {
-                input_source: base.clone(),
-                variant_source: variant,
+                input_source: format!(
+                    "let total = 0; for (let i = 0; i < {iterations}; i++) {{ let live = {{ v: i + {offset} }}; total += live.v; }} total;"
+                ),
+                variant_source: format!(
+                    "let total = 0; for (let i = 0; i < {iterations}; i++) {{ let dead = {{ a: i, b: [i, i + 1] }}; let live = {{ v: i + {offset} }}; total += live.v; }} total;"
+                ),
             })
         }
         "execution_stack_depth_independence" => {
-            let depth = machine.int_inclusive("execution_stack_depth_independence.depth", 5, 24)?;
+            let depth = machine.int_inclusive("execution_stack_depth_independence.depth", 6, 18)?;
             Some(GeneratedPair {
-                // Engine-valid ES2020 (bd-x9t1n.7): the toy `recurse(...)` had no JS
-                // meaning and named-function recursion is separately broken (bd-g0aok),
-                // so model the depth value as a plain arithmetic binding (the toy
-                // parser has no `while`/function grammar) ending in an expression
-                // statement, not a top-level `return`. Both sides are identical, so the
-                // result is depth-independent. Parses + executes in toy AND real engine.
-                input_source: format!("let n = {depth}; let r = n + 0; r;"),
-                variant_source: format!("let n = {depth}; let r = (n) + 0; r;"),
+                input_source: format!(
+                    "function sumRec(n) {{ return n <= 0 ? 0 : n + sumRec(n - 1); }} sumRec({depth});"
+                ),
+                variant_source: format!(
+                    "let acc = 0; for (let i = 1; i <= {depth}; i++) {{ acc += i; }} acc;"
+                ),
             })
         }
         "execution_prototype_chain_equivalence" => {
@@ -576,15 +786,26 @@ fn generate_pair_for_relation(
                 ),
             })
         }
-        "execution_promise_resolution_order_stability" => Some(GeneratedPair {
-            // Engine-valid ES2020 (bd-x9t1n.7): the toy `promise(...)` had no JS
-            // grammar (and the toy parser has no array/member support), so model the
-            // ordered resolution as a fixed arithmetic sum ending in an expression
-            // statement, not a top-level `return`. The variant changes grouping but
-            // preserves value, so the real-engine oracle sees a non-identical pair.
-            input_source: "let order = 1 + 2 + 3 + 4; order;".to_string(),
-            variant_source: "let order = (1 + 2) + (3 + 4); order;".to_string(),
-        }),
+        "execution_promise_resolution_order_stability" => {
+            let first = machine.int_inclusive(
+                "execution_promise_resolution_order_stability.first",
+                1,
+                9,
+            )?;
+            let delta = machine.int_inclusive(
+                "execution_promise_resolution_order_stability.delta",
+                2,
+                11,
+            )?;
+            Some(GeneratedPair {
+                input_source: format!(
+                    "const trace = []; Promise.resolve({first}).then(v => {{ trace.push(v); return v + {delta}; }}).then(v => {{ trace.push(v); console.log(trace.join(',')); }}); 'settled';"
+                ),
+                variant_source: format!(
+                    "Promise.all([Promise.resolve({first}), Promise.resolve({first} + {delta})]).then(xs => {{ console.log(xs.join(',')); }}); 'settled';"
+                ),
+            })
+        }
         // Default fallback: engine-valid ES2020 (bd-x9t1n.8) — a bare expression
         // statement rather than a top-level `return` (rejected by the real engine).
         _ => Some(GeneratedPair {
@@ -1889,7 +2110,10 @@ mod tests {
     fn execution_oracle_equivalent_through_real_engine_bd_x9t1n_4() {
         let ids = [
             "execution_evaluation_order_determinism",
+            "execution_gc_timing_independence",
+            "execution_stack_depth_independence",
             "execution_prototype_chain_equivalence",
+            "execution_promise_resolution_order_stability",
         ];
         for id in ids {
             let rel = relation(
@@ -1986,17 +2210,36 @@ mod tests {
     }
 
     #[test]
-    fn execution_promise_relation_fails_closed_until_real_scheduler_mapping() {
+    fn execution_promise_relation_verifies_real_microtask_order_and_catches_trace_drift() {
         let relation = relation(
             "execution_promise_resolution_order_stability",
             Subsystem::Execution,
             OracleKind::SideEffectTraceEquality,
         );
         let pair = relation.generate_pair(0);
-        let outcome = relation.oracle(&pair);
         assert!(
-            matches!(&outcome, Equivalence::Diverged { detail } if detail.contains("bd-x9t1n.5")),
-            "promise scheduling relation must fail closed until mapped to real engine configuration: {outcome:?}"
+            pair.input_source.contains("Promise.resolve"),
+            "promise relation must exercise real Promises: {pair:?}"
+        );
+        assert!(
+            relation.oracle(&pair).is_equivalent(),
+            "generated promise pair must be equivalent across QuickJS/V8 lanes"
+        );
+        let divergent = relation.oracle(&crate::relation::GeneratedPair {
+            input_source: "Promise.resolve(1).then(v => console.log(v));".to_string(),
+            variant_source: "Promise.resolve(2).then(v => console.log(v));".to_string(),
+        });
+        assert!(
+            matches!(divergent, Equivalence::Diverged { .. }),
+            "divergent promise side-effect traces must fail closed as Diverged: {divergent:?}"
+        );
+        let empty_trace = relation.oracle(&crate::relation::GeneratedPair {
+            input_source: "1 + 2;".to_string(),
+            variant_source: "3;".to_string(),
+        });
+        assert!(
+            matches!(empty_trace, Equivalence::Diverged { .. }),
+            "promise relation must reject silent empty microtask traces: {empty_trace:?}"
         );
     }
 
@@ -2101,24 +2344,42 @@ mod tests {
     }
 
     #[test]
-    fn unmapped_exec_options_relations_fail_closed_if_invoked_directly() {
-        for relation_id in [
+    fn gc_and_stack_depth_relations_verify_real_engine_knobs_and_detect_divergence() {
+        let gc_rel = relation(
             "execution_gc_timing_independence",
+            Subsystem::Execution,
+            OracleKind::CanonicalOutputEquality,
+        );
+        let gc_pair = gc_rel.generate_pair(0);
+        assert!(gc_rel.oracle(&gc_pair).is_equivalent());
+        let gc_diverged = gc_rel.oracle(&crate::relation::GeneratedPair {
+            input_source: gc_pair.input_source.clone(),
+            variant_source: gc_pair.variant_source.replace("total;", "total + 1;"),
+        });
+        assert!(
+            matches!(&gc_diverged, Equivalence::Diverged { detail } if detail.contains("changed observable value")),
+            "GC relation must detect real value divergence: {gc_diverged:?}"
+        );
+
+        let stack_rel = relation(
             "execution_stack_depth_independence",
-            "execution_promise_resolution_order_stability",
-        ] {
-            let relation = relation(
-                relation_id,
-                Subsystem::Execution,
-                OracleKind::CanonicalOutputEquality,
-            );
-            let pair = relation.generate_pair(0);
-            let outcome = relation.oracle(&pair);
-            assert!(
-                matches!(&outcome, Equivalence::Diverged { detail } if detail.contains("bd-x9t1n.5")),
-                "{relation_id} must fail closed until its toy ExecOptions knob is mapped to real engine configuration: {outcome:?}"
-            );
-        }
+            Subsystem::Execution,
+            OracleKind::CanonicalOutputEquality,
+        );
+        let stack_pair = stack_rel.generate_pair(0);
+        assert!(stack_pair.input_source.contains("function sumRec"));
+        assert!(stack_rel.oracle(&stack_pair).is_equivalent());
+        let stack_overflow = stack_rel.oracle(&crate::relation::GeneratedPair {
+            input_source:
+                "function sumRec(n) { return n <= 0 ? 0 : n + sumRec(n - 1); } sumRec(50);"
+                    .to_string(),
+            variant_source: "let acc = 0; for (let i = 1; i <= 50; i++) { acc += i; } acc;"
+                .to_string(),
+        });
+        assert!(
+            matches!(stack_overflow, Equivalence::Diverged { .. }),
+            "recursion exceeding tight max_call_depth=32 must fail closed: {stack_overflow:?}"
+        );
     }
 
     #[test]

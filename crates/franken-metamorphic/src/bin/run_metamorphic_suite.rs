@@ -323,15 +323,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let governance_actions = repro_governance_actions_from_triage(&triage_report);
     write_repro_governance_actions_json(&governance_actions_path, &governance_actions)?;
 
-    // bd-q90jg / bd-x9t1n: enabled Parser, IR, and Execution relations now run
-    // through the REAL engine (CanonicalEs2020Parser -> real lowering ->
-    // HybridRouter via EngineEvalAdapter; bd-x9t1n.2/.3/.4). A zero-violation
-    // result is genuine engine behavior-preservation evidence for those enabled
-    // relations. Historical toy ExecOptions-only relations are disabled/fail
-    // closed until each knob is mapped to real engine configuration or retired
-    // honestly (bd-x9t1n.5), so they contribute no toy-backed evidence.
+    // bd-q90jg / bd-x9t1n / g2vrp.11: all 16 enabled Parser, IR, and Execution
+    // relations run through the REAL engine (CanonicalEs2020Parser -> real
+    // lowering -> InterpreterCore / QuickJS & V8 lanes via EngineEvalAdapter).
     println!(
-        "NOTICE [bd-q90jg]: Parser/IR/Execution relations run through franken-engine (bd-x9t1n.2/.3/.4; real engine evidence); ExecOptions-dependent relations are disabled/fail-closed (bd-x9t1n.5). violations={}",
+        "NOTICE [bd-q90jg]: all 16 Parser/IR/Execution relations run through franken-engine (real engine evidence; GC stress, stack depth, and QuickJS/V8 promise traces enabled). violations={}",
         suite.total_violations
     );
 

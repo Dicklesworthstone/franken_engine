@@ -79,8 +79,14 @@ mod tests {
     }
 
     #[test]
-    fn default_catalog_disables_unmapped_exec_options_relations() {
+    fn default_catalog_enables_all_sixteen_real_engine_relations() {
         let catalog = RelationCatalog::load_default().expect("default catalog should load");
+        assert_eq!(catalog.relations.len(), 16);
+        assert_eq!(
+            catalog.enabled_relations().count(),
+            16,
+            "all 16 catalog relations should run enabled on the real engine"
+        );
 
         for relation_id in [
             "execution_gc_timing_independence",
@@ -93,8 +99,8 @@ mod tests {
                 .find(|relation| relation.id == relation_id)
                 .unwrap_or_else(|| panic!("default catalog should include {relation_id}"));
             assert!(
-                !relation.enabled,
-                "{relation_id} depends on toy-only ExecOptions and must stay disabled until bd-x9t1n.5 maps it to real engine configuration or retires it"
+                relation.enabled,
+                "{relation_id} is backed by real engine controls and must stay enabled"
             );
         }
     }

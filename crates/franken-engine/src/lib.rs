@@ -131,6 +131,8 @@ pub mod capability_pruned_dispatch;
 pub mod capability_token;
 pub mod capability_witness;
 #[cfg(feature = "governance-surfaces")]
+pub mod capacity;
+#[cfg(feature = "governance-surfaces")]
 pub mod catastrophe_witness_generator;
 #[cfg(feature = "governance-surfaces")]
 pub mod catastrophic_tail_tournament_gate;

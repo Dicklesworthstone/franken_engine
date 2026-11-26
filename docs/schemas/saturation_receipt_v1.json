@@ -1,0 +1,143 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "franken-engine.capacity-saturation-receipt.v1",
+  "title": "FrankenEngine Capacity-Saturation Receipt (Track KK.2 / bd-cixqu.37.2)",
+  "description": "Tamper-evident, Ed25519 fleet-attested receipt certifying that a defender has reached information-theoretic KL-capacity saturation under the Track KK KL-rate-limited adversary model.",
+  "schema_version": "franken-engine.capacity-saturation-receipt.v1",
+  "bead_id": "bd-cixqu.37.2",
+  "component": "capacity_saturation_detector",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "receipt_id",
+    "timestamp_ns",
+    "defender_id",
+    "attack_corpus_hash",
+    "final_kl_divergence_bound_microln",
+    "kl_capacity_ceiling_microln",
+    "remaining_budget_microln",
+    "saturation_threshold_microln",
+    "noise_threshold_microln",
+    "consecutive_below_threshold_rounds",
+    "total_rounds_observed",
+    "saturation_reason",
+    "mathematical_proof_attestation",
+    "budget_receipt_hash",
+    "override_audit_trail",
+    "content_hash"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "franken-engine.capacity-saturation-receipt.v1"
+    },
+    "receipt_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "timestamp_ns": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Deterministic logical/replay timestamp in nanoseconds."
+    },
+    "defender_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "attack_corpus_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "SHA-256 hex digest of the evaluated red-team attack corpus."
+    },
+    "final_kl_divergence_bound_microln": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Achieved cumulative KL-divergence bound in microln (1e-6 nats)."
+    },
+    "kl_capacity_ceiling_microln": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Initial adversary KL-divergence capacity budget in microln."
+    },
+    "remaining_budget_microln": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "saturation_threshold_microln": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "noise_threshold_microln": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Rate-distortion finite-sample noise floor eta in microln."
+    },
+    "consecutive_below_threshold_rounds": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "total_rounds_observed": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "saturation_reason": {
+      "type": "object",
+      "description": "Tagged reason explaining why information-theoretic capacity saturation was declared."
+    },
+    "mathematical_proof_attestation": {
+      "type": "object",
+      "required": [
+        "framework",
+        "citations",
+        "alphabet_size",
+        "samples_per_round",
+        "rate_distortion_floor_microln",
+        "minimax_capacity_ceiling_microln",
+        "achieved_kl_within_ceiling",
+        "attestation_digest"
+      ],
+      "properties": {
+        "framework": { "type": "string" },
+        "citations": {
+          "type": "array",
+          "items": { "type": "string" },
+          "minItems": 2
+        },
+        "alphabet_size": { "type": "integer", "minimum": 2 },
+        "samples_per_round": { "type": "integer", "minimum": 1 },
+        "rate_distortion_floor_microln": { "type": "integer", "minimum": 1 },
+        "minimax_capacity_ceiling_microln": { "type": "integer", "minimum": 1 },
+        "achieved_kl_within_ceiling": { "type": "boolean" },
+        "attestation_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "budget_receipt_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "ContentHash hex of the terminal KK.1 KLBudget SaturationReceipt."
+    },
+    "override_audit_trail": {
+      "type": "array",
+      "description": "Immutable audit entries whenever an operator exercises the emergency saturation override escape hatch.",
+      "items": {
+        "type": "object",
+        "required": [
+          "operator_id",
+          "reason",
+          "authorization_digest",
+          "timestamp_ns",
+          "round_index",
+          "audit_hash"
+        ]
+      }
+    },
+    "content_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "signed_envelope": {
+    "description": "SignedCapacitySaturationReceipt wraps CapacitySaturationReceipt with fleet Ed25519 attestation key and signature.",
+    "required": ["receipt", "fleet_attestation_key", "signature"]
+  }
+}

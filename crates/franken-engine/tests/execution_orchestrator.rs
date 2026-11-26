@@ -4648,4 +4648,28 @@ fn orchestrator_enforces_static_semantics_early_errors_before_lowering() {
         msg.contains("FE-STATIC-DIAG-") || msg.to_lowercase().contains("syntax"),
         "expected static-semantics early syntax error, got: {msg}"
     );
+
+    // Top-level `return` is an early SyntaxError in Script mode,
+    // but MUST be permitted in host-declared CommonJS entries.
+    let script_return = simple_package("script-top-level-return", "return 42;");
+    let script_err = runtime
+        .execute(&script_return)
+        .expect_err("top-level return in Script mode must fail static semantics");
+    assert!(
+        script_err.to_string().contains("FE-STATIC-DIAG-"),
+        "expected static-semantics diagnostic for script return, got: {script_err}"
+    );
+
+    let mut cjs_runtime = ExecutionOrchestrator::new(OrchestratorConfig {
+        commonjs_entry: true,
+        ..OrchestratorConfig::default()
+    });
+    let cjs_pkg = simple_package(
+        "cjs-top-level-return",
+        "if (true) { module.exports = 42; return; } module.exports = 0;",
+    );
+    let cjs_res = cjs_runtime
+        .execute(&cjs_pkg)
+        .expect("CommonJS top-level return must be allowed by ExecutionOrchestrator");
+    assert_eq!(cjs_res.execution_value, "undefined");
 }

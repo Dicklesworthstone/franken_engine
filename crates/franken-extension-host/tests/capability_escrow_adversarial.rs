@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use ed25519_dalek::{Signer, SigningKey};
 use frankenengine_extension_host::{
     BudgetExhaustionPolicy, CURRENT_ENGINE_VERSION, CancellationConfig, Capability,

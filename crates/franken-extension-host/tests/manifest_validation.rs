@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use ed25519_dalek::{Signer, SigningKey};
 use frankenengine_extension_host::{
     CURRENT_ENGINE_VERSION, Capability, ExtensionHostConfig, ExtensionManifest, MAX_NAME_LEN,

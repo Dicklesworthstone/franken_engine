@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Comprehensive unit test suite for the franken-extension-host crate.
 //!
 //! bd-2yc1: Covers all major public APIs with emphasis on edge cases,

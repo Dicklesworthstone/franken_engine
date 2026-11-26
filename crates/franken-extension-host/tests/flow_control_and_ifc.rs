@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use frankenengine_extension_host::{
     Capability, DataRef, DecisionContract, DecisionSigningKey, DecisionVerdict,
     DeclassificationDenialReason, DeclassificationEvaluationContext, DeclassificationGateway,

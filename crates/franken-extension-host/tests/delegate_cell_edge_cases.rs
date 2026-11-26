@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 // Integration tests for delegate cell edge cases: budget validation, error display,
 // delegation scope handling, guardplane penalty accumulation, event recording,
 // and idempotent lifetime-expiry behavior.

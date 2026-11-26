@@ -29,3 +29,6 @@ lean_lib «PureExprSemantics» where
 
 @[default_target]
 lean_lib «translation_validation» where
+
+@[default_target]
+lean_lib «FleetConvergenceTheorem» where

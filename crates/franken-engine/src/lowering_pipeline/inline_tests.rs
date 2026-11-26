@@ -2432,6 +2432,145 @@ fn stream_callback_summary_admissions_bd_pafik() {
 }
 
 #[test]
+fn non_stream_module_lowering_preserves_exact_flow_without_stream_constructors_bd_qzf31() {
+    let mut ir1 = Ir1Module::new(
+        ContentHash::compute(b"bd-qzf31-non-stream"),
+        "bd_qzf31_non_stream.js",
+    );
+    ir1.ops.push(secret_source_op());
+    ir1.ops.push(Ir1Op::StoreBinding { binding_id: 0 });
+    ir1.ops.push(Ir1Op::Pop);
+    // DeclareFunction + CreateFunction + NewObject with zero stream constructors in ops:
+    // the bd-qzf31 stream-constructor pre-scan skips `stream_callback_carrier_for_function`
+    // while keeping closure capture labels and sink declassification requirements intact.
+    ir1.ops.push(Ir1Op::DeclareFunction {
+        binding_id: 1,
+        name: "helper".to_string(),
+        param_names: vec!["x".to_string()],
+        body_ops: vec![Ir1Op::LoadBinding { binding_id: 10 }, Ir1Op::Return],
+        free_vars: vec![format!("{CAPTURE_CELL_NAME_PREFIX}0\0secret")],
+        free_var_ids: vec![10],
+        runtime_global_loads: Vec::new(),
+        child_captured_locals: Vec::new(),
+        local_lexical_bindings: Vec::new(),
+        is_generator: false,
+        is_async: false,
+        rest_param_index: None,
+        source_text: None,
+        sloppy: false,
+    });
+    ir1.ops.push(Ir1Op::Pop);
+    ir1.ops.push(Ir1Op::LoadLiteral {
+        value: Ir1Literal::String("fn".into()),
+    });
+    ir1.ops.push(pafik_callback_fn(
+        1,
+        vec![Ir1Op::LoadBinding { binding_id: 11 }, Ir1Op::Return],
+        vec![(format!("{CAPTURE_CELL_NAME_PREFIX}0\0secret"), 11)],
+    ));
+    ir1.ops.push(Ir1Op::NewObject { count: 1 });
+    ir1.ops.push(Ir1Op::HostCall {
+        capability: "net.write".to_string(),
+        arg_count: 1,
+    });
+    ir1.ops.push(Ir1Op::Return);
+
+    let first = lower_ir1_to_ir2(&ir1)
+        .expect("bd-qzf31 non-stream module must lower")
+        .module;
+    let second = lower_ir1_to_ir2(&ir1)
+        .expect("bd-qzf31 non-stream module must lower deterministically")
+        .module;
+    assert_eq!(first.content_hash(), second.content_hash());
+    let flow = hostcall_flow(&first, "net.write").expect("net.write flow annotation");
+    assert_eq!(flow.data_label, Label::Secret);
+    assert!(flow.declassification_required);
+}
+
+#[test]
+fn nested_stream_constructor_inside_non_stream_outer_preserves_provenance_bd_qzf31() {
+    // Inner function constructs a Writable stream + Readable.from + pipeline catch,
+    // while the outer module has zero stream constructors in its own ops.
+    let inner_body = vec![
+        Ir1Op::LoadLiteral {
+            value: Ir1Literal::String("write".into()),
+        },
+        pafik_callback_fn(3, pafik_reporting_callback_body(), Vec::new()),
+        Ir1Op::NewObject { count: 1 },
+        Ir1Op::HostCall {
+            capability: "builtin:StreamWritable".to_string(),
+            arg_count: 1,
+        },
+        Ir1Op::StoreBinding { binding_id: 0 },
+        Ir1Op::Pop,
+        Ir1Op::LoadLiteral {
+            value: Ir1Literal::String("chunk-a".into()),
+        },
+        Ir1Op::NewArray { count: 1 },
+        Ir1Op::HostCall {
+            capability: "builtin:StreamReadableFrom".to_string(),
+            arg_count: 1,
+        },
+        Ir1Op::StoreBinding { binding_id: 1 },
+        Ir1Op::Pop,
+        Ir1Op::BeginTry {
+            catch_label: 1,
+            finally_label: None,
+        },
+        Ir1Op::LoadBinding { binding_id: 1 },
+        Ir1Op::LoadBinding { binding_id: 0 },
+        Ir1Op::HostCall {
+            capability: "builtin:StreamPromisesPipeline".to_string(),
+            arg_count: 2,
+        },
+        Ir1Op::Await,
+        Ir1Op::Pop,
+        Ir1Op::EndTry,
+        Ir1Op::Jump { label_id: 2 },
+        Ir1Op::Label { id: 1 },
+        Ir1Op::StoreBinding { binding_id: 2 },
+        Ir1Op::Pop,
+        Ir1Op::Label { id: 2 },
+        Ir1Op::LoadLiteral {
+            value: Ir1Literal::Undefined,
+        },
+        Ir1Op::Return,
+    ];
+
+    let mut outer = Ir1Module::new(
+        ContentHash::compute(b"bd-qzf31-nested-stream"),
+        "bd_qzf31_nested_stream.js",
+    );
+    push_opaque_ceiling_source(&mut outer.ops);
+    outer
+        .ops
+        .push(pafik_callback_fn(0, inner_body.clone(), Vec::new()));
+    outer.ops.push(Ir1Op::Return);
+
+    let _outer_ir2 = lower_ir1_to_ir2(&outer)
+        .expect("outer non-stream module must lower")
+        .module;
+    let annotated_inner = annotate_nested_body_ops(
+        &inner_body,
+        HostIoExceptionProvenance::default(),
+        &Label::TopSecret,
+    )
+    .expect("nested stream body must annotate");
+    let catch_label = annotated_inner
+        .iter()
+        .find(|op| matches!(op.inner, Ir1Op::StoreBinding { binding_id: 2 }))
+        .and_then(|op| op.flow.as_ref())
+        .expect("nested catch StoreBinding flow annotation")
+        .data_label
+        .clone();
+    assert_eq!(
+        catch_label,
+        Label::Internal,
+        "inner stream constructor must retain bd-pafik authenticated provenance even when outer ops skip callback carriers"
+    );
+}
+
+#[test]
 fn computed_values_preserve_nonfinal_secret_operands_bd_bscab() {
     let cases = [
         vec![

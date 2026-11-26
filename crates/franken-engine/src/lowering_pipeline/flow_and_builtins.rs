@@ -11142,6 +11142,25 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
     let mut stream_states = BTreeMap::<usize, StreamCallbackSummary>::new();
     let mut pipeline_rejections = BTreeMap::<usize, Label>::new();
     let mut binding_stream_infos = BTreeMap::<BindingId, StreamFlowInfo>::new();
+    // bd-qzf31: `StreamFlowInfo::CallbackCarrier` never enters bindings or
+    // `FlowSimEnv` and is consumed solely by the four stream-constructor
+    // hostcalls in this same `ops` slice (`stream_constructor_summary`).
+    // Skipping the per-function callback abstract interpreter when `ops`
+    // constructs no stream preserves exact IR2 flow annotations while
+    // eliminating dead work on non-stream bundles.
+    let has_stream_constructor = ops.iter().any(|op| {
+        matches!(
+            op.inner(),
+            Ir1Op::HostCall { capability, .. }
+                if matches!(
+                    capability.as_str(),
+                    "builtin:StreamReadable"
+                        | "builtin:StreamWritable"
+                        | "builtin:StreamTransform"
+                        | "builtin:StreamPassThrough"
+                )
+        )
+    });
     let mut inferred_labels = Vec::with_capacity(ops.len());
     let mut bindings_changed = false;
 
@@ -12187,18 +12206,22 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     if input.shape != FlowValueShape::Primitive {
                         contained.extend(flow_value_all_cells(input));
                     }
-                    match &input.stream {
-                        Some(StreamFlowInfo::CallbackCarrier(summary)) => {
-                            aggregated = aggregated.join(summary);
-                        }
-                        None if input.shape.is_closed() => {}
-                        _ => {
-                            aggregated = StreamCallbackSummary::Unsupported;
+                    if has_stream_constructor {
+                        match &input.stream {
+                            Some(StreamFlowInfo::CallbackCarrier(summary)) => {
+                                aggregated = aggregated.join(summary);
+                            }
+                            None if input.shape.is_closed() => {}
+                            _ => {
+                                aggregated = StreamCallbackSummary::Unsupported;
+                            }
                         }
                     }
                 }
                 let mut value = fresh_shaped_flow_value(label.clone(), shape, &mut next_identity);
-                value.stream = Some(StreamFlowInfo::CallbackCarrier(aggregated));
+                if has_stream_constructor {
+                    value.stream = Some(StreamFlowInfo::CallbackCarrier(aggregated));
+                }
                 value.contained_cells = contained;
                 value_stack.push(value);
                 label
@@ -12294,15 +12317,17 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     &mut next_identity,
                 );
                 value.contained_cells = captured_cells;
-                value.stream = Some(stream_callback_carrier_for_function(
-                    param_names,
-                    *rest_param_index,
-                    body_ops,
-                    free_vars,
-                    free_var_ids,
-                    &enclosing_view,
-                    &binding_flow_shapes,
-                ));
+                if has_stream_constructor {
+                    value.stream = Some(stream_callback_carrier_for_function(
+                        param_names,
+                        *rest_param_index,
+                        body_ops,
+                        free_vars,
+                        free_var_ids,
+                        &enclosing_view,
+                        &binding_flow_shapes,
+                    ));
+                }
                 value_stack.push(value);
                 label
             }
@@ -12329,22 +12354,23 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     host_io_exception_provenance,
                     summary_depth.saturating_add(1),
                 );
-                let carrier = stream_callback_carrier_for_function(
-                    param_names,
-                    *rest_param_index,
-                    body_ops,
-                    free_vars,
-                    free_var_ids,
-                    &enclosing_view,
-                    &binding_flow_shapes,
-                );
                 let mut value = fresh_shaped_flow_value(
                     label.clone(),
                     FlowValueShape::Callable,
                     &mut next_identity,
                 );
                 value.contained_cells = captured_cells;
-                value.stream = Some(carrier);
+                if has_stream_constructor {
+                    value.stream = Some(stream_callback_carrier_for_function(
+                        param_names,
+                        *rest_param_index,
+                        body_ops,
+                        free_vars,
+                        free_var_ids,
+                        &enclosing_view,
+                        &binding_flow_shapes,
+                    ));
+                }
                 value_stack.push(value);
                 label
             }

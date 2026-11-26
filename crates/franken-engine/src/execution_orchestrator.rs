@@ -78,7 +78,9 @@ use crate::lowering_pipeline::{
     LoweringPipelineError, LoweringPipelineOutput, PassWitness, lower_ir0_to_ir3,
 };
 use crate::module_resolver::{
-    ExecutionModuleResolver, ModuleSyntax, ResolutionContext, ResolutionOutcome,
+    ExecutionModuleResolver, MetadataResolutionOutcome, ModulePolicyHook, ModuleRequest,
+    ModuleResolver, ModuleSyntax, ResolutionContext, ResolutionError, ResolutionOutcome,
+    ResolutionResult, SharedResolutionOutcome,
 };
 use crate::optimal_stopping::{
     EscalationPolicy, Observation as StoppingObservation, OptimalStoppingCertificate,
@@ -639,6 +641,187 @@ impl TimerEffectAuthority for CellAuthorizedTimerEffectAuthority {
     }
 }
 
+/// Sealed cell authority wrapper for delivered runtime module resolution
+/// (`bd-performance-conformance-bridge-tu32j.6.38`).
+///
+/// Every runtime `import`, `require`, `import.meta.resolve`, and lookup-path
+/// query must cross the active [`CellExecutionPermit`] before the underlying
+/// [`ModuleResolver`] is touched, enforcing cancellation, policy epoch,
+/// `RuntimeCapability::ModuleLoad`, and replayable proposal/completion
+/// transcript evidence.
+struct CellAuthorizedModuleResolver {
+    inner: Arc<dyn ModuleResolver + Send + Sync>,
+    permit: CellExecutionPermit,
+}
+
+impl CellAuthorizedModuleResolver {
+    fn new(inner: Arc<dyn ModuleResolver + Send + Sync>, permit: CellExecutionPermit) -> Self {
+        Self { inner, permit }
+    }
+
+    fn denied(
+        op: &str,
+        specifier: &str,
+        context: &ResolutionContext,
+        error: CellExecutionError,
+    ) -> Box<ResolutionError> {
+        Box::new(ResolutionError::policy_denied(
+            format!("cell execution boundary refused module_resolver.{op}: {error}"),
+            specifier,
+            context,
+        ))
+    }
+
+    fn begin<T: Serialize>(
+        &self,
+        op: &'static str,
+        specifier: &str,
+        payload: &T,
+        context: &ResolutionContext,
+    ) -> ResolutionResult<CellEffectGuard> {
+        self.permit
+            .begin_effect(
+                "module_resolver",
+                op,
+                cell_effect_request_digest(payload),
+                RuntimeCapability::ModuleLoad,
+            )
+            .map_err(|error| Self::denied(op, specifier, context, error))
+    }
+
+    fn finish<T>(
+        guard: CellEffectGuard,
+        op: &'static str,
+        specifier: &str,
+        context: &ResolutionContext,
+        outcome: ResolutionResult<T>,
+    ) -> ResolutionResult<T> {
+        match outcome {
+            Ok(value) => {
+                guard
+                    .complete("ok")
+                    .map_err(|error| Self::denied(op, specifier, context, error))?;
+                Ok(value)
+            }
+            Err(error) => {
+                let _ = guard.complete(format!("err:{}", error.code.stable_code()));
+                Err(error)
+            }
+        }
+    }
+}
+
+impl ModuleResolver for CellAuthorizedModuleResolver {
+    fn resolve(
+        &self,
+        request: &ModuleRequest,
+        context: &ResolutionContext,
+        policy: &dyn ModulePolicyHook,
+    ) -> ResolutionResult<ResolutionOutcome> {
+        let guard = self.begin("resolve", &request.specifier, request, context)?;
+        let outcome = self.inner.resolve(request, context, policy);
+        Self::finish(guard, "resolve", &request.specifier, context, outcome)
+    }
+
+    fn resolve_shared(
+        &self,
+        request: &ModuleRequest,
+        context: &ResolutionContext,
+        policy: &dyn ModulePolicyHook,
+    ) -> ResolutionResult<SharedResolutionOutcome> {
+        let guard = self.begin("resolve_shared", &request.specifier, request, context)?;
+        let outcome = self.inner.resolve_shared(request, context, policy);
+        Self::finish(
+            guard,
+            "resolve_shared",
+            &request.specifier,
+            context,
+            outcome,
+        )
+    }
+
+    fn resolve_metadata(
+        &self,
+        request: &ModuleRequest,
+        context: &ResolutionContext,
+        policy: &dyn ModulePolicyHook,
+    ) -> ResolutionResult<MetadataResolutionOutcome> {
+        let guard = self.begin("resolve_metadata", &request.specifier, request, context)?;
+        let outcome = self.inner.resolve_metadata(request, context, policy);
+        Self::finish(
+            guard,
+            "resolve_metadata",
+            &request.specifier,
+            context,
+            outcome,
+        )
+    }
+
+    fn resolve_require_metadata_from_paths(
+        &self,
+        request: &ModuleRequest,
+        paths: &[String],
+        context: &ResolutionContext,
+        policy: &dyn ModulePolicyHook,
+    ) -> ResolutionResult<MetadataResolutionOutcome> {
+        let guard = self.begin(
+            "resolve_require_metadata_from_paths",
+            &request.specifier,
+            &(request, paths),
+            context,
+        )?;
+        let outcome = self
+            .inner
+            .resolve_require_metadata_from_paths(request, paths, context, policy);
+        Self::finish(
+            guard,
+            "resolve_require_metadata_from_paths",
+            &request.specifier,
+            context,
+            outcome,
+        )
+    }
+
+    fn require_lookup_paths(
+        &self,
+        request: &ModuleRequest,
+        context: &ResolutionContext,
+        policy: &dyn ModulePolicyHook,
+    ) -> ResolutionResult<Option<Vec<String>>> {
+        let guard = self.begin("require_lookup_paths", &request.specifier, request, context)?;
+        let outcome = self.inner.require_lookup_paths(request, context, policy);
+        Self::finish(
+            guard,
+            "require_lookup_paths",
+            &request.specifier,
+            context,
+            outcome,
+        )
+    }
+
+    fn resolve_chain(
+        &self,
+        entry_request: &ModuleRequest,
+        context: &ResolutionContext,
+        policy: &dyn ModulePolicyHook,
+    ) -> ResolutionResult<Vec<ResolutionOutcome>> {
+        let guard = self.begin(
+            "resolve_chain",
+            &entry_request.specifier,
+            entry_request,
+            context,
+        )?;
+        let outcome = self.inner.resolve_chain(entry_request, context, policy);
+        Self::finish(
+            guard,
+            "resolve_chain",
+            &entry_request.specifier,
+            context,
+            outcome,
+        )
+    }
+}
+
 /// Cell-owned inputs needed to configure one interpreter dispatch.
 ///
 /// Keeping these values together makes the authority boundary explicit at the
@@ -652,6 +835,7 @@ struct CellExecutionDispatch<'a> {
     process_spawn: Option<Arc<dyn ProcessSpawnProvider>>,
     host_effect_journal: Option<Arc<InMemoryHostEffectJournal>>,
     timer_effect_authority: Arc<dyn TimerEffectAuthority>,
+    module_resolver: Option<(ExecutionModuleResolver, ContentHash)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -3521,6 +3705,15 @@ impl ExecutionOrchestrator {
                 let timer_effect_authority =
                     Arc::new(CellAuthorizedTimerEffectAuthority::new(permit.clone()))
                         as Arc<dyn TimerEffectAuthority>;
+                let module_resolver =
+                    self.module_resolver.as_ref().map(|(resolver, entry_hash)| {
+                        (
+                            resolver.wrap_resolver(|inner| {
+                                Arc::new(CellAuthorizedModuleResolver::new(inner, permit.clone()))
+                            }),
+                            *entry_hash,
+                        )
+                    });
                 let result = self.phase_execute(
                     package,
                     &lowering_output.ir3,
@@ -3537,6 +3730,7 @@ impl ExecutionOrchestrator {
                         process_spawn,
                         host_effect_journal: host_effect_journal.clone(),
                         timer_effect_authority,
+                        module_resolver,
                     },
                 );
                 if let Ok((routed, _)) = &result {
@@ -4544,9 +4738,13 @@ impl ExecutionOrchestrator {
             self.config.parse_goal,
             &self.config.parser_options,
         )?;
+        // A module entry, ESM or host-declared CommonJS, is labelled with its
+        // own path so relative specifiers resolve from the entry's directory.
+        let commonjs_entry = self.commonjs_entry();
         // Enforce ES2020 static-semantics early errors consistently with
         // `HybridRouter::eval` (`g2vrp.19`), deferring runtime-only classes
-        // (`TemporalDeadZone` -> ReferenceError, `AssignmentToConst` -> TypeError).
+        // (`TemporalDeadZone` -> ReferenceError, `AssignmentToConst` -> TypeError)
+        // and permitting top-level `return` in host-declared CommonJS wrappers.
         if let Some(static_error) =
             crate::static_semantics::analyze_with_strict_mode(&syntax_tree, script_strict)
                 .errors
@@ -4556,7 +4754,9 @@ impl ExecutionOrchestrator {
                         error.kind,
                         crate::static_semantics::StaticErrorKind::TemporalDeadZone
                             | crate::static_semantics::StaticErrorKind::AssignmentToConst
-                    )
+                    ) && !(commonjs_entry
+                        && error.kind
+                            == crate::static_semantics::StaticErrorKind::ReturnOutsideFunction)
                 })
         {
             return Err(OrchestratorError::Parse(Box::new(
@@ -4573,9 +4773,6 @@ impl ExecutionOrchestrator {
                 },
             )));
         }
-        // A module entry, ESM or host-declared CommonJS, is labelled with its
-        // own path so relative specifiers resolve from the entry's directory.
-        let commonjs_entry = self.commonjs_entry();
         let ir0_source_label = if self.config.parse_goal == ParseGoal::Module || commonjs_entry {
             effective_source_label
         } else {
@@ -4918,6 +5115,7 @@ impl ExecutionOrchestrator {
             process_spawn,
             host_effect_journal,
             timer_effect_authority,
+            module_resolver,
         } = dispatch;
         let guardplane_adapter = self.guardplane_adapter_for_package(package);
         let hook: Arc<dyn InterpreterHook> = guardplane_adapter.clone();
@@ -4955,10 +5153,10 @@ impl ExecutionOrchestrator {
         if let Some(epoch_ms) = self.clock_epoch_ms {
             lane_router.set_clock_epoch_ms(epoch_ms);
         }
-        if let Some((resolver, entry_hash)) = &self.module_resolver {
+        if let Some((resolver, entry_hash)) = module_resolver {
             lane_router.set_module_resolver(
-                resolver.clone(),
-                *entry_hash,
+                resolver,
+                entry_hash,
                 ResolutionContext::new(trace_id, decision_id, &self.config.policy_id),
             );
         }
@@ -10650,6 +10848,206 @@ mod tests {
             .begin(&timer_authority_test_request())
             .expect_err("terminal cell permit must be stale for new timer work");
         assert_eq!(error.code, "TIMER_CELL_STALE_OR_CLOSED");
+    }
+
+    #[test]
+    fn cell_authorized_module_resolver_records_effects_in_cell_transcript_tu32j_6_38() {
+        use crate::module_resolver::{
+            AllowAllPolicy, DeterministicModuleResolver, ImportStyle, ModuleDefinition,
+            ModuleDependency,
+        };
+
+        let mut resolver = DeterministicModuleResolver::new("/cell-mod");
+        resolver
+            .register_workspace_module(
+                "/cell-mod/entry.mjs",
+                ModuleDefinition::new(
+                    ModuleSyntax::EsModule,
+                    "import { answer } from './dep.mjs'; answer;",
+                )
+                .require_capability(RuntimeCapability::ModuleLoad)
+                .with_dependency(ModuleDependency::new("./dep.mjs", ImportStyle::Import)),
+            )
+            .expect("register entry");
+        resolver
+            .register_workspace_module(
+                "/cell-mod/dep.mjs",
+                ModuleDefinition::new(ModuleSyntax::EsModule, "export const answer = 42;")
+                    .require_capability(RuntimeCapability::ModuleLoad),
+            )
+            .expect("register dep");
+
+        let resolved = resolver
+            .resolve(
+                &ModuleRequest::new("/cell-mod/entry.mjs", ImportStyle::Import),
+                &ResolutionContext::new("trace-mod-cell", "dec-mod-cell", "policy-mod-cell"),
+                &AllowAllPolicy,
+            )
+            .expect("resolve entry");
+        let installed = ExecutionModuleResolver::new(
+            &resolved.module.record.id,
+            Arc::new(resolver),
+            Arc::new(AllowAllPolicy),
+        );
+
+        let mut package = simple_package();
+        package.capabilities.push("module_load".to_string());
+        let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig {
+            parse_goal: ParseGoal::Module,
+            ..OrchestratorConfig::default()
+        });
+        let result = orchestrator
+            .execute_resolved_entry_with_resolver(&package, &resolved, installed)
+            .expect("delivered 2-module ESM execution should succeed");
+        assert_eq!(result.execution_value, "42");
+
+        let transcript = result
+            .cell_execution_transcript
+            .as_ref()
+            .expect("cell execution transcript present");
+        transcript
+            .verify()
+            .expect("cell transcript with module_resolver effects must verify cleanly");
+        let module_proposals: Vec<&str> = transcript
+            .events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                CellExecutionEventKind::EffectProposed {
+                    family,
+                    request_kind,
+                    required_capability,
+                    ..
+                } if family == "module_resolver" => {
+                    assert_eq!(*required_capability, RuntimeCapability::ModuleLoad);
+                    Some(request_kind.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !module_proposals.is_empty(),
+            "runtime module resolution must cross CellExecutionPermit and emit EffectProposed events"
+        );
+    }
+
+    #[test]
+    fn cell_authorized_module_resolver_refuses_unauthorized_cancelled_and_terminal_cells_tu32j_6_38()
+     {
+        use crate::module_resolver::{AllowAllPolicy, ImportStyle, ResolutionErrorCode};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingResolver {
+            calls: AtomicUsize,
+        }
+
+        impl ModuleResolver for CountingResolver {
+            fn resolve(
+                &self,
+                request: &ModuleRequest,
+                context: &ResolutionContext,
+                _policy: &dyn ModulePolicyHook,
+            ) -> ResolutionResult<ResolutionOutcome> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(Box::new(ResolutionError::policy_denied(
+                    "inner should never be called",
+                    &request.specifier,
+                    context,
+                )))
+            }
+
+            fn resolve_chain(
+                &self,
+                entry_request: &ModuleRequest,
+                context: &ResolutionContext,
+                _policy: &dyn ModulePolicyHook,
+            ) -> ResolutionResult<Vec<ResolutionOutcome>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(Box::new(ResolutionError::policy_denied(
+                    "inner should never be called",
+                    &entry_request.specifier,
+                    context,
+                )))
+            }
+        }
+
+        let req = ModuleRequest::new("./dep.mjs", ImportStyle::Import);
+        let ctx = ResolutionContext::new("trace-mod-deny", "dec-mod-deny", "policy-mod-deny");
+
+        // 1. Missing ModuleLoad capability -> PolicyDenied before inner is touched.
+        let inner = Arc::new(CountingResolver {
+            calls: AtomicUsize::new(0),
+        });
+        let mut no_cap_cell = timer_authority_test_cell(
+            BTreeSet::from([RuntimeCapability::VmDispatch]),
+            CancellationToken::new(),
+        );
+        let no_cap_outcome = no_cap_cell
+            .run_interpreter(|permit| {
+                let gated = CellAuthorizedModuleResolver::new(inner.clone(), permit);
+                let err = gated
+                    .resolve(&req, &ctx, &AllowAllPolicy)
+                    .expect_err("missing ModuleLoad capability must refuse before inner resolver");
+                assert_eq!(err.code, ResolutionErrorCode::PolicyDenied);
+                let meta_err = gated
+                    .resolve_metadata(&req, &ctx, &AllowAllPolicy)
+                    .expect_err("missing ModuleLoad must also refuse metadata lookup");
+                assert_eq!(meta_err.code, ResolutionErrorCode::PolicyDenied);
+                Err::<(), ()>(())
+            })
+            .expect("boundary ok");
+        assert!(no_cap_outcome.is_err());
+        assert_eq!(
+            inner.calls.load(Ordering::SeqCst),
+            0,
+            "inner resolver must never execute when ModuleLoad capability is absent"
+        );
+
+        // 2. Cancelled cell -> PolicyDenied before inner is touched.
+        let cancel_token = CancellationToken::new();
+        let mut cancelled_cell = timer_authority_test_cell(
+            BTreeSet::from([RuntimeCapability::VmDispatch, RuntimeCapability::ModuleLoad]),
+            cancel_token.clone(),
+        );
+        let cancelled_outcome = cancelled_cell
+            .run_interpreter(|permit| {
+                cancel_token.cancel();
+                let gated = CellAuthorizedModuleResolver::new(inner.clone(), permit);
+                let err = gated
+                    .resolve(&req, &ctx, &AllowAllPolicy)
+                    .expect_err("cancelled cell must refuse before inner resolver");
+                assert_eq!(err.code, ResolutionErrorCode::PolicyDenied);
+                Err::<(), ()>(())
+            })
+            .expect("boundary ok");
+        assert!(cancelled_outcome.is_err());
+        assert_eq!(
+            inner.calls.load(Ordering::SeqCst),
+            0,
+            "inner resolver must never execute on a cancelled cell"
+        );
+
+        // 3. Terminal/finalized permit -> PolicyDenied before inner is touched.
+        let mut terminal_cell = timer_authority_test_cell(
+            BTreeSet::from([RuntimeCapability::VmDispatch, RuntimeCapability::ModuleLoad]),
+            CancellationToken::new(),
+        );
+        let retained = Arc::new(std::sync::Mutex::new(None));
+        let retained_for_run = retained.clone();
+        terminal_cell
+            .run_interpreter(|permit| {
+                *retained_for_run.lock().expect("mutex") = Some(permit.clone());
+                permit.settle_interpreter_budget(0).expect("settle");
+                Ok::<(), ()>(())
+            })
+            .expect("boundary ok")
+            .expect("body ok");
+        let stale_permit = retained.lock().expect("mutex").take().expect("permit");
+        let gated = CellAuthorizedModuleResolver::new(inner.clone(), stale_permit);
+        let err = gated
+            .resolve(&req, &ctx, &AllowAllPolicy)
+            .expect_err("terminal cell permit must refuse module resolution");
+        assert_eq!(err.code, ResolutionErrorCode::PolicyDenied);
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 0);
     }
 
     /// bd-201vt (async callback form): the idiomatic Node callback forms

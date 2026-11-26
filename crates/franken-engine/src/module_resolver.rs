@@ -1449,6 +1449,21 @@ impl ResolutionError {
         self
     }
 
+    /// Construct a policy-denial error attributed to a specific request specifier
+    /// and resolution context (used by sealed cell-authority resolver wrappers).
+    pub(crate) fn policy_denied(
+        message: impl Into<String>,
+        request_specifier: impl Into<String>,
+        context: &ResolutionContext,
+    ) -> Self {
+        Self::new(ResolutionErrorCode::PolicyDenied, message, context).with_resolution_attempt(
+            request_specifier,
+            None,
+            None,
+            Vec::new(),
+        )
+    }
+
     /// A policy hook may hide a denied resource behind a not-found code.
     /// Keep that diagnostic, but never turn a policy-origin refusal into
     /// the catchable absence of an admitted optional dependency.
@@ -1955,6 +1970,22 @@ impl ExecutionModuleResolver {
 
     pub fn entry_referrer(&self) -> &str {
         &self.entry_referrer
+    }
+
+    /// Wrap the underlying resolver with a cell-authority gate while preserving
+    /// entry referrer, policy hook, and trusted source-location metadata.
+    pub(crate) fn wrap_resolver(
+        &self,
+        wrap: impl FnOnce(
+            Arc<dyn ModuleResolver + Send + Sync>,
+        ) -> Arc<dyn ModuleResolver + Send + Sync>,
+    ) -> Self {
+        Self {
+            entry_referrer: self.entry_referrer.clone(),
+            resolver: wrap(Arc::clone(&self.resolver)),
+            policy: Arc::clone(&self.policy),
+            source_locations: Arc::clone(&self.source_locations),
+        }
     }
 
     pub fn resolve(

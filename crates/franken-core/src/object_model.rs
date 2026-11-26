@@ -403,12 +403,10 @@ impl<V> LargeKeyedValues<V> {
         }
         let mut compacted = Vec::with_capacity(self.by_name.len());
         self.by_name.clear();
-        for entry in self.entries.drain(..) {
-            if let Some((key, value)) = entry {
-                let slot = compacted.len();
-                self.by_name.insert(key.clone(), slot);
-                compacted.push(Some((key, value)));
-            }
+        for (key, value) in self.entries.drain(..).flatten() {
+            let slot = compacted.len();
+            self.by_name.insert(key.clone(), slot);
+            compacted.push(Some((key, value)));
         }
         self.entries = compacted;
     }

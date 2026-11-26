@@ -35,9 +35,26 @@ use crate::security_epoch::SecurityEpoch;
 use crate::signature_preimage::{
     Signature, SigningKey, VerificationKey, sign_preimage, verify_signature,
 };
+use crate::submodular_portfolio::{
+    ApproximationCertificate, BoundarySwapSensitivity, MoonshotQualityContribution,
+    ONE_MINUS_INV_E_MILLIONTHS, RATIO_UNIT_MILLIONTHS, SubmodularPortfolioSelection,
+};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::fmt;
+
+/// Schema version for Track LL.3 quality-bound-annotated weekly moonshot reports (`bd-cixqu.38.3`).
+pub const QUALITY_BOUND_WEEKLY_REPORT_SCHEMA_VERSION: &str =
+    "franken-engine.moonshot-weekly-quality-report.v1";
+
+/// Schema version for `bd-cixqu.45` structured log events emitted by quality-bound weekly reports.
+pub const QUALITY_BOUND_WEEKLY_EVENT_SCHEMA_VERSION: &str =
+    "franken-engine.moonshot-weekly-quality-report-event.v1";
+
+/// Standard operator-facing disclaimer for `(1 - 1/e)` Sviridenko-backed selections (`bd-cixqu.38.3`).
+pub const QUALITY_BOUND_OPTIMALITY_DISCLAIMER: &str =
+    "Selected portfolio achieves >=63% of mathematically optimal value";
 
 // ---------------------------------------------------------------------------
 // EffortEstimate — operator-facing effort summary for a moonshot
@@ -403,6 +420,240 @@ impl SignedWeeklyReport {
     /// Read-only access to the signed report.
     pub fn report(&self) -> &WeeklyRankedReport {
         &self.report
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Track LL.3 (`bd-cixqu.38.3`): Quality-Bound Weekly Report Extension
+// ---------------------------------------------------------------------------
+
+/// Domain-separation tag for signed quality-bound weekly reports.
+const QUALITY_REPORT_SIGNATURE_DOMAIN: &[u8] = b"moonshot-weekly-quality-report-signature-v1";
+
+/// Weekly moonshot report augmented with Track LL.2's provable `(1 - 1/e)`
+/// approximation certificate, per-moonshot quality contribution breakdown, and
+/// boundary swap sensitivity analysis.
+///
+/// Wraps [`WeeklyRankedReport`] cleanly so all existing W.2 report consumers
+/// continue working unchanged (`base_report` retains identical schema and hash).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualityBoundWeeklyReport {
+    pub schema_version: String,
+    pub bead_id: String,
+    /// Operator-facing optimality disclaimer (includes
+    /// `"Selected portfolio achieves >=63% of mathematically optimal value"` when
+    /// guaranteed ratio is `>= 632_120` millionths).
+    pub header_disclaimer: String,
+    /// Unmodified W.2 ranked report for full backward compatibility.
+    pub base_report: WeeklyRankedReport,
+    /// Selected subset of moonshots under the effort knapsack budget.
+    pub selected_portfolio_ids: BTreeSet<String>,
+    /// Underlying LL.2 mathematical optimality certificate.
+    pub certificate: ApproximationCertificate,
+    /// Per-moonshot marginal contribution analysis.
+    pub per_moonshot_contributions: Vec<MoonshotQualityContribution>,
+    /// Swaps on the selection boundary that can be traded off against the bound.
+    pub boundary_sensitivity: Vec<BoundarySwapSensitivity>,
+}
+
+/// Structured `bd-cixqu.45` log event emitted when assembling a quality-bound weekly report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualityBoundWeeklyReportLogEvent {
+    pub schema_version: String,
+    pub component: String,
+    pub cadence_sequence: u64,
+    pub epoch: u64,
+    pub selected_count: usize,
+    pub guaranteed_ratio_millionths: u64,
+    pub certified_instance_ratio_millionths: u64,
+    pub selected_value_millimillibits: i64,
+    pub online_opt_upper_bound_millimillibits: i64,
+    pub boundary_swaps_preserving_bound: usize,
+    pub report_content_hash: ContentHash,
+    pub certificate_hash: ContentHash,
+}
+
+impl WeeklyRankedReport {
+    /// Attach a Track LL.2 [`SubmodularPortfolioSelection`] certificate to this
+    /// weekly report, producing a [`QualityBoundWeeklyReport`] while keeping the
+    /// underlying W.2 [`WeeklyRankedReport`] completely intact.
+    pub fn with_quality_bound(
+        self,
+        selection: &SubmodularPortfolioSelection,
+    ) -> QualityBoundWeeklyReport {
+        let cert = selection.certificate.clone();
+        let guaranteed_pct = cert.guaranteed_ratio_millionths / 10_000;
+        let certified_pct = cert.certified_instance_ratio_millionths / 10_000;
+        let header_disclaimer = if cert.guaranteed_ratio_millionths >= ONE_MINUS_INV_E_MILLIONTHS {
+            format!(
+                "{QUALITY_BOUND_OPTIMALITY_DISCLAIMER} (provable (1 - 1/e) floor >= {guaranteed_pct}%; instance-certified >= {certified_pct}% of online OPT upper bound)."
+            )
+        } else {
+            format!(
+                "Selected portfolio achieves >={guaranteed_pct}% worst-case approximation floor (instance-certified >= {certified_pct}% of online OPT upper bound)."
+            )
+        };
+        QualityBoundWeeklyReport {
+            schema_version: QUALITY_BOUND_WEEKLY_REPORT_SCHEMA_VERSION.to_string(),
+            bead_id: "bd-cixqu.38.3".to_string(),
+            header_disclaimer,
+            base_report: self,
+            selected_portfolio_ids: selection.selected_ids.clone(),
+            per_moonshot_contributions: cert.per_selection_contributions.clone(),
+            boundary_sensitivity: cert.boundary_sensitivity.clone(),
+            certificate: cert,
+        }
+    }
+}
+
+impl QualityBoundWeeklyReport {
+    /// Deterministic content hash committing both the underlying W.2 report hash
+    /// and the LL.2 approximation certificate hash.
+    pub fn content_hash(&self) -> ContentHash {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(QUALITY_BOUND_WEEKLY_REPORT_SCHEMA_VERSION.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(self.base_report.content_hash().as_bytes());
+        buf.extend_from_slice(self.certificate.certificate_hash.as_bytes());
+        buf.extend_from_slice(&(self.header_disclaimer.len() as u64).to_be_bytes());
+        buf.extend_from_slice(self.header_disclaimer.as_bytes());
+        ContentHash::compute(&buf)
+    }
+
+    fn signature_preimage(&self) -> Vec<u8> {
+        let digest = self.content_hash();
+        let mut preimage = Vec::with_capacity(QUALITY_REPORT_SIGNATURE_DOMAIN.len() + 1 + 32);
+        preimage.extend_from_slice(QUALITY_REPORT_SIGNATURE_DOMAIN);
+        preimage.push(0);
+        preimage.extend_from_slice(digest.as_bytes());
+        preimage
+    }
+
+    /// Sign this quality-bound weekly report with Ed25519.
+    pub fn sign(
+        self,
+        signing_key: &SigningKey,
+    ) -> Result<SignedQualityBoundWeeklyReport, ReportError> {
+        let content_hash = self.content_hash();
+        let preimage = self.signature_preimage();
+        let signature = sign_preimage(signing_key, &preimage)
+            .map_err(|e| ReportError::Signing(e.to_string()))?;
+        Ok(SignedQualityBoundWeeklyReport {
+            report: self,
+            content_hash,
+            verification_key: signing_key.verification_key(),
+            signature,
+        })
+    }
+
+    /// Return the subset of boundary swaps that can be executed without violating
+    /// the provable approximation bound.
+    pub fn bound_preserving_boundary_swaps(&self) -> Vec<&BoundarySwapSensitivity> {
+        self.boundary_sensitivity
+            .iter()
+            .filter(|s| s.preserves_approximation_bound)
+            .collect()
+    }
+
+    /// Emit a structured `bd-cixqu.45` telemetry event for this report.
+    pub fn to_log_event(&self) -> QualityBoundWeeklyReportLogEvent {
+        QualityBoundWeeklyReportLogEvent {
+            schema_version: QUALITY_BOUND_WEEKLY_EVENT_SCHEMA_VERSION.to_string(),
+            component: "moonshot_weekly_report".to_string(),
+            cadence_sequence: self.base_report.cadence_sequence,
+            epoch: self.base_report.epoch.as_u64(),
+            selected_count: self.selected_portfolio_ids.len(),
+            guaranteed_ratio_millionths: self.certificate.guaranteed_ratio_millionths,
+            certified_instance_ratio_millionths: self
+                .certificate
+                .certified_instance_ratio_millionths,
+            selected_value_millimillibits: self.certificate.selected_value_millimillibits,
+            online_opt_upper_bound_millimillibits: self
+                .certificate
+                .online_opt_upper_bound_millimillibits,
+            boundary_swaps_preserving_bound: self.bound_preserving_boundary_swaps().len(),
+            report_content_hash: self.content_hash(),
+            certificate_hash: self.certificate.certificate_hash,
+        }
+    }
+
+    /// Render an operator-friendly Markdown summary embedding the quality-bound
+    /// header disclaimer, per-moonshot contribution breakdown, and boundary sensitivity.
+    pub fn render_operator_markdown(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let _ = writeln!(
+            &mut out,
+            "# Weekly Moonshot Portfolio Report (Cadence #{}, Epoch {})",
+            self.base_report.cadence_sequence,
+            self.base_report.epoch.as_u64()
+        );
+        let _ = writeln!(&mut out, "\n> {}\n", self.header_disclaimer);
+        let _ = writeln!(
+            &mut out,
+            "- Selected value: `{}` millimillibits (online OPT upper bound: `{}`)",
+            self.certificate.selected_value_millimillibits,
+            self.certificate.online_opt_upper_bound_millimillibits
+        );
+        let _ = writeln!(
+            &mut out,
+            "- Theoretical guarantee: `{}/{}` millionths; instance-certified: `{}/{}` millionths\n",
+            self.certificate.guaranteed_ratio_millionths,
+            RATIO_UNIT_MILLIONTHS,
+            self.certificate.certified_instance_ratio_millionths,
+            RATIO_UNIT_MILLIONTHS
+        );
+        let _ = writeln!(&mut out, "## Per-Moonshot Quality Contributions\n");
+        for c in &self.per_moonshot_contributions {
+            let _ = writeln!(
+                &mut out,
+                "{}. `{}`: +{} millimillibits (effort {}, share {} ppm, cumulative {})",
+                c.selection_order,
+                c.moonshot_id,
+                c.marginal_eiv_millimillibits,
+                c.effort_millionths,
+                c.contribution_share_millionths,
+                c.cumulative_eiv_millimillibits
+            );
+        }
+        let _ = writeln!(&mut out, "\n## Boundary Sensitivity Swaps\n");
+        let safe_swaps = self.bound_preserving_boundary_swaps();
+        if safe_swaps.is_empty() {
+            let _ = writeln!(
+                &mut out,
+                "- No single-item boundary swaps preserve the approximation bound."
+            );
+        } else {
+            for swap in safe_swaps {
+                let _ = writeln!(
+                    &mut out,
+                    "- Swap `{}` -> `{}`: delta {} millimillibits (preserves bound)",
+                    swap.swap_out_id, swap.swap_in_id, swap.value_delta_millimillibits
+                );
+            }
+        }
+        out
+    }
+}
+
+/// Ed25519-signed [`QualityBoundWeeklyReport`] with fail-closed tamper verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedQualityBoundWeeklyReport {
+    pub report: QualityBoundWeeklyReport,
+    pub content_hash: ContentHash,
+    pub verification_key: VerificationKey,
+    pub signature: Signature,
+}
+
+impl SignedQualityBoundWeeklyReport {
+    pub fn verify(&self) -> Result<(), ReportError> {
+        let recomputed = self.report.content_hash();
+        if recomputed != self.content_hash {
+            return Err(ReportError::ContentHashMismatch);
+        }
+        let preimage = self.report.signature_preimage();
+        verify_signature(&self.verification_key, &preimage, &self.signature)
+            .map_err(|e| ReportError::SignatureInvalid(e.to_string()))
     }
 }
 

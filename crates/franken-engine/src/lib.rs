@@ -908,6 +908,8 @@ pub mod structural_causal_model;
 #[cfg(feature = "governance-surfaces")]
 pub mod submodular_moonshot_selection;
 #[cfg(feature = "governance-surfaces")]
+pub mod submodular_portfolio;
+#[cfg(feature = "governance-surfaces")]
 pub mod succinct_witness_compiler;
 #[cfg(feature = "governance-surfaces")]
 pub mod superblock_formation;

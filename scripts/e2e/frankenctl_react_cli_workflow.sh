@@ -470,7 +470,7 @@ run_artifact_flow() {
 
   run_step \
     "cargo run -q -p frankenengine-engine --bin frankenctl -- react build --entry ${build_entry_path} --target ssr --trace-id ${build_trace_id} --decision-id ${build_decision_id} --policy-id ${build_policy_id}" \
-    "25" \
+    "0" \
     "${build_report_path}" \
     cargo run -q -p frankenengine-engine --bin frankenctl -- react build \
       --entry "${build_entry_path}" \
@@ -479,7 +479,8 @@ run_artifact_flow() {
       --decision-id "${build_decision_id}" \
       --policy-id "${build_policy_id}" \
       --out "${build_report_path}" || return $?
-  append_event "react_build_report_emitted" "unsupported" "expected_fail_closed" "${build_trace_id}" "${build_decision_id}" "${build_policy_id}" "$(json_quote "FE-RGC-016A-CAP-0007")" "$(json_quote "${build_report_path}")"
+  jq -e '.support_status == "gated_preview" and .blocked == false and .shipped == false and (.ssr_build.rendered_html | contains("data-build=\"react-cli\""))' "${build_report_path}" >/dev/null || return 1
+  append_event "react_build_report_emitted" "gated_preview" "preview_built" "${build_trace_id}" "${build_decision_id}" "${build_policy_id}" "null" "$(json_quote "${build_report_path}")"
 
   write_doctor_input
   append_event "doctor_input_emitted" "doctor_input" "pass" "${doctor_trace_id}" "${doctor_decision_id}" "${doctor_policy_id}" "null" "$(json_quote "${doctor_input_path}")"

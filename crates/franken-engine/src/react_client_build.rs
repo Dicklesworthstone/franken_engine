@@ -13,26 +13,39 @@ use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ast::{ExportKind, Expression, ImportClause, Statement};
+use crate::ast::{ExportKind, Expression, ImportClause, ParseGoal, Statement};
 use crate::capability::RuntimeCapability;
+use crate::evidence_ledger::RuntimeEvidenceAuthority;
+use crate::execution_orchestrator::{ExecutionOrchestrator, ExtensionPackage, OrchestratorConfig};
 use crate::hash_tiers::ContentHash;
 use crate::import_attributes::ImportAttributes;
 use crate::jsx_tsx_parser::import_call_candidates;
+use crate::lowering_pipeline::AmbientAuthorityGrant;
 use crate::module_resolver::{
-    CapabilityPolicyHook, DeterministicModuleResolver, ImportStyle, ModuleDefinition,
-    ModuleDependency, ModuleRequest, ModuleResolver, ModuleSyntax, ResolutionContext,
-    validate_import_attributes,
+    CapabilityPolicyHook, DeterministicModuleResolver, ExecutionModuleResolver, ImportStyle,
+    ModuleDefinition, ModuleDependency, ModuleRequest, ModuleResolver, ModuleSyntax,
+    ResolutionContext, validate_import_attributes,
 };
 use crate::parser::{CanonicalEs2020Parser, Es2020Parser};
 use crate::react_compilation_pipeline::{
     ReactCompileConfig, ReactInputLanguage, compile_react_module,
 };
+use crate::runtime_config::RuntimeConfig;
 
 pub const REACT_CLIENT_BUILD_SCHEMA_VERSION: &str = "franken-engine.react-client-build.v1";
+pub const REACT_SSR_BUILD_SCHEMA_VERSION: &str = "franken-engine.react-ssr-build.v1";
+pub const REACT_HYDRATION_BUILD_SCHEMA_VERSION: &str = "franken-engine.react-hydration-build.v1";
 const EXTENSIONS: &[&str] = &["js", "mjs", "jsx", "ts", "mts", "tsx"];
+const SSR_BUILTIN_REACT_SPECIFIERS: &[&str] =
+    &["react", "react/jsx-dev-runtime", "react/jsx-runtime"];
+const SSR_RUNNER_MODULE_PATH: &str = "/__franken_ssr_runner__.mjs";
+const SSR_PRELUDE_SPECIFIER: &str = "react/__franken_ssr_prelude__";
+const HYDRATION_CONTAINER_ID: &str = "root";
+const HYDRATION_BOOTSTRAP_ASSET: &str = "hydration-bootstrap.mjs";
 
 /// Explicit inputs to an offline client build. `entry` is relative to the
 /// caller's working directory; `project_root` bounds every captured source.
@@ -150,6 +163,195 @@ impl ReactClientBuild {
     }
 }
 
+/// Content-addressed native server-side rendering (SSR) build over a bounded
+/// closed-world multi-file ES-module graph (`bd-9vouw.509`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReactSsrBuild {
+    pub schema_version: String,
+    pub entry_asset: String,
+    /// Commits compiler options and resource limits without retaining host paths.
+    pub config_hash: ContentHash,
+    pub graph_hash: ContentHash,
+    pub html_hash: ContentHash,
+    pub rendered_html: String,
+    pub rendered_root_kind: String,
+    pub rendered_element_count: u64,
+    pub modules: Vec<ReactClientModuleAsset>,
+    /// Offline built-in server React runtime specifiers resolved during SSR.
+    pub runtime_builtins: Vec<String>,
+}
+
+impl ReactSsrBuild {
+    /// Verify complete content identity before consuming or publishing a
+    /// serialized SSR build.
+    pub fn verify_integrity(&self) -> BuildResult<()> {
+        let malformed = || {
+            ReactClientBuildError::new(
+                "FE-REACT-SSR-INTEGRITY",
+                "SSR graph identity, module linkage, or rendered HTML hash is invalid",
+            )
+        };
+        if self.schema_version != REACT_SSR_BUILD_SCHEMA_VERSION
+            || self.modules.is_empty()
+            || self
+                .modules
+                .windows(2)
+                .any(|pair| pair[0].source_path >= pair[1].source_path)
+        {
+            return Err(malformed());
+        }
+        if self
+            .runtime_builtins
+            .windows(2)
+            .any(|pair| pair[0] >= pair[1])
+            || self
+                .runtime_builtins
+                .iter()
+                .any(|spec| !SSR_BUILTIN_REACT_SPECIFIERS.contains(&spec.as_str()))
+        {
+            return Err(malformed());
+        }
+        if !matches!(
+            self.rendered_root_kind.as_str(),
+            "element" | "function_component" | "named_render" | "named_app" | "primitive"
+        ) {
+            return Err(malformed());
+        }
+        if self.html_hash != ContentHash::compute(self.rendered_html.as_bytes()) {
+            return Err(malformed());
+        }
+        let builtins: BTreeSet<&str> = self.runtime_builtins.iter().map(String::as_str).collect();
+        let mut paths = BTreeSet::new();
+        for module in &self.modules {
+            if module.asset_path != asset_path(&module.source_path)
+                || !paths.insert(module.asset_path.as_str())
+                || module.output_hash != ContentHash::compute(module.code.as_bytes())
+            {
+                return Err(malformed());
+            }
+        }
+        if !paths.contains(self.entry_asset.as_str()) {
+            return Err(malformed());
+        }
+        for module in &self.modules {
+            for dependency in &module.dependencies {
+                let linked = if dependency.external {
+                    builtins.contains(dependency.specifier.as_str())
+                        && dependency.target == format!("builtin:ssr:{}", dependency.specifier)
+                } else {
+                    paths.contains(dependency.target.as_str())
+                };
+                if !linked {
+                    return Err(malformed());
+                }
+            }
+        }
+        if self.graph_hash
+            != ssr_graph_identity_hash(
+                &self.entry_asset,
+                self.config_hash,
+                self.html_hash,
+                &self.rendered_root_kind,
+                self.rendered_element_count,
+                &self.runtime_builtins,
+                &self.modules,
+            )?
+        {
+            return Err(malformed());
+        }
+        Ok(())
+    }
+}
+
+/// Content-addressed hydration handoff build coupling an identical closed-world
+/// source graph across both client ESM compilation and native SSR rendering
+/// (`bd-9vouw.509`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReactHydrationBuild {
+    pub schema_version: String,
+    pub container_id: String,
+    pub entry_asset: String,
+    pub bootstrap_asset: String,
+    pub client_graph_hash: ContentHash,
+    pub ssr_graph_hash: ContentHash,
+    pub html_hash: ContentHash,
+    pub bootstrap_hash: ContentHash,
+    pub index_html_hash: ContentHash,
+    pub hydration_hash: ContentHash,
+    pub bootstrap_code: String,
+    pub index_html: String,
+    pub client: ReactClientBuild,
+    pub ssr: ReactSsrBuild,
+}
+
+impl ReactHydrationBuild {
+    /// Verify complete client, SSR, graph-parity, bootstrap, and HTML identity.
+    pub fn verify_integrity(&self) -> BuildResult<()> {
+        let malformed = || {
+            ReactClientBuildError::new(
+                "FE-REACT-HYDRATION-INTEGRITY",
+                "hydration handoff identity, graph parity, or HTML/bootstrap linkage is invalid",
+            )
+        };
+        if self.schema_version != REACT_HYDRATION_BUILD_SCHEMA_VERSION
+            || self.container_id != HYDRATION_CONTAINER_ID
+            || self.bootstrap_asset != HYDRATION_BOOTSTRAP_ASSET
+        {
+            return Err(malformed());
+        }
+        self.client.verify_integrity()?;
+        self.ssr.verify_integrity()?;
+        if self.client_graph_hash != self.client.graph_hash
+            || self.ssr_graph_hash != self.ssr.graph_hash
+            || self.html_hash != self.ssr.html_hash
+            || self.entry_asset != self.client.entry_asset
+            || self.entry_asset != self.ssr.entry_asset
+        {
+            return Err(malformed());
+        }
+        if self.client.modules.len() != self.ssr.modules.len()
+            || self
+                .client
+                .modules
+                .iter()
+                .zip(&self.ssr.modules)
+                .any(|(c, s)| c.source_path != s.source_path || c.source_hash != s.source_hash)
+        {
+            return Err(malformed());
+        }
+        if self.bootstrap_hash != ContentHash::compute(self.bootstrap_code.as_bytes())
+            || self.index_html_hash != ContentHash::compute(self.index_html.as_bytes())
+        {
+            return Err(malformed());
+        }
+        CanonicalEs2020Parser
+            .parse(self.bootstrap_code.as_str(), ParseGoal::Module)
+            .map_err(|_| malformed())?;
+        let expected_hash = hydration_identity_hash(
+            &self.container_id,
+            &self.entry_asset,
+            &self.bootstrap_asset,
+            self.client_graph_hash,
+            self.ssr_graph_hash,
+            self.html_hash,
+            self.bootstrap_hash,
+        )?;
+        if self.hydration_hash != expected_hash {
+            return Err(malformed());
+        }
+        let expected_div = format!(
+            "<div id=\"{}\" data-franken-hydration-hash=\"{}\">{}</div>",
+            self.container_id,
+            self.hydration_hash.to_hex(),
+            self.ssr.rendered_html
+        );
+        if !self.index_html.contains(&expected_div) {
+            return Err(malformed());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReactClientBuildError {
     pub code: &'static str,
@@ -195,9 +397,138 @@ struct SourceEdit {
     replacement: String,
 }
 
+struct CapturedReactGraph {
+    entry_asset: String,
+    config_hash: ContentHash,
+    modules: Vec<ReactClientModuleAsset>,
+    runtime_builtins: Vec<String>,
+}
+
 /// Compile the complete reachable local module graph before returning assets.
 /// No output paths are written, including on a missing dependency or refusal.
 pub fn build_react_client(config: &ReactClientBuildConfig) -> BuildResult<ReactClientBuild> {
+    let captured = capture_react_module_graph(config, false)?;
+    let build = ReactClientBuild {
+        schema_version: REACT_CLIENT_BUILD_SCHEMA_VERSION.to_string(),
+        graph_hash: graph_identity_hash(
+            &captured.entry_asset,
+            captured.config_hash,
+            &config.externals,
+            &captured.modules,
+        )?,
+        entry_asset: captured.entry_asset,
+        config_hash: captured.config_hash,
+        modules: captured.modules,
+        import_map: config.externals.clone(),
+    };
+    build.verify_integrity()?;
+    Ok(build)
+}
+
+/// Compile a bounded closed-world multi-file React module graph and execute
+/// deterministic synchronous SSR natively inside FrankenEngine (`bd-9vouw.509`).
+///
+/// Built-in offline React JSX runtime modules (`react`, `react/jsx-runtime`,
+/// `react/jsx-dev-runtime`) are bound inside the closed-world module resolver
+/// with zero filesystem, network, or process authority. Remote non-React
+/// externals fail closed.
+pub fn build_react_ssr(config: &ReactClientBuildConfig) -> BuildResult<ReactSsrBuild> {
+    let captured = capture_react_module_graph(config, true)?;
+    let envelope = execute_ssr_module_graph(&captured, config.max_output_bytes)?;
+    let html_hash = ContentHash::compute(envelope.html.as_bytes());
+    let graph_hash = ssr_graph_identity_hash(
+        &captured.entry_asset,
+        captured.config_hash,
+        html_hash,
+        &envelope.root_kind,
+        envelope.element_count,
+        &captured.runtime_builtins,
+        &captured.modules,
+    )?;
+    let build = ReactSsrBuild {
+        schema_version: REACT_SSR_BUILD_SCHEMA_VERSION.to_string(),
+        entry_asset: captured.entry_asset,
+        config_hash: captured.config_hash,
+        graph_hash,
+        html_hash,
+        rendered_html: envelope.html,
+        rendered_root_kind: envelope.root_kind,
+        rendered_element_count: envelope.element_count,
+        modules: captured.modules,
+        runtime_builtins: captured.runtime_builtins,
+    };
+    build.verify_integrity()?;
+    Ok(build)
+}
+
+/// Build a paired client ESM + native SSR hydration handoff over one verified
+/// closed-world multi-file source graph (`bd-9vouw.509`).
+pub fn build_react_hydration(config: &ReactClientBuildConfig) -> BuildResult<ReactHydrationBuild> {
+    let client = build_react_client(config)?;
+    let ssr = build_react_ssr(config)?;
+    if client.modules.len() != ssr.modules.len()
+        || client
+            .modules
+            .iter()
+            .zip(&ssr.modules)
+            .any(|(c, s)| c.source_path != s.source_path || c.source_hash != s.source_hash)
+    {
+        return Err(ReactClientBuildError::new(
+            "FE-REACT-HYDRATION-DRIFT",
+            "client and SSR module graphs diverged during hydration build",
+        ));
+    }
+    let bootstrap_code = generate_hydration_bootstrap(&client, &ssr)?;
+    CanonicalEs2020Parser
+        .parse(bootstrap_code.as_str(), ParseGoal::Module)
+        .map_err(|error| {
+            ReactClientBuildError::new(
+                "FE-REACT-HYDRATION-EMIT",
+                format!("generated hydration bootstrap failed parse validation: {error}"),
+            )
+        })?;
+    let bootstrap_hash = ContentHash::compute(bootstrap_code.as_bytes());
+    let hydration_hash = hydration_identity_hash(
+        HYDRATION_CONTAINER_ID,
+        &client.entry_asset,
+        HYDRATION_BOOTSTRAP_ASSET,
+        client.graph_hash,
+        ssr.graph_hash,
+        ssr.html_hash,
+        bootstrap_hash,
+    )?;
+    let index_html = generate_hydration_index_html(&client, &ssr, hydration_hash)?;
+    if bootstrap_code.len().saturating_add(index_html.len()) > config.max_output_bytes {
+        return Err(ReactClientBuildError::new(
+            "FE-REACT-BUILD-LIMIT",
+            "hydration handoff assets exceed the build budget",
+        ));
+    }
+    let index_html_hash = ContentHash::compute(index_html.as_bytes());
+    let build = ReactHydrationBuild {
+        schema_version: REACT_HYDRATION_BUILD_SCHEMA_VERSION.to_string(),
+        container_id: HYDRATION_CONTAINER_ID.to_string(),
+        entry_asset: client.entry_asset.clone(),
+        bootstrap_asset: HYDRATION_BOOTSTRAP_ASSET.to_string(),
+        client_graph_hash: client.graph_hash,
+        ssr_graph_hash: ssr.graph_hash,
+        html_hash: ssr.html_hash,
+        bootstrap_hash,
+        index_html_hash,
+        hydration_hash,
+        bootstrap_code,
+        index_html,
+        client,
+        ssr,
+    };
+    build.verify_integrity()?;
+    Ok(build)
+}
+
+fn capture_react_module_graph(
+    config: &ReactClientBuildConfig,
+    ssr_mode: bool,
+) -> BuildResult<CapturedReactGraph> {
     if config.max_modules == 0 || config.max_source_bytes == 0 || config.max_output_bytes == 0 {
         return Err(ReactClientBuildError::new(
             "FE-REACT-BUILD-LIMIT",
@@ -221,13 +552,14 @@ pub fn build_react_client(config: &ReactClientBuildConfig) -> BuildResult<ReactC
     if source_language(&entry)?.is_none() {
         return Err(ReactClientBuildError::new(
             "FE-REACT-BUILD-FORMAT",
-            "the client entry must be JavaScript or TypeScript; import JSON dependencies with type: 'json'",
+            "the React entry must be JavaScript or TypeScript; import JSON dependencies with type: 'json'",
         ));
     }
     let entry_name = source_name(&entry, &root)?;
     let mut queue = VecDeque::from([entry.clone()]);
     let mut queued = BTreeSet::from([entry]);
     let mut modules = BTreeMap::new();
+    let mut runtime_builtins = BTreeSet::new();
     let mut source_bytes = 0usize;
     let mut output_bytes = 0usize;
     let mut resolver = DeterministicModuleResolver::new("/");
@@ -265,7 +597,7 @@ pub fn build_react_client(config: &ReactClientBuildConfig) -> BuildResult<ReactC
             }
         };
         let tree = CanonicalEs2020Parser
-            .parse(generated_code.as_str(), crate::ast::ParseGoal::Module)
+            .parse(generated_code.as_str(), ParseGoal::Module)
             .map_err(|error| {
                 ReactClientBuildError::new("FE-REACT-BUILD-PARSE", format!("{name}: {error}"))
             })?;
@@ -324,41 +656,58 @@ pub fn build_react_client(config: &ReactClientBuildConfig) -> BuildResult<ReactC
         imports.sort_unstable_by_key(|import| import.span.start);
         for import in imports {
             let specifier = import.specifier.as_str();
-            let (target, emitted_specifier, external) =
-                if let Some(url) = config.externals.get(specifier) {
-                    // We do not capture or verify external provider formats.
-                    // Never erase an attribute on an unverified external edge.
-                    validate_client_import(ModuleSyntax::EsModule, &import, &name)?;
-                    (url.clone(), specifier.to_string(), true)
+            let (target, emitted_specifier, external) = if ssr_mode
+                && SSR_BUILTIN_REACT_SPECIFIERS.contains(&specifier)
+            {
+                validate_client_import(ModuleSyntax::EsModule, &import, &name)?;
+                runtime_builtins.insert(specifier.to_string());
+                (
+                    format!("builtin:ssr:{specifier}"),
+                    specifier.to_string(),
+                    true,
+                )
+            } else if let Some(url) = config.externals.get(specifier) {
+                if ssr_mode {
+                    return Err(ReactClientBuildError::new(
+                        "FE-REACT-SSR-EXTERNAL",
+                        format!(
+                            "{name}: offline SSR cannot execute remote external module '{specifier}' ({url}); restrict SSR imports to local modules or built-in React runtimes"
+                        ),
+                    ));
+                }
+                // We do not capture or verify external provider formats.
+                // Never erase an attribute on an unverified external edge.
+                validate_client_import(ModuleSyntax::EsModule, &import, &name)?;
+                (url.clone(), specifier.to_string(), true)
+            } else {
+                let dependency = resolve_local_source(&path, specifier, &root)?;
+                let dependency_syntax = if source_language(&dependency)?.is_none() {
+                    ModuleSyntax::Json
                 } else {
-                    let dependency = resolve_local_source(&path, specifier, &root)?;
-                    let dependency_syntax = if source_language(&dependency)?.is_none() {
-                        ModuleSyntax::Json
-                    } else {
-                        ModuleSyntax::EsModule
-                    };
-                    validate_client_import(dependency_syntax, &import, &name)?;
-                    let dependency_name = source_name(&dependency, &root)?;
-                    definition.dependencies.push(
-                        ModuleDependency::new(format!("/{dependency_name}"), ImportStyle::Import)
-                            .with_import_attributes(import.attributes.clone()),
-                    );
-                    if queued.insert(dependency.clone()) {
-                        if queued.len() > config.max_modules {
-                            return Err(ReactClientBuildError::new(
-                                "FE-REACT-BUILD-LIMIT",
-                                "module count exceeds the build budget",
-                            ));
-                        }
-                        queue.push_back(dependency);
-                    }
-                    let target = asset_path(&dependency_name);
-                    let emitted = format!(
-                        "./{}",
-                        target.strip_prefix("modules/").expect("asset prefix")
-                    );
-                    (target, emitted, false)
+                    ModuleSyntax::EsModule
                 };
+                validate_client_import(dependency_syntax, &import, &name)?;
+                let dependency_name = source_name(&dependency, &root)?;
+                definition.dependencies.push(
+                    ModuleDependency::new(format!("/{dependency_name}"), ImportStyle::Import)
+                        .with_import_attributes(import.attributes.clone()),
+                );
+                if queued.insert(dependency.clone()) {
+                    if queued.len() > config.max_modules {
+                        return Err(ReactClientBuildError::new(
+                            "FE-REACT-BUILD-LIMIT",
+                            "module count exceeds the build budget",
+                        ));
+                    }
+                    queue.push_back(dependency);
+                }
+                let target = asset_path(&dependency_name);
+                let emitted = format!(
+                    "./{}",
+                    target.strip_prefix("modules/").expect("asset prefix")
+                );
+                (target, emitted, false)
+            };
             dependencies.push(ReactClientDependency {
                 specifier: specifier.to_string(),
                 target,
@@ -413,7 +762,7 @@ pub fn build_react_client(config: &ReactClientBuildConfig) -> BuildResult<ReactC
         // Check the complete delivered bytes as well, so declaration-span
         // or ImportCall reconstruction defects cannot emit invalid JavaScript.
         CanonicalEs2020Parser
-            .parse(code.as_str(), crate::ast::ParseGoal::Module)
+            .parse(code.as_str(), ParseGoal::Module)
             .map_err(|error| {
                 ReactClientBuildError::new("FE-REACT-BUILD-EMIT", format!("{name}: {error}"))
             })?;
@@ -455,9 +804,17 @@ pub fn build_react_client(config: &ReactClientBuildConfig) -> BuildResult<ReactC
         .resolve_chain(
             &ModuleRequest::new(format!("/{entry_name}"), ImportStyle::Import),
             &ResolutionContext::new(
-                "react-client-build",
+                if ssr_mode {
+                    "react-ssr-build"
+                } else {
+                    "react-client-build"
+                },
                 "closed-world-graph",
-                "react-client-esm-v1",
+                if ssr_mode {
+                    "react-ssr-esm-v1"
+                } else {
+                    "react-client-esm-v1"
+                },
             ),
             &CapabilityPolicyHook::new(BTreeSet::from([RuntimeCapability::ModuleLoad])),
         )
@@ -466,7 +823,11 @@ pub fn build_react_client(config: &ReactClientBuildConfig) -> BuildResult<ReactC
     let modules: Vec<_> = modules.into_values().collect();
     let entry_asset = asset_path(&entry_name);
     let config_identity = serde_json::to_vec(&(
-        "franken-engine.react-client-build-config.v1",
+        if ssr_mode {
+            "franken-engine.react-ssr-build-config.v1"
+        } else {
+            "franken-engine.react-client-build-config.v1"
+        },
         &config.compile,
         config.max_modules,
         config.max_source_bytes,
@@ -474,16 +835,807 @@ pub fn build_react_client(config: &ReactClientBuildConfig) -> BuildResult<ReactC
     ))
     .map_err(serialization_error)?;
     let config_hash = ContentHash::compute(&config_identity);
-    let build = ReactClientBuild {
-        schema_version: REACT_CLIENT_BUILD_SCHEMA_VERSION.to_string(),
-        graph_hash: graph_identity_hash(&entry_asset, config_hash, &config.externals, &modules)?,
+    Ok(CapturedReactGraph {
         entry_asset,
         config_hash,
         modules,
-        import_map: config.externals.clone(),
+        runtime_builtins: runtime_builtins.into_iter().collect(),
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct SsrExecutionEnvelope {
+    root_kind: String,
+    html: String,
+    element_count: u64,
+}
+
+const SSR_JSX_RUNTIME_SOURCE: &str = r#"
+export const Fragment = "__FRANKEN_REACT_FRAGMENT__";
+const ELEMENT_TAG = "__FRANKEN_REACT_ELEMENT__";
+const MAX_RENDER_DEPTH = 256;
+const VOID_TAGS = {
+  area: true, base: true, br: true, col: true, embed: true, hr: true,
+  img: true, input: true, link: true, meta: true, param: true,
+  source: true, track: true, wbr: true
+};
+const BOOLEAN_ATTRS = {
+  allowfullscreen: true, async: true, autofocus: true, autoplay: true,
+  checked: true, controls: true, default: true, defer: true, disabled: true,
+  formnovalidate: true, hidden: true, ismap: true, itemscope: true, loop: true,
+  multiple: true, muted: true, nomodule: true, novalidate: true, open: true,
+  playsinline: true, readonly: true, required: true, reversed: true,
+  selected: true
+};
+const UNITLESS_STYLES = {
+  animationIterationCount: true, columnCount: true, flex: true,
+  flexGrow: true, flexShrink: true, fontWeight: true, lineHeight: true,
+  opacity: true, order: true, orphans: true, widows: true, zIndex: true,
+  zoom: true
+};
+
+export function jsx(type, config, maybeKey) {
+  const props = {};
+  let key = maybeKey === undefined ? null : String(maybeKey);
+  if (config !== null && config !== undefined) {
+    const keys = Object.keys(config);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (k === "key") {
+        if (config[k] !== undefined) {
+          key = String(config[k]);
+        }
+      } else if (k !== "ref") {
+        props[k] = config[k];
+      }
+    }
+  }
+  return { "$$typeof": ELEMENT_TAG, type: type, key: key, props: props };
+}
+
+export const jsxs = jsx;
+
+export function jsxDEV(type, config, maybeKey) {
+  return jsx(type, config, maybeKey);
+}
+
+export function createElement(type, config) {
+  const props = {};
+  let key = null;
+  if (config !== null && config !== undefined) {
+    const keys = Object.keys(config);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (k === "key") {
+        if (config[k] !== undefined) {
+          key = String(config[k]);
+        }
+      } else if (k !== "ref") {
+        props[k] = config[k];
+      }
+    }
+  }
+  const childCount = arguments.length - 2;
+  if (childCount === 1) {
+    props.children = arguments[2];
+  } else if (childCount > 1) {
+    const childArray = [];
+    for (let i = 0; i < childCount; i++) {
+      childArray.push(arguments[i + 2]);
+    }
+    props.children = childArray;
+  }
+  return { "$$typeof": ELEMENT_TAG, type: type, key: key, props: props };
+}
+
+export function isValidElement(value) {
+  return value !== null && typeof value === "object" && value["$$typeof"] === ELEMENT_TAG;
+}
+
+export function cloneElement(element, config) {
+  if (!isValidElement(element)) {
+    throw new TypeError("cloneElement requires a valid React element");
+  }
+  const merged = {};
+  if (element.props !== null && element.props !== undefined) {
+    const existingKeys = Object.keys(element.props);
+    for (let i = 0; i < existingKeys.length; i++) {
+      merged[existingKeys[i]] = element.props[existingKeys[i]];
+    }
+  }
+  let key = element.key;
+  if (config !== null && config !== undefined) {
+    const nextKeys = Object.keys(config);
+    for (let i = 0; i < nextKeys.length; i++) {
+      const k = nextKeys[i];
+      if (k === "key" && config[k] !== undefined) {
+        key = String(config[k]);
+      } else if (k !== "ref") {
+        merged[k] = config[k];
+      }
+    }
+  }
+  const childCount = arguments.length - 2;
+  if (childCount === 1) {
+    merged.children = arguments[2];
+  } else if (childCount > 1) {
+    const childArray = [];
+    for (let i = 0; i < childCount; i++) {
+      childArray.push(arguments[i + 2]);
+    }
+    merged.children = childArray;
+  }
+  return { "$$typeof": ELEMENT_TAG, type: element.type, key: key, props: merged };
+}
+
+function flattenChildren(input, out) {
+  if (input === null || input === undefined || typeof input === "boolean") {
+    return;
+  }
+  if (Array.isArray(input)) {
+    for (let i = 0; i < input.length; i++) {
+      flattenChildren(input[i], out);
+    }
+    return;
+  }
+  out.push(input);
+}
+
+export const Children = {
+  toArray: function(children) {
+    const out = [];
+    flattenChildren(children, out);
+    return out;
+  },
+  count: function(children) {
+    const out = [];
+    flattenChildren(children, out);
+    return out.length;
+  },
+  map: function(children, fn) {
+    if (children === null || children === undefined) {
+      return children;
+    }
+    const items = [];
+    flattenChildren(children, items);
+    const out = [];
+    for (let i = 0; i < items.length; i++) {
+      out.push(fn(items[i], i));
+    }
+    return out;
+  },
+  forEach: function(children, fn) {
+    if (children === null || children === undefined) {
+      return;
+    }
+    const items = [];
+    flattenChildren(children, items);
+    for (let i = 0; i < items.length; i++) {
+      fn(items[i], i);
+    }
+  },
+  only: function(children) {
+    if (!isValidElement(children)) {
+      throw new TypeError("React.Children.only expected to receive a single React element child");
+    }
+    return children;
+  }
+};
+
+function escapeHtml(text) {
+  const s = String(text);
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.charAt(i);
+    if (ch === "&") {
+      out += "&amp;";
+    } else if (ch === "<") {
+      out += "&lt;";
+    } else if (ch === ">") {
+      out += "&gt;";
+    } else if (ch === "\"") {
+      out += "&quot;";
+    } else if (ch === "'") {
+      out += "&#x27;";
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function isValidTagOrAttrName(name) {
+  if (typeof name !== "string" || name.length === 0) {
+    return false;
+  }
+  const first = name.charCodeAt(0);
+  const firstAlpha = (first >= 65 && first <= 90) || (first >= 97 && first <= 122);
+  if (!firstAlpha) {
+    return false;
+  }
+  for (let i = 1; i < name.length; i++) {
+    const code = name.charCodeAt(i);
+    const ok =
+      (code >= 65 && code <= 90) ||
+      (code >= 97 && code <= 122) ||
+      (code >= 48 && code <= 57) ||
+      code === 45 ||
+      code === 58 ||
+      code === 95;
+    if (!ok) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function camelToKebab(name) {
+  let out = "";
+  for (let i = 0; i < name.length; i++) {
+    const code = name.charCodeAt(i);
+    if (code >= 65 && code <= 90) {
+      out += "-" + String.fromCharCode(code + 32);
+    } else {
+      out += name.charAt(i);
+    }
+  }
+  return out;
+}
+
+function renderStyleObject(styleObj) {
+  if (styleObj === null || typeof styleObj !== "object" || Array.isArray(styleObj)) {
+    throw new TypeError("SSR style prop must be an object");
+  }
+  const keys = Object.keys(styleObj);
+  let out = "";
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const value = styleObj[key];
+    if (value === null || value === undefined || typeof value === "boolean") {
+      continue;
+    }
+    const cssName = key.indexOf("--") === 0 ? key : camelToKebab(key);
+    let cssValue;
+    if (typeof value === "number") {
+      cssValue = value === 0 || UNITLESS_STYLES[key] ? String(value) : String(value) + "px";
+    } else {
+      cssValue = String(value);
+    }
+    if (out.length > 0) {
+      out += ";";
+    }
+    out += cssName + ":" + cssValue;
+  }
+  return out;
+}
+
+function renderNode(node, depth, stats) {
+  if (depth > MAX_RENDER_DEPTH) {
+    throw new RangeError("SSR render exceeded maximum element depth");
+  }
+  if (node === null || node === undefined || typeof node === "boolean") {
+    return "";
+  }
+  if (typeof node === "string" || typeof node === "number" || typeof node === "bigint") {
+    return escapeHtml(node);
+  }
+  if (Array.isArray(node)) {
+    let out = "";
+    for (let i = 0; i < node.length; i++) {
+      out += renderNode(node[i], depth + 1, stats);
+    }
+    return out;
+  }
+  if (!isValidElement(node)) {
+    throw new TypeError("Objects are not valid as a React SSR child");
+  }
+  const type = node.type;
+  const props = node.props || {};
+  if (type === Fragment) {
+    return renderNode(props.children, depth + 1, stats);
+  }
+  if (typeof type === "function") {
+    const rendered = type(props);
+    return renderNode(rendered, depth + 1, stats);
+  }
+  if (typeof type !== "string" || !isValidTagOrAttrName(type)) {
+    throw new TypeError("Invalid React SSR element tag name");
+  }
+  stats.elementCount += 1;
+  const tag = type;
+  let attrs = "";
+  let dangerousHtml = null;
+  const keys = Object.keys(props);
+  for (let i = 0; i < keys.length; i++) {
+    const rawKey = keys[i];
+    const val = props[rawKey];
+    if (rawKey === "children" || rawKey === "key" || rawKey === "ref" || rawKey === "__source" || rawKey === "__self") {
+      continue;
+    }
+    if (rawKey === "dangerouslySetInnerHTML") {
+      if (val !== null && val !== undefined) {
+        if (typeof val !== "object" || typeof val.__html !== "string") {
+          throw new TypeError("dangerouslySetInnerHTML requires an object with string __html");
+        }
+        dangerousHtml = val.__html;
+      }
+      continue;
+    }
+    if (val === null || val === undefined || typeof val === "function") {
+      continue;
+    }
+    if (rawKey === "style") {
+      const styleStr = renderStyleObject(val);
+      if (styleStr.length > 0) {
+        attrs += " style=\"" + escapeHtml(styleStr) + "\"";
+      }
+      continue;
+    }
+    let attrName = rawKey;
+    if (rawKey === "className") {
+      attrName = "class";
+    } else if (rawKey === "htmlFor") {
+      attrName = "for";
+    } else if (rawKey === "readOnly") {
+      attrName = "readonly";
+    } else if (rawKey === "tabIndex") {
+      attrName = "tabindex";
+    }
+    if (!isValidTagOrAttrName(attrName)) {
+      continue;
+    }
+    const lowerAttr = attrName.toLowerCase();
+    if (BOOLEAN_ATTRS[lowerAttr]) {
+      if (val === true || val === "" || val === attrName) {
+        attrs += " " + lowerAttr + "=\"\"";
+      }
+      continue;
+    }
+    if (typeof val === "boolean") {
+      if (lowerAttr.indexOf("aria-") === 0 || lowerAttr.indexOf("data-") === 0) {
+        attrs += " " + attrName + "=\"" + (val ? "true" : "false") + "\"";
+      }
+      continue;
+    }
+    attrs += " " + attrName + "=\"" + escapeHtml(val) + "\"";
+  }
+  const isVoid = Boolean(VOID_TAGS[tag.toLowerCase()]);
+  if (isVoid) {
+    if (props.children !== undefined && props.children !== null) {
+      throw new TypeError("Void HTML tag <" + tag + "> must not have children");
+    }
+    if (dangerousHtml !== null) {
+      throw new TypeError("Void HTML tag <" + tag + "> must not set dangerouslySetInnerHTML");
+    }
+    return "<" + tag + attrs + "/>";
+  }
+  if (dangerousHtml !== null) {
+    if (props.children !== undefined && props.children !== null) {
+      throw new TypeError("Cannot set both children and dangerouslySetInnerHTML");
+    }
+    return "<" + tag + attrs + ">" + dangerousHtml + "</" + tag + ">";
+  }
+  const inner = renderNode(props.children, depth + 1, stats);
+  return "<" + tag + attrs + ">" + inner + "</" + tag + ">";
+}
+
+export function __frankenRenderSsrEntry(entryNamespace) {
+  let target;
+  let rootKind;
+  if (entryNamespace !== null && entryNamespace !== undefined && entryNamespace.default !== undefined) {
+    if (typeof entryNamespace.default === "function") {
+      rootKind = "function_component";
+      target = entryNamespace.default({});
+    } else if (isValidElement(entryNamespace.default)) {
+      rootKind = "element";
+      target = entryNamespace.default;
+    } else {
+      rootKind = "primitive";
+      target = entryNamespace.default;
+    }
+  } else if (entryNamespace !== null && entryNamespace !== undefined && typeof entryNamespace.render === "function") {
+    rootKind = "named_render";
+    target = entryNamespace.render({});
+  } else if (entryNamespace !== null && entryNamespace !== undefined && typeof entryNamespace.App === "function") {
+    rootKind = "named_app";
+    target = entryNamespace.App({});
+  } else {
+    throw new TypeError("SSR entry must export a default React element/component or a named render/App function");
+  }
+  const stats = { elementCount: 0 };
+  const html = renderNode(target, 0, stats);
+  return JSON.stringify({
+    root_kind: rootKind,
+    html: html,
+    element_count: stats.elementCount
+  });
+}
+
+export default {
+  Fragment: Fragment,
+  jsx: jsx,
+  jsxs: jsxs,
+  jsxDEV: jsxDEV,
+  createElement: createElement,
+  cloneElement: cloneElement,
+  isValidElement: isValidElement,
+  Children: Children,
+  __frankenRenderSsrEntry: __frankenRenderSsrEntry
+};
+"#;
+
+const SSR_JSX_DEV_RUNTIME_SOURCE: &str = r#"
+import __rt from "react/jsx-runtime";
+export const Fragment = __rt.Fragment;
+export const jsx = __rt.jsx;
+export const jsxs = __rt.jsxs;
+export const jsxDEV = __rt.jsxDEV;
+export const createElement = __rt.createElement;
+export const cloneElement = __rt.cloneElement;
+export const isValidElement = __rt.isValidElement;
+export const Children = __rt.Children;
+export const __frankenRenderSsrEntry = __rt.__frankenRenderSsrEntry;
+export default __rt;
+"#;
+
+const SSR_REACT_MODULE_SOURCE: &str = r#"
+import __rt from "react/jsx-runtime";
+export const Fragment = __rt.Fragment;
+export const jsx = __rt.jsx;
+export const jsxs = __rt.jsxs;
+export const jsxDEV = __rt.jsxDEV;
+export const createElement = __rt.createElement;
+export const cloneElement = __rt.cloneElement;
+export const isValidElement = __rt.isValidElement;
+export const Children = __rt.Children;
+export default __rt;
+"#;
+
+const SSR_PRELUDE_SOURCE: &str = r#"
+import React from "react";
+globalThis.React = React;
+"#;
+
+fn execute_ssr_module_graph(
+    captured: &CapturedReactGraph,
+    max_output_bytes: usize,
+) -> BuildResult<SsrExecutionEnvelope> {
+    let mut resolver = DeterministicModuleResolver::new("/");
+    for (specifier, source) in [
+        ("react/jsx-runtime", SSR_JSX_RUNTIME_SOURCE),
+        ("react/jsx-dev-runtime", SSR_JSX_DEV_RUNTIME_SOURCE),
+        ("react", SSR_REACT_MODULE_SOURCE),
+        (SSR_PRELUDE_SPECIFIER, SSR_PRELUDE_SOURCE),
+    ] {
+        resolver
+            .register_external_module(
+                specifier,
+                ModuleDefinition::new(ModuleSyntax::EsModule, source)
+                    .require_capability(RuntimeCapability::ModuleLoad)
+                    .with_provenance(format!("builtin:ssr:{specifier}")),
+            )
+            .map_err(|error| {
+                ReactClientBuildError::new(
+                    "FE-REACT-SSR-RUNTIME",
+                    format!("failed to register built-in SSR module '{specifier}': {error}"),
+                )
+            })?;
+    }
+    for module in &captured.modules {
+        resolver
+            .register_workspace_module(
+                format!("/{}", module.asset_path),
+                ModuleDefinition::new(ModuleSyntax::EsModule, module.code.clone())
+                    .require_capability(RuntimeCapability::ModuleLoad)
+                    .with_provenance(module.source_path.clone()),
+            )
+            .map_err(|error| {
+                ReactClientBuildError::new(
+                    "FE-REACT-SSR-RESOLVE",
+                    format!(
+                        "failed to register compiled SSR module '{}': {error}",
+                        module.source_path
+                    ),
+                )
+            })?;
+    }
+    let entry_specifier = js_string(&format!("/{}", captured.entry_asset))?;
+    let runner_source = format!(
+        "import \"{SSR_PRELUDE_SPECIFIER}\";\nimport * as __franken_entry from {entry_specifier};\nimport {{ __frankenRenderSsrEntry }} from \"react/jsx-runtime\";\nconst __franken_ssr_json = __frankenRenderSsrEntry(__franken_entry);\n__franken_ssr_json;\n"
+    );
+    resolver
+        .register_workspace_module(
+            SSR_RUNNER_MODULE_PATH,
+            ModuleDefinition::new(ModuleSyntax::EsModule, runner_source)
+                .require_capability(RuntimeCapability::ModuleLoad)
+                .with_provenance("builtin:ssr:runner"),
+        )
+        .map_err(|error| {
+            ReactClientBuildError::new(
+                "FE-REACT-SSR-RUNTIME",
+                format!("failed to register SSR runner module: {error}"),
+            )
+        })?;
+
+    let policy = Arc::new(CapabilityPolicyHook::new(BTreeSet::from([
+        RuntimeCapability::ModuleLoad,
+    ])));
+    let resolved_entry = resolver
+        .resolve(
+            &ModuleRequest::new(SSR_RUNNER_MODULE_PATH, ImportStyle::Import),
+            &ResolutionContext::new("react-ssr-build", "ssr-entry", "react-ssr-esm-v1"),
+            policy.as_ref(),
+        )
+        .map_err(|error| {
+            ReactClientBuildError::new(
+                "FE-REACT-SSR-RESOLVE",
+                format!("failed to resolve SSR runner entry: {error}"),
+            )
+        })?;
+
+    let installed =
+        ExecutionModuleResolver::new(&resolved_entry.module.record.id, Arc::new(resolver), policy);
+    let orchestrator_config = OrchestratorConfig {
+        parse_goal: ParseGoal::Module,
+        auto_size_register_window: true,
+        policy_id: "react-ssr-build-v1".to_string(),
+        ..OrchestratorConfig::default()
     };
-    build.verify_integrity()?;
-    Ok(build)
+    let evidence_authority = RuntimeEvidenceAuthority::generate_runtime_owned(
+        format!(
+            "franken-engine.react-ssr-build.{}",
+            &captured.config_hash.to_hex()[..16]
+        ),
+        orchestrator_config.epoch,
+        1,
+        None,
+    )
+    .map_err(|error| {
+        ReactClientBuildError::new(
+            "FE-REACT-SSR-RUNTIME",
+            format!("failed to initialize SSR evidence authority: {error}"),
+        )
+    })?;
+    let mut orchestrator = ExecutionOrchestrator::try_new_with_runtime_config_and_authority(
+        orchestrator_config,
+        RuntimeConfig::default(),
+        AmbientAuthorityGrant::DenyAll,
+        evidence_authority,
+    )
+    .map_err(|error| {
+        ReactClientBuildError::new(
+            "FE-REACT-SSR-RUNTIME",
+            format!("failed to initialize SSR execution orchestrator: {error}"),
+        )
+    })?;
+    let package = ExtensionPackage {
+        extension_id: "react-ssr-build".to_string(),
+        source: String::new(),
+        source_file: None,
+        module_root: None,
+        capabilities: vec!["module_load".to_string(), "builtin".to_string()],
+        version: "1.0.0".to_string(),
+        metadata: BTreeMap::new(),
+    };
+    let result = orchestrator
+        .execute_resolved_entry_with_resolver(&package, &resolved_entry, installed)
+        .map_err(|error| {
+            ReactClientBuildError::new(
+                "FE-REACT-SSR-EXECUTION",
+                format!("SSR execution failed: {error}"),
+            )
+        })?;
+    if result.containment_action != crate::expected_loss_selector::ContainmentAction::Allow {
+        return Err(ReactClientBuildError::new(
+            "FE-REACT-SSR-CONTAINED",
+            format!(
+                "SSR execution was contained ({:?}); refusing to publish rendered HTML",
+                result.containment_action
+            ),
+        ));
+    }
+    let envelope: SsrExecutionEnvelope =
+        serde_json::from_str(&result.execution_value).map_err(|error| {
+            ReactClientBuildError::new(
+                "FE-REACT-SSR-OUTPUT",
+                format!("SSR runner produced invalid output envelope: {error}"),
+            )
+        })?;
+    if envelope.html.len() > max_output_bytes {
+        return Err(ReactClientBuildError::new(
+            "FE-REACT-BUILD-LIMIT",
+            "rendered SSR HTML exceeds the build output budget",
+        ));
+    }
+    Ok(envelope)
+}
+
+fn generate_hydration_bootstrap(
+    client: &ReactClientBuild,
+    ssr: &ReactSsrBuild,
+) -> BuildResult<String> {
+    let entry_literal = js_string(&format!("./{}", client.entry_asset))?;
+    let container_literal = js_string(HYDRATION_CONTAINER_ID)?;
+    let has_react_dom_client = client.import_map.contains_key("react-dom/client");
+    let has_react = client.import_map.contains_key("react");
+    let mut code = String::new();
+    code.push_str(&format!("import * as entryModule from {entry_literal};\n"));
+    if has_react_dom_client {
+        code.push_str("import { hydrateRoot } from \"react-dom/client\";\n");
+    }
+    if has_react {
+        code.push_str("import { createElement } from \"react\";\n");
+    }
+    code.push_str(&format!(
+        "export const HYDRATION_CONTAINER_ID = {container_literal};\n"
+    ));
+    code.push_str(&format!(
+        "export const EXPECTED_CLIENT_GRAPH_HASH = {};\n",
+        js_string(&client.graph_hash.to_hex())?
+    ));
+    code.push_str(&format!(
+        "export const EXPECTED_SSR_GRAPH_HASH = {};\n",
+        js_string(&ssr.graph_hash.to_hex())?
+    ));
+    code.push_str(&format!(
+        "export const EXPECTED_HTML_HASH = {};\n",
+        js_string(&ssr.html_hash.to_hex())?
+    ));
+    code.push_str(
+        r#"export function readHydrationPayload(doc) {
+  const targetDoc = doc || (typeof document !== "undefined" ? document : null);
+  if (!targetDoc) {
+    throw new Error("Hydration bootstrap requires a DOM document");
+  }
+  const script = targetDoc.getElementById("__FRANKEN_HYDRATION_DATA__");
+  if (!script || typeof script.textContent !== "string") {
+    throw new Error("Missing __FRANKEN_HYDRATION_DATA__ script payload");
+  }
+  const payload = JSON.parse(script.textContent);
+  const container = targetDoc.getElementById(HYDRATION_CONTAINER_ID);
+  if (!container) {
+    throw new Error("Missing hydration container #" + HYDRATION_CONTAINER_ID);
+  }
+  const attrHash = container.getAttribute("data-franken-hydration-hash");
+  if (attrHash !== payload.hydration_hash) {
+    throw new Error("Hydration container hash mismatch: DOM does not match manifest");
+  }
+  if (
+    payload.client_graph_hash !== EXPECTED_CLIENT_GRAPH_HASH ||
+    payload.ssr_graph_hash !== EXPECTED_SSR_GRAPH_HASH ||
+    payload.html_hash !== EXPECTED_HTML_HASH
+  ) {
+    throw new Error("Hydration payload graph hashes do not match client bootstrap");
+  }
+  return { container: container, payload: payload, entry: entryModule };
+}
+"#,
+    );
+    if has_react_dom_client {
+        if has_react {
+            code.push_str(
+                r#"export function hydrateApplication(doc) {
+  const handoff = readHydrationPayload(doc);
+  const exported = handoff.entry.default !== undefined ? handoff.entry.default : (handoff.entry.App || handoff.entry.render);
+  const rootElement = typeof exported === "function" ? createElement(exported, {}) : exported;
+  return hydrateRoot(handoff.container, rootElement);
+}
+if (typeof document !== "undefined") {
+  hydrateApplication(document);
+}
+"#,
+            );
+        } else {
+            code.push_str(
+                r#"export function hydrateApplication(doc) {
+  const handoff = readHydrationPayload(doc);
+  const exported = handoff.entry.default !== undefined ? handoff.entry.default : (handoff.entry.App || handoff.entry.render);
+  const rootElement = typeof exported === "function" ? exported({}) : exported;
+  return hydrateRoot(handoff.container, rootElement);
+}
+if (typeof document !== "undefined") {
+  hydrateApplication(document);
+}
+"#,
+            );
+        }
+    } else {
+        code.push_str(
+            r#"export function createHydrationHandoff(doc) {
+  return readHydrationPayload(doc);
+}
+"#,
+        );
+    }
+    Ok(code)
+}
+
+fn generate_hydration_index_html(
+    client: &ReactClientBuild,
+    ssr: &ReactSsrBuild,
+    hydration_hash: ContentHash,
+) -> BuildResult<String> {
+    let import_map = serde_json::to_string_pretty(&serde_json::json!({
+        "imports": client.import_map,
+    }))
+    .map_err(serialization_error)?;
+    let inline_map = escape_inline_script_json(&import_map);
+    let payload = serde_json::to_string(&serde_json::json!({
+        "schema_version": REACT_HYDRATION_BUILD_SCHEMA_VERSION,
+        "container_id": HYDRATION_CONTAINER_ID,
+        "entry_asset": client.entry_asset,
+        "bootstrap_asset": HYDRATION_BOOTSTRAP_ASSET,
+        "client_graph_hash": client.graph_hash.to_hex(),
+        "ssr_graph_hash": ssr.graph_hash.to_hex(),
+        "html_hash": ssr.html_hash.to_hex(),
+        "hydration_hash": hydration_hash.to_hex(),
+        "rendered_root_kind": ssr.rendered_root_kind,
+        "rendered_element_count": ssr.rendered_element_count,
+    }))
+    .map_err(serialization_error)?;
+    let inline_payload = escape_inline_script_json(&payload);
+    let bootstrap_url = HYDRATION_BOOTSTRAP_ASSET
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    Ok(format!(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>FrankenEngine React app</title>\n<script type=\"importmap\">{inline_map}</script>\n</head>\n<body>\n<div id=\"{HYDRATION_CONTAINER_ID}\" data-franken-hydration-hash=\"{}\">{}</div>\n<script id=\"__FRANKEN_HYDRATION_DATA__\" type=\"application/json\">{inline_payload}</script>\n<script type=\"module\" src=\"./{bootstrap_url}\"></script>\n</body>\n</html>\n",
+        hydration_hash.to_hex(),
+        ssr.rendered_html,
+    ))
+}
+
+fn escape_inline_script_json(raw: &str) -> String {
+    raw.replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+}
+
+fn ssr_graph_identity_hash(
+    entry: &str,
+    config_hash: ContentHash,
+    html_hash: ContentHash,
+    rendered_root_kind: &str,
+    rendered_element_count: u64,
+    runtime_builtins: &[String],
+    modules: &[ReactClientModuleAsset],
+) -> BuildResult<ContentHash> {
+    serde_json::to_vec(&(
+        REACT_SSR_BUILD_SCHEMA_VERSION,
+        entry,
+        config_hash,
+        html_hash,
+        rendered_root_kind,
+        rendered_element_count,
+        runtime_builtins,
+        modules,
+    ))
+    .map(|bytes| ContentHash::compute(&bytes))
+    .map_err(serialization_error)
+}
+
+fn hydration_identity_hash(
+    container_id: &str,
+    entry_asset: &str,
+    bootstrap_asset: &str,
+    client_graph_hash: ContentHash,
+    ssr_graph_hash: ContentHash,
+    html_hash: ContentHash,
+    bootstrap_hash: ContentHash,
+) -> BuildResult<ContentHash> {
+    serde_json::to_vec(&(
+        REACT_HYDRATION_BUILD_SCHEMA_VERSION,
+        container_id,
+        entry_asset,
+        bootstrap_asset,
+        client_graph_hash,
+        ssr_graph_hash,
+        html_hash,
+        bootstrap_hash,
+    ))
+    .map(|bytes| ContentHash::compute(&bytes))
+    .map_err(serialization_error)
 }
 
 fn graph_identity_hash(
@@ -2317,5 +3469,152 @@ export const describe = async () => `loaded:${(await import('./lazy.js')).value}
                 binding
             ]
         );
+    }
+
+    #[test]
+    fn react_ssr_renders_multifile_jsx_tsx_json_graph_deterministically() {
+        let (_dir, config) = fixture(&[
+            (
+                "entry.tsx",
+                r#"
+import { Header } from './header.jsx';
+import meta from './meta.json' with { type: 'json' };
+export default function App() {
+  return (
+    <main className="app-shell" data-env={meta.env}>
+      <Header title={meta.title} count={2} />
+      <p style={{ marginTop: 12, opacity: 0.5 }}>{'A < B & "C"'}</p>
+      <input type="text" disabled={true} readOnly={true} />
+    </main>
+  );
+}
+"#,
+            ),
+            (
+                "header.jsx",
+                r#"
+export function Header(props) {
+  return (
+    <>
+      <h1>{props.title}</h1>
+      <span data-count={props.count}>{props.count > 1 ? 'plural' : 'single'}</span>
+    </>
+  );
+}
+"#,
+            ),
+            ("meta.json", r#"{"env": "prod", "title": "Franken <SSR>"}"#),
+        ]);
+        let mut ssr_config = config;
+        ssr_config.entry = ssr_config.project_root.join("entry.tsx");
+
+        let first = build_react_ssr(&ssr_config).expect("multi-file SSR build should succeed");
+        let second = build_react_ssr(&ssr_config).expect("repeat SSR build should succeed");
+        assert_eq!(first, second, "SSR output and hashes must be deterministic");
+        assert_eq!(first.schema_version, REACT_SSR_BUILD_SCHEMA_VERSION);
+        assert_eq!(first.rendered_root_kind, "function_component");
+        assert_eq!(first.modules.len(), 3);
+        assert_eq!(first.rendered_element_count, 5);
+        assert_eq!(
+            first.rendered_html,
+            "<main class=\"app-shell\" data-env=\"prod\"><h1>Franken &lt;SSR&gt;</h1><span data-count=\"2\">plural</span><p style=\"margin-top:12px;opacity:0.5\">A &lt; B &amp; &quot;C&quot;</p><input type=\"text\" disabled=\"\" readonly=\"\"/></main>"
+        );
+        first
+            .verify_integrity()
+            .expect("SSR build integrity must verify");
+    }
+
+    #[test]
+    fn react_ssr_supports_classic_runtime_and_default_element_export() {
+        let (_dir, mut config) = fixture(&[
+            (
+                "entry.jsx",
+                "import { label } from './label.js';\nexport default <section className=\"hero\">{label}</section>;\n",
+            ),
+            ("label.js", "export const label = 'Classic SSR';\n"),
+        ]);
+        config.compile.lowering_config.runtime_mode =
+            crate::jsx_tsx_parser::JsxRuntimeMode::Classic;
+        let built = build_react_ssr(&config).expect("classic SSR should succeed");
+        assert_eq!(built.rendered_root_kind, "element");
+        assert_eq!(
+            built.rendered_html,
+            "<section class=\"hero\">Classic SSR</section>"
+        );
+        built.verify_integrity().unwrap();
+    }
+
+    #[test]
+    fn react_ssr_fails_closed_on_remote_non_react_external_and_runtime_throw() {
+        let (_dir, mut config) = fixture(&[(
+            "entry.jsx",
+            "import pkg from 'remote-pkg';\nexport default <div>{pkg}</div>;\n",
+        )]);
+        config.externals.insert(
+            "remote-pkg".to_string(),
+            "https://example.test/remote-pkg.mjs".to_string(),
+        );
+        let err = build_react_ssr(&config).expect_err("offline SSR must reject remote externals");
+        assert_eq!(err.code, "FE-REACT-SSR-EXTERNAL");
+
+        let (_dir2, throw_config) = fixture(&[(
+            "entry.jsx",
+            "export default function Boom() { throw new Error('ssr-boom'); }\n",
+        )]);
+        let err = build_react_ssr(&throw_config).expect_err("SSR throw must fail closed");
+        assert_eq!(err.code, "FE-REACT-SSR-EXECUTION");
+
+        let (_dir3, missing_export) = fixture(&[("entry.jsx", "export const helper = 42;\n")]);
+        let err = build_react_ssr(&missing_export).expect_err("missing SSR root must fail closed");
+        assert_eq!(err.code, "FE-REACT-SSR-EXECUTION");
+    }
+
+    #[test]
+    fn react_hydration_couples_verified_client_and_ssr_graphs_and_detects_tamper() {
+        let (_dir, mut config) = fixture(&[
+            (
+                "entry.jsx",
+                "import { msg } from './msg.js';\nexport default function Page() { return <article data-kind=\"hydrated\">{msg}</article>; }\n",
+            ),
+            ("msg.js", "export const msg = 'Hydrate </script> safely';\n"),
+        ]);
+        config.externals.insert(
+            "react/jsx-runtime".to_string(),
+            "https://example.test/react-jsx-runtime.mjs".to_string(),
+        );
+        config.externals.insert(
+            "react-dom/client".to_string(),
+            "https://example.test/react-dom-client.mjs".to_string(),
+        );
+
+        let hydration = build_react_hydration(&config).expect("hydration build should succeed");
+        assert_eq!(
+            hydration.schema_version,
+            REACT_HYDRATION_BUILD_SCHEMA_VERSION
+        );
+        assert_eq!(hydration.client.modules.len(), 2);
+        assert_eq!(hydration.ssr.modules.len(), 2);
+        assert_eq!(
+            hydration.ssr.rendered_html,
+            "<article data-kind=\"hydrated\">Hydrate &lt;/script&gt; safely</article>"
+        );
+        assert!(hydration.index_html.contains(&format!(
+            "<div id=\"root\" data-franken-hydration-hash=\"{}\">{}</div>",
+            hydration.hydration_hash.to_hex(),
+            hydration.ssr.rendered_html
+        )));
+        assert!(hydration.index_html.contains("__FRANKEN_HYDRATION_DATA__"));
+        assert!(hydration.bootstrap_code.contains("hydrateRoot"));
+        hydration.verify_integrity().unwrap();
+
+        let mut tampered = hydration.clone();
+        tampered.ssr.rendered_html.push_str("<!-- tampered -->");
+        assert!(tampered.verify_integrity().is_err());
+
+        let mut tampered_html = hydration;
+        tampered_html.index_html = tampered_html
+            .index_html
+            .replace("data-franken-hydration-hash", "data-wrong-hash");
+        assert!(tampered_html.verify_integrity().is_err());
     }
 }

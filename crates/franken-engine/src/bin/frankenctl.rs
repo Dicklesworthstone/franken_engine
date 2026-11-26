@@ -96,7 +96,8 @@ use frankenengine_engine::parser_oracle::{
 use frankenengine_engine::policy_theorem_compiler::Capability as PolicyCapability;
 use frankenengine_engine::profiling::{ProfilingConfig, ProfilingReport};
 use frankenengine_engine::react_client_build::{
-    ReactClientBuild, ReactClientBuildConfig, build_react_client,
+    ReactClientBuild, ReactClientBuildConfig, ReactHydrationBuild, ReactSsrBuild,
+    build_react_client, build_react_hydration, build_react_ssr,
 };
 use frankenengine_engine::react_compilation_pipeline::{
     ReactCompileConfig, ReactCompileEvidence, ReactCompileMetadata,
@@ -2073,6 +2074,10 @@ struct ReactCliReportOutput {
     compilation: Option<ReactCliCompilationOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     build: Option<ReactClientBuild>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ssr_build: Option<ReactSsrBuild>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hydration_build: Option<ReactHydrationBuild>,
     #[serde(skip_serializing_if = "Option::is_none")]
     build_directory: Option<String>,
     output: Option<String>,
@@ -15037,12 +15042,7 @@ fn execute_react_build(args: ReactBuildArgs) -> Result<i32, String> {
         args.out.as_ref(),
     );
 
-    if output.shipped
-        || (args.target == ReactBuildTarget::Client && row.support_status == "gated_preview")
-    {
-        if args.target != ReactBuildTarget::Client {
-            return Err("React build target has no executable producer".to_string());
-        }
+    if output.shipped || row.support_status == "gated_preview" {
         let mut compile =
             react_compile_config(ReactSourceForm::Jsx, Some(args.runtime_mode), None, true);
         compile.generate_source_maps = true;
@@ -15059,14 +15059,63 @@ fn execute_react_build(args: ReactBuildArgs) -> Result<i32, String> {
             compile,
             ..ReactClientBuildConfig::default()
         };
-        let build = build_react_client(&config)
-            .map_err(|error| format!("react client build failed: {error}"))?;
-        if let Some(out_dir) = &args.out_dir {
-            output.build_directory = Some(
-                publish_react_client_build(&build, out_dir)?
-                    .display()
-                    .to_string(),
-            );
+        match args.target {
+            ReactBuildTarget::Client => {
+                let build = build_react_client(&config)
+                    .map_err(|error| format!("react client build failed: {error}"))?;
+                if let Some(out_dir) = &args.out_dir {
+                    output.build_directory = Some(
+                        publish_react_client_build(&build, out_dir)?
+                            .display()
+                            .to_string(),
+                    );
+                }
+                output.diagnostic.message = format!(
+                    "Built {} ES modules; entry `{}`. This is the bounded client-build preview; external runtime providers are declared in the import map.",
+                    build.modules.len(),
+                    build.entry_asset,
+                );
+                output.build = Some(build);
+            }
+            ReactBuildTarget::Ssr => {
+                let build = build_react_ssr(&config)
+                    .map_err(|error| format!("react ssr build failed: {error}"))?;
+                if let Some(out_dir) = &args.out_dir {
+                    output.build_directory = Some(
+                        publish_react_ssr_build(&build, out_dir)?
+                            .display()
+                            .to_string(),
+                    );
+                }
+                output.diagnostic.message = format!(
+                    "Built {} ES modules and rendered {} SSR HTML bytes ({} element(s), root={}); entry `{}`. This is the bounded synchronous SSR-build preview.",
+                    build.modules.len(),
+                    build.rendered_html.len(),
+                    build.rendered_element_count,
+                    build.rendered_root_kind,
+                    build.entry_asset,
+                );
+                output.ssr_build = Some(build);
+            }
+            ReactBuildTarget::Hydration => {
+                let build = build_react_hydration(&config)
+                    .map_err(|error| format!("react hydration build failed: {error}"))?;
+                if let Some(out_dir) = &args.out_dir {
+                    output.build_directory = Some(
+                        publish_react_hydration_build(&build, out_dir)?
+                            .display()
+                            .to_string(),
+                    );
+                }
+                output.diagnostic.message = format!(
+                    "Built {} paired client/SSR ES modules with hydration handoff `{}` ({} SSR HTML bytes); entry `{}`. This is the bounded hydration-build preview.",
+                    build.client.modules.len(),
+                    build.hydration_hash.to_hex(),
+                    build.ssr.rendered_html.len(),
+                    build.entry_asset,
+                );
+                output.hydration_build = Some(build);
+            }
         }
         output.request.runtime_mode = Some(args.runtime_mode.as_str().to_string());
         output.blocked = false;
@@ -15075,12 +15124,6 @@ fn execute_react_build(args: ReactBuildArgs) -> Result<i32, String> {
         output.diagnostic.claim_language_state = row.support_status.clone();
         output.diagnostic.waiver_required = false;
         output.diagnostic.max_waiver_age_hours = 0;
-        output.diagnostic.message = format!(
-            "Built {} ES modules; entry `{}`. This is the bounded client-build preview; external runtime providers are declared in the import map.",
-            build.modules.len(),
-            build.entry_asset,
-        );
-        output.build = Some(build);
     }
 
     if let Some(path) = &args.out {
@@ -15090,15 +15133,12 @@ fn execute_react_build(args: ReactBuildArgs) -> Result<i32, String> {
     if output.blocked { Ok(25) } else { Ok(0) }
 }
 
-/// Publish a complete build under its content identity. Preparing the entire
-/// directory before renaming it keeps a failed build from becoming a runnable
-/// partial application and never replaces a previous build's assets.
-fn publish_react_client_build(build: &ReactClientBuild, out_dir: &Path) -> Result<PathBuf, String> {
-    build
-        .verify_integrity()
-        .map_err(|error| format!("invalid React build: {error}"))?;
+fn collect_react_module_assets(
+    modules: &[frankenengine_engine::react_client_build::ReactClientModuleAsset],
+    entry_asset: &str,
+) -> Result<BTreeMap<PathBuf, Vec<u8>>, String> {
     let mut assets = BTreeMap::<PathBuf, Vec<u8>>::new();
-    for module in &build.modules {
+    for module in modules {
         let path = PathBuf::from(&module.asset_path);
         if path
             .components()
@@ -15135,9 +15175,86 @@ fn publish_react_client_build(build: &ReactClientBuild, out_dir: &Path) -> Resul
             }
         }
     }
-    if !assets.contains_key(Path::new(&build.entry_asset)) {
+    if !assets.contains_key(Path::new(entry_asset)) {
         return Err("React build entry is not present in its assets".to_string());
     }
+    Ok(assets)
+}
+
+fn publish_react_assets_atomically(
+    assets: &BTreeMap<PathBuf, Vec<u8>>,
+    out_dir: &Path,
+    content_hash_hex: &str,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(out_dir).map_err(|error| {
+        format!(
+            "failed to create React output directory `{}`: {error}",
+            out_dir.display()
+        )
+    })?;
+    let destination = out_dir.join(content_hash_hex);
+    match fs::symlink_metadata(&destination) {
+        Ok(_) => {
+            verify_react_client_assets(&destination, assets)?;
+            return Ok(destination);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("failed to inspect React output: {error}")),
+    }
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| format!("failed to allocate React staging directory: {error}"))?
+        .as_nanos();
+    let staging = out_dir.join(format!(".react-build-{}-{nonce}", std::process::id()));
+    fs::create_dir(&staging).map_err(|error| {
+        format!(
+            "failed to create React staging directory `{}`: {error}",
+            staging.display()
+        )
+    })?;
+    for (relative, bytes) in assets {
+        let path = staging.join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| {
+                format!(
+                    "failed to prepare React asset directory `{}`: {error}",
+                    parent.display()
+                )
+            })?;
+        }
+        // create_new is intentional: a source asset must never overwrite a map
+        // or any other already prepared file, even if the graph is malformed.
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|error| {
+                format!("failed to create React asset `{}`: {error}", path.display())
+            })?;
+        std::io::Write::write_all(&mut file, bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|error| {
+                format!("failed to write React asset `{}`: {error}", path.display())
+            })?;
+    }
+    if let Err(error) = fs::rename(&staging, &destination) {
+        // Concurrent identical builds may publish first. Accept only their
+        // exact bytes; a corrupt or unrelated directory stays untouched.
+        verify_react_client_assets(&destination, assets).map_err(|verification| {
+            format!("failed to publish React build: {error}; {verification}")
+        })?;
+    }
+    Ok(destination)
+}
+
+/// Publish a complete build under its content identity. Preparing the entire
+/// directory before renaming it keeps a failed build from becoming a runnable
+/// partial application and never replaces a previous build's assets.
+fn publish_react_client_build(build: &ReactClientBuild, out_dir: &Path) -> Result<PathBuf, String> {
+    build
+        .verify_integrity()
+        .map_err(|error| format!("invalid React build: {error}"))?;
+    let mut assets = collect_react_module_assets(&build.modules, &build.entry_asset)?;
     let import_map = serde_json::to_string_pretty(&serde_json::json!({
         "imports": build.import_map,
     }))
@@ -15167,66 +15284,93 @@ fn publish_react_client_build(build: &ReactClientBuild, out_dir: &Path) -> Resul
             ));
         }
     }
+    publish_react_assets_atomically(&assets, out_dir, &build.graph_hash.to_hex())
+}
 
-    fs::create_dir_all(out_dir).map_err(|error| {
-        format!(
-            "failed to create React output directory `{}`: {error}",
-            out_dir.display()
-        )
-    })?;
-    let destination = out_dir.join(build.graph_hash.to_hex());
-    match fs::symlink_metadata(&destination) {
-        Ok(_) => {
-            verify_react_client_assets(&destination, &assets)?;
-            return Ok(destination);
+/// Publish a content-addressed SSR build: compiled server ESM modules,
+/// source maps, `ssr-output.html`, and `ssr-manifest.json`.
+fn publish_react_ssr_build(build: &ReactSsrBuild, out_dir: &Path) -> Result<PathBuf, String> {
+    build
+        .verify_integrity()
+        .map_err(|error| format!("invalid React SSR build: {error}"))?;
+    let mut assets = collect_react_module_assets(&build.modules, &build.entry_asset)?;
+    let manifest = serde_json::to_string_pretty(&serde_json::json!({
+        "schema_version": build.schema_version,
+        "entry_asset": build.entry_asset,
+        "config_hash": build.config_hash.to_hex(),
+        "graph_hash": build.graph_hash.to_hex(),
+        "html_hash": build.html_hash.to_hex(),
+        "rendered_root_kind": build.rendered_root_kind,
+        "rendered_element_count": build.rendered_element_count,
+        "runtime_builtins": build.runtime_builtins,
+        "module_count": build.modules.len(),
+    }))
+    .map_err(|error| format!("failed to serialize React SSR manifest: {error}"))?;
+    for (name, content) in [
+        ("ssr-output.html", build.rendered_html.clone()),
+        ("ssr-manifest.json", manifest),
+    ] {
+        if assets
+            .insert(PathBuf::from(name), content.into_bytes())
+            .is_some()
+        {
+            return Err(format!(
+                "React SSR module collides with reserved asset `{name}`"
+            ));
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("failed to inspect React output: {error}")),
     }
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| format!("failed to allocate React staging directory: {error}"))?
-        .as_nanos();
-    let staging = out_dir.join(format!(".react-build-{}-{nonce}", std::process::id()));
-    fs::create_dir(&staging).map_err(|error| {
-        format!(
-            "failed to create React staging directory `{}`: {error}",
-            staging.display()
-        )
-    })?;
-    for (relative, bytes) in &assets {
-        let path = staging.join(relative);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|error| {
-                format!(
-                    "failed to prepare React asset directory `{}`: {error}",
-                    parent.display()
-                )
-            })?;
+    publish_react_assets_atomically(&assets, out_dir, &build.graph_hash.to_hex())
+}
+
+/// Publish a content-addressed hydration handoff build: compiled client ESM
+/// modules, source maps, `import-map.json`, `index.html` (with embedded SSR
+/// HTML and hydration payload), `hydration-bootstrap.mjs`, `ssr-output.html`,
+/// and `hydration-manifest.json`.
+fn publish_react_hydration_build(
+    build: &ReactHydrationBuild,
+    out_dir: &Path,
+) -> Result<PathBuf, String> {
+    build
+        .verify_integrity()
+        .map_err(|error| format!("invalid React hydration build: {error}"))?;
+    let mut assets = collect_react_module_assets(&build.client.modules, &build.entry_asset)?;
+    let import_map = serde_json::to_string_pretty(&serde_json::json!({
+        "imports": build.client.import_map,
+    }))
+    .map_err(|error| format!("failed to serialize React hydration import map: {error}"))?;
+    let manifest = serde_json::to_string_pretty(&serde_json::json!({
+        "schema_version": build.schema_version,
+        "container_id": build.container_id,
+        "entry_asset": build.entry_asset,
+        "bootstrap_asset": build.bootstrap_asset,
+        "client_graph_hash": build.client_graph_hash.to_hex(),
+        "ssr_graph_hash": build.ssr_graph_hash.to_hex(),
+        "html_hash": build.html_hash.to_hex(),
+        "bootstrap_hash": build.bootstrap_hash.to_hex(),
+        "index_html_hash": build.index_html_hash.to_hex(),
+        "hydration_hash": build.hydration_hash.to_hex(),
+        "module_count": build.client.modules.len(),
+        "rendered_root_kind": build.ssr.rendered_root_kind,
+        "rendered_element_count": build.ssr.rendered_element_count,
+    }))
+    .map_err(|error| format!("failed to serialize React hydration manifest: {error}"))?;
+    for (name, content) in [
+        ("import-map.json", import_map),
+        ("index.html", build.index_html.clone()),
+        (build.bootstrap_asset.as_str(), build.bootstrap_code.clone()),
+        ("ssr-output.html", build.ssr.rendered_html.clone()),
+        ("hydration-manifest.json", manifest),
+    ] {
+        if assets
+            .insert(PathBuf::from(name), content.into_bytes())
+            .is_some()
+        {
+            return Err(format!(
+                "React hydration module collides with reserved asset `{name}`"
+            ));
         }
-        // create_new is intentional: a source asset must never overwrite a map
-        // or any other already prepared file, even if the graph is malformed.
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|error| {
-                format!("failed to create React asset `{}`: {error}", path.display())
-            })?;
-        std::io::Write::write_all(&mut file, bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|error| {
-                format!("failed to write React asset `{}`: {error}", path.display())
-            })?;
     }
-    if let Err(error) = fs::rename(&staging, &destination) {
-        // Concurrent identical builds may publish first. Accept only their
-        // exact bytes; a corrupt or unrelated directory stays untouched.
-        verify_react_client_assets(&destination, &assets).map_err(|verification| {
-            format!("failed to publish React build: {error}; {verification}")
-        })?;
-    }
-    Ok(destination)
+    publish_react_assets_atomically(&assets, out_dir, &build.hydration_hash.to_hex())
 }
 
 fn verify_react_client_assets(
@@ -17189,6 +17333,8 @@ fn build_react_cli_report(
         required_artifacts: row.required_artifacts.clone(),
         compilation: None,
         build: None,
+        ssr_build: None,
+        hydration_build: None,
         build_directory: None,
         output: out.map(|path| path.display().to_string()),
     }

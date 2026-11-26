@@ -489,6 +489,18 @@ build_example_report() {
       },
       supported_journeys: [
         {
+          journey_id: "ssr_entrypoint",
+          outcome: "preview_built",
+          command: $ssr_command,
+          capability_id: $ssr[0].capability_id,
+          support_status: $ssr[0].support_status,
+          graph_hash: $ssr[0].ssr_build.graph_hash,
+          html_hash: $ssr[0].ssr_build.html_hash,
+          entry_asset: $ssr[0].ssr_build.entry_asset,
+          module_count: ($ssr[0].ssr_build.modules | length),
+          artifact_path: $ssr_path
+        },
+        {
           journey_id: "client_entry_preparation",
           outcome: "preview_built",
           command: $client_command,
@@ -498,6 +510,20 @@ build_example_report() {
           entry_asset: $client[0].build.entry_asset,
           module_count: ($client[0].build.modules | length),
           artifact_path: $client_path
+        },
+        {
+          journey_id: "hydration_handoff",
+          outcome: "preview_built",
+          command: $hydration_command,
+          capability_id: $hydration[0].capability_id,
+          support_status: $hydration[0].support_status,
+          hydration_hash: $hydration[0].hydration_build.hydration_hash,
+          client_graph_hash: $hydration[0].hydration_build.client_graph_hash,
+          ssr_graph_hash: $hydration[0].hydration_build.ssr_graph_hash,
+          html_hash: $hydration[0].hydration_build.html_hash,
+          entry_asset: $hydration[0].hydration_build.entry_asset,
+          module_count: ($hydration[0].hydration_build.client.modules | length),
+          artifact_path: $hydration_path
         },
         {
           journey_id: "react_help",
@@ -546,28 +572,7 @@ build_example_report() {
           artifact_path: $doctor_path
         }
       ],
-      fail_closed_journeys: [
-        {
-          journey_id: "ssr_entrypoint",
-          outcome: "expected_fail_closed",
-          command: $ssr_command,
-          capability_id: $ssr[0].capability_id,
-          support_status: $ssr[0].support_status,
-          error_code: $ssr[0].diagnostic.error_code,
-          product_surface_bead: $ssr[0].diagnostic.product_surface_bead,
-          artifact_path: $ssr_path
-        },
-        {
-          journey_id: "hydration_handoff",
-          outcome: "expected_fail_closed",
-          command: $hydration_command,
-          capability_id: $hydration[0].capability_id,
-          support_status: $hydration[0].support_status,
-          error_code: $hydration[0].diagnostic.error_code,
-          product_surface_bead: $hydration[0].diagnostic.product_surface_bead,
-          artifact_path: $hydration_path
-        }
-      ],
+      fail_closed_journeys: [],
       artifact_paths: {
         react_cli_contract: $contract_path,
         react_compile_report: $compile_path,
@@ -681,7 +686,7 @@ run_artifact_flow() {
 
   run_step \
     "cargo run -q -p frankenengine-engine --bin frankenctl -- react build --entry ${build_entry_path} --target ssr --trace-id ${ssr_trace_id} --decision-id ${ssr_decision_id} --policy-id ${ssr_policy_id}" \
-    "25" \
+    "0" \
     "${ssr_report_path}" \
     cargo run -q -p frankenengine-engine --bin frankenctl -- react build \
       --entry "${build_entry_path}" \
@@ -690,7 +695,8 @@ run_artifact_flow() {
       --decision-id "${ssr_decision_id}" \
       --policy-id "${ssr_policy_id}" \
       --out "${ssr_report_path}" || return $?
-  append_event "react_build_ssr_report_emitted" "unsupported" "expected_fail_closed" "${ssr_trace_id}" "${ssr_decision_id}" "${ssr_policy_id}" "$(json_quote "FE-RGC-016A-CAP-0007")" "$(json_quote "${ssr_report_path}")"
+  jq -e '.support_status == "gated_preview" and .blocked == false and .shipped == false and (.ssr_build.modules | length) == 2 and (.ssr_build.rendered_html | contains("Example entry from a transitive module"))' "${ssr_report_path}" >/dev/null || return 1
+  append_event "react_build_ssr_report_emitted" "gated_preview" "preview_built" "${ssr_trace_id}" "${ssr_decision_id}" "${ssr_policy_id}" "null" "$(json_quote "${ssr_report_path}")"
 
   run_step \
     "cargo run -q -p frankenengine-engine --bin frankenctl -- react build --entry ${build_entry_path} --target client --external react/jsx-runtime=https://esm.sh/react@19.1.0/jsx-runtime --trace-id ${client_trace_id} --decision-id ${client_decision_id} --policy-id ${client_policy_id}" \
@@ -708,17 +714,19 @@ run_artifact_flow() {
   append_event "react_build_client_report_emitted" "gated_preview" "preview_built" "${client_trace_id}" "${client_decision_id}" "${client_policy_id}" "null" "$(json_quote "${client_report_path}")"
 
   run_step \
-    "cargo run -q -p frankenengine-engine --bin frankenctl -- react build --entry ${build_entry_path} --target hydration --trace-id ${hydration_trace_id} --decision-id ${hydration_decision_id} --policy-id ${hydration_policy_id}" \
-    "25" \
+    "cargo run -q -p frankenengine-engine --bin frankenctl -- react build --entry ${build_entry_path} --target hydration --external react/jsx-runtime=https://esm.sh/react@19.1.0/jsx-runtime --trace-id ${hydration_trace_id} --decision-id ${hydration_decision_id} --policy-id ${hydration_policy_id}" \
+    "0" \
     "${hydration_report_path}" \
     cargo run -q -p frankenengine-engine --bin frankenctl -- react build \
       --entry "${build_entry_path}" \
       --target hydration \
+      --external "react/jsx-runtime=https://esm.sh/react@19.1.0/jsx-runtime" \
       --trace-id "${hydration_trace_id}" \
       --decision-id "${hydration_decision_id}" \
       --policy-id "${hydration_policy_id}" \
       --out "${hydration_report_path}" || return $?
-  append_event "react_build_hydration_report_emitted" "unsupported" "expected_fail_closed" "${hydration_trace_id}" "${hydration_decision_id}" "${hydration_policy_id}" "$(json_quote "FE-RGC-016A-CAP-0009")" "$(json_quote "${hydration_report_path}")"
+  jq -e '.support_status == "gated_preview" and .blocked == false and .shipped == false and (.hydration_build.client.modules | length) == 2 and (.hydration_build.ssr.rendered_html | contains("Example entry from a transitive module"))' "${hydration_report_path}" >/dev/null || return 1
+  append_event "react_build_hydration_report_emitted" "gated_preview" "preview_built" "${hydration_trace_id}" "${hydration_decision_id}" "${hydration_policy_id}" "null" "$(json_quote "${hydration_report_path}")"
 
   write_doctor_input
   append_event "doctor_input_emitted" "doctor_input" "pass" "${doctor_trace_id}" "${doctor_decision_id}" "${doctor_policy_id}" "null" "$(json_quote "${doctor_input_path}")"

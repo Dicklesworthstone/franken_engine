@@ -838,63 +838,100 @@ fn frankenctl_react_compile_emits_generated_code_and_receipt() {
     let _ = fs::remove_file(report_path);
 }
 
-fn assert_react_build_fails_closed(target: &str, capability_id: &str, error_code: &str) {
-    let entry_name = format!("frankenctl_react_build_entry_{target}");
-    let report_name = format!("frankenctl_react_build_report_{target}");
-    let trace_id = format!("trace-react-build-{target}");
-    let decision_id = format!("decision-react-build-{target}");
-    let policy_id = format!("policy-react-build-{target}");
-    let entry_path = temp_path(&entry_name, "jsx");
-    let report_path = temp_path(&report_name, "json");
+#[test]
+fn frankenctl_react_ssr_build_renders_multifile_html_and_detects_tampering() {
+    let root = temp_path("frankenctl_react_ssr_graph", "dir");
+    fs::create_dir(&root).expect("create project");
+    let entry = root.join("entry.tsx");
     write_source(
-        &entry_path,
-        "export default function App() { return <main />; }\n",
+        &entry,
+        "import { label } from './label.js';\nexport default function App() { return <main className=\"ssr-shell\" data-mode=\"native\"><h1>{label}</h1></main>; }\n",
     );
+    write_source(
+        &root.join("label.js"),
+        "export const label = 'Rendered on FrankenEngine SSR';\n",
+    );
+    let out_dir = root.join("dist-ssr");
+    let report = root.join("ssr-build.json");
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_frankenctl"))
+            .args(["react", "build", "--entry"])
+            .arg(&entry)
+            .args([
+                "--target",
+                "ssr",
+                "--trace-id",
+                "trace-react-build-ssr",
+                "--decision-id",
+                "decision-react-build-ssr",
+                "--policy-id",
+                "policy-react-build-ssr",
+                "--out-dir",
+            ])
+            .arg(&out_dir)
+            .arg("--out")
+            .arg(&report)
+            .output()
+            .expect("execute ssr build")
+    };
 
-    let output = Command::new(env!("CARGO_BIN_EXE_frankenctl"))
-        .args([
-            "react",
-            "build",
-            "--entry",
-            entry_path.to_str().expect("path should be utf8"),
-            "--target",
-            target,
-            "--trace-id",
-            &trace_id,
-            "--decision-id",
-            &decision_id,
-            "--policy-id",
-            &policy_id,
-            "--out",
-            report_path.to_str().expect("path should be utf8"),
-        ])
-        .output()
-        .expect("react build should execute");
-
-    assert_eq!(output.status.code(), Some(25));
-    let stdout_json = parse_stdout_json(&output);
-    assert_eq!(stdout_json["capability_id"].as_str(), Some(capability_id));
-    assert_eq!(stdout_json["support_status"].as_str(), Some("unsupported"));
+    let first = run();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let output = parse_stdout_json(&first);
+    assert_eq!(output["capability_id"], "react-ssr-entrypoint");
+    assert_eq!(output["support_status"], "gated_preview");
+    assert_eq!(output["blocked"], false);
+    assert_eq!(output["shipped"], false);
+    assert_eq!(output["diagnostic"]["error_code"], "OK");
+    assert_eq!(output["request"]["build_target"], "ssr");
     assert_eq!(
-        stdout_json["diagnostic"]["error_code"].as_str(),
-        Some(error_code)
+        output["ssr_build"]["rendered_html"],
+        "<main class=\"ssr-shell\" data-mode=\"native\"><h1>Rendered on FrankenEngine SSR</h1></main>"
     );
     assert_eq!(
-        stdout_json["request"]["build_target"].as_str(),
-        Some(target)
+        output["ssr_build"]["rendered_root_kind"],
+        "function_component"
+    );
+    assert_eq!(output["ssr_build"]["rendered_element_count"], 2);
+    assert_eq!(
+        output["ssr_build"]["modules"].as_array().map(Vec::len),
+        Some(2)
     );
     let output_json: serde_json::Value =
-        serde_json::from_slice(&fs::read(&report_path).expect("react build report should exist"))
-            .expect("react build report should parse");
-    assert_eq!(stdout_json, output_json);
+        serde_json::from_slice(&fs::read(&report).expect("ssr report should exist"))
+            .expect("ssr report should parse");
+    assert_eq!(output, output_json);
 
-    let _ = fs::remove_file(entry_path);
-    let _ = fs::remove_file(report_path);
-}
+    let directory = PathBuf::from(output["build_directory"].as_str().expect("published path"));
+    let html_path = directory.join("ssr-output.html");
+    let manifest_path = directory.join("ssr-manifest.json");
+    assert_eq!(
+        fs::read_to_string(&html_path).expect("ssr-output.html"),
+        "<main class=\"ssr-shell\" data-mode=\"native\"><h1>Rendered on FrankenEngine SSR</h1></main>"
+    );
+    assert!(manifest_path.is_file());
 
-#[test]
-fn frankenctl_react_build_fails_closed_with_contract_guidance() {
-    assert_react_build_fails_closed("ssr", "react-ssr-entrypoint", "FE-RGC-016A-CAP-0007");
+    let second = run();
+    assert!(second.status.success());
+    assert_eq!(
+        parse_stdout_json(&second),
+        output,
+        "identical SSR builds must produce identical reports and reuse verified assets"
+    );
+
+    fs::write(&html_path, "<!-- tampered -->").expect("corrupt ssr output");
+    let corrupted = run();
+    assert!(!corrupted.status.success());
+    assert!(String::from_utf8_lossy(&corrupted.stderr).contains("does not match this build"));
+    assert_eq!(
+        fs::read_to_string(&html_path).unwrap(),
+        "<!-- tampered -->",
+        "never overwrite a tampered SSR output"
+    );
 }
 
 #[test]
@@ -1014,11 +1051,96 @@ fn frankenctl_react_client_build_rejects_missing_dependencies_before_publication
 }
 
 #[test]
-fn frankenctl_react_example_app_hydration_build_fails_closed_with_contract_guidance() {
-    assert_react_build_fails_closed(
-        "hydration",
-        "react-hydration-handoff-artifacts",
-        "FE-RGC-016A-CAP-0009",
+fn frankenctl_react_hydration_build_publishes_paired_ssr_and_client_handoff() {
+    let root = temp_path("frankenctl_react_hydration_graph", "dir");
+    fs::create_dir(&root).expect("create project");
+    let entry = root.join("entry.jsx");
+    write_source(
+        &entry,
+        "import { label } from './label.js';\nexport default function App() { return <section data-hydrate=\"ok\">{label}</section>; }\n",
+    );
+    write_source(
+        &root.join("label.js"),
+        "export const label = 'Hydrated multi-file app';\n",
+    );
+    let out_dir = root.join("dist-hydration");
+    let report = root.join("hydration-build.json");
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_frankenctl"))
+            .args(["react", "build", "--entry"])
+            .arg(&entry)
+            .args([
+                "--target",
+                "hydration",
+                "--external",
+                "react/jsx-runtime=https://example.test/react-runtime.mjs",
+                "--external",
+                "react-dom/client=https://example.test/react-dom-client.mjs",
+                "--trace-id",
+                "trace-react-build-hydration",
+                "--decision-id",
+                "decision-react-build-hydration",
+                "--policy-id",
+                "policy-react-build-hydration",
+                "--out-dir",
+            ])
+            .arg(&out_dir)
+            .arg("--out")
+            .arg(&report)
+            .output()
+            .expect("execute hydration build")
+    };
+
+    let first = run();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let output = parse_stdout_json(&first);
+    assert_eq!(output["capability_id"], "react-hydration-handoff-artifacts");
+    assert_eq!(output["support_status"], "gated_preview");
+    assert_eq!(output["blocked"], false);
+    assert_eq!(output["shipped"], false);
+    assert_eq!(output["diagnostic"]["error_code"], "OK");
+    assert_eq!(
+        output["hydration_build"]["ssr"]["rendered_html"],
+        "<section data-hydrate=\"ok\">Hydrated multi-file app</section>"
+    );
+    assert_eq!(
+        output["hydration_build"]["client"]["modules"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+    let directory = PathBuf::from(output["build_directory"].as_str().expect("published path"));
+    let index_html = fs::read_to_string(directory.join("index.html")).expect("index.html");
+    let bootstrap = fs::read_to_string(directory.join("hydration-bootstrap.mjs"))
+        .expect("hydration-bootstrap.mjs");
+    assert!(index_html.contains("<section data-hydrate=\"ok\">Hydrated multi-file app</section>"));
+    assert!(index_html.contains("__FRANKEN_HYDRATION_DATA__"));
+    assert!(bootstrap.contains("hydrateRoot"));
+    assert!(directory.join("import-map.json").is_file());
+    assert!(directory.join("ssr-output.html").is_file());
+    assert!(directory.join("hydration-manifest.json").is_file());
+
+    let second = run();
+    assert!(second.status.success());
+    assert_eq!(parse_stdout_json(&second), output);
+
+    // Missing required external provider for client half must fail closed before publishing.
+    let bad_out = root.join("dist-bad");
+    let missing_ext = Command::new(env!("CARGO_BIN_EXE_frankenctl"))
+        .args(["react", "build", "--entry"])
+        .arg(&entry)
+        .args(["--target", "hydration", "--out-dir"])
+        .arg(&bad_out)
+        .output()
+        .expect("execute hydration without external");
+    assert!(!missing_ext.status.success());
+    assert!(
+        !bad_out.exists(),
+        "failed hydration build must not publish partial directory"
     );
 }
 

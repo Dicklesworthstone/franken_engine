@@ -69,23 +69,36 @@ support.
 | `tsx-automatic-runtime-compile` | `shipped` | `bd-1lsy.3.6.2` | `bd-1lsy.9.7.1` | `bd-1lsy.10.12.1` |
 | `jsx-dev-runtime-diagnostics` | `shipped` | `bd-1lsy.3.6.2` | `bd-1lsy.9.7.1` | `bd-1lsy.10.12.2` |
 | `tsx-dev-runtime-diagnostics` | `shipped` | `bd-1lsy.3.6.2` | `bd-1lsy.9.7.1` | `bd-1lsy.10.12.2` |
-| `react-ssr-entrypoint` | `unsupported` | `bd-1lsy.5.7.2` | `bd-1lsy.9.7.2` | `bd-1lsy.10.12.3` |
+| `react-ssr-entrypoint` | `gated_preview` | `bd-1lsy.5.7.2` | `bd-1lsy.9.7.2` | `bd-1lsy.10.12.3` |
 | `react-client-entry-preparation` | `gated_preview` | `bd-1lsy.5.7.1` | `bd-1lsy.9.7.2` | `bd-1lsy.10.12.3` |
-| `react-hydration-handoff-artifacts` | `unsupported` | `bd-1lsy.5.7.2` | `bd-1lsy.9.7.2` | `bd-1lsy.10.12.3` |
+| `react-hydration-handoff-artifacts` | `gated_preview` | `bd-1lsy.5.7.2` | `bd-1lsy.9.7.2` | `bd-1lsy.10.12.3` |
 | `react-diagnostics-source-maps` | `shipped` | `bd-1lsy.10.5` | `bd-1lsy.9.7.1` | `bd-1lsy.10.12.2` |
 
 `jsx-dev` diagnostics and `tsx-dev` diagnostics remain separate rows on purpose:
 the diagnostics surface must be explicit for both source forms so TSX support is
 never implied by a JSX-only dev-runtime contract.
 
-The client preview implements the bounded local ESM portion of `bd-9vouw.509`.
-It captures actual source files, compiles complete modules, rewrites local static
-imports/re-exports, and emits a content-addressed directory containing executable
-modules, source maps, an explicit provider import map, and an HTML entry. It does
-not fetch external providers, bundle CommonJS, or implement SSR/hydration. A
-successful preview report has `blocked: false`, `shipped: false`, and a nonempty
-`build`; producer failure cannot turn a contract row into a success report.
-The broader build bead and full React parity promotion remain open.
+The client, SSR, and hydration previews implement the bounded closed-world ESM
+surface of `bd-9vouw.509`:
+- `--target client` captures local JS/JSX/TS/TSX and `type: 'json'` modules,
+  compiles them, rewrites local static/re-export/literal-dynamic imports, and
+  publishes content-addressed modules, source maps, an explicit provider import
+  map, and `index.html`.
+- `--target ssr` compiles the same bounded local ESM graph and executes
+  deterministic synchronous server rendering natively inside FrankenEngine
+  against built-in offline React JSX runtime modules, emitting content-addressed
+  `ssr-output.html`, `ssr-manifest.json`, and server ESM assets.
+- `--target hydration` couples the client ESM build and native SSR render over
+  a verified identical source graph, emitting content-addressed `index.html`
+  (embedding SSR HTML + hydration hash + import map + hydration JSON payload),
+  `hydration-bootstrap.mjs`, `hydration-manifest.json`, `ssr-output.html`, and
+  compiled client modules.
+Streaming Suspense, React Server Components, stateful hooks/effects during SSR,
+CommonJS bundling, and remote external fetching remain outside these previews.
+A successful preview report has `blocked: false`, `shipped: false`, and a
+nonempty build payload; producer failure cannot turn a contract row into a
+success report. Full React parity promotion to `shipped` remains gated on
+`bd-1lsy.9.7.2` and `bd-1lsy.10.12.3`.
 
 ## Unsupported-Surface Governance
 

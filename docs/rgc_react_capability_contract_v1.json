@@ -289,7 +289,7 @@
       "source_form": "react_entry",
       "runtime_mode": "server_render",
       "entry_surface": "ssr_entry",
-      "support_status": "unsupported",
+      "support_status": "gated_preview",
       "owning_implementation_bead": "bd-1lsy.5.7.2",
       "parity_gate_bead": "bd-1lsy.9.7.2",
       "product_surface_bead": "bd-1lsy.10.12.3",
@@ -304,7 +304,7 @@
       "user_visible_diagnostic": {
         "error_code": "FE-RGC-016A-CAP-0007",
         "diagnostic_surface": "frankenctl react build",
-        "message_template": "React SSR entrypoints are not yet a shipped surface; reject the request and direct the operator to deterministic unsupported-surface guidance.",
+        "message_template": "The SSR-build preview compiles bounded local JS/JSX/TS/TSX/JSON ES-module graphs and executes deterministic synchronous server rendering natively inside FrankenEngine with built-in offline React JSX runtime semantics. Streaming Suspense, React Server Components, hooks/effects, CommonJS bundling, and remote external execution are outside this preview.",
         "remediation_bead": "bd-1lsy.10.11.2"
       },
       "unsupported_surface_policy": {
@@ -337,7 +337,7 @@
       "user_visible_diagnostic": {
         "error_code": "FE-RGC-016A-CAP-0008",
         "diagnostic_surface": "frankenctl react build",
-        "message_template": "The client-build preview compiles bounded local JS/JSX/TS/TSX ES-module graphs with static imports, re-exports, literal dynamic imports, source maps, and explicit external runtime providers. Local JSON dependencies require type: 'json' and expose only default. CommonJS bundling, computed imports, dynamic import options, other non-code assets, SSR, and hydration are outside this preview.",
+        "message_template": "The client-build preview compiles bounded local JS/JSX/TS/TSX ES-module graphs with static imports, re-exports, literal dynamic imports, source maps, and explicit external runtime providers. Local JSON dependencies require type: 'json' and expose only default. CommonJS bundling, computed imports, dynamic import options, and other non-code assets are outside this preview.",
         "remediation_bead": "bd-1lsy.10.11.2"
       },
       "unsupported_surface_policy": {
@@ -355,7 +355,7 @@
       "source_form": "react_entry",
       "runtime_mode": "hydration_handoff",
       "entry_surface": "hydration_artifacts",
-      "support_status": "unsupported",
+      "support_status": "gated_preview",
       "owning_implementation_bead": "bd-1lsy.5.7.2",
       "parity_gate_bead": "bd-1lsy.9.7.2",
       "product_surface_bead": "bd-1lsy.10.12.3",
@@ -370,7 +370,7 @@
       "user_visible_diagnostic": {
         "error_code": "FE-RGC-016A-CAP-0009",
         "diagnostic_surface": "frankenctl react build",
-        "message_template": "React hydration handoff artifacts are not yet shipped; reject the request and direct the operator to deterministic unsupported-surface guidance.",
+        "message_template": "The hydration-build preview couples verified multi-file client ESM output and native synchronous SSR HTML over an identical source graph, emitting content-addressed index.html, import-map.json, hydration-bootstrap.mjs, hydration-manifest.json, and ssr-output.html. Streaming hydration, selective Suspense hydration, and CommonJS bundling are outside this preview.",
         "remediation_bead": "bd-1lsy.10.11.2"
       },
       "unsupported_surface_policy": {

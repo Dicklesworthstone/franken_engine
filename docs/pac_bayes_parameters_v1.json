@@ -1,0 +1,21 @@
+{
+  "schema_version": "franken-engine.pac-bayes-parameters.v1",
+  "owning_beads": [
+    "bd-cixqu.44.1",
+    "bd-cixqu.44.2",
+    "bd-cixqu.44.3"
+  ],
+  "form": "catoni_2007",
+  "citations": [
+    "Catoni, O. (2007). PAC-Bayesian Supervised Classification: The Thermodynamics of Statistical Learning. IMS Lecture Notes Monograph Series, Vol. 56.",
+    "McAllester, D. (1999). PAC-Bayesian Model Averaging. COLT 1999."
+  ],
+  "fixed_point_unit": 1000000,
+  "delta_millionths": 50000,
+  "epsilon_millionths": 10000,
+  "catoni_lambda_millionths": 100000,
+  "complexity_penalty_weight_millionths": 1000000,
+  "min_sample_size": 100,
+  "strict_inequality_required": true,
+  "notes": "Fixed-point millionths (1_000_000 = 1.0). Promotion requires certified_performance = (1 - R_catoni(Q)) - complexity_penalty > baseline + epsilon (strict inequality; equality is hard-refused fail-closed)."
+}

@@ -59,6 +59,18 @@
         "freshness": "fresh",
         "aligned": true,
         "artifact_path": "artifacts/support_surface/truth.json"
+      },
+      "pac_bayes_bound": {
+        "form": "catoni_2007",
+        "sample_size": 12000,
+        "delta_millionths": 50000,
+        "epsilon_millionths": 10000,
+        "catoni_lambda_millionths": 100000,
+        "empirical_performance_millionths": 960000,
+        "pac_bound_performance_millionths": 954000,
+        "complexity_penalty_millionths": 14000,
+        "baseline_performance_millionths": 900000,
+        "parameters_path": "docs/pac_bayes_parameters_v1.json"
       }
     },
     "contamination": {

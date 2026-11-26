@@ -157,6 +157,32 @@ jq -n \
     (src.contamination.synthetic_only // false) == true
     or any(required_evidence_ids[]; (evidence[.].synthetic_only // false) == true)
     or (evidence.real_hot_path_evidence.real_runtime_execution != true);
+  def pb: (evidence.pac_bayes_bound // null);
+  def pb_required:
+    (pb != null) or ((src.require_pac_bayes // false) == true);
+  def pb_valid_numbers:
+    pb != null
+    and ((pb.pac_bound_performance_millionths | type) == "number")
+    and ((pb.complexity_penalty_millionths | type) == "number")
+    and ((pb.baseline_performance_millionths | type) == "number")
+    and ((pb.sample_size // 0 | type) == "number")
+    and ((pb.sample_size // 0) > 0)
+    and ((pb.delta_millionths // 0 | type) == "number")
+    and ((pb.delta_millionths // 0) > 0)
+    and ((pb.delta_millionths // 0) <= 1000000);
+  def pb_certified:
+    if pb_valid_numbers then
+      (pb.pac_bound_performance_millionths - pb.complexity_penalty_millionths)
+    else null end;
+  def pb_threshold:
+    if pb_valid_numbers then
+      (pb.baseline_performance_millionths + (pb.epsilon_millionths // 0))
+    else null end;
+  def pb_passed:
+    if (pb_required | not) then true
+    elif (pb_valid_numbers | not) then false
+    else (pb_certified > pb_threshold)
+    end;
   (
     []
     + (if (src.contract_report.decision // null) != "pass" then [
@@ -207,6 +233,11 @@ jq -n \
           "synthetic-only or non-real-runtime evidence cannot support promotion";
           "Replace synthetic material with real runtime evidence or keep it fixture-scoped.")
       ] else [] end)
+    + (if (pb_passed | not) then [
+        failure("FE-OPT-PROMO-PAC-BAYES-INSUFFICIENT"; "pac_bayes_bound";
+          "Catoni 2007 PAC-Bayes certified performance minus complexity penalty does not strictly exceed baseline threshold";
+          "Collect additional samples, reduce posterior KL divergence/complexity penalty, or keep the candidate unpromoted.")
+      ] else [] end)
   ) as $failures
   | (
       if ($failures | length) > 0 then "fail_closed"
@@ -252,7 +283,21 @@ jq -n \
         rollback_ready: (evidence.rollback_health.ready // false),
         safe_mode_ready: (evidence.safe_mode_fallback.ready // false),
         support_surface_aligned: (evidence.support_surface_truth.aligned // false),
-        no_synthetic_contamination: (has_synthetic | not)
+        no_synthetic_contamination: (has_synthetic | not),
+        pac_bayes_bound_cleared: pb_passed
+      },
+      pac_bayes_assessment: {
+        evaluated: pb_required,
+        form: (pb.form // "catoni_2007"),
+        pac_bound_performance_millionths: (pb.pac_bound_performance_millionths // null),
+        complexity_penalty_millionths: (pb.complexity_penalty_millionths // null),
+        baseline_performance_millionths: (pb.baseline_performance_millionths // null),
+        epsilon_millionths: (pb.epsilon_millionths // 0),
+        delta_millionths: (pb.delta_millionths // null),
+        sample_size: (pb.sample_size // null),
+        certified_performance_millionths: pb_certified,
+        required_threshold_millionths: pb_threshold,
+        passed: pb_passed
       },
       reason_codes: (
         if ($failures | length) > 0 then ($failures | map(.code))
@@ -290,6 +335,16 @@ jq -n \
     }
   ' >"$plan_json_tmp"
 mv "$plan_json_tmp" "$plan_json"
+
+pb_evaluated="$(jq -r '.pac_bayes_assessment.evaluated' "$plan_json")"
+if [[ "$pb_evaluated" == "true" ]]; then
+  pb_passed="$(jq -r '.pac_bayes_assessment.passed' "$plan_json")"
+  if [[ "$pb_passed" == "true" ]]; then
+    write_event "pac_bayes_bound" "pac_bayes_evaluated" "pass" ""
+  else
+    write_event "pac_bayes_bound" "pac_bayes_evaluated" "fail_closed" "FE-OPT-PROMO-PAC-BAYES-INSUFFICIENT"
+  fi
+fi
 
 jq -r '
   "# Optimization Promotion Plan\n\n"

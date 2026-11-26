@@ -26,7 +26,8 @@ timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
 artifact_root="${EXECUTABLE_OUTPUT_TRUTH_GATE_ARTIFACT_ROOT:-artifacts/executable_output_truth_gate}"
 run_dir="${2:-${artifact_root}/${timestamp}-$$}"
 target_dir="${EXECUTABLE_OUTPUT_TRUTH_GATE_CARGO_TARGET_DIR:-${RCH_TARGET_BASE:-target2}/output_truth_gate_${timestamp}_$$}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly-2026-09-21}"
+default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${root_dir}/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
 tool_manifest="tools/execution-truth-ledger/Cargo.toml"
 validator_bin="${EXECUTABLE_OUTPUT_TRUTH_VALIDATOR_BIN:-}"
 
@@ -78,40 +79,49 @@ append_event() {
 
 append_event "gate.start" "info" "mode=${mode} run_dir=${run_dir}"
 
+run_rch_cargo() {
+  local subcmd="$1"
+  shift
+  if command -v rch >/dev/null 2>&1 && [[ "${GITHUB_ACTIONS:-false}" != "true" ]]; then
+    RCH_TOPOLOGY_PATHS_PRESENT=1 rch exec -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      cargo "$subcmd" -j 2 "$@"
+  elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      cargo "$subcmd" "$@" # rch-cargo-allow: hosted-CI or explicit local opt-in fallback
+  else
+    echo "rch is required for run_executable_output_truth_gate outside GitHub Actions (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 to opt in locally)" >&2
+    return 2
+  fi
+}
+
 if [[ -z "$validator_bin" || ! -x "$validator_bin" ]]; then
   validator_bin="${target_dir}/debug/franken_execution_truth_ledger"
-  if command -v rch >/dev/null 2>&1 && [[ "${GITHUB_ACTIONS:-}" != "true" ]]; then
-    printf 'RCH_TOPOLOGY_PATHS_PRESENT=1 rch exec -- env RUSTUP_TOOLCHAIN=%q CARGO_TARGET_DIR=%q cargo build --locked --manifest-path %q --bin franken_execution_truth_ledger\n' \
+  if command -v rch >/dev/null 2>&1 && [[ "${GITHUB_ACTIONS:-false}" != "true" ]]; then
+    printf 'RCH_TOPOLOGY_PATHS_PRESENT=1 rch exec -- env RUSTUP_TOOLCHAIN=%q CARGO_TARGET_DIR=%q cargo build -j 2 --locked --manifest-path %q --bin franken_execution_truth_ledger\n' \
       "$toolchain" "$target_dir" "$tool_manifest" >>"$commands_path"
-    RCH_TOPOLOGY_PATHS_PRESENT=1 rch exec -- env \
-      RUSTUP_TOOLCHAIN="$toolchain" \
-      CARGO_TARGET_DIR="$target_dir" \
-      cargo build -j 2 --locked --manifest-path "$tool_manifest" \
-      --bin franken_execution_truth_ledger >"${run_dir}/logs/build.log" 2>&1
   else
-    printf 'CARGO_TARGET_DIR=%q cargo build --locked --manifest-path %q --bin franken_execution_truth_ledger\n' \
-      "$target_dir" "$tool_manifest" >>"$commands_path"
-    CARGO_TARGET_DIR="$target_dir" cargo build --locked --manifest-path "$tool_manifest" \
-      --bin franken_execution_truth_ledger >"${run_dir}/logs/build.log" 2>&1
+    printf 'env RUSTUP_TOOLCHAIN=%q CARGO_TARGET_DIR=%q cargo build --locked --manifest-path %q --bin franken_execution_truth_ledger\n' \
+      "$toolchain" "$target_dir" "$tool_manifest" >>"$commands_path"
   fi
+  run_rch_cargo build --locked --manifest-path "$tool_manifest" \
+    --bin franken_execution_truth_ledger >"${run_dir}/logs/build.log" 2>&1
 fi
 append_event "gate.validator_ready" "pass" "validator=${validator_bin}"
 
 if [[ "$mode" == "ci" ]]; then
-  if command -v rch >/dev/null 2>&1 && [[ "${GITHUB_ACTIONS:-}" != "true" ]]; then
-    printf 'RCH_TOPOLOGY_PATHS_PRESENT=1 rch exec -- env RUSTUP_TOOLCHAIN=%q CARGO_TARGET_DIR=%q cargo test --locked --manifest-path %q --test executable_output_truth_gate_tu32j_1_2\n' \
+  if command -v rch >/dev/null 2>&1 && [[ "${GITHUB_ACTIONS:-false}" != "true" ]]; then
+    printf 'RCH_TOPOLOGY_PATHS_PRESENT=1 rch exec -- env RUSTUP_TOOLCHAIN=%q CARGO_TARGET_DIR=%q cargo test -j 2 --locked --manifest-path %q --test executable_output_truth_gate_tu32j_1_2\n' \
       "$toolchain" "$target_dir" "$tool_manifest" >>"$commands_path"
-    RCH_TOPOLOGY_PATHS_PRESENT=1 rch exec -- env \
-      RUSTUP_TOOLCHAIN="$toolchain" \
-      CARGO_TARGET_DIR="$target_dir" \
-      cargo test -j 2 --locked --manifest-path "$tool_manifest" \
-      --test executable_output_truth_gate_tu32j_1_2 >"${run_dir}/logs/targeted_tests.log" 2>&1
   else
-    printf 'CARGO_TARGET_DIR=%q cargo test --locked --manifest-path %q --test executable_output_truth_gate_tu32j_1_2\n' \
-      "$target_dir" "$tool_manifest" >>"$commands_path"
-    CARGO_TARGET_DIR="$target_dir" cargo test --locked --manifest-path "$tool_manifest" \
-      --test executable_output_truth_gate_tu32j_1_2 >"${run_dir}/logs/targeted_tests.log" 2>&1
+    printf 'env RUSTUP_TOOLCHAIN=%q CARGO_TARGET_DIR=%q cargo test --locked --manifest-path %q --test executable_output_truth_gate_tu32j_1_2\n' \
+      "$toolchain" "$target_dir" "$tool_manifest" >>"$commands_path"
   fi
+  run_rch_cargo test --locked --manifest-path "$tool_manifest" \
+    --test executable_output_truth_gate_tu32j_1_2 >"${run_dir}/logs/targeted_tests.log" 2>&1
   append_event "gate.targeted_tests" "pass" "executable_output_truth_gate_tu32j_1_2 passed"
 fi
 

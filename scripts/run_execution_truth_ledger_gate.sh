@@ -215,7 +215,7 @@ else
   append_event "gate.preflight" "pass" "required tools and canonical inputs present"
 
   if [[ "$mode" == "ci" ]]; then
-    record_rch_command cargo test --locked --manifest-path "$tool_manifest" --all-targets
+    record_rch_command cargo test --locked --manifest-path "$tool_manifest" --all-targets # rch-cargo-allow: log-only command recorder; execution runs via run_rch
     start_ns="$(date +%s%N)"
     set +e
     run_rch cargo test --locked --manifest-path "$tool_manifest" --all-targets \
@@ -230,8 +230,7 @@ else
     fi
   fi
 
-  record_rch_command cargo build --locked --manifest-path "$tool_manifest" \
-    --bin franken_execution_truth_ledger
+  record_rch_command cargo build --locked --manifest-path "$tool_manifest" --bin franken_execution_truth_ledger # rch-cargo-allow: log-only command recorder; execution runs via run_rch
   start_ns="$(date +%s%N)"
   set +e
   run_rch cargo build --locked --manifest-path "$tool_manifest" \

@@ -108,7 +108,6 @@ preflight_log="${step_logs_dir}/step_000.log"
   bin="${FRANKEN_EVIDENCE_MANIFEST_BIN:-}"
   if [[ -z "$bin" ]]; then
     for cand in \
-      "target_icydeer/debug/franken_evidence_manifest" \
       "target/debug/franken_evidence_manifest" \
       "target/release/franken_evidence_manifest"; do
       if [[ -x "$cand" ]]; then bin="$cand"; break; fi
@@ -116,10 +115,28 @@ preflight_log="${step_logs_dir}/step_000.log"
   fi
 } >"$preflight_log" 2>&1
 
+default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${root_dir}/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
+
+run_rch_cargo() {
+  if command -v rch >/dev/null 2>&1 && [[ "${GITHUB_ACTIONS:-false}" != "true" ]]; then
+    rch exec -- env "RUSTUP_TOOLCHAIN=${toolchain}" "$@"
+  elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    env "RUSTUP_TOOLCHAIN=${toolchain}" "$@"
+  else
+    echo "rch is required to build franken_evidence_manifest outside GitHub Actions (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 to opt in locally)" >&2
+    return 2
+  fi
+}
+
 if [[ -z "${bin:-}" ]]; then
   echo "building franken_evidence_manifest ..." >&2
-  printf 'cargo build -p frankenengine-engine --bin franken_evidence_manifest\n' >>"$commands_path"
-  cargo build -p frankenengine-engine --bin franken_evidence_manifest >>"$preflight_log" 2>&1
+  if command -v rch >/dev/null 2>&1 && [[ "${GITHUB_ACTIONS:-false}" != "true" ]]; then
+    printf 'rch exec -- env RUSTUP_TOOLCHAIN=%q cargo build -p frankenengine-engine --bin franken_evidence_manifest\n' "$toolchain" >>"$commands_path"
+  else
+    printf 'env RUSTUP_TOOLCHAIN=%q cargo build -p frankenengine-engine --bin franken_evidence_manifest\n' "$toolchain" >>"$commands_path"
+  fi
+  run_rch_cargo cargo build -p frankenengine-engine --bin franken_evidence_manifest >>"$preflight_log" 2>&1
   bin="target/debug/franken_evidence_manifest"
 fi
 printf 'located audit binary: %s\n' "$bin" >>"$preflight_log"

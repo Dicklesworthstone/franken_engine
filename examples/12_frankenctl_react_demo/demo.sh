@@ -10,28 +10,41 @@ cargo_stderr="${work_dir}/cargo_build.stderr"
 trap 'rm -rf "${work_dir}"' EXIT
 
 RCH_BIN="${RCH_BIN:-rch}"
-RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly}"
+RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly-2026-09-21}"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${repo_root}/target_react_demo}"
 
 cd "${repo_root}"
 
-if ! command -v "${RCH_BIN}" >/dev/null 2>&1; then
-  echo "Required rch binary not found: ${RCH_BIN}" >&2
+EXEC_MODE="rch"
+if command -v "${RCH_BIN}" >/dev/null 2>&1; then
+  EXEC_MODE="rch"
+elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+  EXEC_MODE="local"
+else
+  echo "Required rch binary not found: ${RCH_BIN} (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 or run under GITHUB_ACTIONS=true for local execution)" >&2
   exit 2
 fi
 
 run_rch_cargo_build() {
   set +e
-  "${RCH_BIN}" exec -- env \
-    "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" \
-    "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" \
-    "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" \
-    cargo build -p frankenengine-engine --bin frankenctl > /dev/null 2> "${cargo_stderr}"
+  if [[ "$EXEC_MODE" == "rch" ]]; then
+    "${RCH_BIN}" exec -- env \
+      "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" \
+      "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" \
+      "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" \
+      cargo build -p frankenengine-engine --bin frankenctl > /dev/null 2> "${cargo_stderr}"
+  else
+    env \
+      "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" \
+      "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" \
+      "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" \
+      cargo build -p frankenengine-engine --bin frankenctl > /dev/null 2> "${cargo_stderr}" # rch-cargo-allow: local CI / explicit opt-in fallback
+  fi
   local status=$?
   set -e
 
-  if grep -Eiq 'falling back to local|local fallback|running locally|\[RCH\] local \(|Dependency preflight blocked remote execution|RCH-E326' "${cargo_stderr}"; then
+  if [[ "$EXEC_MODE" == "rch" ]] && grep -Eiq 'falling back to local|local fallback|running locally|\[RCH\] local \(|Dependency preflight blocked remote execution|RCH-E326' "${cargo_stderr}"; then
     cat "${cargo_stderr}" >&2
     echo "rch reported local fallback; refusing local execution" >&2
     return 125

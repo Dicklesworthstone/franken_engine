@@ -1,5 +1,5 @@
 {
-  "ir_hash": "a1b2c3d4e5f6789012345678901234567890abcdef1234567890abcdef123456",
+  "ir_hash": "fc79a384f45469c36d85d38d337c764417f963eb358ff46c4ee0ceec65381d4d",
   "opcode_count": 47,
   "fingerprint": "pre_const_fold"
 }

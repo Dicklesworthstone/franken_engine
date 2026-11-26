@@ -47,8 +47,8 @@ Every optimization in FrankenEngine must provide a translation validation receip
 ```json
 {
   "opt_id": "opt-cf-001",
-  "before_hash": "a1b2c3d4e5f6...",
-  "after_hash": "e5f6g7h8i9j0...",
+  "before_hash": "fc79a384f45469c36d85d38d337c764417f963eb358ff46c4ee0ceec65381d4d",
+  "after_hash": "7da534fc8adcbe03d8794b88f426dbe2784cd27884da43838d3b35bee35fdbca",
   "equivalence_witness": "sat_proof_hash_xyz",
   "signature_hex": "7b8c9d0e1f234567...",
   "rollback_trigger_threshold": 1000

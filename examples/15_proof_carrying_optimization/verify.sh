@@ -27,6 +27,16 @@ signature_hex=$(grep -o '"signature_hex":[[:space:]]*"[^"]*"' "$script_dir/trans
 echo "Verifying translation validation proof..."
 echo ""
 
+# Verify before_hash and after_hash are valid 64-character lowercase hex digests
+if [[ "$before_hash" =~ ^[0-9a-f]{64}$ && "$after_hash" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "✅ IR hashes are valid 64-character hex digests"
+else
+    echo "❌ VERIFICATION FAILURE: Invalid IR hash hex format"
+    echo "   before_hash: '$before_hash' (${#before_hash} characters)"
+    echo "   after_hash:  '$after_hash' (${#after_hash} characters)"
+    exit 1
+fi
+
 # Verify proof.before_hash == before.ir_hash
 if [[ "$proof_before_hash" == "$before_hash" ]]; then
     echo "✅ Proof before_hash matches original IR hash"

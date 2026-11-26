@@ -15,12 +15,22 @@ set -euo pipefail
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "${script_dir}/../.." && pwd)"
 RCH_BIN="${RCH_BIN:-rch}"
-RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly}"
+RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly-2026-09-21}"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
-target_dir="${CARGO_TARGET_DIR:-${IFC_DECLASSIFICATION_CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_ifc_declassification_$(date +%s)_$$}}"
+target_dir="${CARGO_TARGET_DIR:-${IFC_DECLASSIFICATION_CARGO_TARGET_DIR:-${repo_root}/target_rch_ifc_declassification}}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
-artifact_dir="${repo_root}/artifacts/live_ifc_declassification_example/${timestamp}"
+artifact_dir="${IFC_DECLASSIFICATION_ARTIFACT_DIR:-${repo_root}/artifacts/live_ifc_declassification_example/${timestamp}}"
 live_artifacts_dir="${artifact_dir}/live"
+
+EXEC_MODE="rch"
+if command -v "${RCH_BIN}" >/dev/null 2>&1; then
+    EXEC_MODE="rch"
+elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    EXEC_MODE="local"
+else
+    echo "Required rch binary not found: ${RCH_BIN} (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 or run under GITHUB_ACTIONS=true for local execution)" >&2
+    exit 2
+fi
 
 mkdir -p "${artifact_dir}" "${live_artifacts_dir}"
 cd "${repo_root}"
@@ -38,19 +48,20 @@ echo ""
 ifc_stdout="${artifact_dir}/live_ifc_stdout.log"
 ifc_stderr="${artifact_dir}/live_ifc_stderr.log"
 
-if ! command -v "${RCH_BIN}" >/dev/null 2>&1; then
-    echo "Required rch binary not found: ${RCH_BIN}" >&2
-    exit 2
-fi
-
-example_cmd=(
-    "${RCH_BIN}" exec -- env
+cargo_args=(
+    env
     "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}"
     "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}"
     "CARGO_TARGET_DIR=${target_dir}"
     "IFC_DECLASSIFICATION_OUTPUT_DIR=${live_artifacts_dir}"
-    cargo run -p frankenengine-engine --example live_ifc_declassification_example --no-default-features
+    cargo run -p frankenengine-engine --example live_ifc_declassification_example --no-default-features # rch-cargo-allow: wrapped by rch exec unless GITHUB_ACTIONS=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1
 )
+
+if [[ "${EXEC_MODE}" == "rch" ]]; then
+    example_cmd=("${RCH_BIN}" exec -- "${cargo_args[@]}")
+else
+    example_cmd=("${cargo_args[@]}")
+fi
 
 echo "Running: ${example_cmd[*]}"
 set +e
@@ -63,7 +74,7 @@ set -e
     echo "exit_code: ${ifc_exit_code}"
 } > "${artifact_dir}/command_transcript.log"
 
-if grep -Eiq 'falling back to local|local fallback|running locally|\[RCH\] local \(|Dependency preflight blocked remote execution|RCH-E326' "${ifc_stdout}" "${ifc_stderr}"; then
+if [[ "${EXEC_MODE}" == "rch" ]] && grep -Eiq 'falling back to local|local fallback|running locally|\[RCH\] local \(|Dependency preflight blocked remote execution|RCH-E326' "${ifc_stdout}" "${ifc_stderr}"; then
     cat "${ifc_stderr}" >&2
     echo "rch reported local fallback; refusing local execution" >&2
     exit 125

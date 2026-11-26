@@ -7,9 +7,9 @@ repo_root="$(cd -- "${script_dir}/../.." && pwd)"
 source "${repo_root}/scripts/lib/proof_artifact_contract.sh"
 
 RCH_BIN="${RCH_BIN:-rch}"
-RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly}"
+RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly-2026-09-21}"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
-CARGO_TARGET_DIR="${SIGNED_DECISION_RECEIPT_CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_signed_decision_receipt_$(date +%s)_$$}"
+CARGO_TARGET_DIR="${SIGNED_DECISION_RECEIPT_CARGO_TARGET_DIR:-${repo_root}/target_rch_signed_decision_receipt}"
 artifact_root="${SIGNED_DECISION_RECEIPT_ARTIFACT_ROOT:-${repo_root}/artifacts/signed_decision_receipt}"
 run_id="${SIGNED_DECISION_RECEIPT_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 run_dir="${SIGNED_DECISION_RECEIPT_RUN_DIR:-${artifact_root}/${run_id}}"
@@ -21,8 +21,13 @@ mkdir -p "${run_dir}"
 : >"${events_path}"
 printf './examples/02_signed_decision_receipt/verify.sh\n' >"${commands_path}"
 
-if ! command -v "$RCH_BIN" >/dev/null 2>&1; then
-  echo "Required rch binary not found: $RCH_BIN" >&2
+EXEC_MODE="rch"
+if command -v "$RCH_BIN" >/dev/null 2>&1; then
+  EXEC_MODE="rch"
+elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+  EXEC_MODE="local"
+else
+  echo "Required rch binary not found: $RCH_BIN (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 or run under GITHUB_ACTIONS=true for local execution)" >&2
   exit 2
 fi
 
@@ -30,17 +35,31 @@ run_decision_demo() {
   local receipt_output="$1"
   local stderr_output="$2"
 
-  printf 'rch exec -- env RUSTUP_TOOLCHAIN=%q CARGO_BUILD_JOBS=%q CARGO_TARGET_DIR=%q cargo run --bin franken-decision-demo\n' \
-    "$RUSTUP_TOOLCHAIN" "$CARGO_BUILD_JOBS" "$CARGO_TARGET_DIR" >>"${commands_path}"
+  if [[ "$EXEC_MODE" == "rch" ]]; then
+    printf 'rch exec -- env RUSTUP_TOOLCHAIN=%q CARGO_BUILD_JOBS=%q CARGO_TARGET_DIR=%q cargo run --bin franken-decision-demo\n' \
+      "$RUSTUP_TOOLCHAIN" "$CARGO_BUILD_JOBS" "$CARGO_TARGET_DIR" >>"${commands_path}"
 
-  (
-    cd "${repo_root}"
-    "$RCH_BIN" exec -- env \
-      "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" \
-      "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
-      "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
-      cargo run --bin franken-decision-demo
-  ) >"${receipt_output}" 2>"${stderr_output}"
+    (
+      cd "${repo_root}"
+      "$RCH_BIN" exec -- env \
+        "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" \
+        "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
+        "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
+        cargo run --bin franken-decision-demo
+    ) >"${receipt_output}" 2>"${stderr_output}"
+  else
+    printf 'env RUSTUP_TOOLCHAIN=%q CARGO_BUILD_JOBS=%q CARGO_TARGET_DIR=%q cargo run --bin franken-decision-demo\n' \
+      "$RUSTUP_TOOLCHAIN" "$CARGO_BUILD_JOBS" "$CARGO_TARGET_DIR" >>"${commands_path}" # rch-cargo-allow: local CI / explicit opt-in fallback command log
+
+    (
+      cd "${repo_root}"
+      env \
+        "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" \
+        "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
+        "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
+        cargo run --bin franken-decision-demo # rch-cargo-allow: local CI / explicit opt-in fallback
+    ) >"${receipt_output}" 2>"${stderr_output}"
+  fi
   local status=$?
 
   if [[ ! -s "${receipt_output}" ]]; then
@@ -51,7 +70,7 @@ run_decision_demo() {
     ' "${stderr_output}" >"${receipt_output}"
   fi
 
-  if grep -Eiq 'falling back to local|local fallback|running locally|\[RCH\] local \(|Dependency preflight blocked remote execution|RCH-E326' "${receipt_output}" "${stderr_output}"; then
+  if [[ "$EXEC_MODE" == "rch" ]] && grep -Eiq 'falling back to local|local fallback|running locally|\[RCH\] local \(|Dependency preflight blocked remote execution|RCH-E326' "${receipt_output}" "${stderr_output}"; then
     echo "rch reported local fallback; refusing local execution" >&2
     return 125
   fi
@@ -94,7 +113,7 @@ failure_count=0
 if [[ "${cargo_exit}" -ne 0 ]]; then
   decision="failed"
   severity="error"
-  remediation="rch-backed cargo run failed; inspect cargo.stderr and rerun the example verifier."
+  remediation="rch-backed cargo run failed; inspect cargo.stderr and rerun the example verifier." # rch-cargo-allow: remediation diagnostic text, not executable Cargo
   failure_count=1
 elif [[ "${validation_exit}" -ne 0 ]]; then
   decision="failed"

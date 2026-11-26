@@ -15,16 +15,30 @@ events_path="${run_dir}/events.jsonl"
 commands_path="${run_dir}/commands.txt"
 rerun_command="./scripts/run_live_revocation_first_gate_example.sh ${mode}"
 export RUSTC_WRAPPER="${RUSTC_WRAPPER:-}"
+export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly-2026-09-21}"
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${root_dir}/target/live_revocation_first_gate}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${root_dir}/target_rch_live_revocation_first_gate}"
+RCH_BIN="${RCH_BIN:-rch}"
 
-if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for live revocation-first proof example Cargo execution" >&2
+cargo_args=(
+  env
+  "RUSTC_WRAPPER=${RUSTC_WRAPPER}"
+  "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}"
+  "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}"
+  "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}"
+  "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}"
+  cargo run -p frankenengine-engine --no-default-features --features governance-surfaces --example live_revocation_first_gate -- "$run_dir" # rch-cargo-allow: wrapped by rch exec unless GITHUB_ACTIONS=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1
+)
+
+if command -v "$RCH_BIN" >/dev/null 2>&1; then
+  cargo_command=("$RCH_BIN" exec -- "${cargo_args[@]}")
+elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+  cargo_command=("${cargo_args[@]}")
+else
+  echo "rch is required for live revocation-first proof example Cargo execution (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 or run under GITHUB_ACTIONS=true for local execution)" >&2
   exit 2
 fi
-
-cargo_command=(rch exec -- env "RUSTC_WRAPPER=${RUSTC_WRAPPER}" "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}" "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" cargo run -p frankenengine-engine --example live_revocation_first_gate -- "$run_dir")
 
 mkdir -p "$run_dir"
 {

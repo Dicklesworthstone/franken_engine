@@ -5,12 +5,17 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repo_root"
 
 RCH_BIN="${RCH_BIN:-rch}"
-RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly}"
+RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly-2026-09-21}"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
-CARGO_TARGET_DIR="${QUARANTINE_MESH_DEMO_CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_quarantine_mesh_demo}"
+CARGO_TARGET_DIR="${QUARANTINE_MESH_DEMO_CARGO_TARGET_DIR:-${repo_root}/target_rch_quarantine_mesh_demo}"
 
-if ! command -v "$RCH_BIN" >/dev/null 2>&1; then
-  echo "Required rch binary not found: $RCH_BIN" >&2
+EXEC_MODE="rch"
+if command -v "$RCH_BIN" >/dev/null 2>&1; then
+  EXEC_MODE="rch"
+elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+  EXEC_MODE="local"
+else
+  echo "Required rch binary not found: $RCH_BIN (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 or run under GITHUB_ACTIONS=true for local execution)" >&2
   exit 2
 fi
 
@@ -26,14 +31,19 @@ remote_env=(
 if [[ -n "$CARGO_TARGET_DIR" ]]; then
   remote_env+=("CARGO_TARGET_DIR=$CARGO_TARGET_DIR")
 fi
-"$RCH_BIN" exec -- env \
-  "${remote_env[@]}" \
-  cargo run --quiet -p frankenengine-engine --bin franken-quarantine-mesh-demo > "$json_path" 2> "$log_path"
+if [[ "$EXEC_MODE" == "rch" ]]; then
+  "$RCH_BIN" exec -- env \
+    "${remote_env[@]}" \
+    cargo run --quiet -p frankenengine-engine --bin franken-quarantine-mesh-demo > "$json_path" 2> "$log_path"
+else
+  env "${remote_env[@]}" \
+    cargo run --quiet -p frankenengine-engine --bin franken-quarantine-mesh-demo > "$json_path" 2> "$log_path" # rch-cargo-allow: local CI / explicit opt-in fallback
+fi
 status=$?
 set -e
 cat "$log_path" >&2
 
-if grep -Eiq 'falling back to local|local fallback|running locally|\[RCH\] local \(|Dependency preflight blocked remote execution|RCH-E326' "$log_path" "$json_path"; then
+if [[ "$EXEC_MODE" == "rch" ]] && grep -Eiq 'falling back to local|local fallback|running locally|\[RCH\] local \(|Dependency preflight blocked remote execution|RCH-E326' "$log_path" "$json_path"; then
   echo "rch reported local fallback; refusing local execution" >&2
   exit 125
 fi

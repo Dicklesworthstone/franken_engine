@@ -10,14 +10,15 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-use super::{harness::ConformanceHarness, fixtures::FixtureManager};
+use super::{fixtures::FixtureManager, harness::ConformanceHarness};
 
 /// Generate comprehensive conformance report
-pub fn generate_compliance_report(fixtures_dir: Option<PathBuf>) -> Result<String, Box<dyn std::error::Error>> {
+pub fn generate_compliance_report(
+    fixtures_dir: Option<PathBuf>,
+) -> Result<String, Box<dyn std::error::Error>> {
     // Use provided fixtures dir or create temp
-    let fixtures_dir = fixtures_dir.unwrap_or_else(|| {
-        std::env::temp_dir().join("proof_artifact_conformance")
-    });
+    let fixtures_dir =
+        fixtures_dir.unwrap_or_else(|| std::env::temp_dir().join("proof_artifact_conformance"));
 
     fs::create_dir_all(&fixtures_dir)?;
 
@@ -26,8 +27,7 @@ pub fn generate_compliance_report(fixtures_dir: Option<PathBuf>) -> Result<Strin
     fixture_manager.create_provenance_doc()?;
 
     // Build comprehensive harness
-    let harness = ConformanceHarness::new()
-        .register_all_tests();
+    let harness = ConformanceHarness::new().register_all_tests();
 
     // Run all tests
     let report = harness.run(&fixtures_dir);
@@ -44,8 +44,10 @@ pub fn generate_compliance_report(fixtures_dir: Option<PathBuf>) -> Result<Strin
     // Print summary to stdout
     println!("\n📊 COMPLIANCE SUMMARY");
     println!("Overall Score: {:.1}%", report.overall_score * 100.0);
-    println!("Tests: {} total, {} passed, {} failed, {} xfail",
-        report.total_tests, report.passed, report.failed, report.xfail);
+    println!(
+        "Tests: {} total, {} passed, {} failed, {} xfail",
+        report.total_tests, report.passed, report.failed, report.xfail
+    );
 
     let must_coverage = calculate_must_coverage(&report);
     println!("MUST clause coverage: {:.1}%", must_coverage);
@@ -57,7 +59,8 @@ pub fn generate_compliance_report(fixtures_dir: Option<PathBuf>) -> Result<Strin
     if report.failed > 0 {
         println!("❌ CONFORMANCE FAILURES DETECTED");
         for result in &report.results {
-            if let crate::conformance::proof_artifact::TestResult::Fail { reason } = &result.result {
+            if let crate::conformance::proof_artifact::TestResult::Fail { reason } = &result.result
+            {
                 println!("  • {}: {}", result.test_name, reason);
             }
         }
@@ -72,10 +75,12 @@ fn calculate_must_coverage(report: &crate::conformance::proof_artifact::Conforma
     let must_tests: u32 = report
         .results
         .iter()
-        .filter(|r| matches!(
-            r.requirement_level,
-            crate::conformance::proof_artifact::RequirementLevel::Must
-        ))
+        .filter(|r| {
+            matches!(
+                r.requirement_level,
+                crate::conformance::proof_artifact::RequirementLevel::Must
+            )
+        })
         .count() as u32;
 
     let must_passed: u32 = report

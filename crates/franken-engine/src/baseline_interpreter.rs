@@ -99,6 +99,7 @@ mod json_parse;
 mod json_stringify;
 mod legacy_regexp;
 mod module_integrity;
+mod wasm_global;
 pub use module_integrity::ModuleSourceIntegrity;
 mod number_locale;
 mod object_integrity;
@@ -4320,6 +4321,15 @@ pub enum BuiltinFunctionKind {
     /// First-class net/tls exports retain their existing native operation.
     /// Append only: builtin ordinals participate in register hashing.
     NativeNetFunction,
+    /// `WebAssembly` static/prototype method backed by [`crate::wasm_numeric_vm::WasmNumericVm`]
+    /// (`g2vrp.20` / `ADR-0013`). Append only.
+    WebAssemblyMethod,
+    /// Constructible `WebAssembly.{Module,Instance,Memory,Global,CompileError,LinkError,RuntimeError}`.
+    /// Append only.
+    WebAssemblyConstructor,
+    /// Callable exported function bound to a live `WebAssembly.Instance` object.
+    /// Append only.
+    WebAssemblyExportCall,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -4360,6 +4370,7 @@ impl BuiltinFunctionKind {
                 | Self::NativeHttpFunction
                 | Self::NativeChildProcessFunction
                 | Self::NativeNetFunction
+                | Self::WebAssemblyConstructor
                 // Whether a callable proxy constructs depends on its target;
                 // `construct_callable_proxy` checks that.
                 | Self::CallableProxy
@@ -5909,6 +5920,13 @@ impl BuiltinFunction {
                 .copied()
                 .find(|name| self.module_specifier.0.as_deref() == Some(*name))
                 .unwrap_or(""),
+            BuiltinFunctionKind::WebAssemblyMethod => {
+                wasm_global::wasm_method_display_name(self.module_specifier.0.as_deref())
+            }
+            BuiltinFunctionKind::WebAssemblyConstructor => {
+                wasm_global::wasm_constructor_display_name(self.module_specifier.0.as_deref())
+            }
+            BuiltinFunctionKind::WebAssemblyExportCall => "wasm-export",
             BuiltinFunctionKind::BlobMethod => blob::BLOB_METHODS
                 .iter()
                 .copied()
@@ -6567,6 +6585,10 @@ impl BuiltinFunction {
             K::SharedArrayBufferMethod => "SharedArrayBuffer.prototype",
             K::ArrayBufferMethod => "ArrayBuffer.prototype",
             K::AtomicsMethod => "Atomics",
+            K::WebAssemblyMethod => {
+                wasm_global::wasm_method_home_object(self.module_specifier.0.as_deref())
+            }
+            K::WebAssemblyConstructor => "WebAssembly",
             K::BigIntAsIntN | K::BigIntAsUintN => "BigInt",
             K::BigIntToString | K::BigIntValueOf => "BigInt.prototype",
             K::ErrorPrototypeToString => "Error.prototype",
@@ -14644,6 +14666,11 @@ pub struct InterpreterConfig {
     /// requires an authorized declassification route.
     #[serde(default)]
     pub declassification_receipts: Vec<crate::ifc_artifacts::DeclassificationReceipt>,
+    /// Pinned public verification keys authorized to sign runtime
+    /// declassification receipts. Fail-closed: receipts signed by keys outside
+    /// this trust root (including self-signed attacker receipts) are rejected.
+    #[serde(default)]
+    pub trusted_declassification_authorizers: Vec<crate::signature_preimage::VerificationKey>,
 }
 
 impl PartialEq for InterpreterConfig {
@@ -14669,6 +14696,8 @@ impl PartialEq for InterpreterConfig {
             && self.disallow_dynamic_codegen == other.disallow_dynamic_codegen
             && self.ifc_flow_policy == other.ifc_flow_policy
             && self.declassification_receipts == other.declassification_receipts
+            && self.trusted_declassification_authorizers
+                == other.trusted_declassification_authorizers
         // Note: cancellation_token is intentionally excluded from comparison
     }
 }
@@ -14699,6 +14728,7 @@ impl InterpreterConfig {
             disallow_dynamic_codegen: false,
             ifc_flow_policy: None,
             declassification_receipts: Vec::new(),
+            trusted_declassification_authorizers: Vec::new(),
             granted_capabilities: BTreeSet::new(),
             sandbox_policy: crate::containment_executor::SandboxPolicy::default(),
             extension_id: None,
@@ -14730,6 +14760,7 @@ impl InterpreterConfig {
             disallow_dynamic_codegen: false,
             ifc_flow_policy: None,
             declassification_receipts: Vec::new(),
+            trusted_declassification_authorizers: Vec::new(),
             granted_capabilities: BTreeSet::new(),
             sandbox_policy: crate::containment_executor::SandboxPolicy::default(),
             extension_id: None,
@@ -14767,6 +14798,7 @@ impl InterpreterConfig {
             disallow_dynamic_codegen: false,
             ifc_flow_policy: None,
             declassification_receipts: Vec::new(),
+            trusted_declassification_authorizers: Vec::new(),
             granted_capabilities: BTreeSet::new(),
             sandbox_policy: crate::containment_executor::SandboxPolicy::default(),
             extension_id: None,
@@ -14804,6 +14836,7 @@ impl InterpreterConfig {
             disallow_dynamic_codegen: false,
             ifc_flow_policy: None,
             declassification_receipts: Vec::new(),
+            trusted_declassification_authorizers: Vec::new(),
             granted_capabilities: BTreeSet::new(),
             sandbox_policy: crate::containment_executor::SandboxPolicy::default(),
             extension_id: None,
@@ -18566,6 +18599,9 @@ pub struct InterpreterCore {
     /// bd-9vouw.286: pending `Atomics.waitAsync` waiters, in arrival order
     /// (the order `Atomics.notify` wakes them in).
     atomics_async_waiters: Vec<atomics::AtomicsAsyncWaiter>,
+    /// Live `WebAssembly` modules, instances, memories, globals, and prototypes
+    /// backed by [`crate::wasm_numeric_vm::WasmNumericVm`] (`g2vrp.20`).
+    wasm_runtime: wasm_global::WasmRuntimeState,
     /// Monotone live sandbox overlay. Instruction hooks borrow the core
     /// immutably, so activation is interior mutable; no guest restore clears it.
     active_sandbox: Cell<Option<ActiveSandbox>>,
@@ -18595,9 +18631,10 @@ pub struct InterpreterCore {
     active_inline_callback_context_label: Option<Label>,
     /// Post-dominator implicit-flow PC-label stack (`g2vrp.8`).
     pc_label_stack: Vec<PcLabelFrame>,
-    /// Bounded cache of immediate post-dominator tables keyed by
-    /// `(instructions_ptr, instructions_len)`.
-    ipdom_cache: BTreeMap<(usize, usize), Arc<[usize]>>,
+    /// Bounded cache of immediate post-dominator tables keyed by the
+    /// deterministic CFG control-flow fingerprint of the `Ir3Module`
+    /// (immune to heap-pointer reuse across transient modules).
+    ipdom_cache: BTreeMap<[u8; 32], Arc<[usize]>>,
     /// Bounded structured audit trail of runtime IFC sink flow checks.
     ifc_runtime_flow_audit: Vec<IfcRuntimeFlowAuditEntry>,
     /// Optional deterministic epoch (ms) for runtime declassification-receipt

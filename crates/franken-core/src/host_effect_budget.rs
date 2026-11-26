@@ -402,6 +402,12 @@ impl HostIoProvider for BudgetedHostIo {
         self.provider.filesystem_exception_provenance()
     }
 
+    fn network_revocation(
+        &self,
+    ) -> Option<frankenengine_extension_host::host_io::NetworkRevocation> {
+        self.provider.network_revocation()
+    }
+
     fn perform(&self, request: &HostIoRequest, granted: &[HostIoCapability]) -> HostIoOutcome {
         self.perform_controlled(request, granted, Arc::new(UnrestrictedHostIoControl))
     }

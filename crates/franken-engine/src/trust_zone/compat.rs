@@ -632,7 +632,12 @@ impl ZoneHierarchy {
         } else {
             CrossZoneReferenceType::AuthorityDenied
         };
-        observability.record_cross_zone_reference(context, reference_type, &from_zone, &target_zone);
+        observability.record_cross_zone_reference(
+            context,
+            reference_type,
+            &from_zone,
+            &target_zone,
+        );
         result
     }
 
@@ -885,7 +890,10 @@ mod tests {
 
         // Underlying behaviour is unchanged: the entity migrated.
         assert_eq!(
-            hierarchy.zone_for_entity("ext-obs-ok").expect("zone").zone_name,
+            hierarchy
+                .zone_for_entity("ext-obs-ok")
+                .expect("zone")
+                .zone_name,
             "team"
         );
         // The cross-zone authority decision was recorded as allowed.
@@ -906,8 +914,14 @@ mod tests {
         let event = obs.logs().last().expect("security event");
         assert_eq!(event.event_type, "cross_zone_reference");
         assert_eq!(event.outcome, "allowed");
-        assert_eq!(event.metadata.get("source_zone").map(String::as_str), Some("community"));
-        assert_eq!(event.metadata.get("target_zone").map(String::as_str), Some("team"));
+        assert_eq!(
+            event.metadata.get("source_zone").map(String::as_str),
+            Some("community")
+        );
+        assert_eq!(
+            event.metadata.get("target_zone").map(String::as_str),
+            Some("team")
+        );
         assert_eq!(event.timestamp_ns, 42);
     }
 
@@ -1315,8 +1329,7 @@ mod tests {
             ZoneEventType::CeilingCheck,
             ZoneEventType::ZoneTransition,
         ] {
-            let json =
-                serde_json::to_string(&event_type).expect("serialize derived Serialize");
+            let json = serde_json::to_string(&event_type).expect("serialize derived Serialize");
             let back: ZoneEventType =
                 serde_json::from_str(&json).expect("deserialize known-valid JSON");
             assert_eq!(back, event_type);
@@ -1332,8 +1345,7 @@ mod tests {
             ZoneEventOutcome::CeilingExceeded,
             ZoneEventOutcome::Denied,
         ] {
-            let json =
-                serde_json::to_string(&outcome).expect("serialize derived Serialize");
+            let json = serde_json::to_string(&outcome).expect("serialize derived Serialize");
             let back: ZoneEventOutcome =
                 serde_json::from_str(&json).expect("deserialize known-valid JSON");
             assert_eq!(back, outcome);
@@ -1385,8 +1397,7 @@ mod tests {
             .zone("team")
             .expect("operation should succeed for valid inputs");
         let json = serde_json::to_string(zone).expect("serialize derived Serialize");
-        let back: TrustZone =
-            serde_json::from_str(&json).expect("deserialize known-valid JSON");
+        let back: TrustZone = serde_json::from_str(&json).expect("deserialize known-valid JSON");
         assert_eq!(&back, zone);
     }
 
@@ -1594,8 +1605,7 @@ mod tests {
             .zone("owner")
             .expect("operation should succeed for valid inputs");
         let json = serde_json::to_string(zone).expect("serialize derived Serialize");
-        let back: TrustZone =
-            serde_json::from_str(&json).expect("deserialize known-valid JSON");
+        let back: TrustZone = serde_json::from_str(&json).expect("deserialize known-valid JSON");
         assert_eq!(*zone, back);
     }
 
@@ -1755,9 +1765,7 @@ mod tests {
     fn trust_zone_class_serde_distinct() {
         let mut jsons = BTreeSet::new();
         for class in TrustZoneClass::ORDERED {
-            jsons.insert(
-                serde_json::to_string(&class).expect("serialize derived Serialize"),
-            );
+            jsons.insert(serde_json::to_string(&class).expect("serialize derived Serialize"));
         }
         assert_eq!(jsons.len(), 4);
     }
@@ -1897,18 +1905,15 @@ mod tests {
     #[test]
     fn trust_zone_class_serde_snake_case_field_values() {
         assert_eq!(
-            serde_json::to_string(&TrustZoneClass::Owner)
-                .expect("serialization should succeed"),
+            serde_json::to_string(&TrustZoneClass::Owner).expect("serialization should succeed"),
             "\"owner\""
         );
         assert_eq!(
-            serde_json::to_string(&TrustZoneClass::Private)
-                .expect("serialization should succeed"),
+            serde_json::to_string(&TrustZoneClass::Private).expect("serialization should succeed"),
             "\"private\""
         );
         assert_eq!(
-            serde_json::to_string(&TrustZoneClass::Team)
-                .expect("serialization should succeed"),
+            serde_json::to_string(&TrustZoneClass::Team).expect("serialization should succeed"),
             "\"team\""
         );
         assert_eq!(
@@ -1940,8 +1945,7 @@ mod tests {
     #[test]
     fn zone_event_outcome_serde_snake_case_field_values() {
         assert_eq!(
-            serde_json::to_string(&ZoneEventOutcome::Pass)
-                .expect("serialization should succeed"),
+            serde_json::to_string(&ZoneEventOutcome::Pass).expect("serialization should succeed"),
             "\"pass\""
         );
         assert_eq!(
@@ -1960,8 +1964,7 @@ mod tests {
             "\"ceiling_exceeded\""
         );
         assert_eq!(
-            serde_json::to_string(&ZoneEventOutcome::Denied)
-                .expect("serialization should succeed"),
+            serde_json::to_string(&ZoneEventOutcome::Denied).expect("serialization should succeed"),
             "\"denied\""
         );
     }
@@ -1976,7 +1979,9 @@ mod tests {
         let json = serde_json::to_string(zone).expect("serialize derived Serialize");
         let v: serde_json::Value =
             serde_json::from_str(&json).expect("deserialize known-valid JSON");
-        let obj = v.as_object().expect("operation should succeed for valid inputs");
+        let obj = v
+            .as_object()
+            .expect("operation should succeed for valid inputs");
         assert!(obj.contains_key("zone_id"));
         assert!(obj.contains_key("zone_name"));
         assert!(obj.contains_key("class"));
@@ -1996,7 +2001,9 @@ mod tests {
         let json = serde_json::to_string(&req).expect("serialize derived Serialize");
         let v: serde_json::Value =
             serde_json::from_str(&json).expect("deserialize known-valid JSON");
-        let obj = v.as_object().expect("operation should succeed for valid inputs");
+        let obj = v
+            .as_object()
+            .expect("operation should succeed for valid inputs");
         assert!(obj.contains_key("zone_name"));
         assert!(obj.contains_key("class"));
         assert!(obj.contains_key("parent_zone_name"));
@@ -2012,7 +2019,9 @@ mod tests {
         let json = serde_json::to_string(&req).expect("serialize derived Serialize");
         let v: serde_json::Value =
             serde_json::from_str(&json).expect("deserialize known-valid JSON");
-        let obj = v.as_object().expect("operation should succeed for valid inputs");
+        let obj = v
+            .as_object()
+            .expect("operation should succeed for valid inputs");
         assert!(obj.contains_key("entity_id"));
         assert!(obj.contains_key("to_zone_name"));
         assert!(obj.contains_key("trace_id"));
@@ -2032,7 +2041,9 @@ mod tests {
         let json = serde_json::to_string(&event).expect("serialize derived Serialize");
         let v: serde_json::Value =
             serde_json::from_str(&json).expect("deserialize known-valid JSON");
-        let obj = v.as_object().expect("operation should succeed for valid inputs");
+        let obj = v
+            .as_object()
+            .expect("operation should succeed for valid inputs");
         assert!(obj.contains_key("trace_id"));
         assert!(obj.contains_key("decision_id"));
         assert!(obj.contains_key("policy_id"));
@@ -2053,7 +2064,9 @@ mod tests {
         let json = serde_json::to_string(&hierarchy).expect("serialize derived Serialize");
         let v: serde_json::Value =
             serde_json::from_str(&json).expect("deserialize known-valid JSON");
-        let obj = v.as_object().expect("operation should succeed for valid inputs");
+        let obj = v
+            .as_object()
+            .expect("operation should succeed for valid inputs");
         assert!(obj.contains_key("zones"));
         assert!(obj.contains_key("assignments"));
         assert!(obj.contains_key("default_zone"));
@@ -2352,8 +2365,7 @@ mod tests {
             to_zone: Some("private".into()),
         };
         let json = serde_json::to_string(&event).expect("serialize derived Serialize");
-        let back: ZoneEvent =
-            serde_json::from_str(&json).expect("deserialize known-valid JSON");
+        let back: ZoneEvent = serde_json::from_str(&json).expect("deserialize known-valid JSON");
         assert_eq!(back, event);
     }
 
@@ -2361,8 +2373,7 @@ mod tests {
     fn zone_event_minimal_fields_serde_roundtrip() {
         let event = ZoneEvent::base("t", ZoneEventType::Assignment, ZoneEventOutcome::Pass);
         let json = serde_json::to_string(&event).expect("serialize derived Serialize");
-        let back: ZoneEvent =
-            serde_json::from_str(&json).expect("deserialize known-valid JSON");
+        let back: ZoneEvent = serde_json::from_str(&json).expect("deserialize known-valid JSON");
         assert_eq!(back, event);
     }
 
@@ -2597,8 +2608,10 @@ mod tests {
 
     #[test]
     fn zone_hierarchy_deterministic_serialization_with_events() {
-        let mut a = ZoneHierarchy::standard("m", 1).expect("operation should succeed for valid inputs");
-        let mut b = ZoneHierarchy::standard("m", 1).expect("operation should succeed for valid inputs");
+        let mut a =
+            ZoneHierarchy::standard("m", 1).expect("operation should succeed for valid inputs");
+        let mut b =
+            ZoneHierarchy::standard("m", 1).expect("operation should succeed for valid inputs");
         a.assign_entity("ext-1", "community", "t1")
             .expect("operation should succeed for valid inputs");
         b.assign_entity("ext-1", "community", "t1")

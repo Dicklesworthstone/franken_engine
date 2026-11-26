@@ -138,17 +138,24 @@ if [[ "$mode" == "ci" || "$mode" == "test" ]]; then
   echo ""
   echo "=== Check 4: extension_host_authority_guard unit tests ==="
   test_log_path="$artifact_dir/test_output.txt"
-  if ! command -v rch >/dev/null 2>&1; then
-    echo "ERROR: rch is required for extension_host_authority_guard unit tests" >&2
-    errors=1
-  else
-    if ! run_rch cargo test --package frankenengine-engine --lib extension_host_authority_guard 2>&1 \
+  default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${root_dir}/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+  toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
+  if command -v rch >/dev/null 2>&1; then
+    if ! run_rch env "RUSTUP_TOOLCHAIN=$toolchain" cargo test --package frankenengine-engine --lib extension_host_authority_guard 2>&1 \
       | tee "$test_log_path"; then
       errors=1
     fi
     if ! rch_reject_local_fallback "$test_log_path"; then
       errors=1
     fi
+  elif [[ "${GITHUB_ACTIONS:-false}" == "true" ]]; then
+    if ! env "RUSTUP_TOOLCHAIN=$toolchain" cargo test --package frankenengine-engine --lib extension_host_authority_guard 2>&1 \
+      | tee "$test_log_path"; then
+      errors=1
+    fi
+  else
+    echo "ERROR: rch is required for extension_host_authority_guard unit tests" >&2
+    errors=1
   fi
 fi
 

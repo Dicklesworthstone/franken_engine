@@ -385,6 +385,18 @@ impl ModuleState {
         self.exports.get(name).map(|(kind, _)| *kind)
     }
 
+    pub(super) fn non_function_exports(&self) -> impl Iterator<Item = (&str, u8, u32)> {
+        self.exports
+            .iter()
+            .map(|(name, &(kind, index))| (name.as_str(), kind, index))
+    }
+
+    pub(super) fn global_meta(&self, index: u32) -> Option<(WasmValueType, bool)> {
+        self.globals
+            .get(index as usize)
+            .map(|global| (global.value.value_type(), global.mutable))
+    }
+
     pub(super) fn parse_export(
         &mut self,
         name: String,
@@ -617,6 +629,16 @@ pub struct WasmNumericInstance<'a> {
     start_execution: Option<WasmNumericExecution>,
 }
 
+/// An owned instantiated module sharing an immutable `Arc<WasmNumericVm>`.
+/// Suitable for long-lived JS `WebAssembly.Instance` objects held inside the
+/// baseline interpreter without self-referential borrows (`g2vrp.20` / `ADR-0013`).
+#[derive(Debug)]
+pub struct WasmOwnedNumericInstance {
+    vm: Arc<WasmNumericVm>,
+    state: InstanceState,
+    start_execution: Option<WasmNumericExecution>,
+}
+
 impl WasmNumericVm {
     /// Initialize tables, globals and memory, then run the optional start
     /// function once before publishing the instance. A trap or resource refusal
@@ -625,6 +647,31 @@ impl WasmNumericVm {
     /// nested calls. Each later export invocation has a fresh invocation budget.
     pub fn instantiate(&self) -> Result<WasmNumericInstance<'_>, WasmNumericVmError> {
         self.instantiate_with_host_bindings(None)
+    }
+
+    /// Owned counterpart to [`Self::instantiate`] for JS `WebAssembly.Instance`
+    /// storage. Runs the optional start function once before returning.
+    pub fn instantiate_owned(
+        self: Arc<Self>,
+    ) -> Result<WasmOwnedNumericInstance, WasmNumericVmError> {
+        let mut state = self.state.instantiate(&self.limits)?;
+        let start_execution = if let Some(start) = self.state.start {
+            let mut meter = ExecutionMeter::new(&self.limits);
+            let results = self.invoke(start, &[], 1, &mut meter, &mut state)?;
+            Some(WasmNumericExecution {
+                results,
+                instructions_executed: meter.instructions,
+                peak_stack_values: meter.peak_stack_values,
+                max_call_depth: meter.max_call_depth,
+            })
+        } else {
+            None
+        };
+        Ok(WasmOwnedNumericInstance {
+            vm: self,
+            state,
+            start_execution,
+        })
     }
 
     fn instantiate_with_host_bindings(
@@ -715,6 +762,146 @@ impl WasmNumericInstance<'_> {
             .globals
             .get(index as usize)
             .map(|global| &global.value)
+    }
+}
+
+impl WasmOwnedNumericInstance {
+    pub fn vm(&self) -> &WasmNumericVm {
+        &self.vm
+    }
+
+    pub fn start_execution(&self) -> Option<&WasmNumericExecution> {
+        self.start_execution.as_ref()
+    }
+
+    pub fn call_export(
+        &mut self,
+        name: &str,
+        arguments: &[WasmBoundaryValue],
+    ) -> Result<WasmNumericExecution, WasmNumericVmError> {
+        self.vm
+            .call_export_in_instance(name, arguments, &mut self.state)
+    }
+
+    pub fn memory_export(&self, name: &str) -> Option<&[u8]> {
+        if self.vm.state.export_kind(name) != Some(2) {
+            return None;
+        }
+        self.state
+            .memory
+            .as_ref()
+            .map(|memory| memory.bytes.as_slice())
+    }
+
+    pub fn memory_export_mut(&mut self, name: &str) -> Option<&mut [u8]> {
+        if self.vm.state.export_kind(name) != Some(2) {
+            return None;
+        }
+        self.state
+            .memory
+            .as_mut()
+            .map(|memory| memory.bytes.as_mut_slice())
+    }
+
+    pub fn memory_export_max_pages(&self, name: &str) -> Option<u32> {
+        if self.vm.state.export_kind(name) != Some(2) {
+            return None;
+        }
+        self.state.memory.as_ref().map(|memory| memory.maximum)
+    }
+
+    /// Grow an exported linear memory by `delta_pages` under the module's
+    /// configured limits. Returns the previous page count or `-1` when growth
+    /// exceeds the memory's declared/configured maximum.
+    pub fn grow_memory_export(
+        &mut self,
+        name: &str,
+        delta_pages: u32,
+    ) -> Result<i32, WasmNumericVmError> {
+        if self.vm.state.export_kind(name) != Some(2) {
+            return Err(WasmNumericVmError::UnknownExport {
+                name: name.to_string(),
+            });
+        }
+        let memory =
+            self.state
+                .memory
+                .as_mut()
+                .ok_or_else(|| WasmNumericVmError::UnknownExport {
+                    name: name.to_string(),
+                })?;
+        let mut meter = ExecutionMeter::new(&self.vm.limits);
+        memory.grow(delta_pages, &mut meter)
+    }
+
+    pub fn global_export(&self, name: &str) -> Option<(&WasmBoundaryValue, bool)> {
+        let &(3, index) = self.vm.state.exports.get(name)? else {
+            return None;
+        };
+        self.state
+            .globals
+            .get(index as usize)
+            .map(|global| (&global.value, global.mutable))
+    }
+
+    pub fn set_global_export(
+        &mut self,
+        name: &str,
+        value: WasmBoundaryValue,
+    ) -> Result<(), WasmNumericVmError> {
+        let &(kind, index) =
+            self.vm
+                .state
+                .exports
+                .get(name)
+                .ok_or_else(|| WasmNumericVmError::UnknownExport {
+                    name: name.to_string(),
+                })?;
+        if kind != 3 {
+            return Err(WasmNumericVmError::ExportIsNotFunction {
+                name: name.to_string(),
+                kind,
+            });
+        }
+        let global =
+            self.state
+                .globals
+                .get_mut(index as usize)
+                .ok_or(WasmStateError::UnknownGlobal {
+                    global_index: index,
+                })?;
+        if !global.mutable {
+            return Err(WasmStateError::ImmutableGlobal {
+                global_index: index,
+            }
+            .into());
+        }
+        let expected = global.value.value_type();
+        let actual = value.value_type();
+        if expected != actual {
+            return Err(WasmNumericVmError::TypeMismatch {
+                function_index: 0,
+                value_index: index as usize,
+                expected,
+                actual,
+            });
+        }
+        global.value = value;
+        Ok(())
+    }
+
+    pub fn estimated_memory_bytes(&self) -> u64 {
+        let memory_bytes = self
+            .state
+            .memory
+            .as_ref()
+            .map_or(0u64, |memory| memory.bytes.len() as u64);
+        let globals_bytes = (self.state.globals.len() as u64).saturating_mul(32);
+        let data_bytes = (self.state.data.len() as u64).saturating_mul(24);
+        memory_bytes
+            .saturating_add(globals_bytes)
+            .saturating_add(data_bytes)
+            .saturating_add(128)
     }
 }
 

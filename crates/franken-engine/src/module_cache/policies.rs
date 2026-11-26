@@ -2415,4 +2415,3 @@ fn locality_default_value(locality: CacheLocalityClass) -> u32 {
 pub fn default_s3fifo_adaptive_config() -> S3FifoAdaptiveConfig {
     S3FifoAdaptiveConfig::default()
 }
-

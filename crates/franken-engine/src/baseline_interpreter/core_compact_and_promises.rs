@@ -1264,6 +1264,7 @@ impl InterpreterCore {
                             | BuiltinFunctionKind::NativeHttpFunction
                             | BuiltinFunctionKind::NativeNetFunction
                             | BuiltinFunctionKind::NativeChildProcessFunction
+                            | BuiltinFunctionKind::WebAssemblyConstructor
                     )
             ) {
             let key = RuntimePropertyKey::String(JsString::from("prototype"));

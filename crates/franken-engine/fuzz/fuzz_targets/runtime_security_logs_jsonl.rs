@@ -66,12 +66,12 @@ fuzz_target!(|data: &[u8]| {
     // Test specific edge cases if input is reasonable size
     if data.len() < 1024 {
         let test_inputs = [
-            "",                           // empty input
-            "\n",                         // just newline
+            "",                          // empty input
+            "\n",                        // just newline
             "   \n  \n   ",              // only whitespace and newlines
-            "invalid json",               // malformed JSON
-            "{\"incomplete\": ",          // incomplete JSON
-            "{}",                         // empty object
+            "invalid json",              // malformed JSON
+            "{\"incomplete\": ",         // incomplete JSON
+            "{}",                        // empty object
             "{}\n{}\n{}",                // multiple empty objects
             "{\"unknown_field\": true}", // unknown fields
         ];

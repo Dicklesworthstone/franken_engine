@@ -1,6 +1,6 @@
 #![no_main]
 
-use frankenengine_engine::parser_api_stability::{parse_script, parse_module};
+use frankenengine_engine::parser_api_stability::{parse_module, parse_script};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {

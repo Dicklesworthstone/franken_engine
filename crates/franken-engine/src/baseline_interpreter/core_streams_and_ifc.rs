@@ -8105,11 +8105,75 @@ impl InterpreterCore {
         Arc::from(ipdom)
     }
 
+    fn ipdom_cfg_fingerprint(module: &Ir3Module) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"franken-engine.ipdom-cfg.v1\0");
+        hasher.update((module.instructions.len() as u64).to_le_bytes());
+        for (ip, instr) in module.instructions.iter().enumerate() {
+            match instr {
+                Ir3Instruction::Jump { target } => {
+                    hasher.update([1u8]);
+                    hasher.update((ip as u64).to_le_bytes());
+                    hasher.update(target.to_le_bytes());
+                }
+                Ir3Instruction::JumpIf { target, .. } => {
+                    hasher.update([2u8]);
+                    hasher.update((ip as u64).to_le_bytes());
+                    hasher.update(target.to_le_bytes());
+                }
+                Ir3Instruction::JumpIfNullish { target, .. } => {
+                    hasher.update([3u8]);
+                    hasher.update((ip as u64).to_le_bytes());
+                    hasher.update(target.to_le_bytes());
+                }
+                Ir3Instruction::BeginTry {
+                    catch_target,
+                    finally_target,
+                } => {
+                    hasher.update([4u8]);
+                    hasher.update((ip as u64).to_le_bytes());
+                    hasher.update(catch_target.to_le_bytes());
+                    hasher.update(finally_target.unwrap_or(u32::MAX).to_le_bytes());
+                }
+                Ir3Instruction::EndTry => {
+                    hasher.update([5u8]);
+                    hasher.update((ip as u64).to_le_bytes());
+                }
+                Ir3Instruction::Return { .. }
+                | Ir3Instruction::AsyncReturn { .. }
+                | Ir3Instruction::AsyncThrow { .. }
+                | Ir3Instruction::EndFinally => {
+                    hasher.update([6u8]);
+                    hasher.update((ip as u64).to_le_bytes());
+                }
+                Ir3Instruction::Throw { .. } => {
+                    hasher.update([7u8]);
+                    hasher.update((ip as u64).to_le_bytes());
+                }
+                Ir3Instruction::Halt => {
+                    hasher.update([8u8]);
+                    hasher.update((ip as u64).to_le_bytes());
+                }
+                Ir3Instruction::ForInNext { done_target, .. } => {
+                    hasher.update([9u8]);
+                    hasher.update((ip as u64).to_le_bytes());
+                    hasher.update(done_target.to_le_bytes());
+                }
+                Ir3Instruction::ForOfNext { done_target, .. } => {
+                    hasher.update([10u8]);
+                    hasher.update((ip as u64).to_le_bytes());
+                    hasher.update(done_target.to_le_bytes());
+                }
+                _ => {}
+            }
+        }
+        hasher.finalize().into()
+    }
+
     pub(super) fn ipdom_for(&mut self, module: &Ir3Module, branch_ip: usize) -> usize {
-        let key = (
-            module.instructions.as_ptr() as usize,
-            module.instructions.len(),
-        );
+        let key = Self::ipdom_cfg_fingerprint(module);
         let table = if let Some(cached) = self.ipdom_cache.get(&key) {
             Arc::clone(cached)
         } else {
@@ -9679,6 +9743,7 @@ impl InterpreterCore {
         self.pending_timer_tasks.clear();
         self.unref_timer_ids.clear();
         self.atomics_async_waiters.clear();
+        self.wasm_runtime.clear();
         self.pending_stream_emissions.clear();
 
         // Weak collection entries and their owner labels were restored with
@@ -11287,6 +11352,13 @@ impl InterpreterCore {
         // `Intl` resolves through it.
         let intl = self.alloc_intl_object()?;
         members.push(("Intl", Value::Object(intl)));
+        // `WebAssembly` namespace (`g2vrp.20` / `ADR-0013`): plain data
+        // property on `globalThis` (matching `Intl`) so `globalThis` keeps a
+        // verified plain `ShapeId` for Compact Tier-I `GlobalName` ICs; the
+        // constructors/prototypes on `WebAssembly` materialize lazily on first
+        // access.
+        let wasm = self.alloc_webassembly_shell()?;
+        members.push(("WebAssembly", Value::Object(wasm)));
         let global = self.alloc_object_with_properties(&members)?;
         for (name, _) in &members {
             self.set_own_property_attributes(

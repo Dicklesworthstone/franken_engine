@@ -4766,6 +4766,7 @@ governance-surfaces = [
     "dep:dp",
 ]
 asupersync-integration = [
+    "frankenengine-core/asupersync-integration",
     "dep:franken-kernel",
     "dep:franken-decision",
     "dep:franken-evidence",

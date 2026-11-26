@@ -375,6 +375,10 @@ impl InterpreterCore {
                                 && receipt.sink_clearance == *clearance
                                 && receipt.declassification_route_ref == route_id
                                 && valid_for_epoch
+                                && self
+                                    .config
+                                    .trusted_declassification_authorizers
+                                    .contains(&receipt.authorized_by)
                                 && receipt.verify(&receipt.authorized_by).is_ok()
                         })
                         .map(|receipt| receipt.receipt_id.clone());

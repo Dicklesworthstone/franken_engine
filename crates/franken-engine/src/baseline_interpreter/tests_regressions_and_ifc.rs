@@ -4133,6 +4133,8 @@ mod ifc_taint_closures_rc_c1 {
         forged_receipt.signature = Signature::from_bytes([0xAA; 64]);
         let mut forged_core = core_with_secret_box("top-secret-token");
         forged_core.config.ifc_flow_policy = Some(policy.clone());
+        forged_core.config.trusted_declassification_authorizers =
+            vec![signing_key.verification_key()];
         forged_core.config.declassification_receipts = vec![forged_receipt];
         assert!(
             forged_core
@@ -4145,9 +4147,35 @@ mod ifc_taint_closures_rc_c1 {
             IfcRuntimeFlowDecision::Denied
         );
 
-        // Case C: Valid cryptographically signed receipt -> ALLOWED + audited as Declassified!
+        // Case B2: Validly self-signed receipt from an UNPINNED attacker key -> DENIED!
+        let attacker_key = SigningKey::from_bytes([0xEE; 32]).unwrap();
+        let mut self_signed_receipt = valid_receipt.clone();
+        self_signed_receipt.receipt_id = "rcpt-attacker-self-signed".to_string();
+        self_signed_receipt.authorized_by = attacker_key.verification_key();
+        self_signed_receipt
+            .sign(&attacker_key)
+            .expect("attacker self-signs receipt");
+        let mut untrusted_core = core_with_secret_box("top-secret-token");
+        untrusted_core.config.ifc_flow_policy = Some(policy.clone());
+        untrusted_core.config.trusted_declassification_authorizers =
+            vec![signing_key.verification_key()];
+        untrusted_core.config.declassification_receipts = vec![self_signed_receipt];
+        assert!(
+            untrusted_core
+                .execute(&module_for("console.log(__secretPayload);"))
+                .is_err(),
+            "self-signed receipt from unpinned authorizer key must fail closed"
+        );
+        assert_eq!(
+            untrusted_core.ifc_runtime_flow_audit()[0].decision,
+            IfcRuntimeFlowDecision::Denied
+        );
+
+        // Case C: Valid cryptographically signed receipt from PINNED authorizer -> ALLOWED + audited!
         let mut allowed_core = core_with_secret_box("top-secret-token");
         allowed_core.config.ifc_flow_policy = Some(policy);
+        allowed_core.config.trusted_declassification_authorizers =
+            vec![signing_key.verification_key()];
         allowed_core.config.declassification_receipts = vec![valid_receipt];
         let allowed_res = allowed_core
             .execute(&module_for("console.log(__secretPayload);"))

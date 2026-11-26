@@ -25,9 +25,9 @@ fuzz_target!(|data: &[u8]| {
                 CapabilityProfile::compute_only(),
             ];
 
-            let matches_canonical = canonical_profiles.iter().any(|canonical| {
-                &profile == canonical
-            });
+            let matches_canonical = canonical_profiles
+                .iter()
+                .any(|canonical| &profile == canonical);
 
             if !matches_canonical {
                 panic!(
@@ -44,7 +44,10 @@ fuzz_target!(|data: &[u8]| {
             let re_parsed: CapabilityProfile = serde_json::from_str(&_serialized)
                 .expect("Serialized canonical profile should re-parse");
 
-            assert_eq!(profile, re_parsed, "Round-trip serialization should be consistent");
+            assert_eq!(
+                profile, re_parsed,
+                "Round-trip serialization should be consistent"
+            );
         }
         Err(_) => {
             // Expected errors are fine (malformed JSON, validation failures, etc.)
@@ -68,9 +71,9 @@ fuzz_target!(|data: &[u8]| {
             r#"{"kind":"ComputeOnly","capabilities":["VmDispatch"]}"#, // Wrong caps for ComputeOnly
             r#"{"kind":"Policy","capabilities":["NetworkEgress"]}"#, // Wrong caps for Policy
             r#"{"kind":"Unknown","capabilities":[]}"#, // Unknown kind
-            r#"{"capabilities":[]}"#, // Missing kind
-            r#"{"kind":"Full"}"#, // Missing capabilities
-            r#"{}"#, // Empty object
+            r#"{"capabilities":[]}"#,               // Missing kind
+            r#"{"kind":"Full"}"#,                   // Missing capabilities
+            r#"{}"#,                                // Empty object
         ];
 
         for pattern in &test_patterns {

@@ -13,7 +13,8 @@ use frankenengine_engine::zero_placeholder_gate::{
 };
 use frankenengine_engine::zero_placeholder_scan::{
     ZeroPlaceholderFinding, ZeroPlaceholderInventory, ZeroPlaceholderSeverity,
-    ZeroPlaceholderStatus, ZeroPlaceholderSubsystem, zero_placeholder_scan_inventory,
+    ZeroPlaceholderStatus, ZeroPlaceholderSubsystem, scan_production_source_placeholders,
+    zero_placeholder_scan_inventory,
 };
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +33,7 @@ enum CliAction {
     Run {
         out_dir: PathBuf,
         waivers_path: Option<PathBuf>,
+        scan_src: Option<PathBuf>,
         epoch: SecurityEpoch,
     },
 }
@@ -191,7 +193,7 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
-    let (out_dir, waivers_path, epoch) = match parse_args(&args[1..])? {
+    let (out_dir, waivers_path, scan_src, epoch) = match parse_args(&args[1..])? {
         CliAction::Help => {
             println!("{}", help_text());
             return Ok(());
@@ -199,12 +201,19 @@ fn run() -> Result<(), String> {
         CliAction::Run {
             out_dir,
             waivers_path,
+            scan_src,
             epoch,
-        } => (out_dir, waivers_path, epoch),
+        } => (out_dir, waivers_path, scan_src, epoch),
     };
 
-    let artifacts =
-        write_zero_placeholder_gate_bundle(&out_dir, waivers_path.as_deref(), &args, epoch)?;
+    let effective_scan_src = scan_src.or_else(default_production_src_root);
+    let artifacts = write_zero_placeholder_gate_bundle_with_src(
+        &out_dir,
+        waivers_path.as_deref(),
+        effective_scan_src.as_deref(),
+        &args,
+        epoch,
+    )?;
     let output = CommandOutput {
         schema_version: OUTPUT_SCHEMA_VERSION.to_string(),
         out_dir: artifacts.out_dir.display().to_string(),
@@ -223,7 +232,21 @@ fn run() -> Result<(), String> {
     };
     let rendered = serde_json::to_string_pretty(&output).map_err(|error| error.to_string())?;
     println!("{rendered}");
+    enforce_gate_verdict(artifacts.verdict, artifacts.blocked_count)
+}
+
+fn enforce_gate_verdict(verdict: GateVerdict, blocked_count: usize) -> Result<(), String> {
+    if verdict == GateVerdict::Block {
+        return Err(format!(
+            "zero-placeholder gate BLOCKED release: {blocked_count} blocking placeholder finding(s)"
+        ));
+    }
     Ok(())
+}
+
+fn default_production_src_root() -> Option<PathBuf> {
+    let manifest_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    manifest_src.is_dir().then_some(manifest_src)
 }
 
 fn parse_args(args: &[String]) -> Result<CliAction, String> {
@@ -233,6 +256,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
 
     let mut out_dir: Option<PathBuf> = None;
     let mut waivers_path: Option<PathBuf> = None;
+    let mut scan_src: Option<PathBuf> = None;
     let mut epoch = default_evaluation_epoch();
     let mut index = 0usize;
     while index < args.len() {
@@ -250,6 +274,13 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     return Err("--waivers requires a path".to_string());
                 };
                 waivers_path = Some(PathBuf::from(value));
+                index += 2;
+            }
+            "--scan-src" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err("--scan-src requires a directory path".to_string());
+                };
+                scan_src = Some(PathBuf::from(value));
                 index += 2;
             }
             "--epoch" => {
@@ -275,13 +306,14 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         .map(|out_dir| CliAction::Run {
             out_dir,
             waivers_path,
+            scan_src,
             epoch,
         })
         .ok_or_else(|| format!("missing required --out-dir\n\n{}", help_text()))
 }
 
 fn help_text() -> String {
-    "Usage: franken_zero_placeholder_gate --out-dir <DIR> [--waivers <FILE>] [--epoch <U64>]"
+    "Usage: franken_zero_placeholder_gate --out-dir <DIR> [--waivers <FILE>] [--scan-src <DIR>] [--epoch <U64>]"
         .to_string()
 }
 
@@ -465,9 +497,20 @@ fn write_jsonl(path: &Path, events: &[GateEvent]) -> Result<(), String> {
     fs::write(path, lines).map_err(|error| format!("failed to write `{}`: {error}", path.display()))
 }
 
+#[cfg(test)]
 fn write_zero_placeholder_gate_bundle(
     out_dir: &Path,
     waivers_path: Option<&Path>,
+    args: &[String],
+    epoch: SecurityEpoch,
+) -> Result<GateArtifacts, String> {
+    write_zero_placeholder_gate_bundle_with_src(out_dir, waivers_path, None, args, epoch)
+}
+
+fn write_zero_placeholder_gate_bundle_with_src(
+    out_dir: &Path,
+    waivers_path: Option<&Path>,
+    scan_src: Option<&Path>,
     args: &[String],
     epoch: SecurityEpoch,
 ) -> Result<GateArtifacts, String> {
@@ -488,7 +531,39 @@ fn write_zero_placeholder_gate_bundle(
         waivers,
     };
 
-    let inventory = zero_placeholder_scan_inventory();
+    let mut inventory = zero_placeholder_scan_inventory();
+    if let Some(src_root) = scan_src {
+        let live_hits = scan_production_source_placeholders(src_root).map_err(|error| {
+            format!(
+                "failed to scan production sources under `{}`: {error}",
+                src_root.display()
+            )
+        })?;
+        for hit in live_hits {
+            let finding_id = format!(
+                "live_source_placeholder::{}::L{}::{}",
+                hit.relative_path, hit.line, hit.pattern
+            );
+            inventory.findings.push(ZeroPlaceholderFinding {
+                finding_id,
+                subsystem: ZeroPlaceholderSubsystem::Runtime,
+                status: ZeroPlaceholderStatus::OpenPlaceholder,
+                severity: ZeroPlaceholderSeverity::High,
+                owner: "runtime_core".to_string(),
+                owner_bead_id: "bd-rc-2026-11-11-epic-g2vrp.7".to_string(),
+                subject_area: format!("live production `{}` macro invocation", hit.pattern),
+                source_reference: format!("{}:{}", hit.relative_path, hit.line),
+                diagnostic_code: Some("FE-ZPG-LIVE-MACRO".to_string()),
+                observed_behavior: format!(
+                    "production source `{}:{}` contains `{}`",
+                    hit.relative_path, hit.line, hit.pattern
+                ),
+                required_behavior:
+                    "replace placeholder macro with real implementation or fail-closed typed error"
+                        .to_string(),
+            });
+        }
+    }
     let inventory_hash = ContentHash::compute(
         &serde_json::to_vec(&inventory)
             .map_err(|error| format!("inventory hash error: {error}"))?,
@@ -844,5 +919,32 @@ mod tests {
 
         let waivers = load_waivers(Some(&waivers_path)).expect("load legacy waiver manifest");
         assert!(waivers.is_empty());
+    }
+
+    #[test]
+    fn live_source_scan_blocks_gate_and_enforce_verdict_exits_nonzero() {
+        let out_dir = unique_temp_dir("franken-zero-placeholder-live-scan");
+        let src_dir = out_dir.join("src_fixture");
+        fs::create_dir_all(&src_dir).expect("create fixture src dir");
+        fs::write(
+            src_dir.join("offender.rs"),
+            "pub fn live_stub() -> i32 {\n    todo!(\"replace me\")\n}\n",
+        )
+        .expect("write offender");
+
+        let artifacts = write_zero_placeholder_gate_bundle_with_src(
+            &out_dir,
+            None,
+            Some(&src_dir),
+            &["franken_zero_placeholder_gate".to_string()],
+            SecurityEpoch::from_raw(100),
+        )
+        .expect("write gate bundle");
+        assert_eq!(artifacts.verdict, GateVerdict::Block);
+        assert!(artifacts.blocked_count >= 1);
+        let err = enforce_gate_verdict(artifacts.verdict, artifacts.blocked_count)
+            .expect_err("Block verdict must cause non-zero exit");
+        assert!(err.contains("BLOCKED"));
+        assert!(enforce_gate_verdict(GateVerdict::Pass, 0).is_ok());
     }
 }

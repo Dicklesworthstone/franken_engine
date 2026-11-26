@@ -839,7 +839,7 @@ impl BasicGuardplaneAdapter {
             Box::new(ThresholdLikelihoodRatio {
                 threshold_millionths: config.challenge_threshold as i64,
                 high_ratio_millionths: 3_000_000, // 3.0 ratio when above threshold
-                low_ratio_millionths: 300_000,    // 0.3 ratio when below threshold
+                low_ratio_millionths: 1_000_000,  // 1.0 Ville-neutral ratio below threshold
             }),
         );
         unified_guardrail_registry.add(unified_guardrail);

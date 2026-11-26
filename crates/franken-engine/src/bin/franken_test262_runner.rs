@@ -592,13 +592,31 @@ fn negative_error_matches(
             _ => {}
         }
     }
-    if expected_error_type.is_empty() || expected_error_type == "Error" {
-        return true;
+    if expected_error_type.is_empty() {
+        return false;
     }
     if expected_error_type == "SyntaxError"
         && (class == EvalErrorClass::Parse || summary.contains("SyntaxError"))
     {
         return true;
+    }
+    // Never treat `Error` as a wildcard for specific native error subclasses
+    // (`tu32j.13.2`): match `Error` only when no more-specific error subclass
+    // was thrown.
+    if expected_error_type == "Error" {
+        let is_specific_subclass = [
+            "SyntaxError",
+            "TypeError",
+            "ReferenceError",
+            "RangeError",
+            "URIError",
+            "EvalError",
+            "AggregateError",
+            "Test262Error",
+        ]
+        .iter()
+        .any(|sub| summary.contains(sub));
+        return !is_specific_subclass && summary.contains("Error");
     }
     if summary.contains(expected_error_type) {
         return true;
@@ -815,14 +833,51 @@ fn execute_live_case_vectors(
         ));
     }
 
-    let mut observed_results = Vec::with_capacity(selected.len());
-    let mut case_artifacts = Vec::with_capacity(selected.len());
-    for case in &selected {
-        let rerun_command = rerun_command_for_case(args, case.test_id.as_str());
-        let (observed, artifact) = execute_case_vector(case, rerun_command);
-        observed_results.push(observed);
-        case_artifacts.push(artifact);
-    }
+    let worker_count = args.worker_count.max(1).min(selected.len());
+    let (observed_results, case_artifacts) = if worker_count == 1 {
+        let mut observed_results = Vec::with_capacity(selected.len());
+        let mut case_artifacts = Vec::with_capacity(selected.len());
+        for case in &selected {
+            let rerun_command = rerun_command_for_case(args, case.test_id.as_str());
+            let (observed, artifact) = execute_case_vector(case, rerun_command);
+            observed_results.push(observed);
+            case_artifacts.push(artifact);
+        }
+        (observed_results, case_artifacts)
+    } else {
+        // Deterministic indexed parallel execution honoring `--worker-count`
+        // (`tu32j.13.2`): results are merged back in exact `selected` index order.
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let slots: std::sync::Mutex<
+            Vec<Option<(Test262ObservedResult, Test262CaseExecutionArtifact)>>,
+        > = std::sync::Mutex::new(vec![None; selected.len()]);
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| {
+                    loop {
+                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= selected.len() {
+                            break;
+                        }
+                        let case = &selected[idx];
+                        let rerun_command = rerun_command_for_case(args, case.test_id.as_str());
+                        let result = execute_case_vector(case, rerun_command);
+                        let mut guard = slots.lock().unwrap_or_else(|e| e.into_inner());
+                        guard[idx] = Some(result);
+                    }
+                });
+            }
+        });
+        let finished = slots.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut observed_results = Vec::with_capacity(selected.len());
+        let mut case_artifacts = Vec::with_capacity(selected.len());
+        for slot in finished {
+            let (observed, artifact) = slot.expect("every indexed test262 vector must be executed");
+            observed_results.push(observed);
+            case_artifacts.push(artifact);
+        }
+        (observed_results, case_artifacts)
+    };
 
     Ok((observed_results, case_artifacts))
 }
@@ -1273,5 +1328,23 @@ mod tests {
         };
         let (obs_neg_runtime, _) = execute_case_vector(&neg_runtime, "rerun".to_string());
         assert_eq!(obs_neg_runtime.outcome, Test262ObservedOutcome::Pass);
+
+        // `NEGATIVE:runtime:Error` must NOT wildcard-match a `TypeError` (`tu32j.13.2`).
+        let neg_error_mismatch = Test262CaseVector {
+            test_id: "language/neg_error_not_typeerror.js".to_string(),
+            es2020_clause: "13.3.1.4".to_string(),
+            source: "const c = 1; c = 2;".to_string(),
+            expected_value: "NEGATIVE:runtime:Error".to_string(),
+            runtime_lane: RuntimeLane::Hybrid,
+            deterministic_seed: 4,
+            origin_commit: None,
+            origin_url: None,
+        };
+        let (obs_mismatch, _) = execute_case_vector(&neg_error_mismatch, "rerun".to_string());
+        assert_eq!(
+            obs_mismatch.outcome,
+            Test262ObservedOutcome::Fail,
+            "TypeError must not satisfy NEGATIVE:runtime:Error"
+        );
     }
 }

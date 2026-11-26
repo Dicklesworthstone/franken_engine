@@ -113,7 +113,8 @@ fuzz_target!(|data: &[u8]| {
     };
 
     assert_eq!(
-        swar.tokens, scalar.tokens,
+        swar.tokens,
+        scalar.tokens,
         "SWAR/scalar token divergence: pad={pad} trim={trim} len={} source={:?}",
         source.len(),
         source
@@ -141,7 +142,10 @@ fuzz_target!(|data: &[u8]| {
         );
         let mut previous_end = 0u64;
         for token in &output.tokens {
-            assert!(token.start <= token.end, "token start exceeds end: {token:?}");
+            assert!(
+                token.start <= token.end,
+                "token start exceeds end: {token:?}"
+            );
             assert!(
                 token.end <= source_len,
                 "token end {} exceeds source length {source_len}",

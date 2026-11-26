@@ -442,6 +442,10 @@ impl HostIoProvider for BudgetedHostIo {
         self.inner.filesystem_exception_provenance()
     }
 
+    fn network_revocation(&self) -> Option<crate::host_io::NetworkRevocation> {
+        self.inner.network_revocation()
+    }
+
     fn perform(&self, request: &HostIoRequest, granted: &[HostIoCapability]) -> HostIoOutcome {
         self.perform_controlled(request, granted, Arc::new(UnrestrictedHostIoControl))
     }

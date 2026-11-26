@@ -576,6 +576,14 @@ pub trait HostIoProvider: core::fmt::Debug + Send + Sync {
         HostIoExceptionProvenance::Unknown
     }
 
+    /// Return the live network-revocation handle owned by this provider when it
+    /// performs real network I/O. Decorators must delegate to their wrapped
+    /// provider so containment transitions automatically revoke in-flight
+    /// sockets and DNS waits (`g2vrp.9`).
+    fn network_revocation(&self) -> Option<NetworkRevocation> {
+        None
+    }
+
     /// Perform `request` using only the capabilities explicitly granted.
     ///
     /// Implementations must verify [`HostIoRequest::required_capability`] is
@@ -3362,6 +3370,10 @@ impl HostIoProvider for SandboxedHostIo {
         HostIoExceptionProvenance::ProviderInternal
     }
 
+    fn network_revocation(&self) -> Option<NetworkRevocation> {
+        Some(self.network_revocation())
+    }
+
     fn perform(&self, request: &HostIoRequest, granted: &[HostIoCapability]) -> HostIoOutcome {
         self.perform_controlled(
             request,
@@ -3456,6 +3468,14 @@ pub trait HostIoRecorder: core::fmt::Debug + Send + Sync {
     /// return [`HostIoExceptionProvenance::ProviderInternal`].
     fn filesystem_exception_provenance(&self) -> HostIoExceptionProvenance {
         HostIoExceptionProvenance::Unknown
+    }
+
+    /// Return the live network-revocation handle owned by this provider when it
+    /// performs real network I/O. Decorators must delegate to their wrapped
+    /// provider so containment transitions automatically revoke in-flight
+    /// sockets and DNS waits (`g2vrp.9`).
+    fn network_revocation(&self) -> Option<NetworkRevocation> {
+        None
     }
 
     /// Begin one orchestrated execution before any host effect can run.

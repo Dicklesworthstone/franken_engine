@@ -2243,6 +2243,7 @@ impl InterpreterCore {
             pending_timer_tasks,
             unref_timer_ids: _,
             atomics_async_waiters,
+            wasm_runtime,
             active_sandbox: _,
             sandbox_witness_pending: _,
             decision_receipts: _,
@@ -2483,6 +2484,9 @@ impl InterpreterCore {
         for waiter in atomics_async_waiters {
             m.object(waiter.buffer);
             m.promise(waiter.promise.0);
+        }
+        for object in wasm_runtime.gc_root_objects() {
+            m.object(object);
         }
         for task in pending_timer_tasks.values() {
             match &task.kind {

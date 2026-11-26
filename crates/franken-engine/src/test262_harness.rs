@@ -321,119 +321,615 @@ impl Test262Harness {
     }
 
     /// Split Test262 file into frontmatter and source code.
+    ///
+    /// Strips any leading UTF-8 BOM (`\u{feff}`), normalizes `\r\n` to `\n`
+    /// inside frontmatter, and validates bounded frontmatter size.
     fn split_frontmatter(&self, content: &str) -> Result<(String, String), Test262HarnessError> {
-        // The Test262 frontmatter is a `/*--- … ---*/` block near the top of the
-        // file. Real suite files prefix it with a copyright/license comment block
-        // (e.g. `// Copyright … `), so the marker is NOT at byte 0 — a
-        // `starts_with` check rejects essentially the entire real corpus (the bug
-        // that, together with the `test/`-prefix path issue, made the live suite
-        // yield zero vectors). Locate the opening marker wherever it sits.
         const OPEN: &str = "/*---";
         const CLOSE: &str = "---*/";
+        const MAX_FRONTMATTER_BYTES: usize = 64 * 1024;
 
+        let content = content.strip_prefix('\u{feff}').unwrap_or(content);
         let open_offset = content.find(OPEN).ok_or_else(|| {
             Test262HarnessError::ParseError("Missing Test262 frontmatter".to_string())
         })?;
 
-        // Search for the closing marker AFTER the opening one. Otherwise inputs
-        // like "/*-----*/" hit a `---*/` substring that overlaps with `/*---`
-        // and produce a frontmatter slice with start > end (panic on indexing).
         let after_open = &content[open_offset + OPEN.len()..];
         let close_offset = after_open
             .find(CLOSE)
             .ok_or_else(|| Test262HarnessError::ParseError("Malformed frontmatter".to_string()))?;
 
-        let frontmatter = after_open[..close_offset].to_string();
-        // The executable test body is everything after the closing marker. The
-        // pre-frontmatter license block is comments only, so dropping it does not
-        // change execution semantics.
-        let source = after_open[close_offset + CLOSE.len()..].to_string();
+        let raw_frontmatter = &after_open[..close_offset];
+        if raw_frontmatter.len() > MAX_FRONTMATTER_BYTES {
+            return Err(Test262HarnessError::ParseError(format!(
+                "Test262 frontmatter exceeds {MAX_FRONTMATTER_BYTES}-byte bound ({} bytes)",
+                raw_frontmatter.len()
+            )));
+        }
+
+        let frontmatter = raw_frontmatter.replace("\r\n", "\n");
+        let source = after_open[close_offset + CLOSE.len()..].replace("\r\n", "\n");
 
         Ok((frontmatter, source))
     }
 
-    /// Parse YAML-like Test262 frontmatter (supporting inline scalars/lists/maps,
-    /// indented block mappings like `negative:\n  phase: parse\n  type: SyntaxError`,
-    /// and indented `- item` block sequences for `includes`/`flags`/`features`).
+    /// Bounded, lossless Test262 YAML frontmatter parser (`tu32j.13.1`).
+    ///
+    /// Rejects duplicate keys (top-level and nested), YAML anchors/aliases
+    /// (`&` / `*`), explicit tags (`!`), merge keys (`<<:`), excessive line
+    /// count/indentation depth, malformed quoted strings/flow collections,
+    /// malformed `negative:` descriptors, and unknown or conflicting
+    /// execution-affecting `flags`.
     fn parse_frontmatter(
         &self,
         frontmatter: &str,
     ) -> Result<BTreeMap<String, String>, Test262HarnessError> {
+        const MAX_LINES: usize = 1024;
+        const MAX_INDENT_SPACES: usize = 32;
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum BlockScalarMode {
+            Folded,
+            Literal,
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum BlockChomp {
+            Clip,
+            Strip,
+            Keep,
+        }
+
+        #[derive(Clone, Copy)]
+        struct BlockScalarState {
+            mode: BlockScalarMode,
+            chomp: BlockChomp,
+            min_indent: Option<usize>,
+        }
+
+        fn strip_unquoted_comment(input: &str) -> Result<&str, Test262HarnessError> {
+            let mut in_single = false;
+            let mut in_double = false;
+            let mut escaped = false;
+            let bytes = input.as_bytes();
+            for (idx, &b) in bytes.iter().enumerate() {
+                if in_double {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_double = false;
+                    }
+                    continue;
+                }
+                if in_single {
+                    if b == b'\'' {
+                        if bytes.get(idx + 1) == Some(&b'\'') {
+                            continue;
+                        }
+                        in_single = false;
+                    }
+                    continue;
+                }
+                match b {
+                    b'"' => in_double = true,
+                    b'\'' => in_single = true,
+                    b'#' if idx == 0 || bytes[idx - 1].is_ascii_whitespace() => {
+                        return Ok(input[..idx].trim_end());
+                    }
+                    _ => {}
+                }
+            }
+            if in_single || in_double {
+                return Err(Test262HarnessError::ParseError(
+                    "unterminated quoted string in Test262 YAML frontmatter".to_string(),
+                ));
+            }
+            Ok(input.trim_end())
+        }
+
+        fn reject_yaml_hazards(value: &str) -> Result<(), Test262HarnessError> {
+            let trimmed = value.trim();
+            if trimmed.starts_with('&') || trimmed.starts_with('*') {
+                return Err(Test262HarnessError::ParseError(format!(
+                    "YAML anchors and aliases are forbidden in Test262 frontmatter: `{trimmed}`"
+                )));
+            }
+            if trimmed.starts_with('!') {
+                return Err(Test262HarnessError::ParseError(format!(
+                    "YAML explicit tags are forbidden in Test262 frontmatter: `{trimmed}`"
+                )));
+            }
+            Ok(())
+        }
+
+        fn unquote_yaml_scalar(raw: &str) -> Result<String, Test262HarnessError> {
+            let trimmed = raw.trim();
+            reject_yaml_hazards(trimmed)?;
+            if trimmed.starts_with('"') {
+                if trimmed.len() < 2 || !trimmed.ends_with('"') {
+                    return Err(Test262HarnessError::ParseError(
+                        "unterminated double-quoted scalar in frontmatter".to_string(),
+                    ));
+                }
+                let inner = &trimmed[1..trimmed.len() - 1];
+                let mut out = String::with_capacity(inner.len());
+                let mut chars = inner.chars();
+                while let Some(ch) = chars.next() {
+                    if ch == '\\' {
+                        match chars.next() {
+                            Some('n') => out.push('\n'),
+                            Some('r') => out.push('\r'),
+                            Some('t') => out.push('\t'),
+                            Some('"') => out.push('"'),
+                            Some('\\') => out.push('\\'),
+                            Some('/') => out.push('/'),
+                            Some('0') => out.push('\0'),
+                            Some(other) => {
+                                out.push('\\');
+                                out.push(other);
+                            }
+                            None => {
+                                return Err(Test262HarnessError::ParseError(
+                                    "trailing backslash escape in frontmatter scalar".to_string(),
+                                ));
+                            }
+                        }
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                Ok(out)
+            } else if trimmed.starts_with('\'') {
+                if trimmed.len() < 2 || !trimmed.ends_with('\'') {
+                    return Err(Test262HarnessError::ParseError(
+                        "unterminated single-quoted scalar in frontmatter".to_string(),
+                    ));
+                }
+                Ok(trimmed[1..trimmed.len() - 1].replace("''", "'"))
+            } else {
+                Ok(trimmed.to_string())
+            }
+        }
+
+        fn split_key_value(line: &str) -> Result<Option<(&str, &str)>, Test262HarnessError> {
+            let mut in_single = false;
+            let mut in_double = false;
+            let mut escaped = false;
+            let bytes = line.as_bytes();
+            for (idx, &b) in bytes.iter().enumerate() {
+                if in_double {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_double = false;
+                    }
+                    continue;
+                }
+                if in_single {
+                    if b == b'\'' {
+                        in_single = false;
+                    }
+                    continue;
+                }
+                match b {
+                    b'"' => in_double = true,
+                    b'\'' => in_single = true,
+                    b':' if idx + 1 == bytes.len() || bytes[idx + 1].is_ascii_whitespace() => {
+                        return Ok(Some((line[..idx].trim(), line[idx + 1..].trim())));
+                    }
+                    _ => {}
+                }
+            }
+            if in_single || in_double {
+                return Err(Test262HarnessError::ParseError(
+                    "unterminated quoted key in Test262 frontmatter".to_string(),
+                ));
+            }
+            Ok(None)
+        }
+
+        fn split_flow_items(inner: &str) -> Result<Vec<String>, Test262HarnessError> {
+            let mut items = Vec::new();
+            let mut current = String::new();
+            let mut in_single = false;
+            let mut in_double = false;
+            let mut escaped = false;
+            let mut depth = 0usize;
+            for ch in inner.chars() {
+                if in_double {
+                    current.push(ch);
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        in_double = false;
+                    }
+                    continue;
+                }
+                if in_single {
+                    current.push(ch);
+                    if ch == '\'' {
+                        in_single = false;
+                    }
+                    continue;
+                }
+                match ch {
+                    '"' => {
+                        in_double = true;
+                        current.push(ch);
+                    }
+                    '\'' => {
+                        in_single = true;
+                        current.push(ch);
+                    }
+                    '[' | '{' => {
+                        depth += 1;
+                        if depth > 8 {
+                            return Err(Test262HarnessError::ParseError(
+                                "excessive YAML flow nesting in Test262 frontmatter".to_string(),
+                            ));
+                        }
+                        current.push(ch);
+                    }
+                    ']' | '}' => {
+                        if depth == 0 {
+                            return Err(Test262HarnessError::ParseError(
+                                "unbalanced closing delimiter in Test262 frontmatter".to_string(),
+                            ));
+                        }
+                        depth -= 1;
+                        current.push(ch);
+                    }
+                    ',' if depth == 0 => {
+                        let trimmed = current.trim();
+                        if !trimmed.is_empty() {
+                            items.push(trimmed.to_string());
+                        }
+                        current.clear();
+                    }
+                    _ => current.push(ch),
+                }
+            }
+            if in_single || in_double || depth != 0 {
+                return Err(Test262HarnessError::ParseError(
+                    "unclosed YAML flow collection in Test262 frontmatter".to_string(),
+                ));
+            }
+            let trimmed = current.trim();
+            if !trimmed.is_empty() {
+                items.push(trimmed.to_string());
+            }
+            Ok(items)
+        }
+
         let mut metadata: BTreeMap<String, String> = BTreeMap::new();
+        let mut seen_top_keys: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        let mut seen_negative_keys: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         let mut current_section: Option<String> = None;
+        let mut block_scalar: Option<BlockScalarState> = None;
+        let mut block_lines: Vec<String> = Vec::new();
+        let mut line_count = 0usize;
+
+        let flush_block_scalar =
+            |section: &Option<String>,
+             state: &mut Option<BlockScalarState>,
+             lines: &mut Vec<String>,
+             meta: &mut BTreeMap<String, String>| {
+                if let (Some(sec), Some(bs)) = (section.as_deref(), state.take()) {
+                    let mut trailing_empties = 0usize;
+                    while lines.last().is_some_and(|l| l.is_empty()) {
+                        lines.pop();
+                        trailing_empties += 1;
+                    }
+                    let mut rendered = match bs.mode {
+                        BlockScalarMode::Literal => lines.join("\n"),
+                        BlockScalarMode::Folded => {
+                            let mut out = String::new();
+                            for (idx, line) in lines.iter().enumerate() {
+                                if idx > 0 {
+                                    if line.is_empty() || lines[idx - 1].is_empty() {
+                                        out.push('\n');
+                                    } else {
+                                        out.push(' ');
+                                    }
+                                }
+                                out.push_str(line);
+                            }
+                            out
+                        }
+                    };
+                    match bs.chomp {
+                        BlockChomp::Strip => {}
+                        BlockChomp::Clip => {}
+                        BlockChomp::Keep => {
+                            for _ in 0..trailing_empties {
+                                rendered.push('\n');
+                            }
+                        }
+                    }
+                    meta.insert(sec.to_string(), rendered);
+                    lines.clear();
+                }
+            };
 
         for raw_line in frontmatter.lines() {
+            line_count += 1;
+            if line_count > MAX_LINES {
+                return Err(Test262HarnessError::ParseError(format!(
+                    "Test262 frontmatter exceeds {MAX_LINES}-line bound"
+                )));
+            }
+            if raw_line.starts_with('\t') {
+                return Err(Test262HarnessError::ParseError(
+                    "tabs are forbidden for YAML indentation in Test262 frontmatter".to_string(),
+                ));
+            }
+            let indent = raw_line.len() - raw_line.trim_start_matches(' ').len();
             let trimmed = raw_line.trim();
+
+            if let Some(ref mut bs) = block_scalar {
+                if trimmed.is_empty() {
+                    block_lines.push(String::new());
+                    continue;
+                }
+                if indent > 0 {
+                    let base = *bs.min_indent.get_or_insert(indent);
+                    let content = if indent >= base {
+                        &raw_line[base..]
+                    } else {
+                        trimmed
+                    };
+                    block_lines.push(content.to_string());
+                    continue;
+                }
+                flush_block_scalar(
+                    &current_section,
+                    &mut block_scalar,
+                    &mut block_lines,
+                    &mut metadata,
+                );
+                current_section = None;
+            }
+
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            let indent = raw_line.len() - raw_line.trim_start().len();
+            if indent > MAX_INDENT_SPACES {
+                return Err(Test262HarnessError::ParseError(format!(
+                    "Test262 frontmatter indentation depth {indent} exceeds bound {MAX_INDENT_SPACES}"
+                )));
+            }
+
+            let cleaned = strip_unquoted_comment(raw_line.trim_start())?;
+            if cleaned.is_empty() {
+                continue;
+            }
 
             if indent > 0
                 && let Some(section) = current_section.as_deref()
             {
-                if let Some(item) = trimmed.strip_prefix('-') {
-                    let item = item.trim().trim_matches(|c| c == '"' || c == '\'');
+                if let Some(rest) = cleaned.strip_prefix('-')
+                    && (rest.is_empty() || rest.starts_with(' '))
+                {
+                    let item = unquote_yaml_scalar(rest)?;
                     if !item.is_empty() {
                         let entry = metadata.entry(section.to_string()).or_default();
                         if !entry.is_empty() {
                             entry.push_str(", ");
                         }
-                        entry.push_str(item);
+                        entry.push_str(&item);
                     }
                     continue;
                 }
-                if let Some((sub_key, sub_val)) = trimmed.split_once(':') {
-                    let sub_key = sub_key.trim();
-                    let sub_val = sub_val.trim().trim_matches(|c| c == '"' || c == '\'');
-                    if section == "negative" {
-                        metadata.insert(format!("negative.{sub_key}"), sub_val.to_string());
-                        metadata
-                            .entry("negative".to_string())
-                            .or_insert_with(|| "present".to_string());
-                        continue;
+                if section == "negative" {
+                    let Some((sub_key, sub_val)) = split_key_value(cleaned)? else {
+                        return Err(Test262HarnessError::ParseError(format!(
+                            "malformed nested line under `negative:` in frontmatter: `{cleaned}`"
+                        )));
+                    };
+                    if sub_key == "<<" {
+                        return Err(Test262HarnessError::ParseError(
+                            "YAML merge keys (`<<`) are forbidden in Test262 frontmatter"
+                                .to_string(),
+                        ));
                     }
+                    if !seen_negative_keys.insert(sub_key.to_string()) {
+                        return Err(Test262HarnessError::ParseError(format!(
+                            "duplicate `negative.{sub_key}` key in Test262 frontmatter"
+                        )));
+                    }
+                    let unquoted = unquote_yaml_scalar(sub_val)?;
+                    metadata.insert(format!("negative.{sub_key}"), unquoted);
+                    metadata
+                        .entry("negative".to_string())
+                        .or_insert_with(|| "present".to_string());
+                    continue;
                 }
                 if matches!(section, "description" | "info") {
                     let entry = metadata.entry(section.to_string()).or_default();
                     if !entry.is_empty() {
                         entry.push(' ');
                     }
-                    entry.push_str(trimmed);
+                    entry.push_str(cleaned);
                     continue;
                 }
+                return Err(Test262HarnessError::ParseError(format!(
+                    "unexpected indented YAML content under `{section}`: `{cleaned}`"
+                )));
             }
 
-            if let Some((key, value)) = trimmed.split_once(':') {
-                let key = key.trim().to_string();
-                let value = value.trim();
-                if value.is_empty()
-                    || value == ">"
-                    || value == "|"
-                    || value == ">-"
-                    || value == "|-"
-                {
-                    current_section = Some(key.clone());
-                    metadata.entry(key).or_default();
-                } else {
-                    current_section = None;
-                    if key == "negative" && value.starts_with('{') && value.ends_with('}') {
-                        let inner = &value[1..value.len() - 1];
-                        for pair in inner.split(',') {
-                            if let Some((k, v)) = pair.split_once(':') {
-                                metadata.insert(
-                                    format!("negative.{}", k.trim()),
-                                    v.trim().trim_matches(|c| c == '"' || c == '\'').to_string(),
-                                );
-                            }
-                        }
-                    }
-                    metadata.insert(
-                        key,
-                        value.trim_matches(|c| c == '"' || c == '\'').to_string(),
-                    );
-                }
+            if indent > 0 {
+                return Err(Test262HarnessError::ParseError(format!(
+                    "unexpected top-level indentation in Test262 frontmatter: `{cleaned}`"
+                )));
             }
+
+            let Some((key, value)) = split_key_value(cleaned)? else {
+                return Err(Test262HarnessError::ParseError(format!(
+                    "malformed YAML entry in Test262 frontmatter: `{cleaned}`"
+                )));
+            };
+            if key == "<<" {
+                return Err(Test262HarnessError::ParseError(
+                    "YAML merge keys (`<<`) are forbidden in Test262 frontmatter".to_string(),
+                ));
+            }
+            let key = unquote_yaml_scalar(key)?;
+            if !seen_top_keys.insert(key.clone()) {
+                return Err(Test262HarnessError::ParseError(format!(
+                    "duplicate top-level YAML key `{key}` in Test262 frontmatter"
+                )));
+            }
+
+            if matches!(value, ">" | ">-" | ">+" | "|" | "|-" | "|+") {
+                current_section = Some(key.clone());
+                metadata.entry(key).or_default();
+                block_scalar = Some(BlockScalarState {
+                    mode: if value.starts_with('|') {
+                        BlockScalarMode::Literal
+                    } else {
+                        BlockScalarMode::Folded
+                    },
+                    chomp: if value.ends_with('-') {
+                        BlockChomp::Strip
+                    } else if value.ends_with('+') {
+                        BlockChomp::Keep
+                    } else {
+                        BlockChomp::Clip
+                    },
+                    min_indent: None,
+                });
+                continue;
+            }
+
+            if value.is_empty() {
+                current_section = Some(key.clone());
+                metadata.entry(key).or_default();
+                continue;
+            }
+
+            current_section = None;
+            reject_yaml_hazards(value)?;
+
+            if value.starts_with('[') {
+                if !value.ends_with(']') {
+                    return Err(Test262HarnessError::ParseError(format!(
+                        "unclosed YAML flow sequence for `{key}`"
+                    )));
+                }
+                let items = split_flow_items(&value[1..value.len() - 1])?;
+                let mut decoded = Vec::with_capacity(items.len());
+                for item in items {
+                    decoded.push(unquote_yaml_scalar(&item)?);
+                }
+                metadata.insert(key, decoded.join(", "));
+            } else if value.starts_with('{') {
+                if !value.ends_with('}') {
+                    return Err(Test262HarnessError::ParseError(format!(
+                        "unclosed YAML flow mapping for `{key}`"
+                    )));
+                }
+                let pairs = split_flow_items(&value[1..value.len() - 1])?;
+                if key == "negative" {
+                    for pair in pairs {
+                        let Some((k, v)) = split_key_value(&pair)? else {
+                            return Err(Test262HarnessError::ParseError(format!(
+                                "malformed pair in flow `negative` mapping: `{pair}`"
+                            )));
+                        };
+                        let k = unquote_yaml_scalar(k)?;
+                        if !seen_negative_keys.insert(k.clone()) {
+                            return Err(Test262HarnessError::ParseError(format!(
+                                "duplicate `negative.{k}` key in flow mapping"
+                            )));
+                        }
+                        let v = unquote_yaml_scalar(v)?;
+                        metadata.insert(format!("negative.{k}"), v);
+                    }
+                    metadata.insert(key, "present".to_string());
+                } else {
+                    metadata.insert(key, value.to_string());
+                }
+            } else {
+                metadata.insert(key, unquote_yaml_scalar(value)?);
+            }
+        }
+
+        flush_block_scalar(
+            &current_section,
+            &mut block_scalar,
+            &mut block_lines,
+            &mut metadata,
+        );
+
+        // Fail closed on malformed `negative:` metadata so a broken negative test
+        // can never silently downgrade into an expected `Pass`.
+        if metadata.contains_key("negative") {
+            let phase = metadata
+                .get("negative.phase")
+                .map(String::as_str)
+                .unwrap_or("");
+            let err_type = metadata
+                .get("negative.type")
+                .map(String::as_str)
+                .unwrap_or("");
+            if !matches!(phase, "parse" | "early" | "resolution" | "runtime") {
+                return Err(Test262HarnessError::ParseError(format!(
+                    "invalid or missing `negative.phase` `{phase}` in Test262 frontmatter"
+                )));
+            }
+            if err_type.is_empty() {
+                return Err(Test262HarnessError::ParseError(
+                    "missing `negative.type` in Test262 frontmatter".to_string(),
+                ));
+            }
+        }
+
+        // Reject unknown or mutually contradictory execution-affecting flags.
+        const KNOWN_FLAGS: &[&str] = &[
+            "onlyStrict",
+            "noStrict",
+            "module",
+            "raw",
+            "async",
+            "generated",
+            "CanBlockIsFalse",
+            "CanBlockIsTrue",
+            "non-deterministic",
+            "early",
+        ];
+        let parsed_flags = self.parse_list_field(&metadata, "flags");
+        for flag in &parsed_flags {
+            if !KNOWN_FLAGS.contains(&flag.as_str()) {
+                return Err(Test262HarnessError::ParseError(format!(
+                    "unknown Test262 execution flag `{flag}`"
+                )));
+            }
+        }
+        let has_flag = |f: &str| parsed_flags.iter().any(|item| item == f);
+        if has_flag("onlyStrict") && has_flag("noStrict") {
+            return Err(Test262HarnessError::ParseError(
+                "conflicting Test262 flags: `onlyStrict` and `noStrict`".to_string(),
+            ));
+        }
+        if has_flag("module") && has_flag("noStrict") {
+            return Err(Test262HarnessError::ParseError(
+                "conflicting Test262 flags: `module` and `noStrict`".to_string(),
+            ));
+        }
+        if has_flag("raw") && (has_flag("onlyStrict") || has_flag("noStrict") || has_flag("async"))
+        {
+            return Err(Test262HarnessError::ParseError(
+                "conflicting Test262 flags: `raw` cannot combine with strict/async flags"
+                    .to_string(),
+            ));
         }
 
         Ok(metadata)
@@ -502,11 +998,34 @@ impl Test262Harness {
         }
         const HOST_262_PRELUDE: &str = r#"var $262 = {
   global: globalThis,
-  createRealm: function() { return $262; },
-  detachArrayBuffer: function() {},
+  createRealm: function() {
+    throw new Test262Error("Host $262.createRealm requires isolated realm support");
+  },
+  detachArrayBuffer: function(buf) {
+    if (buf && typeof ArrayBuffer !== "undefined" && typeof ArrayBuffer.prototype.transfer === "function") {
+      ArrayBuffer.prototype.transfer.call(buf);
+      return;
+    }
+    throw new TypeError("$262.detachArrayBuffer requires an ArrayBuffer");
+  },
   gc: function() {},
-  evalScript: function(code) { return eval(code); }
+  evalScript: function(code) { return Function(String(code))(); }
 };
+"#;
+        const ASYNC_DONE_PRELUDE: &str = r#"var __franken_t262_done = { called: 0, error: undefined };
+function $DONE(err) {
+  __franken_t262_done.called += 1;
+  if (err) {
+    __franken_t262_done.error = err;
+    if (err instanceof Error) {
+      throw err;
+    }
+    throw new Test262Error("Async test failed: " + String(err));
+  }
+  if (__franken_t262_done.called > 1) {
+    throw new Test262Error("$DONE called more than once");
+  }
+}
 "#;
         const FALLBACK_ASSERT_STA: &str = r#"function Test262Error(message) {
   this.name = "Test262Error";
@@ -571,6 +1090,9 @@ assert.throws = function(expectedErrorConstructor, func, message) {
 };
 "#;
         let mut prelude = String::from(HOST_262_PRELUDE);
+        if test.flags.iter().any(|f| f == "async") {
+            prelude.push_str(ASYNC_DONE_PRELUDE);
+        }
         let harness_dir = self.test262_path.join("harness");
         let sta_path = harness_dir.join("sta.js");
         let assert_path = harness_dir.join("assert.js");
@@ -865,5 +1387,58 @@ negative:
             "language/expressions/addition/basic.js#strict"
         );
         assert!(vectors[1].source.starts_with("\"use strict\";\n"));
+    }
+
+    #[test]
+    fn parse_frontmatter_rejects_duplicate_keys_anchors_unknown_flags_and_malformed_negative() {
+        let h = harness();
+
+        // Duplicate top-level key
+        let err = h
+            .parse_frontmatter("esid: 1.0\nesid: 2.0\n")
+            .expect_err("duplicate top-level key must fail closed");
+        assert!(err.to_string().contains("duplicate"));
+
+        // Duplicate nested negative key
+        let err = h
+            .parse_frontmatter("negative:\n  phase: parse\n  phase: runtime\n  type: SyntaxError\n")
+            .expect_err("duplicate negative.phase must fail closed");
+        assert!(err.to_string().contains("duplicate"));
+
+        // YAML anchor / alias rejection
+        let err = h
+            .parse_frontmatter("description: &bomb foo\ninfo: *bomb\n")
+            .expect_err("YAML anchors/aliases must be rejected");
+        assert!(err.to_string().contains("anchors"));
+
+        // Unknown execution flag
+        let err = h
+            .parse_frontmatter("flags: [onlyStrict, inventedFlag]\n")
+            .expect_err("unknown Test262 flag must fail closed");
+        assert!(err.to_string().contains("unknown Test262 execution flag"));
+
+        // Conflicting flags
+        let err = h
+            .parse_frontmatter("flags: [onlyStrict, noStrict]\n")
+            .expect_err("conflicting strict flags must fail closed");
+        assert!(err.to_string().contains("conflicting"));
+
+        // Malformed negative block (missing type)
+        let err = h
+            .parse_frontmatter("negative:\n  phase: parse\n")
+            .expect_err("negative without type must fail closed");
+        assert!(err.to_string().contains("negative.type"));
+
+        // BOM + CRLF + quoted colon + inline comment
+        let (front, src) = h
+            .split_frontmatter("\u{feff}/*---\r\ndescription: \"a: b\" # trailing comment\r\nflags: [async]\r\n---*/\r\n$DONE();\r\n")
+            .expect("BOM + CRLF frontmatter splits");
+        let meta = h.parse_frontmatter(&front).expect("parses cleanly");
+        assert_eq!(meta.get("description").map(String::as_str), Some("a: b"));
+        assert_eq!(
+            h.parse_list_field(&meta, "flags"),
+            vec!["async".to_string()]
+        );
+        assert_eq!(src.trim(), "$DONE();");
     }
 }

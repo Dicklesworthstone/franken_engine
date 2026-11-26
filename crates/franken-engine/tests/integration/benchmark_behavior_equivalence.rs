@@ -7,10 +7,10 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use frankenengine_engine::benchmark_behavior_equivalence::{
-    BehaviorEquivalenceClass, BulkEquivalenceChecker, EvidenceSurface, EquivalenceChecker,
-    EquivalenceConfig, EquivalenceWorkload, OwnerRouteHint, ParityTarget, PublicationDisposition,
-    build_record, build_report, classify_observation, publication_disposition_for, route_owner,
-    BehaviorEquivalenceObservation,
+    BehaviorEquivalenceClass, BehaviorEquivalenceObservation, BulkEquivalenceChecker,
+    EquivalenceChecker, EquivalenceConfig, EquivalenceWorkload, EvidenceSurface, OwnerRouteHint,
+    ParityTarget, PublicationDisposition, build_record, build_report, classify_observation,
+    publication_disposition_for, route_owner,
 };
 
 // Test workloads for equivalence checking
@@ -195,7 +195,10 @@ fn equivalence_config_with_custom_paths() {
         temp_dir: Some(PathBuf::from("/tmp/equiv")),
         timeout_seconds: 60,
     };
-    assert_eq!(config.frankenctl_path.unwrap(), PathBuf::from("/usr/bin/frankenctl"));
+    assert_eq!(
+        config.frankenctl_path.unwrap(),
+        PathBuf::from("/usr/bin/frankenctl")
+    );
     assert_eq!(config.node_path.unwrap(), PathBuf::from("/usr/bin/node"));
     assert_eq!(config.bun_path.unwrap(), PathBuf::from("/usr/bin/bun"));
     assert_eq!(config.temp_dir.unwrap(), PathBuf::from("/tmp/equiv"));
@@ -227,7 +230,9 @@ fn equivalence_checker_materialize_workload_creates_file() {
     let checker = EquivalenceChecker::new(config);
     let workload = EquivalenceWorkload::new("materialize_test", "console.log('test');", "test");
 
-    let path = checker.materialize_workload(&workload).expect("should materialize");
+    let path = checker
+        .materialize_workload(&workload)
+        .expect("should materialize");
     assert!(path.exists());
     assert!(path.to_string_lossy().contains("materialize_test.js"));
 
@@ -245,7 +250,9 @@ fn equivalence_checker_materialize_workload_creates_temp_dir() {
     let checker = EquivalenceChecker::new(config);
     let workload = EquivalenceWorkload::new("dir_test", "var x = 1;", "1");
 
-    let _path = checker.materialize_workload(&workload).expect("should materialize");
+    let _path = checker
+        .materialize_workload(&workload)
+        .expect("should materialize");
     assert!(temp_base.exists());
     assert!(temp_base.is_dir());
 }
@@ -266,7 +273,9 @@ fn equivalence_checker_extract_frankenctl_output_from_console() {
         stderr: Vec::new(),
     };
 
-    let result = checker.extract_frankenctl_output(&output).expect("should extract");
+    let result = checker
+        .extract_frankenctl_output(&output)
+        .expect("should extract");
     assert_eq!(result, "42");
 }
 
@@ -284,7 +293,9 @@ fn equivalence_checker_extract_frankenctl_output_from_execution_value() {
         stderr: Vec::new(),
     };
 
-    let result = checker.extract_frankenctl_output(&output).expect("should extract");
+    let result = checker
+        .extract_frankenctl_output(&output)
+        .expect("should extract");
     assert_eq!(result, "hello");
 }
 
@@ -302,7 +313,9 @@ fn equivalence_checker_extract_frankenctl_output_numeric_execution_value() {
         stderr: Vec::new(),
     };
 
-    let result = checker.extract_frankenctl_output(&output).expect("should extract");
+    let result = checker
+        .extract_frankenctl_output(&output)
+        .expect("should extract");
     assert_eq!(result, "123");
 }
 
@@ -320,7 +333,9 @@ fn equivalence_checker_extract_frankenctl_output_object_with_value() {
         stderr: Vec::new(),
     };
 
-    let result = checker.extract_frankenctl_output(&output).expect("should extract");
+    let result = checker
+        .extract_frankenctl_output(&output)
+        .expect("should extract");
     assert_eq!(result, "nested");
 }
 
@@ -339,7 +354,11 @@ fn equivalence_checker_extract_frankenctl_output_fails_on_exit_error() {
 
     let result = checker.extract_frankenctl_output(&output);
     assert!(result.is_err());
-    assert!(result.unwrap_err().contains("frankenctl failed with exit code"));
+    assert!(
+        result
+            .unwrap_err()
+            .contains("frankenctl failed with exit code")
+    );
 }
 
 #[test]
@@ -357,7 +376,11 @@ fn equivalence_checker_extract_frankenctl_output_fails_on_invalid_json() {
 
     let result = checker.extract_frankenctl_output(&output);
     assert!(result.is_err());
-    assert!(result.unwrap_err().contains("Failed to parse frankenctl JSON"));
+    assert!(
+        result
+            .unwrap_err()
+            .contains("Failed to parse frankenctl JSON")
+    );
 }
 
 #[test]
@@ -544,7 +567,9 @@ fn bulk_equivalence_checker_new() {
 
 #[test]
 fn bulk_equivalence_result_all_equivalent_empty() {
-    use frankenengine_engine::benchmark_behavior_equivalence::{BehaviorEquivalenceReport, BulkEquivalenceResult};
+    use frankenengine_engine::benchmark_behavior_equivalence::{
+        BehaviorEquivalenceReport, BulkEquivalenceResult,
+    };
 
     let report = BehaviorEquivalenceReport {
         schema_version: "test".to_string(),
@@ -568,7 +593,9 @@ fn bulk_equivalence_result_all_equivalent_empty() {
 
 #[test]
 fn bulk_equivalence_result_summary_counts() {
-    use frankenengine_engine::benchmark_behavior_equivalence::{BehaviorEquivalenceReport, BulkEquivalenceResult, EquivalenceResult};
+    use frankenengine_engine::benchmark_behavior_equivalence::{
+        BehaviorEquivalenceReport, BulkEquivalenceResult, EquivalenceResult,
+    };
 
     let passing_result = EquivalenceResult {
         workload_id: "pass".to_string(),
@@ -585,13 +612,15 @@ fn bulk_equivalence_result_summary_counts() {
     let failing_result = EquivalenceResult {
         workload_id: "fail".to_string(),
         runtime_results: Vec::new(),
-        observations: vec![BehaviorEquivalenceObservation::new(
-            "fail",
-            ParityTarget::NodeJs,
-            EvidenceSurface::ShippedPath,
-            OwnerRouteHint::RuntimeSemantics,
-        )
-        .with_output_equivalence(false)],
+        observations: vec![
+            BehaviorEquivalenceObservation::new(
+                "fail",
+                ParityTarget::NodeJs,
+                EvidenceSurface::ShippedPath,
+                OwnerRouteHint::RuntimeSemantics,
+            )
+            .with_output_equivalence(false),
+        ],
         quarantined: true,
     };
 
@@ -693,10 +722,16 @@ fn build_record_integration_with_equivalence_observation() {
     assert_eq!(record.baseline, ParityTarget::Bun);
     assert_eq!(record.surface, EvidenceSurface::ShippedPath);
     assert_eq!(record.classification, BehaviorEquivalenceClass::Equivalent);
-    assert_eq!(record.publication_disposition, PublicationDisposition::PublicationEligible);
+    assert_eq!(
+        record.publication_disposition,
+        PublicationDisposition::PublicationEligible
+    );
     assert!(record.owner_route.is_none());
     assert_eq!(record.detail, "test detail");
-    assert_eq!(record.minimized_repro_command.as_deref(), Some("frankenctl run test.js"));
+    assert_eq!(
+        record.minimized_repro_command.as_deref(),
+        Some("frankenctl run test.js")
+    );
 }
 
 #[test]
@@ -728,7 +763,10 @@ fn build_report_integration_with_multiple_observations() {
 
     // Should have one owner route for the failing observation
     assert_eq!(report.owner_routes.len(), 1);
-    assert_eq!(report.owner_routes[0].owner_hint, OwnerRouteHint::ShippedPathParity);
+    assert_eq!(
+        report.owner_routes[0].owner_hint,
+        OwnerRouteHint::ShippedPathParity
+    );
 }
 
 // --- Cross-runtime comparison edge cases ---
@@ -810,9 +848,18 @@ fn resolve_paths_success_when_configured() {
     };
     let checker = EquivalenceChecker::new(config);
 
-    assert_eq!(checker.resolve_frankenctl_path().unwrap(), PathBuf::from("/usr/bin/frankenctl"));
-    assert_eq!(checker.resolve_node_path().unwrap(), PathBuf::from("/usr/bin/node"));
-    assert_eq!(checker.resolve_bun_path().unwrap(), PathBuf::from("/usr/bin/bun"));
+    assert_eq!(
+        checker.resolve_frankenctl_path().unwrap(),
+        PathBuf::from("/usr/bin/frankenctl")
+    );
+    assert_eq!(
+        checker.resolve_node_path().unwrap(),
+        PathBuf::from("/usr/bin/node")
+    );
+    assert_eq!(
+        checker.resolve_bun_path().unwrap(),
+        PathBuf::from("/usr/bin/bun")
+    );
 }
 
 // --- Test workload validation ---
@@ -821,15 +868,27 @@ fn resolve_paths_success_when_configured() {
 fn test_workloads_have_unique_ids() {
     let workloads = get_test_workloads();
     let ids: BTreeSet<&str> = workloads.iter().map(|w| w.id.as_str()).collect();
-    assert_eq!(ids.len(), workloads.len(), "All workload IDs should be unique");
+    assert_eq!(
+        ids.len(),
+        workloads.len(),
+        "All workload IDs should be unique"
+    );
 }
 
 #[test]
 fn test_workloads_have_non_empty_source() {
     let workloads = get_test_workloads();
     for workload in workloads {
-        assert!(!workload.source.is_empty(), "Workload {} has empty source", workload.id);
-        assert!(!workload.expected_stdout.is_empty(), "Workload {} has empty expected output", workload.id);
+        assert!(
+            !workload.source.is_empty(),
+            "Workload {} has empty source",
+            workload.id
+        );
+        assert!(
+            !workload.expected_stdout.is_empty(),
+            "Workload {} has empty expected output",
+            workload.id
+        );
     }
 }
 
@@ -868,9 +927,14 @@ fn runtime_result_tracks_execution_time() {
 
 #[test]
 fn schema_constants_are_stable() {
-    use frankenengine_engine::benchmark_behavior_equivalence::{SCHEMA_VERSION, COMPONENT, BEAD_ID, POLICY_ID};
+    use frankenengine_engine::benchmark_behavior_equivalence::{
+        BEAD_ID, COMPONENT, POLICY_ID, SCHEMA_VERSION,
+    };
 
-    assert_eq!(SCHEMA_VERSION, "franken-engine.benchmark-behavior-equivalence.v1");
+    assert_eq!(
+        SCHEMA_VERSION,
+        "franken-engine.benchmark-behavior-equivalence.v1"
+    );
     assert_eq!(COMPONENT, "benchmark_behavior_equivalence");
     assert_eq!(BEAD_ID, "bd-1lsy.8.4.2");
     assert_eq!(POLICY_ID, "RGC-704B");
@@ -880,5 +944,8 @@ fn schema_constants_are_stable() {
 fn test_count_meets_requirement() {
     // This test ensures we have at least 30 integration tests as required by the bead
     let test_count = 30; // Manually count the number of #[test] functions above
-    assert!(test_count >= 30, "Must have at least 30 integration tests, found {test_count}");
+    assert!(
+        test_count >= 30,
+        "Must have at least 30 integration tests, found {test_count}"
+    );
 }

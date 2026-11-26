@@ -2658,10 +2658,9 @@ impl ExecutionOrchestrator {
         chain: &mut RevocationChain,
     ) -> Result<(), OrchestratorError> {
         let binding = (|| -> Result<CapabilityWitnessRevocationBinding, String> {
-            let witness = self
-                .capability_witness
-                .as_ref()
-                .ok_or_else(|| "live revocation binding requires an installed witness".to_string())?;
+            let witness = self.capability_witness.as_ref().ok_or_else(|| {
+                "live revocation binding requires an installed witness".to_string()
+            })?;
             if witness.epoch != self.config.epoch || chain.current_epoch() != self.config.epoch {
                 return Err(
                     "capability witness, revocation chain and execution epochs must match"
@@ -2695,11 +2694,12 @@ impl ExecutionOrchestrator {
         let Some(binding) = &self.capability_witness_revocation else {
             return Ok(());
         };
-        let binding = binding.as_ref().map_err(|detail| {
-            OrchestratorError::CapabilityWitnessRejected {
-                detail: detail.clone(),
-            }
-        })?;
+        let binding =
+            binding
+                .as_ref()
+                .map_err(|detail| OrchestratorError::CapabilityWitnessRejected {
+                    detail: detail.clone(),
+                })?;
         let witness = self.capability_witness.as_ref().ok_or_else(|| {
             OrchestratorError::CapabilityWitnessRejected {
                 detail: "live revocation binding has no installed capability witness".to_string(),
@@ -3404,8 +3404,19 @@ impl ExecutionOrchestrator {
         let mut pending_adaptive_router: Option<StagedAdaptiveRouterUpdate> = None;
         let mut pending_failed_execution_replay_context = None;
         let pipeline_result = (|| -> Result<OrchestratorResult, PendingPostCellFailure> {
-            // Step 3: Register extension in containment executor.
+            // Step 3: Register extension in containment executor and bind any
+            // live host-I/O network-revocation handle so containment actions
+            // (Sandbox without network / Suspend / Terminate / Quarantine)
+            // immediately tear down in-flight sockets and DNS waits (`g2vrp.9`).
             self.containment_executor.register(&package.extension_id);
+            if let Some(revocation) = self
+                .host_io
+                .as_ref()
+                .and_then(|provider| provider.network_revocation())
+            {
+                self.containment_executor
+                    .register_network_revocation(&package.extension_id, revocation);
+            }
             let lowering_events = lowering_output.events.clone();
             let lowering_witnesses = lowering_output.witnesses.clone();
             self.phase_enforce_runtime_flow_guards(&lowering_output.ir2_flow_proof_artifact)?;
@@ -4533,6 +4544,35 @@ impl ExecutionOrchestrator {
             self.config.parse_goal,
             &self.config.parser_options,
         )?;
+        // Enforce ES2020 static-semantics early errors consistently with
+        // `HybridRouter::eval` (`g2vrp.19`), deferring runtime-only classes
+        // (`TemporalDeadZone` -> ReferenceError, `AssignmentToConst` -> TypeError).
+        if let Some(static_error) =
+            crate::static_semantics::analyze_with_strict_mode(&syntax_tree, script_strict)
+                .errors
+                .into_iter()
+                .find(|error| {
+                    !matches!(
+                        error.kind,
+                        crate::static_semantics::StaticErrorKind::TemporalDeadZone
+                            | crate::static_semantics::StaticErrorKind::AssignmentToConst
+                    )
+                })
+        {
+            return Err(OrchestratorError::Parse(Box::new(
+                crate::parser::ParseError {
+                    code: crate::parser::ParseErrorCode::InvalidSyntax,
+                    message: format!(
+                        "{} ({})",
+                        static_error.message,
+                        static_error.kind.diagnostic_code()
+                    ),
+                    source_label: effective_source_label.to_string(),
+                    span: Some(static_error.span),
+                    witness: None,
+                },
+            )));
+        }
         // A module entry, ESM or host-declared CommonJS, is labelled with its
         // own path so relative specifiers resolve from the entry's directory.
         let commonjs_entry = self.commonjs_entry();

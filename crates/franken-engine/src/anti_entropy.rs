@@ -212,15 +212,19 @@ impl Iblt {
     }
 }
 
-/// Compute a simple checksum for verification.
+/// Compute a non-linear domain-separated checksum for IBLT single-element
+/// peeling verification.
+///
+/// Using SHA-256 instead of an XOR fold prevents linear cancellation
+/// (`csum(a ^ b) == csum(a) ^ csum(b)`) from admitting 3-key false peels.
 fn compute_checksum(key: &[u8; 32]) -> u32 {
-    let mut csum: u32 = 0;
-    for chunk in key.chunks(4) {
-        let mut bytes = [0u8; 4];
-        bytes[..chunk.len()].copy_from_slice(chunk);
-        csum ^= u32::from_le_bytes(bytes);
-    }
-    csum
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"franken-engine.anti-entropy.iblt-checksum.v1\0");
+    hasher.update(key);
+    let digest = hasher.finalize();
+    u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]])
 }
 
 /// Hash a key to a cell index using the hash function index.
@@ -1484,6 +1488,34 @@ mod tests {
     fn checksum_deterministic() {
         let h = make_hash(42);
         assert_eq!(compute_checksum(&h), compute_checksum(&h));
+    }
+
+    #[test]
+    fn checksum_is_nonlinear_over_xor_and_rejects_three_key_collision() {
+        let a = make_hash(1);
+        let b = make_hash(2);
+        let mut ab = [0u8; 32];
+        for i in 0..32 {
+            ab[i] = a[i] ^ b[i];
+        }
+        // A linear XOR-fold checksum satisfies csum(a ^ b) == csum(a) ^ csum(b),
+        // letting a 3-key cell (count == 1 after 2 inserts + 1 delete) false-peel.
+        assert_ne!(
+            compute_checksum(&ab),
+            compute_checksum(&a) ^ compute_checksum(&b),
+            "IBLT checksum must be non-linear over XOR"
+        );
+        // Verify a 3-key XOR triple also fails the linear identity.
+        let c = make_hash(3);
+        let mut abc = [0u8; 32];
+        for i in 0..32 {
+            abc[i] = a[i] ^ b[i] ^ c[i];
+        }
+        assert_ne!(
+            compute_checksum(&abc),
+            compute_checksum(&a) ^ compute_checksum(&b) ^ compute_checksum(&c),
+            "IBLT checksum must reject 3-key XOR false peel"
+        );
     }
 
     // -- Hash function coverage --

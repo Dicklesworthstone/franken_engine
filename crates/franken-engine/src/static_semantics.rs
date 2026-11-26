@@ -1114,6 +1114,21 @@ fn analyze_statement(
 
         Statement::ForIn(for_in_stmt) => {
             check_await_in_expression(state, &for_in_stmt.object, &for_in_stmt.span);
+            // ES2020 §13.7.5.1 + Annex B.3.6: a for-in binding may not have an
+            // initializer, except Annex B sloppy-mode `for (var <ident> = expr in obj)`.
+            if let crate::ast::BindingPattern::AssignmentPattern { left, .. } = &for_in_stmt.binding
+            {
+                let annex_b_sloppy_var_ident = !state.in_strict_mode
+                    && for_in_stmt.binding_kind == Some(VariableDeclarationKind::Var)
+                    && matches!(left.as_ref(), crate::ast::BindingPattern::Identifier(_));
+                if !annex_b_sloppy_var_ident {
+                    state.errors.push(StaticError::new(
+                        StaticErrorKind::ForInInitializer,
+                        "for-in loop variable declaration may not have an initializer",
+                        for_in_stmt.span,
+                    ));
+                }
+            }
             // Check binding names for reserved words
             for bound_name in for_in_stmt.binding.binding_names() {
                 check_reserved(state, bound_name, &for_in_stmt.span);
@@ -6839,6 +6854,89 @@ mod tests {
                     res.errors
                 );
             }
+        }
+    }
+
+    #[test]
+    fn for_in_initializer_emits_static_error_except_sloppy_annex_b_var() {
+        use crate::ast::{BindingPattern, BlockStatement, ForInStatement};
+        use crate::parser::{CanonicalEs2020Parser, Es2020Parser};
+        let parser = CanonicalEs2020Parser;
+
+        // Sloppy mode Annex B.3.6 allows `for (var x = 1 in obj) {}`.
+        let sloppy_tree = parser
+            .parse("for (var x = 1 in obj) {}", ParseGoal::Script)
+            .expect("sloppy Annex B for-in initializer parses");
+        let sloppy_res = analyze_with_strict_mode(&sloppy_tree, false);
+        assert!(
+            !sloppy_res
+                .errors
+                .iter()
+                .any(|e| e.kind == StaticErrorKind::ForInInitializer),
+            "sloppy Annex B `for (var x = 1 in obj)` must be permitted, got {:?}",
+            sloppy_res.errors
+        );
+
+        // Strict mode forbids `for (var x = 1 in obj) {}` with `ForInInitializer`.
+        let strict_res = analyze_with_strict_mode(&sloppy_tree, true);
+        assert!(
+            strict_res
+                .errors
+                .iter()
+                .any(|e| e.kind == StaticErrorKind::ForInInitializer),
+            "strict mode `for (var x = 1 in obj)` must emit ForInInitializer, got {:?}",
+            strict_res.errors
+        );
+
+        // Non-var (`let`/`const`) or destructuring initializers are ALWAYS `ForInInitializer`
+        // even in sloppy mode (verified directly via AST construction as well).
+        let span = SourceSpan::new(0, 10, 1, 1, 1, 11);
+        for (binding_kind, binding) in [
+            (
+                Some(VariableDeclarationKind::Let),
+                BindingPattern::AssignmentPattern {
+                    left: Box::new(BindingPattern::Identifier("x".to_string())),
+                    right: Expression::NumericLiteral(1),
+                },
+            ),
+            (
+                Some(VariableDeclarationKind::Const),
+                BindingPattern::AssignmentPattern {
+                    left: Box::new(BindingPattern::Identifier("x".to_string())),
+                    right: Expression::NumericLiteral(1),
+                },
+            ),
+            (
+                None,
+                BindingPattern::AssignmentPattern {
+                    left: Box::new(BindingPattern::Identifier("x".to_string())),
+                    right: Expression::NumericLiteral(1),
+                },
+            ),
+        ] {
+            let tree = SyntaxTree {
+                goal: ParseGoal::Script,
+                body: vec![Statement::ForIn(ForInStatement {
+                    binding,
+                    binding_kind,
+                    assignment_strictness: AssignmentStrictness::Sloppy,
+                    object: Expression::Identifier("obj".to_string()),
+                    body: Box::new(Statement::Block(BlockStatement {
+                        body: vec![],
+                        span: span.clone(),
+                    })),
+                    span: span.clone(),
+                })],
+                span: span.clone(),
+            };
+            let res = analyze_with_strict_mode(&tree, false);
+            assert!(
+                res.errors
+                    .iter()
+                    .any(|e| e.kind == StaticErrorKind::ForInInitializer),
+                "for-in initializer with kind={binding_kind:?} must emit ForInInitializer, got {:?}",
+                res.errors
+            );
         }
     }
 }

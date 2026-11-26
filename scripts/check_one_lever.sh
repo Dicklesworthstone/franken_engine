@@ -5,7 +5,8 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${root_dir}/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
 seed="${ONE_LEVER_POLICY_SEED:-one-lever-policy-seed-v1}"
 artifact_root="${ONE_LEVER_POLICY_ARTIFACT_ROOT:-artifacts/one_lever_policy}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -17,8 +18,22 @@ rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
 
 mkdir -p "$run_dir" "$logs_dir"
 
+use_local_ci_runner=false
+if ! command -v rch >/dev/null 2>&1; then
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" ]]; then
+    use_local_ci_runner=true
+  else
+    echo "rch is required for one_lever_policy Cargo commands" >&2
+    exit 2
+  fi
+fi
+
 run_rch() {
-  timeout "${rch_timeout_seconds}" rch exec -- env "RUSTUP_TOOLCHAIN=$toolchain" "CARGO_TARGET_DIR=$target_dir" "$@"
+  if [[ "$use_local_ci_runner" == true ]]; then
+    timeout "${rch_timeout_seconds}" env "RUSTUP_TOOLCHAIN=$toolchain" "CARGO_TARGET_DIR=$target_dir" "$@"
+  else
+    timeout "${rch_timeout_seconds}" rch exec -- env "RUSTUP_TOOLCHAIN=$toolchain" "CARGO_TARGET_DIR=$target_dir" "$@"
+  fi
 }
 
 json_escape() {

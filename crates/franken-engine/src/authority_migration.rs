@@ -59,7 +59,8 @@ pub fn default_budget_envelope() -> BudgetEnvelope {
         100_000_000, // 100.0 MB memory
         5_000_000,   // 5.0 seconds wall time
         10_000_000,  // 10.0 MB I/O
-    ).expect("default budget values should be valid")
+    )
+    .expect("default budget values should be valid")
 }
 
 /// Create a minimal budget envelope with low resource limits.
@@ -69,7 +70,8 @@ pub fn minimal_budget_envelope() -> BudgetEnvelope {
         1_000_000, // 1.0 MB memory
         500_000,   // 0.5 seconds wall time
         500_000,   // 0.5 MB I/O
-    ).expect("minimal budget values should be valid")
+    )
+    .expect("minimal budget values should be valid")
 }
 
 // ---------------------------------------------------------------------------
@@ -84,10 +86,7 @@ pub fn minimal_budget_envelope() -> BudgetEnvelope {
 /// cap_profile_a.subsumes(&cap_profile_b) &&
 /// budget_a.dominates(&budget_b)
 /// ```
-pub fn unified_subsumes(
-    auth_a: &AuthorityLattice,
-    auth_b: &AuthorityLattice,
-) -> bool {
+pub fn unified_subsumes(auth_a: &AuthorityLattice, auth_b: &AuthorityLattice) -> bool {
     auth_a.subsumes(auth_b)
 }
 
@@ -99,10 +98,7 @@ pub fn unified_subsumes(
 /// let joined_caps = cap_a.union(&cap_b);
 /// let joined_budget = budget_a.max(&budget_b);
 /// ```
-pub fn unified_join(
-    auth_a: &AuthorityLattice,
-    auth_b: &AuthorityLattice,
-) -> AuthorityLattice {
+pub fn unified_join(auth_a: &AuthorityLattice, auth_b: &AuthorityLattice) -> AuthorityLattice {
     auth_a.join(auth_b)
 }
 
@@ -114,10 +110,7 @@ pub fn unified_join(
 /// let met_caps = cap_a.intersection(&cap_b);
 /// let met_budget = budget_a.min(&budget_b);
 /// ```
-pub fn unified_meet(
-    auth_a: &AuthorityLattice,
-    auth_b: &AuthorityLattice,
-) -> AuthorityLattice {
+pub fn unified_meet(auth_a: &AuthorityLattice, auth_b: &AuthorityLattice) -> AuthorityLattice {
     auth_a.meet(auth_b)
 }
 
@@ -156,10 +149,7 @@ pub fn extract_budget(auth: &AuthorityLattice) -> &BudgetEnvelope {
 ///
 /// This is a combined-axis operation that ensures delegation safety across
 /// all three dimensions: IFC, capabilities, and resource budget.
-pub fn safe_delegation(
-    delegator: &AuthorityLattice,
-    delegatee: &AuthorityLattice,
-) -> bool {
+pub fn safe_delegation(delegator: &AuthorityLattice, delegatee: &AuthorityLattice) -> bool {
     // Delegator must subsume delegatee on all axes
     delegator.subsumes(delegatee)
 }
@@ -192,7 +182,10 @@ pub fn minimum_authority_for_operations(
 /// This is useful for computing the effective authority when multiple
 /// constraints need to be satisfied simultaneously.
 pub fn narrow_authority(authorities: &[AuthorityLattice]) -> Option<AuthorityLattice> {
-    authorities.iter().copied().reduce(|acc, auth| acc.meet(&auth))
+    authorities
+        .iter()
+        .copied()
+        .reduce(|acc, auth| acc.meet(&auth))
 }
 
 /// Authority widening: compute union of multiple authority contexts.
@@ -200,7 +193,10 @@ pub fn narrow_authority(authorities: &[AuthorityLattice]) -> Option<AuthorityLat
 /// This is useful for computing the maximum authority when any of several
 /// contexts could be active.
 pub fn widen_authority(authorities: &[AuthorityLattice]) -> Option<AuthorityLattice> {
-    authorities.iter().copied().reduce(|acc, auth| acc.join(&auth))
+    authorities
+        .iter()
+        .copied()
+        .reduce(|acc, auth| acc.join(&auth))
 }
 
 // ---------------------------------------------------------------------------
@@ -211,7 +207,11 @@ pub fn widen_authority(authorities: &[AuthorityLattice]) -> Option<AuthorityLatt
 pub fn unified_to_separate_components(
     auth: &AuthorityLattice,
 ) -> (LabelClass, CapabilitySet, BudgetEnvelope) {
-    (auth.ifc_label, auth.capability_set.clone(), auth.budget_envelope)
+    (
+        auth.ifc_label,
+        auth.capability_set.clone(),
+        auth.budget_envelope,
+    )
 }
 
 /// Create a test authority with specific characteristics.
@@ -257,10 +257,7 @@ mod tests {
             Some(CapabilityKind::PolicyRequest)
         );
         // Should handle unmappable capabilities
-        assert_eq!(
-            runtime_cap_to_unified(RuntimeCapability::VmDispatch),
-            None
-        );
+        assert_eq!(runtime_cap_to_unified(RuntimeCapability::VmDispatch), None);
     }
 
     #[test]
@@ -289,13 +286,19 @@ mod tests {
         let auth_a = test_authority(
             LabelClass::Secret,
             &[CapabilityKind::FsRead, CapabilityKind::FsWrite],
-            2_000_000, 200_000_000, 10_000_000, 20_000_000
+            2_000_000,
+            200_000_000,
+            10_000_000,
+            20_000_000,
         );
 
         let auth_b = test_authority(
             LabelClass::Internal,
             &[CapabilityKind::FsRead],
-            1_000_000, 100_000_000, 5_000_000, 10_000_000
+            1_000_000,
+            100_000_000,
+            5_000_000,
+            10_000_000,
         );
 
         // auth_a should subsume auth_b
@@ -310,13 +313,19 @@ mod tests {
         let auth_a = test_authority(
             LabelClass::Internal,
             &[CapabilityKind::FsRead],
-            1_000_000, 100_000_000, 5_000_000, 10_000_000
+            1_000_000,
+            100_000_000,
+            5_000_000,
+            10_000_000,
         );
 
         let auth_b = test_authority(
             LabelClass::Secret,
             &[CapabilityKind::FsWrite],
-            2_000_000, 50_000_000, 3_000_000, 20_000_000
+            2_000_000,
+            50_000_000,
+            3_000_000,
+            20_000_000,
         );
 
         let joined = unified_join(&auth_a, &auth_b);
@@ -340,13 +349,19 @@ mod tests {
         let auth_a = test_authority(
             LabelClass::Secret,
             &[CapabilityKind::FsRead, CapabilityKind::FsWrite],
-            2_000_000, 200_000_000, 10_000_000, 30_000_000
+            2_000_000,
+            200_000_000,
+            10_000_000,
+            30_000_000,
         );
 
         let auth_b = test_authority(
             LabelClass::Confidential,
             &[CapabilityKind::FsRead, CapabilityKind::NetConnect],
-            1_000_000, 150_000_000, 7_000_000, 20_000_000
+            1_000_000,
+            150_000_000,
+            7_000_000,
+            20_000_000,
         );
 
         let met = unified_meet(&auth_a, &auth_b);
@@ -372,7 +387,7 @@ mod tests {
         let auth = create_unified_authority(
             LabelClass::Confidential,
             &profile,
-            None // Use default budget
+            None, // Use default budget
         );
 
         assert_eq!(auth.ifc_label, LabelClass::Confidential);
@@ -385,19 +400,28 @@ mod tests {
         let delegator = test_authority(
             LabelClass::Secret,
             &[CapabilityKind::FsRead, CapabilityKind::FsWrite],
-            2_000_000, 200_000_000, 10_000_000, 20_000_000
+            2_000_000,
+            200_000_000,
+            10_000_000,
+            20_000_000,
         );
 
         let safe_delegatee = test_authority(
             LabelClass::Internal,
             &[CapabilityKind::FsRead],
-            1_000_000, 100_000_000, 5_000_000, 10_000_000
+            1_000_000,
+            100_000_000,
+            5_000_000,
+            10_000_000,
         );
 
         let unsafe_delegatee = test_authority(
             LabelClass::TopSecret, // Higher IFC level - unsafe!
             &[CapabilityKind::FsRead],
-            1_000_000, 100_000_000, 5_000_000, 10_000_000
+            1_000_000,
+            100_000_000,
+            5_000_000,
+            10_000_000,
         );
 
         assert!(safe_delegation(&delegator, &safe_delegatee));
@@ -409,11 +433,12 @@ mod tests {
         let auth = minimum_authority_for_operations(
             LabelClass::Internal,
             &[CapabilityKind::FsRead, CapabilityKind::NetConnect],
-            500_000,   // 0.5 CPU seconds
+            500_000,    // 0.5 CPU seconds
             50_000_000, // 50 MB memory
             2_000_000,  // 2 seconds wall time
             5_000_000,  // 5 MB I/O
-        ).expect("should create valid authority");
+        )
+        .expect("should create valid authority");
 
         assert_eq!(auth.ifc_label, LabelClass::Internal);
         assert_eq!(auth.capability_set.len(), 2);
@@ -427,13 +452,19 @@ mod tests {
         let auth1 = test_authority(
             LabelClass::Secret,
             &[CapabilityKind::FsRead, CapabilityKind::FsWrite],
-            2_000_000, 200_000_000, 10_000_000, 20_000_000
+            2_000_000,
+            200_000_000,
+            10_000_000,
+            20_000_000,
         );
 
         let auth2 = test_authority(
             LabelClass::Internal,
             &[CapabilityKind::FsRead, CapabilityKind::NetConnect],
-            1_000_000, 150_000_000, 5_000_000, 15_000_000
+            1_000_000,
+            150_000_000,
+            5_000_000,
+            15_000_000,
         );
 
         let narrowed = narrow_authority(&[auth1, auth2]).expect("should narrow");
@@ -450,13 +481,19 @@ mod tests {
         let auth1 = test_authority(
             LabelClass::Internal,
             &[CapabilityKind::FsRead],
-            1_000_000, 100_000_000, 5_000_000, 10_000_000
+            1_000_000,
+            100_000_000,
+            5_000_000,
+            10_000_000,
         );
 
         let auth2 = test_authority(
             LabelClass::Secret,
             &[CapabilityKind::NetConnect],
-            2_000_000, 150_000_000, 7_000_000, 15_000_000
+            2_000_000,
+            150_000_000,
+            7_000_000,
+            15_000_000,
         );
 
         let widened = widen_authority(&[auth1, auth2]).expect("should widen");
@@ -474,7 +511,10 @@ mod tests {
         let auth = test_authority(
             LabelClass::Confidential,
             &[CapabilityKind::FsRead],
-            1_000_000, 100_000_000, 5_000_000, 10_000_000
+            1_000_000,
+            100_000_000,
+            5_000_000,
+            10_000_000,
         );
 
         // Should be able to extract individual components

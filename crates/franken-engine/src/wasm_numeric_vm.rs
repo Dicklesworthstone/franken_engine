@@ -26,7 +26,8 @@ mod control;
 #[path = "wasm_numeric_vm/state.rs"]
 mod state;
 pub use state::{
-    WasmHostCaller, WasmHostError, WasmHostImports, WasmNumericInstance, WasmStateError,
+    WasmHostCaller, WasmHostError, WasmHostImports, WasmNumericInstance, WasmOwnedNumericInstance,
+    WasmStateError,
 };
 
 pub const WASM_NUMERIC_VM_COMPONENT: &str = "wasm_numeric_vm";
@@ -353,6 +354,25 @@ pub struct WasmNumericVm {
     state: state::ModuleState,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmExportDescriptor {
+    pub name: String,
+    pub kind: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmImportDescriptor {
+    pub module: String,
+    pub name: String,
+    pub kind: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmFunctionSignature {
+    pub params: Vec<WasmValueType>,
+    pub results: Vec<WasmValueType>,
+}
+
 impl WasmNumericVm {
     pub fn parse(bytes: &[u8], limits: WasmNumericLimits) -> Result<Self, WasmNumericVmError> {
         if bytes.len() > limits.max_module_bytes {
@@ -422,6 +442,59 @@ impl WasmNumericVm {
 
     pub fn export_names(&self) -> impl Iterator<Item = &str> {
         self.exports.keys().map(String::as_str)
+    }
+
+    /// Deterministic export descriptors (`WebAssembly.Module.exports(module)`).
+    pub fn export_descriptors(&self) -> Vec<WasmExportDescriptor> {
+        let mut descriptors = BTreeMap::<String, &'static str>::new();
+        for name in self.exports.keys() {
+            descriptors.insert(name.clone(), "function");
+        }
+        for (name, kind, _) in self.state.non_function_exports() {
+            let kind_str = match kind {
+                1 => "table",
+                2 => "memory",
+                3 => "global",
+                _ => continue,
+            };
+            descriptors.insert(name.to_string(), kind_str);
+        }
+        descriptors
+            .into_iter()
+            .map(|(name, kind)| WasmExportDescriptor { name, kind })
+            .collect()
+    }
+
+    /// Deterministic import descriptors (`WebAssembly.Module.imports(module)`).
+    pub fn import_descriptors(&self) -> Vec<WasmImportDescriptor> {
+        self.imports
+            .iter()
+            .map(|import| WasmImportDescriptor {
+                module: import.module.clone(),
+                name: import.name.clone(),
+                kind: "function",
+            })
+            .collect()
+    }
+
+    /// Return the parameter and result value types of an exported function.
+    pub fn export_function_signature(&self, name: &str) -> Option<WasmFunctionSignature> {
+        let export = self.exports.get(name)?;
+        let sig = self.function_signature(export.function_index).ok()?;
+        Some(WasmFunctionSignature {
+            params: sig.params.clone(),
+            results: sig.results.clone(),
+        })
+    }
+
+    /// Return `(value_type, mutable)` for an exported numeric global.
+    pub fn export_global_meta(&self, name: &str) -> Option<(WasmValueType, bool)> {
+        let (_, kind, index) = self
+            .state
+            .non_function_exports()
+            .find(|(export_name, kind, _)| *export_name == name && *kind == 3)?;
+        let _ = kind;
+        self.state.global_meta(index)
     }
 
     fn invoke(

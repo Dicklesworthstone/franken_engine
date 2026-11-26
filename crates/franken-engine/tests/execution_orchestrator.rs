@@ -4205,7 +4205,9 @@ fn active_plas_runtime_witness_with_fixture(
         PlasRuntimeSecurityFixture::LowConfidence => ConfidenceInterval::from_trials(10, 5),
         _ => ConfidenceInterval::from_trials(200, 195),
     })
-    .transcript_hash(ContentHash::compute(b"synthetic-runtime-security-test-inputs"))
+    .transcript_hash(ContentHash::compute(
+        b"synthetic-runtime-security-test-inputs",
+    ))
     .meta("fixture_evidence_kind", "synthetic-test-inputs")
     .require(vm_cap.clone())
     .deny(Capability::new("env_read"), "env access forbidden")
@@ -4569,7 +4571,10 @@ fn plas_runtime_applies_full_security_policy_before_persistence_or_console_effec
     }
 
     for (fixture, expected) in [
-        (PlasRuntimeSecurityFixture::ZeroTrials, "zero ablation trials"),
+        (
+            PlasRuntimeSecurityFixture::ZeroTrials,
+            "zero ablation trials",
+        ),
         (PlasRuntimeSecurityFixture::LowConfidence, "lower bound"),
         (
             PlasRuntimeSecurityFixture::MissingDenialRecord,
@@ -4628,5 +4633,19 @@ fn plas_runtime_authentication_errors_precede_confidence_policy_errors() {
         &mut runtime,
         &package,
         "authentication or promotion check failed",
+    );
+}
+
+#[test]
+fn orchestrator_enforces_static_semantics_early_errors_before_lowering() {
+    let mut runtime = ExecutionOrchestrator::with_defaults();
+    let package = simple_package("static-semantics-early-error", "let x = 1; { var x = 2; }");
+    let err = runtime
+        .execute(&package)
+        .expect_err("LexicalVarCollision must be rejected by ExecutionOrchestrator");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("FE-STATIC-DIAG-") || msg.to_lowercase().contains("syntax"),
+        "expected static-semantics early syntax error, got: {msg}"
     );
 }

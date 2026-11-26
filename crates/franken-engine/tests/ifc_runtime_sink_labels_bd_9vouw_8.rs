@@ -627,6 +627,7 @@ fn declassified_egress_requires_valid_unexpired_signed_receipt() {
         .into_iter()
         .collect();
         config.ifc_flow_policy = Some(policy.clone());
+        config.trusted_declassification_authorizers = vec![signing_key.verification_key()];
         config.declassification_receipts = receipts;
         let mut core = InterpreterCore::new(config, "bd-9vouw-8-receipt");
         core.set_host_io(provider.clone(), None);
@@ -678,6 +679,25 @@ fn declassified_egress_requires_valid_unexpired_signed_receipt() {
     );
     assert_eq!(expired_io.network_requests(), 0);
     assert_eq!(expired_audit[0].decision, IfcRuntimeFlowDecision::Denied);
+
+    // 3b. Self-signed receipt from an unpinned attacker key -> denied (g2vrp.8).
+    let rogue_key = SigningKey::from_bytes([0xE7; 32]).unwrap();
+    let mut self_signed = valid_receipt.clone();
+    self_signed.receipt_id = "rcpt-net-egress-rogue".to_string();
+    self_signed.authorized_by = rogue_key.verification_key();
+    self_signed.signature = Signature::from_bytes(SIGNATURE_SENTINEL);
+    self_signed.sign(&rogue_key).expect("rogue self-sign");
+    let (rogue_res, rogue_io, rogue_audit) = run_with(vec![self_signed], Some(1_700_000_500_000));
+    assert!(
+        matches!(
+            rogue_res,
+            Err(InterpreterError::CapabilityDenied { ref capability })
+                if capability == "net:request:confidentiality"
+        ),
+        "self-signed receipt from unpinned authorizer must fail closed, got {rogue_res:?}"
+    );
+    assert_eq!(rogue_io.network_requests(), 0);
+    assert_eq!(rogue_audit[0].decision, IfcRuntimeFlowDecision::Denied);
 
     // 4. Valid signed, unexpired receipt -> allowed and audited as Declassified.
     let (ok_res, ok_io, ok_audit) = run_with(vec![valid_receipt], Some(1_700_000_500_000));

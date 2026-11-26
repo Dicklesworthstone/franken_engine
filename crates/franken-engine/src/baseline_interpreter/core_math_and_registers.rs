@@ -5874,6 +5874,7 @@ impl InterpreterCore {
             .saturating_add(self.child_process_handles_memory_bytes())
             .saturating_add(self.pending_timer_tasks_memory_bytes())
             .saturating_add(self.atomics_async_waiters_memory_bytes())
+            .saturating_add(self.wasm_runtime_memory_bytes())
             .saturating_add(promise_runtime_bytes)
             .saturating_add(self.promise_reaction_callables_memory_bytes())
             .saturating_add(self.promise_value_carriers_memory_bytes())
@@ -8498,6 +8499,9 @@ impl InterpreterCore {
         let mut result = match standard_name {
             _ if builtin.kind == BuiltinFunctionKind::DateConstructor => {
                 self.dispatch_builtin_hostcall("builtin:Date", args, Some(module))?
+            }
+            _ if builtin.kind == BuiltinFunctionKind::WebAssemblyConstructor => {
+                return self.construct_wasm_constructor(module, builtin, args, prototype);
             }
             Some("RegExp") => {
                 self.dispatch_builtin_hostcall("builtin:RegExp", args, Some(module))?
@@ -11672,6 +11676,7 @@ impl InterpreterCore {
                 | BuiltinFunctionKind::PromiseConstructor
                 | BuiltinFunctionKind::FunctionPrototype
                 | BuiltinFunctionKind::EmitterOnceWrapper
+                | BuiltinFunctionKind::WebAssemblyConstructor
                 // A callable proxy's properties are its proxy record's: every
                 // property operation reaches the traps (bd-9vouw.132).
                 | BuiltinFunctionKind::CallableProxy

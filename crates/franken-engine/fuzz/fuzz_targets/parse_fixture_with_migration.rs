@@ -32,7 +32,9 @@ impl<'a> Arbitrary<'a> for ArbitraryFixtureJson {
             fixture_id: bounded_string(u, MAX_STRING_LEN)?,
             seed: u.arbitrary()?,
             virtual_time_start_micros: u.arbitrary()?,
-            policy_id: Option::<String>::arbitrary(u)?.map(|_| bounded_string(u, MAX_STRING_LEN)).transpose()?,
+            policy_id: Option::<String>::arbitrary(u)?
+                .map(|_| bounded_string(u, MAX_STRING_LEN))
+                .transpose()?,
             steps: bounded_json_array(u, MAX_ARRAY_LEN, 0)?,
             expected_events: bounded_json_array(u, MAX_ARRAY_LEN, 0)?,
             determinism_check: u.arbitrary()?,
@@ -45,15 +47,24 @@ impl ArbitraryFixtureJson {
     fn to_json(&self) -> Value {
         let mut obj = serde_json::Map::new();
 
-        obj.insert("fixture_version".to_string(), Value::Number(self.fixture_version.into()));
-        obj.insert("fixture_id".to_string(), Value::String(self.fixture_id.clone()));
+        obj.insert(
+            "fixture_version".to_string(),
+            Value::Number(self.fixture_version.into()),
+        );
+        obj.insert(
+            "fixture_id".to_string(),
+            Value::String(self.fixture_id.clone()),
+        );
 
         if let Some(seed) = self.seed {
             obj.insert("seed".to_string(), Value::Number(seed.into()));
         }
 
         if let Some(virtual_time) = self.virtual_time_start_micros {
-            obj.insert("virtual_time_start_micros".to_string(), Value::Number(virtual_time.into()));
+            obj.insert(
+                "virtual_time_start_micros".to_string(),
+                Value::Number(virtual_time.into()),
+            );
         }
 
         if let Some(policy_id) = &self.policy_id {
@@ -61,8 +72,14 @@ impl ArbitraryFixtureJson {
         }
 
         obj.insert("steps".to_string(), Value::Array(self.steps.clone()));
-        obj.insert("expected_events".to_string(), Value::Array(self.expected_events.clone()));
-        obj.insert("determinism_check".to_string(), Value::Bool(self.determinism_check));
+        obj.insert(
+            "expected_events".to_string(),
+            Value::Array(self.expected_events.clone()),
+        );
+        obj.insert(
+            "determinism_check".to_string(),
+            Value::Bool(self.determinism_check),
+        );
 
         // Add extra fields to test unknown field handling
         for (key, value) in &self.extra_fields {
@@ -79,7 +96,11 @@ fn bounded_string(u: &mut Unstructured<'_>, max_len: usize) -> arbitrary::Result
     Ok(String::from_utf8_lossy(bytes).into_owned())
 }
 
-fn bounded_json_value(u: &mut Unstructured<'_>, max_len: usize, depth: usize) -> arbitrary::Result<Value> {
+fn bounded_json_value(
+    u: &mut Unstructured<'_>,
+    max_len: usize,
+    depth: usize,
+) -> arbitrary::Result<Value> {
     if depth >= MAX_JSON_DEPTH {
         return Ok(Value::Null);
     }
@@ -91,12 +112,24 @@ fn bounded_json_value(u: &mut Unstructured<'_>, max_len: usize, depth: usize) ->
         2 => Value::Number((u.arbitrary::<u64>()?).into()),
         3 => Value::Number((u.arbitrary::<i64>()?).into()),
         4 => Value::String(bounded_string(u, max_len)?),
-        5 => Value::Array(bounded_json_array(u, max_len.min(MAX_ARRAY_LEN), depth + 1)?),
-        _ => Value::Object(bounded_json_object(u, max_len.min(MAX_OBJECT_LEN), depth + 1)?.into_iter().collect()),
+        5 => Value::Array(bounded_json_array(
+            u,
+            max_len.min(MAX_ARRAY_LEN),
+            depth + 1,
+        )?),
+        _ => Value::Object(
+            bounded_json_object(u, max_len.min(MAX_OBJECT_LEN), depth + 1)?
+                .into_iter()
+                .collect(),
+        ),
     })
 }
 
-fn bounded_json_array(u: &mut Unstructured<'_>, max_len: usize, depth: usize) -> arbitrary::Result<Vec<Value>> {
+fn bounded_json_array(
+    u: &mut Unstructured<'_>,
+    max_len: usize,
+    depth: usize,
+) -> arbitrary::Result<Vec<Value>> {
     let len = u.int_in_range(0_usize..=max_len.min(u.len() / 8))?;
     let mut arr = Vec::with_capacity(len);
     for _ in 0..len {
@@ -105,7 +138,11 @@ fn bounded_json_array(u: &mut Unstructured<'_>, max_len: usize, depth: usize) ->
     Ok(arr)
 }
 
-fn bounded_json_object(u: &mut Unstructured<'_>, max_len: usize, depth: usize) -> arbitrary::Result<BTreeMap<String, Value>> {
+fn bounded_json_object(
+    u: &mut Unstructured<'_>,
+    max_len: usize,
+    depth: usize,
+) -> arbitrary::Result<BTreeMap<String, Value>> {
     let len = u.int_in_range(0_usize..=max_len.min(u.len() / 16))?;
     let mut obj = BTreeMap::new();
     for _ in 0..len {
@@ -136,13 +173,15 @@ fuzz_target!(|data: &[u8]| {
             // Test legacy version (0) path by forcing fixture_version = 0
             let mut legacy_fixture = fixture_json.clone();
             legacy_fixture.fixture_version = 0;
-            let legacy_json_bytes = serde_json::to_vec(&legacy_fixture.to_json()).unwrap_or_default();
+            let legacy_json_bytes =
+                serde_json::to_vec(&legacy_fixture.to_json()).unwrap_or_default();
             let _ = parse_fixture_with_migration(&legacy_json_bytes);
 
             // Test unsupported version path
             let mut unsupported_fixture = fixture_json.clone();
             unsupported_fixture.fixture_version = 999999;
-            let unsupported_json_bytes = serde_json::to_vec(&unsupported_fixture.to_json()).unwrap_or_default();
+            let unsupported_json_bytes =
+                serde_json::to_vec(&unsupported_fixture.to_json()).unwrap_or_default();
             let _ = parse_fixture_with_migration(&unsupported_json_bytes);
         }
 
@@ -192,8 +231,10 @@ fn test_malformed_json_patterns(data: &[u8]) {
 
     // Test large strings that could cause OOM
     if data.len() > 4 {
-        let large_string = format!(r#"{{"fixture_version":1,"large_field":"{}"}}"#,
-            String::from_utf8_lossy(&data[..data.len().min(8192)]));
+        let large_string = format!(
+            r#"{{"fixture_version":1,"large_field":"{}"}}"#,
+            String::from_utf8_lossy(&data[..data.len().min(8192)])
+        );
         let _ = parse_fixture_with_migration(large_string.as_bytes());
     }
 

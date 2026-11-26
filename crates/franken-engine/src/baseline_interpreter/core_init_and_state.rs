@@ -1082,6 +1082,7 @@ impl InterpreterCore {
             pending_timer_tasks: BTreeMap::new(),
             unref_timer_ids: BTreeSet::new(),
             atomics_async_waiters: Vec::new(),
+            wasm_runtime: wasm_global::WasmRuntimeState::default(),
             active_sandbox: Cell::new(None),
             sandbox_witness_pending: Cell::new(false),
             decision_receipts: EvidenceLog::new(),

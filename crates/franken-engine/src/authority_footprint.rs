@@ -39,12 +39,20 @@ use crate::ast::{ParseGoal, SourceSpan};
 use crate::capability::RuntimeCapability;
 use crate::effect_set::EffectKind;
 use crate::ir_contract::{Ir0Module, Ir2Module};
+use crate::jsx_tsx_parser::JsxRuntimeMode;
 use crate::lowering_pipeline::{
     Ir2FlowProofArtifact, LoweringContext, LoweringPipelineError, has_ambient_fs_require,
     lower_ir0_to_ir3,
 };
 use crate::parser::{CanonicalEs2020Parser, ParserOptions};
-use crate::ts_normalization::{CapabilityIntent, prepare_source_entry_for_public_entrypoints};
+use crate::react_compilation_pipeline::{
+    ReactCompileConfig, ReactInputLanguage, compile_react_module,
+};
+use crate::react_jsx_lowering::{BuildMode, LoweringDiagnosticSeverity, ReactLoweringConfig};
+use crate::ts_normalization::{
+    CapabilityIntent, TsNormalizationConfig, TsNormalizationError, normalize_typescript_to_es2020,
+    prepare_source_entry_for_public_entrypoints,
+};
 
 /// Schema id stamped on every emitted report and `run_manifest.json`.
 pub const AUTHORITY_FOOTPRINT_SCHEMA_VERSION: &str = "franken-engine.authority-footprint.v1";
@@ -392,6 +400,200 @@ fn capability_for_tag(tag: &str) -> Option<RuntimeCapability> {
 }
 
 // ---------------------------------------------------------------------------
+// React JSX/TSX detection + Source Map v3 span remapping
+// ---------------------------------------------------------------------------
+
+/// Infer the React JSX/TSX input language from a file path or `file://` URI
+/// (stripping any `?query` or `#fragment` suffix).
+pub fn react_language_for_source_label(source_label: &str) -> Option<ReactInputLanguage> {
+    let stripped = source_label
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(source_label);
+    let lower = stripped.to_ascii_lowercase();
+    if lower.ends_with(".tsx") {
+        Some(ReactInputLanguage::Tsx)
+    } else if lower.ends_with(".jsx") {
+        Some(ReactInputLanguage::Jsx)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SourceMapSegment {
+    generated_column: u64,
+    original: Option<(u64, u64)>,
+}
+
+/// Minimal Source Map v3 VLQ lookup table used to project lowered JSX/TSX
+/// diagnostics and capability call sites back onto the original `.jsx`/`.tsx`
+/// line/column coordinates.
+#[derive(Debug, Default)]
+struct SourceMapLookup {
+    lines: Vec<Vec<SourceMapSegment>>,
+}
+
+impl SourceMapLookup {
+    fn from_source_map_json(source_map_json: &str) -> Option<Self> {
+        let parsed: serde_json::Value = serde_json::from_str(source_map_json).ok()?;
+        let mappings = parsed.get("mappings")?.as_str()?;
+        let mut lines = Vec::new();
+        let mut orig_source: i64 = 0;
+        let mut orig_line: i64 = 0;
+        let mut orig_col: i64 = 0;
+
+        for line_str in mappings.split(';') {
+            let mut gen_col: i64 = 0;
+            let mut segments = Vec::new();
+            if !line_str.is_empty() {
+                for seg in line_str.split(',') {
+                    if seg.is_empty() {
+                        continue;
+                    }
+                    let fields = decode_vlq_segment(seg)?;
+                    let Some(&gen_col_delta) = fields.first() else {
+                        continue;
+                    };
+                    gen_col = gen_col.checked_add(gen_col_delta)?;
+                    if gen_col < 0 {
+                        continue;
+                    }
+                    let original = if fields.len() >= 4 {
+                        orig_source = orig_source.checked_add(fields[1])?;
+                        orig_line = orig_line.checked_add(fields[2])?;
+                        orig_col = orig_col.checked_add(fields[3])?;
+                        if orig_source >= 0 && orig_line >= 0 && orig_col >= 0 {
+                            Some((orig_line as u64, orig_col as u64))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    segments.push(SourceMapSegment {
+                        generated_column: gen_col as u64,
+                        original,
+                    });
+                }
+            }
+            lines.push(segments);
+        }
+        Some(Self { lines })
+    }
+
+    fn remap_point(&self, line_1: u64, column_1: u64) -> Option<(u64, u64)> {
+        let gen_line = line_1.saturating_sub(1) as usize;
+        let gen_col = column_1.saturating_sub(1);
+        let segments = self.lines.get(gen_line)?;
+        let idx = segments.partition_point(|seg| seg.generated_column <= gen_col);
+        if idx == 0 {
+            return None;
+        }
+        let seg = segments[idx - 1];
+        let (orig_line, orig_col) = seg.original?;
+        let col_delta = gen_col.saturating_sub(seg.generated_column);
+        Some((orig_line + 1, orig_col.saturating_add(col_delta) + 1))
+    }
+
+    fn remap_location(&self, location: &SourceLocation) -> SourceLocation {
+        let remapped_start = self
+            .remap_point(location.start_line, location.start_column)
+            .or_else(|| {
+                // If the start line was rewritten by TS type erasure (e.g. a
+                // `function Foo(p: Props) {` header), fall back to the first
+                // mapped line inside the span so we stay on original coordinates
+                // rather than leaking generated line numbers past EOF.
+                (location.start_line..=location.end_line).find_map(|line| self.remap_point(line, 1))
+            });
+        let Some((start_line, start_column)) = remapped_start else {
+            return location.clone();
+        };
+        let remapped_end = self
+            .remap_point(location.end_line, location.end_column)
+            .or_else(|| {
+                (location.start_line..=location.end_line)
+                    .rev()
+                    .find_map(|line| self.remap_point(line, 1))
+            });
+        let (mut end_line, mut end_column) =
+            remapped_end.unwrap_or((start_line, start_column.saturating_add(1)));
+        if end_line < start_line || (end_line == start_line && end_column <= start_column) {
+            end_line = start_line;
+            end_column = start_column.saturating_add(1);
+        }
+        SourceLocation {
+            start_line,
+            start_column,
+            end_line,
+            end_column,
+        }
+    }
+}
+
+fn decode_base64_vlq_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_vlq_segment(segment: &str) -> Option<Vec<i64>> {
+    let mut values = Vec::new();
+    let mut acc: u64 = 0;
+    let mut shift: u32 = 0;
+    let mut in_value = false;
+    for byte in segment.bytes() {
+        let digit = u64::from(decode_base64_vlq_digit(byte)?);
+        in_value = true;
+        if shift >= 60 {
+            return None;
+        }
+        acc |= (digit & 0x1f) << shift;
+        if (digit & 0x20) != 0 {
+            shift += 5;
+        } else {
+            let signed = if (acc & 1) == 1 {
+                -((acc >> 1) as i64)
+            } else {
+                (acc >> 1) as i64
+            };
+            values.push(signed);
+            acc = 0;
+            shift = 0;
+            in_value = false;
+        }
+    }
+    if in_value {
+        return None;
+    }
+    Some(values)
+}
+
+fn remap_report_locations(
+    mut report: AuthorityFootprintReport,
+    source_map: &SourceMapLookup,
+) -> AuthorityFootprintReport {
+    for finding in &mut report.findings {
+        if let Some(loc) = finding.location.as_ref() {
+            finding.location = Some(source_map.remap_location(loc));
+        }
+    }
+    for req in &mut report.required_capabilities {
+        for site in &mut req.call_sites {
+            *site = source_map.remap_location(site);
+        }
+        req.call_sites.sort();
+        req.call_sites.dedup();
+    }
+    report.finalize()
+}
+
+// ---------------------------------------------------------------------------
 // analyze_authority_footprint
 // ---------------------------------------------------------------------------
 
@@ -403,6 +605,24 @@ pub fn analyze_authority_footprint(
     source: &str,
     source_label: &str,
     parse_goal: ParseGoal,
+) -> AuthorityFootprintReport {
+    analyze_authority_footprint_with_react_language(
+        source,
+        source_label,
+        parse_goal,
+        react_language_for_source_label(source_label),
+    )
+}
+
+/// Analyze a single source file with an explicit optional React JSX/TSX
+/// language override (used by `franken-lsp` when `languageId` is
+/// `"javascriptreact"` or `"typescriptreact"` even without a `.jsx`/`.tsx`
+/// filename suffix).
+pub fn analyze_authority_footprint_with_react_language(
+    source: &str,
+    source_label: &str,
+    parse_goal: ParseGoal,
+    react_language: Option<ReactInputLanguage>,
 ) -> AuthorityFootprintReport {
     let source_sha256 = hex::encode(Sha256::digest(source.as_bytes()));
     let base = |analyzable: bool| AuthorityFootprintReport {
@@ -432,33 +652,104 @@ pub fn analyze_authority_footprint(
         report.finalize()
     };
 
-    let prepared = match prepare_source_entry_for_public_entrypoints(
-        source,
-        source_label,
-        CHECK_TRACE_ID,
-        CHECK_DECISION_ID,
-        CHECK_POLICY_ID,
-    ) {
-        Ok(prepared) => prepared,
-        Err(error) => return fail_closed(format!("source ingestion failed: {error}")),
-    };
-
-    // Typed hostcall capability intents (`hostcall<"cap">(args)`) are extracted by
-    // the same TS normalization the runtime ingestion uses, after which the generic
-    // type param is stripped so the ES2020 parser sees a plain call. The lowered IR2
-    // therefore carries no `required_capability` marker for them, so the extracted
-    // intents are threaded into the footprint below. They are only applied on the
-    // clean (fully-lowered) path, never the bounded path, so the report never
-    // asserts a footprint for a region the bounded path did not analyze.
-    let capability_intents: Vec<CapabilityIntent> = prepared
-        .normalization_output
-        .as_ref()
-        .map(|output| output.capability_intents.clone())
-        .unwrap_or_default();
+    let (prepared_source, capability_intents, typed_hostcall_capabilities, source_map_lookup) =
+        if let Some(react_lang) = react_language {
+            let mut ts_intents = Vec::new();
+            let mut ts_ordered_caps = Vec::new();
+            if react_lang == ReactInputLanguage::Tsx && !source.trim().is_empty() {
+                let mut ts_config = TsNormalizationConfig::default();
+                ts_config.compiler_options.jsx = "preserve".to_string();
+                match normalize_typescript_to_es2020(
+                    source,
+                    &ts_config,
+                    CHECK_TRACE_ID,
+                    CHECK_DECISION_ID,
+                    CHECK_POLICY_ID,
+                ) {
+                    Ok(norm) => {
+                        ts_intents = norm.capability_intents;
+                        ts_ordered_caps = norm.ordered_hostcall_capabilities;
+                    }
+                    Err(TsNormalizationError::EmptySource) => {}
+                    Err(error) => return fail_closed(format!("tsx normalization failed: {error}")),
+                }
+            }
+            let react_config = ReactCompileConfig {
+                lowering_config: ReactLoweringConfig {
+                    runtime_mode: JsxRuntimeMode::Classic,
+                    build_mode: BuildMode::Production,
+                    emit_self: false,
+                    emit_source: false,
+                    ..ReactLoweringConfig::default()
+                },
+                generate_source_maps: true,
+                ..ReactCompileConfig::default()
+            };
+            let compiled = match compile_react_module(source, react_lang, &react_config) {
+                Ok(result) => result,
+                Err(error) => return fail_closed(format!("jsx/tsx compilation failed: {error}")),
+            };
+            if let Some(error_diag) = compiled
+                .diagnostics
+                .iter()
+                .find(|diag| diag.severity == LoweringDiagnosticSeverity::Error)
+            {
+                return fail_closed(format!(
+                    "jsx/tsx lowering error [{}]: {}",
+                    error_diag.code, error_diag.message
+                ));
+            }
+            let lookup = compiled
+                .source_map
+                .as_deref()
+                .and_then(SourceMapLookup::from_source_map_json);
+            let generated = if parse_goal == ParseGoal::Script
+                && compiled.generated_code.trim() == "export {};"
+            {
+                ";\n".to_string()
+            } else {
+                compiled.generated_code
+            };
+            (generated, ts_intents, ts_ordered_caps, lookup)
+        } else {
+            let prepared = match prepare_source_entry_for_public_entrypoints(
+                source,
+                source_label,
+                CHECK_TRACE_ID,
+                CHECK_DECISION_ID,
+                CHECK_POLICY_ID,
+            ) {
+                Ok(prepared) => prepared,
+                Err(error) => return fail_closed(format!("source ingestion failed: {error}")),
+            };
+            // Typed hostcall capability intents (`hostcall<"cap">(args)`) are extracted by
+            // the same TS normalization the runtime ingestion uses, after which the generic
+            // type param is stripped so the ES2020 parser sees a plain call. The lowered IR2
+            // therefore carries no `required_capability` marker for them, so the extracted
+            // intents are threaded into the footprint below. They are only applied on the
+            // clean (fully-lowered) path, never the bounded path, so the report never
+            // asserts a footprint for a region the bounded path did not analyze.
+            let capability_intents = prepared
+                .normalization_output
+                .as_ref()
+                .map(|output| output.capability_intents.clone())
+                .unwrap_or_default();
+            let typed_hostcall_capabilities = prepared
+                .normalization_output
+                .as_ref()
+                .map(|output| output.ordered_hostcall_capabilities.clone())
+                .unwrap_or_default();
+            (
+                prepared.prepared_source,
+                capability_intents,
+                typed_hostcall_capabilities,
+                None,
+            )
+        };
 
     let parser = CanonicalEs2020Parser;
     let (parse_result, _event_ir) = parser.parse_with_event_ir(
-        prepared.prepared_source.as_str(),
+        prepared_source.as_str(),
         parse_goal,
         &ParserOptions::default(),
     );
@@ -488,16 +779,7 @@ pub fn analyze_authority_footprint(
         }
     }
 
-    let ir0 = Ir0Module::from_syntax_tree_with_source(
-        syntax_tree,
-        source_label,
-        &prepared.prepared_source,
-    );
-    let typed_hostcall_capabilities = prepared
-        .normalization_output
-        .as_ref()
-        .map(|output| output.ordered_hostcall_capabilities.clone())
-        .unwrap_or_default();
+    let ir0 = Ir0Module::from_syntax_tree_with_source(syntax_tree, source_label, &prepared_source);
     let context = LoweringContext::new(
         CHECK_TRACE_ID.to_string(),
         CHECK_DECISION_ID.to_string(),
@@ -505,7 +787,7 @@ pub fn analyze_authority_footprint(
     )
     .with_typed_hostcall_capabilities(typed_hostcall_capabilities);
 
-    match lower_ir0_to_ir3(&ir0, &context) {
+    let report = match lower_ir0_to_ir3(&ir0, &context) {
         Ok(output) => report_from_clean_lowering(
             base(true),
             &output.ir2,
@@ -519,6 +801,12 @@ pub fn analyze_authority_footprint(
             ..
         }) => report_from_ambient_violation(base(true), required_effect, accessor, span),
         Err(other) => fail_closed(format!("unsupported or unanalyzable construct: {other}")),
+    };
+
+    if let Some(lookup) = source_map_lookup.as_ref() {
+        remap_report_locations(report, lookup)
+    } else {
+        report
     }
 }
 
@@ -1151,5 +1439,53 @@ mod tests {
                 "expected ambient authority finding for {evasion}"
             );
         }
+    }
+
+    #[test]
+    fn jsx_tsx_authority_footprint_analyzes_components_remaps_spans_and_fails_closed() {
+        let clean = analyze_authority_footprint(
+            "interface Props { name: string }\nexport function Hello(props: Props) {\n  return <><span>{props.name}</span></>;\n}\n",
+            "Hello.tsx",
+            ParseGoal::Module,
+        );
+        assert!(clean.analyzable, "{clean:?}");
+        assert_eq!(clean.outcome(), CheckOutcome::Clean, "{clean:?}");
+
+        let violation = analyze_authority_footprint(
+            "interface Props { label: string }\nexport function Leak(props: Props) {\n  const env = process.env;\n  return <div>{props.label}{env}</div>;\n}\n",
+            "Leak.tsx",
+            ParseGoal::Module,
+        );
+        assert!(violation.analyzable, "{violation:?}");
+        assert_eq!(violation.outcome(), CheckOutcome::FindingsPresent);
+        assert_eq!(violation.findings.len(), 1);
+        assert_eq!(violation.findings[0].error_code, "FE-CAP-0001");
+        assert_eq!(
+            violation.findings[0].implied_capability,
+            Some(RuntimeCapability::EnvRead)
+        );
+        assert_eq!(
+            violation.findings[0]
+                .location
+                .as_ref()
+                .map(|loc| loc.start_line),
+            Some(3),
+            "process.env is on original line 3 after interface erasure: {violation:?}"
+        );
+
+        let broken = analyze_authority_footprint(
+            "export function Bad() { return <div><span></div>; }\n",
+            "Bad.jsx",
+            ParseGoal::Module,
+        );
+        assert!(!broken.analyzable, "malformed JSX must fail closed");
+        assert_eq!(broken.outcome(), CheckOutcome::Unanalyzable);
+        assert!(
+            broken
+                .fail_closed_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("jsx/tsx compilation failed")),
+            "{broken:?}"
+        );
     }
 }

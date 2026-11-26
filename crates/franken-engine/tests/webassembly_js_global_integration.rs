@@ -578,3 +578,192 @@ fn webassembly_memory_grow_preserves_secret_ifc_taint_without_laundering() {
         );
     }
 }
+
+fn push_section(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
+    out.push(id);
+    let mut len = payload.len();
+    loop {
+        let mut byte = (len & 0x7f) as u8;
+        len >>= 7;
+        if len != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if len == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(payload);
+}
+
+/// Build a Wasm module exporting:
+/// - `(table (export "tbl") 2 4 funcref)` initialized via active elem `[func 0, func 1]`
+/// - `(table (export "tbl_alias") ...)` aliasing table 0
+/// - `func 0` (internal, NOT exported directly): `(param i32) (result i32) => arg + 10`
+/// - `func 1` (`export "mul2"`): `(param i32) (result i32) => arg * 2`
+/// - `func 2` (`export "dispatch"`): `(param i32 i32) (result i32) => call_indirect(type 0, arg=p1, idx=p0)`
+fn wasm_table_indirect_dispatch_js_array() -> String {
+    let mut bytes = b"\0asm\x01\0\0\0".to_vec();
+    // Section 1 (Type):
+    //   type 0: (i32) -> (i32)
+    //   type 1: (i32, i32) -> (i32)
+    push_section(
+        &mut bytes,
+        1,
+        &[2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 1, 0x7f],
+    );
+    // Section 3 (Function): [type 0, type 0, type 1]
+    push_section(&mut bytes, 3, &[3, 0, 0, 1]);
+    // Section 4 (Table): 1 funcref table, limits flags=1 (min=2, max=4)
+    push_section(&mut bytes, 4, &[1, 0x70, 1, 2, 4]);
+    // Section 7 (Export):
+    //   "tbl" -> table 0
+    //   "tbl_alias" -> table 0
+    //   "mul2" -> func 1
+    //   "dispatch" -> func 2
+    let mut exports = vec![4];
+    exports.push(3);
+    exports.extend_from_slice(b"tbl");
+    exports.extend_from_slice(&[1, 0]);
+    exports.push(9);
+    exports.extend_from_slice(b"tbl_alias");
+    exports.extend_from_slice(&[1, 0]);
+    exports.push(4);
+    exports.extend_from_slice(b"mul2");
+    exports.extend_from_slice(&[0, 1]);
+    exports.push(8);
+    exports.extend_from_slice(b"dispatch");
+    exports.extend_from_slice(&[0, 2]);
+    push_section(&mut bytes, 7, &exports);
+    // Section 9 (Element): 1 active segment at table 0, offset 0, funcs [0, 1]
+    push_section(&mut bytes, 9, &[1, 0, 0x41, 0, 0x0b, 2, 0, 1]);
+    // Section 10 (Code):
+    //   func 0: local.get 0; i32.const 10; i32.add; end
+    let f0 = [0u8, 0x20, 0, 0x41, 10, 0x6a, 0x0b];
+    //   func 1: local.get 0; i32.const 2; i32.mul; end
+    let f1 = [0u8, 0x20, 0, 0x41, 2, 0x6c, 0x0b];
+    //   func 2: local.get 1; local.get 0; call_indirect type=0 table=0; end
+    let f2 = [0u8, 0x20, 1, 0x20, 0, 0x11, 0, 0, 0x0b];
+    let mut code = vec![3];
+    for body in [&f0[..], &f1[..], &f2[..]] {
+        code.push(body.len() as u8);
+        code.extend_from_slice(body);
+    }
+    push_section(&mut bytes, 10, &code);
+    format!(
+        "[{}]",
+        bytes
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+
+#[test]
+fn webassembly_table_standalone_and_instance_backed_dispatch_and_ifc() {
+    use frankenengine_engine::ir_contract::Ir3Instruction;
+
+    let tbl_bytes = wasm_table_indirect_dispatch_js_array();
+    let js = format!(
+        r#"
+        // 1. Standalone funcref + externref WebAssembly.Table semantics.
+        const st = new WebAssembly.Table({{ element: "anyfunc", initial: 2, maximum: 4 }});
+        const isInst = st instanceof WebAssembly.Table;
+        const tag = Object.prototype.toString.call(st);
+        const initNull = st.get(0) === null && st.get(1) === null;
+        const oldStLen = st.grow(1);
+        const newStLen = st.length;
+        let badElemType = false;
+        try {{ st.set(0, function() {{}}); }} catch (e) {{ badElemType = e instanceof TypeError; }}
+        let oobRange = false;
+        try {{ st.get(99); }} catch (e) {{ oobRange = e instanceof RangeError; }}
+        let negType = false;
+        try {{ st.get(-1); }} catch (e) {{ negType = e instanceof TypeError; }}
+        let overMaxRange = false;
+        try {{ st.grow(5); }} catch (e) {{ overMaxRange = e instanceof RangeError; }}
+        let noNewType = false;
+        try {{ WebAssembly.Table({{ element: "funcref", initial: 1 }}); }} catch (e) {{ noNewType = e instanceof TypeError; }}
+
+        const ext = new WebAssembly.Table({{ element: "externref", initial: 1, maximum: 3 }});
+        const extDefault = ext.get(0) === undefined;
+        ext.set(0, "hello");
+        ext.grow(1, "world");
+        const extPair = ext.get(0) + "-" + ext.get(1);
+
+        // 2. Instance-backed exported table with live Wasm call_indirect + non-exported funcref.
+        const mod = new WebAssembly.Module(new Uint8Array({tbl_bytes}));
+        const inst = new WebAssembly.Instance(mod);
+        const inst2 = new WebAssembly.Instance(mod);
+        const aliasSame = inst.exports.tbl === inst.exports.tbl_alias;
+        const f0 = inst.exports.tbl.get(0);
+        const f1 = inst.exports.tbl.get(1);
+        const identityMatch = f1 === inst.exports.mul2;
+        const directCallF0 = f0(5); // non-exported internal Wasm func 0: 5 + 10 = 15
+        const ind0 = inst.exports.dispatch(0, 5); // 15
+        const ind1 = inst.exports.dispatch(1, 5); // 10
+        const prevLen = inst.exports.tbl.grow(1, f0); // slot 2 initialized to f0
+        const ind2 = inst.exports.dispatch(2, 7); // 7 + 10 = 17
+        inst.exports.tbl.set(0, f1); // overwrite slot 0 with mul2
+        const ind0AfterSet = inst.exports.dispatch(0, 7); // 14
+        inst.exports.tbl.set(0, null);
+        let nullTrap = false;
+        try {{ inst.exports.dispatch(0, 7); }} catch (e) {{ nullTrap = e instanceof WebAssembly.RuntimeError; }}
+        let crossInstReject = false;
+        try {{ inst.exports.tbl.set(1, inst2.exports.mul2); }} catch (e) {{ crossInstReject = e instanceof TypeError; }}
+
+        [
+            isInst, tag, initNull, oldStLen, newStLen,
+            badElemType, oobRange, negType, overMaxRange, noNewType,
+            extDefault, extPair, aliasSame, identityMatch,
+            directCallF0, ind0, ind1, prevLen, ind2, ind0AfterSet,
+            nullTrap, crossInstReject
+        ].join(",");
+        "#
+    );
+    let result = eval_js(&js).expect("WebAssembly.Table integration checks should succeed");
+    assert_eq!(
+        result,
+        Value::str(
+            "true,[object WebAssembly.Table],true,2,3,true,true,true,true,true,true,hello-world,true,true,15,15,10,2,17,14,true,true"
+        )
+    );
+
+    // 3. IFC non-laundering through WebAssembly.Table: Secret value stored in
+    // externref table MUST stay Secret when read back.
+    let ifc_js = r#"
+        const t = new WebAssembly.Table({ element: "externref", initial: 1 });
+        t.set(0, "__wasm_table_secret__");
+        t.get(0);
+    "#;
+    let parser = CanonicalEs2020Parser;
+    let tree = parser
+        .parse_with_options(ifc_js, ParseGoal::Script, &ParserOptions::default())
+        .expect("parse");
+    let ir0 = frankenengine_engine::ir_contract::Ir0Module::from_syntax_tree(
+        tree,
+        "wasm_table_ifc_test.js",
+    );
+    let ctx = LoweringContext::new("trace-wasm-tbl-ifc", "dec-tbl-ifc", "pol-tbl-ifc");
+    let mut module = lower_ir0_to_ir3(&ir0, &ctx).expect("lower").ir3;
+    let mut patched = 0usize;
+    for instruction in &mut module.instructions {
+        if let Ir3Instruction::LoadStr { dst, pool_index } = *instruction
+            && module.constant_pool[pool_index as usize].as_str() == Some("__wasm_table_secret__")
+        {
+            *instruction = Ir3Instruction::Move { dst, src: 255 };
+            patched += 1;
+        }
+    }
+    assert_eq!(patched, 1);
+    let mut core = InterpreterCore::new(wasm_test_config(), "wasm-table-ifc");
+    core.seed_register(255, Value::Int(1337)).unwrap();
+    core.set_register_label(255, Label::Secret).unwrap();
+    let exec = core.execute(&module).expect("execution should succeed");
+    assert_eq!(exec.value, Value::Int(1337));
+    assert_eq!(
+        exec.completion_label,
+        Label::Secret,
+        "WebAssembly.Table.get must preserve Secret IFC taint"
+    );
+}

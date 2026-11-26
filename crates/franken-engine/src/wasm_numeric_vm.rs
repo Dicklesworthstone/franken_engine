@@ -451,10 +451,25 @@ impl WasmNumericVm {
                 0,
             );
         };
+        self.call_function_in_instance_with_budget(
+            export.function_index,
+            arguments,
+            state,
+            max_instructions,
+        )
+    }
+
+    fn call_function_in_instance_with_budget(
+        &self,
+        function_index: u32,
+        arguments: &[WasmBoundaryValue],
+        state: &mut state::InstanceState,
+        max_instructions: u64,
+    ) -> (Result<WasmNumericExecution, WasmNumericVmError>, u64) {
         let mut effective_limits = self.limits.clone();
         effective_limits.max_instructions = self.limits.max_instructions.min(max_instructions);
         let mut meter = ExecutionMeter::new(&effective_limits);
-        match self.invoke(export.function_index, arguments, 1, &mut meter, state) {
+        match self.invoke(function_index, arguments, 1, &mut meter, state) {
             Ok(results) => {
                 let executed = meter.instructions;
                 (
@@ -469,6 +484,22 @@ impl WasmNumericVm {
             }
             Err(error) => (Err(error), meter.instructions),
         }
+    }
+
+    pub fn export_function_index(&self, name: &str) -> Option<u32> {
+        self.exports.get(name).map(|export| export.function_index)
+    }
+
+    pub fn function_index_signature(&self, function_index: u32) -> Option<WasmFunctionSignature> {
+        let sig = self.function_signature(function_index).ok()?;
+        Some(WasmFunctionSignature {
+            params: sig.params.clone(),
+            results: sig.results.clone(),
+        })
+    }
+
+    pub fn table_export_index(&self, name: &str) -> Option<u32> {
+        self.state.table_export_index(name)
     }
 
     pub fn export_names(&self) -> impl Iterator<Item = &str> {

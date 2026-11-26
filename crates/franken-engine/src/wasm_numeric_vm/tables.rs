@@ -235,9 +235,13 @@ impl TablePlan {
             }
         }
         let mut tables = Vec::new();
+        let mut maxima = Vec::new();
         tables
             .try_reserve_exact(self.types.len())
             .map_err(|_| allocation::<Vec<Option<u32>>>(self.types.len()))?;
+        maxima
+            .try_reserve_exact(self.types.len())
+            .map_err(|_| allocation::<u32>(self.types.len()))?;
         for ty in &self.types {
             debug_assert!(ty.minimum <= ty.maximum);
             let mut entries = Vec::new();
@@ -246,6 +250,7 @@ impl TablePlan {
                 .map_err(|_| allocation::<Option<u32>>(ty.minimum as usize))?;
             entries.resize(ty.minimum as usize, None);
             tables.push(entries);
+            maxima.push(ty.maximum);
         }
         // Source order matters: later segments replace overlapping entries,
         // including explicit nulls. No guest code runs during initialization.
@@ -267,7 +272,11 @@ impl TablePlan {
                 None
             });
         }
-        Ok(InstanceTables { tables, elements })
+        Ok(InstanceTables {
+            tables,
+            maxima,
+            elements,
+        })
     }
 }
 
@@ -280,6 +289,7 @@ fn allocation<T>(count: usize) -> WasmStateError {
 #[derive(Debug)]
 pub(super) struct InstanceTables {
     tables: Vec<Vec<Option<u32>>>,
+    maxima: Vec<u32>,
     elements: Vec<Option<ElementEntries>>,
 }
 
@@ -288,11 +298,99 @@ impl InstanceTables {
         self.tables.get(table as usize).map(Vec::as_slice)
     }
 
+    pub(super) fn total_slots(&self) -> usize {
+        self.tables.iter().map(Vec::len).sum()
+    }
+
     pub(super) fn size(&self, table_index: u32) -> Result<u32, WasmNumericVmError> {
         self.tables
             .get(table_index as usize)
             .map(|table| table.len() as u32)
             .ok_or_else(|| WasmStateError::UnknownTable { table_index }.into())
+    }
+
+    pub(super) fn maximum(&self, table_index: u32) -> Result<u32, WasmNumericVmError> {
+        self.maxima
+            .get(table_index as usize)
+            .copied()
+            .ok_or_else(|| WasmStateError::UnknownTable { table_index }.into())
+    }
+
+    pub(super) fn get(
+        &self,
+        table_index: u32,
+        element_index: u32,
+    ) -> Result<Option<u32>, WasmNumericVmError> {
+        let table = self
+            .tables
+            .get(table_index as usize)
+            .ok_or(WasmStateError::UnknownTable { table_index })?;
+        table.get(element_index as usize).copied().ok_or_else(|| {
+            WasmStateError::TableElementOutOfBounds {
+                table_index,
+                element_index,
+                table_size: table.len() as u32,
+            }
+            .into()
+        })
+    }
+
+    pub(super) fn set(
+        &mut self,
+        table_index: u32,
+        element_index: u32,
+        value: Option<u32>,
+    ) -> Result<(), WasmNumericVmError> {
+        let table = self
+            .tables
+            .get_mut(table_index as usize)
+            .ok_or(WasmStateError::UnknownTable { table_index })?;
+        let table_size = table.len() as u32;
+        let slot = table.get_mut(element_index as usize).ok_or(
+            WasmStateError::TableElementOutOfBounds {
+                table_index,
+                element_index,
+                table_size,
+            },
+        )?;
+        *slot = value;
+        Ok(())
+    }
+
+    pub(super) fn grow(
+        &mut self,
+        table_index: u32,
+        delta: u32,
+        init: Option<u32>,
+        max_state_entries: usize,
+    ) -> Result<u32, WasmNumericVmError> {
+        let maximum = self.maximum(table_index)?;
+        let table = self
+            .tables
+            .get_mut(table_index as usize)
+            .ok_or(WasmStateError::UnknownTable { table_index })?;
+        let old_len = table.len() as u32;
+        let new_len = old_len
+            .checked_add(delta)
+            .ok_or_else(|| WasmStateError::LimitExceeded {
+                resource: format!("table {table_index} elements"),
+                actual: u64::from(old_len) + u64::from(delta),
+                max: u64::from(maximum),
+            })?;
+        let effective_max = u64::from(maximum).min(max_state_entries as u64);
+        if u64::from(new_len) > effective_max {
+            return Err(WasmStateError::LimitExceeded {
+                resource: format!("table {table_index} elements"),
+                actual: u64::from(new_len),
+                max: effective_max,
+            }
+            .into());
+        }
+        table
+            .try_reserve_exact(delta as usize)
+            .map_err(|_| allocation::<Option<u32>>(delta as usize))?;
+        table.resize(new_len as usize, init);
+        Ok(old_len)
     }
 
     fn range(

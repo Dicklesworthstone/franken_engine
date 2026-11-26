@@ -385,6 +385,13 @@ impl ModuleState {
         self.exports.get(name).map(|(kind, _)| *kind)
     }
 
+    pub(super) fn table_export_index(&self, name: &str) -> Option<u32> {
+        match self.exports.get(name) {
+            Some(&(1, index)) => Some(index),
+            _ => None,
+        }
+    }
+
     pub(super) fn non_function_exports(&self) -> impl Iterator<Item = (&str, u8, u32)> {
         self.exports
             .iter()
@@ -840,6 +847,82 @@ impl WasmOwnedNumericInstance {
         )
     }
 
+    /// Call a module function directly by `function_index` (supporting table
+    /// funcref invocations for non-directly-exported functions as well as
+    /// canonical export dispatch), bounded by `max_instructions`.
+    pub fn call_function_with_budget(
+        &mut self,
+        function_index: u32,
+        arguments: &[WasmBoundaryValue],
+        max_instructions: u64,
+    ) -> (Result<WasmNumericExecution, WasmNumericVmError>, u64) {
+        self.vm.call_function_in_instance_with_budget(
+            function_index,
+            arguments,
+            &mut self.state,
+            max_instructions,
+        )
+    }
+
+    pub fn table_export_len(&self, name: &str) -> Option<u32> {
+        let index = self.vm.state.table_export_index(name)?;
+        self.state.tables.size(index).ok()
+    }
+
+    pub fn table_export_max(&self, name: &str) -> Option<u32> {
+        let index = self.vm.state.table_export_index(name)?;
+        self.state.tables.maximum(index).ok()
+    }
+
+    pub fn table_export_get(
+        &self,
+        name: &str,
+        element_index: u32,
+    ) -> Result<Option<u32>, WasmNumericVmError> {
+        let index = self.vm.state.table_export_index(name).ok_or_else(|| {
+            WasmNumericVmError::UnknownExport {
+                name: name.to_string(),
+            }
+        })?;
+        self.state.tables.get(index, element_index)
+    }
+
+    pub fn table_export_set(
+        &mut self,
+        name: &str,
+        element_index: u32,
+        function_index: Option<u32>,
+    ) -> Result<(), WasmNumericVmError> {
+        let index = self.vm.state.table_export_index(name).ok_or_else(|| {
+            WasmNumericVmError::UnknownExport {
+                name: name.to_string(),
+            }
+        })?;
+        if let Some(fn_idx) = function_index {
+            self.vm.function_signature(fn_idx)?;
+        }
+        self.state.tables.set(index, element_index, function_index)
+    }
+
+    pub fn grow_table_export(
+        &mut self,
+        name: &str,
+        delta: u32,
+        init: Option<u32>,
+    ) -> Result<u32, WasmNumericVmError> {
+        let index = self.vm.state.table_export_index(name).ok_or_else(|| {
+            WasmNumericVmError::UnknownExport {
+                name: name.to_string(),
+            }
+        })?;
+        if let Some(fn_idx) = init {
+            self.vm.function_signature(fn_idx)?;
+        }
+        self.state
+            .tables
+            .grow(index, delta, init, self.vm.limits.max_state_entries)
+    }
+
     pub fn memory_export(&self, name: &str) -> Option<&[u8]> {
         if self.vm.state.export_kind(name) != Some(2) {
             return None;
@@ -954,9 +1037,11 @@ impl WasmOwnedNumericInstance {
             .as_ref()
             .map_or(0u64, |memory| memory.bytes.len() as u64);
         let globals_bytes = (self.state.globals.len() as u64).saturating_mul(32);
+        let tables_bytes = (self.state.tables.total_slots() as u64).saturating_mul(8);
         let data_bytes = (self.state.data.len() as u64).saturating_mul(24);
         memory_bytes
             .saturating_add(globals_bytes)
+            .saturating_add(tables_bytes)
             .saturating_add(data_bytes)
             .saturating_add(128)
     }

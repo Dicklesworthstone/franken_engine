@@ -140,6 +140,179 @@ fn lsp_publishes_authority_diagnostics_hover_and_code_lens() {
     shutdown(&mut child, &mut stdin, &messages);
 }
 
+#[test]
+fn lsp_analyzes_jsx_tsx_components_and_reports_jsx_compile_errors() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_franken-lsp"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("franken-lsp should spawn");
+    let mut stdin = child.stdin.take().expect("stdin pipe");
+    let stdout = child.stdout.take().expect("stdout pipe");
+    let messages = spawn_reader(stdout);
+
+    write_lsp_message(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "capabilities": {}
+            }
+        }),
+    );
+    let _initialize = recv_matching(&messages, |message| message["id"] == 1);
+
+    // 1. Clean TSX component with fragment <>...</> and TypeScript prop annotation.
+    let clean_uri = "file:///tmp/CleanCard.tsx";
+    write_lsp_message(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": clean_uri,
+                    "languageId": "typescriptreact",
+                    "version": 1,
+                    "text": "interface Props { title: string }\nexport function Card(props: Props) {\n  return <><h1>{props.title}</h1></>;\n}\n"
+                }
+            }
+        }),
+    );
+    let clean_publish = recv_matching(&messages, |message| {
+        message["method"] == "textDocument/publishDiagnostics"
+            && message["params"]["uri"] == clean_uri
+    });
+    assert_eq!(
+        clean_publish["params"]["diagnostics"]
+            .as_array()
+            .expect("diagnostics array")
+            .len(),
+        0,
+        "clean TSX component with fragment must emit zero diagnostics: {clean_publish}"
+    );
+
+    // 2. TSX module with interface erasure + JSX expression expansion before an
+    // ambient-authority violation: verifies V3 source-map remapping back to the
+    // exact original line (line 5 -> 0-based line 4), not the shifted generated line.
+    let violation_uri = "file:///tmp/EnvBanner.tsx";
+    write_lsp_message(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": violation_uri,
+                    "languageId": "typescriptreact",
+                    "version": 1,
+                    "text": "interface BannerProps { label: string }\nexport function Banner(props: BannerProps) {\n  return <section>{props.label}</section>;\n}\nconst secret = process.env;\n"
+                }
+            }
+        }),
+    );
+    let violation_publish = recv_matching(&messages, |message| {
+        message["method"] == "textDocument/publishDiagnostics"
+            && message["params"]["uri"] == violation_uri
+    });
+    let violation_diags = violation_publish["params"]["diagnostics"]
+        .as_array()
+        .expect("diagnostics array");
+    assert_eq!(violation_diags.len(), 1, "{violation_publish}");
+    assert_eq!(violation_diags[0]["code"], "FE-CAP-0001");
+    assert_eq!(violation_diags[0]["data"]["implied_capability"], "EnvRead");
+    assert_eq!(
+        violation_diags[0]["range"]["start"]["line"], 4,
+        "source-map remapping should point to original line 5 (0-based line 4) after interface erasure and JSX lowering: {violation_publish}"
+    );
+
+    // Hover over the remapped violation line.
+    write_lsp_message(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/hover",
+            "params": {
+                "textDocument": { "uri": violation_uri },
+                "position": {
+                    "line": violation_diags[0]["range"]["start"]["line"],
+                    "character": violation_diags[0]["range"]["start"]["character"]
+                }
+            }
+        }),
+    );
+    let hover = recv_matching(&messages, |message| message["id"] == 2);
+    let hover_text = hover["result"]["contents"]["value"]
+        .as_str()
+        .expect("markdown hover text");
+    assert!(hover_text.contains("FE-CAP-0001"), "{hover_text}");
+    assert!(hover_text.contains("EnvRead"), "{hover_text}");
+
+    // 3. didChange introducing a malformed JSX tag surfaces a fail-closed diagnostic.
+    write_lsp_message(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": {
+                    "uri": violation_uri,
+                    "version": 2
+                },
+                "contentChanges": [{
+                    "text": "export function Broken() {\n  return <div><span></div>;\n}\n"
+                }]
+            }
+        }),
+    );
+    let broken_publish = recv_matching(&messages, |message| {
+        message["method"] == "textDocument/publishDiagnostics"
+            && message["params"]["uri"] == violation_uri
+            && message["params"]["version"] == 2
+    });
+    let broken_diags = broken_publish["params"]["diagnostics"]
+        .as_array()
+        .expect("diagnostics array");
+    assert_eq!(broken_diags.len(), 1, "{broken_publish}");
+    assert_eq!(broken_diags[0]["code"], "FE-CAP-UNANALYZABLE");
+    let broken_msg = broken_diags[0]["message"].as_str().expect("message");
+    assert!(
+        broken_msg.contains("jsx/tsx compilation failed"),
+        "expected JSX compile diagnostic, got: {broken_msg}"
+    );
+
+    // 4. didClose clears published diagnostics.
+    write_lsp_message(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didClose",
+            "params": {
+                "textDocument": { "uri": violation_uri }
+            }
+        }),
+    );
+    let close_publish = recv_matching(&messages, |message| {
+        message["method"] == "textDocument/publishDiagnostics"
+            && message["params"]["uri"] == violation_uri
+            && message["params"]["diagnostics"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+    });
+    assert!(
+        close_publish["params"]["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .is_empty()
+    );
+
+    shutdown(&mut child, &mut stdin, &messages);
+}
+
 fn spawn_reader<R: Read + Send + 'static>(stdout: R) -> Receiver<Value> {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {

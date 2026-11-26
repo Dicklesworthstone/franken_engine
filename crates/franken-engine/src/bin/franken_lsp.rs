@@ -6,8 +6,9 @@ use std::io::{self, BufRead, Write};
 use frankenengine_engine::ast::ParseGoal;
 use frankenengine_engine::authority_footprint::{
     AnalysisCompleteness, AuthorityFootprintReport, CheckFinding, SourceLocation,
-    analyze_authority_footprint,
+    analyze_authority_footprint_with_react_language, react_language_for_source_label,
 };
+use frankenengine_engine::react_compilation_pipeline::ReactInputLanguage;
 use serde_json::{Value, json};
 
 fn main() {
@@ -39,6 +40,7 @@ fn run() -> Result<(), String> {
 
 struct DocumentState {
     version: Option<i64>,
+    language_id: Option<String>,
     parse_goal: ParseGoal,
     report: AuthorityFootprintReport,
 }
@@ -122,14 +124,17 @@ impl LspServer {
             .pointer("/params/textDocument/languageId")
             .and_then(Value::as_str);
         let parse_goal = parse_goal_for_document(uri, language_id, text, self.default_parse_goal);
+        let react_language = react_language_for_document(uri, language_id);
         let version = message
             .pointer("/params/textDocument/version")
             .and_then(Value::as_i64);
-        let report = analyze_authority_footprint(text, uri, parse_goal);
+        let report =
+            analyze_authority_footprint_with_react_language(text, uri, parse_goal, react_language);
         self.documents.insert(
             uri.to_string(),
             DocumentState {
                 version,
+                language_id: language_id.map(str::to_string),
                 parse_goal,
                 report,
             },
@@ -154,16 +159,25 @@ impl LspServer {
         let version = message
             .pointer("/params/textDocument/version")
             .and_then(Value::as_i64);
+        let language_id = self
+            .documents
+            .get(uri)
+            .and_then(|document| document.language_id.clone());
         let parse_goal = self
             .documents
             .get(uri)
             .map(|document| document.parse_goal)
-            .unwrap_or_else(|| parse_goal_for_document(uri, None, text, self.default_parse_goal));
-        let report = analyze_authority_footprint(text, uri, parse_goal);
+            .unwrap_or_else(|| {
+                parse_goal_for_document(uri, language_id.as_deref(), text, self.default_parse_goal)
+            });
+        let react_language = react_language_for_document(uri, language_id.as_deref());
+        let report =
+            analyze_authority_footprint_with_react_language(text, uri, parse_goal, react_language);
         self.documents.insert(
             uri.to_string(),
             DocumentState {
                 version,
+                language_id,
                 parse_goal,
                 report,
             },
@@ -281,13 +295,21 @@ fn parse_goal_from_options(value: Option<&str>, fallback: ParseGoal) -> ParseGoa
     }
 }
 
+fn react_language_for_document(uri: &str, language_id: Option<&str>) -> Option<ReactInputLanguage> {
+    match language_id {
+        Some("javascriptreact") => Some(ReactInputLanguage::Jsx),
+        Some("typescriptreact") => Some(ReactInputLanguage::Tsx),
+        _ => react_language_for_source_label(uri),
+    }
+}
+
 fn parse_goal_for_document(
     uri: &str,
     language_id: Option<&str>,
     text: &str,
     fallback: ParseGoal,
 ) -> ParseGoal {
-    if uri.ends_with(".mjs") || matches!(language_id, Some("javascriptreact" | "typescriptreact")) {
+    if uri.ends_with(".mjs") || react_language_for_document(uri, language_id).is_some() {
         return ParseGoal::Module;
     }
     let trimmed = text.trim_start();

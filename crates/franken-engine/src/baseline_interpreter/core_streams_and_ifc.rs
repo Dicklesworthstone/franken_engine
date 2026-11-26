@@ -10656,7 +10656,7 @@ impl InterpreterCore {
         }
         self.mark_builtin_members_non_enumerable(math)?;
         // ES2020 20.2.1 value properties.
-        for (name, value) in [
+        const MATH_VALUE_CONSTANTS: [(&str, f64); 8] = [
             ("E", std::f64::consts::E),
             ("LN10", std::f64::consts::LN_10),
             ("LN2", std::f64::consts::LN_2),
@@ -10665,15 +10665,77 @@ impl InterpreterCore {
             ("PI", std::f64::consts::PI),
             ("SQRT1_2", std::f64::consts::FRAC_1_SQRT_2),
             ("SQRT2", std::f64::consts::SQRT_2),
-        ] {
+        ];
+        for (name, value) in MATH_VALUE_CONSTANTS {
             self.set_object_property(math, name.to_string(), Value::Float(Float64::new(value)))?;
-            self.set_own_property_attributes(
-                math,
-                &RuntimePropertyKey::String(JsString::from(name)),
-                READ_ONLY_VALUE_ATTRIBUTES,
-            )?;
         }
+        let constant_keys: Vec<RuntimePropertyKey> = MATH_VALUE_CONSTANTS
+            .iter()
+            .map(|(name, _)| RuntimePropertyKey::String(JsString::from(*name)))
+            .collect();
+        self.set_own_property_attributes_batch(math, &constant_keys, READ_ONLY_VALUE_ATTRIBUTES)?;
         Ok(Value::Object(math))
+    }
+
+    /// Batch-record the attributes of multiple own properties on `object_id`
+    /// with a single memory-budget delta and single heap mutation pass,
+    /// eliminating ~200 individual heap mutations during cold-start global
+    /// initialization (`bd-perf-v8-qjs-gap-closure-e3bf8.7`).
+    pub(super) fn set_own_property_attributes_batch(
+        &mut self,
+        object_id: ObjectId,
+        keys: &[RuntimePropertyKey],
+        attributes: PropertyAttributes,
+    ) -> Result<(), InterpreterError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let heap_index = object_id.0 as usize;
+        let is_default = attributes == PropertyAttributes::DEFAULT;
+        let (previous_bytes, next_bytes) = {
+            let object = self
+                .heap
+                .get(heap_index)
+                .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?;
+            let mut seen = BTreeSet::new();
+            let mut prev_total = 0u64;
+            let mut next_total = 0u64;
+            for key in keys {
+                if !seen.insert(key) {
+                    continue;
+                }
+                let entry_bytes = Self::estimate_property_attributes_entry_bytes(key);
+                if object.property_attributes.contains_key(key) {
+                    prev_total = prev_total.saturating_add(entry_bytes);
+                }
+                if !is_default {
+                    next_total = next_total.saturating_add(entry_bytes);
+                }
+            }
+            (prev_total, next_total)
+        };
+        if previous_bytes == 0 && next_bytes == 0 {
+            return Ok(());
+        }
+        self.apply_memory_component_delta(previous_bytes, next_bytes)?;
+        self.mutate_heap(|heap| {
+            let attributes_map = &mut heap[heap_index].property_attributes;
+            for key in keys {
+                if is_default {
+                    attributes_map.remove(key);
+                } else {
+                    attributes_map.insert(key.clone(), attributes);
+                }
+            }
+        });
+        if !attributes.writable && !self.mapped_argument_bindings.is_empty() {
+            for key in keys {
+                if let Some(key_str) = key.as_str() {
+                    self.disconnect_mapped_argument(object_id, key_str);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The function-valued members of a builtin namespace or constructor
@@ -10685,22 +10747,15 @@ impl InterpreterCore {
         &mut self,
         object_id: ObjectId,
     ) -> Result<(), InterpreterError> {
-        let keys: Vec<JsString> = self
+        let keys: Vec<RuntimePropertyKey> = self
             .heap
             .get(object_id.0 as usize)
             .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?
             .properties
             .keys()
-            .map(|key| JsString::from(key.as_str()))
+            .map(|key| RuntimePropertyKey::String(JsString::from(key.as_str())))
             .collect();
-        for key in keys {
-            self.set_own_property_attributes(
-                object_id,
-                &RuntimePropertyKey::String(key),
-                NON_ENUMERABLE_DATA_ATTRIBUTES,
-            )?;
-        }
-        Ok(())
+        self.set_own_property_attributes_batch(object_id, &keys, NON_ENUMERABLE_DATA_ATTRIBUTES)
     }
 
     /// Gives a materialized constructor's property object the standard own
@@ -10711,14 +10766,11 @@ impl InterpreterCore {
         &mut self,
         properties: ObjectId,
     ) -> Result<(), InterpreterError> {
-        for key in ["length", "name"] {
-            self.set_own_property_attributes(
-                properties,
-                &RuntimePropertyKey::String(JsString::from(key)),
-                FUNCTION_NAME_LENGTH_ATTRIBUTES,
-            )?;
-        }
-        Ok(())
+        let keys = [
+            RuntimePropertyKey::String(JsString::from("length")),
+            RuntimePropertyKey::String(JsString::from("name")),
+        ];
+        self.set_own_property_attributes_batch(properties, &keys, FUNCTION_NAME_LENGTH_ATTRIBUTES)
     }
 
     pub(super) fn alloc_date_global(&mut self) -> Result<Value, InterpreterError> {
@@ -11063,6 +11115,13 @@ impl InterpreterCore {
                 prototypes.remove(CONSOLE_MODULE_KEY);
             });
         }
+        if self
+            .wasm_runtime
+            .global_object
+            .is_some_and(|wasm| wasm.0 as usize >= heap_checkpoint)
+        {
+            self.wasm_runtime.clear();
+        }
         self.estimated_memory_bytes = memory_checkpoint;
     }
 
@@ -11143,9 +11202,6 @@ impl InterpreterCore {
         let performance =
             self.realm_namespace_global("performance", Self::alloc_performance_global)?;
 
-        self.inject_runtime_global_binding("process", process)?;
-        self.inject_runtime_global_binding("console", console)?;
-        self.inject_runtime_global_binding("performance", performance)?;
         if let Some(promise) = promise {
             self.put_realm_runtime_name("Promise", promise)?;
         }
@@ -11155,20 +11211,24 @@ impl InterpreterCore {
         if let Some(date) = date {
             self.put_realm_runtime_name("Date", date)?;
         }
-        for (name, value) in Self::stateless_global_values() {
-            self.inject_runtime_global_binding(name, value)?;
-        }
         let json = self
             .realm_namespace_global("JSON", |this| this.alloc_json_global().map(Value::Object))?;
-        self.inject_runtime_global_binding("JSON", json)?;
         let reflect = self.realm_namespace_global("Reflect", |this| {
             this.alloc_reflect_global().map(Value::Object)
         })?;
-        self.inject_runtime_global_binding("Reflect", reflect)?;
         let atomics = self.realm_namespace_global("Atomics", |this| {
             this.alloc_atomics_global().map(Value::Object)
         })?;
-        self.inject_runtime_global_binding("Atomics", atomics)?;
+        let stateless = Self::stateless_global_values();
+        let mut batched_globals = Vec::with_capacity(stateless.len() + 6);
+        batched_globals.push(("process", process));
+        batched_globals.push(("console", console));
+        batched_globals.push(("performance", performance));
+        batched_globals.extend(stateless);
+        batched_globals.push(("JSON", json));
+        batched_globals.push(("Reflect", reflect));
+        batched_globals.push(("Atomics", atomics));
+        self.inject_runtime_global_bindings_batch(batched_globals)?;
         self.seed_global_object()
     }
 
@@ -11268,13 +11328,15 @@ impl InterpreterCore {
             })
             .collect();
         let reflect = self.alloc_object_with_properties(&reflect_members)?;
-        for member in REFLECT_MEMBERS {
-            self.set_own_property_attributes(
-                reflect,
-                &RuntimePropertyKey::String(JsString::from(member)),
-                NON_ENUMERABLE_DATA_ATTRIBUTES,
-            )?;
-        }
+        let reflect_keys: Vec<RuntimePropertyKey> = REFLECT_MEMBERS
+            .iter()
+            .map(|member| RuntimePropertyKey::String(JsString::from(*member)))
+            .collect();
+        self.set_own_property_attributes_batch(
+            reflect,
+            &reflect_keys,
+            NON_ENUMERABLE_DATA_ATTRIBUTES,
+        )?;
         Ok(reflect)
     }
 
@@ -11333,9 +11395,10 @@ impl InterpreterCore {
         }
         // A module's fresh scope chain binds the realm's existing object.
         if let Some(global) = self.realm_global_object {
-            for name in ["globalThis", "global"] {
-                self.inject_runtime_global_binding(name, Value::Object(global))?;
-            }
+            self.inject_runtime_global_bindings_batch(vec![
+                ("globalThis", Value::Object(global)),
+                ("global", Value::Object(global)),
+            ])?;
             return Ok(());
         }
         let mut members = Vec::new();
@@ -11361,30 +11424,84 @@ impl InterpreterCore {
         let wasm = self.alloc_webassembly_shell()?;
         members.push(("WebAssembly", Value::Object(wasm)));
         let global = self.alloc_object_with_properties(&members)?;
-        for (name, _) in &members {
-            self.set_own_property_attributes(
-                global,
-                &RuntimePropertyKey::String(JsString::from(*name)),
-                NON_ENUMERABLE_DATA_ATTRIBUTES,
-            )?;
-        }
         for name in ["globalThis", "global"] {
             self.set_object_property(global, name.to_string(), Value::Object(global))?;
-            self.set_own_property_attributes(
-                global,
-                &RuntimePropertyKey::String(JsString::from(name)),
-                NON_ENUMERABLE_DATA_ATTRIBUTES,
-            )?;
-            // A global-frame binding like `console` and `performance`, so a
-            // program's own top-level `global`/`globalThis` binding resolves
-            // the way theirs do (PREDECLARED_RUNTIME_GLOBALS in lowering).
-            self.inject_runtime_global_binding(name, Value::Object(global))?;
         }
+        let mut non_enum_keys: Vec<RuntimePropertyKey> = Vec::with_capacity(members.len() + 2);
+        for (name, _) in &members {
+            non_enum_keys.push(RuntimePropertyKey::String(JsString::from(*name)));
+        }
+        non_enum_keys.push(RuntimePropertyKey::String(JsString::from("globalThis")));
+        non_enum_keys.push(RuntimePropertyKey::String(JsString::from("global")));
+        self.set_own_property_attributes_batch(
+            global,
+            &non_enum_keys,
+            NON_ENUMERABLE_DATA_ATTRIBUTES,
+        )?;
+        // A global-frame binding like `console` and `performance`, so a
+        // program's own top-level `global`/`globalThis` binding resolves
+        // the way theirs do (PREDECLARED_RUNTIME_GLOBALS in lowering).
+        self.inject_runtime_global_bindings_batch(vec![
+            ("globalThis", Value::Object(global)),
+            ("global", Value::Object(global)),
+        ])?;
         self.seed_read_only_global_values(global)?;
         self.realm_global_object = Some(global);
         Ok(())
     }
 
+    /// Batch-install runtime global bindings in the current scope frame with a
+    /// single before/after `scope_chain_memory_bytes()` pass instead of
+    /// O(N^2) per-binding rescans (`bd-perf-v8-qjs-gap-closure-e3bf8.7`).
+    pub(super) fn inject_runtime_global_bindings_batch(
+        &mut self,
+        bindings: Vec<(&str, Value)>,
+    ) -> Result<(), InterpreterError> {
+        if bindings.is_empty() {
+            return Ok(());
+        }
+        let previous_scope_bytes = self.scope_chain_memory_bytes();
+        let mut replaced = Vec::with_capacity(bindings.len());
+        {
+            let frame = self.scope_chain.current_mut()?;
+            for (name, value) in bindings {
+                let binding_name = name.to_string();
+                let old_binding = frame.declare(binding_name.clone(), BindingKind::Var);
+                let old_state = old_binding
+                    .as_ref()
+                    .map(ScopeBinding::snapshot_state)
+                    .transpose()?;
+                if let Some(binding) = frame.get_mut(name) {
+                    {
+                        let mut state = binding.state_mut()?;
+                        state.value = value;
+                        state.initialized = true;
+                    }
+                    self.closures.refresh_cell(&binding.state);
+                }
+                replaced.push((binding_name, old_binding, old_state));
+            }
+        }
+        if let Err(err) = self.apply_scope_chain_memory_delta(previous_scope_bytes) {
+            if let Ok(frame) = self.scope_chain.current_mut() {
+                for (name, old_binding, old_state) in replaced.into_iter().rev() {
+                    if let Some(old_binding) = old_binding {
+                        if let Some(old_state) = old_state {
+                            old_binding.restore_state(old_state)?;
+                            self.closures.refresh_cell(&old_binding.state);
+                        }
+                        frame.insert_binding(name, old_binding);
+                    } else {
+                        frame.remove_binding(&name);
+                    }
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(super) fn inject_runtime_global_binding(
         &mut self,
         name: &str,

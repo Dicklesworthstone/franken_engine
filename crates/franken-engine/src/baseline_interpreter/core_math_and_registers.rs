@@ -1354,17 +1354,33 @@ impl InterpreterCore {
         }
     }
 
-    /// bd-8enww.4.5 (YTBG-D5): string coercion for a heap object id. Error
-    /// instances stringify via Error.prototype.toString semantics (their
-    /// `name`/`message` properties); every other object keeps the ordinary
-    /// `[object Object]` tag. Shared by all object→string coercion sites
-    /// (`value_to_string`, `+` concatenation, template literals) so error
-    /// stringification is uniform and deterministic.
-    pub(super) fn object_to_coerced_string(&self, id: ObjectId) -> String {
+    /// Convert a Value to an exact UTF-16 [`JsString`], preserving lone
+    /// surrogates across primitive strings, arrays, string wrappers, and
+    /// `Error` properties without routing through lossy UTF-8 (`bd-9vouw.510`).
+    pub(super) fn value_to_js_string(&self, value: &Value) -> JsString {
+        match value {
+            Value::Str(s) => s.clone(),
+            Value::Object(id) => {
+                if self.heap.get(id.0 as usize).is_some() {
+                    self.object_to_coerced_js_string(*id)
+                } else {
+                    JsString::from(format!("[object#{}]", id.0))
+                }
+            }
+            other => JsString::from(self.value_to_string(other)),
+        }
+    }
+
+    /// bd-8enww.4.5 (YTBG-D5) + bd-9vouw.510: exact UTF-16 string coercion for
+    /// a heap object id. Error instances stringify via Error.prototype.toString
+    /// semantics (preserving exact UTF-16 in `name`/`message`); arrays join
+    /// elements without dropping lone surrogates; every other object keeps the
+    /// ordinary `[object Object]` / `@@toStringTag` form.
+    pub(super) fn object_to_coerced_js_string(&self, id: ObjectId) -> JsString {
         // A wrapper converts through its prototype's toString/valueOf, which
         // answer the wrapped primitive (bd-9vouw.73).
         if let Some(value) = self.primitive_wrapper_value(id) {
-            return self.value_to_string(value);
+            return self.value_to_js_string(value);
         }
         // Node Buffers implement a UTF-8 `toString` primitive hint. The net
         // stream corpus exercises that through ordinary `text += chunk`
@@ -1376,11 +1392,11 @@ impl InterpreterCore {
             .filter(|view| view.is_buffer)
             && let Ok(bytes) = self.typed_array_view_bytes(view)
         {
-            return String::from_utf8_lossy(bytes).into_owned();
+            return JsString::from(String::from_utf8_lossy(bytes).into_owned());
         }
         // Array exotic objects coerce through Array.prototype.toString — the
         // spec join of the elements — not the `[object Array]` object tag
-        // (bd-sxh8o.3). Console output, template literals, and `+`
+        // (bd-sxh8o.3, bd-9vouw.510). Console output, template literals, and `+`
         // concatenation all route through here.
         if self
             .heap
@@ -1388,7 +1404,7 @@ impl InterpreterCore {
             .is_some_and(|object| object.is_array)
         {
             let mut active = BTreeSet::new();
-            if let Ok(joined) = self.array_join_string(id, ",", &mut active) {
+            if let Ok(joined) = self.array_join_js_string(id, &JsString::from(","), &mut active) {
                 return joined;
             }
         }
@@ -1400,29 +1416,37 @@ impl InterpreterCore {
             .and_then(|object| object.typed_array.as_deref())
             && let Ok(values) = self.typed_array_values_in_range(view, 0, view.length)
         {
-            return values
-                .iter()
-                .map(|value| self.value_to_string(value))
-                .collect::<Vec<_>>()
-                .join(",");
+            return JsString::from(
+                values
+                    .iter()
+                    .map(|value| self.value_to_string(value))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
         }
         // A RegExp converts through RegExp.prototype.toString.
         if let Some((source, flags)) = self.regexp_source_flags_from_object(id) {
-            return Self::regexp_display(&source, &flags);
+            return JsString::from(Self::regexp_display(&source, &flags));
         }
         // A Date converts through Date.prototype.toString: its
         // @@toPrimitive treats the "default" hint as "string".
         if let Some(time) = self.heap.get(id.0 as usize).and_then(HeapObject::date_time) {
-            return date_math::to_date_string(time);
+            return JsString::from(date_math::to_date_string(time));
         }
         // Everything else converts through Object.prototype.toString: the
         // builtin or @@toStringTag tag (`'' + new Map()` is "[object Map]").
-        self.error_object_to_string(id).unwrap_or_else(|| {
+        self.error_object_to_js_string(id).unwrap_or_else(|| {
             match self.object_prototype_to_string_value(&Value::Object(id)) {
-                Value::Str(text) => text.to_string(),
-                _ => "[object Object]".to_string(),
+                Value::Str(text) => text,
+                _ => JsString::from("[object Object]"),
             }
         })
+    }
+
+    /// bd-8enww.4.5 (YTBG-D5): lossy Rust `String` projection of
+    /// [`Self::object_to_coerced_js_string`] for diagnostic/console surfaces.
+    pub(super) fn object_to_coerced_string(&self, id: ObjectId) -> String {
+        self.object_to_coerced_js_string(id).to_string()
     }
 
     /// ES2020 23.1.3.13 (join) / 23.1.3.30 (toString) element stringification:
@@ -1436,7 +1460,7 @@ impl InterpreterCore {
     /// an element object that defines a guest toString / valueOf /
     /// @@toPrimitive converts through ToPrimitive(hint "string") (ES2020
     /// 23.1.3.13 step 7.c ToString). Nested arrays join recursively on the
-    /// same join stack, under the depth cap [`Self::array_join_string`] also
+    /// same join stack, under the depth cap [`Self::array_join_js_string`] also
     /// applies; every other element keeps its non-observable rendering.
     /// Observe every IFC label read by [`Self::object_to_coerced_string`] for
     /// `object_id` (primitive wrappers, Buffers/TypedArrays, RegExps, Dates,
@@ -1678,40 +1702,98 @@ impl InterpreterCore {
         }
     }
 
-    pub(super) fn array_join_string(
+    /// Non-observable exact UTF-16 array join fallback (`bd-9vouw.510`).
+    /// Preserves lone surrogates and surrogate-pair healing across nested
+    /// arrays while honoring the cycle guard and depth cap.
+    pub(super) fn array_join_js_string(
         &self,
         array_id: ObjectId,
-        separator: &str,
+        separator: &JsString,
         active: &mut BTreeSet<u32>,
-    ) -> Result<String, InterpreterError> {
+    ) -> Result<JsString, InterpreterError> {
         if !active.insert(array_id.0) {
-            return Ok(String::new());
+            return Ok(JsString::from(""));
         }
         if active.len() > ARRAY_STRING_FALLBACK_MAX_DEPTH {
             active.remove(&array_id.0);
-            return Ok(String::new());
+            return Ok(JsString::from(""));
         }
         let len = self.array_like_length(array_id)?;
-        let mut parts = Vec::with_capacity(len.min(4096));
+        let mut parts: Vec<JsString> = Vec::with_capacity(len.min(4096));
+        let mut all_utf8 = separator.as_str().is_some();
+        let comma = JsString::from(",");
         for index in 0..len {
             let element = self.array_index_value(array_id, index)?;
             let element = element.unwrap_or(Value::Undefined);
             let rendered = match element {
-                Value::Undefined | Value::Null => String::new(),
+                Value::Undefined | Value::Null => JsString::from(""),
                 Value::Object(nested_id)
                     if self
                         .heap
                         .get(nested_id.0 as usize)
                         .is_some_and(|object| object.is_array) =>
                 {
-                    self.array_join_string(nested_id, ",", active)?
+                    self.array_join_js_string(nested_id, &comma, active)?
                 }
-                other => self.value_to_string(&other),
+                other => self.value_to_js_string(&other),
             };
+            if all_utf8 && rendered.as_str().is_none() {
+                all_utf8 = false;
+            }
             parts.push(rendered);
         }
         active.remove(&array_id.0);
-        Ok(parts.join(separator))
+        if all_utf8 {
+            let sep_str = separator.as_str().unwrap_or("");
+            let mut out = String::new();
+            for (idx, part) in parts.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(sep_str);
+                }
+                if let Some(s) = part.as_str() {
+                    out.push_str(s);
+                }
+            }
+            Ok(JsString::from(out))
+        } else {
+            let mut units: Vec<u16> = Vec::new();
+            for (idx, part) in parts.iter().enumerate() {
+                if idx > 0 {
+                    units.extend(separator.encode_utf16());
+                }
+                units.extend(part.encode_utf16());
+            }
+            Ok(JsString::from_code_units(&units))
+        }
+    }
+
+    /// Exact UTF-16 counterpart of [`Self::error_object_to_string`] so lone
+    /// surrogates in `Error.name` or `Error.message` survive string coercion.
+    pub(super) fn error_object_to_js_string(&self, id: ObjectId) -> Option<JsString> {
+        let error_prototype = *self.builtin_prototypes.get("Error")?;
+        if !self
+            .prototype_chain_contains(id, error_prototype)
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let name = match self.chain_data_property(id, "name") {
+            None | Some(Value::Undefined) => JsString::from("Error"),
+            Some(Value::Str(s)) => s.clone(),
+            Some(other) => JsString::from(Self::value_to_primitive_string(other)),
+        };
+        let message = match self.chain_data_property(id, "message") {
+            None | Some(Value::Undefined) => JsString::from(""),
+            Some(Value::Str(s)) => s.clone(),
+            Some(other) => JsString::from(Self::value_to_primitive_string(other)),
+        };
+        Some(if name.is_empty() {
+            message
+        } else if message.is_empty() {
+            name
+        } else {
+            name.concat(&JsString::from(": ")).concat(&message)
+        })
     }
 
     /// Returns the Error.prototype.toString rendering of `id` when it is an
@@ -1724,31 +1806,8 @@ impl InterpreterCore {
     /// never re-enters this path (avoiding pathological self-referential
     /// recursion).
     pub(super) fn error_object_to_string(&self, id: ObjectId) -> Option<String> {
-        let error_prototype = *self.builtin_prototypes.get("Error")?;
-        if !self
-            .prototype_chain_contains(id, error_prototype)
-            .unwrap_or(false)
-        {
-            return None;
-        }
-        // `name` and `message` are usually inherited from the prototypes.
-        let name = match self.chain_data_property(id, "name") {
-            None | Some(Value::Undefined) => "Error".to_string(),
-            Some(Value::Str(s)) => s.to_string(),
-            Some(other) => Self::value_to_primitive_string(other),
-        };
-        let message = match self.chain_data_property(id, "message") {
-            None | Some(Value::Undefined) => String::new(),
-            Some(Value::Str(s)) => s.to_string(),
-            Some(other) => Self::value_to_primitive_string(other),
-        };
-        Some(if name.is_empty() {
-            message
-        } else if message.is_empty() {
-            name
-        } else {
-            format!("{name}: {message}")
-        })
+        self.error_object_to_js_string(id)
+            .map(|text| text.to_string())
     }
 
     // -- Register access ---------------------------------------------------

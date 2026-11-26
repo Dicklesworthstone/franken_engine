@@ -864,6 +864,95 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
         assert_eq!(core.json_parse_temporary_bytes, 0);
         assert!(core.array_join_stack.is_empty());
     }
+
+    #[test]
+    fn array_join_borrowed_preserves_lone_surrogates_and_separator_bd_9vouw_510() {
+        let mut core = test_core();
+        let object = core
+            .alloc_object_with_properties(&[
+                ("length", Value::Int(3)),
+                ("0", Value::Str(JsString::from_code_units(&[0xd800]))),
+                ("1", Value::Str(JsString::from_code_units(&[0x0041]))),
+                ("2", Value::Str(JsString::from_code_units(&[0xdc00]))),
+            ])
+            .unwrap();
+        let module = halted_test_module();
+        // Default separator (","): lone high surrogate 0xD800 and low surrogate 0xDC00 stay exact (no 0xFFFD).
+        let no_args = RegRange { start: 0, count: 0 };
+        let default_res = core
+            .array_method_generic(&module, BuiltinFunctionKind::ArrayJoin, object, no_args)
+            .unwrap()
+            .expect("borrowed join result");
+        let Value::Str(default_str) = default_res else {
+            panic!("expected Value::Str");
+        };
+        assert_eq!(
+            default_str.code_units_vec(),
+            vec![0xd800, b',' as u16, b'A' as u16, b',' as u16, 0xdc00]
+        );
+        assert!(!default_str.code_units_vec().contains(&0xfffd));
+
+        // Explicit lone-surrogate separator (0xD83D) heals with element[2] (0xDC00) while preserving element[0] (0xD800).
+        core.write_reg(0, Value::Str(JsString::from_code_units(&[0xd83d])))
+            .unwrap();
+        let one_arg = RegRange { start: 0, count: 1 };
+        let sep_res = core
+            .array_method_generic(&module, BuiltinFunctionKind::ArrayJoin, object, one_arg)
+            .unwrap()
+            .expect("borrowed join with lone-surrogate separator");
+        let Value::Str(sep_str) = sep_res else {
+            panic!("expected Value::Str");
+        };
+        assert_eq!(
+            sep_str.code_units_vec(),
+            vec![0xd800, 0xd83d, b'A' as u16, 0xd83d, 0xdc00]
+        );
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+    }
+
+    #[test]
+    fn array_join_fallback_and_template_coercion_preserve_exact_utf16_bd_9vouw_510() {
+        let mut core = test_core();
+        let nested = core
+            .alloc_array_from_values(&[Value::Str(JsString::from_code_units(&[0xd800]))])
+            .unwrap();
+        let outer = core
+            .alloc_array_from_values(&[
+                Value::Str(JsString::from_code_units(&[0xd83d])),
+                Value::Object(nested),
+                Value::Str(JsString::from_code_units(&[0xdc00])),
+            ])
+            .unwrap();
+        let mut active = BTreeSet::new();
+        let joined = core
+            .array_join_js_string(outer, &JsString::from(","), &mut active)
+            .unwrap();
+        assert_eq!(
+            joined.code_units_vec(),
+            vec![0xd83d, b',' as u16, 0xd800, b',' as u16, 0xdc00]
+        );
+        assert!(active.is_empty());
+
+        // Surrogate-pair healing across empty separator in fallback join.
+        let pair = core
+            .alloc_array_from_values(&[
+                Value::Str(JsString::from_code_units(&[0xd83d])),
+                Value::Str(JsString::from_code_units(&[0xde00])),
+            ])
+            .unwrap();
+        let healed = core
+            .array_join_js_string(pair, &JsString::from(""), &mut active)
+            .unwrap();
+        assert_eq!(healed, JsString::from("😀"));
+
+        // Template-literal coercion through object_to_coerced_js_string preserves exact UTF-16.
+        let template_part = core.template_part_js_string(Value::Object(outer)).unwrap();
+        assert_eq!(
+            template_part.code_units_vec(),
+            vec![0xd83d, b',' as u16, 0xd800, b',' as u16, 0xdc00]
+        );
+        assert!(!template_part.code_units_vec().contains(&0xfffd));
+    }
     fn install_pending_pipeline_fixture(
         core: &mut InterpreterCore,
         token: u32,

@@ -10758,9 +10758,7 @@ impl InterpreterCore {
                 .array_join_observable(module, object_id, &JsString::from(","))
                 .map(Value::Str);
         }
-        Ok(Value::Str(JsString::from(
-            self.object_to_coerced_string(object_id),
-        )))
+        Ok(Value::Str(self.object_to_coerced_js_string(object_id)))
     }
 
     /// Whether the object or its prototype chain defines a guest `toString` /
@@ -10868,7 +10866,7 @@ impl InterpreterCore {
                     got: "symbol".to_string(),
                 });
             }
-            Value::Object(id) => JsString::from(self.object_to_coerced_string(id)),
+            Value::Object(id) => self.object_to_coerced_js_string(id),
             Value::Iterator(_) | Value::Generator(_) | Value::Accessor { .. } => {
                 JsString::from("[object Object]")
             }

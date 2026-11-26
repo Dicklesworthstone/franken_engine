@@ -419,6 +419,11 @@ name = "erasure_vs_replication"
 path = "benches/erasure_vs_replication.rs"
 harness = false
 
+[[bench]]
+name = "proof_chain_verification"
+path = "benches/proof_chain_verification.rs"
+harness = false
+required-features = ["governance-surfaces"]
 
 [[test]]
 name = "buffer_value_bd_9vouw_104"
@@ -3278,6 +3283,11 @@ required-features = ["governance-surfaces"]
 [[test]]
 name = "proof_backed_compression_integration"
 path = "tests/proof_backed_compression_integration.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "proof_chain_composition_integration"
+path = "tests/proof_chain_composition_integration.rs"
 required-features = ["governance-surfaces"]
 
 [[test]]

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Integration tests for the `attestation_handshake` module.
 //!
 //! Covers the full mutual attestation protocol, serde roundtrips for all

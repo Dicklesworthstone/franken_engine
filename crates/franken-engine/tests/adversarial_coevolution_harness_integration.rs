@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Integration tests for the adversarial coevolution harness module.
 //!
 //! Exercises the public API of `adversarial_coevolution_harness` from outside

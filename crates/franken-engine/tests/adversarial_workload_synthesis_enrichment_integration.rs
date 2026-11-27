@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 // Enrichment integration tests for adversarial_workload_synthesis module.
 //
 // Covers: domain × strategy matrix, engine lifecycle, error paths, campaign

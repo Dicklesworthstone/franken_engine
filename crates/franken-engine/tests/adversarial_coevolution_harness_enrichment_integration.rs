@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Enrichment integration tests for `adversarial_coevolution_harness`.
 //!
 //! Covers: StrategyId Display/serde, PlayerRole Display/serde,

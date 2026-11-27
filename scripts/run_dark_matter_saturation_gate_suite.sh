@@ -5,7 +5,9 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+default_toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || true)"
+toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
+rch_bin="${RCH_BIN:-rch}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
 uid="$(id -u)"
 target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_dark_matter_saturation_gate_uid${uid}}"
@@ -24,13 +26,40 @@ trace_id="trace-dark-matter-saturation-gate-${timestamp}"
 decision_id="decision-dark-matter-saturation-gate-${timestamp}"
 policy_id="rgc-707c-dark-matter-saturation-gate"
 
+use_local_ci_runner=false
+if ! command -v "$rch_bin" >/dev/null 2>&1; then
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_local_ci_runner=true
+  else
+    echo "rch is required for dark matter saturation gate suite Cargo commands" >&2
+    exit 2
+  fi
+fi
+
 mkdir -p "$run_dir" "$step_logs_dir"
 
 run_rch() {
-  timeout "${rch_timeout_seconds}" rch exec -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "$@"
+  local -a timeout_prefix=()
+  if command -v timeout >/dev/null 2>&1; then
+    timeout_prefix=(timeout "${rch_timeout_seconds}")
+  fi
+  if [[ "$use_local_ci_runner" == true ]]; then
+    "${timeout_prefix[@]}" env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  else
+    "${timeout_prefix[@]}" "$rch_bin" exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  fi
 }
 
 declare -a commands_run=()
@@ -108,29 +137,29 @@ run_mode() {
   case "$mode" in
     check)
       run_step \
-        "cargo check -p frankenengine-engine --test dark_matter_saturation_gate_integration --test dark_matter_saturation_gate_enrichment_integration" \
-        cargo check -p frankenengine-engine --test dark_matter_saturation_gate_integration --test dark_matter_saturation_gate_enrichment_integration
+        "cargo check -p frankenengine-engine --features governance-surfaces --test dark_matter_saturation_gate_integration --test dark_matter_saturation_gate_enrichment_integration" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test dark_matter_saturation_gate_integration --test dark_matter_saturation_gate_enrichment_integration # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     test)
       run_step \
-        "cargo test -p frankenengine-engine --test dark_matter_saturation_gate_integration --test dark_matter_saturation_gate_enrichment_integration" \
-        cargo test -p frankenengine-engine --test dark_matter_saturation_gate_integration --test dark_matter_saturation_gate_enrichment_integration
+        "cargo test -p frankenengine-engine --features governance-surfaces --test dark_matter_saturation_gate_integration --test dark_matter_saturation_gate_enrichment_integration" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test dark_matter_saturation_gate_integration --test dark_matter_saturation_gate_enrichment_integration # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     clippy)
       run_step \
-        "cargo clippy -p frankenengine-engine --test dark_matter_saturation_gate_integration --test dark_matter_saturation_gate_enrichment_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test dark_matter_saturation_gate_integration --test dark_matter_saturation_gate_enrichment_integration -- -D warnings
+        "cargo clippy -p frankenengine-engine --features governance-surfaces --test dark_matter_saturation_gate_integration --test dark_matter_saturation_gate_enrichment_integration -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test dark_matter_saturation_gate_integration --test dark_matter_saturation_gate_enrichment_integration -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     ci)
       run_step \
-        "cargo check -p frankenengine-engine --test dark_matter_saturation_gate_integration --test dark_matter_saturation_gate_enrichment_integration" \
-        cargo check -p frankenengine-engine --test dark_matter_saturation_gate_integration --test dark_matter_saturation_gate_enrichment_integration
+        "cargo check -p frankenengine-engine --features governance-surfaces --test dark_matter_saturation_gate_integration --test dark_matter_saturation_gate_enrichment_integration" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test dark_matter_saturation_gate_integration --test dark_matter_saturation_gate_enrichment_integration # rch-cargo-allow: executed via run_step -> run_rch
       run_step \
-        "cargo test -p frankenengine-engine --test dark_matter_saturation_gate_integration --test dark_matter_saturation_gate_enrichment_integration" \
-        cargo test -p frankenengine-engine --test dark_matter_saturation_gate_integration --test dark_matter_saturation_gate_enrichment_integration
+        "cargo test -p frankenengine-engine --features governance-surfaces --test dark_matter_saturation_gate_integration --test dark_matter_saturation_gate_enrichment_integration" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test dark_matter_saturation_gate_integration --test dark_matter_saturation_gate_enrichment_integration # rch-cargo-allow: executed via run_step -> run_rch
       run_step \
-        "cargo clippy -p frankenengine-engine --test dark_matter_saturation_gate_integration --test dark_matter_saturation_gate_enrichment_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test dark_matter_saturation_gate_integration --test dark_matter_saturation_gate_enrichment_integration -- -D warnings
+        "cargo clippy -p frankenengine-engine --features governance-surfaces --test dark_matter_saturation_gate_integration --test dark_matter_saturation_gate_enrichment_integration -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test dark_matter_saturation_gate_integration --test dark_matter_saturation_gate_enrichment_integration -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     *)
       echo "usage: $0 [check|test|clippy|ci]" >&2

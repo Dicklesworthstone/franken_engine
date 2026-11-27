@@ -5,7 +5,9 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+default_toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || true)"
+toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
+rch_bin="${RCH_BIN:-rch}"
 rch_build_timeout_sec="${RCH_BUILD_TIMEOUT_SEC:-1800}"
 artifact_root="${LAW_MINING_ARTIFACT_ROOT:-artifacts/law_mining}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -24,11 +26,25 @@ source_commit="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
 suite_commands_path="${run_dir}/suite_commands.txt"
 local_binary_path="${target_dir}/debug/franken_law_mining"
 
+use_local_ci_runner=false
+if ! command -v "$rch_bin" >/dev/null 2>&1; then
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_local_ci_runner=true
+  else
+    echo "rch is required for law mining suite Cargo commands" >&2
+    exit 2
+  fi
+fi
+
 mkdir -p "$run_dir"
 
 run_rch() {
-  RCH_BUILD_TIMEOUT_SEC="${rch_build_timeout_sec}" \
-    rch exec -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "$@"
+  if [[ "$use_local_ci_runner" == true ]]; then
+    env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" "$@"
+  else
+    RCH_BUILD_TIMEOUT_SEC="${rch_build_timeout_sec}" \
+      "$rch_bin" exec --require-remote -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" "$@"
+  fi
 }
 
 declare -a commands_run=()
@@ -89,8 +105,8 @@ verify_bundle() {
 }
 
 build_and_run_bundle_locally() {
-  run_step "cargo build -p frankenengine-engine --bin franken_law_mining" \
-    cargo build -p frankenengine-engine --bin franken_law_mining
+  run_step "cargo build -p frankenengine-engine --features governance-surfaces --bin franken_law_mining" \
+    cargo build -p frankenengine-engine --features governance-surfaces --bin franken_law_mining # rch-cargo-allow: executed via run_step -> run_rch
   [[ -x "${local_binary_path}" ]] || {
     echo "missing local binary: ${local_binary_path}" >&2
     return 1
@@ -112,27 +128,27 @@ build_and_run_bundle_locally() {
 run_mode() {
   case "$mode" in
     check)
-      run_step "cargo check -p frankenengine-engine --lib --test law_mining_integration --test law_mining_cli --bin franken_law_mining" \
-        cargo check -p frankenengine-engine --lib --test law_mining_integration --test law_mining_cli --bin franken_law_mining
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --lib --test law_mining_integration --test law_mining_cli --bin franken_law_mining" \
+        cargo check -p frankenengine-engine --features governance-surfaces --lib --test law_mining_integration --test law_mining_cli --bin franken_law_mining # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     test)
-      run_step "cargo test -p frankenengine-engine --test law_mining_integration --test law_mining_cli --bin franken_law_mining" \
-        cargo test -p frankenengine-engine --test law_mining_integration --test law_mining_cli --bin franken_law_mining
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test law_mining_integration --test law_mining_cli --bin franken_law_mining" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test law_mining_integration --test law_mining_cli --bin franken_law_mining # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     clippy)
-      run_step "cargo clippy -p frankenengine-engine --lib --test law_mining_integration --test law_mining_cli --bin franken_law_mining -- -D warnings" \
-        cargo clippy -p frankenengine-engine --lib --test law_mining_integration --test law_mining_cli --bin franken_law_mining -- -D warnings
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --lib --test law_mining_integration --test law_mining_cli --bin franken_law_mining -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --lib --test law_mining_integration --test law_mining_cli --bin franken_law_mining -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     run)
       build_and_run_bundle_locally
       ;;
     ci)
-      run_step "cargo check -p frankenengine-engine --lib --test law_mining_integration --test law_mining_cli --bin franken_law_mining" \
-        cargo check -p frankenengine-engine --lib --test law_mining_integration --test law_mining_cli --bin franken_law_mining
-      run_step "cargo test -p frankenengine-engine --test law_mining_integration --test law_mining_cli --bin franken_law_mining" \
-        cargo test -p frankenengine-engine --test law_mining_integration --test law_mining_cli --bin franken_law_mining
-      run_step "cargo clippy -p frankenengine-engine --lib --test law_mining_integration --test law_mining_cli --bin franken_law_mining -- -D warnings" \
-        cargo clippy -p frankenengine-engine --lib --test law_mining_integration --test law_mining_cli --bin franken_law_mining -- -D warnings
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --lib --test law_mining_integration --test law_mining_cli --bin franken_law_mining" \
+        cargo check -p frankenengine-engine --features governance-surfaces --lib --test law_mining_integration --test law_mining_cli --bin franken_law_mining # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test law_mining_integration --test law_mining_cli --bin franken_law_mining" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test law_mining_integration --test law_mining_cli --bin franken_law_mining # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --lib --test law_mining_integration --test law_mining_cli --bin franken_law_mining -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --lib --test law_mining_integration --test law_mining_cli --bin franken_law_mining -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
       build_and_run_bundle_locally
       ;;
     *)

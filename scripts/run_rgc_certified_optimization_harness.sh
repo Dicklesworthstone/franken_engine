@@ -8,11 +8,11 @@ source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
 artifact_root="${RGC_CERTIFIED_OPTIMIZATION_HARNESS_ARTIFACT_ROOT:-artifacts/rgc_certified_optimization_harness}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
-default_target_dir="/data/projects/franken_engine/target_rch_rgc_certified_optimization_harness"
+default_target_dir="${root_dir}/target_rch_rgc_certified_optimization_harness"
 target_dir="${CARGO_TARGET_DIR:-${default_target_dir}}"
 run_dir="${artifact_root}/${timestamp}"
 manifest_path="${run_dir}/run_manifest.json"
@@ -33,22 +33,37 @@ bead_id="bd-1lsy.7.7"
 
 mkdir -p "$run_dir"
 
-if ! command -v rch >/dev/null 2>&1; then
+if ! command -v rch >/dev/null 2>&1 \
+  && [[ "${GITHUB_ACTIONS:-}" != "true" && "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" != "1" ]]; then
   echo "rch is required for RGC certified optimization harness heavy commands" >&2
   exit 2
 fi
 
 run_rch() {
-  timeout "${rch_timeout_seconds}" \
-    rch exec -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "$@"
+  if command -v rch >/dev/null 2>&1; then
+    RCH_FORCE_REMOTE=1 timeout "${rch_timeout_seconds}" \
+      rch exec -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
+      "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+      "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+      "$@"
+  else
+    timeout "${rch_timeout_seconds}" \
+      env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
+      "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+      "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+      "$@" # rch-cargo-allow: local CI / explicit opt-in fallback
+  fi
 }
 
 rch_strip_ansi() {
   local input="$1"
-  sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g' "$input"
+  sed -E $'s/\x1B\\[[0-9;]*[[:alpha:]]//g' "$input"
 }
 
 rch_remote_exit_code() {
@@ -140,30 +155,31 @@ assert_test_artifacts_present() {
 }
 
 run_mode() {
+  local test_label="env ${artifact_env_var}=${run_dir} cargo test -p frankenengine-engine --test rgc_certified_optimization_harness --test translation_validation_integration --test translation_validation_receipt_integration --test certified_optimization_governance_integration" # rch-cargo-allow: display label for run_step -> run_rch
   case "$mode" in
     check)
       run_step "cargo check -p frankenengine-engine --test rgc_certified_optimization_harness --test translation_validation_integration --test translation_validation_receipt_integration --test certified_optimization_governance_integration" \
-        cargo check -p frankenengine-engine --test rgc_certified_optimization_harness --test translation_validation_integration --test translation_validation_receipt_integration --test certified_optimization_governance_integration
+        cargo check -p frankenengine-engine --test rgc_certified_optimization_harness --test translation_validation_integration --test translation_validation_receipt_integration --test certified_optimization_governance_integration # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     test)
-      run_step "env ${artifact_env_var}=${run_dir} cargo test -p frankenengine-engine --test rgc_certified_optimization_harness --test translation_validation_integration --test translation_validation_receipt_integration --test certified_optimization_governance_integration" \
+      run_step "$test_label" \
         "${artifact_env_var}=${run_dir}" \
-        cargo test -p frankenengine-engine --test rgc_certified_optimization_harness --test translation_validation_integration --test translation_validation_receipt_integration --test certified_optimization_governance_integration
+        cargo test -p frankenengine-engine --test rgc_certified_optimization_harness --test translation_validation_integration --test translation_validation_receipt_integration --test certified_optimization_governance_integration # rch-cargo-allow: delegated to run_step -> run_rch
       assert_test_artifacts_present
       ;;
     clippy)
       run_step "cargo clippy -p frankenengine-engine --test rgc_certified_optimization_harness --test translation_validation_integration --test translation_validation_receipt_integration --test certified_optimization_governance_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test rgc_certified_optimization_harness --test translation_validation_integration --test translation_validation_receipt_integration --test certified_optimization_governance_integration -- -D warnings
+        cargo clippy -p frankenengine-engine --test rgc_certified_optimization_harness --test translation_validation_integration --test translation_validation_receipt_integration --test certified_optimization_governance_integration -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     ci)
       run_step "cargo check -p frankenengine-engine --test rgc_certified_optimization_harness --test translation_validation_integration --test translation_validation_receipt_integration --test certified_optimization_governance_integration" \
-        cargo check -p frankenengine-engine --test rgc_certified_optimization_harness --test translation_validation_integration --test translation_validation_receipt_integration --test certified_optimization_governance_integration
-      run_step "env ${artifact_env_var}=${run_dir} cargo test -p frankenengine-engine --test rgc_certified_optimization_harness --test translation_validation_integration --test translation_validation_receipt_integration --test certified_optimization_governance_integration" \
+        cargo check -p frankenengine-engine --test rgc_certified_optimization_harness --test translation_validation_integration --test translation_validation_receipt_integration --test certified_optimization_governance_integration # rch-cargo-allow: delegated to run_step -> run_rch
+      run_step "$test_label" \
         "${artifact_env_var}=${run_dir}" \
-        cargo test -p frankenengine-engine --test rgc_certified_optimization_harness --test translation_validation_integration --test translation_validation_receipt_integration --test certified_optimization_governance_integration
+        cargo test -p frankenengine-engine --test rgc_certified_optimization_harness --test translation_validation_integration --test translation_validation_receipt_integration --test certified_optimization_governance_integration # rch-cargo-allow: delegated to run_step -> run_rch
       assert_test_artifacts_present
       run_step "cargo clippy -p frankenengine-engine --test rgc_certified_optimization_harness --test translation_validation_integration --test translation_validation_receipt_integration --test certified_optimization_governance_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test rgc_certified_optimization_harness --test translation_validation_integration --test translation_validation_receipt_integration --test certified_optimization_governance_integration -- -D warnings
+        cargo clippy -p frankenengine-engine --test rgc_certified_optimization_harness --test translation_validation_integration --test translation_validation_receipt_integration --test certified_optimization_governance_integration -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     *)
       echo "usage: $0 [check|test|clippy|ci]" >&2

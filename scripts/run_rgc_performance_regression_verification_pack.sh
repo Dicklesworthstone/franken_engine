@@ -8,8 +8,8 @@ source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
-target_dir="${CARGO_TARGET_DIR:-/data/projects/franken_engine/target_rch_rgc_performance_regression_verification_pack}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
+target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_rgc_performance_regression_verification_pack}"
 artifact_root="${RGC_PERFORMANCE_REGRESSION_ARTIFACT_ROOT:-artifacts/rgc_performance_regression_verification_pack}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -30,17 +30,32 @@ replay_command="./scripts/e2e/rgc_performance_regression_verification_pack_repla
 
 mkdir -p "$run_dir" "$support_bundle_dir"
 
-if ! command -v rch >/dev/null 2>&1; then
+if ! command -v rch >/dev/null 2>&1 \
+  && [[ "${GITHUB_ACTIONS:-}" != "true" && "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" != "1" ]]; then
   echo "rch is required for RGC performance/regression verification pack heavy commands" >&2
   exit 2
 fi
 
 run_rch() {
-  timeout "${rch_timeout_seconds}" \
-    rch exec -q -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "$@"
+  if command -v rch >/dev/null 2>&1; then
+    timeout "${rch_timeout_seconds}" \
+      rch exec --require-remote -q -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
+      "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+      "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+      "$@"
+  else
+    timeout "${rch_timeout_seconds}" \
+      env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
+      "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+      "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+      "$@" # rch-cargo-allow: local CI / explicit opt-in fallback
+  fi
 }
 
 rch_reject_local_fallback() {
@@ -68,7 +83,8 @@ step_log_index=0
 
 run_step() {
   local command_text="$1"
-  local step_log_path="${run_dir}/step_$(printf '%03d' "$step_log_index").log"
+  local step_log_path
+  step_log_path="${run_dir}/step_$(printf '%03d' "$step_log_index").log"
   step_log_index=$((step_log_index + 1))
   shift
 
@@ -106,23 +122,23 @@ run_mode() {
   case "$mode" in
   check)
     run_step "cargo check -p frankenengine-engine --test rgc_performance_regression_verification_pack" \
-      cargo check -p frankenengine-engine --test rgc_performance_regression_verification_pack
+      cargo check -p frankenengine-engine --test rgc_performance_regression_verification_pack # rch-cargo-allow: delegated to run_step -> run_rch
     ;;
   test)
     run_step "cargo test -p frankenengine-engine --test rgc_performance_regression_verification_pack" \
-      cargo test -p frankenengine-engine --test rgc_performance_regression_verification_pack
+      cargo test -p frankenengine-engine --test rgc_performance_regression_verification_pack # rch-cargo-allow: delegated to run_step -> run_rch
     ;;
   clippy)
     run_step "cargo clippy -p frankenengine-engine --test rgc_performance_regression_verification_pack -- -D warnings" \
-      cargo clippy -p frankenengine-engine --test rgc_performance_regression_verification_pack -- -D warnings
+      cargo clippy -p frankenengine-engine --test rgc_performance_regression_verification_pack -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
     ;;
   ci)
     run_step "cargo check -p frankenengine-engine --test rgc_performance_regression_verification_pack" \
-      cargo check -p frankenengine-engine --test rgc_performance_regression_verification_pack
+      cargo check -p frankenengine-engine --test rgc_performance_regression_verification_pack # rch-cargo-allow: delegated to run_step -> run_rch
     run_step "cargo test -p frankenengine-engine --test rgc_performance_regression_verification_pack" \
-      cargo test -p frankenengine-engine --test rgc_performance_regression_verification_pack
+      cargo test -p frankenengine-engine --test rgc_performance_regression_verification_pack # rch-cargo-allow: delegated to run_step -> run_rch
     run_step "cargo clippy -p frankenengine-engine --test rgc_performance_regression_verification_pack -- -D warnings" \
-      cargo clippy -p frankenengine-engine --test rgc_performance_regression_verification_pack -- -D warnings
+      cargo clippy -p frankenengine-engine --test rgc_performance_regression_verification_pack -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
     ;;
   *)
     echo "usage: $0 [check|test|clippy|ci]" >&2

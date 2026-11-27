@@ -8,7 +8,7 @@ source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
 artifact_root="${RGC_ARTIFACT_VALIDATOR_PHASE_B_ARTIFACT_ROOT:-artifacts/rgc_artifact_validator_phase_b}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-2400}"
 rch_ready_attempts="${RCH_READY_ATTEMPTS:-18}"
@@ -16,7 +16,7 @@ rch_ready_sleep_seconds="${RCH_READY_SLEEP_SECONDS:-2}"
 rch_step_retry_attempts="${RCH_STEP_RETRY_ATTEMPTS:-3}"
 rch_step_retry_sleep_seconds="${RCH_STEP_RETRY_SLEEP_SECONDS:-2}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
-default_target_dir="/data/projects/franken_engine/target_rch_rgc_artifact_validator_phase_b"
+default_target_dir="${root_dir}/target_rch_rgc_artifact_validator_phase_b"
 target_dir="${CARGO_TARGET_DIR:-${default_target_dir}}"
 run_dir="${artifact_root}/${timestamp}"
 manifest_path="${run_dir}/run_manifest.json"
@@ -36,10 +36,23 @@ replay_command="./scripts/e2e/rgc_artifact_validator_phase_b_replay.sh ${mode}"
 
 mkdir -p "$run_dir"
 
-if ! command -v rch >/dev/null 2>&1; then
+if ! command -v rch >/dev/null 2>&1 \
+  && [[ "${GITHUB_ACTIONS:-}" != "true" && "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" != "1" ]]; then
   echo "rch is required for RGC artifact validator phase-B heavy commands" >&2
   exit 2
 fi
+
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  fi
+}
 
 rch_remote_exit_code() {
   local log_path="$1"
@@ -73,19 +86,35 @@ run_rch_strict_logged() {
   local rch_status=0
   local -a rch_cmd
 
-  rch_cmd=(
-    timeout "${rch_timeout_seconds}"
-    rch exec -- env
-    "RUSTUP_TOOLCHAIN=${toolchain}"
-    "CARGO_TARGET_DIR=${target_dir}"
-    "$@"
-  )
+  if command -v rch >/dev/null 2>&1; then
+    rch_cmd=(
+      timeout "${rch_timeout_seconds}"
+      rch exec --require-remote -- env
+      "RUSTUP_TOOLCHAIN=${toolchain}"
+      "CARGO_TARGET_DIR=${target_dir}"
+      "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}"
+      "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}"
+      "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}"
+      "$@"
+    )
+  else
+    rch_cmd=(
+      timeout "${rch_timeout_seconds}"
+      env
+      "RUSTUP_TOOLCHAIN=${toolchain}"
+      "CARGO_TARGET_DIR=${target_dir}"
+      "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}"
+      "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}"
+      "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}"
+      "$@"
+    ) # rch-cargo-allow: local CI / explicit opt-in fallback
+  fi
 
   : >"$log_path"
   "${rch_cmd[@]}" 2>&1 | tee -a "$log_path"
   rch_status=${PIPESTATUS[0]}
 
-  if ! rch_reject_local_fallback "$log_path"; then
+  if command -v rch >/dev/null 2>&1 && ! rch_reject_local_fallback "$log_path"; then
     return 125
   fi
 
@@ -331,7 +360,7 @@ compute_ids() {
   local seed_material digest short
 
   seed_material="${scenario}|${fixture}|${lane}|${seed}"
-  digest="$(printf '%s' "$seed_material" | sha256sum | awk '{print $1}')"
+  digest="$(printf '%s' "$seed_material" | sha256_stdin)"
   short="${digest:0:16}"
 
   echo "trace-rgc-${short}" "decision-rgc-${short}" "policy-rgc-${lane}-v1" "run-${scenario}-${short}"
@@ -422,33 +451,27 @@ run_mode() {
   case "$selected_mode" in
     check)
       run_step "cargo check -p frankenengine-engine --bin rgc_artifact_validator --lib --test rgc_test_harness_integration" \
-        cargo check -p frankenengine-engine --bin rgc_artifact_validator --lib --test rgc_test_harness_integration \
-        || return $?
+        cargo check -p frankenengine-engine --bin rgc_artifact_validator --lib --test rgc_test_harness_integration || return $? # rch-cargo-allow: delegated to run_step -> run_rch_strict_logged
       ;;
     test)
       run_step "cargo test -p frankenengine-engine --lib rgc_test_harness::tests::artifact_bundle_validator_accepts_valid_multi_lane_bundle" \
-        cargo test -p frankenengine-engine --lib rgc_test_harness::tests::artifact_bundle_validator_accepts_valid_multi_lane_bundle \
-        || return $?
+        cargo test -p frankenengine-engine --lib rgc_test_harness::tests::artifact_bundle_validator_accepts_valid_multi_lane_bundle || return $? # rch-cargo-allow: delegated to run_step -> run_rch_strict_logged
       run_step "cargo test -p frankenengine-engine --lib rgc_test_harness::tests::artifact_bundle_validator_detects_cross_lane_drift_even_when_triads_self_consistent" \
-        cargo test -p frankenengine-engine --lib rgc_test_harness::tests::artifact_bundle_validator_detects_cross_lane_drift_even_when_triads_self_consistent \
-        || return $?
+        cargo test -p frankenengine-engine --lib rgc_test_harness::tests::artifact_bundle_validator_detects_cross_lane_drift_even_when_triads_self_consistent || return $? # rch-cargo-allow: delegated to run_step -> run_rch_strict_logged
       run_step "cargo test -p frankenengine-engine --test rgc_test_harness_integration -- --exact rgc_bundle_validator_detects_cross_lane_drift_even_when_lane_triads_pass" \
-        cargo test -p frankenengine-engine --test rgc_test_harness_integration -- --exact rgc_bundle_validator_detects_cross_lane_drift_even_when_lane_triads_pass \
-        || return $?
+        cargo test -p frankenengine-engine --test rgc_test_harness_integration -- --exact rgc_bundle_validator_detects_cross_lane_drift_even_when_lane_triads_pass || return $? # rch-cargo-allow: delegated to run_step -> run_rch_strict_logged
 
       prepare_sample_bundles
 
       run_step "cargo run -p frankenengine-engine --bin rgc_artifact_validator -- --bundle-dir ${valid_bundle_dir} --required-lanes runtime,security,e2e --out ${valid_report_path} --pretty" \
-        cargo run -p frankenengine-engine --bin rgc_artifact_validator -- --bundle-dir "${valid_bundle_dir}" --required-lanes runtime,security,e2e --out "${valid_report_path}" --pretty \
-        || return $?
+        cargo run -p frankenengine-engine --bin rgc_artifact_validator -- --bundle-dir "${valid_bundle_dir}" --required-lanes runtime,security,e2e --out "${valid_report_path}" --pretty || return $? # rch-cargo-allow: delegated to run_step -> run_rch_strict_logged
       materialize_report_from_step_log_if_needed "${valid_report_path}" "${last_step_log_path}" \
         || return $?
 
       run_step_expect_exit \
         "cargo run -p frankenengine-engine --bin rgc_artifact_validator -- --bundle-dir ${invalid_bundle_dir} --required-lanes runtime,security --out ${invalid_report_path} --pretty (expect exit 2)" \
         2 \
-        cargo run -p frankenengine-engine --bin rgc_artifact_validator -- --bundle-dir "${invalid_bundle_dir}" --required-lanes runtime,security --out "${invalid_report_path}" --pretty \
-        || return $?
+        cargo run -p frankenengine-engine --bin rgc_artifact_validator -- --bundle-dir "${invalid_bundle_dir}" --required-lanes runtime,security --out "${invalid_report_path}" --pretty || return $? # rch-cargo-allow: delegated to run_step_expect_exit -> run_rch_strict_logged
       materialize_report_from_step_log_if_needed "${invalid_report_path}" "${last_step_log_path}" \
         || return $?
 
@@ -456,11 +479,9 @@ run_mode() {
       ;;
     clippy)
       run_step "cargo clippy -p frankenengine-engine --bin rgc_artifact_validator -- -D warnings" \
-        cargo clippy -p frankenengine-engine --bin rgc_artifact_validator -- -D warnings \
-        || return $?
+        cargo clippy -p frankenengine-engine --bin rgc_artifact_validator -- -D warnings || return $? # rch-cargo-allow: delegated to run_step -> run_rch_strict_logged
       run_step "cargo clippy -p frankenengine-engine --test rgc_test_harness_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test rgc_test_harness_integration -- -D warnings \
-        || return $?
+        cargo clippy -p frankenengine-engine --test rgc_test_harness_integration -- -D warnings || return $? # rch-cargo-allow: delegated to run_step -> run_rch_strict_logged
       ;;
     ci)
       run_mode check || return $?

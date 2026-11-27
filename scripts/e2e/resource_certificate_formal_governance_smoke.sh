@@ -172,9 +172,9 @@ run_step() {
 
 run_step "unit-formal-policy" "cargo-test-unit-formal-policy" cargo test -p frankenengine-engine --lib formal_policy -- --nocapture # rch-cargo-allow: executed via run_step (rch exec unless GITHUB_ACTIONS=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1)
 
-run_step "integration-formal-policy" "cargo-test-integration-formal-policy" cargo test -p frankenengine-engine --test resource_certificate_governance_integration formal_policy -- --nocapture # rch-cargo-allow: executed via run_step (rch exec unless GITHUB_ACTIONS=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1)
+run_step "integration-formal-policy" "cargo-test-integration-formal-policy" cargo test -p frankenengine-engine --features governance-surfaces --test resource_certificate_governance_integration formal_policy -- --nocapture # rch-cargo-allow: executed via run_step (rch exec unless GITHUB_ACTIONS=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1)
 
-run_step "enrichment-formal-policy" "cargo-test-enrichment-formal-policy" cargo test -p frankenengine-engine --test resource_certificate_governance_enrichment_integration formal_policy -- --nocapture # rch-cargo-allow: executed via run_step (rch exec unless GITHUB_ACTIONS=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1)
+run_step "enrichment-formal-policy" "cargo-test-enrichment-formal-policy" cargo test -p frankenengine-engine --features governance-surfaces --test resource_certificate_governance_enrichment_integration formal_policy -- --nocapture # rch-cargo-allow: executed via run_step (rch exec unless GITHUB_ACTIONS=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1)
 
 status="pass"
 if [[ "${failure_count}" -ne 0 ]]; then

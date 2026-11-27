@@ -72,19 +72,19 @@ if [[ -z "${bin:-}" ]]; then
   rch_bin="${RCH_BIN:-rch}"
   echo "building franken_evidence_manifest ..." >&2
   if command -v "$rch_bin" >/dev/null 2>&1; then
-    printf '%s exec --require-remote -- env RUSTUP_TOOLCHAIN=%s CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo build -p frankenengine-engine --bin franken_evidence_manifest\n' "$rch_bin" "$rustup_toolchain" >>"$commands_path"
+    printf '%s exec --require-remote -- env RUSTUP_TOOLCHAIN=%s CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo build -p frankenengine-engine --features governance-surfaces --bin franken_evidence_manifest\n' "$rch_bin" "$rustup_toolchain" >>"$commands_path"
     "$rch_bin" exec --require-remote -- env \
       "RUSTUP_TOOLCHAIN=${rustup_toolchain}" \
       "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
       "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
-      cargo build -p frankenengine-engine --bin franken_evidence_manifest >&2 # rch-cargo-allow: wrapped by "$rch_bin" exec --require-remote above
+      cargo build -p frankenengine-engine --features governance-surfaces --bin franken_evidence_manifest >&2 # rch-cargo-allow: wrapped by "$rch_bin" exec --require-remote above
   elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
-    printf 'env RUSTUP_TOOLCHAIN=%s CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo build -p frankenengine-engine --bin franken_evidence_manifest\n' "$rustup_toolchain" >>"$commands_path" # rch-cargo-allow: command log line for local CI / opt-in fallback
+    printf 'env RUSTUP_TOOLCHAIN=%s CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo build -p frankenengine-engine --features governance-surfaces --bin franken_evidence_manifest\n' "$rustup_toolchain" >>"$commands_path" # rch-cargo-allow: command log line for local CI / opt-in fallback
     env \
       "RUSTUP_TOOLCHAIN=${rustup_toolchain}" \
       "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
       "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
-      cargo build -p frankenengine-engine --bin franken_evidence_manifest >&2 # rch-cargo-allow: local CI / explicit opt-in fallback
+      cargo build -p frankenengine-engine --features governance-surfaces --bin franken_evidence_manifest >&2 # rch-cargo-allow: local CI / explicit opt-in fallback
   else
     echo "error: rch is required to build franken_evidence_manifest outside CI (set FRANKEN_EVIDENCE_MANIFEST_BIN, FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1, or run under GITHUB_ACTIONS=true)" >&2
     exit 2
@@ -156,8 +156,20 @@ fi
 # ---------------------------------------------------------------------------
 # Step 3 — content-addressed run manifest
 # ---------------------------------------------------------------------------
-verify_sha="$(sha256sum "$verify_log" | cut -d' ' -f1)"
-events_sha="$(sha256sum "$events_path" | cut -d' ' -f1)"
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$1" | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+  fi
+}
+
+verify_sha="$(sha256_file "$verify_log")"
+events_sha="$(sha256_file "$events_path")"
 jq -n \
   --arg schema_version "${schema_ns}.run-manifest.v1" \
   --arg verdict "$verdict" \

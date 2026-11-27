@@ -49,18 +49,41 @@ run_selftest() {
   local target_dir
   local source_revision
   local exit_code
+  local rch_bin
+  local default_toolchain
+  local toolchain
+  local use_local_ci_runner=false
 
   run_check
+  rch_bin="${RCH_BIN:-rch}"
+  default_toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || true)"
+  toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
+  if ! command -v "${rch_bin}" >/dev/null 2>&1; then
+    if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+      use_local_ci_runner=true
+    else
+      record_failure "rch is required for proof-cost history Cargo tests"
+      exit 2
+    fi
+  fi
   target_dir="${PROOF_COST_HISTORY_INDEX_SMOKE_TARGET_DIR:-/tmp/rch_target_franken_engine_bd_tgc6r}"
   source_revision="$(git -C "${root_dir}" rev-parse HEAD 2>/dev/null || printf unknown)"
 
-  printf '%q ' rch exec -- env "CARGO_TARGET_DIR=${target_dir}" cargo test -p frankenengine-engine --test proof_evidence_index_integration proof_cost_history -- --nocapture >"${commands_path}"
-  printf '\n' >>"${commands_path}"
-
-  set +e
-  rch exec -- env "CARGO_TARGET_DIR=${target_dir}" cargo test -p frankenengine-engine --test proof_evidence_index_integration proof_cost_history -- --nocapture >"${stdout_path}" 2>"${stderr_path}"
-  exit_code=$?
-  set -e
+  if [[ "${use_local_ci_runner}" == true ]]; then
+    printf '%q ' env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" cargo test -p frankenengine-engine --features governance-surfaces --test proof_evidence_index_integration proof_cost_history -- --nocapture >"${commands_path}" # rch-cargo-allow: command log line for local CI / opt-in fallback
+    printf '\n' >>"${commands_path}"
+    set +e
+    env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" cargo test -p frankenengine-engine --features governance-surfaces --test proof_evidence_index_integration proof_cost_history -- --nocapture >"${stdout_path}" 2>"${stderr_path}" # rch-cargo-allow: guarded by GITHUB_ACTIONS=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1
+    exit_code=$?
+    set -e
+  else
+    printf '%q ' "${rch_bin}" exec --require-remote -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" cargo test -p frankenengine-engine --features governance-surfaces --test proof_evidence_index_integration proof_cost_history -- --nocapture >"${commands_path}"
+    printf '\n' >>"${commands_path}"
+    set +e
+    "${rch_bin}" exec --require-remote -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" cargo test -p frankenengine-engine --features governance-surfaces --test proof_evidence_index_integration proof_cost_history -- --nocapture >"${stdout_path}" 2>"${stderr_path}" # rch-cargo-allow: wrapped by "${rch_bin}" exec --require-remote
+    exit_code=$?
+    set -e
+  fi
 
   if detect_rch_local_fallback "${stdout_path}" "${stderr_path}"; then
     record_failure "detected rch local fallback marker"

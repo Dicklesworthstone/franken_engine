@@ -10,14 +10,24 @@ trials="${SIM_SCHEDULER_TRIALS:-3}"
 run_id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 out_dir="${SIM_SCHEDULER_ARTIFACT_DIR:-artifacts/deterministic_sim_scheduler/${run_id}}"
 log_prefix="[deterministic-sim-scheduler]"
+rch_bin="${RCH_BIN:-rch}"
+default_toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || true)"
+export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
 export RUSTC_WRAPPER="${RUSTC_WRAPPER:-}"
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
+export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
+export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${root_dir}/target/deterministic_sim_scheduler}"
 
-if ! command -v rch >/dev/null 2>&1; then
-  echo "${log_prefix} rch is required for Cargo campaign steps" >&2
-  exit 2
+use_local_ci_runner=false
+if ! command -v "${rch_bin}" >/dev/null 2>&1; then
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_local_ci_runner=true
+  else
+    echo "${log_prefix} rch is required for Cargo campaign steps" >&2
+    exit 2
+  fi
 fi
 
 log() {
@@ -42,18 +52,33 @@ require_file() {
 }
 
 run_cargo_step() {
-  rch exec -- env \
-    "RUSTC_WRAPPER=${RUSTC_WRAPPER}" \
-    "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}" \
-    "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" \
-    "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" \
-    cargo "$@"
+  if [[ "${use_local_ci_runner}" == true ]]; then
+    env \
+      "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" \
+      "RUSTC_WRAPPER=${RUSTC_WRAPPER}" \
+      "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}" \
+      "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" \
+      "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG}" \
+      "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG}" \
+      "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" \
+      cargo "$@" # rch-cargo-allow: guarded by GITHUB_ACTIONS=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1
+  else
+    "${rch_bin}" exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" \
+      "RUSTC_WRAPPER=${RUSTC_WRAPPER}" \
+      "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}" \
+      "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" \
+      "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG}" \
+      "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG}" \
+      "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" \
+      cargo "$@"
+  fi
 }
 
 log_json "start" "running" "mode=${mode}"
 mkdir -p "${out_dir}"
 
-run_cargo_step run -p frankenengine-engine --bin franken_deterministic_sim_scheduler_artifacts -- \
+run_cargo_step run -p frankenengine-engine --features governance-surfaces --bin franken_deterministic_sim_scheduler_artifacts -- \
   --out-dir "${out_dir}" \
   --seed "${seed}" \
   --trials "${trials}"
@@ -85,7 +110,7 @@ if [[ "${mode}" == "full" ]]; then
   run_cargo_step test -p frankenengine-engine --test deterministic_sim_scheduler_integration
   run_cargo_step test -p frankenengine-engine --test deterministic_sim_scheduler_enrichment_integration
   run_cargo_step test -p frankenengine-engine --test scheduler_metamorphic_queue_shape
-  run_cargo_step test -p frankenengine-engine --test deterministic_sim_scheduler_artifacts
+  run_cargo_step test -p frankenengine-engine --features governance-surfaces --test deterministic_sim_scheduler_artifacts
 fi
 
 log_json "complete" "pass" "artifact bundle verified"

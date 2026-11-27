@@ -12,6 +12,8 @@
 //! configurable properties of an extensible target. Node v22.2.0 gives this
 //! value; Bun 1.4.2 agrees.
 
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::HybridRouter;
 
 #[test]

@@ -10,6 +10,8 @@
 //! `Object.getOwnPropertyDescriptors`, `Object.defineProperties`, and
 //! `Object.create`'s second argument through Proxy traps and forwarding.
 
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::HybridRouter;
 
 fn eval(source: &str) -> String {

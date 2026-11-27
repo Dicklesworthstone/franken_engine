@@ -8,6 +8,8 @@
 //! value before the next key (7.3.22); they read every descriptor first.
 //! Node v22.2.0 gives this line.
 
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::{
     HybridRouter, JsEngine, QuickJsInspiredNativeEngine, V8InspiredNativeEngine,
 };

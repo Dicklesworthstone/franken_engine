@@ -1,6 +1,8 @@
 //! Classic Script declarations use the realm's global object record. Lexical
 //! declarations, modules, and function locals keep their own environments.
 
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::ast::ParseGoal;
 use frankenengine_engine::baseline_interpreter::InterpreterError;
 use frankenengine_engine::execution_orchestrator::LabFixtureExecutionOrchestratorExt as _;

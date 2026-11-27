@@ -245,14 +245,22 @@ jq -n \
     operator_log: $operator_log
   }' >"${proof_cost_path}"
 
-start_ms="$(date +%s%3N)"
+now_ms() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import time; print(int(time.time() * 1000))'
+  else
+    printf '%s000\n' "$(date +%s)"
+  fi
+}
+
+start_ms="$(now_ms)"
 command_exit=0
 if bash -lc "${FOCUSED_PROOF_COMMAND}" >"${output_path}" 2>&1; then
   command_exit=0
 else
   command_exit=$?
 fi
-end_ms="$(date +%s%3N)"
+end_ms="$(now_ms)"
 duration_ms=$((end_ms - start_ms))
 if [[ -n "${FOCUSED_PROOF_DURATION_MS_OVERRIDE:-}" ]]; then
   duration_ms="${FOCUSED_PROOF_DURATION_MS_OVERRIDE}"

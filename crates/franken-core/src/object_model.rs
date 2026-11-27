@@ -347,7 +347,7 @@ impl<V> LargeKeyedValues<V> {
 
     fn rebuild_buckets(&mut self) {
         self.tombstones = 0;
-        if self.entries.len() > MAX_INDEXABLE_SLOT {
+        if self.entries.len().saturating_sub(1) > MAX_INDEXABLE_SLOT {
             self.buckets.clear();
             return;
         }
@@ -375,6 +375,11 @@ impl<V> LargeKeyedValues<V> {
 
     #[inline]
     fn find_slot(&self, key: &str) -> Option<usize> {
+        self.find_slot_with_hash(key, hash_key(key))
+    }
+
+    #[inline]
+    fn find_slot_with_hash(&self, key: &str, hash: u64) -> Option<usize> {
         let len = self.buckets.len();
         if len == 0 {
             return self.by_name.get(key).copied();
@@ -382,7 +387,7 @@ impl<V> LargeKeyedValues<V> {
         let mask = len - 1;
         let key_bytes = key.as_bytes();
         let key_len = key_bytes.len();
-        let mut idx = (hash_key(key) as usize) & mask;
+        let mut idx = (hash as usize) & mask;
         loop {
             let raw = self.buckets[idx];
             if raw == EMPTY_BUCKET {
@@ -507,17 +512,21 @@ impl<V> LargeKeyedValues<V> {
     }
 
     fn insert(&mut self, key: String, value: V) -> Option<V> {
-        if let Some(slot) = self.find_slot(&key)
+        let hash = hash_key(&key);
+        if let Some(slot) = self.find_slot_with_hash(&key, hash)
             && let Some((_, existing)) = self.entries.get_mut(slot).and_then(Option::as_mut)
         {
             return Some(std::mem::replace(existing, value));
         }
-        let hash = hash_key(&key);
+        self.insert_new_with_hash(key, value, hash);
+        None
+    }
+
+    fn insert_new_with_hash(&mut self, key: String, value: V, hash: u64) {
         let slot = self.entries.len();
         self.by_name.insert(key.clone(), slot);
         self.entries.push(Some((key, value)));
         self.insert_bucket(hash, slot);
-        None
     }
 
     fn remove(&mut self, key: &str) -> Option<V> {
@@ -562,6 +571,13 @@ impl<V> LargeKeyedValues<V> {
         self.rebuild_buckets();
         true
     }
+}
+
+/// Precomputed insertion position from a single lookup when inserting a new
+/// key into [`KeyedValues`], avoiding a redundant second binary search or hash.
+enum KeyedInsertPlan {
+    Small(usize),
+    Large(u64),
 }
 
 /// Most entries [`KeyedValues`] keeps in its sorted vector.
@@ -658,21 +674,60 @@ impl<V> KeyedValues<V> {
     }
 
     fn insert(&mut self, key: String, value: V) -> Option<V> {
+        match self.try_replace_or_plan_insert(&key, value) {
+            Ok(previous) => Some(previous),
+            Err((value, plan)) => {
+                self.finish_insert_new(key, value, plan);
+                None
+            }
+        }
+    }
+
+    #[inline]
+    fn try_replace_or_plan_insert(
+        &mut self,
+        key: &str,
+        value: V,
+    ) -> Result<V, (V, KeyedInsertPlan)> {
         match self {
-            Self::Small(entries) => match Self::small_position(entries, &key) {
-                Ok(index) => Some(std::mem::replace(&mut entries[index].1, value)),
-                Err(index) if entries.len() < SMALL_KEYED_VALUES => {
-                    entries.insert(index, (key, value));
-                    None
+            Self::Small(entries) => match Self::small_position(entries, key) {
+                Ok(index) => Ok(std::mem::replace(&mut entries[index].1, value)),
+                Err(index) => Err((value, KeyedInsertPlan::Small(index))),
+            },
+            Self::Large(large) => {
+                let hash = hash_key(key);
+                if let Some(slot) = large.find_slot_with_hash(key, hash)
+                    && let Some((_, existing)) =
+                        large.entries.get_mut(slot).and_then(Option::as_mut)
+                {
+                    return Ok(std::mem::replace(existing, value));
                 }
-                Err(_) => {
+                Err((value, KeyedInsertPlan::Large(hash)))
+            }
+        }
+    }
+
+    fn finish_insert_new(&mut self, key: String, value: V, plan: KeyedInsertPlan) {
+        match plan {
+            KeyedInsertPlan::Small(index) => match self {
+                Self::Small(entries) if entries.len() < SMALL_KEYED_VALUES => {
+                    entries.insert(index, (key, value));
+                }
+                Self::Small(entries) => {
                     let mut large = LargeKeyedValues::from_small(std::mem::take(entries));
                     large.insert(key, value);
                     *self = Self::Large(Box::new(large));
-                    None
+                }
+                Self::Large(_) => {
+                    let _ = self.insert(key, value);
                 }
             },
-            Self::Large(large) => large.insert(key, value),
+            KeyedInsertPlan::Large(hash) => match self {
+                Self::Large(large) => large.insert_new_with_hash(key, value, hash),
+                Self::Small(_) => {
+                    let _ = self.insert(key, value);
+                }
+            },
         }
     }
 
@@ -1056,32 +1111,41 @@ impl<V> OrderedStringMap<V> {
         if let Some(index) = canonical_array_index(&key) {
             return self.array_entries.insert(index, (key, value));
         }
-        // Property overwrites need neither a second string search nor any
-        // creation-order maintenance. Keep the stored key and its position;
-        // only the old value is returned to the caller.
-        if let Some(previous) = self.by_key.get_mut(&key) {
-            return Some(std::mem::replace(previous, value));
+        // Single-search replace-or-plan: overwrites return immediately without
+        // touching insertion order, and new keys reuse the exact sorted slot or
+        // precomputed hash without searching or hashing twice.
+        let (value, plan) = match self.by_key.try_replace_or_plan_insert(&key, value) {
+            Ok(previous) => return Some(previous),
+            Err(planned) => planned,
+        };
+        if self.sidecars.is_some() {
+            self.maybe_compact_named_string_order(false);
         }
-        self.maybe_compact_named_string_order(false);
         let position = self.string_insertion_order.len();
         self.string_insertion_order.push(key.clone());
         if let Some(sidecars) = self.sidecars.as_deref_mut() {
             if let Some(positions) = sidecars.named_string_positions.as_mut() {
                 positions.insert(key.clone(), position);
             }
-            let exact_key = JsString::from(&key);
-            if let Some(order) = sidecars.exact_string_insertion_order.as_mut() {
-                order.push(exact_key.clone());
-            }
-            if let Some(order) = sidecars.baseline_string_key_order.as_mut()
-                && !order.iter().any(|candidate| candidate == &exact_key)
+            if sidecars.exact_string_insertion_order.is_some()
+                || sidecars.baseline_string_key_order.is_some()
             {
-                order.push(exact_key);
+                let exact_key = JsString::from(&key);
+                if let Some(order) = sidecars.exact_string_insertion_order.as_mut() {
+                    order.push(exact_key.clone());
+                }
+                if let Some(order) = sidecars.baseline_string_key_order.as_mut()
+                    && !order.iter().any(|candidate| candidate == &exact_key)
+                {
+                    order.push(exact_key);
+                }
             }
         }
-        let previous = self.by_key.insert(key, value);
-        self.maybe_build_named_string_positions();
-        previous
+        self.by_key.finish_insert_new(key, value, plan);
+        if self.by_key.len() >= 32 {
+            self.maybe_build_named_string_positions();
+        }
+        None
     }
 
     /// Live non-index well-formed keys in observable creation order. Deleted

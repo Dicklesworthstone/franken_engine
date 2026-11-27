@@ -22,6 +22,7 @@ impl InterpreterCore {
     /// Snapshot-backed execution modes can structurally replace the active
     /// scope chain. Realm-created sloppy globals therefore live in a separate
     /// shared map, while ordinary lexical resolution always retains priority.
+    #[inline]
     pub(super) fn resolve_runtime_name_binding(&self, name: &str) -> Option<ScopeBinding> {
         self.scope_chain
             .resolve(name)
@@ -32,8 +33,10 @@ impl InterpreterCore {
                         .as_ref()
                         .and_then(|globals| globals.get(name))
                         .cloned()
-                } else {
+                } else if !self.realm_dynamic_globals.is_empty() {
                     self.realm_dynamic_globals.get(name).cloned()
+                } else {
+                    None
                 }
             })
     }
@@ -171,7 +174,9 @@ impl InterpreterCore {
                 .cloned()
                 .map(RuntimeNameReference::Resolved)
                 .unwrap_or(RuntimeNameReference::Unresolvable)
-        } else if self.realm_dynamic_globals.contains_key(name)
+        } else if (!self.realm_dynamic_globals.is_empty()
+            && self.realm_dynamic_globals.contains_key(name))
+            || self.has_fast_ordinary_global_own_property(name)
             || self.global_object_binding(None, name)?.is_some()
         {
             // A global-object Reference retains the realm object and property
@@ -292,6 +297,31 @@ impl InterpreterCore {
         }
     }
 
+    /// Allocation-free check for an own property on the ordinary realm global
+    /// object when no callback observation scope or exotic stream state is
+    /// active. Equivalent to `global_object_binding(None, name).is_some()` on
+    /// the positive branch.
+    #[inline]
+    fn has_fast_ordinary_global_own_property(&self, name: &str) -> bool {
+        name != "__proto__"
+            && self.active_inline_callback_context_label.is_none()
+            && self.writable_streams.is_empty()
+            && self.writable_terminal_states.is_empty()
+            && self.name_resolving_global_object().is_some_and(|global| {
+                self.heap.get(global.0 as usize).is_some_and(|object| {
+                    !object.is_import_meta
+                        && !object.is_array
+                        && object.primitive_value.is_none()
+                        && object.array_buffer.is_none()
+                        && object.typed_array.is_none()
+                        && object.data_view.is_none()
+                        && object.brand() != Some(PROXY_TYPE_TAG)
+                        && object.properties.exact_len() == object.properties.len()
+                        && object.properties.contains_key(name)
+                })
+            })
+    }
+
     pub(super) fn global_object_binding(
         &mut self,
         module: Option<&Ir3Module>,
@@ -335,6 +365,7 @@ impl InterpreterCore {
         // in one O(1) lookup with zero `JsString` allocation while preserving
         // identical callback observations and deterministic replay witness folds.
         if let Some(global) = self.name_resolving_global_object()
+            && name != "__proto__"
             && !self
                 .hook
                 .as_ref()
@@ -415,6 +446,9 @@ impl InterpreterCore {
             && self.realm_global_object == Some(global)
             && name != "__proto__"
             && matches!(label, Label::Public)
+            && self
+                .active_execution_context_label()
+                .is_none_or(|context| matches!(context, Label::Public))
             && !self
                 .hook
                 .as_ref()
@@ -429,34 +463,72 @@ impl InterpreterCore {
                 .as_ref()
                 .is_none_or(|pending| matches!(pending, Label::Public))
             && self.mapped_argument_aliases.is_empty()
-            && self.heap.get(global.0 as usize).is_some_and(|object| {
-                !object.is_import_meta
-                    && !object.is_array
-                    && !object.is_frozen
-                    && object.primitive_value.is_none()
-                    && object.array_buffer.is_none()
-                    && object.typed_array.is_none()
-                    && object.data_view.is_none()
-                    && object.brand() != Some(PROXY_TYPE_TAG)
-                    && object.properties.exact_len() == object.properties.len()
-                    && object.property_labels.is_empty()
-                    && object
-                        .properties
-                        .get(name)
-                        .is_some_and(|existing| !matches!(existing, Value::Accessor { .. }))
-                    && object.own_property_attributes(&key).writable
-            })
+            && self.writable_streams.is_empty()
+            && self.writable_terminal_states.is_empty()
         {
-            if self.active_inline_callback_context_label.is_some() {
-                if strict {
-                    self.json_charge_work()?;
+            let fast_slot_and_bytes = self.heap.get(global.0 as usize).and_then(|object| {
+                if object.is_import_meta
+                    || object.is_array
+                    || object.is_frozen
+                    || object.primitive_value.is_some()
+                    || object.array_buffer.is_some()
+                    || object.typed_array.is_some()
+                    || object.data_view.is_some()
+                    || object.brand() == Some(PROXY_TYPE_TAG)
+                    || object.properties.exact_len() != object.properties.len()
+                    || !object.property_labels.is_empty()
+                {
+                    return None;
                 }
-                self.check_temporary_memory_budget(0)?;
-                for _ in 0..4 {
-                    self.json_charge_work()?;
+                let slot = object.properties.ordinary_slot_of(name)?;
+                let existing = object.properties.get_ordinary_slot(slot)?;
+                if matches!(existing, Value::Accessor { .. }) {
+                    return None;
                 }
-            }
-            if self.try_update_existing_ordinary_data_property(global, name, &value)? {
+                if !object.own_property_attributes(&key).writable {
+                    return None;
+                }
+                Some((slot, Self::estimate_property_entry_bytes(name, existing)))
+            });
+            if let Some((slot, previous_bytes)) = fast_slot_and_bytes {
+                if self.active_inline_callback_context_label.is_some() {
+                    if strict {
+                        self.json_charge_work()?;
+                    }
+                    self.check_temporary_memory_budget(0)?;
+                    for _ in 0..4 {
+                        self.json_charge_work()?;
+                    }
+                }
+                validate_symbol_value(&self.symbol_state, &value).map_err(|got| {
+                    InterpreterError::TypeError {
+                        expected: "resolved Symbol value".to_string(),
+                        got,
+                    }
+                })?;
+                let new_bytes = Self::estimate_property_entry_bytes(name, &value);
+                let requested_bytes = self
+                    .estimated_memory_bytes
+                    .saturating_sub(previous_bytes)
+                    .saturating_add(new_bytes);
+                if self.memory_request_exceeds_budget(
+                    requested_bytes,
+                    self.config.max_total_memory_bytes,
+                ) {
+                    return Err(
+                        self.memory_budget_error(requested_bytes, self.heap_object_count_u32())
+                    );
+                }
+                let heap_index = global.0 as usize;
+                self.mutate_heap(|heap| {
+                    if let Some(object) = heap.get_mut(heap_index)
+                        && let Some(cell) = object.properties.get_ordinary_slot_mut(slot)
+                    {
+                        *cell = value;
+                    }
+                });
+                self.estimated_memory_bytes = requested_bytes;
+                self.gc_write_barrier(global);
                 return Ok(());
             }
         }
@@ -750,7 +822,9 @@ impl InterpreterCore {
         // replaced this property after the Reference was captured, it is still
         // the property this PutValue updates; a newly appearing lexical binding
         // must not steal the write.
-        if let Some(binding) = self.realm_dynamic_globals.get(name).cloned() {
+        if !self.realm_dynamic_globals.is_empty()
+            && let Some(binding) = self.realm_dynamic_globals.get(name).cloned()
+        {
             return self.put_resolved_runtime_name_binding(name, binding, value);
         }
         // Once the realm has its global object, a sloppy global is a property
@@ -815,12 +889,60 @@ impl InterpreterCore {
             self.put_resolved_runtime_name_binding(name, binding, value)
         } else if let Some(outcome) = Self::put_read_only_global_value(name, strict) {
             outcome
-        } else if self.active_generated_function_artifact.is_none()
-            && self.global_object_binding(module, name)?.is_some()
-        {
-            // A property of the global object is a binding, in strict code
-            // too (`globalThis.x = 1; x = 2`).
-            self.put_realm_runtime_name_labeled(module, name, value, label, strict)
+        } else if self.active_generated_function_artifact.is_none() {
+            // Fast path for ordinary own data properties on the realm global
+            // object (e.g. Script `var` loop variables): skips the redundant
+            // `JsString` allocation and `proxy_aware_has_runtime_property` walk
+            // in `global_object_binding` while preserving identical observation
+            // ticks when an inline callback scope is active.
+            if name != "__proto__"
+                && self.realm_dynamic_globals.is_empty()
+                && self.writable_streams.is_empty()
+                && self.writable_terminal_states.is_empty()
+                && let Some(global) = self.realm_global_object
+                && let Some(stored_label) = self.heap.get(global.0 as usize).and_then(|object| {
+                    if object.is_import_meta
+                        || object.is_array
+                        || object.primitive_value.is_some()
+                        || object.array_buffer.is_some()
+                        || object.typed_array.is_some()
+                        || object.data_view.is_some()
+                        || object.brand() == Some(PROXY_TYPE_TAG)
+                        || object.properties.exact_len() != object.properties.len()
+                    {
+                        return None;
+                    }
+                    let existing = object.properties.get(name)?;
+                    if matches!(existing, Value::Accessor { .. }) {
+                        return None;
+                    }
+                    if self.active_inline_callback_context_label.is_some() {
+                        Some(if object.property_labels.is_empty() {
+                            Label::Public
+                        } else {
+                            object
+                                .property_labels
+                                .get(name)
+                                .cloned()
+                                .unwrap_or(Label::Public)
+                        })
+                    } else {
+                        Some(Label::Public)
+                    }
+                })
+            {
+                if self.active_inline_callback_context_label.is_some() {
+                    self.reflect_observe_own_data_property(global, &stored_label)?;
+                }
+                return self.put_global_object_name(module, global, name, value, label, strict);
+            }
+            if self.global_object_binding(module, name)?.is_some() {
+                // A property of the global object is a binding, in strict code
+                // too (`globalThis.x = 1; x = 2`).
+                self.put_realm_runtime_name_labeled(module, name, value, label, strict)
+            } else {
+                self.put_unresolvable_runtime_name(module, name, value, label, strict)
+            }
         } else {
             self.put_unresolvable_runtime_name(module, name, value, label, strict)
         }

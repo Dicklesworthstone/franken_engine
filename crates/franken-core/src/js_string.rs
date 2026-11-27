@@ -195,7 +195,22 @@ impl Text {
     /// Reuse the thin Arc carrier for indexed flat leaves without widening
     /// JsString or Value. Ordinary short, ASCII and three-byte BMP text keeps
     /// its original flat representation.
+    #[inline]
     fn well_formed(text: Arc<str>, utf16_len: usize) -> Self {
+        // Mirror `access::SparseIndex::for_text`: short/copy-sized, ASCII, and
+        // pure 3-byte BMP strings never allocate a sparse UTF-16 index.
+        if text.len() <= CONCAT_COPY_MAX_BYTES
+            || utf16_len < 512
+            || text.len() == utf16_len
+            || utf16_len.checked_mul(3) == Some(text.len())
+        {
+            return Self::Flat(text);
+        }
+        Self::well_formed_slow(text, utf16_len)
+    }
+
+    #[cold]
+    fn well_formed_slow(text: Arc<str>, utf16_len: usize) -> Self {
         let index = access::SparseIndex::for_text(&text, utf16_len);
         if !index.enabled() {
             return Self::Flat(text);
@@ -232,6 +247,7 @@ impl Text {
     }
 
     /// The UTF-8 length, without joining.
+    #[inline]
     fn len(&self) -> usize {
         match self {
             Self::Flat(text) => text.len(),
@@ -239,6 +255,7 @@ impl Text {
         }
     }
 
+    #[inline]
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -275,22 +292,39 @@ impl Deref for Text {
 }
 
 impl PartialEq for Text {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.len() == other.len() && self.cmp_streaming(other).is_eq()
+        match (self, other) {
+            (Self::Flat(left), Self::Flat(right)) => {
+                Arc::ptr_eq(left, right) || left.as_bytes() == right.as_bytes()
+            }
+            _ => self.len() == other.len() && self.cmp_streaming(other).is_eq(),
+        }
     }
 }
 
 impl Eq for Text {}
 
 impl PartialOrd for Text {
+    #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for Text {
+    #[inline]
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.cmp_streaming(other)
+        match (self, other) {
+            (Self::Flat(left), Self::Flat(right)) => {
+                if Arc::ptr_eq(left, right) {
+                    std::cmp::Ordering::Equal
+                } else {
+                    left.as_bytes().cmp(right.as_bytes())
+                }
+            }
+            _ => self.cmp_streaming(other),
+        }
     }
 }
 
@@ -449,9 +483,19 @@ impl fmt::Debug for JsString {
 }
 
 impl JsString {
+    #[inline]
+    fn empty_utf8() -> Arc<str> {
+        static EMPTY: OnceLock<Arc<str>> = OnceLock::new();
+        Arc::clone(EMPTY.get_or_init(|| Arc::from("")))
+    }
+
     /// The empty string.
+    #[inline]
     pub fn empty() -> Self {
-        Self::well_formed(Arc::from(""))
+        Self {
+            utf8: Text::Flat(Self::empty_utf8()),
+            shape: Shape::WellFormed { utf16_len: 0 },
+        }
     }
 
     /// A well-formed string, its UTF-16 length counted from the UTF-8 bytes
@@ -609,6 +653,7 @@ impl JsString {
     /// kept since the string was built. Counting it on each call made every
     /// `s.length`, `s[i]` and `charCodeAt` on a long string proportional to
     /// its length (bd-9vouw.403, bd-9vouw.467).
+    #[inline]
     pub fn utf16_len(&self) -> usize {
         match &self.shape {
             Shape::WellFormed { utf16_len } => *utf16_len,
@@ -619,12 +664,14 @@ impl JsString {
     /// The UTF-8 projection's byte length. This inherent method shadows
     /// `str::len` reached through [`Deref`], so length checks and memory
     /// estimates on a concatenation do not join it (bd-9vouw.468).
+    #[inline]
     pub fn len(&self) -> usize {
         self.utf8.len()
     }
 
     /// True for the empty string; shadows `str::is_empty` like
     /// [`JsString::len`].
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.utf8.len() == 0
     }
@@ -739,13 +786,42 @@ impl JsString {
     }
 
     /// Two well-formed strings copied into one buffer.
+    ///
+    /// Short results (`<= CONCAT_COPY_MAX_BYTES`) assemble in a stack buffer and
+    /// materialize directly into one `Arc<str>`, avoiding the intermediate
+    /// `String` heap allocation and second copy on every hot `+` concatenation.
     fn copied(left: &JsString, right: &JsString, shape: Shape) -> JsString {
-        let mut text = String::with_capacity(left.utf8.len() + right.utf8.len());
-        text.push_str(&left.utf8);
-        text.push_str(&right.utf8);
-        let utf16_len = left.utf16_len() + right.utf16_len();
+        const SMALL_STACK_BYTES: usize = 128;
+        let left_str = left.utf8.as_str();
+        let right_str = right.utf8.as_str();
+        let left_len = left_str.len();
+        let total_len = left_len + right_str.len();
+        let arc: Arc<str> = if total_len <= SMALL_STACK_BYTES {
+            let mut buf = [0u8; SMALL_STACK_BYTES];
+            buf[..left_len].copy_from_slice(left_str.as_bytes());
+            buf[left_len..total_len].copy_from_slice(right_str.as_bytes());
+            let joined = std::str::from_utf8(&buf[..total_len])
+                .expect("concatenation of valid UTF-8 strings is valid UTF-8");
+            Arc::from(joined)
+        } else if total_len <= CONCAT_COPY_MAX_BYTES {
+            let mut buf = [0u8; CONCAT_COPY_MAX_BYTES];
+            buf[..left_len].copy_from_slice(left_str.as_bytes());
+            buf[left_len..total_len].copy_from_slice(right_str.as_bytes());
+            let joined = std::str::from_utf8(&buf[..total_len])
+                .expect("concatenation of valid UTF-8 strings is valid UTF-8");
+            Arc::from(joined)
+        } else {
+            let mut text = String::with_capacity(total_len);
+            text.push_str(left_str);
+            text.push_str(right_str);
+            Arc::from(text)
+        };
+        let utf16_len = match shape {
+            Shape::WellFormed { utf16_len } => utf16_len,
+            Shape::Exact(_) => left.utf16_len() + right.utf16_len(),
+        };
         Self {
-            utf8: Text::well_formed(Arc::from(text), utf16_len),
+            utf8: Text::well_formed(arc, utf16_len),
             shape,
         }
     }
@@ -1001,13 +1077,21 @@ impl fmt::Display for JsString {
 }
 
 impl From<&str> for JsString {
+    #[inline]
     fn from(value: &str) -> Self {
+        if value.is_empty() {
+            return Self::empty();
+        }
         Self::well_formed(Arc::from(value))
     }
 }
 
 impl From<String> for JsString {
+    #[inline]
     fn from(value: String) -> Self {
+        if value.is_empty() {
+            return Self::empty();
+        }
         Self::well_formed(Arc::from(value))
     }
 }
@@ -2495,5 +2579,48 @@ mod tests {
             assert_eq!(result, Err("invalid form"));
             assert_eq!(input.code_units_vec(), before);
         }
+    }
+
+    #[test]
+    fn stack_buffered_concat_and_inline_flat_ordering_match_boundary_lengths() {
+        // Test empty, <= 128 B (small stack buffer), 129..=1024 B (medium stack
+        // buffer), and > 1024 B (rope) boundaries including multi-byte UTF-8.
+        let empty = JsString::from("");
+        assert!(empty.is_empty());
+        assert_eq!(empty, JsString::empty());
+
+        for (left_len, right_len) in [
+            (1usize, 1usize),
+            (64, 64),     // exactly 128 B
+            (64, 65),     // 129 B (medium stack buffer)
+            (512, 511),   // 1023 B (< CONCAT_COPY_MAX_BYTES)
+            (512, 512),   // 1024 B (rope threshold)
+            (1024, 1024), // 2048 B (rope)
+        ] {
+            let l_str = "a".repeat(left_len);
+            let r_str = "b".repeat(right_len);
+            let joined = JsString::from(l_str.as_str()).concat(&JsString::from(r_str.as_str()));
+            let expected = format!("{l_str}{r_str}");
+            assert_eq!(joined.as_str(), Some(expected.as_str()));
+            assert_eq!(joined.len(), expected.len());
+            assert_eq!(joined.utf16_len(), expected.len());
+        }
+
+        // Multi-byte UTF-8 across the 128-byte and 1024-byte stack boundaries.
+        let l_uni = "é😀".repeat(20); // 120 bytes
+        let r_uni = "Ω🚀".repeat(5); // 30 bytes -> 150 bytes total
+        let joined_uni = JsString::from(l_uni.as_str()).concat(&JsString::from(r_uni.as_str()));
+        let expected_uni = format!("{l_uni}{r_uni}");
+        assert_eq!(joined_uni.as_str(), Some(expected_uni.as_str()));
+        assert_eq!(joined_uni.utf16_len(), expected_uni.encode_utf16().count());
+
+        // Flat Ord / PartialEq agreement with &str including Arc::ptr_eq sharing.
+        let a = JsString::from("alpha");
+        let a_clone = a.clone();
+        let b = JsString::from("beta");
+        assert_eq!(a, a_clone);
+        assert_eq!(a.cmp(&a_clone), std::cmp::Ordering::Equal);
+        assert!(a < b);
+        assert!(b > a);
     }
 }

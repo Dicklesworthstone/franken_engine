@@ -8,8 +8,9 @@ source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
 cargo_build_jobs="${CARGO_BUILD_JOBS:-1}"
+cargo_incremental="${CARGO_INCREMENTAL:-0}"
 artifact_root="${DOCS_ACCURACY_GATE_ARTIFACT_ROOT:-artifacts/docs_accuracy_gate}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -36,18 +37,34 @@ replay_command="./scripts/e2e/docs_accuracy_gate_smoke.sh ${mode}"
 
 mkdir -p "$run_dir" "$step_logs_dir"
 
-if ! command -v rch >/dev/null 2>&1; then
+if ! command -v rch >/dev/null 2>&1 \
+  && [[ "${GITHUB_ACTIONS:-}" != "true" && "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" != "1" ]]; then
   echo "rch is required for docs accuracy gate heavy commands" >&2
   exit 2
 fi
 
 run_rch() {
-  timeout "${rch_timeout_seconds}" \
-    rch exec -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
-    "$@"
+  if command -v rch >/dev/null 2>&1; then
+    timeout "${rch_timeout_seconds}" \
+      rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=${cargo_incremental}" \
+      "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+      "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+      "$@"
+  else
+    timeout "${rch_timeout_seconds}" \
+      env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=${cargo_incremental}" \
+      "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+      "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+      "$@" # rch-cargo-allow: local CI / explicit opt-in fallback
+  fi
 }
 
 rch_strip_ansi() {
@@ -80,9 +97,6 @@ rch_reject_local_fallback() {
 }
 
 declare -a commands_run=()
-declare -a missing_operator_docs=()
-declare -a missing_observability_guidance=()
-declare -a contradictory_behaviors=()
 failed_command=""
 manifest_written=false
 step_log_index=0
@@ -364,7 +378,7 @@ EOF
   fi
 
   run_step "${command_text}" \
-    cargo run -p frankenengine-engine --bin frankenctl_docs_accuracy_builder -- --output "${inventory_path}" || return 1
+    cargo run -p frankenengine-engine --bin frankenctl_docs_accuracy_builder -- --output "${inventory_path}" || return 1 # rch-cargo-allow: delegated to run_step -> run_rch
 
   return 0
 }
@@ -422,7 +436,7 @@ EOF
   fi
 
   run_step "${command_text}" \
-    cargo run -p frankenengine-engine --bin frankenctl_docs_accuracy_evaluator -- --inventory "${inventory_path}" --output "${gate_report_path}" || return 1
+    cargo run -p frankenengine-engine --bin frankenctl_docs_accuracy_evaluator -- --inventory "${inventory_path}" --output "${gate_report_path}" || return 1 # rch-cargo-allow: delegated to run_step -> run_rch
 
   return 0
 }
@@ -448,7 +462,7 @@ $(jq -r '.verdict' "$gate_report_path")
 - **Total surfaces**: $(jq '.total_surfaces' "$gate_report_path")
 - **Aligned surfaces**: $(jq '.aligned_count' "$gate_report_path")
 - **Drifted surfaces**: $(jq '.drifted_count' "$gate_report_path")
-- **Alignment rate**: $(jq '.alignment_rate_millionths' "$gate_report_path")/1M ($(echo "scale=1; $(jq '.alignment_rate_millionths' "$gate_report_path") / 10000" | bc)%)
+- **Alignment rate**: $(jq '.alignment_rate_millionths' "$gate_report_path")/1M ($(awk -v v="$(jq '.alignment_rate_millionths' "$gate_report_path")" 'BEGIN { printf "%.1f", v / 10000 }')%)
 
 ## Drift Distribution
 
@@ -491,26 +505,26 @@ run_mode() {
   case "$mode" in
   check)
     run_step "cargo check -p frankenengine-engine --lib --test docs_accuracy_gate_integration" \
-      cargo check -p frankenengine-engine --lib --test docs_accuracy_gate_integration || mode_exit=$?
+      cargo check -p frankenengine-engine --lib --test docs_accuracy_gate_integration || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
     ;;
   test)
     run_step "cargo test -p frankenengine-engine --test docs_accuracy_gate_integration" \
-      cargo test -p frankenengine-engine --test docs_accuracy_gate_integration || mode_exit=$?
+      cargo test -p frankenengine-engine --test docs_accuracy_gate_integration || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
     ;;
   clippy)
     run_step "cargo clippy -p frankenengine-engine --lib --test docs_accuracy_gate_integration -- -D warnings" \
-      cargo clippy -p frankenengine-engine --lib --test docs_accuracy_gate_integration -- -D warnings || mode_exit=$?
+      cargo clippy -p frankenengine-engine --lib --test docs_accuracy_gate_integration -- -D warnings || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
     ;;
   ci)
     run_step "cargo check -p frankenengine-engine --lib --test docs_accuracy_gate_integration" \
-      cargo check -p frankenengine-engine --lib --test docs_accuracy_gate_integration || mode_exit=$?
+      cargo check -p frankenengine-engine --lib --test docs_accuracy_gate_integration || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
     if [[ "$mode_exit" -eq 0 ]]; then
       run_step "cargo test -p frankenengine-engine --test docs_accuracy_gate_integration" \
-        cargo test -p frankenengine-engine --test docs_accuracy_gate_integration || mode_exit=$?
+        cargo test -p frankenengine-engine --test docs_accuracy_gate_integration || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
     fi
     if [[ "$mode_exit" -eq 0 ]]; then
       run_step "cargo clippy -p frankenengine-engine --lib --test docs_accuracy_gate_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --lib --test docs_accuracy_gate_integration -- -D warnings || mode_exit=$?
+        cargo clippy -p frankenengine-engine --lib --test docs_accuracy_gate_integration -- -D warnings || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
     fi
     ;;
   *)

@@ -8,7 +8,7 @@ source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
 cargo_build_jobs="${CARGO_BUILD_JOBS:-1}"
 cargo_incremental="${CARGO_INCREMENTAL:-0}"
 artifact_root="${RGC_ENGINE_PRODUCT_BLOCKER_LEDGER_ARTIFACT_ROOT:-artifacts/rgc_engine_product_blocker_ledger}"
@@ -74,19 +74,34 @@ if ! jq -e '.' "$contract_json" >/dev/null 2>&1; then
   exit 1
 fi
 
-if ! command -v rch >/dev/null 2>&1; then
+if ! command -v rch >/dev/null 2>&1 \
+  && [[ "${GITHUB_ACTIONS:-}" != "true" && "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" != "1" ]]; then
   echo "rch is required for RGC engine-product blocker ledger heavy commands" >&2
   exit 2
 fi
 
 run_rch() {
-  timeout "${rch_timeout_seconds}" \
-    rch exec -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
-    "CARGO_INCREMENTAL=${cargo_incremental}" \
-    "$@"
+  if command -v rch >/dev/null 2>&1; then
+    timeout "${rch_timeout_seconds}" \
+      rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=${cargo_incremental}" \
+      "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+      "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+      "$@"
+  else
+    timeout "${rch_timeout_seconds}" \
+      env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=${cargo_incremental}" \
+      "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+      "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+      "$@" # rch-cargo-allow: local CI / explicit opt-in fallback
+  fi
 }
 
 rch_strip_ansi() {
@@ -244,8 +259,9 @@ run_emit_bundle_step() {
     extra_args+=(--engine-commit-timestamp-utc "${engine_commit_timestamp_utc}")
   fi
 
+  local -a emit_cmd=(cargo run -p frankenengine-engine --features governance-surfaces --bin franken_engine_product_blocker_ledger --) # rch-cargo-allow: delegated to run_step -> run_rch
   run_step "cargo run -p frankenengine-engine --features governance-surfaces --bin franken_engine_product_blocker_ledger -- --artifact-dir ${run_dir} --beads-json ${beads_snapshot_path} --support-contract-json ${support_contract_json} --corpus-results-json ${copied_corpus_results_path}" \
-    cargo run -p frankenengine-engine --features governance-surfaces --bin franken_engine_product_blocker_ledger -- \
+    "${emit_cmd[@]}" \
       --artifact-dir "${run_dir}" \
       --beads-json "${beads_snapshot_path}" \
       --support-contract-json "${support_contract_json}" \
@@ -515,35 +531,35 @@ run_mode() {
     ;;
   check)
     run_step "cargo check -p frankenengine-engine --features governance-surfaces --bin franken_engine_product_blocker_ledger --test engine_product_blocker_ledger" \
-      cargo check -p frankenengine-engine --features governance-surfaces --bin franken_engine_product_blocker_ledger --test engine_product_blocker_ledger || mode_exit=$?
+      cargo check -p frankenengine-engine --features governance-surfaces --bin franken_engine_product_blocker_ledger --test engine_product_blocker_ledger || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
     if [[ "${mode_exit}" -eq 0 ]]; then
       run_emit_bundle_step || mode_exit=$?
     fi
     ;;
   test)
     run_step "cargo test -p frankenengine-engine --features governance-surfaces --test engine_product_blocker_ledger" \
-      cargo test -p frankenengine-engine --features governance-surfaces --test engine_product_blocker_ledger || mode_exit=$?
+      cargo test -p frankenengine-engine --features governance-surfaces --test engine_product_blocker_ledger || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
     if [[ "${mode_exit}" -eq 0 ]]; then
       run_emit_bundle_step || mode_exit=$?
     fi
     ;;
   clippy)
     run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_engine_product_blocker_ledger --test engine_product_blocker_ledger -- -D warnings" \
-      cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_engine_product_blocker_ledger --test engine_product_blocker_ledger -- -D warnings || mode_exit=$?
+      cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_engine_product_blocker_ledger --test engine_product_blocker_ledger -- -D warnings || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
     if [[ "${mode_exit}" -eq 0 ]]; then
       run_emit_bundle_step || mode_exit=$?
     fi
     ;;
   ci)
     run_step "cargo check -p frankenengine-engine --features governance-surfaces --bin franken_engine_product_blocker_ledger --test engine_product_blocker_ledger" \
-      cargo check -p frankenengine-engine --features governance-surfaces --bin franken_engine_product_blocker_ledger --test engine_product_blocker_ledger || mode_exit=$?
+      cargo check -p frankenengine-engine --features governance-surfaces --bin franken_engine_product_blocker_ledger --test engine_product_blocker_ledger || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
     if [[ "${mode_exit}" -eq 0 ]]; then
       run_step "cargo test -p frankenengine-engine --features governance-surfaces --test engine_product_blocker_ledger" \
-        cargo test -p frankenengine-engine --features governance-surfaces --test engine_product_blocker_ledger || mode_exit=$?
+        cargo test -p frankenengine-engine --features governance-surfaces --test engine_product_blocker_ledger || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
     fi
     if [[ "${mode_exit}" -eq 0 ]]; then
       run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_engine_product_blocker_ledger --test engine_product_blocker_ledger -- -D warnings" \
-        cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_engine_product_blocker_ledger --test engine_product_blocker_ledger -- -D warnings || mode_exit=$?
+        cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_engine_product_blocker_ledger --test engine_product_blocker_ledger -- -D warnings || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
     fi
     if [[ "${mode_exit}" -eq 0 ]]; then
       run_emit_bundle_step || mode_exit=$?

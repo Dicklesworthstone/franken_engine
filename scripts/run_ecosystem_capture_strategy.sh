@@ -294,21 +294,21 @@ write_trace_ids
 
 case "$mode" in
   check)
-    run_remote_gate cargo_check cargo check -p frankenengine-engine --test ecosystem_capture_strategy
+    run_remote_gate cargo_check cargo check -p frankenengine-engine --test ecosystem_capture_strategy # rch-cargo-allow: delegated to run_remote_gate
     ;;
   test)
-    run_remote_gate cargo_test cargo test -p frankenengine-engine --test ecosystem_capture_strategy
+    run_remote_gate cargo_test cargo test -p frankenengine-engine --test ecosystem_capture_strategy # rch-cargo-allow: delegated to run_remote_gate
     ;;
   clippy)
-    run_remote_gate cargo_clippy cargo clippy -p frankenengine-engine --test ecosystem_capture_strategy -- -D warnings
+    run_remote_gate cargo_clippy cargo clippy -p frankenengine-engine --test ecosystem_capture_strategy -- -D warnings # rch-cargo-allow: delegated to run_remote_gate
     ;;
   bundle)
     bundle_local_artifacts
     ;;
   ci)
-    run_remote_gate cargo_check cargo check -p frankenengine-engine --test ecosystem_capture_strategy
-    run_remote_gate cargo_test cargo test -p frankenengine-engine --test ecosystem_capture_strategy
-    run_remote_gate cargo_clippy cargo clippy -p frankenengine-engine --test ecosystem_capture_strategy -- -D warnings
+    run_remote_gate cargo_check cargo check -p frankenengine-engine --test ecosystem_capture_strategy # rch-cargo-allow: delegated to run_remote_gate
+    run_remote_gate cargo_test cargo test -p frankenengine-engine --test ecosystem_capture_strategy # rch-cargo-allow: delegated to run_remote_gate
+    run_remote_gate cargo_clippy cargo clippy -p frankenengine-engine --test ecosystem_capture_strategy -- -D warnings # rch-cargo-allow: delegated to run_remote_gate
     bundle_local_artifacts
     ;;
   *)

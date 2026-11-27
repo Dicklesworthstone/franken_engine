@@ -46,6 +46,14 @@ EXAMPLES:
 EOF
 }
 
+file_size_bytes() {
+    local path="$1"
+    stat -c '%s' "$path" 2>/dev/null \
+        || stat -f '%z' "$path" 2>/dev/null \
+        || wc -c <"$path" 2>/dev/null | tr -d '[:space:]' \
+        || echo "unknown"
+}
+
 # Find latest complete test run
 find_latest_complete() {
     if [[ ! -d "$ARTIFACTS_BASE" ]]; then
@@ -54,16 +62,17 @@ find_latest_complete() {
     fi
 
     local latest=""
+    local timestamp test_count
     for dir in "$ARTIFACTS_BASE"/*; do
         if [[ -d "$dir" ]]; then
-            local timestamp=$(basename "$dir")
+            timestamp="$(basename "$dir")"
             local events_file="$dir/events.jsonl"
             local manifest_file="$dir/run_manifest.json"
 
             # Check if run is complete (has events and manifest)
             if [[ -f "$events_file" && -f "$manifest_file" ]]; then
                 # Count total tests in events file
-                local test_count=$(wc -l < "$events_file" 2>/dev/null || echo "0")
+                test_count="$(wc -l < "$events_file" 2>/dev/null | tr -d '[:space:]' || echo "0")"
                 if [[ "$test_count" -gt 0 ]]; then
                     if [[ -z "$latest" || "$timestamp" > "$latest" ]]; then
                         latest="$timestamp"
@@ -93,9 +102,10 @@ list_test_runs() {
     echo
 
     local found_any=false
+    local timestamp
     for dir in "$ARTIFACTS_BASE"/*; do
         if [[ -d "$dir" ]]; then
-            local timestamp=$(basename "$dir")
+            timestamp="$(basename "$dir")"
             local events_file="$dir/events.jsonl"
             local manifest_file="$dir/run_manifest.json"
 
@@ -173,16 +183,17 @@ show_latest() {
         local passed=0
         local failed=0
 
+        local test_name status duration error
         while IFS= read -r line; do
-            local test_name=$(echo "$line" | jq -r '.test_name')
-            local status=$(echo "$line" | jq -r '.status')
-            local duration=$(echo "$line" | jq -r '.duration_ms')
+            test_name="$(echo "$line" | jq -r '.test_name')"
+            status="$(echo "$line" | jq -r '.status')"
+            duration="$(echo "$line" | jq -r '.duration_ms')"
 
             if [[ "$status" == "pass" ]]; then
                 echo -e "  ${GREEN}✓${NC} $test_name (${duration}ms)"
                 passed=$((passed + 1))
             else
-                local error=$(echo "$line" | jq -r '.error // "unknown error"')
+                error="$(echo "$line" | jq -r '.error // "unknown error"')"
                 echo -e "  ${RED}✗${NC} $test_name (${duration}ms) - $error"
                 failed=$((failed + 1))
             fi
@@ -243,9 +254,10 @@ analyze_test() {
 
     # Basic statistics
     if [[ -f "$events_file" ]]; then
-        local total_tests=$(wc -l < "$events_file")
-        local passed_tests=$(grep -c '"status":"pass"' "$events_file" 2>/dev/null || echo "0")
-        local failed_tests=$(grep -c '"status":"fail"' "$events_file" 2>/dev/null || echo "0")
+        local total_tests passed_tests failed_tests
+        total_tests="$(wc -l < "$events_file" | tr -d '[:space:]')"
+        passed_tests="$(grep -c '"status":"pass"' "$events_file" 2>/dev/null || echo "0")"
+        failed_tests="$(grep -c '"status":"fail"' "$events_file" 2>/dev/null || echo "0")"
 
         echo "Test Statistics:"
         echo "  Total Tests: $total_tests"
@@ -261,10 +273,11 @@ analyze_test() {
         local min_duration=999999
         local slowest_test=""
         local fastest_test=""
+        local test_name duration status error
 
         while IFS= read -r line; do
-            local test_name=$(echo "$line" | jq -r '.test_name')
-            local duration=$(echo "$line" | jq -r '.duration_ms')
+            test_name="$(echo "$line" | jq -r '.test_name')"
+            duration="$(echo "$line" | jq -r '.duration_ms')"
 
             if [[ "$duration" =~ ^[0-9]+$ ]]; then
                 total_duration=$((total_duration + duration))
@@ -294,10 +307,10 @@ analyze_test() {
         if [[ $failed_tests -gt 0 ]]; then
             echo "Failed Tests Details:"
             while IFS= read -r line; do
-                local status=$(echo "$line" | jq -r '.status')
+                status="$(echo "$line" | jq -r '.status')"
                 if [[ "$status" == "fail" ]]; then
-                    local test_name=$(echo "$line" | jq -r '.test_name')
-                    local error=$(echo "$line" | jq -r '.error')
+                    test_name="$(echo "$line" | jq -r '.test_name')"
+                    error="$(echo "$line" | jq -r '.error')"
                     echo "  - $test_name: $error"
                 fi
             done < "$events_file"
@@ -308,18 +321,18 @@ analyze_test() {
     # File sizes
     echo "Artifact Files:"
     if [[ -f "$events_file" ]]; then
-        echo "  events.jsonl: $(stat -c%s "$events_file" 2>/dev/null || stat -f%z "$events_file" 2>/dev/null || echo "unknown") bytes"
+        echo "  events.jsonl: $(file_size_bytes "$events_file") bytes"
     fi
     if [[ -f "$manifest_file" ]]; then
-        echo "  run_manifest.json: $(stat -c%s "$manifest_file" 2>/dev/null || stat -f%z "$manifest_file" 2>/dev/null || echo "unknown") bytes"
+        echo "  run_manifest.json: $(file_size_bytes "$manifest_file") bytes"
     fi
     local commands_file="$dir/commands.txt"
     if [[ -f "$commands_file" ]]; then
-        echo "  commands.txt: $(stat -c%s "$commands_file" 2>/dev/null || stat -f%z "$commands_file" 2>/dev/null || echo "unknown") bytes"
+        echo "  commands.txt: $(file_size_bytes "$commands_file") bytes"
     fi
     local golden_file="$dir/golden_vectors.json"
     if [[ -f "$golden_file" ]]; then
-        echo "  golden_vectors.json: $(stat -c%s "$golden_file" 2>/dev/null || stat -f%z "$golden_file" 2>/dev/null || echo "unknown") bytes"
+        echo "  golden_vectors.json: $(file_size_bytes "$golden_file") bytes"
     fi
 }
 
@@ -356,8 +369,9 @@ compare_tests() {
         # Performance comparison
         local total1=0
         local count1=0
+        local duration
         while IFS= read -r line; do
-            local duration=$(echo "$line" | jq -r '.duration_ms')
+            duration="$(echo "$line" | jq -r '.duration_ms')"
             if [[ "$duration" =~ ^[0-9]+$ ]]; then
                 total1=$((total1 + duration))
                 count1=$((count1 + 1))
@@ -367,7 +381,7 @@ compare_tests() {
         local total2=0
         local count2=0
         while IFS= read -r line; do
-            local duration=$(echo "$line" | jq -r '.duration_ms')
+            duration="$(echo "$line" | jq -r '.duration_ms')"
             if [[ "$duration" =~ ^[0-9]+$ ]]; then
                 total2=$((total2 + duration))
                 count2=$((count2 + 1))
@@ -404,7 +418,8 @@ cleanup_artifacts() {
     echo "Cleaning up old crypto migration e2e test artifacts..."
 
     # Count current artifacts
-    local count=$(find "$ARTIFACTS_BASE" -maxdepth 1 -type d ! -path "$ARTIFACTS_BASE" | wc -l)
+    local count
+    count="$(find "$ARTIFACTS_BASE" -maxdepth 1 -type d ! -path "$ARTIFACTS_BASE" | wc -l | tr -d '[:space:]')"
 
     if [[ $count -le 10 ]]; then
         echo "Only $count test runs found, no cleanup needed (keeping all, limit is 10)"
@@ -415,10 +430,13 @@ cleanup_artifacts() {
     local to_remove=$((count - 10))
     echo "Found $count test runs, removing oldest $to_remove (keeping newest 10)"
 
-    # Sort by timestamp and remove oldest
-    find "$ARTIFACTS_BASE" -maxdepth 1 -type d ! -path "$ARTIFACTS_BASE" -printf '%f\n' | \
-    sort | head -n "$to_remove" | while read -r timestamp; do
-        local dir="$ARTIFACTS_BASE/$timestamp"
+    # Sort by timestamp and remove oldest (BSD/GNU portable without find -printf)
+    local timestamp dir
+    find "$ARTIFACTS_BASE" -maxdepth 1 -type d ! -path "$ARTIFACTS_BASE" | \
+    while IFS= read -r dir; do
+        basename "$dir"
+    done | sort | head -n "$to_remove" | while IFS= read -r timestamp; do
+        dir="$ARTIFACTS_BASE/$timestamp"
         echo "  Removing: $timestamp"
         rm -rf "$dir"
     done
@@ -428,19 +446,17 @@ cleanup_artifacts() {
 
 # Main function
 main() {
-    local verbose=false
-    local quiet=false
     local command="run"
 
     # Parse arguments
     while [[ $# -gt 0 ]]; do
         case $1 in
             -v|--verbose)
-                verbose=true
+                export CRYPTO_E2E_VERBOSE=1
                 shift
                 ;;
             -q|--quiet)
-                quiet=true
+                export CRYPTO_E2E_QUIET=1
                 shift
                 ;;
             -h|--help)

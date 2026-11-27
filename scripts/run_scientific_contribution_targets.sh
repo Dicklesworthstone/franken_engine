@@ -734,19 +734,19 @@ main_exit=0
 
 case "$mode" in
   check)
-    run_remote_gate cargo_check cargo check -p frankenengine-engine --test scientific_contribution_targets || main_exit=$?
+    run_remote_gate cargo_check cargo check -p frankenengine-engine --test scientific_contribution_targets || main_exit=$? # rch-cargo-allow: delegated to run_remote_gate
     if [[ "$main_exit" -eq 0 ]]; then
       bundle_local_artifacts || main_exit=$?
     fi
     ;;
   test)
-    run_remote_gate cargo_test cargo test -p frankenengine-engine --test scientific_contribution_targets || main_exit=$?
+    run_remote_gate cargo_test cargo test -p frankenengine-engine --test scientific_contribution_targets || main_exit=$? # rch-cargo-allow: delegated to run_remote_gate
     if [[ "$main_exit" -eq 0 ]]; then
       bundle_local_artifacts || main_exit=$?
     fi
     ;;
   clippy)
-    run_remote_gate cargo_clippy cargo clippy -p frankenengine-engine --test scientific_contribution_targets -- -D warnings || main_exit=$?
+    run_remote_gate cargo_clippy cargo clippy -p frankenengine-engine --test scientific_contribution_targets -- -D warnings || main_exit=$? # rch-cargo-allow: delegated to run_remote_gate
     if [[ "$main_exit" -eq 0 ]]; then
       bundle_local_artifacts || main_exit=$?
     fi
@@ -755,12 +755,12 @@ case "$mode" in
     bundle_local_artifacts || main_exit=$?
     ;;
   ci)
-    run_remote_gate cargo_check cargo check -p frankenengine-engine --test scientific_contribution_targets || main_exit=$?
+    run_remote_gate cargo_check cargo check -p frankenengine-engine --test scientific_contribution_targets || main_exit=$? # rch-cargo-allow: delegated to run_remote_gate
     if [[ "$main_exit" -eq 0 ]]; then
-      run_remote_gate cargo_test cargo test -p frankenengine-engine --test scientific_contribution_targets || main_exit=$?
+      run_remote_gate cargo_test cargo test -p frankenengine-engine --test scientific_contribution_targets || main_exit=$? # rch-cargo-allow: delegated to run_remote_gate
     fi
     if [[ "$main_exit" -eq 0 ]]; then
-      run_remote_gate cargo_clippy cargo clippy -p frankenengine-engine --test scientific_contribution_targets -- -D warnings || main_exit=$?
+      run_remote_gate cargo_clippy cargo clippy -p frankenengine-engine --test scientific_contribution_targets -- -D warnings || main_exit=$? # rch-cargo-allow: delegated to run_remote_gate
     fi
     bundle_local_artifacts || main_exit=$?
     ;;

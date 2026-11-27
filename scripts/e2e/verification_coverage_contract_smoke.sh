@@ -28,13 +28,19 @@ sequence=0
 first_failure=""
 
 for required_tool in \
-  bash cargo cmp cp find git grep head jq ln mkdir ps python3 rch rustc sed sha256sum \
+  bash cargo cmp cp find git grep head jq ln mkdir ps python3 rch rustc sed \
   sleep sort tail timeout uname; do
   command -v "$required_tool" >/dev/null 2>&1 || {
     echo "missing required smoke tool: ${required_tool}" >&2
     exit 2
   }
 done
+if ! command -v sha256sum >/dev/null 2>&1 \
+  && ! command -v shasum >/dev/null 2>&1 \
+  && ! command -v openssl >/dev/null 2>&1; then
+  echo "missing required smoke hash tool: sha256sum, shasum, or openssl" >&2
+  exit 2
+fi
 [[ -f "$gate" && ! -L "$gate" ]] || {
   echo "missing public gate: ${gate}" >&2
   exit 2
@@ -54,12 +60,26 @@ fi
 mkdir -p "$reports_dir"
 
 sha256_file() {
-  sha256sum "$1" | awk '{print $1}'
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$1" | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+  fi
 }
 
 redact_text() {
-  sed -E \
-    's/(authorization:|bearer[[:space:]]+|api_key=|apikey=|password=|secret=|token=|private_key=|--token[[:space:]]+|--password[[:space:]]+|--secret[[:space:]]+|--api-key[[:space:]]+)[^[:space:],;]+/\1<redacted>/Ig'
+  python3 -c '
+import re, sys
+pat = re.compile(
+    r"(authorization:|bearer[ \t]+|api_key=|apikey=|password=|secret=|token=|private_key=|--token[ \t]+|--password[ \t]+|--secret[ \t]+|--api-key[ \t]+)[^ \t\r\n,;]+",
+    re.IGNORECASE,
+)
+sys.stdout.write(pat.sub(r"\1<redacted>", sys.stdin.read()))
+'
 }
 
 append_event() {
@@ -220,7 +240,7 @@ clone_bundle_except() {
     fi
     destination_path="${destination}/${relative_path}"
     mkdir -p "${destination_path%/*}"
-    cp --no-clobber --preserve=mode,timestamps "$source_path" \
+    cp -n -p "$source_path" \
       "$destination_path"
   done < <(find "$canonical_dir" -mindepth 1 -type f -print0)
 }
@@ -435,7 +455,7 @@ baseline_hashes="${smoke_dir}/canonical.before.sha256"
   find . -mindepth 1 -type f -print0 \
     | LC_ALL=C sort -z \
     | while IFS= read -r -d '' path; do
-        sha256sum "$path"
+        printf '%s  %s\n' "$(sha256_file "$path")" "$path"
       done
 ) >"$baseline_hashes"
 
@@ -763,7 +783,7 @@ after_hashes="${smoke_dir}/canonical.after.sha256"
   find . -mindepth 1 -type f -print0 \
     | LC_ALL=C sort -z \
     | while IFS= read -r -d '' path; do
-        sha256sum "$path"
+        printf '%s  %s\n' "$(sha256_file "$path")" "$path"
       done
 ) >"$after_hashes"
 if ! cmp -s "$baseline_hashes" "$after_hashes"; then

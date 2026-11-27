@@ -14,25 +14,20 @@ write_saturation_report() {
   local decision="${2:-degraded}"
   local classification="${3:-coordination_degraded}"
   local coordination="${4:-degraded}"
-  cat >"$path" <<'JSON'
+  cat >"$path" <<JSON
 {
   "schema_version": "franken-engine.idea-wizard-iv-zero-ready-saturation-report.v1",
-  "decision": "__DECISION__",
-  "classification": "__CLASSIFICATION__",
+  "decision": "${decision}",
+  "classification": "${classification}",
   "br_ready_count": 0,
   "child_reports": [
     {"surface_id":"closed_bead_proof_integrity","decision":"green"},
-    {"surface_id":"coordination_health_packet","decision":"__COORDINATION__"},
+    {"surface_id":"coordination_health_packet","decision":"${coordination}"},
     {"surface_id":"validation_impact_plan","decision":"degraded"},
     {"surface_id":"resource_proof_heatmap","decision":"green"}
   ]
 }
 JSON
-  sed -i \
-    -e "s/__DECISION__/${decision}/g" \
-    -e "s/__CLASSIFICATION__/${classification}/g" \
-    -e "s/__COORDINATION__/${coordination}/g" \
-    "$path"
 }
 
 write_closed_proof_report() {

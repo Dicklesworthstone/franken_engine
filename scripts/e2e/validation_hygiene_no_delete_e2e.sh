@@ -100,18 +100,6 @@ init_repo() {
   git -C "$repo" commit -q -m "initial fixture"
 }
 
-sha256_file() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | awk '{print $1}'
-  elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$1" | awk '{print $1}'
-  elif command -v openssl >/dev/null 2>&1; then
-    openssl dgst -sha256 "$1" | awk '{print $NF}'
-  else
-    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
-  fi
-}
-
 fingerprint_repo() {
   local repo="$1"
   local output="$2"
@@ -120,8 +108,8 @@ fingerprint_repo() {
   while IFS= read -r path; do
     rel="${path#"$repo"/}"
     sha="$(sha256_file "$path")"
-    size="$(stat -c '%s' "$path" 2>/dev/null || stat -f '%z' "$path")"
-    mtime="$(stat -c '%Y' "$path" 2>/dev/null || stat -f '%m' "$path")"
+    size="$(file_size_bytes "$path")"
+    mtime="$(file_mtime_epoch "$path")"
     jq -nc \
       --arg path "$rel" \
       --arg sha256 "$sha" \

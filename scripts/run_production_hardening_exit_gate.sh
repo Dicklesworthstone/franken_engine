@@ -11,12 +11,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 # Configuration
-GATE_ID="${GATE_ID:-prod-gate-$(date +%Y%m%d%H%M%S)}"
+GATE_ID="${GATE_ID:-prod-gate-$(date -u +%Y%m%d%H%M%S)}"
 RUN_DIR="${PROJECT_ROOT}/artifacts/production_hardening_exit_gate/${GATE_ID}"
 EVIDENCE_DIR="${RUN_DIR}/evidence"
 LOG_FILE="${RUN_DIR}/production_hardening_gate.log"
 RCH_BIN="${RCH_BIN:-rch}"
-CARGO_TARGET_DIR="${PRODUCTION_HARDENING_GATE_CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_production_hardening_${GATE_ID}}"
+TOOLCHAIN="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^channel[[:space:]]*=/{print $2; exit}' "${PROJECT_ROOT}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
+CARGO_TARGET_DIR="${PRODUCTION_HARDENING_GATE_CARGO_TARGET_DIR:-${PROJECT_ROOT}/target_rch_production_hardening_${GATE_ID}}"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
 CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 RCH_TIMEOUT_SECONDS="${RCH_EXEC_TIMEOUT_SECONDS:-1800}"
@@ -71,21 +72,44 @@ run_cargo_command() {
     COMMAND_COUNTER=$((COMMAND_COUNTER + 1))
 
     log_info "Executing: ${description}"
-    log_info "Command: rch exec -- env CARGO_TARGET_DIR=${CARGO_TARGET_DIR} CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} CARGO_INCREMENTAL=${CARGO_INCREMENTAL} cargo $*"
+    if command -v "${RCH_BIN}" >/dev/null 2>&1; then
+        log_info "Command: ${RCH_BIN} exec --require-remote -- env RUSTUP_TOOLCHAIN=${TOOLCHAIN} CARGO_TARGET_DIR=${CARGO_TARGET_DIR} CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} CARGO_INCREMENTAL=${CARGO_INCREMENTAL} CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0} CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0} cargo $*"
 
-    if timeout "${RCH_TIMEOUT_SECONDS}" "${RCH_BIN}" exec -- env \
-        "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" \
-        "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" \
-        "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}" \
-        cargo "$@" > "${log_file}" 2>&1; then
-        exit_code=0
+        if timeout "${RCH_TIMEOUT_SECONDS}" "${RCH_BIN}" exec --require-remote -- env \
+            "RUSTUP_TOOLCHAIN=${TOOLCHAIN}" \
+            "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" \
+            "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" \
+            "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}" \
+            "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+            "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+            cargo "$@" > "${log_file}" 2>&1; then
+            exit_code=0
+        else
+            exit_code=$?
+        fi
+
+        if [[ "${exit_code}" -eq 125 ]] || grep -Eiq 'Remote toolchain failure, falling back to local|falling back to local|fallback to local|local fallback|\[RCH\] local \(|running locally|RCH-E326' "${log_file}"; then
+            log_error "✗ ${description} (rch local fallback or remote refusal detected)"
+            exit_code=1
+        fi
+    elif [[ "${GITHUB_ACTIONS:-}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+        log_info "Command (local CI/opt-in): env RUSTUP_TOOLCHAIN=${TOOLCHAIN} CARGO_TARGET_DIR=${CARGO_TARGET_DIR} CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} CARGO_INCREMENTAL=${CARGO_INCREMENTAL} cargo $*"
+
+        if timeout "${RCH_TIMEOUT_SECONDS}" env \
+            "RUSTUP_TOOLCHAIN=${TOOLCHAIN}" \
+            "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" \
+            "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" \
+            "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}" \
+            "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+            "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+            cargo "$@" > "${log_file}" 2>&1; then # rch-cargo-allow: local CI / explicit opt-in fallback
+            exit_code=0
+        else
+            exit_code=$?
+        fi
     else
-        exit_code=$?
-    fi
-
-    if grep -Eiq 'Remote toolchain failure, falling back to local|falling back to local|fallback to local|local fallback|\[RCH\] local \(|running locally' "${log_file}"; then
-        log_error "✗ ${description} (rch local fallback detected)"
-        exit_code=1
+        log_error "Required rch binary not found: ${RCH_BIN}"
+        return 2
     fi
 
     if [[ "${exit_code}" -eq 0 ]]; then
@@ -273,12 +297,12 @@ run_clippy_validation() {
 generate_summary_report() {
     local end_time
     local duration=$(($(date +%s) - START_TIME))
-    end_time=$(date)
+    end_time="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
     cat > "${RUN_DIR}/production_hardening_summary.json" << EOF
 {
   "gate_id": "${GATE_ID}",
-  "start_time": "$(date -d@"${START_TIME}")",
+  "start_time": "${START_TIME_UTC}",
   "end_time": "${end_time}",
   "duration_seconds": ${duration},
   "status": "PASSED",
@@ -330,17 +354,19 @@ EOF
 
 # Main execution
 main() {
-    local START_TIME
+    local START_TIME START_TIME_UTC
     local COMMAND_COUNTER=0
     START_TIME=$(date +%s)
+    START_TIME_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
     echo "🏗️  Production Hardening Exit Gate - Phase E Final Validation"
     echo "Gate ID: ${GATE_ID}"
     echo "Run Directory: ${RUN_DIR}"
     echo ""
 
-    if ! command -v "${RCH_BIN}" >/dev/null 2>&1; then
-        echo "Required rch binary not found: ${RCH_BIN}" >&2
+    if ! command -v "${RCH_BIN}" >/dev/null 2>&1 \
+        && [[ "${GITHUB_ACTIONS:-}" != "true" && "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" != "1" ]]; then
+        echo "Required rch binary not found: ${RCH_BIN} (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 or GITHUB_ACTIONS=true for local execution)" >&2
         exit 2
     fi
 

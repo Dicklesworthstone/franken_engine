@@ -5,6 +5,9 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 mode="${1:-ci}"
+default_toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || true)"
+toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
+rch_bin="${RCH_BIN:-rch}"
 target_dir="${CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_adversarial_gate}"
 artifact_root="${ADVERSARIAL_GATE_ARTIFACT_ROOT:-artifacts/adversarial_campaign_gate}"
 gate_input_fixture="${ADVERSARIAL_GATE_INPUT_FIXTURE:-crates/franken-engine/tests/fixtures/adversarial_campaign_gate_input_v1.json}"
@@ -15,29 +18,46 @@ manifest_path="$run_dir/run_manifest.json"
 gate_result_path="$run_dir/gate_result.json"
 step_logs_dir="$run_dir/step_logs"
 
-mkdir -p "$run_dir" "$step_logs_dir"
-
-if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for adversarial campaign gate heavy commands" >&2
-  exit 2
+use_local_ci_runner=false
+if ! command -v "$rch_bin" >/dev/null 2>&1; then
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_local_ci_runner=true
+  else
+    echo "rch is required for adversarial campaign gate heavy commands" >&2
+    exit 2
+  fi
 fi
+
+mkdir -p "$run_dir" "$step_logs_dir"
 
 json_escape() {
   printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
 }
 
 run_rch() {
+  local -a timeout_prefix=()
+  if command -v timeout >/dev/null 2>&1; then
+    timeout_prefix=(timeout "${rch_timeout_seconds}")
+  fi
+  local -a env_args=(
+    "RUSTUP_TOOLCHAIN=${toolchain}"
+    "CARGO_TARGET_DIR=${target_dir}"
+    "CARGO_INCREMENTAL=0"
+    "CARGO_PROFILE_DEV_DEBUG=0"
+    "CARGO_PROFILE_TEST_DEBUG=0"
+  )
   if [[ -n "${CARGO_BUILD_JOBS:-}" ]]; then
-    timeout "${rch_timeout_seconds}" \
-      rch exec -- env CARGO_TARGET_DIR="$target_dir" CARGO_BUILD_JOBS="$CARGO_BUILD_JOBS" "$@"
+    env_args+=("CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}")
+  fi
+  if [[ "$use_local_ci_runner" == true ]]; then
+    "${timeout_prefix[@]}" env "${env_args[@]}" "$@"
   else
-    timeout "${rch_timeout_seconds}" \
-      rch exec -- env CARGO_TARGET_DIR="$target_dir" "$@"
+    "${timeout_prefix[@]}" "$rch_bin" exec --require-remote -- env "${env_args[@]}" "$@"
   fi
 }
 
 rch_strip_ansi() {
-  sed -E $'s/\x1B\[[0-9;]*[[:alpha:]]//g' "$1"
+  perl -pe 's/\e\[[0-9;?]*[ -\/]*[@-~]//g' "$1"
 }
 
 rch_remote_exit_code() {
@@ -116,67 +136,70 @@ run_step() {
     fi
   fi
 
-  if ! rch_reject_local_fallback "$log_path"; then
-    failed_command="${command_text} (rch-local-fallback-detected)"
-    return 1
-  fi
+  if [[ "$use_local_ci_runner" != true ]]; then
+    if ! rch_reject_local_fallback "$log_path"; then
+      failed_command="${command_text} (rch-local-fallback-detected)"
+      return 1
+    fi
 
-  remote_exit_code="$(rch_remote_exit_code "$log_path" || true)"
-  if [[ -z "${remote_exit_code}" ]]; then
-    failed_command="${command_text} (rch-exit=${rch_exit_code}; missing-remote-exit-marker)"
-    return 1
-  fi
-  if [[ "${remote_exit_code}" != "0" ]]; then
-    failed_command="${command_text} (rch-exit=${rch_exit_code}; remote-exit=${remote_exit_code})"
-    return 1
+    remote_exit_code="$(rch_remote_exit_code "$log_path" || true)"
+    if [[ -z "${remote_exit_code}" ]]; then
+      failed_command="${command_text} (rch-exit=${rch_exit_code}; missing-remote-exit-marker)"
+      return 1
+    fi
+    if [[ "${remote_exit_code}" != "0" ]]; then
+      failed_command="${command_text} (rch-exit=${rch_exit_code}; remote-exit=${remote_exit_code})"
+      return 1
+    fi
   fi
 }
 
 run_mode() {
+  local -a gate_run_cmd=(cargo run -p frankenengine-engine --features governance-surfaces --bin franken_adversarial_campaign_gate --) # rch-cargo-allow: executed via run_step -> run_rch
   case "$mode" in
     check)
-      run_step "cargo check -p frankenengine-engine --bin franken_adversarial_campaign_gate" \
-        cargo check -p frankenengine-engine --bin franken_adversarial_campaign_gate
-      run_step "cargo check -p frankenengine-engine --test adversarial_campaign_gate_cli --test adversarial_campaign_generator" \
-        cargo check -p frankenengine-engine --test adversarial_campaign_gate_cli --test adversarial_campaign_generator
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --bin franken_adversarial_campaign_gate" \
+        cargo check -p frankenengine-engine --features governance-surfaces --bin franken_adversarial_campaign_gate # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test adversarial_campaign_gate_cli --test adversarial_campaign_generator" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test adversarial_campaign_gate_cli --test adversarial_campaign_generator # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     test)
       run_step "cargo test -p frankenengine-engine --lib adversarial_campaign::tests::suppression_gate_" \
-        cargo test -p frankenengine-engine --lib adversarial_campaign::tests::suppression_gate_
-      run_step "cargo test -p frankenengine-engine --test adversarial_campaign_gate_cli" \
-        cargo test -p frankenengine-engine --test adversarial_campaign_gate_cli
-      run_step "cargo test -p frankenengine-engine --test adversarial_campaign_generator suppression_gate_surface_exposes_required_structured_fields" \
-        cargo test -p frankenengine-engine --test adversarial_campaign_generator suppression_gate_surface_exposes_required_structured_fields
-      run_step "cargo run -p frankenengine-engine --bin franken_adversarial_campaign_gate -- --input ${gate_input_fixture} --out ${gate_result_path}" \
-        cargo run -p frankenengine-engine --bin franken_adversarial_campaign_gate -- \
+        cargo test -p frankenengine-engine --lib adversarial_campaign::tests::suppression_gate_ # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test adversarial_campaign_gate_cli" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test adversarial_campaign_gate_cli # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test adversarial_campaign_generator suppression_gate_surface_exposes_required_structured_fields" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test adversarial_campaign_generator suppression_gate_surface_exposes_required_structured_fields # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo run -p frankenengine-engine --features governance-surfaces --bin franken_adversarial_campaign_gate -- --input ${gate_input_fixture} --out ${gate_result_path}" \
+        "${gate_run_cmd[@]}" \
           --input "$gate_input_fixture" \
           --out "$gate_result_path"
       ;;
     clippy)
-      run_step "cargo clippy -p frankenengine-engine --bin franken_adversarial_campaign_gate -- -D warnings" \
-        cargo clippy -p frankenengine-engine --bin franken_adversarial_campaign_gate -- -D warnings
-      run_step "cargo clippy -p frankenengine-engine --test adversarial_campaign_gate_cli --test adversarial_campaign_generator -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test adversarial_campaign_gate_cli --test adversarial_campaign_generator -- -D warnings
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_adversarial_campaign_gate -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_adversarial_campaign_gate -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test adversarial_campaign_gate_cli --test adversarial_campaign_generator -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test adversarial_campaign_gate_cli --test adversarial_campaign_generator -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     ci)
-      run_step "cargo check -p frankenengine-engine --bin franken_adversarial_campaign_gate" \
-        cargo check -p frankenengine-engine --bin franken_adversarial_campaign_gate
-      run_step "cargo check -p frankenengine-engine --test adversarial_campaign_gate_cli --test adversarial_campaign_generator" \
-        cargo check -p frankenengine-engine --test adversarial_campaign_gate_cli --test adversarial_campaign_generator
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --bin franken_adversarial_campaign_gate" \
+        cargo check -p frankenengine-engine --features governance-surfaces --bin franken_adversarial_campaign_gate # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test adversarial_campaign_gate_cli --test adversarial_campaign_generator" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test adversarial_campaign_gate_cli --test adversarial_campaign_generator # rch-cargo-allow: executed via run_step -> run_rch
       run_step "cargo test -p frankenengine-engine --lib adversarial_campaign::tests::suppression_gate_" \
-        cargo test -p frankenengine-engine --lib adversarial_campaign::tests::suppression_gate_
-      run_step "cargo test -p frankenengine-engine --test adversarial_campaign_gate_cli" \
-        cargo test -p frankenengine-engine --test adversarial_campaign_gate_cli
-      run_step "cargo test -p frankenengine-engine --test adversarial_campaign_generator suppression_gate_surface_exposes_required_structured_fields" \
-        cargo test -p frankenengine-engine --test adversarial_campaign_generator suppression_gate_surface_exposes_required_structured_fields
-      run_step "cargo run -p frankenengine-engine --bin franken_adversarial_campaign_gate -- --input ${gate_input_fixture} --out ${gate_result_path}" \
-        cargo run -p frankenengine-engine --bin franken_adversarial_campaign_gate -- \
+        cargo test -p frankenengine-engine --lib adversarial_campaign::tests::suppression_gate_ # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test adversarial_campaign_gate_cli" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test adversarial_campaign_gate_cli # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test adversarial_campaign_generator suppression_gate_surface_exposes_required_structured_fields" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test adversarial_campaign_generator suppression_gate_surface_exposes_required_structured_fields # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo run -p frankenengine-engine --features governance-surfaces --bin franken_adversarial_campaign_gate -- --input ${gate_input_fixture} --out ${gate_result_path}" \
+        "${gate_run_cmd[@]}" \
           --input "$gate_input_fixture" \
           --out "$gate_result_path"
-      run_step "cargo clippy -p frankenengine-engine --bin franken_adversarial_campaign_gate -- -D warnings" \
-        cargo clippy -p frankenengine-engine --bin franken_adversarial_campaign_gate -- -D warnings
-      run_step "cargo clippy -p frankenengine-engine --test adversarial_campaign_gate_cli --test adversarial_campaign_generator -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test adversarial_campaign_gate_cli --test adversarial_campaign_generator -- -D warnings
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_adversarial_campaign_gate -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_adversarial_campaign_gate -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test adversarial_campaign_gate_cli --test adversarial_campaign_generator -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test adversarial_campaign_gate_cli --test adversarial_campaign_generator -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     *)
       echo "usage: $0 [check|test|clippy|ci]" >&2

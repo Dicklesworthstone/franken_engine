@@ -4,11 +4,14 @@ set -euo pipefail
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
+# shellcheck source=scripts/e2e/parser_deterministic_env.sh
 source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+default_toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || true)"
+toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
+rch_bin="${RCH_BIN:-rch}"
 rch_exec_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-1800}"
 rch_build_timeout_sec="${RCH_BUILD_TIMEOUT_SEC:-${RCH_BUILD_TIMEOUT_SECONDS:-1800}}"
 artifact_root="${CONTROL_PLANE_MOCK_INVENTORY_ARTIFACT_ROOT:-artifacts/control_plane_mock_inventory}"
@@ -22,28 +25,51 @@ local_binary_path="${target_dir}/debug/franken_control_plane_mock_inventory"
 rch_ready_attempts="${RCH_READY_ATTEMPTS:-12}"
 rch_ready_sleep_seconds="${RCH_READY_SLEEP_SECONDS:-2}"
 
-mkdir -p "$run_dir" "$rch_step_logs_dir"
-
-if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for control-plane mock inventory heavy commands" >&2
-  exit 2
+use_local_ci_runner=false
+if ! command -v "$rch_bin" >/dev/null 2>&1; then
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_local_ci_runner=true
+  else
+    echo "rch is required for control-plane mock inventory heavy commands" >&2
+    exit 2
+  fi
 fi
 
-if ! command -v timeout >/dev/null 2>&1; then
+mkdir -p "$run_dir" "$rch_step_logs_dir"
+
+if [[ "$use_local_ci_runner" != true ]] && ! command -v timeout >/dev/null 2>&1; then
   echo "timeout is required to fail closed on control-plane mock inventory rch steps" >&2
   exit 2
 fi
 
 run_rch() {
-  RCH_EXEC_TIMEOUT_SECONDS="${rch_exec_timeout_seconds}" \
-  RCH_BUILD_TIMEOUT_SEC="${rch_build_timeout_sec}" \
-    RCH_BUILD_TIMEOUT_SECONDS="${rch_build_timeout_sec}" \
-    timeout --kill-after=30 "${rch_exec_timeout_seconds}" \
-    rch exec -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
-    "$@"
+  local -a timeout_prefix=()
+  if command -v timeout >/dev/null 2>&1; then
+    timeout_prefix=(timeout --kill-after=30 "${rch_exec_timeout_seconds}")
+  fi
+  if [[ "$use_local_ci_runner" == true ]]; then
+    "${timeout_prefix[@]}" env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  else
+    RCH_EXEC_TIMEOUT_SECONDS="${rch_exec_timeout_seconds}" \
+    RCH_BUILD_TIMEOUT_SEC="${rch_build_timeout_sec}" \
+      RCH_BUILD_TIMEOUT_SECONDS="${rch_build_timeout_sec}" \
+      "${timeout_prefix[@]}" \
+      "$rch_bin" exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  fi
 }
 
 run_rch_strict_logged() {
@@ -109,7 +135,7 @@ run_rch_strict_logged() {
 }
 
 rch_strip_ansi() {
-  sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g' "$1"
+  perl -pe 's/\e\[[0-9;?]*[ -\/]*[@-~]//g' "$1"
 }
 
 rch_remote_exit_code() {
@@ -175,7 +201,8 @@ run_step() {
   done
   shift
 
-  local log_path="${rch_step_logs_dir}/step_$(printf '%03d' "${step_index}").log"
+  local log_path
+  log_path="${rch_step_logs_dir}/step_$(printf '%03d' "${step_index}").log"
   step_index=$((step_index + 1))
   commands_run+=("${command_text}")
 
@@ -250,42 +277,42 @@ run_local_step() {
 
 run_check() {
   run_step \
-    "cargo check -p frankenengine-engine --lib --bin franken_control_plane_mock_inventory --test control_plane_mock_inventory_integration" \
+    "cargo check -p frankenengine-engine --features governance-surfaces --lib --bin franken_control_plane_mock_inventory --test control_plane_mock_inventory_integration" \
     0 -- \
-    cargo check -p frankenengine-engine --lib --bin franken_control_plane_mock_inventory --test control_plane_mock_inventory_integration
+    cargo check -p frankenengine-engine --features governance-surfaces --lib --bin franken_control_plane_mock_inventory --test control_plane_mock_inventory_integration # rch-cargo-allow: executed via run_step -> run_rch
 }
 
 run_tests() {
   run_step \
     "cargo test -p frankenengine-engine --lib production_mock_seam_matrix_matches_inventory -- --exact" \
     0 -- \
-    cargo test -p frankenengine-engine --lib production_mock_seam_matrix_matches_inventory -- --exact
+    cargo test -p frankenengine-engine --lib production_mock_seam_matrix_matches_inventory -- --exact # rch-cargo-allow: executed via run_step -> run_rch
   run_step \
     "cargo test -p frankenengine-engine --lib write_control_plane_mock_inventory_bundle_emits_expected_artifacts -- --exact" \
     0 -- \
-    cargo test -p frankenengine-engine --lib write_control_plane_mock_inventory_bundle_emits_expected_artifacts -- --exact
+    cargo test -p frankenengine-engine --lib write_control_plane_mock_inventory_bundle_emits_expected_artifacts -- --exact # rch-cargo-allow: executed via run_step -> run_rch
   run_step \
-    "cargo test -p frankenengine-engine --test control_plane_mock_inventory_integration control_plane_mock_inventory_run_manifest_serde_roundtrip -- --exact" \
+    "cargo test -p frankenengine-engine --features governance-surfaces --test control_plane_mock_inventory_integration control_plane_mock_inventory_run_manifest_serde_roundtrip -- --exact" \
     0 -- \
-    cargo test -p frankenengine-engine --test control_plane_mock_inventory_integration control_plane_mock_inventory_run_manifest_serde_roundtrip -- --exact
+    cargo test -p frankenengine-engine --features governance-surfaces --test control_plane_mock_inventory_integration control_plane_mock_inventory_run_manifest_serde_roundtrip -- --exact # rch-cargo-allow: executed via run_step -> run_rch
   run_step \
-    "cargo test -p frankenengine-engine --test control_plane_mock_inventory_integration control_plane_mock_inventory_binary_emits_expected_artifacts -- --exact" \
+    "cargo test -p frankenengine-engine --features governance-surfaces --test control_plane_mock_inventory_integration control_plane_mock_inventory_binary_emits_expected_artifacts -- --exact" \
     0 -- \
-    cargo test -p frankenengine-engine --test control_plane_mock_inventory_integration control_plane_mock_inventory_binary_emits_expected_artifacts -- --exact
+    cargo test -p frankenengine-engine --features governance-surfaces --test control_plane_mock_inventory_integration control_plane_mock_inventory_binary_emits_expected_artifacts -- --exact # rch-cargo-allow: executed via run_step -> run_rch
 }
 
 run_clippy() {
   run_step \
-    "cargo clippy -p frankenengine-engine --lib --bin franken_control_plane_mock_inventory --test control_plane_mock_inventory_integration -- -D warnings" \
+    "cargo clippy -p frankenengine-engine --features governance-surfaces --lib --bin franken_control_plane_mock_inventory --test control_plane_mock_inventory_integration -- -D warnings" \
     0 -- \
-    cargo clippy -p frankenengine-engine --lib --bin franken_control_plane_mock_inventory --test control_plane_mock_inventory_integration -- -D warnings
+    cargo clippy -p frankenengine-engine --features governance-surfaces --lib --bin franken_control_plane_mock_inventory --test control_plane_mock_inventory_integration -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
 }
 
 run_bundle() {
   run_step \
-    "cargo build -p frankenengine-engine --bin franken_control_plane_mock_inventory" \
+    "cargo build -p frankenengine-engine --features governance-surfaces --bin franken_control_plane_mock_inventory" \
     0 -- \
-    cargo build -p frankenengine-engine --bin franken_control_plane_mock_inventory
+    cargo build -p frankenengine-engine --features governance-surfaces --bin franken_control_plane_mock_inventory # rch-cargo-allow: executed via run_step -> run_rch
 
   [[ -x "${local_binary_path}" ]] || {
     echo "missing local binary: ${local_binary_path}" >&2

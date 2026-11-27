@@ -4,11 +4,14 @@ set -euo pipefail
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
+# shellcheck source=scripts/e2e/parser_deterministic_env.sh
 source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+default_toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || true)"
+toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
+rch_bin="${RCH_BIN:-rch}"
 rch_build_timeout_sec="${RCH_BUILD_TIMEOUT_SEC:-${RCH_BUILD_TIMEOUT_SECONDS:-300}}"
 rch_exec_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-1800}"
 artifact_root="${CONTROL_PLANE_POLICY_DIAGNOSTICS_ARTIFACT_ROOT:-artifacts/control_plane_policy_diagnostics}"
@@ -19,32 +22,55 @@ cargo_build_jobs="${CARGO_BUILD_JOBS:-4}"
 run_dir="${artifact_root}/${timestamp}"
 rch_step_logs_dir="${run_dir}/rch_step_logs"
 
-mkdir -p "$run_dir" "$rch_step_logs_dir"
-
-if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for control plane policy diagnostics heavy commands" >&2
-  exit 2
+use_local_ci_runner=false
+if ! command -v "$rch_bin" >/dev/null 2>&1; then
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_local_ci_runner=true
+  else
+    echo "rch is required for control plane policy diagnostics heavy commands" >&2
+    exit 2
+  fi
 fi
 
-if ! command -v timeout >/dev/null 2>&1; then
+mkdir -p "$run_dir" "$rch_step_logs_dir"
+
+if [[ "$use_local_ci_runner" != true ]] && ! command -v timeout >/dev/null 2>&1; then
   echo "timeout is required to fail closed on control plane policy diagnostics rch steps" >&2
   exit 2
 fi
 
 run_rch() {
-  RCH_EXEC_TIMEOUT_SECONDS="${rch_exec_timeout_seconds}" \
-  RCH_BUILD_TIMEOUT_SEC="${rch_build_timeout_sec}" \
-    RCH_BUILD_TIMEOUT_SECONDS="${rch_build_timeout_sec}" \
-    timeout --kill-after=30 "${rch_exec_timeout_seconds}" \
-    rch exec -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
-    "$@"
+  local -a timeout_prefix=()
+  if command -v timeout >/dev/null 2>&1; then
+    timeout_prefix=(timeout --kill-after=30 "${rch_exec_timeout_seconds}")
+  fi
+  if [[ "$use_local_ci_runner" == true ]]; then
+    "${timeout_prefix[@]}" env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  else
+    RCH_EXEC_TIMEOUT_SECONDS="${rch_exec_timeout_seconds}" \
+    RCH_BUILD_TIMEOUT_SEC="${rch_build_timeout_sec}" \
+      RCH_BUILD_TIMEOUT_SECONDS="${rch_build_timeout_sec}" \
+      "${timeout_prefix[@]}" \
+      "$rch_bin" exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  fi
 }
 
 rch_strip_ansi() {
-  sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g' "$1"
+  perl -pe 's/\e\[[0-9;?]*[ -\/]*[@-~]//g' "$1"
 }
 
 rch_remote_exit_code() {
@@ -96,7 +122,8 @@ run_step() {
   done
   shift
 
-  local log_path="${rch_step_logs_dir}/step_$(printf '%03d' "${step_index}").log"
+  local log_path
+  log_path="${rch_step_logs_dir}/step_$(printf '%03d' "${step_index}").log"
   step_index=$((step_index + 1))
   commands_run+=("${command_text}")
 
@@ -143,46 +170,46 @@ run_step() {
 
 run_check() {
   run_step \
-    "cargo check -p frankenengine-engine --lib --bin franken_control_plane_policy_diagnostics" \
+    "cargo check -p frankenengine-engine --features governance-surfaces --lib --bin franken_control_plane_policy_diagnostics" \
     0 -- \
-    cargo check -p frankenengine-engine --lib --bin franken_control_plane_policy_diagnostics
+    cargo check -p frankenengine-engine --features governance-surfaces --lib --bin franken_control_plane_policy_diagnostics # rch-cargo-allow: executed via run_step -> run_rch
 }
 
 run_tests() {
   run_step \
-    "cargo test -p frankenengine-engine --test operator_diagnostic_contract_integration" \
+    "cargo test -p frankenengine-engine --features governance-surfaces --test operator_diagnostic_contract_integration" \
     0 -- \
-    cargo test -p frankenengine-engine --test operator_diagnostic_contract_integration
+    cargo test -p frankenengine-engine --features governance-surfaces --test operator_diagnostic_contract_integration # rch-cargo-allow: executed via run_step -> run_rch
   run_step \
-    "cargo test -p frankenengine-engine --test control_plane_policy_diagnostics_integration" \
+    "cargo test -p frankenengine-engine --features governance-surfaces --test control_plane_policy_diagnostics_integration" \
     0 -- \
-    cargo test -p frankenengine-engine --test control_plane_policy_diagnostics_integration
+    cargo test -p frankenengine-engine --features governance-surfaces --test control_plane_policy_diagnostics_integration # rch-cargo-allow: executed via run_step -> run_rch
   run_step \
-    "cargo test -p frankenengine-engine --test control_plane_policy_diagnostics_cli" \
+    "cargo test -p frankenengine-engine --features governance-surfaces --test control_plane_policy_diagnostics_cli" \
     0 -- \
-    cargo test -p frankenengine-engine --test control_plane_policy_diagnostics_cli
+    cargo test -p frankenengine-engine --features governance-surfaces --test control_plane_policy_diagnostics_cli # rch-cargo-allow: executed via run_step -> run_rch
 }
 
 run_clippy() {
   run_step \
-    "cargo clippy -p frankenengine-engine --bin franken_control_plane_policy_diagnostics --test operator_diagnostic_contract_integration --test control_plane_policy_diagnostics_integration --test control_plane_policy_diagnostics_cli -- -D warnings" \
+    "cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_control_plane_policy_diagnostics --test operator_diagnostic_contract_integration --test control_plane_policy_diagnostics_integration --test control_plane_policy_diagnostics_cli -- -D warnings" \
     0 -- \
-    cargo clippy -p frankenengine-engine --bin franken_control_plane_policy_diagnostics --test operator_diagnostic_contract_integration --test control_plane_policy_diagnostics_integration --test control_plane_policy_diagnostics_cli -- -D warnings
+    cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_control_plane_policy_diagnostics --test operator_diagnostic_contract_integration --test control_plane_policy_diagnostics_integration --test control_plane_policy_diagnostics_cli -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
 }
 
 run_fmt() {
   run_step \
     "cargo fmt --all --check" \
     0 -- \
-    cargo fmt --all --check
+    cargo fmt --all --check # rch-cargo-allow: executed via run_step -> run_rch
 }
 
 run_bundle() {
   bundle_emitted=1
   run_step \
-    "cargo run -p frankenengine-engine --bin franken_control_plane_policy_diagnostics -- --out-dir ${run_dir}" \
+    "cargo run -p frankenengine-engine --features governance-surfaces --bin franken_control_plane_policy_diagnostics -- --out-dir ${run_dir}" \
     0 -- \
-    cargo run -p frankenengine-engine --bin franken_control_plane_policy_diagnostics -- --out-dir "${run_dir}"
+    cargo run -p frankenengine-engine --features governance-surfaces --bin franken_control_plane_policy_diagnostics -- --out-dir "${run_dir}" # rch-cargo-allow: executed via run_step -> run_rch
 }
 
 case "$mode" in

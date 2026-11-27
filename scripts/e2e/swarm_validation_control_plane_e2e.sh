@@ -80,20 +80,43 @@ run_selftest() {
   local target_dir
   local exit_code
   local source_revision
+  local rch_bin
+  local default_toolchain
+  local toolchain
+  local use_local_ci_runner=false
 
   run_check
+  rch_bin="${RCH_BIN:-rch}"
+  default_toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || true)"
+  toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
+  if ! command -v "${rch_bin}" >/dev/null 2>&1; then
+    if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+      use_local_ci_runner=true
+    else
+      record_failure "rch is required for swarm validation control plane E2E tests"
+      exit 2
+    fi
+  fi
   target_dir="${SWARM_VALIDATION_CONTROL_PLANE_E2E_TARGET_DIR:-/tmp/rch_target_franken_engine_bd_3snv2_e2e}"
   source_revision="$(git -C "${root_dir}" rev-parse HEAD 2>/dev/null || printf unknown)"
 
-  printf '%q ' rch exec -- env "CARGO_TARGET_DIR=${target_dir}" "SWARM_VALIDATION_CONTROL_PLANE_E2E_ARTIFACT_ROOT=${artifact_root}" "SWARM_VALIDATION_CONTROL_PLANE_E2E_SOURCE_REVISION=${source_revision}" "PROOF_ARTIFACT_SOURCE_REVISION=${source_revision}" cargo test -p frankenengine-engine --test swarm_validation_control_plane_e2e -- --nocapture >"${commands_path}"
-  printf '\n' >>"${commands_path}"
+  if [[ "${use_local_ci_runner}" == true ]]; then
+    printf '%q ' env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" "SWARM_VALIDATION_CONTROL_PLANE_E2E_ARTIFACT_ROOT=${artifact_root}" "SWARM_VALIDATION_CONTROL_PLANE_E2E_SOURCE_REVISION=${source_revision}" "PROOF_ARTIFACT_SOURCE_REVISION=${source_revision}" cargo test -p frankenengine-engine --features governance-surfaces --test swarm_validation_control_plane_e2e -- --nocapture >"${commands_path}" # rch-cargo-allow: command log line for local CI / opt-in fallback
+    printf '\n' >>"${commands_path}"
+    set +e
+    env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" "SWARM_VALIDATION_CONTROL_PLANE_E2E_ARTIFACT_ROOT=${artifact_root}" "SWARM_VALIDATION_CONTROL_PLANE_E2E_SOURCE_REVISION=${source_revision}" "PROOF_ARTIFACT_SOURCE_REVISION=${source_revision}" cargo test -p frankenengine-engine --features governance-surfaces --test swarm_validation_control_plane_e2e -- --nocapture >"${stdout_path}" 2>"${stderr_path}" # rch-cargo-allow: guarded by GITHUB_ACTIONS=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1
+    exit_code=$?
+    set -e
+  else
+    printf '%q ' "${rch_bin}" exec --require-remote -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" "SWARM_VALIDATION_CONTROL_PLANE_E2E_ARTIFACT_ROOT=${artifact_root}" "SWARM_VALIDATION_CONTROL_PLANE_E2E_SOURCE_REVISION=${source_revision}" "PROOF_ARTIFACT_SOURCE_REVISION=${source_revision}" cargo test -p frankenengine-engine --features governance-surfaces --test swarm_validation_control_plane_e2e -- --nocapture >"${commands_path}"
+    printf '\n' >>"${commands_path}"
+    set +e
+    "${rch_bin}" exec --require-remote -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" "SWARM_VALIDATION_CONTROL_PLANE_E2E_ARTIFACT_ROOT=${artifact_root}" "SWARM_VALIDATION_CONTROL_PLANE_E2E_SOURCE_REVISION=${source_revision}" "PROOF_ARTIFACT_SOURCE_REVISION=${source_revision}" cargo test -p frankenengine-engine --features governance-surfaces --test swarm_validation_control_plane_e2e -- --nocapture >"${stdout_path}" 2>"${stderr_path}" # rch-cargo-allow: wrapped by "${rch_bin}" exec --require-remote
+    exit_code=$?
+    set -e
+  fi
 
-  set +e
-  rch exec -- env "CARGO_TARGET_DIR=${target_dir}" "SWARM_VALIDATION_CONTROL_PLANE_E2E_ARTIFACT_ROOT=${artifact_root}" "SWARM_VALIDATION_CONTROL_PLANE_E2E_SOURCE_REVISION=${source_revision}" "PROOF_ARTIFACT_SOURCE_REVISION=${source_revision}" cargo test -p frankenengine-engine --test swarm_validation_control_plane_e2e -- --nocapture >"${stdout_path}" 2>"${stderr_path}"
-  exit_code=$?
-  set -e
-
-  if rg -q '(\[RCH\] local|falling back to local|local fallback|running locally)' "${stdout_path}" "${stderr_path}"; then # detect local fallback marker
+  if [[ "${use_local_ci_runner}" != true ]] && rg -q '(\[RCH\] local|falling back to local|local fallback|running locally)' "${stdout_path}" "${stderr_path}"; then # detect local fallback marker
     write_event "rch-local-fallback-detected" "fail" 42
     record_failure "detected rch local fallback marker"
     exit 42

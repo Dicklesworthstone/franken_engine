@@ -57,8 +57,8 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1 && ! command -v openssl >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+  printf 'sha256sum, shasum, openssl, or python3 is required\n' >&2
   exit 2
 fi
 if [[ "$skip_rust_validation" == true && -z "$runtime_result_json" ]]; then
@@ -138,7 +138,15 @@ write_event() {
 }
 
 sha256_file() {
-  sha256sum "$1" | awk '{print $1}'
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$1" | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+  fi
 }
 
 write_fail_closed_bundle() {
@@ -278,20 +286,24 @@ if [[ "$skip_rust_validation" == true ]]; then
   write_event "runtime_validation" "skipped" "using caller-provided runtime result JSON"
 else
   RCH_BIN="${RCH_BIN:-rch}"
-  RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly}"
+  default_toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || true)"
+  RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
   CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
   if ! command -v "$RCH_BIN" >/dev/null 2>&1; then
     write_fail_closed_bundle "rch_available" "required rch binary not found"
   fi
-  printf '%s exec -- env RUSTUP_TOOLCHAIN=%q CARGO_BUILD_JOBS=%q cargo test -p frankenengine-engine --test capability_typed_ambient_authority_proof capability_typed_onboarding_proof_emits_runtime_result -- --nocapture\n' \
+  printf '%s exec --require-remote -- env RUSTUP_TOOLCHAIN=%q CARGO_BUILD_JOBS=%q CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo test -p frankenengine-engine --features governance-surfaces --test capability_typed_ambient_authority_proof capability_typed_onboarding_proof_emits_runtime_result -- --nocapture\n' \
     "$RCH_BIN" "$RUSTUP_TOOLCHAIN" "$CARGO_BUILD_JOBS" >>"$commands_path"
   set +e
   (
     cd "$root_dir"
-    "$RCH_BIN" exec -- env \
+    "$RCH_BIN" exec --require-remote -- env \
       "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" \
       "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
-      cargo test -p frankenengine-engine --test capability_typed_ambient_authority_proof capability_typed_onboarding_proof_emits_runtime_result -- --nocapture
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      cargo test -p frankenengine-engine --features governance-surfaces --test capability_typed_ambient_authority_proof capability_typed_onboarding_proof_emits_runtime_result -- --nocapture # rch-cargo-allow: wrapped by "$RCH_BIN" exec --require-remote
   ) >"$runtime_stdout_path" 2>"$runtime_stderr_path"
   runtime_status=$?
   set -e
@@ -301,11 +313,11 @@ else
     write_fail_closed_bundle "runtime_validation_remote" "rch reported local fallback"
   fi
   if [[ "$runtime_status" -ne 0 ]]; then
-    write_fail_closed_bundle "runtime_validation" "rch cargo test failed"
+    write_fail_closed_bundle "runtime_validation" "rch cargo test failed" # rch-cargo-allow: log message string
   fi
   extract_runtime_result "$runtime_stdout_path" "$runtime_stderr_path" "$runtime_result_path" \
     || write_fail_closed_bundle "runtime_result_extract" "runtime test did not emit proof JSON"
-  write_event "runtime_validation" "pass" "rch cargo test emitted runtime proof JSON"
+  write_event "runtime_validation" "pass" "rch cargo test emitted runtime proof JSON" # rch-cargo-allow: log message string
 fi
 
 validate_runtime_result \

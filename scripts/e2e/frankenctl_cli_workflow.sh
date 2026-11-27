@@ -8,7 +8,7 @@ source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
 target_namespace="${mode}_$$"
 target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_frankenctl_cli_workflow_${target_namespace}}"
 artifact_root="${FRANKENCTL_CLI_ARTIFACT_ROOT:-artifacts/frankenctl_cli_workflow}"
@@ -119,21 +119,35 @@ fi
 
 mkdir -p "$run_dir" "$step_logs_dir"
 
-if ! command -v rch >/dev/null 2>&1; then
+if ! command -v rch >/dev/null 2>&1 \
+  && [[ "${GITHUB_ACTIONS:-}" != "true" && "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" != "1" ]]; then
   echo "rch is required for frankenctl CLI workflow heavy commands" >&2
   exit 2
 fi
 
 run_rch() {
-  timeout "${rch_timeout_seconds}" rch exec -q -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "$@"
+  if command -v rch >/dev/null 2>&1; then
+    timeout "${rch_timeout_seconds}" rch exec --require-remote -q -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
+      "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+      "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+      "$@"
+  else
+    timeout "${rch_timeout_seconds}" env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
+      "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+      "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+      "$@" # rch-cargo-allow: local CI / explicit opt-in fallback
+  fi
 }
 
 rch_strip_ansi() {
   local input="$1"
-  sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g' "$input"
+  sed -E $'s/\x1B\\[[0-9;]*[[:alpha:]]//g' "$input"
 }
 
 rch_remote_exit_code() {
@@ -282,9 +296,10 @@ EOF
 run_artifact_flow() {
   write_doctor_input
 
+  local -a doctor_cmd=(cargo run -q -p frankenengine-engine --bin frankenctl -- doctor) # rch-cargo-allow: delegated to run_step -> run_rch
   run_step \
     "cargo run -q -p frankenengine-engine --bin frankenctl -- doctor --input ${doctor_input_path} --out-dir ${run_dir}" \
-    cargo run -q -p frankenengine-engine --bin frankenctl -- doctor \
+    "${doctor_cmd[@]}" \
       --input "${doctor_input_path}" \
       --out-dir "${run_dir}"
 
@@ -316,26 +331,26 @@ run_mode() {
       ;;
     check)
       run_step "cargo check -p frankenengine-engine --bin frankenctl --test frankenctl_cli" \
-        cargo check -p frankenengine-engine --bin frankenctl --test frankenctl_cli
+        cargo check -p frankenengine-engine --bin frankenctl --test frankenctl_cli # rch-cargo-allow: delegated to run_step -> run_rch
       run_artifact_flow
       ;;
     test)
       run_step "cargo test -p frankenengine-engine --test frankenctl_cli" \
-        cargo test -p frankenengine-engine --test frankenctl_cli
+        cargo test -p frankenengine-engine --test frankenctl_cli # rch-cargo-allow: delegated to run_step -> run_rch
       run_artifact_flow
       ;;
     clippy)
       run_step "cargo clippy -p frankenengine-engine --bin frankenctl --test frankenctl_cli -- -D warnings" \
-        cargo clippy -p frankenengine-engine --bin frankenctl --test frankenctl_cli -- -D warnings
+        cargo clippy -p frankenengine-engine --bin frankenctl --test frankenctl_cli -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
       run_artifact_flow
       ;;
     ci)
       run_step "cargo check -p frankenengine-engine --bin frankenctl --test frankenctl_cli" \
-        cargo check -p frankenengine-engine --bin frankenctl --test frankenctl_cli
+        cargo check -p frankenengine-engine --bin frankenctl --test frankenctl_cli # rch-cargo-allow: delegated to run_step -> run_rch
       run_step "cargo test -p frankenengine-engine --test frankenctl_cli" \
-        cargo test -p frankenengine-engine --test frankenctl_cli
+        cargo test -p frankenengine-engine --test frankenctl_cli # rch-cargo-allow: delegated to run_step -> run_rch
       run_step "cargo clippy -p frankenengine-engine --bin frankenctl --test frankenctl_cli -- -D warnings" \
-        cargo clippy -p frankenengine-engine --bin frankenctl --test frankenctl_cli -- -D warnings
+        cargo clippy -p frankenengine-engine --bin frankenctl --test frankenctl_cli -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
       run_artifact_flow
       ;;
     *)

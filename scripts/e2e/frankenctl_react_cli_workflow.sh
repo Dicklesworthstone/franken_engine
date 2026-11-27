@@ -8,13 +8,13 @@ source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
 artifact_root="${FRANKENCTL_REACT_CLI_ARTIFACT_ROOT:-artifacts/frankenctl_react_cli_workflow}"
 explicit_replay_run_dir="${FRANKENCTL_REACT_CLI_WORKFLOW_REPLAY_RUN_DIR:-}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
 target_namespace="${mode}_$$"
-target_dir="${CARGO_TARGET_DIR:-/data/projects/franken_engine/target_rch_frankenctl_react_cli_workflow_${target_namespace}}"
+target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_frankenctl_react_cli_workflow_${target_namespace}}"
 run_dir="${artifact_root}/${timestamp}"
 manifest_path="${run_dir}/run_manifest.json"
 events_path="${run_dir}/events.jsonl"
@@ -157,18 +157,34 @@ cat >"$build_entry_path" <<'EOF'
 export default function WorkflowEntry() { return <main data-build="react-cli" />; }
 EOF
 
-if ! command -v rch >/dev/null 2>&1; then
+if ! command -v rch >/dev/null 2>&1 \
+  && [[ "${GITHUB_ACTIONS:-}" != "true" && "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" != "1" ]]; then
   echo "rch is required for frankenctl React CLI workflow heavy commands" >&2
   exit 2
 fi
 
 run_rch() {
-  timeout "${rch_timeout_seconds}" \
-    rch exec -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "CARGO_TERM_COLOR=never" \
-    "$@"
+  if command -v rch >/dev/null 2>&1; then
+    timeout "${rch_timeout_seconds}" \
+      rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
+      "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+      "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+      "CARGO_TERM_COLOR=never" \
+      "$@"
+  else
+    timeout "${rch_timeout_seconds}" \
+      env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
+      "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+      "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+      "CARGO_TERM_COLOR=never" \
+      "$@" # rch-cargo-allow: local CI / explicit opt-in fallback
+  fi
 }
 
 rch_strip_ansi() {
@@ -435,11 +451,16 @@ EOF
 run_artifact_flow() {
   : >"$events_path"
 
+  local -a react_contract_cmd=(cargo run -q -p frankenengine-engine --bin frankenctl -- react contract) # rch-cargo-allow: delegated to run_step -> run_rch
+  local -a react_compile_cmd=(cargo run -q -p frankenengine-engine --bin frankenctl -- react compile) # rch-cargo-allow: delegated to run_step -> run_rch
+  local -a react_build_cmd=(cargo run -q -p frankenengine-engine --bin frankenctl -- react build) # rch-cargo-allow: delegated to run_step -> run_rch
+  local -a doctor_cmd=(cargo run -q -p frankenengine-engine --bin frankenctl -- doctor) # rch-cargo-allow: delegated to run_step -> run_rch
+
   run_step \
     "cargo run -q -p frankenengine-engine --bin frankenctl -- react --help" \
     "0" \
     "" \
-    cargo run -q -p frankenengine-engine --bin frankenctl -- react --help || return $?
+    cargo run -q -p frankenengine-engine --bin frankenctl -- react --help || return $? # rch-cargo-allow: delegated to run_step -> run_rch
   rch_strip_ansi "${last_step_log_path}" | awk '/^react usage:$/,/^$/' >"$help_output_path"
   append_event "react_help_captured" "control" "pass" "${workflow_trace_id}" "${workflow_decision_id}" "${workflow_policy_id}" "null" "$(json_quote "${help_output_path}")"
 
@@ -447,7 +468,7 @@ run_artifact_flow() {
     "cargo run -q -p frankenengine-engine --bin frankenctl -- react contract --trace-id ${contract_trace_id} --decision-id ${contract_decision_id} --policy-id ${contract_policy_id}" \
     "0" \
     "${contract_path}" \
-    cargo run -q -p frankenengine-engine --bin frankenctl -- react contract \
+    "${react_contract_cmd[@]}" \
       --trace-id "${contract_trace_id}" \
       --decision-id "${contract_decision_id}" \
       --policy-id "${contract_policy_id}" \
@@ -458,7 +479,7 @@ run_artifact_flow() {
     "cargo run -q -p frankenengine-engine --bin frankenctl -- react compile --input ${compile_source_path} --source-form tsx --runtime automatic --trace-id ${compile_trace_id} --decision-id ${compile_decision_id} --policy-id ${compile_policy_id}" \
     "0" \
     "${compile_report_path}" \
-    cargo run -q -p frankenengine-engine --bin frankenctl -- react compile \
+    "${react_compile_cmd[@]}" \
       --input "${compile_source_path}" \
       --source-form tsx \
       --runtime automatic \
@@ -472,7 +493,7 @@ run_artifact_flow() {
     "cargo run -q -p frankenengine-engine --bin frankenctl -- react build --entry ${build_entry_path} --target ssr --trace-id ${build_trace_id} --decision-id ${build_decision_id} --policy-id ${build_policy_id}" \
     "0" \
     "${build_report_path}" \
-    cargo run -q -p frankenengine-engine --bin frankenctl -- react build \
+    "${react_build_cmd[@]}" \
       --entry "${build_entry_path}" \
       --target ssr \
       --trace-id "${build_trace_id}" \
@@ -489,7 +510,7 @@ run_artifact_flow() {
     "cargo run -q -p frankenengine-engine --bin frankenctl -- doctor --input ${doctor_input_path} --out-dir ${run_dir}" \
     "0" \
     "${doctor_report_path}" \
-    cargo run -q -p frankenengine-engine --bin frankenctl -- doctor \
+    "${doctor_cmd[@]}" \
       --input "${doctor_input_path}" \
       --out-dir "${run_dir}" || return $?
   append_event "doctor_support_bundle_emitted" "support_bundle" "pass" "${doctor_trace_id}" "${doctor_decision_id}" "${doctor_policy_id}" "null" "$(json_quote "${doctor_report_path}")"
@@ -535,7 +556,7 @@ run_mode() {
         "cargo check -p frankenengine-engine --bin frankenctl --test frankenctl_cli" \
         "0" \
         "" \
-        cargo check -p frankenengine-engine --bin frankenctl --test frankenctl_cli || return $?
+        cargo check -p frankenengine-engine --bin frankenctl --test frankenctl_cli || return $? # rch-cargo-allow: delegated to run_step -> run_rch
       run_artifact_flow || return $?
       ;;
     test)
@@ -543,7 +564,7 @@ run_mode() {
         "cargo test -p frankenengine-engine --test frankenctl_cli frankenctl_react_" \
         "0" \
         "" \
-        cargo test -p frankenengine-engine --test frankenctl_cli frankenctl_react_ || return $?
+        cargo test -p frankenengine-engine --test frankenctl_cli frankenctl_react_ || return $? # rch-cargo-allow: delegated to run_step -> run_rch
       run_artifact_flow || return $?
       ;;
     clippy)
@@ -551,7 +572,7 @@ run_mode() {
         "cargo clippy -p frankenengine-engine --bin frankenctl --test frankenctl_cli -- -D warnings" \
         "0" \
         "" \
-        cargo clippy -p frankenengine-engine --bin frankenctl --test frankenctl_cli -- -D warnings || return $?
+        cargo clippy -p frankenengine-engine --bin frankenctl --test frankenctl_cli -- -D warnings || return $? # rch-cargo-allow: delegated to run_step -> run_rch
       run_artifact_flow || return $?
       ;;
     ci)
@@ -559,17 +580,17 @@ run_mode() {
         "cargo check -p frankenengine-engine --bin frankenctl --test frankenctl_cli" \
         "0" \
         "" \
-        cargo check -p frankenengine-engine --bin frankenctl --test frankenctl_cli || return $?
+        cargo check -p frankenengine-engine --bin frankenctl --test frankenctl_cli || return $? # rch-cargo-allow: delegated to run_step -> run_rch
       run_step \
         "cargo test -p frankenengine-engine --test frankenctl_cli frankenctl_react_" \
         "0" \
         "" \
-        cargo test -p frankenengine-engine --test frankenctl_cli frankenctl_react_ || return $?
+        cargo test -p frankenengine-engine --test frankenctl_cli frankenctl_react_ || return $? # rch-cargo-allow: delegated to run_step -> run_rch
       run_step \
         "cargo clippy -p frankenengine-engine --bin frankenctl --test frankenctl_cli -- -D warnings" \
         "0" \
         "" \
-        cargo clippy -p frankenengine-engine --bin frankenctl --test frankenctl_cli -- -D warnings || return $?
+        cargo clippy -p frankenengine-engine --bin frankenctl --test frankenctl_cli -- -D warnings || return $? # rch-cargo-allow: delegated to run_step -> run_rch
       run_artifact_flow || return $?
       ;;
     *)

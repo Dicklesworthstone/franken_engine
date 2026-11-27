@@ -18,8 +18,8 @@ fi
 
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
 artifact_root="${2:-artifacts/execution_truth_ledger_e2e/${timestamp}-$$}"
-target_dir="${EXECUTION_TRUTH_LEDGER_E2E_CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_truth_e2e_${timestamp}_$$}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+target_dir="${EXECUTION_TRUTH_LEDGER_E2E_CARGO_TARGET_DIR:-${root_dir}/target_rch_execution_truth_ledger_e2e_${timestamp}_$$}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
 timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-1200}"
 rch_bin="${EXECUTION_TRUTH_LEDGER_RCH_BIN:-rch}"
 canonical_ledger="docs/execution_truth_ledger_v1.json"
@@ -50,12 +50,26 @@ mkdir "$scenario_root"
 : >"$commands_path"
 : >"$events_path"
 
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$1" | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+  fi
+}
+
 run_rch() {
   timeout "$timeout_seconds" \
-    "$rch_bin" exec -- env -u CARGO_ENCODED_RUSTFLAGS \
+    "$rch_bin" exec --require-remote -- env -u CARGO_ENCODED_RUSTFLAGS \
       "RUSTUP_TOOLCHAIN=${toolchain}" \
       "CARGO_TARGET_DIR=${target_dir}" \
       "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+      "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
       "RUSTFLAGS=-C linker=cc -Clinker-features=-lld" \
       "$@"
 }
@@ -126,8 +140,8 @@ validate_failure() {
   local log="${scenario_dir}/stderr.log"
   mkdir -p "$scenario_dir"
   scenario_count=$((scenario_count + 1))
-  record_rch_command cargo run --locked --manifest-path "$tool_manifest" -q \
-    --bin franken_execution_truth_ledger -- \
+  local -a validate_cmd=(cargo run --locked --manifest-path "$tool_manifest" -q --bin franken_execution_truth_ledger --) # rch-cargo-allow: recorded + executed via run_rch
+  record_rch_command "${validate_cmd[@]}" \
     validate \
     --repo-root "$root_dir" \
     --ledger "$ledger" \
@@ -139,8 +153,7 @@ validate_failure() {
     --attempt "$attempt" \
     --as-of "$validation_as_of"
   set +e
-  run_rch cargo run --locked --manifest-path "$tool_manifest" -q \
-    --bin franken_execution_truth_ledger -- \
+  run_rch "${validate_cmd[@]}" \
     validate \
     --repo-root "$root_dir" \
     --ledger "$ledger" \
@@ -207,7 +220,7 @@ else
     "FE-TRUTH-GATE-1001" "$missing_dependency_exit"
 fi
 
-canonical_sha_before="$(sha256sum "$canonical_ledger" | awk '{print $1}')"
+canonical_sha_before="$(sha256_file "$canonical_ledger")"
 
 missing_subject="${scenario_root}/missing_subject.json"
 jq '.subjects |= map(select(.subject_id != "bead:bd-1lsy.7.3"))' \
@@ -290,20 +303,13 @@ fi
 
 render_one="${artifact_root}/render_one.md"
 render_two="${artifact_root}/render_two.md"
-record_rch_command cargo run --locked --manifest-path "$tool_manifest" -q \
-  --bin franken_execution_truth_ledger -- render \
-  --repo-root "$root_dir" --ledger "$canonical_ledger"
-record_rch_command cargo run --locked --manifest-path "$tool_manifest" -q \
-  --bin franken_execution_truth_ledger -- render \
-  --repo-root "$root_dir" --ledger "$canonical_ledger"
+render_cmd=(cargo run --locked --manifest-path "$tool_manifest" -q --bin franken_execution_truth_ledger -- render --repo-root "$root_dir" --ledger "$canonical_ledger") # rch-cargo-allow: recorded + executed via run_rch
+record_rch_command "${render_cmd[@]}"
+record_rch_command "${render_cmd[@]}"
 set +e
-run_rch cargo run --locked --manifest-path "$tool_manifest" -q \
-  --bin franken_execution_truth_ledger -- render \
-  --repo-root "$root_dir" --ledger "$canonical_ledger" >"$render_one" 2>"${artifact_root}/render_one.stderr.log"
+run_rch "${render_cmd[@]}" >"$render_one" 2>"${artifact_root}/render_one.stderr.log"
 render_one_exit="$?"
-run_rch cargo run --locked --manifest-path "$tool_manifest" -q \
-  --bin franken_execution_truth_ledger -- render \
-  --repo-root "$root_dir" --ledger "$canonical_ledger" >"$render_two" 2>"${artifact_root}/render_two.stderr.log"
+run_rch "${render_cmd[@]}" >"$render_two" 2>"${artifact_root}/render_two.stderr.log"
 render_two_exit="$?"
 set -e
 scenario_count=$((scenario_count + 1))
@@ -316,7 +322,7 @@ else
   append_event "clean_regeneration" "fail" "renderer output drifted" "FE-TRUTH-E2E-1002"
 fi
 
-canonical_sha_after="$(sha256sum "$canonical_ledger" | awk '{print $1}')"
+canonical_sha_after="$(sha256_file "$canonical_ledger")"
 scenario_count=$((scenario_count + 1))
 if [[ "$canonical_sha_before" == "$canonical_sha_after" ]]; then
   append_event "rollback_preservation" "pass" "adversarial runs left canonical ledger byte-identical"

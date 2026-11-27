@@ -38,6 +38,7 @@ impl InterpreterCore {
     /// Observe a native property operation that may have no register operands.
     /// Its descriptor and callback observations use the same owned scope as a
     /// direct property write, starting from the active execution context.
+    #[inline]
     pub(super) fn begin_property_observation(
         &mut self,
         registers: impl IntoIterator<Item = u32>,
@@ -50,6 +51,24 @@ impl InterpreterCore {
             if label > context {
                 context = label;
             }
+        }
+        if matches!(context, Label::Public)
+            && self.active_inline_callback_context_label.is_none()
+            && self.pending_hostcall_result_label.is_none()
+            && self.json_parse_temporary_bytes == 0
+        {
+            let context_bytes = Self::estimate_label_bytes(&Label::Public);
+            let requested = self.estimated_memory_bytes.saturating_add(context_bytes);
+            if self.memory_request_exceeds_budget(requested, self.config.max_total_memory_bytes) {
+                return Err(self.memory_budget_error(requested, self.heap_object_count_u32()));
+            }
+            self.estimated_memory_bytes = requested;
+            self.active_inline_callback_context_label = Some(Label::Public);
+            return Ok(PropertyWriteObservation {
+                context: None,
+                pending_result: None,
+                temporary_bytes: 0,
+            });
         }
         let context_bytes = Self::estimate_label_bytes(context);
         let saved_bytes = self
@@ -107,12 +126,37 @@ impl InterpreterCore {
         self.finish_property_observation(saved, outcome, true)
     }
 
+    #[inline]
     fn finish_property_observation<T>(
         &mut self,
         saved: PropertyWriteObservation,
         mut outcome: Result<T, InterpreterError>,
         publish_result: bool,
     ) -> Result<T, InterpreterError> {
+        // Common un-tainted Ok path: avoid scanning call/try/async stacks and
+        // recomputing 6 label-byte estimates when nothing raised above Public.
+        if outcome.is_ok()
+            && saved.context.is_none()
+            && saved.pending_result.is_none()
+            && saved.temporary_bytes == 0
+            && self.pending_hostcall_result_label.is_none()
+            && matches!(
+                self.active_inline_callback_context_label,
+                Some(Label::Public)
+            )
+        {
+            self.active_inline_callback_context_label = None;
+            if publish_result {
+                // `active_inline_callback_context_label` (`Label::Public`) moves
+                // directly into `pending_hostcall_result_label`: net byte delta 0.
+                self.pending_hostcall_result_label = Some(Label::Public);
+            } else {
+                self.estimated_memory_bytes = self
+                    .estimated_memory_bytes
+                    .saturating_sub(Self::estimate_label_bytes(&Label::Public));
+            }
+            return outcome;
+        }
         let observable = match &outcome {
             Ok(_) | Err(InterpreterError::UncaughtException { .. }) => true,
             Err(error) => Self::js_catchable_error_name(error).is_some(),
@@ -134,13 +178,11 @@ impl InterpreterCore {
         // An isolated execution snapshot restores the caller's pending-result
         // slot. Seal the label into its transported exception before crossing
         // that boundary; a bare native error would lose this observation.
-        let crosses_callback_boundary = (self.native_run_loop_depth > 1
-            || self.native_boundary_frame().is_some())
-            && !self.has_active_catch_frame()
-            && self.nearest_async_call_depth().is_none();
-        if crosses_callback_boundary
-            && let Err(error) = &outcome
+        if let Err(error) = &outcome
             && Self::js_catchable_error_name(error).is_some()
+            && (self.native_run_loop_depth > 1 || self.native_boundary_frame().is_some())
+            && !self.has_active_catch_frame()
+            && self.nearest_async_call_depth().is_none()
         {
             outcome = match self.scoped_native_error(error) {
                 Ok(error) | Err(error) => Err(error),

@@ -330,6 +330,49 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
         name: &str,
     ) -> Result<Option<(Value, Label)>, InterpreterError> {
+        // Fast path for ordinary own data properties on the realm global object
+        // (e.g., Script `var` / function declarations): resolves value + label
+        // in one O(1) lookup with zero `JsString` allocation while preserving
+        // identical callback observations and deterministic replay witness folds.
+        if let Some(global) = self.name_resolving_global_object()
+            && !self
+                .hook
+                .as_ref()
+                .is_some_and(|hook| hook.instruction_hooks_enabled())
+            && self.writable_streams.is_empty()
+            && self.writable_terminal_states.is_empty()
+            && let Some(object) = self.heap.get(global.0 as usize)
+            && !object.is_import_meta
+            && !object.is_array
+            && object.primitive_value.is_none()
+            && object.array_buffer.is_none()
+            && object.typed_array.is_none()
+            && object.data_view.is_none()
+            && object.brand() != Some(PROXY_TYPE_TAG)
+            && object.properties.exact_len() == object.properties.len()
+            && let Some(value) = object.properties.get(name)
+            && !matches!(value, Value::Accessor { .. })
+        {
+            let value = value.clone();
+            let label = if object.property_labels.is_empty() {
+                Label::Public
+            } else {
+                object
+                    .property_labels
+                    .get(name)
+                    .cloned()
+                    .unwrap_or(Label::Public)
+            };
+            if self.active_inline_callback_context_label.is_some() {
+                // Match both `proxy_aware_has_runtime_property` and
+                // `proxy_aware_get_runtime_property` observations.
+                self.reflect_observe_own_data_property(global, &label)?;
+                self.reflect_observe_own_data_property(global, &label)?;
+            }
+            self.capture_property_resolution_found_str(name, global, 0);
+            return Ok(Some((value, label)));
+        }
+
         let Some((global, key)) = self.global_object_binding(module, name)? else {
             return Ok(None);
         };
@@ -359,6 +402,65 @@ impl InterpreterCore {
         strict: bool,
     ) -> Result<(), InterpreterError> {
         let key = RuntimePropertyKey::String(JsString::from(name));
+        // Fast path for updating an existing own writable Public data property
+        // on the ordinary realm global object (e.g., Script `var` loop counters):
+        // performs one O(1) in-place update with zero `String` allocation while
+        // preserving exact work charges, symbol checks, memory accounting, and
+        // GC write barriers.
+        #[cfg(test)]
+        let force_generic_stores = FORCE_GENERIC_STORES.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let force_generic_stores = false;
+        if !force_generic_stores
+            && self.realm_global_object == Some(global)
+            && name != "__proto__"
+            && matches!(label, Label::Public)
+            && !self
+                .hook
+                .as_ref()
+                .is_some_and(|hook| hook.instruction_hooks_enabled())
+            && !self.object_mutation_labels.contains_key(&global)
+            && self
+                .active_inline_callback_context_label
+                .as_ref()
+                .is_none_or(|context| matches!(context, Label::Public))
+            && self
+                .pending_hostcall_result_label
+                .as_ref()
+                .is_none_or(|pending| matches!(pending, Label::Public))
+            && self.mapped_argument_aliases.is_empty()
+            && self.heap.get(global.0 as usize).is_some_and(|object| {
+                !object.is_import_meta
+                    && !object.is_array
+                    && !object.is_frozen
+                    && object.primitive_value.is_none()
+                    && object.array_buffer.is_none()
+                    && object.typed_array.is_none()
+                    && object.data_view.is_none()
+                    && object.brand() != Some(PROXY_TYPE_TAG)
+                    && object.properties.exact_len() == object.properties.len()
+                    && object.property_labels.is_empty()
+                    && object
+                        .properties
+                        .get(name)
+                        .is_some_and(|existing| !matches!(existing, Value::Accessor { .. }))
+                    && object.own_property_attributes(&key).writable
+            })
+        {
+            if self.active_inline_callback_context_label.is_some() {
+                if strict {
+                    self.json_charge_work()?;
+                }
+                self.check_temporary_memory_budget(0)?;
+                for _ in 0..4 {
+                    self.json_charge_work()?;
+                }
+            }
+            if self.try_update_existing_ordinary_data_property(global, name, &value)? {
+                return Ok(());
+            }
+        }
+
         if strict && !self.proxy_aware_has_runtime_property(module, global, &key, 0)? {
             return Err(InterpreterError::UndefinedBinding {
                 name: name.to_string(),

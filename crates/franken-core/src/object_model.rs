@@ -297,10 +297,33 @@ enum KeyedValues<V> {
     Large(Box<LargeKeyedValues<V>>),
 }
 
+const EMPTY_BUCKET: u32 = 0;
+const TOMBSTONE_BUCKET: u32 = u32::MAX;
+const MAX_INDEXABLE_SLOT: usize = (u32::MAX - 2) as usize;
+
+#[inline]
+fn hash_key(key: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in key.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    hash ^= hash >> 33;
+    hash
+}
+
 #[derive(Debug, Clone)]
 struct LargeKeyedValues<V> {
     entries: Vec<Option<(String, V)>>,
     by_name: BTreeMap<String, usize>,
+    /// Deterministic open-addressing slot table (`slot + 1`, `0` = empty,
+    /// `u32::MAX` = tombstone). Keeps `BTreeMap` deterministic iteration order
+    /// while making `get`, `get_mut`, `contains_key`, `slot_of`, and in-place
+    /// `insert` O(1).
+    buckets: Vec<u32>,
+    tombstones: usize,
 }
 
 impl<V> LargeKeyedValues<V> {
@@ -312,12 +335,128 @@ impl<V> LargeKeyedValues<V> {
             by_name.insert(key.clone(), slot);
             entries.push(Some((key, value)));
         }
-        Self { entries, by_name }
+        let mut large = Self {
+            entries,
+            by_name,
+            buckets: Vec::new(),
+            tombstones: 0,
+        };
+        large.rebuild_buckets();
+        large
+    }
+
+    fn rebuild_buckets(&mut self) {
+        self.tombstones = 0;
+        if self.entries.len() > MAX_INDEXABLE_SLOT {
+            self.buckets.clear();
+            return;
+        }
+        let min_cap = self
+            .by_name
+            .len()
+            .saturating_mul(2)
+            .saturating_add(1)
+            .max(16);
+        let cap = min_cap.next_power_of_two();
+        self.buckets.clear();
+        self.buckets.resize(cap, EMPTY_BUCKET);
+        let mask = cap - 1;
+        for (slot, entry) in self.entries.iter().enumerate() {
+            let Some((key, _)) = entry else {
+                continue;
+            };
+            let mut idx = (hash_key(key) as usize) & mask;
+            while self.buckets[idx] != EMPTY_BUCKET {
+                idx = (idx + 1) & mask;
+            }
+            self.buckets[idx] = (slot as u32) + 1;
+        }
+    }
+
+    #[inline]
+    fn find_slot(&self, key: &str) -> Option<usize> {
+        let len = self.buckets.len();
+        if len == 0 {
+            return self.by_name.get(key).copied();
+        }
+        let mask = len - 1;
+        let key_bytes = key.as_bytes();
+        let key_len = key_bytes.len();
+        let mut idx = (hash_key(key) as usize) & mask;
+        loop {
+            let raw = self.buckets[idx];
+            if raw == EMPTY_BUCKET {
+                return None;
+            }
+            if raw != TOMBSTONE_BUCKET {
+                let slot = (raw - 1) as usize;
+                if let Some(Some((candidate, _))) = self.entries.get(slot)
+                    && candidate.len() == key_len
+                    && candidate.as_bytes() == key_bytes
+                {
+                    return Some(slot);
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn insert_bucket(&mut self, hash: u64, slot: usize) {
+        if slot > MAX_INDEXABLE_SLOT {
+            self.buckets.clear();
+            self.tombstones = 0;
+            return;
+        }
+        let used = self.by_name.len().saturating_add(self.tombstones);
+        if self.buckets.is_empty() || used.saturating_mul(2) >= self.buckets.len() {
+            self.rebuild_buckets();
+            return;
+        }
+        let mask = self.buckets.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let raw = self.buckets[idx];
+            if raw == EMPTY_BUCKET {
+                self.buckets[idx] = (slot as u32) + 1;
+                return;
+            }
+            if raw == TOMBSTONE_BUCKET {
+                self.buckets[idx] = (slot as u32) + 1;
+                self.tombstones = self.tombstones.saturating_sub(1);
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn tombstone_bucket(&mut self, key: &str, target_slot: usize) {
+        let len = self.buckets.len();
+        if len == 0 {
+            return;
+        }
+        let mask = len - 1;
+        let target_raw = (target_slot as u32).saturating_add(1);
+        let mut idx = (hash_key(key) as usize) & mask;
+        loop {
+            let raw = self.buckets[idx];
+            if raw == EMPTY_BUCKET {
+                return;
+            }
+            if raw == target_raw {
+                self.buckets[idx] = TOMBSTONE_BUCKET;
+                self.tombstones += 1;
+                if self.tombstones.saturating_mul(4) >= len {
+                    self.rebuild_buckets();
+                }
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
     }
 
     #[inline]
     fn get(&self, key: &str) -> Option<&V> {
-        let &slot = self.by_name.get(key)?;
+        let slot = self.find_slot(key)?;
         self.entries
             .get(slot)
             .and_then(Option::as_ref)
@@ -326,7 +465,7 @@ impl<V> LargeKeyedValues<V> {
 
     #[inline]
     fn get_mut(&mut self, key: &str) -> Option<&mut V> {
-        let &slot = self.by_name.get(key)?;
+        let slot = self.find_slot(key)?;
         self.entries
             .get_mut(slot)
             .and_then(Option::as_mut)
@@ -334,8 +473,13 @@ impl<V> LargeKeyedValues<V> {
     }
 
     #[inline]
+    fn contains_key(&self, key: &str) -> bool {
+        self.find_slot(key).is_some()
+    }
+
+    #[inline]
     fn slot_of(&self, key: &str) -> Option<usize> {
-        self.by_name.get(key).copied()
+        self.find_slot(key)
     }
 
     #[inline]
@@ -363,21 +507,25 @@ impl<V> LargeKeyedValues<V> {
     }
 
     fn insert(&mut self, key: String, value: V) -> Option<V> {
-        if let Some(&slot) = self.by_name.get(&key)
+        if let Some(slot) = self.find_slot(&key)
             && let Some((_, existing)) = self.entries.get_mut(slot).and_then(Option::as_mut)
         {
             return Some(std::mem::replace(existing, value));
         }
+        let hash = hash_key(&key);
         let slot = self.entries.len();
         self.by_name.insert(key.clone(), slot);
         self.entries.push(Some((key, value)));
+        self.insert_bucket(hash, slot);
         None
     }
 
     fn remove(&mut self, key: &str) -> Option<V> {
         let slot = self.by_name.remove(key)?;
         let removed = self.entries.get_mut(slot)?.take().map(|(_, value)| value);
-        self.maybe_compact();
+        if !self.maybe_compact() {
+            self.tombstone_bucket(key, slot);
+        }
         removed
     }
 
@@ -394,12 +542,14 @@ impl<V> LargeKeyedValues<V> {
                 false
             }
         });
-        self.maybe_compact();
+        if !self.maybe_compact() {
+            self.rebuild_buckets();
+        }
     }
 
-    fn maybe_compact(&mut self) {
+    fn maybe_compact(&mut self) -> bool {
         if self.entries.len() < 64 || self.by_name.len().saturating_mul(2) >= self.entries.len() {
-            return;
+            return false;
         }
         let mut compacted = Vec::with_capacity(self.by_name.len());
         self.by_name.clear();
@@ -409,6 +559,8 @@ impl<V> LargeKeyedValues<V> {
             compacted.push(Some((key, value)));
         }
         self.entries = compacted;
+        self.rebuild_buckets();
+        true
     }
 }
 
@@ -431,24 +583,36 @@ impl<V> KeyedValues<V> {
         self.len() == 0
     }
 
+    #[inline]
+    fn small_find(entries: &[(String, V)], key: &str) -> Option<usize> {
+        let key_bytes = key.as_bytes();
+        let key_len = key_bytes.len();
+        for (index, (candidate, _)) in entries.iter().enumerate() {
+            if candidate.len() == key_len && candidate.as_bytes() == key_bytes {
+                return Some(index);
+            }
+        }
+        None
+    }
+
     fn small_position(entries: &[(String, V)], key: &str) -> Result<usize, usize> {
         entries.binary_search_by(|(candidate, _)| candidate.as_str().cmp(key))
     }
 
+    #[inline]
     fn get(&self, key: &str) -> Option<&V> {
         match self {
-            Self::Small(entries) => Self::small_position(entries, key)
-                .ok()
-                .map(|index| &entries[index].1),
+            Self::Small(entries) => Self::small_find(entries, key).map(|index| &entries[index].1),
             Self::Large(large) => large.get(key),
         }
     }
 
+    #[inline]
     fn get_mut(&mut self, key: &str) -> Option<&mut V> {
         match self {
-            Self::Small(entries) => Self::small_position(entries, key)
-                .ok()
-                .map(|index| &mut entries[index].1),
+            Self::Small(entries) => {
+                Self::small_find(entries, key).map(|index| &mut entries[index].1)
+            }
             Self::Large(large) => large.get_mut(key),
         }
     }
@@ -456,7 +620,7 @@ impl<V> KeyedValues<V> {
     #[inline]
     fn slot_of(&self, key: &str) -> Option<usize> {
         match self {
-            Self::Small(entries) => Self::small_position(entries, key).ok(),
+            Self::Small(entries) => Self::small_find(entries, key),
             Self::Large(large) => large.slot_of(key),
         }
     }
@@ -485,10 +649,11 @@ impl<V> KeyedValues<V> {
         }
     }
 
+    #[inline]
     fn contains_key(&self, key: &str) -> bool {
         match self {
-            Self::Small(entries) => Self::small_position(entries, key).is_ok(),
-            Self::Large(large) => large.by_name.contains_key(key),
+            Self::Small(entries) => Self::small_find(entries, key).is_some(),
+            Self::Large(large) => large.contains_key(key),
         }
     }
 
@@ -10315,5 +10480,72 @@ mod tests {
         let dst = heap.alloc_plain();
         let err = heap.spread_into(dst, proxy).unwrap_err();
         assert!(matches!(err, ObjectError::TypeError(_)));
+    }
+
+    #[test]
+    fn ordered_string_map_large_hash_index_tracks_insert_update_delete_compact_and_retain() {
+        let mut map = OrderedStringMap::<u32>::new();
+        let mut reference = BTreeMap::<String, u32>::new();
+
+        // Populate well past SMALL_KEYED_VALUES (8) and past compaction threshold (64).
+        for i in 0..96u32 {
+            let key = format!("k_{i:03}");
+            assert_eq!(map.insert(key.clone(), i), None);
+            reference.insert(key, i);
+        }
+        assert_eq!(map.len(), 96);
+        for (k, &v) in &reference {
+            assert!(map.contains_key(k));
+            assert_eq!(map.get(k), Some(&v));
+            let slot = map.ordinary_slot_of(k).expect("slot must resolve");
+            assert_eq!(map.get_ordinary_slot(slot), Some(&v));
+            assert_eq!(map.ordinary_key_at_slot(slot), Some(k.as_str()));
+        }
+
+        // In-place updates must preserve slots and values.
+        for i in 0..96u32 {
+            let key = format!("k_{i:03}");
+            let updated = i * 10 + 7;
+            assert_eq!(map.insert(key.clone(), updated), Some(i));
+            reference.insert(key, updated);
+        }
+        for (k, &v) in &reference {
+            assert_eq!(map.get(k), Some(&v));
+        }
+
+        // Delete > 50% of keys to trigger tombstones AND compaction.
+        for i in 0..64u32 {
+            let key = format!("k_{i:03}");
+            let expected = reference.remove(&key);
+            assert_eq!(map.remove(&key), expected);
+            assert!(!map.contains_key(&key));
+            assert_eq!(map.get(&key), None);
+        }
+        assert_eq!(map.len(), reference.len());
+
+        // Re-insert previously deleted keys across tombstones and rehashes.
+        for i in (0..32u32).step_by(2) {
+            let key = format!("k_{i:03}");
+            assert_eq!(map.insert(key.clone(), i + 9000), None);
+            reference.insert(key, i + 9000);
+        }
+        for (k, &v) in &reference {
+            assert_eq!(map.get(k), Some(&v));
+            let slot = map
+                .ordinary_slot_of(k)
+                .expect("slot after compact/reinsert");
+            assert_eq!(map.get_ordinary_slot(slot), Some(&v));
+        }
+
+        // Retain only even values and verify bucket index + deterministic order.
+        map.retain(|_, v| *v % 2 == 0);
+        reference.retain(|_, v| *v % 2 == 0);
+        assert_eq!(map.len(), reference.len());
+        for (k, &v) in &reference {
+            assert_eq!(map.get(k), Some(&v));
+            assert!(map.contains_key(k));
+        }
+        let sorted_map: BTreeMap<String, u32> = map.iter().map(|(k, &v)| (k.clone(), v)).collect();
+        assert_eq!(sorted_map, reference);
     }
 }

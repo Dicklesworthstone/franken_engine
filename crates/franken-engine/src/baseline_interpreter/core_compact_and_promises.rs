@@ -6777,6 +6777,102 @@ impl InterpreterCore {
         });
     }
 
+    pub(super) fn capture_property_resolution_found_str(
+        &mut self,
+        key: &str,
+        object_id: ObjectId,
+        depth: u32,
+    ) {
+        if key.starts_with("~pk~") {
+            let runtime_key = RuntimePropertyKey::String(JsString::from(key));
+            self.capture_property_resolution_found(&runtime_key, object_id, depth);
+            return;
+        }
+        self.capture_property_resolution_payload(|payload| {
+            write_property_resolution_found_payload_with_key(
+                payload,
+                key.len(),
+                |payload| payload.extend_from_slice(key.as_bytes()),
+                object_id,
+                depth,
+            );
+        });
+    }
+
+    pub(super) fn set_object_runtime_property_ref(
+        &mut self,
+        object_id: ObjectId,
+        key: &RuntimePropertyKey,
+        value: Value,
+    ) -> Result<(), InterpreterError> {
+        if let RuntimePropertyKey::String(js_key) = key
+            && let Some(name) = js_key.as_str()
+            && self.try_update_existing_ordinary_data_property(object_id, name, &value)?
+        {
+            return Ok(());
+        }
+        self.set_object_runtime_property(object_id, key.clone(), value)
+    }
+
+    /// Zero-allocation in-place update for an existing ordinary string data
+    /// property on a non-array, non-frozen object without mapped-argument
+    /// aliasing. Returns `Ok(true)` if updated in place, or `Ok(false)` to
+    /// delegate to the general property-store path.
+    pub(super) fn try_update_existing_ordinary_data_property(
+        &mut self,
+        object_id: ObjectId,
+        key: &str,
+        value: &Value,
+    ) -> Result<bool, InterpreterError> {
+        let heap_index = object_id.0 as usize;
+        let Some(object) = self.heap.get(heap_index) else {
+            return Ok(false);
+        };
+        if object.is_array
+            || object.is_frozen
+            || object.properties.exact_len() != object.properties.len()
+        {
+            return Ok(false);
+        }
+        let Some(existing) = object.properties.get(key) else {
+            return Ok(false);
+        };
+        if matches!(existing, Value::Accessor { .. }) {
+            return Ok(false);
+        }
+        if !self.mapped_argument_aliases.is_empty()
+            && self.mapped_argument_binding(object_id, key).is_some()
+        {
+            return Ok(false);
+        }
+        validate_symbol_value(&self.symbol_state, value).map_err(|got| {
+            InterpreterError::TypeError {
+                expected: "resolved Symbol value".to_string(),
+                got,
+            }
+        })?;
+        let previous_bytes = Self::estimate_property_entry_bytes(key, existing);
+        let new_bytes = Self::estimate_property_entry_bytes(key, value);
+        let requested_bytes = self
+            .estimated_memory_bytes
+            .saturating_sub(previous_bytes)
+            .saturating_add(new_bytes);
+        if self.memory_request_exceeds_budget(requested_bytes, self.config.max_total_memory_bytes) {
+            return Err(self.memory_budget_error(requested_bytes, self.heap_object_count_u32()));
+        }
+        let value_owned = value.clone();
+        self.mutate_heap(|heap| {
+            if let Some(object) = heap.get_mut(heap_index)
+                && let Some(slot) = object.properties.get_mut(key)
+            {
+                *slot = value_owned;
+            }
+        });
+        self.estimated_memory_bytes = requested_bytes;
+        self.gc_write_barrier(object_id);
+        Ok(true)
+    }
+
     fn capture_index_property_resolution_found(
         &mut self,
         index: u32,
@@ -9259,15 +9355,35 @@ impl InterpreterCore {
             if !ordinary(object, current) {
                 return None;
             }
-            if let Some(found) = object.own_runtime_property_value(key) {
+            let found_ref = if object.properties.exact_len() == object.properties.len() {
+                object.properties.get(name)
+            } else {
+                None
+            };
+            if let Some(found) = found_ref {
+                let writable_data = !matches!(found, Value::Accessor { .. })
+                    && object.own_property_attributes(key).writable;
+                let public = if object.property_labels.is_empty() {
+                    true
+                } else {
+                    matches!(
+                        self.own_stored_runtime_property_label(current, key),
+                        Label::Public
+                    )
+                };
+                // An inherited key is defined on the receiver, which must
+                // take new properties.
+                let definable = current == object_id || receiver.extensible();
+                return (writable_data && public && definable).then_some(steps);
+            } else if object.properties.exact_len() != object.properties.len()
+                && let Some(found) = object.own_runtime_property_value(key)
+            {
                 let writable_data = !matches!(found, Value::Accessor { .. })
                     && object.own_property_attributes(key).writable;
                 let public = matches!(
                     self.own_stored_runtime_property_label(current, key),
                     Label::Public
                 );
-                // An inherited key is defined on the receiver, which must
-                // take new properties.
                 let definable = current == object_id || receiver.extensible();
                 return (writable_data && public && definable).then_some(steps);
             }
@@ -9319,7 +9435,7 @@ impl InterpreterCore {
                     self.json_charge_work()?;
                 }
             }
-            self.set_object_runtime_property(object_id, key.clone(), value)?;
+            self.set_object_runtime_property_ref(object_id, key, value)?;
             return Ok(true);
         }
         if depth >= MAX_PROTOTYPE_CHAIN_DEPTH {

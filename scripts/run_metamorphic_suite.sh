@@ -5,7 +5,8 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${root_dir}/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
 target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_metamorphic_uid$(id -u)}"
 pairs="${METAMORPHIC_PAIRS:-1000}"
 seed="${METAMORPHIC_SEED:-1}"
@@ -137,7 +138,8 @@ step_log_index=0
 run_step() {
   local command_text="$1"
   shift
-  local step_log_path="${run_dir}/step_$(printf '%03d' "$step_log_index").log"
+  local step_log_path
+  step_log_path="${run_dir}/step_$(printf '%03d' "$step_log_index").log"
   local rc
   step_log_index=$((step_log_index + 1))
   commands_run+=("$command_text")
@@ -161,12 +163,12 @@ run_step() {
 }
 
 run_metamorphic_runner_step() {
-  local step_log_path="${run_dir}/step_$(printf '%03d' "$step_log_index").log"
+  local step_log_path
+  step_log_path="${run_dir}/step_$(printf '%03d' "$step_log_index").log"
   local command_text="cargo run -p frankenengine-metamorphic --bin run_metamorphic_suite -- --pairs=$pairs --seed=$seed --trace-id=$trace_id --decision-id=$decision_id --policy-id=$policy_id --evidence=$evidence_path --events=$relation_events_path --seed-transcript=$seed_transcript_path --seed-manifest=$seed_manifest_path --property-generator-catalog=$property_generator_catalog_path --generator-choice-stream-schema=$generator_choice_stream_schema_path --shrinker-verdict-report=$shrinker_verdict_report_path --minimized-counterexamples=$minimized_counterexamples_path --hdd-reducer-report=$hdd_reducer_report_path --structured-reduction-operator-catalog=$structured_reduction_operator_catalog_path --minimized-structured-repros=$minimized_structured_repros_path --reduction-stability-matrix=$reduction_stability_matrix_path --triage-report=$triage_report_path --governance-actions=$governance_actions_path --failures-dir=$failures_dir${relation_command_suffix}"
   local rc
-  local runner_command remote_script
   local -a runner_args=(
-    cargo run -p frankenengine-metamorphic --bin run_metamorphic_suite --
+    cargo run -p frankenengine-metamorphic --bin run_metamorphic_suite -- # rch-cargo-allow: executed via run_rch (rch exec)
     --pairs "$pairs"
     --seed "$seed"
     --trace-id "$trace_id"
@@ -194,12 +196,8 @@ run_metamorphic_runner_step() {
   commands_run+=("$command_text")
   echo "==> $command_text"
 
-  printf -v runner_command '%q ' "${runner_args[@]}"
-  remote_script="${runner_command% }"
-  remote_script="'${remote_script//\'/\'\\\'\'}'"
-
   set +e
-  run_rch bash -lc "$remote_script" > >(tee "$step_log_path") 2>&1
+  run_rch "${runner_args[@]}" > >(tee "$step_log_path") 2>&1
   rc=$?
   set -e
 

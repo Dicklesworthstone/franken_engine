@@ -5,6 +5,7 @@
 //! variants, EmissionPolicy defaults, emitter lifecycle, buffer limits,
 //! ledger failure simulation, and structured log events.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

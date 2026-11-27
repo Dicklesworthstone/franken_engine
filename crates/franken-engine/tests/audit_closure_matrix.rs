@@ -2,6 +2,8 @@
 Integration tests for audit closure matrix functionality.
 */
 
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::audit_closure_matrix::{AuditClosureMatrix, AuditFindingClosure};
 
 #[test]

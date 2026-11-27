@@ -4,6 +4,7 @@
 //! serde JSON field stability, Clone independence, determinism, and
 //! cross-cutting invariants NOT already tested in the base integration file.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

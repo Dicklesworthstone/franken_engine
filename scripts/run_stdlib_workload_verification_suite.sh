@@ -8,7 +8,7 @@ source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
 target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_stdlib_workload_verification_${mode}_$$}"
 artifact_root="${STDLIB_WORKLOAD_VERIFICATION_ARTIFACT_ROOT:-artifacts/stdlib_workload_verification}"
 run_timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -34,17 +34,36 @@ replay_command="./scripts/e2e/stdlib_workload_verification_replay.sh ${mode}"
 
 mkdir -p "$run_dir" "$step_logs_dir"
 
+use_rch=true
 if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for stdlib workload verification heavy commands" >&2
-  exit 2
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "rch is required for stdlib workload verification heavy commands" >&2
+    exit 2
+  fi
 fi
 
 run_rch() {
-  timeout --kill-after=30 "${rch_timeout_seconds}" \
-    rch exec -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "$@"
+  if [[ "$use_rch" == true ]]; then
+    timeout --kill-after=30 "${rch_timeout_seconds}" \
+      rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  else
+    timeout --kill-after=30 "${rch_timeout_seconds}" \
+      env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  fi
 }
 
 rch_strip_ansi() {
@@ -92,7 +111,7 @@ run_step() {
 
   echo "==> ${command_text}"
   if run_rch "$@" > >(tee "$log_path") 2>&1; then
-    if ! rch_reject_local_fallback "$log_path"; then
+    if [[ "$use_rch" == true ]] && ! rch_reject_local_fallback "$log_path"; then
       failed_command="${command_text} (rch-local-fallback-detected)"
       failed_log_path="${log_path}"
       return 1
@@ -102,7 +121,7 @@ run_step() {
     return 0
   fi
 
-  if rch_recovered_success "$log_path"; then
+  if [[ "$use_rch" == true ]] && rch_recovered_success "$log_path"; then
     echo "==> recovered: remote execution succeeded; artifact retrieval timed out or stalled" \
       | tee -a "$log_path"
     if ! rch_reject_local_fallback "$log_path"; then
@@ -124,29 +143,29 @@ run_mode() {
   case "$mode" in
     check)
       run_step \
-        "cargo check -p frankenengine-engine --test stdlib_workload_verification_integration" \
-        cargo check -p frankenengine-engine --test stdlib_workload_verification_integration
+        "cargo check -p frankenengine-engine --features governance-surfaces --test stdlib_workload_verification_integration" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test stdlib_workload_verification_integration # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     test)
       run_step \
-        "cargo test -p frankenengine-engine --test stdlib_workload_verification_integration" \
-        cargo test -p frankenengine-engine --test stdlib_workload_verification_integration
+        "cargo test -p frankenengine-engine --features governance-surfaces --test stdlib_workload_verification_integration" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test stdlib_workload_verification_integration # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     clippy)
       run_step \
-        "cargo clippy -p frankenengine-engine --test stdlib_workload_verification_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test stdlib_workload_verification_integration -- -D warnings
+        "cargo clippy -p frankenengine-engine --features governance-surfaces --test stdlib_workload_verification_integration -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test stdlib_workload_verification_integration -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     ci)
       run_step \
-        "cargo check -p frankenengine-engine --test stdlib_workload_verification_integration" \
-        cargo check -p frankenengine-engine --test stdlib_workload_verification_integration
+        "cargo check -p frankenengine-engine --features governance-surfaces --test stdlib_workload_verification_integration" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test stdlib_workload_verification_integration # rch-cargo-allow: delegated to run_step -> run_rch
       run_step \
-        "cargo test -p frankenengine-engine --test stdlib_workload_verification_integration" \
-        cargo test -p frankenengine-engine --test stdlib_workload_verification_integration
+        "cargo test -p frankenengine-engine --features governance-surfaces --test stdlib_workload_verification_integration" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test stdlib_workload_verification_integration # rch-cargo-allow: delegated to run_step -> run_rch
       run_step \
-        "cargo clippy -p frankenengine-engine --test stdlib_workload_verification_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test stdlib_workload_verification_integration -- -D warnings
+        "cargo clippy -p frankenengine-engine --features governance-surfaces --test stdlib_workload_verification_integration -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test stdlib_workload_verification_integration -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     *)
       echo "usage: $0 [check|test|clippy|ci]" >&2

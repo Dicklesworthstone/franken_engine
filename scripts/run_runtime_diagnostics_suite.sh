@@ -5,8 +5,8 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
-target_dir="${CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_runtime_diagnostics}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
+target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_runtime_diagnostics}"
 seed="${RUNTIME_DIAGNOSTICS_SEED:-runtime-diagnostics-seed-v1}"
 artifact_root="${RUNTIME_DIAGNOSTICS_ARTIFACT_ROOT:-artifacts/runtime_diagnostics}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
@@ -29,19 +29,41 @@ component="runtime_diagnostics_suite"
 
 mkdir -p "$run_dir"
 
+use_rch=true
 if ! command -v rch >/dev/null 2>&1; then
-  echo "error: rch is required for runtime diagnostics suite commands" >&2
-  exit 1
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "error: rch is required for runtime diagnostics suite commands" >&2
+    exit 2
+  fi
 fi
 
 run_rch() {
-  RCH_BUILD_TIMEOUT_SEC="${rch_build_timeout_sec}" \
+  if [[ "$use_rch" == true ]]; then
+    RCH_BUILD_TIMEOUT_SEC="${rch_build_timeout_sec}" \
+      timeout "${rch_wrapper_timeout_seconds}" \
+      rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=$toolchain" \
+      "CARGO_TARGET_DIR=$target_dir" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  else
     timeout "${rch_wrapper_timeout_seconds}" \
-    rch exec -- env "RUSTUP_TOOLCHAIN=$toolchain" "CARGO_TARGET_DIR=$target_dir" "$@"
+      env \
+      "RUSTUP_TOOLCHAIN=$toolchain" \
+      "CARGO_TARGET_DIR=$target_dir" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  fi
 }
 
 rch_strip_ansi() {
-  sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g' "$1"
+  sed -E $'s/\x1B\\[[0-9;]*[[:alpha:]]//g' "$1"
 }
 
 rch_reject_local_fallback() {
@@ -107,7 +129,8 @@ run_step() {
   local command_text="$1"
   local status remote_exit_code
   shift
-  local step_log_path="${run_dir}/step_$(printf '%03d' "$step_log_index").log"
+  local step_log_path
+  step_log_path="${run_dir}/step_$(printf '%03d' "$step_log_index").log"
   step_log_index=$((step_log_index + 1))
   last_step_log_path="$step_log_path"
   commands_run+=("$command_text")
@@ -131,6 +154,10 @@ run_step() {
       failed_command="${command_text} (rch-exit-${status})"
     fi
     return 1
+  fi
+
+  if [[ "$use_rch" != true ]]; then
+    return 0
   fi
 
   if ! rch_reject_local_fallback "$step_log_path"; then
@@ -191,16 +218,16 @@ run_mode() {
 
   case "$mode" in
     check)
-      run_step "cargo check -p frankenengine-engine --bin runtime_diagnostics --test runtime_diagnostics_cli" \
-        cargo check -p frankenengine-engine --bin runtime_diagnostics --test runtime_diagnostics_cli
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --bin runtime_diagnostics --test runtime_diagnostics_cli" \
+        cargo check -p frankenengine-engine --features governance-surfaces --bin runtime_diagnostics --test runtime_diagnostics_cli # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     test)
-      run_step "cargo test -p frankenengine-engine --test runtime_diagnostics_cli" \
-        cargo test -p frankenengine-engine --test runtime_diagnostics_cli
-      run_step "cargo test -p frankenengine-engine --bin runtime_diagnostics compatibility -- --nocapture" \
-        cargo test -p frankenengine-engine --bin runtime_diagnostics compatibility -- --nocapture
-      run_step "cargo run -p frankenengine-engine --bin runtime_diagnostics -- compatibility-advisories --scenario-report ${compat_scenario_fixture} --source-report ${compat_source_report} [rch-json-export]" \
-        cargo run -p frankenengine-engine --bin runtime_diagnostics -- compatibility-advisories --scenario-report "${compat_scenario_fixture}" --source-report "${compat_source_report}"
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test runtime_diagnostics_cli" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test runtime_diagnostics_cli # rch-cargo-allow: delegated to run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --bin runtime_diagnostics compatibility -- --nocapture" \
+        cargo test -p frankenengine-engine --features governance-surfaces --bin runtime_diagnostics compatibility -- --nocapture # rch-cargo-allow: delegated to run_step -> run_rch
+      run_step "cargo run -p frankenengine-engine --features governance-surfaces --bin runtime_diagnostics -- compatibility-advisories --scenario-report ${compat_scenario_fixture} --source-report ${compat_source_report} [rch-json-export]" \
+        cargo run -p frankenengine-engine --features governance-surfaces --bin runtime_diagnostics -- compatibility-advisories --scenario-report "${compat_scenario_fixture}" --source-report "${compat_source_report}" # rch-cargo-allow: delegated to run_step -> run_rch
       extract_json_object_from_step_log "$last_step_log_path" "$compat_advisory_output"
       if [[ ! -s "$compat_advisory_output" ]]; then
         failed_command="compatibility-advisories output validation (missing output)"
@@ -213,18 +240,18 @@ run_mode() {
       compatibility_advisory_generated=true
       ;;
     clippy)
-      run_step "cargo clippy -p frankenengine-engine --bin runtime_diagnostics --test runtime_diagnostics_cli -- -D warnings" \
-        cargo clippy -p frankenengine-engine --bin runtime_diagnostics --test runtime_diagnostics_cli -- -D warnings
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --bin runtime_diagnostics --test runtime_diagnostics_cli -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --bin runtime_diagnostics --test runtime_diagnostics_cli -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     ci)
-      run_step "cargo check -p frankenengine-engine --bin runtime_diagnostics --test runtime_diagnostics_cli" \
-        cargo check -p frankenengine-engine --bin runtime_diagnostics --test runtime_diagnostics_cli
-      run_step "cargo test -p frankenengine-engine --test runtime_diagnostics_cli" \
-        cargo test -p frankenengine-engine --test runtime_diagnostics_cli
-      run_step "cargo test -p frankenengine-engine --bin runtime_diagnostics compatibility -- --nocapture" \
-        cargo test -p frankenengine-engine --bin runtime_diagnostics compatibility -- --nocapture
-      run_step "cargo run -p frankenengine-engine --bin runtime_diagnostics -- compatibility-advisories --scenario-report ${compat_scenario_fixture} --source-report ${compat_source_report} [rch-json-export]" \
-        cargo run -p frankenengine-engine --bin runtime_diagnostics -- compatibility-advisories --scenario-report "${compat_scenario_fixture}" --source-report "${compat_source_report}"
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --bin runtime_diagnostics --test runtime_diagnostics_cli" \
+        cargo check -p frankenengine-engine --features governance-surfaces --bin runtime_diagnostics --test runtime_diagnostics_cli # rch-cargo-allow: delegated to run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test runtime_diagnostics_cli" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test runtime_diagnostics_cli # rch-cargo-allow: delegated to run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --bin runtime_diagnostics compatibility -- --nocapture" \
+        cargo test -p frankenengine-engine --features governance-surfaces --bin runtime_diagnostics compatibility -- --nocapture # rch-cargo-allow: delegated to run_step -> run_rch
+      run_step "cargo run -p frankenengine-engine --features governance-surfaces --bin runtime_diagnostics -- compatibility-advisories --scenario-report ${compat_scenario_fixture} --source-report ${compat_source_report} [rch-json-export]" \
+        cargo run -p frankenengine-engine --features governance-surfaces --bin runtime_diagnostics -- compatibility-advisories --scenario-report "${compat_scenario_fixture}" --source-report "${compat_source_report}" # rch-cargo-allow: delegated to run_step -> run_rch
       extract_json_object_from_step_log "$last_step_log_path" "$compat_advisory_output"
       if [[ ! -s "$compat_advisory_output" ]]; then
         failed_command="compatibility-advisories output validation (missing output)"

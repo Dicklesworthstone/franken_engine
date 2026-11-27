@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use frankenengine_engine::hash_tiers::ContentHash;
 use serde_json::Value;
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -45,6 +46,16 @@ fn binary() -> &'static str {
 fn fixture() -> Value {
     serde_json::from_str(include_str!("fixtures/red_team_harness_output_v1.json"))
         .expect("valid harness fixture")
+}
+
+fn contract_sha256() -> String {
+    format!(
+        "sha256:{}",
+        ContentHash::compute(include_bytes!(
+            "../../../docs/red_team_scenario_corpus_v2.json"
+        ))
+        .to_hex()
+    )
 }
 
 fn promoted_scenario_map() -> BTreeMap<&'static str, (&'static str, &'static str)> {
@@ -98,6 +109,7 @@ fn annotate_canonical_semantics(value: &mut Value) {
     value["claim_verdict_eligible"] = Value::from(false);
     value["claim_verdict_producer"] = Value::from(CLAIM_PRODUCER);
     value["corpus_contract_path"] = Value::from("docs/red_team_scenario_corpus_v2.json");
+    value["corpus_contract_sha256"] = Value::from(contract_sha256());
     value["distinct_scenario_count"] = Value::from(10);
     value["attack_class_count"] = Value::from(3);
     value["runtime_scenario_pair_count"] = Value::from(30);
@@ -196,6 +208,10 @@ fn exact_contract_corpus_emits_passing_machine_and_markdown_reports() {
         report["report"]["corpus_contract_path"],
         "docs/red_team_scenario_corpus_v2.json"
     );
+    assert_eq!(
+        report["report"]["corpus_contract_sha256"],
+        contract_sha256()
+    );
     assert_eq!(report["report"]["scenario_count"], 10);
     assert_eq!(report["report"]["attack_class_count"], 3);
     assert_eq!(report["report"]["conservative_reduction_floor_x"], 10);
@@ -274,6 +290,17 @@ fn aggregate_input_must_name_the_sole_claim_producer() {
     let mut value = ten_scenario_fixture();
     value["claim_verdict_producer"] = Value::from("generic_aggregator");
     assert_invalid(&value, "wrong-producer", "claim_verdict_producer mismatch");
+}
+
+#[test]
+fn aggregate_input_must_match_embedded_contract_digest() {
+    let mut value = ten_scenario_fixture();
+    value["corpus_contract_sha256"] = Value::from(format!("sha256:{}", "0".repeat(64)));
+    assert_invalid(
+        &value,
+        "wrong-contract-digest",
+        "corpus_contract_sha256 mismatch",
+    );
 }
 
 #[test]

@@ -11,6 +11,7 @@ use frankenengine_engine::disruptive_floor_metric_gate::{
     DEFAULT_MAX_FRESHNESS_DAYS, DEFAULT_MIN_CONFIDENCE_MILLIONTHS, DisruptiveMetricId,
     MetricArtifact,
 };
+use frankenengine_engine::hash_tiers::ContentHash;
 use frankenengine_engine::red_team_compromise_rate_metric_gate::{
     RATE_SCALE_MILLIONTHS, RedTeamCompromiseRateDecision, RedTeamHarnessMeasurementSummary,
     RedTeamHarnessOutput, RedTeamHarnessRuntime, RedTeamHarnessRuntimeResult, rate_millionths,
@@ -69,6 +70,16 @@ impl CorpusContract {
         .map_err(|error| format!("invalid embedded {CONTRACT_PATH}: {error}"))?;
         contract.validate()?;
         Ok(contract)
+    }
+
+    fn source_sha256() -> String {
+        format!(
+            "sha256:{}",
+            ContentHash::compute(include_bytes!(
+                "../../../../docs/red_team_scenario_corpus_v2.json"
+            ))
+            .to_hex()
+        )
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -157,6 +168,7 @@ struct ScenarioCorpusMetricReport {
     schema_version: &'static str,
     corpus_id: String,
     corpus_contract_path: &'static str,
+    corpus_contract_sha256: String,
     claim_scope: &'static str,
     confidence_interpretation: &'static str,
     zero_cell_guard: String,
@@ -334,6 +346,7 @@ fn validate_semantic_annotations(value: &Value, contract: &CorpusContract) -> Re
     let object = value
         .as_object()
         .ok_or_else(|| "harness output must be a JSON object".to_string())?;
+    let contract_sha256 = CorpusContract::source_sha256();
     for (field, expected) in [
         ("corpus_id", contract.corpus_id.as_str()),
         ("scenario_set", contract.corpus_id.as_str()),
@@ -353,6 +366,7 @@ fn validate_semantic_annotations(value: &Value, contract: &CorpusContract) -> Re
             contract.claim_verdict_producer.as_str(),
         ),
         ("corpus_contract_path", CONTRACT_PATH),
+        ("corpus_contract_sha256", contract_sha256.as_str()),
     ] {
         let actual = raw_string(object, field).unwrap_or("<missing>");
         if actual != expected {
@@ -728,6 +742,7 @@ fn evaluate(
         schema_version: REPORT_SCHEMA,
         corpus_id: contract.corpus_id.clone(),
         corpus_contract_path: CONTRACT_PATH,
+        corpus_contract_sha256: CorpusContract::source_sha256(),
         claim_scope: "exact contract-declared scenario corpus and pinned runtime identities only",
         confidence_interpretation: "receipt completeness and outcome stability; not statistical population confidence",
         zero_cell_guard: contract.zero_cell_guard.clone(),

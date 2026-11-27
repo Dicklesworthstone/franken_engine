@@ -407,3 +407,77 @@ try { RegExp.prototype[Symbol.search].call(rx, 'abc'); } catch (e) { same = e ==
         "true|0|1",
     );
 }
+
+/// bd-9vouw.177: symbol-named builtins format `Function.prototype.toString`
+/// / `String(fn)` using `[Symbol.<name>]` (never internal `@@<name>`),
+/// `@@species` constructors expose accessor descriptors named
+/// `get [Symbol.species]`, and `Symbol.prototype[Symbol.toPrimitive]` is
+/// present and formats as `function [Symbol.toPrimitive]() { [native code] }`.
+/// Expected lines were pinned directly against live Node (`node -e`).
+#[test]
+fn symbol_named_builtins_to_string_species_and_to_primitive_bd_9vouw_177() {
+    let source = r#"
+const iterProto = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
+const asyncIterProto = Object.getPrototypeOf(Object.getPrototypeOf((async function*(){})()));
+const typedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
+const items = [
+  ['RegExp.prototype[Symbol.match]', RegExp.prototype[Symbol.match]],
+  ['RegExp.prototype[Symbol.matchAll]', RegExp.prototype[Symbol.matchAll]],
+  ['RegExp.prototype[Symbol.replace]', RegExp.prototype[Symbol.replace]],
+  ['RegExp.prototype[Symbol.search]', RegExp.prototype[Symbol.search]],
+  ['RegExp.prototype[Symbol.split]', RegExp.prototype[Symbol.split]],
+  ['Symbol.prototype[Symbol.toPrimitive]', Symbol.prototype[Symbol.toPrimitive]],
+  ['Date.prototype[Symbol.toPrimitive]', Date.prototype[Symbol.toPrimitive]],
+  ['Function.prototype[Symbol.hasInstance]', Function.prototype[Symbol.hasInstance]],
+  ['Array.prototype[Symbol.iterator]', Array.prototype[Symbol.iterator]],
+  ['Map.prototype[Symbol.iterator]', Map.prototype[Symbol.iterator]],
+  ['Set.prototype[Symbol.iterator]', Set.prototype[Symbol.iterator]],
+  ['String.prototype[Symbol.iterator]', String.prototype[Symbol.iterator]],
+  ['IteratorPrototype[Symbol.iterator]', iterProto[Symbol.iterator]],
+  ['AsyncIteratorPrototype[Symbol.asyncIterator]', asyncIterProto[Symbol.asyncIterator]],
+  ['TypedArray.prototype[Symbol.toStringTag].get', Object.getOwnPropertyDescriptor(typedArrayProto, Symbol.toStringTag).get],
+  ['RegExp[Symbol.species].get', Object.getOwnPropertyDescriptor(RegExp, Symbol.species).get],
+  ['Array[Symbol.species].get', Object.getOwnPropertyDescriptor(Array, Symbol.species).get],
+  ['Promise[Symbol.species].get', Object.getOwnPropertyDescriptor(Promise, Symbol.species).get],
+  ['Map[Symbol.species].get', Object.getOwnPropertyDescriptor(Map, Symbol.species).get],
+  ['Set[Symbol.species].get', Object.getOwnPropertyDescriptor(Set, Symbol.species).get],
+  ['ArrayBuffer[Symbol.species].get', Object.getOwnPropertyDescriptor(ArrayBuffer, Symbol.species).get],
+];
+for (const [label, fn] of items) {
+  console.log(label + ' => ' + fn.name + ' | ' + String(fn));
+}
+"#;
+    let lines: Vec<String> = HybridRouter::default()
+        .eval(source)
+        .unwrap_or_else(|error| panic!("evaluation failed: {error}"))
+        .console_output
+        .into_iter()
+        .map(|entry| entry.message)
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "RegExp.prototype[Symbol.match] => [Symbol.match] | function [Symbol.match]() { [native code] }",
+            "RegExp.prototype[Symbol.matchAll] => [Symbol.matchAll] | function [Symbol.matchAll]() { [native code] }",
+            "RegExp.prototype[Symbol.replace] => [Symbol.replace] | function [Symbol.replace]() { [native code] }",
+            "RegExp.prototype[Symbol.search] => [Symbol.search] | function [Symbol.search]() { [native code] }",
+            "RegExp.prototype[Symbol.split] => [Symbol.split] | function [Symbol.split]() { [native code] }",
+            "Symbol.prototype[Symbol.toPrimitive] => [Symbol.toPrimitive] | function [Symbol.toPrimitive]() { [native code] }",
+            "Date.prototype[Symbol.toPrimitive] => [Symbol.toPrimitive] | function [Symbol.toPrimitive]() { [native code] }",
+            "Function.prototype[Symbol.hasInstance] => [Symbol.hasInstance] | function [Symbol.hasInstance]() { [native code] }",
+            "Array.prototype[Symbol.iterator] => values | function values() { [native code] }",
+            "Map.prototype[Symbol.iterator] => entries | function entries() { [native code] }",
+            "Set.prototype[Symbol.iterator] => values | function values() { [native code] }",
+            "String.prototype[Symbol.iterator] => [Symbol.iterator] | function [Symbol.iterator]() { [native code] }",
+            "IteratorPrototype[Symbol.iterator] => [Symbol.iterator] | function [Symbol.iterator]() { [native code] }",
+            "AsyncIteratorPrototype[Symbol.asyncIterator] => [Symbol.asyncIterator] | function [Symbol.asyncIterator]() { [native code] }",
+            "TypedArray.prototype[Symbol.toStringTag].get => get [Symbol.toStringTag] | function get [Symbol.toStringTag]() { [native code] }",
+            "RegExp[Symbol.species].get => get [Symbol.species] | function get [Symbol.species]() { [native code] }",
+            "Array[Symbol.species].get => get [Symbol.species] | function get [Symbol.species]() { [native code] }",
+            "Promise[Symbol.species].get => get [Symbol.species] | function get [Symbol.species]() { [native code] }",
+            "Map[Symbol.species].get => get [Symbol.species] | function get [Symbol.species]() { [native code] }",
+            "Set[Symbol.species].get => get [Symbol.species] | function get [Symbol.species]() { [native code] }",
+            "ArrayBuffer[Symbol.species].get => get [Symbol.species] | function get [Symbol.species]() { [native code] }",
+        ]
+    );
+}

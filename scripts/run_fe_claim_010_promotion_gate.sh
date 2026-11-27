@@ -199,6 +199,34 @@ fi
 matrix_state="$(jq -r '.actual_wording_state // ""' <<<"$claim_json")"
 matrix_allowed="$(jq -r '.allowed_state // ""' <<<"$claim_json")"
 
+# Portable newest-mtime-first JSON file enumeration (no GNU-only find -printf).
+list_json_files_by_mtime_desc() {
+  local root="$1"
+  [[ -d "$root" ]] || return 0
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$root" <<'PY'
+import os, sys
+root = sys.argv[1]
+entries = []
+for dirpath, _dirnames, filenames in os.walk(root):
+    for name in filenames:
+        if name.endswith(".json"):
+            path = os.path.join(dirpath, name)
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                continue
+            entries.append((mtime, path))
+entries.sort(key=lambda item: (-item[0], item[1]))
+for _mtime, path in entries:
+    print(path)
+PY
+  else
+    find "$root" -type f -name '*.json' -printf '%T@ %p\n' 2>/dev/null \
+      | sort -nr | cut -d' ' -f2-
+  fi
+}
+
 # Discover the live PublicationGateDecision score artifact.
 if [[ -z "$score_path" && -d "$score_search_root" ]]; then
   while IFS= read -r cand; do
@@ -206,8 +234,7 @@ if [[ -z "$score_path" && -d "$score_search_root" ]]; then
       score_path="$cand"
       break
     fi
-  done < <(find "$score_search_root" -type f -name '*.json' -printf '%T@ %p\n' 2>/dev/null \
-             | sort -nr | cut -d' ' -f2-)
+  done < <(list_json_files_by_mtime_desc "$score_search_root")
 fi
 
 has_live_score="false"

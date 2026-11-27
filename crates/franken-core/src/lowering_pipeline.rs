@@ -252,7 +252,9 @@ impl FlowInferenceMetrics {
 struct NestedIr2AnalysisSite {
     op_index: usize,
     body_path: Vec<usize>,
-    op: Ir2Op,
+    effect: EffectBoundary,
+    required_capability: Option<CapabilityTag>,
+    flow: Option<FlowAnnotation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -418,7 +420,7 @@ pub fn lower_ir0_to_ir3(
 ) -> Result<LoweringPipelineOutput, LoweringPipelineError> {
     let mut events = Vec::<LoweringEvent>::new();
 
-    let ir1_result = match lower_ir0_to_ir1(ir0) {
+    let (ir1_result, ir1_hash) = match lower_ir0_to_ir1_internal(ir0) {
         Ok(result) => {
             events.push(success_event(context, "ir0_to_ir1_lowered"));
             result
@@ -433,22 +435,27 @@ pub fn lower_ir0_to_ir3(
         }
     };
 
-    let ir2_result = match lower_ir1_to_ir2(&ir1_result.module) {
-        Ok(result) => {
-            events.push(success_event(context, "ir1_to_ir2_lowered"));
-            result
-        }
-        Err(error) => {
-            events.push(failure_event(
-                context,
-                "ir1_to_ir2_lowered",
-                "FE-LOWER-0002",
-            ));
-            return Err(error);
-        }
-    };
+    let (ir2_result, ir2_hash, nested_sites) =
+        match lower_ir1_to_ir2_internal(&ir1_result.module, Some(ir1_hash)) {
+            Ok(result) => {
+                events.push(success_event(context, "ir1_to_ir2_lowered"));
+                result
+            }
+            Err(error) => {
+                events.push(failure_event(
+                    context,
+                    "ir1_to_ir2_lowered",
+                    "FE-LOWER-0002",
+                ));
+                return Err(error);
+            }
+        };
 
-    let ir2_flow_proof_artifact = match build_ir2_flow_proof_artifact(&ir2_result.module, context) {
+    let ir2_flow_proof_artifact = match build_ir2_flow_proof_artifact_with_nested_sites(
+        &ir2_result.module,
+        Some(&nested_sites),
+        context,
+    ) {
         Ok(artifact) => {
             events.push(success_event(context, "ir2_flow_check_completed"));
             artifact
@@ -463,7 +470,7 @@ pub fn lower_ir0_to_ir3(
         }
     };
 
-    let ir3_result = match lower_ir2_to_ir3(&ir2_result.module) {
+    let ir3_result = match lower_ir2_to_ir3_internal(&ir2_result.module, Some(ir2_hash)) {
         Ok(result) => {
             events.push(success_event(context, "ir2_to_ir3_lowered"));
             result
@@ -1701,6 +1708,12 @@ fn confirmed_os_module_aliases(
 pub fn lower_ir0_to_ir1(
     ir0: &Ir0Module,
 ) -> Result<LoweringPassResult<Ir1Module>, LoweringPipelineError> {
+    lower_ir0_to_ir1_internal(ir0).map(|(result, _)| result)
+}
+
+fn lower_ir0_to_ir1_internal(
+    ir0: &Ir0Module,
+) -> Result<(LoweringPassResult<Ir1Module>, ContentHash), LoweringPipelineError> {
     verify_schema_version(&ir0.header).map_err(lowering_error_from_ir_error)?;
     if ir0.tree.body.is_empty() {
         return Err(LoweringPipelineError::EmptyIr0Body);
@@ -2137,23 +2150,26 @@ pub fn lower_ir0_to_ir1(
     ensure_checks_pass(&checks, "duplicate binding IDs in IR1 scope graph")?;
 
     let ir1_hash = ir1.content_hash();
-    Ok(LoweringPassResult {
-        ledger_entry: IsomorphismLedgerEntry {
-            pass_id: "ir0_to_ir1".to_string(),
-            input_hash: hash_string(&ir0_hash),
-            output_hash: hash_string(&ir1_hash),
-            input_op_count: ir0.tree.body.len() as u64,
-            output_op_count: ir1.ops.len() as u64,
+    Ok((
+        LoweringPassResult {
+            ledger_entry: IsomorphismLedgerEntry {
+                pass_id: "ir0_to_ir1".to_string(),
+                input_hash: hash_string(&ir0_hash),
+                output_hash: hash_string(&ir1_hash),
+                input_op_count: ir0.tree.body.len() as u64,
+                output_op_count: ir1.ops.len() as u64,
+            },
+            witness: PassWitness {
+                pass_id: "ir0_to_ir1".to_string(),
+                input_hash: hash_string(&ir0_hash),
+                output_hash: hash_string(&ir1_hash),
+                rollback_token: hash_string(&ir0_hash),
+                invariant_checks: checks,
+            },
+            module: ir1,
         },
-        witness: PassWitness {
-            pass_id: "ir0_to_ir1".to_string(),
-            input_hash: hash_string(&ir0_hash),
-            output_hash: hash_string(&ir1_hash),
-            rollback_token: hash_string(&ir0_hash),
-            invariant_checks: checks,
-        },
-        module: ir1,
-    })
+        ir1_hash,
+    ))
 }
 
 fn alloc_label(counter: &mut u32) -> u32 {
@@ -6170,9 +6186,10 @@ fn is_async_function_body(body_ops: &[Ir1Op]) -> bool {
 
 /// Classify every operation nested in a function body while keeping its
 /// enclosing top-level IR2 index. Flow inference is reset for each function
-/// frame so labels cannot leak between unrelated bodies.
-fn collect_nested_ir2_analysis(
-    top_level_ops: &[Ir1Op],
+/// frame so labels cannot leak between unrelated bodies. Runs zero-copy over
+/// `&Ir1Op` without cloning nested function bodies.
+fn collect_nested_ir2_analysis<'a>(
+    top_level_ops: impl Iterator<Item = &'a Ir1Op>,
 ) -> (Vec<NestedIr2AnalysisSite>, FlowInferenceMetrics) {
     fn visit_body(
         body_ops: &[Ir1Op],
@@ -6181,42 +6198,43 @@ fn collect_nested_ir2_analysis(
         sites: &mut Vec<NestedIr2AnalysisSite>,
         metrics: &mut FlowInferenceMetrics,
     ) {
-        let mut classified = body_ops
-            .iter()
-            .map(|op| {
-                let (effect, required_capability, flow) = classify_ir1_op(op);
-                Ir2Op {
-                    inner: op.clone(),
-                    effect,
-                    required_capability,
-                    flow,
+        let mut state = FlowInferenceState::new();
+        for (body_index, inner) in body_ops.iter().enumerate() {
+            let (effect, required_capability, mut flow) = classify_ir1_op(inner);
+            state.step(inner, &effect, required_capability.as_ref(), &mut flow);
+            let nested_body = nested_function_body(inner);
+            let needs_site = required_capability.is_some()
+                || flow.is_some()
+                || matches!(effect, EffectBoundary::HostcallEffect);
+            if needs_site || nested_body.is_some() {
+                path_prefix.push(body_index);
+                if needs_site {
+                    sites.push(NestedIr2AnalysisSite {
+                        op_index: top_level_index,
+                        body_path: path_prefix.clone(),
+                        effect,
+                        required_capability,
+                        flow,
+                    });
                 }
-            })
-            .collect::<Vec<_>>();
-        metrics.include(infer_ir2_flow_annotations_for_ops(&mut classified));
-
-        for (body_index, op) in classified.into_iter().enumerate() {
-            path_prefix.push(body_index);
-            sites.push(NestedIr2AnalysisSite {
-                op_index: top_level_index,
-                body_path: path_prefix.clone(),
-                op: op.clone(),
-            });
-            if let Some(nested_body) = nested_function_body(&op.inner) {
-                visit_body(nested_body, top_level_index, path_prefix, sites, metrics);
+                if let Some(nested_body) = nested_body {
+                    visit_body(nested_body, top_level_index, path_prefix, sites, metrics);
+                }
+                path_prefix.pop();
             }
-            path_prefix.pop();
         }
+        metrics.include(state.metrics);
     }
 
     let mut sites = Vec::new();
     let mut metrics = FlowInferenceMetrics::default();
-    for (top_level_index, op) in top_level_ops.iter().enumerate() {
+    let mut path_prefix = Vec::new();
+    for (top_level_index, op) in top_level_ops.enumerate() {
         if let Some(body_ops) = nested_function_body(op) {
             visit_body(
                 body_ops,
                 top_level_index,
-                &mut Vec::new(),
+                &mut path_prefix,
                 &mut sites,
                 &mut metrics,
             );
@@ -6228,13 +6246,37 @@ fn collect_nested_ir2_analysis(
 pub fn lower_ir1_to_ir2(
     ir1: &Ir1Module,
 ) -> Result<LoweringPassResult<Ir2Module>, LoweringPipelineError> {
+    lower_ir1_to_ir2_internal(ir1, None).map(|(result, _, _)| result)
+}
+
+fn lower_ir1_to_ir2_internal(
+    ir1: &Ir1Module,
+    precomputed_ir1_hash: Option<ContentHash>,
+) -> Result<
+    (
+        LoweringPassResult<Ir2Module>,
+        ContentHash,
+        Vec<NestedIr2AnalysisSite>,
+    ),
+    LoweringPipelineError,
+> {
     verify_schema_version(&ir1.header).map_err(lowering_error_from_ir_error)?;
     verify_ir1_derived_constructor_schema(ir1).map_err(lowering_error_from_ir_error)?;
     verify_ir1_method_definition_schema(ir1).map_err(lowering_error_from_ir_error)?;
     verify_ir1_accessor_definition_schema(ir1).map_err(lowering_error_from_ir_error)?;
     verify_ir1_property_write_schema(ir1).map_err(lowering_error_from_ir_error)?;
     verify_ir1_generator_boundaries(ir1).map_err(lowering_error_from_ir_error)?;
-    let ir1_hash = ir1.content_hash();
+    let ir1_hash = match precomputed_ir1_hash {
+        Some(hash) => {
+            debug_assert_eq!(
+                hash,
+                ir1.content_hash(),
+                "precomputed IR1 content hash must match ir1.content_hash()"
+            );
+            hash
+        }
+        None => ir1.content_hash(),
+    };
     let mut ir2 = Ir2Module::new(ir1_hash, ir1.header.source_label.clone());
     ir2.header.schema_version = ir1.header.schema_version;
     ir2.scopes = ir1.scopes.clone();
@@ -6252,9 +6294,9 @@ pub fn lower_ir1_to_ir2(
             flow,
         });
     }
-    let (nested_sites, nested_flow_metrics) = collect_nested_ir2_analysis(&ir1.ops);
+    let (nested_sites, nested_flow_metrics) = collect_nested_ir2_analysis(ir1.ops.iter());
     for site in &nested_sites {
-        if let Some(capability) = &site.op.required_capability {
+        if let Some(capability) = &site.required_capability {
             required_capabilities.insert(capability.0.clone());
         }
     }
@@ -6273,8 +6315,8 @@ pub fn lower_ir1_to_ir2(
         .all(|op| op.required_capability.is_some())
         && nested_sites
             .iter()
-            .filter(|site| matches!(site.op.effect, EffectBoundary::HostcallEffect))
-            .all(|site| site.op.required_capability.is_some());
+            .filter(|site| matches!(site.effect, EffectBoundary::HostcallEffect))
+            .all(|site| site.required_capability.is_some());
     let flow_metrics_consistent = flow_metrics.static_proven_ops + flow_metrics.runtime_check_ops
         == flow_metrics.total_flow_ops;
     let static_coverage_millionths = flow_metrics.static_coverage_millionths();
@@ -6313,23 +6355,27 @@ pub fn lower_ir1_to_ir2(
     ensure_checks_pass(&checks, "IR2 invariants failed")?;
 
     let ir2_hash = ir2.content_hash();
-    Ok(LoweringPassResult {
-        ledger_entry: IsomorphismLedgerEntry {
-            pass_id: "ir1_to_ir2".to_string(),
-            input_hash: hash_string(&ir1_hash),
-            output_hash: hash_string(&ir2_hash),
-            input_op_count: ir1.ops.len() as u64,
-            output_op_count: ir2.ops.len() as u64,
+    Ok((
+        LoweringPassResult {
+            ledger_entry: IsomorphismLedgerEntry {
+                pass_id: "ir1_to_ir2".to_string(),
+                input_hash: hash_string(&ir1_hash),
+                output_hash: hash_string(&ir2_hash),
+                input_op_count: ir1.ops.len() as u64,
+                output_op_count: ir2.ops.len() as u64,
+            },
+            witness: PassWitness {
+                pass_id: "ir1_to_ir2".to_string(),
+                input_hash: hash_string(&ir1_hash),
+                output_hash: hash_string(&ir2_hash),
+                rollback_token: hash_string(&ir1_hash),
+                invariant_checks: checks,
+            },
+            module: ir2,
         },
-        witness: PassWitness {
-            pass_id: "ir1_to_ir2".to_string(),
-            input_hash: hash_string(&ir1_hash),
-            output_hash: hash_string(&ir2_hash),
-            rollback_token: hash_string(&ir1_hash),
-            invariant_checks: checks,
-        },
-        module: ir2,
-    })
+        ir2_hash,
+        nested_sites,
+    ))
 }
 
 // ── Operator → IR3 instruction helpers (shared by main + function-body lowering) ──
@@ -6610,6 +6656,13 @@ fn validate_deferred_rest_parameter_abi(
 pub fn lower_ir2_to_ir3(
     ir2: &Ir2Module,
 ) -> Result<LoweringPassResult<Ir3Module>, LoweringPipelineError> {
+    lower_ir2_to_ir3_internal(ir2, None)
+}
+
+fn lower_ir2_to_ir3_internal(
+    ir2: &Ir2Module,
+    precomputed_ir2_hash: Option<ContentHash>,
+) -> Result<LoweringPassResult<Ir3Module>, LoweringPipelineError> {
     verify_schema_version(&ir2.header).map_err(lowering_error_from_ir_error)?;
     verify_ir2_derived_constructor_schema(ir2).map_err(lowering_error_from_ir_error)?;
     verify_ir2_method_definition_schema(ir2).map_err(lowering_error_from_ir_error)?;
@@ -6641,7 +6694,17 @@ pub fn lower_ir2_to_ir3(
         },
     }
 
-    let ir2_hash = ir2.content_hash();
+    let ir2_hash = match precomputed_ir2_hash {
+        Some(hash) => {
+            debug_assert_eq!(
+                hash,
+                ir2.content_hash(),
+                "precomputed IR2 content hash must match ir2.content_hash()"
+            );
+            hash
+        }
+        None => ir2.content_hash(),
+    };
     let mut ir3 = Ir3Module::new(ir2_hash, ir2.header.source_label.clone());
     ir3.header.schema_version = ir2.header.schema_version;
     // Register 0 is the module's reserved completion-value slot: the baseline
@@ -10132,8 +10195,17 @@ pub fn lower_ir2_to_ir3(
     })
 }
 
+#[cfg(test)]
 fn build_ir2_flow_proof_artifact(
     ir2: &Ir2Module,
+    context: &LoweringContext,
+) -> Result<Ir2FlowProofArtifact, LoweringPipelineError> {
+    build_ir2_flow_proof_artifact_with_nested_sites(ir2, None, context)
+}
+
+fn build_ir2_flow_proof_artifact_with_nested_sites(
+    ir2: &Ir2Module,
+    precomputed_nested_sites: Option<&[NestedIr2AnalysisSite]>,
     context: &LoweringContext,
 ) -> Result<Ir2FlowProofArtifact, LoweringPipelineError> {
     let mut lattice =
@@ -10151,34 +10223,15 @@ fn build_ir2_flow_proof_artifact(
         runtime_checkpoints: Vec::new(),
     };
 
-    let mut analysis_sites = ir2
-        .ops
-        .iter()
-        .enumerate()
-        .map(|(op_index, op)| NestedIr2AnalysisSite {
-            op_index,
-            body_path: Vec::new(),
-            op: op.clone(),
-        })
-        .collect::<Vec<_>>();
-    let top_level_ir1_ops = ir2
-        .ops
-        .iter()
-        .map(|op| op.inner.clone())
-        .collect::<Vec<_>>();
-    let (nested_sites, _) = collect_nested_ir2_analysis(&top_level_ir1_ops);
-    analysis_sites.extend(nested_sites);
-
-    for site in &analysis_sites {
-        let op = &site.op;
-        let Some(flow) = op.flow.as_ref() else {
-            continue;
-        };
+    let mut process_site = |op_index: usize,
+                            site_body_path: &[usize],
+                            required_capability: Option<&CapabilityTag>,
+                            flow: &FlowAnnotation|
+     -> Result<(), LoweringPipelineError> {
         // Keep the v1 `op_index` namespace compatible with authority consumers:
         // nested operations point at their enclosing top-level function op.
-        let op_index_u64 = site.op_index as u64;
-        let body_path = site
-            .body_path
+        let op_index_u64 = op_index as u64;
+        let body_path = site_body_path
             .iter()
             .map(|index| *index as u64)
             .collect::<Vec<_>>();
@@ -10186,23 +10239,22 @@ fn build_ir2_flow_proof_artifact(
         let sink_clearance_label = flow.sink_clearance.clone();
         let source_class = LabelClass::from_label(&source_label);
         let sink_clearance = sink_label_to_clearance(&sink_clearance_label);
-        let capability = op.required_capability.as_ref().map(|cap| cap.0.clone());
+        let capability = required_capability.map(|cap| cap.0.clone());
         let mut obligation_hint = None;
 
         if flow.declassification_required
-            && let Some(required_capability) = op.required_capability.as_ref()
+            && let Some(required_capability) = required_capability
             && flow_capability_supports_declassification(required_capability)
         {
-            let obligation_id = if site.body_path.is_empty() {
-                format!("declass-op-{}", site.op_index)
+            let obligation_id = if site_body_path.is_empty() {
+                format!("declass-op-{op_index}")
             } else {
-                let body_path = site
-                    .body_path
+                let body_path = site_body_path
                     .iter()
                     .map(usize::to_string)
                     .collect::<Vec<_>>()
                     .join("-");
-                format!("declass-op-{}-body-{body_path}", site.op_index)
+                format!("declass-op-{op_index}-body-{body_path}")
             };
             if !lattice.obligations().contains_key(&obligation_id) {
                 lattice
@@ -10223,7 +10275,7 @@ fn build_ir2_flow_proof_artifact(
             obligation_hint = Some(obligation_id);
         }
 
-        if let Some(required_capability) = op.required_capability.as_ref()
+        if let Some(required_capability) = required_capability
             && flow_requires_runtime_checkpoint(Some(flow), required_capability)
         {
             artifact
@@ -10236,7 +10288,7 @@ fn build_ir2_flow_proof_artifact(
                     capability,
                     reason: runtime_checkpoint_reason(flow, required_capability),
                 });
-            continue;
+            return Ok(());
         }
 
         match lattice.check_flow_with_obligation_hint(
@@ -10291,6 +10343,32 @@ fn build_ir2_flow_proof_artifact(
                     error_code: IFC_FLOW_PROOF_ERROR_CODE.to_string(),
                 });
             }
+        }
+        Ok(())
+    };
+
+    for (op_index, op) in ir2.ops.iter().enumerate() {
+        if let Some(flow) = op.flow.as_ref() {
+            process_site(op_index, &[], op.required_capability.as_ref(), flow)?;
+        }
+    }
+
+    let computed_nested;
+    let nested_sites = match precomputed_nested_sites {
+        Some(sites) => sites,
+        None => {
+            computed_nested = collect_nested_ir2_analysis(ir2.ops.iter().map(|op| &op.inner)).0;
+            &computed_nested
+        }
+    };
+    for site in nested_sites {
+        if let Some(flow) = site.flow.as_ref() {
+            process_site(
+                site.op_index,
+                &site.body_path,
+                site.required_capability.as_ref(),
+                flow,
+            )?;
         }
     }
 
@@ -23539,5 +23617,150 @@ mod tests {
             .value;
         assert_eq!(qjs_val, Value::Int(expected));
         assert_eq!(v8_val, Value::Int(expected));
+    }
+
+    #[test]
+    fn full_pipeline_reused_hashes_and_nested_sites_match_standalone_passes_bd_qzf31() {
+        use crate::ast::ParseGoal;
+        use crate::parser::{CanonicalEs2020Parser, Es2020Parser};
+
+        let source = r#"
+function outer(a) {
+    function mid(b) {
+        function inner(c) {
+            return a + b + c;
+        }
+        return inner(3);
+    }
+    return mid(2);
+}
+outer(1);
+"#;
+        let tree = CanonicalEs2020Parser
+            .parse(source, ParseGoal::Script)
+            .expect("nested script should parse");
+        let ir0 = Ir0Module::from_syntax_tree(tree, "reused-hash-nested-sites-bd-qzf31");
+        let ctx = LoweringContext::new("trace-hash-reuse", "decision-hash-reuse", "policy-reuse");
+
+        let pipeline = lower_ir0_to_ir3(&ir0, &ctx).expect("pipeline lowering should succeed");
+
+        let standalone_ir1 = lower_ir0_to_ir1(&ir0).expect("standalone IR1 should succeed");
+        let standalone_ir2 =
+            lower_ir1_to_ir2(&standalone_ir1.module).expect("standalone IR2 should succeed");
+        let standalone_proof = build_ir2_flow_proof_artifact(&standalone_ir2.module, &ctx)
+            .expect("standalone flow proof should succeed");
+        let standalone_ir3 =
+            lower_ir2_to_ir3(&standalone_ir2.module).expect("standalone IR3 should succeed");
+
+        assert_eq!(pipeline.ir1, standalone_ir1.module);
+        assert_eq!(pipeline.ir2, standalone_ir2.module);
+        assert_eq!(pipeline.ir3, standalone_ir3.module);
+        assert_eq!(pipeline.ir2_flow_proof_artifact, standalone_proof);
+        assert_eq!(
+            pipeline.witnesses,
+            vec![
+                standalone_ir1.witness,
+                standalone_ir2.witness,
+                standalone_ir3.witness,
+            ]
+        );
+        assert_eq!(
+            pipeline.isomorphism_ledger,
+            vec![
+                standalone_ir1.ledger_entry,
+                standalone_ir2.ledger_entry,
+                standalone_ir3.ledger_entry,
+            ]
+        );
+
+        // Also verify nested hostcall + declassification sites match between
+        // precomputed `lower_ir1_to_ir2_internal` sites and standalone
+        // `build_ir2_flow_proof_artifact`.
+        let mut ir1 = Ir1Module::new(
+            ContentHash::compute(b"nested-sites-equiv-ir0"),
+            "nested_sites_equiv.js",
+        );
+        ir1.ops.push(Ir1Op::DeclareFunction {
+            name: "outerHost".to_string(),
+            binding_id: 0,
+            param_names: Vec::new(),
+            body_ops: vec![
+                Ir1Op::DeclareFunction {
+                    name: "innerHost".to_string(),
+                    binding_id: 1,
+                    param_names: Vec::new(),
+                    body_ops: vec![
+                        Ir1Op::LoadLiteral {
+                            value: Ir1Literal::String("secret_token".into()),
+                        },
+                        Ir1Op::HostCall {
+                            capability: "declassify.audit".to_string(),
+                            arg_count: 1,
+                        },
+                        Ir1Op::Pop,
+                        Ir1Op::LoadLiteral {
+                            value: Ir1Literal::String("payload".into()),
+                        },
+                        Ir1Op::HostCall {
+                            capability: "hostcall.invoke".to_string(),
+                            arg_count: 1,
+                        },
+                        Ir1Op::Pop,
+                        Ir1Op::Return,
+                    ],
+                    free_vars: Vec::new(),
+                    free_var_ids: Vec::new(),
+                    free_var_outer_ids: Vec::new(),
+                    local_lexical_bindings: None,
+                    is_generator: false,
+                    rest_param_index: None,
+                },
+                Ir1Op::Pop,
+                Ir1Op::Return,
+            ],
+            free_vars: Vec::new(),
+            free_var_ids: Vec::new(),
+            free_var_outer_ids: Vec::new(),
+            local_lexical_bindings: None,
+            is_generator: false,
+            rest_param_index: None,
+        });
+        ir1.ops.push(Ir1Op::Pop);
+        ir1.ops.push(Ir1Op::Return);
+
+        let ir1_hash = ir1.content_hash();
+        let (ir2_res, ir2_hash, precomputed_sites) =
+            lower_ir1_to_ir2_internal(&ir1, Some(ir1_hash))
+                .expect("nested hostcall IR2 lowering should succeed");
+        assert_eq!(ir2_hash, ir2_res.module.content_hash());
+        assert!(
+            !precomputed_sites.is_empty(),
+            "nested hostcalls must populate precomputed analysis sites"
+        );
+        let proof_reused = build_ir2_flow_proof_artifact_with_nested_sites(
+            &ir2_res.module,
+            Some(&precomputed_sites),
+            &ctx,
+        )
+        .expect("reused nested sites flow proof should succeed");
+        let proof_standalone = build_ir2_flow_proof_artifact(&ir2_res.module, &ctx)
+            .expect("standalone flow proof should succeed");
+        assert_eq!(proof_reused, proof_standalone);
+        assert!(
+            proof_reused
+                .required_declassifications
+                .iter()
+                .any(|e| e.body_path == vec![0, 1]
+                    && e.capability.as_deref() == Some("declassify.audit")),
+            "deeply nested declassification path must be preserved"
+        );
+        assert!(
+            proof_reused
+                .runtime_checkpoints
+                .iter()
+                .any(|e| e.body_path == vec![0, 4]
+                    && e.capability.as_deref() == Some("hostcall.invoke")),
+            "deeply nested runtime checkpoint path must be preserved"
+        );
     }
 }

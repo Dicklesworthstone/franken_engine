@@ -37,7 +37,7 @@ mkdir -p "$run_dir" "$step_logs_dir"
 
 use_local_ci_runner=false
 if ! command -v rch >/dev/null 2>&1; then
-  if [[ "${GITHUB_ACTIONS:-false}" == "true" ]]; then
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
     use_local_ci_runner=true
   else
     echo "rch is required for control-plane benchmark split heavy commands" >&2
@@ -131,33 +131,33 @@ run_mode() {
   case "$mode" in
     bundle)
       run_step "${report_command}" \
-        cargo run -p frankenengine-engine --bin franken_control_plane_benchmark_split_report -- --out-dir "${run_dir}"
+        cargo run -p frankenengine-engine --bin franken_control_plane_benchmark_split_report -- --out-dir "${run_dir}" # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     check)
       run_step "${report_command}" \
-        cargo run -p frankenengine-engine --bin franken_control_plane_benchmark_split_report -- --out-dir "${run_dir}"
+        cargo run -p frankenengine-engine --bin franken_control_plane_benchmark_split_report -- --out-dir "${run_dir}" # rch-cargo-allow: executed via run_step -> run_rch
       run_step "cargo check -p frankenengine-engine --lib" \
-        cargo check -p frankenengine-engine --lib
+        cargo check -p frankenengine-engine --lib # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     test)
       run_step "${report_command}" \
-        cargo run -p frankenengine-engine --bin franken_control_plane_benchmark_split_report -- --out-dir "${run_dir}"
+        cargo run -p frankenengine-engine --bin franken_control_plane_benchmark_split_report -- --out-dir "${run_dir}" # rch-cargo-allow: executed via run_step -> run_rch
       run_step "cargo test -p frankenengine-engine --test control_plane_benchmark_split_gate" \
-        cargo test -p frankenengine-engine --test control_plane_benchmark_split_gate
+        cargo test -p frankenengine-engine --test control_plane_benchmark_split_gate # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     clippy)
       run_step "${report_command}" \
-        cargo run -p frankenengine-engine --bin franken_control_plane_benchmark_split_report -- --out-dir "${run_dir}"
+        cargo run -p frankenengine-engine --bin franken_control_plane_benchmark_split_report -- --out-dir "${run_dir}" # rch-cargo-allow: executed via run_step -> run_rch
       run_step "cargo clippy -p frankenengine-engine --test control_plane_benchmark_split_gate -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test control_plane_benchmark_split_gate -- -D warnings
+        cargo clippy -p frankenengine-engine --test control_plane_benchmark_split_gate -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     ci)
       run_step "${report_command}" \
-        cargo run -p frankenengine-engine --bin franken_control_plane_benchmark_split_report -- --out-dir "${run_dir}"
+        cargo run -p frankenengine-engine --bin franken_control_plane_benchmark_split_report -- --out-dir "${run_dir}" # rch-cargo-allow: executed via run_step -> run_rch
       run_step "cargo check -p frankenengine-engine --lib" \
-        cargo check -p frankenengine-engine --lib
+        cargo check -p frankenengine-engine --lib # rch-cargo-allow: executed via run_step -> run_rch
       run_step "cargo test -p frankenengine-engine --test control_plane_benchmark_split_gate" \
-        cargo test -p frankenengine-engine --test control_plane_benchmark_split_gate
+        cargo test -p frankenengine-engine --test control_plane_benchmark_split_gate # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     *)
       echo "usage: $0 [bundle|check|test|clippy|ci]" >&2

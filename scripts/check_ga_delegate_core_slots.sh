@@ -20,7 +20,7 @@ mkdir -p "$run_dir" "$logs_dir"
 
 use_local_ci_runner=false
 if ! command -v rch >/dev/null 2>&1; then
-  if [[ "${GITHUB_ACTIONS:-false}" == "true" ]]; then
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
     use_local_ci_runner=true
   else
     echo "rch is required for ga_release_delegate_guard Cargo commands" >&2
@@ -46,7 +46,8 @@ run_step() {
   local command_text="$1"
   shift
   local step_index="${#commands_run[@]}"
-  local log_path="${logs_dir}/step_$(printf '%02d' "$step_index").log"
+  local log_path
+  log_path="${logs_dir}/step_$(printf '%02d' "$step_index").log"
   commands_run+=("$command_text")
   command_logs+=("$log_path")
   echo "==> $command_text"
@@ -69,21 +70,21 @@ run_mode() {
   case "$mode" in
     check)
       run_step "cargo check -p frankenengine-engine --test ga_release_delegate_guard" \
-        cargo check -p frankenengine-engine --test ga_release_delegate_guard
+        cargo check -p frankenengine-engine --test ga_release_delegate_guard # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     test)
       run_step "cargo test -p frankenengine-engine --lib ga_guard" \
-        cargo test -p frankenengine-engine --lib ga_guard
+        cargo test -p frankenengine-engine --lib ga_guard # rch-cargo-allow: executed via run_step -> run_rch
       run_step "cargo test -p frankenengine-engine --test ga_release_delegate_guard" \
-        cargo test -p frankenengine-engine --test ga_release_delegate_guard
+        cargo test -p frankenengine-engine --test ga_release_delegate_guard # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     ci)
       run_step "cargo check -p frankenengine-engine --test ga_release_delegate_guard" \
-        cargo check -p frankenengine-engine --test ga_release_delegate_guard
+        cargo check -p frankenengine-engine --test ga_release_delegate_guard # rch-cargo-allow: executed via run_step -> run_rch
       run_step "cargo test -p frankenengine-engine --lib ga_guard" \
-        cargo test -p frankenengine-engine --lib ga_guard
+        cargo test -p frankenengine-engine --lib ga_guard # rch-cargo-allow: executed via run_step -> run_rch
       run_step "cargo test -p frankenengine-engine --test ga_release_delegate_guard" \
-        cargo test -p frankenengine-engine --test ga_release_delegate_guard
+        cargo test -p frankenengine-engine --test ga_release_delegate_guard # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     *)
       echo "usage: $0 [check|test|ci]" >&2

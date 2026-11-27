@@ -24,7 +24,7 @@ mkdir -p "$run_dir"
 
 use_local_ci_runner=false
 if ! command -v rch >/dev/null 2>&1; then
-  if [[ "${GITHUB_ACTIONS:-false}" == "true" ]]; then
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
     use_local_ci_runner=true
   else
     echo "rch is required for parser phase0 gate Cargo commands" >&2
@@ -55,26 +55,37 @@ run_step() {
   fi
 }
 
+run_local_step() {
+  local command_text="$1"
+  shift
+  commands_run+=("$command_text")
+  echo "==> $command_text"
+  if ! env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "$@"; then
+    failed_command="$command_text"
+    return 1
+  fi
+}
+
 run_mode() {
   case "$mode" in
     check)
       run_step "cargo check -p frankenengine-engine --lib" \
-        cargo check -p frankenengine-engine --lib
+        cargo check -p frankenengine-engine --lib # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     test)
       run_step "cargo test -p frankenengine-engine --test parser_trait_ast --test parser_edge_cases --test parser_phase0_semantic_fixtures --test parser_grammar_closure_backlog --test parser_phase0_metamorphic --test parser_property_regression --test parser_corpus_promotion_policy" \
-        cargo test -p frankenengine-engine --test parser_trait_ast --test parser_edge_cases --test parser_phase0_semantic_fixtures --test parser_grammar_closure_backlog --test parser_phase0_metamorphic --test parser_property_regression --test parser_corpus_promotion_policy
+        cargo test -p frankenengine-engine --test parser_trait_ast --test parser_edge_cases --test parser_phase0_semantic_fixtures --test parser_grammar_closure_backlog --test parser_phase0_metamorphic --test parser_property_regression --test parser_corpus_promotion_policy # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     clippy)
       run_step "cargo clippy -p frankenengine-engine --test parser_trait_ast --test parser_edge_cases --test parser_phase0_semantic_fixtures --test parser_grammar_closure_backlog --test parser_phase0_metamorphic --test parser_property_regression --test parser_corpus_promotion_policy -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test parser_trait_ast --test parser_edge_cases --test parser_phase0_semantic_fixtures --test parser_grammar_closure_backlog --test parser_phase0_metamorphic --test parser_property_regression --test parser_corpus_promotion_policy -- -D warnings
+        cargo clippy -p frankenengine-engine --test parser_trait_ast --test parser_edge_cases --test parser_phase0_semantic_fixtures --test parser_grammar_closure_backlog --test parser_phase0_metamorphic --test parser_property_regression --test parser_corpus_promotion_policy -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     ci)
       run_step "cargo check -p frankenengine-engine --lib" \
-        cargo check -p frankenengine-engine --lib
+        cargo check -p frankenengine-engine --lib # rch-cargo-allow: executed via run_step -> run_rch
       run_step "cargo test -p frankenengine-engine --test parser_trait_ast --test parser_edge_cases --test parser_phase0_semantic_fixtures --test parser_grammar_closure_backlog --test parser_phase0_metamorphic --test parser_property_regression --test parser_corpus_promotion_policy" \
-        cargo test -p frankenengine-engine --test parser_trait_ast --test parser_edge_cases --test parser_phase0_semantic_fixtures --test parser_grammar_closure_backlog --test parser_phase0_metamorphic --test parser_property_regression --test parser_corpus_promotion_policy
-      run_step "./scripts/generate_parser_phase0_artifacts.sh" \
+        cargo test -p frankenengine-engine --test parser_trait_ast --test parser_edge_cases --test parser_phase0_semantic_fixtures --test parser_grammar_closure_backlog --test parser_phase0_metamorphic --test parser_property_regression --test parser_corpus_promotion_policy # rch-cargo-allow: executed via run_step -> run_rch
+      run_local_step "./scripts/generate_parser_phase0_artifacts.sh" \
         ./scripts/generate_parser_phase0_artifacts.sh
       ;;
     *)

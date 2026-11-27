@@ -18,9 +18,21 @@ provenance_json="$artifact_dir/provenance.json"
 hash_validation_error_json="$artifact_dir/deterministic_hash_validation_error.json"
 fixture_catalog="crates/franken-engine/tests/fixtures/parser_phase0_semantic_fixtures.json"
 
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$1" | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+  fi
+}
+
 use_local_ci_runner=false
 if ! command -v rch >/dev/null 2>&1; then
-  if [[ "${GITHUB_ACTIONS:-false}" == "true" ]]; then
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
     use_local_ci_runner=true
   else
     echo "rch is required for parser phase0 baseline Cargo execution" >&2
@@ -33,12 +45,13 @@ export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-0
 export RUSTC_WRAPPER="${RUSTC_WRAPPER:-}"
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
+export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${repo_root}/target/parser_phase0_artifacts}"
 
 if [[ "$use_local_ci_runner" == true ]]; then
-  phase0_report_command=(env "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" "RUSTC_WRAPPER=${RUSTC_WRAPPER}" "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}" "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" cargo run -p frankenengine-engine --bin franken_parser_phase0_report --quiet)
+  phase0_report_command=(env "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" "RUSTC_WRAPPER=${RUSTC_WRAPPER}" "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}" "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG}" "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" cargo run -p frankenengine-engine --bin franken_parser_phase0_report --quiet) # rch-cargo-allow: guarded by GITHUB_ACTIONS=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1
 else
-  phase0_report_command=(rch exec -- env "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" "RUSTC_WRAPPER=${RUSTC_WRAPPER}" "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}" "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" cargo run -p frankenengine-engine --bin franken_parser_phase0_report --quiet)
+  phase0_report_command=(rch exec --require-remote -- env "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" "RUSTC_WRAPPER=${RUSTC_WRAPPER}" "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}" "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG}" "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" cargo run -p frankenengine-engine --bin franken_parser_phase0_report --quiet)
 fi
 
 # Generate baseline report or fallback to degraded state
@@ -47,10 +60,11 @@ if "${phase0_report_command[@]}" > "$baseline_json" 2>/dev/null; then
 else
     echo "Baseline report binary unavailable, generating fallback baseline"
     # Create a truthful baseline that indicates the binary is not available
-    cat > "$baseline_json" <<'EOF_BASELINE'
+    baseline_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    cat > "$baseline_json" <<EOF_BASELINE
 {
   "schema_version": "franken-engine.parser-phase0-baseline.v1",
-  "generated_at_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+  "generated_at_utc": "${baseline_ts}",
   "binary_status": "unavailable",
   "baseline_mode": "degraded_fallback",
   "grammar_completeness": {
@@ -71,8 +85,6 @@ else
   "explanation": "franken_parser_phase0_report binary not available in current build configuration"
 }
 EOF_BASELINE
-    # Fix the timestamp in the generated JSON
-    sed -i "s/\$(date -u +%Y-%m-%dT%H:%M:%SZ)/$(date -u +%Y-%m-%dT%H:%M:%SZ)/" "$baseline_json"
 fi
 
 # Generate performance artifact receipt instead of placeholder
@@ -209,13 +221,22 @@ fi
 kernel="$(uname -r)"
 os_name="$(uname -s | tr '[:upper:]' '[:lower:]')"
 arch="$(uname -m)"
-cpu_model="$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | sed 's/.*: //')"
+cpu_model="$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | sed 's/.*: //' || true)"
+if [[ -z "${cpu_model}" ]] && command -v sysctl >/dev/null 2>&1; then
+  cpu_model="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)"
+fi
 if [[ -z "${cpu_model}" ]]; then
   cpu_model="unknown"
 fi
-cores="$(nproc 2>/dev/null || echo 0)"
-mem_kb="$(awk '/MemTotal/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
-mem_bytes="$((mem_kb * 1024))"
+cores="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 0)"
+if [[ -r /proc/meminfo ]]; then
+  mem_kb="$(awk '/MemTotal/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+  mem_bytes="$((mem_kb * 1024))"
+elif command -v sysctl >/dev/null 2>&1; then
+  mem_bytes="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
+else
+  mem_bytes=0
+fi
 rustc_version="$(rustc --version | sed 's/^rustc //')"
 cargo_version="$(cargo --version | sed 's/^cargo //')"
 
@@ -268,11 +289,11 @@ jq -n \
     }
   }' > "$env_json"
 
-baseline_sha="$(sha256sum "$baseline_json" | awk '{print $1}')"
-performance_receipt_sha="$(sha256sum "$performance_receipt" | awk '{print $1}')"
-fixture_sha="$(sha256sum "$fixture_catalog" | awk '{print $1}')"
-proof_sha="$(sha256sum "$proof_note" | awk '{print $1}')"
-env_sha="$(sha256sum "$env_json" | awk '{print $1}')"
+baseline_sha="$(sha256_file "$baseline_json")"
+performance_receipt_sha="$(sha256_file "$performance_receipt")"
+fixture_sha="$(sha256_file "$fixture_catalog")"
+proof_sha="$(sha256_file "$proof_note")"
+env_sha="$(sha256_file "$env_json")"
 
 jq -n \
   --arg generated_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
@@ -299,7 +320,7 @@ jq -n \
     }
   }' > "$provenance_json"
 
-provenance_sha="$(sha256sum "$provenance_json" | awk '{print $1}')"
+provenance_sha="$(sha256_file "$provenance_json")"
 
 cat > "$repro_lock" <<EOF_LOCK
 {
@@ -349,7 +370,7 @@ cat > "$repro_lock" <<EOF_LOCK
 }
 EOF_LOCK
 
-repro_sha="$(sha256sum "$repro_lock" | awk '{print $1}')"
+repro_sha="$(sha256_file "$repro_lock")"
 
 cat > "$golden_checksums" <<EOF_SUM
 $baseline_sha  $baseline_json
@@ -361,7 +382,7 @@ $provenance_sha  $provenance_json
 $repro_sha  $repro_lock
 EOF_SUM
 
-golden_sha="$(sha256sum "$golden_checksums" | awk '{print $1}')"
+golden_sha="$(sha256_file "$golden_checksums")"
 
 cat > "$manifest_json" <<EOF_MANIFEST
 {

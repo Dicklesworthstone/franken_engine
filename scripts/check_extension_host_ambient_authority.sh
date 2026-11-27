@@ -141,16 +141,14 @@ if [[ "$mode" == "ci" || "$mode" == "test" ]]; then
   default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${root_dir}/rust-toolchain.toml" 2>/dev/null | head -n 1)"
   toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
   if command -v rch >/dev/null 2>&1; then
-    if ! run_rch env "RUSTUP_TOOLCHAIN=$toolchain" cargo test --package frankenengine-engine --lib extension_host_authority_guard 2>&1 \
-      | tee "$test_log_path"; then
+    if ! run_rch env "RUSTUP_TOOLCHAIN=$toolchain" cargo test --package frankenengine-engine --lib extension_host_authority_guard 2>&1 | tee "$test_log_path"; then # rch-cargo-allow: executed via run_rch (rch exec)
       errors=1
     fi
     if ! rch_reject_local_fallback "$test_log_path"; then
       errors=1
     fi
-  elif [[ "${GITHUB_ACTIONS:-false}" == "true" ]]; then
-    if ! env "RUSTUP_TOOLCHAIN=$toolchain" cargo test --package frankenengine-engine --lib extension_host_authority_guard 2>&1 \
-      | tee "$test_log_path"; then
+  elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    if ! env "RUSTUP_TOOLCHAIN=$toolchain" cargo test --package frankenengine-engine --lib extension_host_authority_guard 2>&1 | tee "$test_log_path"; then # rch-cargo-allow: guarded by GITHUB_ACTIONS=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1
       errors=1
     fi
   else

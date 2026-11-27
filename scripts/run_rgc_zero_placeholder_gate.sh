@@ -134,7 +134,7 @@ rch_reject_local_fallback() {
 }
 
 cmd=(
-  cargo run -p frankenengine-engine --bin franken_zero_placeholder_gate --
+  cargo run -p frankenengine-engine --bin franken_zero_placeholder_gate -- # rch-cargo-allow: executed via rch exec --color never -- env below (or GHA local CI runner)
   --out-dir "$out_dir"
   --epoch "$epoch_raw"
 )

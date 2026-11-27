@@ -33,7 +33,7 @@ IFS=',' read -r -a lanes <<<"$lanes_csv"
 run_rch() {
   if command -v rch >/dev/null 2>&1; then
     rch exec -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "$@"
-  elif [[ "${GITHUB_ACTIONS:-false}" == "true" ]]; then
+  elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
     env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "$@"
   else
     echo "rch is required for version-matrix lane heavy commands" >&2
@@ -381,7 +381,8 @@ run_step() {
   local command_text="$1"
   shift
   local step_index="${#commands_run[@]}"
-  local log_path="${logs_dir}/step_$(printf '%02d' "$step_index").log"
+  local log_path
+  log_path="${logs_dir}/step_$(printf '%02d' "$step_index").log"
   commands_run+=("$command_text")
   command_logs+=("$log_path")
   echo "==> $command_text"
@@ -396,21 +397,19 @@ run_step() {
 run_matrix_tests() {
   local lane
   for lane in "${lanes[@]}"; do
-    run_step "VERSION_MATRIX_LANE=${lane} cargo test -p frankenengine-engine --test conformance_assets" \
-      run_rch env "VERSION_MATRIX_LANE=${lane}" cargo test -p frankenengine-engine --test conformance_assets
-    run_step "VERSION_MATRIX_LANE=${lane} cargo test -p frankenengine-engine --test conformance_min_repro" \
-      run_rch env "VERSION_MATRIX_LANE=${lane}" cargo test -p frankenengine-engine --test conformance_min_repro
+    run_step "VERSION_MATRIX_LANE=${lane} cargo test -p frankenengine-engine --test conformance_assets" run_rch env "VERSION_MATRIX_LANE=${lane}" cargo test -p frankenengine-engine --test conformance_assets # rch-cargo-allow: executed via run_rch (rch exec)
+    run_step "VERSION_MATRIX_LANE=${lane} cargo test -p frankenengine-engine --test conformance_min_repro" run_rch env "VERSION_MATRIX_LANE=${lane}" cargo test -p frankenengine-engine --test conformance_min_repro # rch-cargo-allow: executed via run_rch (rch exec)
   done
 }
 
 run_check() {
   run_step "cargo check -p frankenengine-engine --test version_matrix_lane" \
-    run_rch cargo check -p frankenengine-engine --test version_matrix_lane
+    run_rch cargo check -p frankenengine-engine --test version_matrix_lane # rch-cargo-allow: executed via run_rch (rch exec)
 }
 
 run_test() {
   run_step "cargo test -p frankenengine-engine --test version_matrix_lane" \
-    run_rch cargo test -p frankenengine-engine --test version_matrix_lane
+    run_rch cargo test -p frankenengine-engine --test version_matrix_lane # rch-cargo-allow: executed via run_rch (rch exec)
   run_matrix_tests
 }
 

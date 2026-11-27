@@ -241,10 +241,12 @@ source_text_has_effective_lld_optout \
 source_text_has_effective_lld_optout \
   'RUSTFLAGS="-Cdebuginfo=0 -C linker-features=-lld"' ||
   fail "static exact-token matcher rejected the documented two-token override"
+# linker-policy-negative-fixtures-begin
 source_line_is_rustflags_assignment 'RUSTFLAGS="-Dwarnings"' ||
   fail "static assignment matcher missed a direct shell override"
 source_line_is_rustflags_assignment '"RUSTFLAGS": "-Dwarnings"' ||
   fail "static assignment matcher missed a quoted mapping override"
+# linker-policy-negative-fixtures-end
 if source_text_has_effective_lld_optout \
   'RUSTFLAGS="-Cmetadata=-Clinker-features=-lld"'; then # linker-policy-negative-fixture
   fail "static exact-token matcher accepted a substring-only bypass"
@@ -340,7 +342,7 @@ run_cargo_without_rustflags() {
       "CARGO_TARGET_DIR=${tmp_root}/target-${scenario}" \
       CARGO_NET_OFFLINE=true \
       CARGO_TERM_COLOR=never \
-      cargo build --offline --locked >"$output_path" 2>&1
+      cargo build --offline --locked >"$output_path" 2>&1 # rch-cargo-allow: intentional offline toy-crate linker policy probe
   )
 }
 
@@ -361,7 +363,7 @@ run_cargo_with_rustflags() {
       CARGO_NET_OFFLINE=true \
       CARGO_TERM_COLOR=never \
       "RUSTFLAGS=${rustflags}" \
-      cargo build --offline --locked >"$output_path" 2>&1
+      cargo build --offline --locked >"$output_path" 2>&1 # rch-cargo-allow: intentional offline toy-crate linker policy probe
   )
 }
 
@@ -382,7 +384,7 @@ run_cargo_with_encoded_rustflags() {
       CARGO_NET_OFFLINE=true \
       CARGO_TERM_COLOR=never \
       "CARGO_ENCODED_RUSTFLAGS=${encoded_rustflags}" \
-      cargo build --offline --locked >"$output_path" 2>&1
+      cargo build --offline --locked >"$output_path" 2>&1 # rch-cargo-allow: intentional offline toy-crate linker policy probe; linker-policy-negative-fixture
   )
 }
 
@@ -404,7 +406,7 @@ run_cargo_with_config_rustflags_env() {
       CARGO_NET_OFFLINE=true \
       CARGO_TERM_COLOR=never \
       "${variable_name}=${rustflags}" \
-      cargo build --offline --locked >"$output_path" 2>&1
+      cargo build --offline --locked >"$output_path" 2>&1 # rch-cargo-allow: intentional offline toy-crate linker policy probe
   )
 }
 

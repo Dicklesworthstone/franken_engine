@@ -20,7 +20,7 @@ mkdir -p "$run_dir"
 
 use_local_ci_runner=false
 if ! command -v rch >/dev/null 2>&1; then
-  if [[ "${GITHUB_ACTIONS:-false}" == "true" ]]; then
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
     use_local_ci_runner=true
   else
     echo "error: rch is required for fuzz adversarial target commands" >&2
@@ -52,7 +52,8 @@ step_log_index=0
 run_step() {
   local command_text="$1"
   shift
-  local step_log_path="${run_dir}/step_$(printf '%03d' "$step_log_index").log"
+  local step_log_path
+  step_log_path="${run_dir}/step_$(printf '%03d' "$step_log_index").log"
   step_log_index=$((step_log_index + 1))
   commands_run+=("$command_text")
   echo "==> $command_text"
@@ -103,21 +104,21 @@ run_mode() {
   case "$mode" in
     check)
       run_step "cargo check -p frankenengine-engine --test fuzz_adversarial" \
-        cargo check -p frankenengine-engine --test fuzz_adversarial
+        cargo check -p frankenengine-engine --test fuzz_adversarial # rch-cargo-allow: executed via run_step -> run_rch
       build_targets
       ;;
     test)
       run_step "cargo test -p frankenengine-engine --test fuzz_adversarial" \
-        cargo test -p frankenengine-engine --test fuzz_adversarial
+        cargo test -p frankenengine-engine --test fuzz_adversarial # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     fuzz)
       run_fuzz_targets
       ;;
     ci)
       run_step "cargo check -p frankenengine-engine --test fuzz_adversarial" \
-        cargo check -p frankenengine-engine --test fuzz_adversarial
+        cargo check -p frankenengine-engine --test fuzz_adversarial # rch-cargo-allow: executed via run_step -> run_rch
       run_step "cargo test -p frankenengine-engine --test fuzz_adversarial" \
-        cargo test -p frankenengine-engine --test fuzz_adversarial
+        cargo test -p frankenengine-engine --test fuzz_adversarial # rch-cargo-allow: executed via run_step -> run_rch
       build_targets
       run_fuzz_targets
       ;;

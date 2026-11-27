@@ -540,20 +540,20 @@ evaluate_regression_verdict() {
 run_mode() {
   case "$mode" in
     fmt)
-      run_step_rch "fmt" "cargo fmt --check" cargo fmt --check
+      run_step_rch "fmt" "cargo fmt --check" cargo fmt --check # rch-cargo-allow: executed via run_step_rch -> run_rch
       ;;
     check)
-      run_step_rch "check" "cargo check --all-targets" cargo check --all-targets
+      run_step_rch "check" "cargo check --all-targets" cargo check --all-targets # rch-cargo-allow: executed via run_step_rch -> run_rch
       ;;
     clippy)
-      run_step_rch "clippy" "cargo clippy --all-targets -- -D warnings" cargo clippy --all-targets -- -D warnings
+      run_step_rch "clippy" "cargo clippy --all-targets -- -D warnings" cargo clippy --all-targets -- -D warnings # rch-cargo-allow: executed via run_step_rch -> run_rch
       ;;
     unit)
-      run_step_rch "unit" "cargo test -p frankenengine-engine --lib" cargo test -p frankenengine-engine --lib
+      run_step_rch "unit" "cargo test -p frankenengine-engine --lib" cargo test -p frankenengine-engine --lib # rch-cargo-allow: executed via run_step_rch -> run_rch
       ;;
     integration)
       run_step_rch "integration" "cargo test -p frankenengine-engine --test rgc_test_harness_integration --test rgc_verification_coverage_matrix --test rgc_execution_waves_integration --test rgc_execution_waves_enrichment_integration" \
-        cargo test -p frankenengine-engine --test rgc_test_harness_integration --test rgc_verification_coverage_matrix --test rgc_execution_waves_integration --test rgc_execution_waves_enrichment_integration
+        cargo test -p frankenengine-engine --test rgc_test_harness_integration --test rgc_verification_coverage_matrix --test rgc_execution_waves_integration --test rgc_execution_waves_enrichment_integration # rch-cargo-allow: executed via run_step_rch -> run_rch
       ;;
     e2e)
       run_step_local "e2e" "./scripts/run_rgc_test_harness_suite.sh ci" "${root_dir}/scripts/run_rgc_test_harness_suite.sh" ci

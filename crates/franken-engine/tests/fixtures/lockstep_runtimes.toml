@@ -5,7 +5,7 @@ runtime_id = "node"
 display_name = "Node.js LTS"
 version_pin = "node@22.11.0"
 command = "node"
-args = ["scripts/lockstep_runtime_adapter_node.mjs"]
+args = ["--experimental-vm-modules", "--no-warnings", "scripts/lockstep_runtime_adapter_node.mjs"]
 
 [[runtimes]]
 runtime_id = "bun"

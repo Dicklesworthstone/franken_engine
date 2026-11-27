@@ -25,9 +25,17 @@ mkdir -p "$run_dir"
 mkdir -p "$gate_output_dir"
 printf './scripts/run_proof_suite.sh %s\n' "$mode" >"$commands_path"
 
-# Use focused CARGO_TARGET_DIR as required
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/data/projects/franken_engine/target_PearlTower_focused}"
+# Use focused gitignored repo-local CARGO_TARGET_DIR by default
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${root_dir}/target_rch_proof_suite}"
 mkdir -p "$CARGO_TARGET_DIR"
+
+now_ms() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import time; print(int(time.monotonic() * 1000))'
+  else
+    printf '%s000\n' "$(date +%s)"
+  fi
+}
 
 echo "🚀 FrankenEngine Proof Suite Runner"
 echo "   Mode: $mode"
@@ -119,16 +127,17 @@ for gate_spec in "${PROOF_GATES[@]}"; do
     echo "🔍 Running ${gate_name} (${gate_bead})"
     echo "   Command: ${gate_command}"
 
-    gate_start_time=$(date +%s%3N)
+    gate_start_time="$(now_ms)"
     gate_exit_code=0
     gate_output=""
     gate_output_path="${gate_output_dir}/${gate_name}.log"
     gate_output_lines=0
     gate_status="pass"
     gate_error=""
+    read -r -a gate_argv <<< "$gate_command"
 
     # Capture both stdout and stderr, preserve exit code
-    if gate_output=$(eval "$gate_command" 2>&1); then
+    if gate_output=$("${gate_argv[@]}" 2>&1); then
         gate_exit_code=0
         gate_status="pass"
         passed_gates=$((passed_gates + 1))
@@ -163,7 +172,7 @@ for gate_spec in "${PROOF_GATES[@]}"; do
         fi
     fi
 
-    gate_end_time=$(date +%s%3N)
+    gate_end_time="$(now_ms)"
     gate_duration=$((gate_end_time - gate_start_time))
 
     # Store result for summary

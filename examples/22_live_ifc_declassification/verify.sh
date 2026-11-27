@@ -102,12 +102,29 @@ jq -e '
 ' <<<"${verdict_json}" > /dev/null || fail "verdict does not show an approved and a denied flow: ${verdict_json}"
 echo "✓ Example re-verified its artifacts: ${verdict_json}"
 
+# 1b. Live JavaScript-through-ExecutionOrchestrator IFC proof verdict
+#     (bd-9vouw.9 / FE-CLAIM-015): confirms real JS execution through
+#     ExecutionOrchestrator denied an undeclassified flow, allowed a
+#     receipt-backed flow with instructions_executed > 0, and rejected a
+#     tampered declassification receipt.
+js_verdict_json="$(sed -n 's/^IFC_JS_ORCHESTRATOR_VERDICT //p' "${ifc_stdout}" | tail -n 1)"
+[[ -n "${js_verdict_json}" ]] || fail "example printed no IFC_JS_ORCHESTRATOR_VERDICT line"
+jq -e '
+  .scenarios >= 3
+  and .allowed_js_flows >= 1
+  and .denied_undeclassified_js_flows >= 1
+  and .denied_tampered_js_flows >= 1
+  and (.verification_key_hex | test("^[0-9a-f]{64}$"))
+' <<<"${js_verdict_json}" > /dev/null || fail "live JS ExecutionOrchestrator verdict failed: ${js_verdict_json}"
+echo "✓ Example re-verified live JS ExecutionOrchestrator proof: ${js_verdict_json}"
+
 # 2. When the artifacts are visible here (they stay on the worker when rch runs
 #    the example remotely), check them directly as well.
 report="${live_artifacts_dir}/report.json"
 receipts="${live_artifacts_dir}/declassification_receipts.json"
+js_proof="${live_artifacts_dir}/js_orchestrator_proof.json"
 key_file="${live_artifacts_dir}/verification_key.json"
-if [[ -f "${report}" && -f "${receipts}" && -f "${key_file}" ]]; then
+if [[ -f "${report}" && -f "${receipts}" && -f "${js_proof}" && -f "${key_file}" ]]; then
     jq -e '
       ([.scenarios[] | select(.declassification_approved)] | length) >= 1
       and ([.scenarios[] | select(.declassification_approved | not)] | length) >= 1
@@ -118,11 +135,20 @@ if [[ -f "${report}" && -f "${receipts}" && -f "${key_file}" ]]; then
     ' "${report}" > /dev/null || fail "report.json does not show an approved flow with a receipt and a denied flow"
     echo "✓ report.json: approved flow carries a receipt hash; denied flow did not complete"
 
+    jq -e '
+      ([.outcomes[] | select(.observed_outcome == "allowed_with_receipt" and .instructions_executed > 0)] | length) >= 1
+      and ([.outcomes[] | select(.observed_outcome == "denied_undeclassified" and .instructions_executed == 0)] | length) >= 1
+      and ([.outcomes[] | select(.observed_outcome == "denied_tampered_receipt" and .instructions_executed == 0)] | length) >= 1
+      and (.receipts | length) >= 1
+    ' "${js_proof}" > /dev/null || fail "js_orchestrator_proof.json does not show live allowed, denied, and tamper-rejected JS flows"
+    echo "✓ js_orchestrator_proof.json: live JS orchestrator allow, deny, and tamper controls verified"
+
     # Independent Ed25519 check (PyNaCl, not the engine's verifier) of each
-    # published signature over its published preimage; the example has
-    # already bound each preimage to its receipt's fields.
+    # published signature over its published preimage across both pipeline and
+    # JS-orchestrator receipts; the example has already bound each preimage to
+    # its receipt's fields.
     if python3 -c 'import nacl.signing' > /dev/null 2>&1; then
-        python3 - "${receipts}" "${key_file}" <<'PY' || fail "independent Ed25519 check rejected a receipt"
+        python3 - "${receipts}" "${js_proof}" "${key_file}" <<'PY' || fail "independent Ed25519 check rejected a receipt"
 import json
 import sys
 
@@ -132,15 +158,20 @@ from nacl.signing import VerifyKey
 with open(sys.argv[1]) as handle:
     receipts = json.load(handle)
 with open(sys.argv[2]) as handle:
+    js_receipts = json.load(handle).get("receipts", [])
+with open(sys.argv[3]) as handle:
     key = VerifyKey(bytes.fromhex(json.load(handle)["verification_key_hex"]))
 if not receipts:
-    sys.exit("no receipts were published")
-for published in receipts:
-    try:
-        key.verify(bytes.fromhex(published["preimage_hex"]), bytes.fromhex(published["signature_hex"]))
-    except BadSignatureError:
-        sys.exit(f"{published['scenario_id']}: signature rejected")
-print(f"✓ PyNaCl verified {len(receipts)} receipt signature(s) under the run's key")
+    sys.exit("no pipeline receipts were published")
+if not js_receipts:
+    sys.exit("no JS orchestrator receipts were published")
+for label, group in (("pipeline", receipts), ("js_orchestrator", js_receipts)):
+    for published in group:
+        try:
+            key.verify(bytes.fromhex(published["preimage_hex"]), bytes.fromhex(published["signature_hex"]))
+        except BadSignatureError:
+            sys.exit(f"{label}/{published['scenario_id']}: signature rejected")
+print(f"✓ PyNaCl verified {len(receipts)} pipeline + {len(js_receipts)} JS orchestrator receipt signature(s) under the run's key")
 PY
     else
         echo "SKIP: PyNaCl is not installed; the independent Ed25519 cross-check did not run"

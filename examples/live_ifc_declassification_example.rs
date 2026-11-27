@@ -11,6 +11,7 @@
 //
 // Generated artifacts follow the cd3d2b4d proof contract for verification.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -19,6 +20,10 @@ use serde::{Deserialize, Serialize};
 use frankenengine_engine::declassification_pipeline::{
     DeclassificationPipeline, DeclassificationRequest, LossAssessment, PipelineConfig,
     PipelineError, PipelineEvent,
+};
+use frankenengine_engine::evidence_ledger::RuntimeEvidenceAuthority;
+use frankenengine_engine::execution_orchestrator::{
+    ExecutionOrchestrator, ExtensionPackage, OrchestratorConfig, OrchestratorError,
 };
 use frankenengine_engine::hash_tiers::ContentHash;
 use frankenengine_engine::ifc_artifacts::{
@@ -782,6 +787,524 @@ pub fn verify_ifc_proof_artifacts(dir: &Path) -> Result<ArtifactVerdict, String>
     })
 }
 
+/// Real JavaScript-through-`ExecutionOrchestrator` IFC confinement and
+/// receipt-backed declassification outcome (bd-9vouw.9 / FE-CLAIM-015).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JsOrchestratorFlowOutcome {
+    pub scenario_id: String,
+    pub extension_id: String,
+    pub js_source: String,
+    pub expected_outcome: String,
+    pub observed_outcome: String,
+    pub trace_id: String,
+    pub decision_id: String,
+    pub instructions_executed: u64,
+    pub receipt_id: Option<String>,
+    pub receipt_hash: Option<String>,
+    pub error_detail: Option<String>,
+}
+
+/// Disk-published bundle proving real JavaScript execution through
+/// `ExecutionOrchestrator` enforces undeclassified flow denial, tampered-receipt
+/// rejection, and signed receipt-backed declassification approval.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JsOrchestratorProofBundle {
+    pub schema_version: String,
+    pub bead_id: String,
+    pub component: String,
+    pub policy_id: String,
+    pub verification_key_hex: String,
+    pub outcomes: Vec<JsOrchestratorFlowOutcome>,
+    pub receipts: Vec<PublishedReceipt>,
+}
+
+/// Disk-only verification summary for `js_orchestrator_proof.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JsOrchestratorVerdict {
+    pub scenarios: usize,
+    pub allowed_js_flows: usize,
+    pub denied_undeclassified_js_flows: usize,
+    pub denied_tampered_js_flows: usize,
+    pub verification_key_hex: String,
+}
+
+const JS_DECLASSIFY_ROUTE_ID: &str = "declassify.audit";
+const JS_DECLASSIFY_SOURCE: &str = r#""hostcall<\"declassify.audit\"> secret_token";"#;
+
+fn create_js_orchestrator_policy(extension_id: &str, signing_key: &SigningKey) -> FlowPolicy {
+    let mut policy = FlowPolicy {
+        policy_id: "franken-ifc-js-orchestrator-policy-v1".to_string(),
+        extension_id: extension_id.to_string(),
+        label_classes: [
+            Label::Public,
+            Label::Internal,
+            Label::Confidential,
+            Label::Secret,
+        ]
+        .into_iter()
+        .collect::<BTreeSet<_>>(),
+        clearance_classes: [
+            Label::Public,
+            Label::Internal,
+            Label::Confidential,
+            Label::Secret,
+        ]
+        .into_iter()
+        .collect::<BTreeSet<_>>(),
+        allowed_flows: vec![],
+        prohibited_flows: vec![],
+        declassification_routes: vec![DeclassificationRoute {
+            route_id: JS_DECLASSIFY_ROUTE_ID.to_string(),
+            source_label: Label::Secret,
+            target_clearance: Label::Public,
+            conditions: vec!["audit_approval".to_string()],
+        }],
+        enforcement_mode: FlowPolicyEnforcement::LatticeOpen,
+        epoch_id: 1,
+        schema_version: IfcSchemaVersion::CURRENT,
+        signature: Signature::from_bytes([0u8; 64]),
+    };
+    policy
+        .sign(signing_key)
+        .expect("JS flow policy should sign");
+    policy
+}
+
+fn js_extension_package(extension_id: &str) -> ExtensionPackage {
+    ExtensionPackage {
+        extension_id: extension_id.to_string(),
+        source: JS_DECLASSIFY_SOURCE.to_string(),
+        source_file: None,
+        module_root: None,
+        capabilities: vec![JS_DECLASSIFY_ROUTE_ID.to_string()],
+        version: "1.0.0".to_string(),
+        metadata: BTreeMap::new(),
+    }
+}
+
+fn build_runtime_orchestrator(
+    producer_id: &str,
+    signing_key: &SigningKey,
+) -> Result<ExecutionOrchestrator, Box<dyn std::error::Error>> {
+    let config = OrchestratorConfig::default();
+    let authority = RuntimeEvidenceAuthority::from_signing_key(
+        producer_id,
+        signing_key.clone(),
+        config.epoch,
+        1,
+        None,
+    )?;
+    Ok(ExecutionOrchestrator::try_new_with_runtime_authority(
+        config, authority,
+    )?)
+}
+
+/// Execute real JavaScript packages through `ExecutionOrchestrator` proving:
+/// 1. An undeclassified secret-to-public JS flow is denied fail-closed.
+/// 2. The same JS flow with a validly signed, trace-bound `DeclassificationReceipt`
+///    staged for the prepared obligation executes to completion (`instructions_executed > 0`).
+/// 3. The same JS flow with a tampered receipt linkage/signature is denied fail-closed.
+pub fn execute_js_orchestrator_ifc_proof(
+    signing_key: &SigningKey,
+) -> Result<JsOrchestratorProofBundle, Box<dyn std::error::Error>> {
+    let verification_key = signing_key.verification_key();
+    let mut outcomes = Vec::with_capacity(3);
+    let mut receipts = Vec::new();
+
+    // 1. Denied undeclassified JS flow (no receipt staged).
+    {
+        let mut orch = build_runtime_orchestrator("live-ifc-declassification-denied", signing_key)?;
+        let pkg = js_extension_package("ext-ifc-js-denied");
+        let prepared = orch.prepare_next_runtime_flow_guards(&pkg)?;
+        if prepared
+            .ir2_flow_proof_artifact
+            .required_declassifications
+            .is_empty()
+        {
+            return Err(
+                "expected JS package to emit a required declassification obligation".into(),
+            );
+        }
+        let err = orch
+            .execute(&pkg)
+            .expect_err("undeclassified JS flow must fail closed in ExecutionOrchestrator");
+        let detail = match err.primary_error() {
+            OrchestratorError::IfcRuntimeGuardBlocked { detail } => detail.clone(),
+            other => {
+                return Err(format!(
+                    "expected IfcRuntimeGuardBlocked for undeclassified JS flow, got {other:?}"
+                )
+                .into());
+            }
+        };
+        outcomes.push(JsOrchestratorFlowOutcome {
+            scenario_id: "js-denied-undeclassified-flow".to_string(),
+            extension_id: pkg.extension_id,
+            js_source: pkg.source,
+            expected_outcome: "denied_undeclassified".to_string(),
+            observed_outcome: "denied_undeclassified".to_string(),
+            trace_id: prepared.trace_id,
+            decision_id: prepared.decision_id,
+            instructions_executed: 0,
+            receipt_id: None,
+            receipt_hash: None,
+            error_detail: Some(detail),
+        });
+    }
+
+    // 2. Allowed receipt-backed JS flow through ExecutionOrchestrator.
+    let allowed_policy_id;
+    {
+        let mut orch =
+            build_runtime_orchestrator("live-ifc-declassification-allowed", signing_key)?;
+        let pkg = js_extension_package("ext-ifc-js-allowed");
+        let prepared = orch.prepare_next_runtime_flow_guards(&pkg)?;
+        let obligation = prepared
+            .ir2_flow_proof_artifact
+            .required_declassifications
+            .first()
+            .ok_or("expected prepared declassification obligation for allowed JS flow")?;
+        let route_id = obligation
+            .declassification_route_ref
+            .clone()
+            .unwrap_or_else(|| JS_DECLASSIFY_ROUTE_ID.to_string());
+        let js_policy = create_js_orchestrator_policy(&pkg.extension_id, signing_key);
+        allowed_policy_id = js_policy.policy_id.clone();
+
+        let request = DeclassificationRequest {
+            request_id: format!("req-{}", prepared.trace_id),
+            source_label: Label::Secret,
+            sink_clearance: Label::Public,
+            extension_id: pkg.extension_id.clone(),
+            code_location: "live_ifc_declassification_example::execute_js_orchestrator_ifc_proof"
+                .to_string(),
+            trace_id: prepared.trace_id.clone(),
+            requested_route_id: route_id,
+            decision_contract_id: prepared.decision_id.clone(),
+            is_emergency: false,
+            timestamp_ms: 1_700_000_010_000,
+        };
+        let loss = LossAssessment {
+            expected_loss_milli: 10_000,
+            data_sensitivity_bps: 1_200,
+            sink_exposure_bps: 800,
+            historical_abuse_detected: false,
+            summary: "approved live JS orchestrator declassification".to_string(),
+        };
+        let mut pipeline = DeclassificationPipeline::default();
+        let receipt = pipeline.process(&request, &js_policy, &loss, signing_key)?;
+
+        orch.trust_declassification_authorizer_for_contract(
+            prepared.decision_id.clone(),
+            verification_key.clone(),
+        );
+        orch.stage_declassification_receipt_for_obligation(
+            prepared.trace_id.clone(),
+            obligation.obligation_id.clone(),
+            receipt.clone(),
+        );
+
+        let exec_result = orch.execute(&pkg)?;
+        if exec_result.trace_id != prepared.trace_id
+            || exec_result.decision_id != prepared.decision_id
+            || exec_result.instructions_executed == 0
+        {
+            return Err(format!(
+                "allowed JS orchestrator execution did not bind trace/decision or execute instructions: trace={} decision={} instructions={}",
+                exec_result.trace_id, exec_result.decision_id, exec_result.instructions_executed
+            )
+            .into());
+        }
+
+        let scenario_id = "js-allowed-receipt-backed-flow".to_string();
+        receipts.push(PublishedReceipt {
+            scenario_id: scenario_id.clone(),
+            preimage_hex: hex::encode(receipt.preimage_bytes()),
+            signature_hex: hex::encode(receipt.signature.to_bytes()),
+            receipt: receipt.clone(),
+        });
+        outcomes.push(JsOrchestratorFlowOutcome {
+            scenario_id,
+            extension_id: pkg.extension_id,
+            js_source: pkg.source,
+            expected_outcome: "allowed_with_receipt".to_string(),
+            observed_outcome: "allowed_with_receipt".to_string(),
+            trace_id: exec_result.trace_id,
+            decision_id: exec_result.decision_id,
+            instructions_executed: exec_result.instructions_executed,
+            receipt_id: Some(receipt.receipt_id.clone()),
+            receipt_hash: Some(receipt.content_hash().to_hex()),
+            error_detail: None,
+        });
+    }
+
+    // 3. Negative control: tampered receipt replay linkage rejected by ExecutionOrchestrator.
+    {
+        let mut orch =
+            build_runtime_orchestrator("live-ifc-declassification-tampered", signing_key)?;
+        let pkg = js_extension_package("ext-ifc-js-tampered");
+        let prepared = orch.prepare_next_runtime_flow_guards(&pkg)?;
+        let obligation = prepared
+            .ir2_flow_proof_artifact
+            .required_declassifications
+            .first()
+            .ok_or("expected prepared declassification obligation for tampered JS flow")?;
+        let route_id = obligation
+            .declassification_route_ref
+            .clone()
+            .unwrap_or_else(|| JS_DECLASSIFY_ROUTE_ID.to_string());
+        let js_policy = create_js_orchestrator_policy(&pkg.extension_id, signing_key);
+
+        let request = DeclassificationRequest {
+            request_id: format!("req-{}", prepared.trace_id),
+            source_label: Label::Secret,
+            sink_clearance: Label::Public,
+            extension_id: pkg.extension_id.clone(),
+            code_location: "live_ifc_declassification_example::execute_js_orchestrator_ifc_proof"
+                .to_string(),
+            trace_id: prepared.trace_id.clone(),
+            requested_route_id: route_id,
+            decision_contract_id: prepared.decision_id.clone(),
+            is_emergency: false,
+            timestamp_ms: 1_700_000_010_000,
+        };
+        let loss = LossAssessment {
+            expected_loss_milli: 10_000,
+            data_sensitivity_bps: 1_200,
+            sink_exposure_bps: 800,
+            historical_abuse_detected: false,
+            summary: "tampered negative control".to_string(),
+        };
+        let mut pipeline = DeclassificationPipeline::default();
+        let mut tampered_receipt = pipeline.process(&request, &js_policy, &loss, signing_key)?;
+        tampered_receipt.replay_linkage = "tampered-trace-linkage".to_string();
+
+        orch.trust_declassification_authorizer_for_contract(
+            prepared.decision_id.clone(),
+            verification_key.clone(),
+        );
+        orch.stage_declassification_receipt_for_obligation(
+            prepared.trace_id.clone(),
+            obligation.obligation_id.clone(),
+            tampered_receipt,
+        );
+
+        let err = orch
+            .execute(&pkg)
+            .expect_err("tampered receipt must fail closed in ExecutionOrchestrator");
+        let detail = match err.primary_error() {
+            OrchestratorError::IfcRuntimeGuardBlocked { detail } => detail.clone(),
+            other => {
+                return Err(format!(
+                    "expected IfcRuntimeGuardBlocked for tampered JS receipt, got {other:?}"
+                )
+                .into());
+            }
+        };
+        outcomes.push(JsOrchestratorFlowOutcome {
+            scenario_id: "js-denied-tampered-receipt".to_string(),
+            extension_id: pkg.extension_id,
+            js_source: pkg.source,
+            expected_outcome: "denied_tampered_receipt".to_string(),
+            observed_outcome: "denied_tampered_receipt".to_string(),
+            trace_id: prepared.trace_id,
+            decision_id: prepared.decision_id,
+            instructions_executed: 0,
+            receipt_id: None,
+            receipt_hash: None,
+            error_detail: Some(detail),
+        });
+    }
+
+    Ok(JsOrchestratorProofBundle {
+        schema_version: "cd3d2b4d.franken-engine.ifc-js-orchestrator-proof.v1".to_string(),
+        bead_id: EXAMPLE_BEAD_ID.to_string(),
+        component: EXAMPLE_COMPONENT.to_string(),
+        policy_id: allowed_policy_id,
+        verification_key_hex: verification_key.to_hex(),
+        outcomes,
+        receipts,
+    })
+}
+
+/// Write `js_orchestrator_proof.json` into `output_dir`.
+pub fn write_js_orchestrator_proof(
+    bundle: &JsOrchestratorProofBundle,
+    output_dir: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    fs::create_dir_all(output_dir)?;
+    fs::write(
+        output_dir.join("js_orchestrator_proof.json"),
+        serde_json::to_string_pretty(bundle)?,
+    )?;
+    Ok(())
+}
+
+/// Re-verify `js_orchestrator_proof.json` against `verification_key.json` from
+/// disk alone: proves a real JS undeclassified flow was denied, a tampered
+/// receipt was rejected, and an approved JS flow executed instructions under a
+/// trace- and decision-bound Ed25519-signed `Allow` receipt.
+pub fn verify_js_orchestrator_proof(dir: &Path) -> Result<JsOrchestratorVerdict, String> {
+    let read_json = |name: &str| -> Result<serde_json::Value, String> {
+        let text = fs::read_to_string(dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
+        serde_json::from_str(&text).map_err(|e| format!("{name}: {e}"))
+    };
+
+    let key_doc = read_json("verification_key.json")?;
+    let key_hex = key_doc["verification_key_hex"]
+        .as_str()
+        .ok_or("verification_key.json: missing verification_key_hex")?;
+    let key_bytes: [u8; 32] = hex::decode(key_hex)
+        .map_err(|e| format!("verification_key.json: {e}"))?
+        .try_into()
+        .map_err(|_| "verification_key.json: key must be 32 bytes".to_string())?;
+    let verification_key = VerificationKey::from_bytes(key_bytes)
+        .map_err(|e| format!("verification_key.json: {e}"))?;
+
+    let bundle: JsOrchestratorProofBundle =
+        serde_json::from_value(read_json("js_orchestrator_proof.json")?)
+            .map_err(|e| format!("js_orchestrator_proof.json: {e}"))?;
+    if bundle.verification_key_hex != key_hex {
+        return Err(
+            "js_orchestrator_proof.json: verification key disagrees with verification_key.json"
+                .into(),
+        );
+    }
+
+    for published in &bundle.receipts {
+        let id = &published.scenario_id;
+        let receipt = &published.receipt;
+        if published.preimage_hex != hex::encode(receipt.preimage_bytes()) {
+            return Err(format!("{id}: published JS receipt preimage mismatch"));
+        }
+        if published.signature_hex != hex::encode(receipt.signature.to_bytes()) {
+            return Err(format!("{id}: published JS receipt signature mismatch"));
+        }
+        if receipt.authorized_by != verification_key {
+            return Err(format!(
+                "{id}: JS receipt signer is not the run's published key"
+            ));
+        }
+        receipt
+            .verify(&verification_key)
+            .map_err(|e| format!("{id}: JS receipt signature does not verify: {e}"))?;
+    }
+
+    let mut allowed = 0usize;
+    let mut denied_undeclassified = 0usize;
+    let mut denied_tampered = 0usize;
+    for outcome in &bundle.outcomes {
+        if outcome.js_source.trim().is_empty() {
+            return Err(format!("{}: empty JS source", outcome.scenario_id));
+        }
+        if outcome.expected_outcome != outcome.observed_outcome {
+            return Err(format!(
+                "{}: expected {} but observed {}",
+                outcome.scenario_id, outcome.expected_outcome, outcome.observed_outcome
+            ));
+        }
+        match outcome.observed_outcome.as_str() {
+            "allowed_with_receipt" => {
+                if outcome.instructions_executed == 0 {
+                    return Err(format!(
+                        "{}: allowed JS flow executed 0 instructions",
+                        outcome.scenario_id
+                    ));
+                }
+                let published = bundle
+                    .receipts
+                    .iter()
+                    .find(|p| {
+                        p.scenario_id == outcome.scenario_id
+                            && p.receipt.decision == DeclassificationDecision::Allow
+                    })
+                    .ok_or_else(|| {
+                        format!(
+                            "{}: allowed JS flow has no verified Allow receipt",
+                            outcome.scenario_id
+                        )
+                    })?;
+                if outcome.receipt_hash.as_deref()
+                    != Some(published.receipt.content_hash().to_hex().as_str())
+                {
+                    return Err(format!(
+                        "{}: JS outcome receipt_hash mismatch",
+                        outcome.scenario_id
+                    ));
+                }
+                if published.receipt.replay_linkage != outcome.trace_id {
+                    return Err(format!(
+                        "{}: JS receipt replay_linkage does not match orchestrator trace_id",
+                        outcome.scenario_id
+                    ));
+                }
+                if published.receipt.decision_contract_id != outcome.decision_id {
+                    return Err(format!(
+                        "{}: JS receipt decision_contract_id does not match orchestrator decision_id",
+                        outcome.scenario_id
+                    ));
+                }
+                allowed += 1;
+            }
+            "denied_undeclassified" | "denied_tampered_receipt" => {
+                if outcome.instructions_executed != 0 {
+                    return Err(format!(
+                        "{}: denied JS flow executed {} instructions",
+                        outcome.scenario_id, outcome.instructions_executed
+                    ));
+                }
+                if outcome
+                    .error_detail
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    return Err(format!(
+                        "{}: denied JS flow missing error_detail",
+                        outcome.scenario_id
+                    ));
+                }
+                if bundle
+                    .receipts
+                    .iter()
+                    .any(|p| p.scenario_id == outcome.scenario_id)
+                {
+                    return Err(format!(
+                        "{}: denied JS flow must not carry a published Allow receipt",
+                        outcome.scenario_id
+                    ));
+                }
+                if outcome.observed_outcome == "denied_undeclassified" {
+                    denied_undeclassified += 1;
+                } else {
+                    denied_tampered += 1;
+                }
+            }
+            other => {
+                return Err(format!(
+                    "{}: unknown JS orchestrator outcome {other}",
+                    outcome.scenario_id
+                ));
+            }
+        }
+    }
+
+    if allowed == 0 || denied_undeclassified == 0 || denied_tampered == 0 {
+        return Err(format!(
+            "expected allowed, denied_undeclassified, and denied_tampered JS flows, got {allowed}/{denied_undeclassified}/{denied_tampered}"
+        ));
+    }
+
+    Ok(JsOrchestratorVerdict {
+        scenarios: bundle.outcomes.len(),
+        allowed_js_flows: allowed,
+        denied_undeclassified_js_flows: denied_undeclassified,
+        denied_tampered_js_flows: denied_tampered,
+        verification_key_hex: verification_key.to_hex(),
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {
@@ -1057,8 +1580,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let dir = args
             .get(2)
             .ok_or("usage: live_ifc_declassification_example verify <dir>")?;
-        let verdict = verify_ifc_proof_artifacts(Path::new(dir))?;
+        let dir_path = Path::new(dir);
+        let verdict = verify_ifc_proof_artifacts(dir_path)?;
+        let js_verdict = verify_js_orchestrator_proof(dir_path)?;
         println!("IFC_DEMO_VERDICT {}", serde_json::to_string(&verdict)?);
+        println!(
+            "IFC_JS_ORCHESTRATOR_VERDICT {}",
+            serde_json::to_string(&js_verdict)?
+        );
         return Ok(());
     }
 
@@ -1099,6 +1628,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!();
     }
 
+    println!("Executing real JavaScript IFC flows through ExecutionOrchestrator...");
+    let js_proof = execute_js_orchestrator_ifc_proof(&signing_key)?;
+    for outcome in &js_proof.outcomes {
+        println!(
+            "  JS scenario {}: observed={} instructions={} trace={}",
+            outcome.scenario_id,
+            outcome.observed_outcome,
+            outcome.instructions_executed,
+            outcome.trace_id
+        );
+    }
+    println!();
+
     // Generate proof artifacts
     let output_dir = std::env::var_os("IFC_DECLASSIFICATION_OUTPUT_DIR")
         .map(PathBuf::from)
@@ -1112,10 +1654,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &signing_key.verification_key(),
         &output_dir,
     )?;
+    write_js_orchestrator_proof(&js_proof, &output_dir)?;
 
     // Nothing below is claimed unless the written artifacts re-verify.
     let verdict = verify_ifc_proof_artifacts(&output_dir)?;
+    let js_verdict = verify_js_orchestrator_proof(&output_dir)?;
     println!("IFC_DEMO_VERDICT {}", serde_json::to_string(&verdict)?);
+    println!(
+        "IFC_JS_ORCHESTRATOR_VERDICT {}",
+        serde_json::to_string(&js_verdict)?
+    );
 
     println!("✅ Live IFC declassification example completed successfully");
     println!();

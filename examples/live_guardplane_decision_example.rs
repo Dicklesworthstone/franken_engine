@@ -14,6 +14,10 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use frankenengine_engine::bayesian_posterior::{Posterior, RiskState};
+use frankenengine_engine::evidence_ledger::RuntimeEvidenceAuthority;
+use frankenengine_engine::execution_orchestrator::{
+    ExecutionOrchestrator, ExtensionPackage, OrchestratorConfig,
+};
 use frankenengine_engine::expected_loss_selector::{
     ActionDecision, ContainmentAction, ExpectedLossSelector, LossEntry, LossMatrix,
 };
@@ -532,8 +536,282 @@ pub fn execute_guardplane_decision_with_proof(
     Ok(report)
 }
 
+/// Live JavaScript-through-`ExecutionOrchestrator` guardplane outcome
+/// (bd-9vouw.9 / FE-CLAIM-002): proves real in-flight guardplane hooks observe,
+/// decide, emit signed evidence entries, and contain suspicious JS while
+/// allowing benign JS to complete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveOrchestratorGuardplaneOutcome {
+    pub scenario_id: String,
+    pub extension_id: String,
+    pub js_source: String,
+    pub trace_id: String,
+    pub decision_id: String,
+    pub containment_action: String,
+    pub execution_value: String,
+    pub instructions_executed: u64,
+    pub evidence_entry_count: usize,
+    pub guardplane_decision_count: usize,
+    pub guardplane_hook_enabled: bool,
+    pub hook_requested_action: Option<String>,
+    pub posterior_p_benign_millionths: i64,
+    pub posterior_p_malicious_millionths: i64,
+}
+
+/// Disk-published proof bundle for live `ExecutionOrchestrator` guardplane runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveOrchestratorGuardplaneProof {
+    pub schema_version: String,
+    pub bead_id: String,
+    pub component: String,
+    pub generated_at_utc: String,
+    pub suspicious_js: LiveOrchestratorGuardplaneOutcome,
+    pub benign_js: LiveOrchestratorGuardplaneOutcome,
+    pub proof_digest: String,
+}
+
+/// Disk-only verification verdict for `live_orchestrator_guardplane_proof.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LiveOrchestratorGuardplaneVerdict {
+    pub suspicious_action: String,
+    pub suspicious_guardplane_decisions: usize,
+    pub benign_action: String,
+    pub benign_execution_value: String,
+    pub benign_instructions_executed: u64,
+}
+
+fn live_orchestrator_package(id: &str, source: &str, meta: &[(&str, &str)]) -> ExtensionPackage {
+    let mut metadata = BTreeMap::new();
+    for (k, v) in meta {
+        metadata.insert((*k).to_string(), (*v).to_string());
+    }
+    ExtensionPackage {
+        extension_id: id.to_string(),
+        source: source.to_string(),
+        source_file: None,
+        module_root: None,
+        capabilities: vec![],
+        version: "1.0.0".to_string(),
+        metadata,
+    }
+}
+
+/// Execute both a suspicious and a benign JavaScript extension package through
+/// `ExecutionOrchestrator` with live in-flight guardplane hooks enabled, write
+/// `live_orchestrator_guardplane_proof.json`, and return the proof bundle.
+pub fn execute_live_orchestrator_guardplane_proof(
+    output_dir: &Path,
+) -> Result<LiveOrchestratorGuardplaneProof, Box<dyn std::error::Error>> {
+    fs::create_dir_all(output_dir)?;
+
+    let suspicious_pkg = live_orchestrator_package(
+        "ext-guardplane-live-suspicious",
+        "const obj = { constructor: 1 }; obj.constructor;",
+        &[
+            ("guardplane.enable_instruction_hooks", "true"),
+            ("capability_witness.trust_level", "suspicious"),
+            ("capability_witness.confidence_millionths", "200000"),
+            ("capability_witness.denied_capabilities", "object.property"),
+        ],
+    );
+    let suspicious_cfg = OrchestratorConfig::default();
+    let suspicious_authority = RuntimeEvidenceAuthority::generate_runtime_owned(
+        "live-guardplane-decision-suspicious",
+        suspicious_cfg.epoch,
+        1,
+        None,
+    )?;
+    let mut suspicious_orch = ExecutionOrchestrator::try_new_with_runtime_authority(
+        suspicious_cfg,
+        suspicious_authority,
+    )?;
+    let suspicious_res = suspicious_orch.execute(&suspicious_pkg)?;
+    if suspicious_res.containment_action == ContainmentAction::Allow {
+        return Err("suspicious JS package was unexpectedly allowed by live guardplane".into());
+    }
+    let suspicious_hook_enabled = suspicious_res
+        .evidence_entries
+        .first()
+        .and_then(|e| e.metadata.get("guardplane_hook_enabled"))
+        .map(String::as_str)
+        == Some("true");
+    let suspicious_hook_action = suspicious_res
+        .evidence_entries
+        .first()
+        .and_then(|e| e.metadata.get("hook_requested_action"))
+        .cloned();
+    let suspicious_guardplane_decisions = suspicious_res
+        .evidence_entries
+        .iter()
+        .filter(|e| e.metadata.contains_key("guardplane_decision_index"))
+        .count();
+
+    let suspicious_js = LiveOrchestratorGuardplaneOutcome {
+        scenario_id: "live-js-guardplane-suspicious".to_string(),
+        extension_id: suspicious_pkg.extension_id,
+        js_source: suspicious_pkg.source,
+        trace_id: suspicious_res.trace_id,
+        decision_id: suspicious_res.decision_id,
+        containment_action: suspicious_res.containment_action.to_string(),
+        execution_value: suspicious_res.execution_value,
+        instructions_executed: suspicious_res.instructions_executed,
+        evidence_entry_count: suspicious_res.evidence_entries.len(),
+        guardplane_decision_count: suspicious_guardplane_decisions,
+        guardplane_hook_enabled: suspicious_hook_enabled,
+        hook_requested_action: suspicious_hook_action,
+        posterior_p_benign_millionths: suspicious_res.posterior.p_benign,
+        posterior_p_malicious_millionths: suspicious_res.posterior.p_malicious,
+    };
+
+    let benign_pkg = live_orchestrator_package(
+        "ext-guardplane-live-benign",
+        "const x = 40 + 2; x;",
+        &[("guardplane.enable_instruction_hooks", "true")],
+    );
+    let benign_cfg = OrchestratorConfig::default();
+    let benign_authority = RuntimeEvidenceAuthority::generate_runtime_owned(
+        "live-guardplane-decision-benign",
+        benign_cfg.epoch,
+        1,
+        None,
+    )?;
+    let mut benign_orch =
+        ExecutionOrchestrator::try_new_with_runtime_authority(benign_cfg, benign_authority)?;
+    let benign_res = benign_orch.execute(&benign_pkg)?;
+    if benign_res.containment_action != ContainmentAction::Allow
+        || benign_res.execution_value != "42"
+    {
+        return Err(format!(
+            "benign JS package was not allowed with expected result: action={} value={}",
+            benign_res.containment_action, benign_res.execution_value
+        )
+        .into());
+    }
+    let benign_hook_enabled = benign_res
+        .evidence_entries
+        .first()
+        .and_then(|e| e.metadata.get("guardplane_hook_enabled"))
+        .map(String::as_str)
+        == Some("true");
+    let benign_guardplane_decisions = benign_res
+        .evidence_entries
+        .iter()
+        .filter(|e| e.metadata.contains_key("guardplane_decision_index"))
+        .count();
+
+    let benign_js = LiveOrchestratorGuardplaneOutcome {
+        scenario_id: "live-js-guardplane-benign".to_string(),
+        extension_id: benign_pkg.extension_id,
+        js_source: benign_pkg.source,
+        trace_id: benign_res.trace_id,
+        decision_id: benign_res.decision_id,
+        containment_action: benign_res.containment_action.to_string(),
+        execution_value: benign_res.execution_value,
+        instructions_executed: benign_res.instructions_executed,
+        evidence_entry_count: benign_res.evidence_entries.len(),
+        guardplane_decision_count: benign_guardplane_decisions,
+        guardplane_hook_enabled: benign_hook_enabled,
+        hook_requested_action: benign_res
+            .evidence_entries
+            .first()
+            .and_then(|e| e.metadata.get("hook_requested_action"))
+            .cloned(),
+        posterior_p_benign_millionths: benign_res.posterior.p_benign,
+        posterior_p_malicious_millionths: benign_res.posterior.p_malicious,
+    };
+
+    let digest_input = serde_json::to_string(&(&suspicious_js, &benign_js))?;
+    let proof_digest = ContentHash::compute(digest_input.as_bytes()).to_hex();
+
+    let proof = LiveOrchestratorGuardplaneProof {
+        schema_version: "cd3d2b4d.franken-engine.guardplane-live-orchestrator-proof.v1".to_string(),
+        bead_id: EXAMPLE_BEAD_ID.to_string(),
+        component: EXAMPLE_COMPONENT.to_string(),
+        generated_at_utc: Utc::now().to_rfc3339(),
+        suspicious_js,
+        benign_js,
+        proof_digest,
+    };
+
+    fs::write(
+        output_dir.join("live_orchestrator_guardplane_proof.json"),
+        serde_json::to_string_pretty(&proof)?,
+    )?;
+
+    Ok(proof)
+}
+
+/// Re-verify `live_orchestrator_guardplane_proof.json` from disk alone.
+pub fn verify_live_orchestrator_guardplane_proof(
+    output_dir: &Path,
+) -> Result<LiveOrchestratorGuardplaneVerdict, String> {
+    let path = output_dir.join("live_orchestrator_guardplane_proof.json");
+    let raw = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let proof: LiveOrchestratorGuardplaneProof =
+        serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?;
+
+    let expected_digest_input = serde_json::to_string(&(&proof.suspicious_js, &proof.benign_js))
+        .map_err(|e| format!("encode digest input: {e}"))?;
+    let expected_digest = ContentHash::compute(expected_digest_input.as_bytes()).to_hex();
+    if proof.proof_digest != expected_digest {
+        return Err("live_orchestrator_guardplane_proof.json: proof_digest mismatch".into());
+    }
+
+    let s = &proof.suspicious_js;
+    if s.js_source.trim().is_empty() || s.trace_id.is_empty() || s.decision_id.is_empty() {
+        return Err("suspicious JS outcome missing source/trace/decision provenance".into());
+    }
+    if s.containment_action == "allow" {
+        return Err("suspicious JS outcome must not have containment_action == allow".into());
+    }
+    if !s.guardplane_hook_enabled
+        || s.guardplane_decision_count == 0
+        || s.evidence_entry_count == 0
+        || s.hook_requested_action.is_none()
+    {
+        return Err("suspicious JS outcome missing live in-flight guardplane hook evidence".into());
+    }
+
+    let b = &proof.benign_js;
+    if b.js_source.trim().is_empty() || b.trace_id.is_empty() || b.decision_id.is_empty() {
+        return Err("benign JS outcome missing source/trace/decision provenance".into());
+    }
+    if b.containment_action != "allow" || b.execution_value != "42" || b.instructions_executed == 0
+    {
+        return Err(
+            "benign JS outcome must be allowed, evaluate to 42, and execute >0 instructions".into(),
+        );
+    }
+    if b.evidence_entry_count == 0 {
+        return Err("benign JS outcome missing evidence entries".into());
+    }
+
+    Ok(LiveOrchestratorGuardplaneVerdict {
+        suspicious_action: s.containment_action.clone(),
+        suspicious_guardplane_decisions: s.guardplane_decision_count,
+        benign_action: b.containment_action.clone(),
+        benign_execution_value: b.execution_value.clone(),
+        benign_instructions_executed: b.instructions_executed,
+    })
+}
+
 #[allow(dead_code)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // `verify <dir>`: re-check `live_orchestrator_guardplane_proof.json` from
+    // disk alone (third-party re-verification and tamper drills).
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("verify") {
+        let dir = args
+            .get(2)
+            .ok_or("usage: live_guardplane_decision_example verify <dir>")?;
+        let live_verdict = verify_live_orchestrator_guardplane_proof(Path::new(dir))?;
+        println!(
+            "GUARDPLANE_LIVE_ORCHESTRATOR_VERDICT {}",
+            serde_json::to_string(&live_verdict)?
+        );
+        return Ok(());
+    }
+
     println!("🚀 FrankenEngine Live Guardplane Decision Example");
     println!("   Demonstrating posterior computation + expected-loss decision making");
 
@@ -550,6 +828,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let benign_input = SyntheticDecisionInput::benign_extension_scenario();
     let output_dir_2 = Path::new("tmp/guardplane_example_benign");
     execute_guardplane_decision_with_proof(&benign_input, output_dir_2)?;
+
+    // Example 3: Live ExecutionOrchestrator in-flight guardplane JS execution
+    println!("\n📊 Example 3: Live ExecutionOrchestrator Guardplane JS Execution");
+    let output_dir_3 = std::env::var_os("GUARDPLANE_DECISION_OUTPUT_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("tmp/guardplane_example_live_orchestrator"));
+    execute_live_orchestrator_guardplane_proof(&output_dir_3)?;
+    let live_verdict = verify_live_orchestrator_guardplane_proof(&output_dir_3)?;
+    println!(
+        "GUARDPLANE_LIVE_ORCHESTRATOR_VERDICT {}",
+        serde_json::to_string(&live_verdict)?
+    );
 
     println!("\n✨ Live guardplane decision examples completed successfully!");
     println!("   Check the generated proof artifact bundles for detailed analysis.");

@@ -883,3 +883,112 @@ fn examples_do_not_fabricate_evidence_and_label_placeholder_fixtures() {
     }
     assert!(violations.is_empty(), "{violations:#?}");
 }
+
+/// bd-9vouw.9 / FE-CLAIM-015: real JavaScript executes through
+/// `ExecutionOrchestrator`, proving undeclassified flow denial, tampered
+/// receipt rejection, and signed receipt-backed declassification execution,
+/// plus disk-only re-verification that fails closed under tampering.
+#[test]
+fn test_live_js_orchestrator_ifc_proof_and_tamper_rejection() {
+    let output_dir = temp_output_dir("js_orchestrator_ifc_proof");
+    cleanup_temp_dir(&output_dir);
+
+    let signing_key = create_signing_key();
+    let policy = create_flow_policy(&signing_key);
+    let scenarios = [
+        IfcFlowScenario::allowed_declassification_scenario(&policy, &signing_key),
+        IfcFlowScenario::denied_flow_scenario(&policy, &signing_key),
+    ];
+    let results: Vec<_> = scenarios
+        .iter()
+        .map(|s| execute_ifc_flow_scenario(s, &policy, &signing_key).expect("pipeline scenario"))
+        .collect();
+
+    let js_proof = execute_js_orchestrator_ifc_proof(&signing_key)
+        .expect("real JS orchestrator IFC proof should succeed");
+    assert_eq!(js_proof.outcomes.len(), 3);
+    assert!(
+        js_proof.outcomes.iter().any(|o| {
+            o.scenario_id == "js-denied-undeclassified-flow"
+                && o.observed_outcome == "denied_undeclassified"
+                && o.instructions_executed == 0
+                && o.error_detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains("unresolved IFC runtime obligations"))
+        }),
+        "undeclassified JS flow must fail closed in ExecutionOrchestrator"
+    );
+    assert!(
+        js_proof.outcomes.iter().any(|o| {
+            o.scenario_id == "js-allowed-receipt-backed-flow"
+                && o.observed_outcome == "allowed_with_receipt"
+                && o.instructions_executed > 0
+                && o.receipt_hash.is_some()
+        }),
+        "receipt-backed JS flow must execute instructions through ExecutionOrchestrator"
+    );
+    assert!(
+        js_proof.outcomes.iter().any(|o| {
+            o.scenario_id == "js-denied-tampered-receipt"
+                && o.observed_outcome == "denied_tampered_receipt"
+                && o.instructions_executed == 0
+        }),
+        "tampered JS declassification receipt must fail closed in ExecutionOrchestrator"
+    );
+
+    generate_ifc_proof_artifacts(
+        &results,
+        &policy,
+        &signing_key.verification_key(),
+        &output_dir,
+    )
+    .expect("pipeline artifacts");
+    write_js_orchestrator_proof(&js_proof, &output_dir).expect("write JS orchestrator proof");
+
+    let js_verdict = verify_js_orchestrator_proof(&output_dir)
+        .expect("disk-only JS orchestrator proof should verify");
+    assert_eq!(js_verdict.scenarios, 3);
+    assert_eq!(js_verdict.allowed_js_flows, 1);
+    assert_eq!(js_verdict.denied_undeclassified_js_flows, 1);
+    assert_eq!(js_verdict.denied_tampered_js_flows, 1);
+
+    // Tamper 1: zero instructions on the allowed JS flow must fail closed.
+    let proof_path = output_dir.join("js_orchestrator_proof.json");
+    let original_bytes = fs::read_to_string(&proof_path).expect("read proof");
+    let mut tampered: serde_json::Value = serde_json::from_str(&original_bytes).unwrap();
+    tampered["outcomes"][1]["instructions_executed"] = serde_json::json!(0);
+    fs::write(
+        &proof_path,
+        serde_json::to_string_pretty(&tampered).unwrap(),
+    )
+    .unwrap();
+    let err = verify_js_orchestrator_proof(&output_dir)
+        .expect_err("0-instruction allowed JS flow must be rejected");
+    assert!(err.contains("executed 0 instructions"), "{err}");
+
+    // Tamper 2: mismatched trace_id linkage must fail closed.
+    let mut tampered: serde_json::Value = serde_json::from_str(&original_bytes).unwrap();
+    tampered["outcomes"][1]["trace_id"] = serde_json::json!("forged-trace-id");
+    fs::write(
+        &proof_path,
+        serde_json::to_string_pretty(&tampered).unwrap(),
+    )
+    .unwrap();
+    let err = verify_js_orchestrator_proof(&output_dir)
+        .expect_err("mismatched replay_linkage/trace_id must be rejected");
+    assert!(err.contains("replay_linkage"), "{err}");
+
+    // Tamper 3: denied JS flow claiming nonzero instructions must fail closed.
+    let mut tampered: serde_json::Value = serde_json::from_str(&original_bytes).unwrap();
+    tampered["outcomes"][0]["instructions_executed"] = serde_json::json!(7);
+    fs::write(
+        &proof_path,
+        serde_json::to_string_pretty(&tampered).unwrap(),
+    )
+    .unwrap();
+    let err = verify_js_orchestrator_proof(&output_dir)
+        .expect_err("denied JS flow with nonzero instructions must be rejected");
+    assert!(err.contains("executed 7 instructions"), "{err}");
+
+    cleanup_temp_dir(&output_dir);
+}

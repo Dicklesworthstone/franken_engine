@@ -57,6 +57,7 @@ run_cargo_step() {
             "CARGO_INCREMENTAL=${cargo_incremental}" \
             "CARGO_PROFILE_DEV_DEBUG=${cargo_profile_dev_debug}" \
             "CARGO_PROFILE_TEST_DEBUG=${cargo_profile_test_debug}" \
+            ${IFC_DECLASSIFICATION_OUTPUT_DIR:+"IFC_DECLASSIFICATION_OUTPUT_DIR=${IFC_DECLASSIFICATION_OUTPUT_DIR}"} \
             cargo "$@" > "$log_path" 2>&1
         status=$?
     else
@@ -68,6 +69,7 @@ run_cargo_step() {
             "CARGO_INCREMENTAL=${cargo_incremental}" \
             "CARGO_PROFILE_DEV_DEBUG=${cargo_profile_dev_debug}" \
             "CARGO_PROFILE_TEST_DEBUG=${cargo_profile_test_debug}" \
+            ${IFC_DECLASSIFICATION_OUTPUT_DIR:+"IFC_DECLASSIFICATION_OUTPUT_DIR=${IFC_DECLASSIFICATION_OUTPUT_DIR}"} \
             cargo "$@" > "$log_path" 2>&1 # rch-cargo-allow: local CI / explicit opt-in fallback
         status=$?
     fi
@@ -110,12 +112,13 @@ echo "✅ Updated verification script found: $verify_script_path"
 echo ""
 echo "🔍 Analyzing conversion from static to live implementation..."
 
-# Check that the live example uses actual FrankenEngine modules
+# Check that the live example uses actual FrankenEngine modules + ExecutionOrchestrator
 if grep -q "declassification_pipeline::" "$live_example_path" && \
-   grep -q "ifc_artifacts::" "$live_example_path"; then
-    echo "✅ Live example imports actual FrankenEngine IFC modules"
+   grep -q "ifc_artifacts::" "$live_example_path" && \
+   grep -q "ExecutionOrchestrator" "$live_example_path"; then
+    echo "✅ Live example imports actual FrankenEngine IFC modules and ExecutionOrchestrator"
 else
-    echo "❌ Live example should import frankenengine_engine::declassification_pipeline and ifc_artifacts"
+    echo "❌ Live example should import declassification_pipeline, ifc_artifacts, and ExecutionOrchestrator"
     exit 1
 fi
 
@@ -177,12 +180,33 @@ echo "     ✅ Tests actual source-to-sink flows: $live_scenarios realistic scen
 echo ""
 echo "🔧 Performing compilation check..."
 
-# Try to compile the live example
+# Try to compile and run the live example + integration tests
 compile_output="$output_dir/compile_check.log"
 if run_cargo_step "$compile_output" check -p frankenengine-engine --example live_ifc_declassification_example --no-default-features; then
     echo "✅ Live example compiles successfully"
 
-    # If compilation succeeds, try to run integration tests
+    echo "🧪 Running live IFC + JS ExecutionOrchestrator example..."
+    live_run_dir="$output_dir/live_run"
+    mkdir -p "$live_run_dir"
+    run_output="$output_dir/example_run.log"
+    if IFC_DECLASSIFICATION_OUTPUT_DIR="$live_run_dir" \
+       run_cargo_step "$run_output" run -p frankenengine-engine --example live_ifc_declassification_example --no-default-features; then
+        demo_verdict="$(sed -n 's/^IFC_DEMO_VERDICT //p' "$run_output" | tail -n 1)"
+        js_verdict="$(sed -n 's/^IFC_JS_ORCHESTRATOR_VERDICT //p' "$run_output" | tail -n 1)"
+        if [[ -n "$demo_verdict" && -n "$js_verdict" ]] && \
+           jq -e '.approved_with_verified_receipt >= 1 and .denied_without_flow >= 1' <<<"$demo_verdict" >/dev/null 2>&1 && \
+           jq -e '.scenarios >= 3 and .allowed_js_flows >= 1 and .denied_undeclassified_js_flows >= 1 and .denied_tampered_js_flows >= 1 and (.verification_key_hex | test("^[0-9a-f]{64}$"))' <<<"$js_verdict" >/dev/null 2>&1; then
+            echo "✅ Live example executed and verified pipeline + JS ExecutionOrchestrator proofs"
+        else
+            echo "❌ Live example output missing or invalid IFC_DEMO_VERDICT / IFC_JS_ORCHESTRATOR_VERDICT (see $run_output)"
+            exit 1
+        fi
+    else
+        echo "❌ Live example execution failed (see $run_output)"
+        exit 1
+    fi
+
+    # Run integration tests (including JS orchestrator + disk-only tamper drills)
     echo "🧪 Running integration test check..."
     test_output="$output_dir/test_check.log"
     if run_cargo_step "$test_output" test -p frankenengine-engine --test live_ifc_declassification_runtime_integration --no-default-features; then

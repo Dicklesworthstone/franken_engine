@@ -297,3 +297,82 @@ fn test_proof_artifact_schema_compliance() {
 
     cleanup_temp_dir(&output_dir);
 }
+
+/// bd-9vouw.9 / FE-CLAIM-002: real JavaScript runs through `ExecutionOrchestrator`
+/// with live in-flight guardplane hooks enabled, proving suspicious JS is
+/// contained with recorded guardplane decisions while benign JS evaluates to 42,
+/// and disk-only verification fails closed under tampering.
+#[test]
+fn test_live_orchestrator_guardplane_proof_and_tamper_rejection() {
+    let output_dir = temp_output_dir("live_orchestrator_guardplane");
+    cleanup_temp_dir(&output_dir);
+
+    let proof = execute_live_orchestrator_guardplane_proof(&output_dir)
+        .expect("live orchestrator guardplane proof should succeed");
+    assert_ne!(proof.suspicious_js.containment_action, "allow");
+    assert_eq!(proof.suspicious_js.execution_value, "undefined");
+    assert!(proof.suspicious_js.guardplane_hook_enabled);
+    assert!(proof.suspicious_js.guardplane_decision_count > 0);
+    assert!(proof.suspicious_js.evidence_entry_count > 0);
+    assert!(proof.suspicious_js.hook_requested_action.is_some());
+
+    assert_eq!(proof.benign_js.containment_action, "allow");
+    assert_eq!(proof.benign_js.execution_value, "42");
+    assert!(proof.benign_js.instructions_executed > 0);
+    assert!(proof.benign_js.evidence_entry_count > 0);
+
+    let verdict = verify_live_orchestrator_guardplane_proof(&output_dir)
+        .expect("disk-only live guardplane proof should verify");
+    assert_ne!(verdict.suspicious_action, "allow");
+    assert!(verdict.suspicious_guardplane_decisions > 0);
+    assert_eq!(verdict.benign_action, "allow");
+    assert_eq!(verdict.benign_execution_value, "42");
+    assert!(verdict.benign_instructions_executed > 0);
+
+    let proof_path = output_dir.join("live_orchestrator_guardplane_proof.json");
+    let original = std::fs::read_to_string(&proof_path).expect("read proof");
+
+    // Tamper 1: alter suspicious containment action without recomputing digest -> digest mismatch.
+    let mut tampered: serde_json::Value = serde_json::from_str(&original).unwrap();
+    tampered["suspicious_js"]["containment_action"] = serde_json::json!("allow");
+    std::fs::write(
+        &proof_path,
+        serde_json::to_string_pretty(&tampered).unwrap(),
+    )
+    .unwrap();
+    let err = verify_live_orchestrator_guardplane_proof(&output_dir)
+        .expect_err("digest mismatch must fail closed");
+    assert!(err.contains("proof_digest mismatch"), "{err}");
+
+    // Tamper 2: re-seal digest after forging suspicious action to allow -> invariant rejection.
+    let mut forged = proof.clone();
+    forged.suspicious_js.containment_action = "allow".to_string();
+    let forged_digest_input =
+        serde_json::to_string(&(&forged.suspicious_js, &forged.benign_js)).unwrap();
+    forged.proof_digest =
+        frankenengine_engine::hash_tiers::ContentHash::compute(forged_digest_input.as_bytes())
+            .to_hex();
+    std::fs::write(&proof_path, serde_json::to_string_pretty(&forged).unwrap()).unwrap();
+    let err = verify_live_orchestrator_guardplane_proof(&output_dir)
+        .expect_err("forged allow on suspicious JS must fail closed");
+    assert!(err.contains("containment_action == allow"), "{err}");
+
+    // Tamper 3: re-seal digest after forging 0 instructions on benign JS -> invariant rejection.
+    let mut forged_benign = proof;
+    forged_benign.benign_js.instructions_executed = 0;
+    let forged_benign_input =
+        serde_json::to_string(&(&forged_benign.suspicious_js, &forged_benign.benign_js)).unwrap();
+    forged_benign.proof_digest =
+        frankenengine_engine::hash_tiers::ContentHash::compute(forged_benign_input.as_bytes())
+            .to_hex();
+    std::fs::write(
+        &proof_path,
+        serde_json::to_string_pretty(&forged_benign).unwrap(),
+    )
+    .unwrap();
+    let err = verify_live_orchestrator_guardplane_proof(&output_dir)
+        .expect_err("0-instruction benign JS must fail closed");
+    assert!(err.contains("execute >0 instructions"), "{err}");
+
+    cleanup_temp_dir(&output_dir);
+}

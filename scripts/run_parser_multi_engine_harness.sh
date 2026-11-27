@@ -130,7 +130,8 @@ step_log_index=0
 run_step() {
   local command_text="$1"
   shift
-  local step_log_path="${run_dir}/step_$(printf '%03d' "$step_log_index").log"
+  local step_log_path
+  step_log_path="${run_dir}/step_$(printf '%03d' "$step_log_index").log"
   step_log_index=$((step_log_index + 1))
   commands_run+=("$command_text")
   echo "==> $command_text"

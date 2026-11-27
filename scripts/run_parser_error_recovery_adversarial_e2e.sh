@@ -4,12 +4,15 @@ set -euo pipefail
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
+# shellcheck source=scripts/e2e/parser_deterministic_env.sh
 source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
 scenario="${PARSER_ERROR_RECOVERY_ADVERSARIAL_SCENARIO:-full}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+default_toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || true)"
+toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
+rch_bin="${RCH_BIN:-rch}"
 target_dir="${CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_parser_error_recovery_adversarial_e2e}"
 artifact_root="${PARSER_ERROR_RECOVERY_ADVERSARIAL_ARTIFACT_ROOT:-artifacts/parser_error_recovery_adversarial_e2e}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
@@ -36,20 +39,44 @@ policy_id="policy-parser-error-recovery-adversarial-e2e-v1"
 component="parser_error_recovery_adversarial_e2e_gate"
 replay_command="PARSER_ERROR_RECOVERY_ADVERSARIAL_SCENARIO=${scenario} ${0} ${mode}"
 
-mkdir -p "$run_dir"
-
-if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for parser error recovery adversarial e2e heavy commands" >&2
-  exit 2
+use_local_ci_runner=false
+if ! command -v "$rch_bin" >/dev/null 2>&1; then
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_local_ci_runner=true
+  else
+    echo "rch is required for parser error recovery adversarial e2e heavy commands" >&2
+    exit 2
+  fi
 fi
 
+mkdir -p "$run_dir"
+
 run_rch() {
-  timeout "${rch_timeout_seconds}" \
-    rch exec -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
-    "$@"
+  local -a timeout_prefix=()
+  if command -v timeout >/dev/null 2>&1; then
+    timeout_prefix=(timeout "${rch_timeout_seconds}")
+  fi
+  if [[ "$use_local_ci_runner" == true ]]; then
+    "${timeout_prefix[@]}" \
+      env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  else
+    "${timeout_prefix[@]}" \
+      "$rch_bin" exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  fi
 }
 
 rch_reject_local_fallback() {
@@ -83,7 +110,7 @@ run_step() {
     fi
   fi
 
-  if ! rch_reject_local_fallback "$log_path"; then
+  if [[ "$use_local_ci_runner" != true ]] && ! rch_reject_local_fallback "$log_path"; then
     rm -f "$log_path"
     failed_command="${command_text} (rch-local-fallback-detected)"
     return 1
@@ -96,62 +123,62 @@ run_test_scenario() {
   case "${scenario}" in
     adversarial)
       run_step \
-        "cargo test -p frankenengine-engine --test parser_error_recovery_integration -- --exact parser_error_recovery_adversarial_e2e_cases_are_deterministic_and_success_rate_bounded" \
-        cargo test -p frankenengine-engine --test parser_error_recovery_integration -- --exact parser_error_recovery_adversarial_e2e_cases_are_deterministic_and_success_rate_bounded
+        "cargo test -p frankenengine-engine --features governance-surfaces --test parser_error_recovery_integration -- --exact parser_error_recovery_adversarial_e2e_cases_are_deterministic_and_success_rate_bounded" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test parser_error_recovery_integration -- --exact parser_error_recovery_adversarial_e2e_cases_are_deterministic_and_success_rate_bounded # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     resync)
       run_step \
-        "cargo test -p frankenengine-engine --test parser_error_recovery_integration -- --exact parser_error_recovery_resync_guards_prevent_silent_semantic_corruption" \
-        cargo test -p frankenengine-engine --test parser_error_recovery_integration -- --exact parser_error_recovery_resync_guards_prevent_silent_semantic_corruption
+        "cargo test -p frankenengine-engine --features governance-surfaces --test parser_error_recovery_integration -- --exact parser_error_recovery_resync_guards_prevent_silent_semantic_corruption" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test parser_error_recovery_integration -- --exact parser_error_recovery_resync_guards_prevent_silent_semantic_corruption # rch-cargo-allow: executed via run_step -> run_rch
       run_step \
-        "cargo test -p frankenengine-engine --test parser_error_recovery_integration -- --exact parser_error_recovery_primitives_respect_resync_edit_bounds" \
-        cargo test -p frankenengine-engine --test parser_error_recovery_integration -- --exact parser_error_recovery_primitives_respect_resync_edit_bounds
+        "cargo test -p frankenengine-engine --features governance-surfaces --test parser_error_recovery_integration -- --exact parser_error_recovery_primitives_respect_resync_edit_bounds" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test parser_error_recovery_integration -- --exact parser_error_recovery_primitives_respect_resync_edit_bounds # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     replay)
       run_step \
-        "cargo test -p frankenengine-engine --test parser_error_recovery_integration -- --exact parser_error_recovery_adversarial_logs_are_structured_and_replayable" \
-        cargo test -p frankenengine-engine --test parser_error_recovery_integration -- --exact parser_error_recovery_adversarial_logs_are_structured_and_replayable
+        "cargo test -p frankenengine-engine --features governance-surfaces --test parser_error_recovery_integration -- --exact parser_error_recovery_adversarial_logs_are_structured_and_replayable" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test parser_error_recovery_integration -- --exact parser_error_recovery_adversarial_logs_are_structured_and_replayable # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     full)
       run_step \
-        "cargo test -p frankenengine-engine --test parser_error_recovery_integration -- --exact parser_error_recovery_adversarial_e2e_cases_are_deterministic_and_success_rate_bounded" \
-        cargo test -p frankenengine-engine --test parser_error_recovery_integration -- --exact parser_error_recovery_adversarial_e2e_cases_are_deterministic_and_success_rate_bounded
+        "cargo test -p frankenengine-engine --features governance-surfaces --test parser_error_recovery_integration -- --exact parser_error_recovery_adversarial_e2e_cases_are_deterministic_and_success_rate_bounded" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test parser_error_recovery_integration -- --exact parser_error_recovery_adversarial_e2e_cases_are_deterministic_and_success_rate_bounded # rch-cargo-allow: executed via run_step -> run_rch
       run_step \
-        "cargo test -p frankenengine-engine --test parser_error_recovery_integration -- --exact parser_error_recovery_resync_guards_prevent_silent_semantic_corruption" \
-        cargo test -p frankenengine-engine --test parser_error_recovery_integration -- --exact parser_error_recovery_resync_guards_prevent_silent_semantic_corruption
+        "cargo test -p frankenengine-engine --features governance-surfaces --test parser_error_recovery_integration -- --exact parser_error_recovery_resync_guards_prevent_silent_semantic_corruption" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test parser_error_recovery_integration -- --exact parser_error_recovery_resync_guards_prevent_silent_semantic_corruption # rch-cargo-allow: executed via run_step -> run_rch
       run_step \
-        "cargo test -p frankenengine-engine --test parser_error_recovery_integration -- --exact parser_error_recovery_adversarial_logs_are_structured_and_replayable" \
-        cargo test -p frankenengine-engine --test parser_error_recovery_integration -- --exact parser_error_recovery_adversarial_logs_are_structured_and_replayable
+        "cargo test -p frankenengine-engine --features governance-surfaces --test parser_error_recovery_integration -- --exact parser_error_recovery_adversarial_logs_are_structured_and_replayable" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test parser_error_recovery_integration -- --exact parser_error_recovery_adversarial_logs_are_structured_and_replayable # rch-cargo-allow: executed via run_step -> run_rch
       run_step \
-        "cargo test -p frankenengine-engine --test parser_error_recovery_integration -- --exact parser_error_recovery_primitives_respect_resync_edit_bounds" \
-        cargo test -p frankenengine-engine --test parser_error_recovery_integration -- --exact parser_error_recovery_primitives_respect_resync_edit_bounds
+        "cargo test -p frankenengine-engine --features governance-surfaces --test parser_error_recovery_integration -- --exact parser_error_recovery_primitives_respect_resync_edit_bounds" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test parser_error_recovery_integration -- --exact parser_error_recovery_primitives_respect_resync_edit_bounds # rch-cargo-allow: executed via run_step -> run_rch
       ;;
   esac
 
   run_step \
-    "cargo test -p frankenengine-engine --test parser_error_recovery_integration -- --exact parser_error_recovery_adversarial_e2e_contract_doc_and_fixture_are_well_formed" \
-    cargo test -p frankenengine-engine --test parser_error_recovery_integration -- --exact parser_error_recovery_adversarial_e2e_contract_doc_and_fixture_are_well_formed
+    "cargo test -p frankenengine-engine --features governance-surfaces --test parser_error_recovery_integration -- --exact parser_error_recovery_adversarial_e2e_contract_doc_and_fixture_are_well_formed" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test parser_error_recovery_integration -- --exact parser_error_recovery_adversarial_e2e_contract_doc_and_fixture_are_well_formed # rch-cargo-allow: executed via run_step -> run_rch
 }
 
 run_mode() {
   case "${mode}" in
     check)
-      run_step "cargo check -p frankenengine-engine --test parser_error_recovery_integration" \
-        cargo check -p frankenengine-engine --test parser_error_recovery_integration
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test parser_error_recovery_integration" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test parser_error_recovery_integration # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     test)
       run_test_scenario
       ;;
     clippy)
-      run_step "cargo clippy -p frankenengine-engine --test parser_error_recovery_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test parser_error_recovery_integration -- -D warnings
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test parser_error_recovery_integration -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test parser_error_recovery_integration -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     ci)
-      run_step "cargo check -p frankenengine-engine --test parser_error_recovery_integration" \
-        cargo check -p frankenengine-engine --test parser_error_recovery_integration
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test parser_error_recovery_integration" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test parser_error_recovery_integration # rch-cargo-allow: executed via run_step -> run_rch
       run_test_scenario
-      run_step "cargo clippy -p frankenengine-engine --test parser_error_recovery_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test parser_error_recovery_integration -- -D warnings
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test parser_error_recovery_integration -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test parser_error_recovery_integration -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     *)
       echo "usage: $0 [check|test|clippy|ci]" >&2

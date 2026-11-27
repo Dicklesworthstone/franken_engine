@@ -4,11 +4,14 @@ set -euo pipefail
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
+# shellcheck source=scripts/e2e/parser_deterministic_env.sh
 source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+default_toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || true)"
+toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
+rch_bin="${RCH_BIN:-rch}"
 target_dir="${CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_parser_merge_witness}"
 artifact_root="${PARSER_MERGE_WITNESS_ARTIFACT_ROOT:-artifacts/parser_merge_witness}"
 scenario_id="${PARSER_MERGE_WITNESS_SCENARIO:-psrp-05-3}"
@@ -24,15 +27,24 @@ policy_id="policy-parser-merge-witness-v1"
 component="parser_merge_witness_gate"
 replay_command="${0} ${mode}"
 
-mkdir -p "$run_dir"
-
-if ! command -v rch >/dev/null 2>&1; then
-  echo "error: rch is required for parser merge witness gate runs" >&2
-  exit 2
+use_local_ci_runner=false
+if ! command -v "$rch_bin" >/dev/null 2>&1; then
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_local_ci_runner=true
+  else
+    echo "error: rch is required for parser merge witness gate runs" >&2
+    exit 2
+  fi
 fi
 
+mkdir -p "$run_dir"
+
 run_rch() {
-  rch exec -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "$@"
+  if [[ "$use_local_ci_runner" == true ]]; then
+    env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" "$@"
+  else
+    "$rch_bin" exec --require-remote -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" "$@"
+  fi
 }
 
 declare -a commands_run=()
@@ -53,47 +65,47 @@ run_step() {
 run_test_lane() {
   run_step \
     "cargo test -p frankenengine-engine --lib parallel_parser::tests::merge_is_source_order_deterministic_across_chunk_iteration_order -- --exact" \
-    cargo test -p frankenengine-engine --lib parallel_parser::tests::merge_is_source_order_deterministic_across_chunk_iteration_order -- --exact
+    cargo test -p frankenengine-engine --lib parallel_parser::tests::merge_is_source_order_deterministic_across_chunk_iteration_order -- --exact # rch-cargo-allow: executed via run_step -> run_rch
   run_step \
     "cargo test -p frankenengine-engine --lib parallel_parser::tests::merge_witness_hash_deterministic_for_fixed_input -- --exact" \
-    cargo test -p frankenengine-engine --lib parallel_parser::tests::merge_witness_hash_deterministic_for_fixed_input -- --exact
+    cargo test -p frankenengine-engine --lib parallel_parser::tests::merge_witness_hash_deterministic_for_fixed_input -- --exact # rch-cargo-allow: executed via run_step -> run_rch
   run_step \
-    "cargo test -p frankenengine-engine --test parallel_parser_integration -- --exact merge_chunks_independent_of_chunk_iteration_order" \
-    cargo test -p frankenengine-engine --test parallel_parser_integration -- --exact merge_chunks_independent_of_chunk_iteration_order
+    "cargo test -p frankenengine-engine --features governance-surfaces --test parallel_parser_integration -- --exact merge_chunks_independent_of_chunk_iteration_order" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test parallel_parser_integration -- --exact merge_chunks_independent_of_chunk_iteration_order # rch-cargo-allow: executed via run_step -> run_rch
   run_step \
-    "cargo test -p frankenengine-engine --test parallel_parser_integration -- --exact parse_parallel_merge_witness_present" \
-    cargo test -p frankenengine-engine --test parallel_parser_integration -- --exact parse_parallel_merge_witness_present
+    "cargo test -p frankenengine-engine --features governance-surfaces --test parallel_parser_integration -- --exact parse_parallel_merge_witness_present" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test parallel_parser_integration -- --exact parse_parallel_merge_witness_present # rch-cargo-allow: executed via run_step -> run_rch
   run_step \
-    "cargo test -p frankenengine-engine --test parallel_interference_gate_integration -- --exact compare_witnesses_hash_only_mismatch" \
-    cargo test -p frankenengine-engine --test parallel_interference_gate_integration -- --exact compare_witnesses_hash_only_mismatch
+    "cargo test -p frankenengine-engine --features governance-surfaces --test parallel_interference_gate_integration -- --exact compare_witnesses_hash_only_mismatch" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test parallel_interference_gate_integration -- --exact compare_witnesses_hash_only_mismatch # rch-cargo-allow: executed via run_step -> run_rch
   run_step \
-    "cargo test -p frankenengine-engine --test parallel_interference_gate_integration -- --exact compare_witnesses_all_fields_differ" \
-    cargo test -p frankenengine-engine --test parallel_interference_gate_integration -- --exact compare_witnesses_all_fields_differ
+    "cargo test -p frankenengine-engine --features governance-surfaces --test parallel_interference_gate_integration -- --exact compare_witnesses_all_fields_differ" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test parallel_interference_gate_integration -- --exact compare_witnesses_all_fields_differ # rch-cargo-allow: executed via run_step -> run_rch
 }
 
 run_mode() {
   case "$mode" in
     check)
       run_step \
-        "cargo check -p frankenengine-engine --lib --test parallel_parser_integration --test parallel_interference_gate_integration" \
-        cargo check -p frankenengine-engine --lib --test parallel_parser_integration --test parallel_interference_gate_integration
+        "cargo check -p frankenengine-engine --features governance-surfaces --lib --test parallel_parser_integration --test parallel_interference_gate_integration" \
+        cargo check -p frankenengine-engine --features governance-surfaces --lib --test parallel_parser_integration --test parallel_interference_gate_integration # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     test)
       run_test_lane
       ;;
     clippy)
       run_step \
-        "cargo clippy -p frankenengine-engine --lib --test parallel_parser_integration --test parallel_interference_gate_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --lib --test parallel_parser_integration --test parallel_interference_gate_integration -- -D warnings
+        "cargo clippy -p frankenengine-engine --features governance-surfaces --lib --test parallel_parser_integration --test parallel_interference_gate_integration -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --lib --test parallel_parser_integration --test parallel_interference_gate_integration -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     ci)
       run_step \
-        "cargo check -p frankenengine-engine --lib --test parallel_parser_integration --test parallel_interference_gate_integration" \
-        cargo check -p frankenengine-engine --lib --test parallel_parser_integration --test parallel_interference_gate_integration
+        "cargo check -p frankenengine-engine --features governance-surfaces --lib --test parallel_parser_integration --test parallel_interference_gate_integration" \
+        cargo check -p frankenengine-engine --features governance-surfaces --lib --test parallel_parser_integration --test parallel_interference_gate_integration # rch-cargo-allow: executed via run_step -> run_rch
       run_test_lane
       run_step \
-        "cargo clippy -p frankenengine-engine --lib --test parallel_parser_integration --test parallel_interference_gate_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --lib --test parallel_parser_integration --test parallel_interference_gate_integration -- -D warnings
+        "cargo clippy -p frankenengine-engine --features governance-surfaces --lib --test parallel_parser_integration --test parallel_interference_gate_integration -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --lib --test parallel_parser_integration --test parallel_interference_gate_integration -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     *)
       echo "usage: $0 [check|test|clippy|ci]" >&2

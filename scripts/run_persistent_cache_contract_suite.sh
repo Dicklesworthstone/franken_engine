@@ -5,7 +5,7 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
 rch_build_timeout_sec="${RCH_BUILD_TIMEOUT_SEC:-1800}"
 artifact_root="${PERSISTENT_CACHE_CONTRACT_ARTIFACT_ROOT:-artifacts/persistent_cache_contract}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -22,23 +22,69 @@ suite_commands_path="${run_dir}/suite_commands.txt"
 
 mkdir -p "$run_dir"
 
+use_rch=true
+if ! command -v rch >/dev/null 2>&1; then
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "error: rch is required for persistent cache contract suite commands" >&2
+    exit 2
+  fi
+fi
+
 run_rch() {
-  RCH_BUILD_TIMEOUT_SEC="${rch_build_timeout_sec}" \
-    rch exec -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "$@"
+  if [[ "$use_rch" == true ]]; then
+    RCH_REQUIRE_REMOTE=1 RCH_BUILD_TIMEOUT_SEC="${rch_build_timeout_sec}" \
+      rch exec -- env \
+        "RUSTUP_TOOLCHAIN=${toolchain}" \
+        "CARGO_TARGET_DIR=${target_dir}" \
+        "CARGO_INCREMENTAL=0" \
+        "CARGO_PROFILE_DEV_DEBUG=0" \
+        "CARGO_PROFILE_TEST_DEBUG=0" \
+        "$@"
+  else
+    env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  fi
+}
+
+rch_reject_local_fallback() {
+  local log_path="$1"
+  if grep -Eiq 'Remote toolchain failure, falling back to local|falling back to local|fallback to local|local fallback|running locally|\[RCH\] local \(|Failed to query daemon:.*running locally|Dependency preflight blocked remote execution|RCH-E326' "$log_path"; then
+    echo "error: rch reported local fallback; refusing local execution for heavy command" >&2
+    return 1
+  fi
 }
 
 declare -a commands_run=()
 failed_command=""
 manifest_written=false
+step_log_index=0
 
 run_step() {
   local command_text="$1"
   shift
+  local step_log_path
+  step_log_path="${run_dir}/step_$(printf '%03d' "$step_log_index").log"
+  step_log_index=$((step_log_index + 1))
   commands_run+=("$command_text")
   echo "==> $command_text"
-  if ! run_rch "$@"; then
+  set +e
+  run_rch "$@" > >(tee "$step_log_path") 2>&1
+  local rc=$?
+  set -e
+  if [[ "$rc" -ne 0 ]]; then
     failed_command="$command_text"
-    return 1
+    return "$rc"
+  fi
+  if [[ "$use_rch" == true ]] && ! rch_reject_local_fallback "$step_log_path"; then
+    failed_command="${command_text} (rch-local-fallback-detected)"
+    return 86
   fi
 }
 
@@ -71,49 +117,55 @@ verify_bundle() {
 run_mode() {
   case "$mode" in
     check)
-      run_step "cargo check -p frankenengine-engine --test persistent_cache_contract --bin franken_persistent_cache_contract" \
-        cargo check -p frankenengine-engine --test persistent_cache_contract --bin franken_persistent_cache_contract
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test persistent_cache_contract --bin franken_persistent_cache_contract" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test persistent_cache_contract --bin franken_persistent_cache_contract # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     test)
-      run_step "cargo test -p frankenengine-engine --test persistent_cache_contract --bin franken_persistent_cache_contract" \
-        cargo test -p frankenengine-engine --test persistent_cache_contract --bin franken_persistent_cache_contract
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test persistent_cache_contract --bin franken_persistent_cache_contract" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test persistent_cache_contract --bin franken_persistent_cache_contract # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     clippy)
-      run_step "cargo clippy -p frankenengine-engine --test persistent_cache_contract --bin franken_persistent_cache_contract -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test persistent_cache_contract --bin franken_persistent_cache_contract -- -D warnings
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test persistent_cache_contract --bin franken_persistent_cache_contract -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test persistent_cache_contract --bin franken_persistent_cache_contract -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     run)
-      run_step "cargo run -p frankenengine-engine --bin franken_persistent_cache_contract -- --artifact-dir ${run_dir} --trace-id ${trace_id} --decision-id ${decision_id} --policy-id ${policy_id} --run-id ${run_id} --generated-at-utc ${generated_at_utc} --source-commit ${source_commit} --toolchain ${toolchain} --summary" \
-        cargo run -p frankenengine-engine --bin franken_persistent_cache_contract -- \
-          --artifact-dir "${run_dir}" \
-          --trace-id "${trace_id}" \
-          --decision-id "${decision_id}" \
-          --policy-id "${policy_id}" \
-          --run-id "${run_id}" \
-          --generated-at-utc "${generated_at_utc}" \
-          --source-commit "${source_commit}" \
-          --toolchain "${toolchain}" \
+      local -a run_cmd=(
+        cargo run -p frankenengine-engine --features governance-surfaces --bin franken_persistent_cache_contract -- # rch-cargo-allow: delegated to run_step -> run_rch
+          --artifact-dir "${run_dir}"
+          --trace-id "${trace_id}"
+          --decision-id "${decision_id}"
+          --policy-id "${policy_id}"
+          --run-id "${run_id}"
+          --generated-at-utc "${generated_at_utc}"
+          --source-commit "${source_commit}"
+          --toolchain "${toolchain}"
           --summary
+      )
+      run_step "cargo run -p frankenengine-engine --features governance-surfaces --bin franken_persistent_cache_contract -- --artifact-dir ${run_dir} --trace-id ${trace_id} --decision-id ${decision_id} --policy-id ${policy_id} --run-id ${run_id} --generated-at-utc ${generated_at_utc} --source-commit ${source_commit} --toolchain ${toolchain} --summary" \
+        "${run_cmd[@]}"
       verify_bundle
       ;;
     ci)
-      run_step "cargo check -p frankenengine-engine --test persistent_cache_contract --bin franken_persistent_cache_contract" \
-        cargo check -p frankenengine-engine --test persistent_cache_contract --bin franken_persistent_cache_contract
-      run_step "cargo test -p frankenengine-engine --test persistent_cache_contract --bin franken_persistent_cache_contract" \
-        cargo test -p frankenengine-engine --test persistent_cache_contract --bin franken_persistent_cache_contract
-      run_step "cargo clippy -p frankenengine-engine --test persistent_cache_contract --bin franken_persistent_cache_contract -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test persistent_cache_contract --bin franken_persistent_cache_contract -- -D warnings
-      run_step "cargo run -p frankenengine-engine --bin franken_persistent_cache_contract -- --artifact-dir ${run_dir} --trace-id ${trace_id} --decision-id ${decision_id} --policy-id ${policy_id} --run-id ${run_id} --generated-at-utc ${generated_at_utc} --source-commit ${source_commit} --toolchain ${toolchain} --summary" \
-        cargo run -p frankenengine-engine --bin franken_persistent_cache_contract -- \
-          --artifact-dir "${run_dir}" \
-          --trace-id "${trace_id}" \
-          --decision-id "${decision_id}" \
-          --policy-id "${policy_id}" \
-          --run-id "${run_id}" \
-          --generated-at-utc "${generated_at_utc}" \
-          --source-commit "${source_commit}" \
-          --toolchain "${toolchain}" \
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test persistent_cache_contract --bin franken_persistent_cache_contract" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test persistent_cache_contract --bin franken_persistent_cache_contract # rch-cargo-allow: delegated to run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test persistent_cache_contract --bin franken_persistent_cache_contract" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test persistent_cache_contract --bin franken_persistent_cache_contract # rch-cargo-allow: delegated to run_step -> run_rch
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test persistent_cache_contract --bin franken_persistent_cache_contract -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test persistent_cache_contract --bin franken_persistent_cache_contract -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
+      local -a ci_run_cmd=(
+        cargo run -p frankenengine-engine --features governance-surfaces --bin franken_persistent_cache_contract -- # rch-cargo-allow: delegated to run_step -> run_rch
+          --artifact-dir "${run_dir}"
+          --trace-id "${trace_id}"
+          --decision-id "${decision_id}"
+          --policy-id "${policy_id}"
+          --run-id "${run_id}"
+          --generated-at-utc "${generated_at_utc}"
+          --source-commit "${source_commit}"
+          --toolchain "${toolchain}"
           --summary
+      )
+      run_step "cargo run -p frankenengine-engine --features governance-surfaces --bin franken_persistent_cache_contract -- --artifact-dir ${run_dir} --trace-id ${trace_id} --decision-id ${decision_id} --policy-id ${policy_id} --run-id ${run_id} --generated-at-utc ${generated_at_utc} --source-commit ${source_commit} --toolchain ${toolchain} --summary" \
+        "${ci_run_cmd[@]}"
       verify_bundle
       ;;
     *)

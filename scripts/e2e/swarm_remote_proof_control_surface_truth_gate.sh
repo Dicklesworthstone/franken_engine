@@ -52,11 +52,19 @@ Exit codes:
 EOF
 }
 
+iso_utc_ms() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'from datetime import datetime, timezone; print(datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z")'
+  else
+    date -u +%Y-%m-%dT%H:%M:%S.000Z
+  fi
+}
+
 log_event() {
   local event_type="$1"
   local message="$2"
   local timestamp
-  timestamp="$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"
+  timestamp="$(iso_utc_ms)"
   echo "{\"timestamp\":\"$timestamp\",\"event_type\":\"$event_type\",\"message\":\"$message\",\"bead_id\":\"$bead_id\"}" >> "$run_dir/events.jsonl"
 }
 
@@ -125,7 +133,7 @@ validate_mutation_policy() {
 
   local violations_found=false
   echo "{" > "$run_dir/mutation_policy_verification.json"
-  echo "  \"validation_timestamp\": \"$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)\"," >> "$run_dir/mutation_policy_verification.json"
+  echo "  \"validation_timestamp\": \"$(iso_utc_ms)\"," >> "$run_dir/mutation_policy_verification.json"
   echo "  \"scripts\": [" >> "$run_dir/mutation_policy_verification.json"
 
   local first_script=true
@@ -175,7 +183,7 @@ run_validation_commands() {
   )
 
   echo "{" > "$run_dir/validation_commands_results.json"
-  echo "  \"validation_timestamp\": \"$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)\"," >> "$run_dir/validation_commands_results.json"
+  echo "  \"validation_timestamp\": \"$(iso_utc_ms)\"," >> "$run_dir/validation_commands_results.json"
   echo "  \"commands\": [" >> "$run_dir/validation_commands_results.json"
 
   local first_command=true
@@ -237,7 +245,7 @@ selftest_mode() {
   echo "Running swarm remote-proof control surface truth gate selftest..."
 
   mkdir -p "$run_dir"
-  echo "{\"command\":\"./scripts/e2e/swarm_remote_proof_control_surface_truth_gate.sh\",\"args\":[\"selftest\"],\"timestamp\":\"$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)\"}" > "$run_dir/commands.txt"
+  echo "{\"command\":\"./scripts/e2e/swarm_remote_proof_control_surface_truth_gate.sh\",\"args\":[\"selftest\"],\"timestamp\":\"$(iso_utc_ms)\"}" > "$run_dir/commands.txt"
 
   # Initialize events log
   echo > "$run_dir/events.jsonl"
@@ -248,7 +256,7 @@ selftest_mode() {
   validate_mutation_policy
 
   # Generate selftest report
-  echo "{\"gate_mode\":\"selftest\",\"mutation_policy_checked\":true,\"status\":\"pass\",\"bead_id\":\"$bead_id\",\"timestamp\":\"$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)\"}" > "$run_dir/swarm_remote_proof_control_surface_truth_validation_report.json"
+  echo "{\"gate_mode\":\"selftest\",\"mutation_policy_checked\":true,\"status\":\"pass\",\"bead_id\":\"$bead_id\",\"timestamp\":\"$(iso_utc_ms)\"}" > "$run_dir/swarm_remote_proof_control_surface_truth_validation_report.json"
 
   log_event "truth_gate_selftest_complete" "Selftest validation passed"
 
@@ -260,7 +268,7 @@ ci_mode() {
   echo "Running swarm remote-proof control surface truth gate (CI mode)..."
 
   mkdir -p "$run_dir"
-  echo "{\"command\":\"./scripts/e2e/swarm_remote_proof_control_surface_truth_gate.sh\",\"args\":[\"ci\"],\"timestamp\":\"$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)\"}" > "$run_dir/commands.txt"
+  echo "{\"command\":\"./scripts/e2e/swarm_remote_proof_control_surface_truth_gate.sh\",\"args\":[\"ci\"],\"timestamp\":\"$(iso_utc_ms)\"}" > "$run_dir/commands.txt"
 
   # Initialize events log
   echo > "$run_dir/events.jsonl"
@@ -281,7 +289,7 @@ ci_mode() {
   # Check for truth gate rejections
   if [[ ${#validation_failures[@]} -gt 0 ]]; then
     echo "{\"gate_mode\":\"ci\",\"status\":\"rejected\",\"failures\":[$(printf '"%s",' "${validation_failures[@]}" | sed 's/,$//')]," > "$run_dir/swarm_remote_proof_control_surface_truth_validation_report.json"
-    echo "\"bead_id\":\"$bead_id\",\"source_revision\":\"$source_revision\",\"timestamp\":\"$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)\"}" >> "$run_dir/swarm_remote_proof_control_surface_truth_validation_report.json"
+    echo "\"bead_id\":\"$bead_id\",\"source_revision\":\"$source_revision\",\"timestamp\":\"$(iso_utc_ms)\"}" >> "$run_dir/swarm_remote_proof_control_surface_truth_validation_report.json"
 
     log_event "truth_gate_rejection" "Truth gate rejected: ${validation_failures[*]}"
 
@@ -291,7 +299,7 @@ ci_mode() {
 
   # Generate success report
   echo "{\"gate_mode\":\"ci\",\"status\":\"pass\",\"mutation_policy_verified\":true,\"validation_commands_verified\":true," > "$run_dir/swarm_remote_proof_control_surface_truth_validation_report.json"
-  echo "\"bead_id\":\"$bead_id\",\"source_revision\":\"$source_revision\",\"run_dir\":\"$run_dir\",\"timestamp\":\"$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)\"}" >> "$run_dir/swarm_remote_proof_control_surface_truth_validation_report.json"
+  echo "\"bead_id\":\"$bead_id\",\"source_revision\":\"$source_revision\",\"run_dir\":\"$run_dir\",\"timestamp\":\"$(iso_utc_ms)\"}" >> "$run_dir/swarm_remote_proof_control_surface_truth_validation_report.json"
 
   log_event "truth_gate_complete" "All truth validations passed"
 

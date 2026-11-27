@@ -13,10 +13,15 @@ LOGS_DIR="$ARTIFACTS_DIR/logs"
 RUNNER_OUTPUT_ROOT="$ARTIFACTS_DIR/runner"
 RUN_DATE="${TEST262_BASELINE_RUN_DATE:-$(date -u +%Y-%m-%d)}"
 RCH_BIN="${RCH_BIN:-rch}"
-CARGO_TARGET_DIR="${TEST262_BASELINE_CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_test262_baseline_${TIMESTAMP}}"
+DEFAULT_TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"/\1/p' "$PROJECT_ROOT/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-${DEFAULT_TOOLCHAIN:-nightly-2026-09-21}}"
+CARGO_TARGET_DIR="${TEST262_BASELINE_CARGO_TARGET_DIR:-$PROJECT_ROOT/target_rch_test262_baseline_${TIMESTAMP}}"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
 CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
+CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
 RCH_TIMEOUT_SECONDS="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
+USE_RCH=false
 
 echo "🧪 Test262 Baseline Pass Rate Measurement"
 echo "Timestamp: $TIMESTAMP"
@@ -38,9 +43,13 @@ BASELINE_REPORT="$ARTIFACTS_DIR/baseline_report.json"
 : > "$COMMANDS_LOG"
 : > "$EVENTS_LOG"
 
-if ! command -v "$RCH_BIN" >/dev/null 2>&1; then
-    echo "❌ Required rch binary not found: $RCH_BIN" >&2
-    exit 127
+if command -v "$RCH_BIN" >/dev/null 2>&1; then
+    USE_RCH=true
+elif [[ "${GITHUB_ACTIONS:-}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    USE_RCH=false
+else
+    echo "❌ Required rch binary not found: $RCH_BIN (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 or run under GITHUB_ACTIONS=true for local execution)" >&2
+    exit 2
 fi
 
 # Check if Test262 suite is available. This baseline intentionally does not
@@ -71,7 +80,7 @@ write_event() {
         --arg status "$status" \
         --argjson exit_code "$exit_code" \
         --arg log_path "$log_path" \
-        --arg timestamp "$(date -Iseconds)" \
+        --arg timestamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
         '{step:$step,status:$status,exit_code:$exit_code,log_path:$log_path,timestamp:$timestamp}' >> "$EVENTS_LOG"
 }
 
@@ -82,25 +91,48 @@ run_rch_step() {
     shift
 
     {
-        printf 'rch exec -- env CARGO_TARGET_DIR=%q CARGO_BUILD_JOBS=%q CARGO_INCREMENTAL=%q cargo' \
-            "$CARGO_TARGET_DIR" "$CARGO_BUILD_JOBS" "$CARGO_INCREMENTAL"
+        if [[ "$USE_RCH" == "true" ]]; then
+            printf 'rch exec --require-remote -- env RUSTUP_TOOLCHAIN=%q CARGO_TARGET_DIR=%q CARGO_BUILD_JOBS=%q CARGO_INCREMENTAL=%q CARGO_PROFILE_DEV_DEBUG=%q CARGO_PROFILE_TEST_DEBUG=%q cargo' \
+                "$RUSTUP_TOOLCHAIN" "$CARGO_TARGET_DIR" "$CARGO_BUILD_JOBS" "$CARGO_INCREMENTAL" "$CARGO_PROFILE_DEV_DEBUG" "$CARGO_PROFILE_TEST_DEBUG"
+        else
+            printf 'env RUSTUP_TOOLCHAIN=%q CARGO_TARGET_DIR=%q CARGO_BUILD_JOBS=%q CARGO_INCREMENTAL=%q CARGO_PROFILE_DEV_DEBUG=%q CARGO_PROFILE_TEST_DEBUG=%q cargo' \
+                "$RUSTUP_TOOLCHAIN" "$CARGO_TARGET_DIR" "$CARGO_BUILD_JOBS" "$CARGO_INCREMENTAL" "$CARGO_PROFILE_DEV_DEBUG" "$CARGO_PROFILE_TEST_DEBUG"
+        fi
         printf ' %q' "$@"
         printf '\n'
     } >> "$COMMANDS_LOG"
 
-    if timeout "$RCH_TIMEOUT_SECONDS" "$RCH_BIN" exec -- env \
-        "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
-        "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
-        "CARGO_INCREMENTAL=$CARGO_INCREMENTAL" \
-        cargo "$@" > "$log_path" 2>&1; then
-        exit_code=0
-    else
-        exit_code=$?
-    fi
+    if [[ "$USE_RCH" == "true" ]]; then
+        if timeout "$RCH_TIMEOUT_SECONDS" "$RCH_BIN" exec --require-remote -- env \
+            "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" \
+            "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
+            "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
+            "CARGO_INCREMENTAL=$CARGO_INCREMENTAL" \
+            "CARGO_PROFILE_DEV_DEBUG=$CARGO_PROFILE_DEV_DEBUG" \
+            "CARGO_PROFILE_TEST_DEBUG=$CARGO_PROFILE_TEST_DEBUG" \
+            cargo "$@" > "$log_path" 2>&1; then # rch-cargo-allow: executed via "$RCH_BIN" exec --require-remote
+            exit_code=0
+        else
+            exit_code=$?
+        fi
 
-    if grep -Eiq 'Remote toolchain failure, falling back to local|falling back to local|fallback to local|local fallback|\[RCH\] local \(|running locally' "$log_path"; then
-        echo "❌ rch local fallback detected for $step" >&2
-        exit_code=1
+        if grep -Eiq 'Remote toolchain failure, falling back to local|falling back to local|fallback to local|local fallback|\[RCH\] local \(|running locally' "$log_path"; then
+            echo "❌ rch local fallback detected for $step" >&2
+            exit_code=125
+        fi
+    else
+        if timeout "$RCH_TIMEOUT_SECONDS" env \
+            "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" \
+            "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
+            "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
+            "CARGO_INCREMENTAL=$CARGO_INCREMENTAL" \
+            "CARGO_PROFILE_DEV_DEBUG=$CARGO_PROFILE_DEV_DEBUG" \
+            "CARGO_PROFILE_TEST_DEBUG=$CARGO_PROFILE_TEST_DEBUG" \
+            cargo "$@" > "$log_path" 2>&1; then # rch-cargo-allow: guarded by GITHUB_ACTIONS=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1
+            exit_code=0
+        else
+            exit_code=$?
+        fi
     fi
 
     if [[ "$exit_code" -eq 0 ]]; then

@@ -27,7 +27,6 @@ manifest_path="${run_dir}/run_manifest.json"
 events_path="${run_dir}/events.jsonl"
 commands_path="${run_dir}/commands.txt"
 report_path="${run_dir}/float_conformance_report.json"
-node_oracle_path="${run_dir}/node_oracle_results.json"
 
 # Test case counters
 total_tests=0
@@ -112,6 +111,20 @@ log_event() {
 EOF
 }
 
+now_ns() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import time; print(time.time_ns())'
+    return
+  fi
+  local raw
+  raw="$(date -u +%s%N 2>/dev/null || true)"
+  if [[ "$raw" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$raw"
+  else
+    printf '%s000000000\n' "$(date -u +%s)"
+  fi
+}
+
 # Run a single test case
 run_test() {
   local test_id="$1"
@@ -133,13 +146,14 @@ run_test() {
   # Log command
   echo "[$test_id] frankenctl run -e \"$js_source\"" >> "$commands_path"
 
-  start_time=$(date +%s%N)
+  start_time="$(now_ns)"
 
   # Try to run via frankenctl (if available and working)
   if command -v frankenctl >/dev/null 2>&1; then
-    # Create temp file for JS source
-    local tmp_js
-    tmp_js=$(mktemp --suffix=.js)
+    # Create temp file for JS source (BSD/GNU portable without mktemp --suffix)
+    local tmp_dir tmp_js
+    tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/franken_float.XXXXXX")"
+    tmp_js="${tmp_dir}/case.js"
     echo "console.log($js_source);" > "$tmp_js"
 
     # Try to execute
@@ -151,6 +165,7 @@ run_test() {
       actual="<error>"
     fi
     rm -f "$tmp_js"
+    rmdir "$tmp_dir" 2>/dev/null || true
   else
     # frankenctl not available, mark as skipped
     status="skip"
@@ -158,7 +173,7 @@ run_test() {
     ((skipped_tests++)) || true
   fi
 
-  end_time=$(date +%s%N)
+  end_time="$(now_ns)"
   duration_ms=$(( (end_time - start_time) / 1000000 ))
 
   # Compare with expected (if not error/skip)

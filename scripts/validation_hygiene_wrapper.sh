@@ -204,8 +204,22 @@ write_event() {
     '{schema_version:$schema_version,component:$component,event:$event,outcome:$outcome,detail:$detail,case_id:$case_id,bead_id:$bead_id}' >>"$events_path"
 }
 
+now_ns() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import time; print(time.time_ns())'
+    return
+  fi
+  local raw
+  raw="$(date -u +%s%N 2>/dev/null || true)"
+  if [[ "$raw" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$raw"
+  else
+    printf '%s000000000\n' "$(date -u +%s)"
+  fi
+}
+
 write_event "wrapper.started" "ok" "$case_id"
-start_ns="$(date +%s%N)"
+start_ns="$(now_ns)"
 set +e
 if [[ "$command_mode" == "shell" ]]; then
   (cd "$repo_root" && bash -lc "$command_text") >"$stdout_path" 2>"$stderr_path"
@@ -214,7 +228,7 @@ else
 fi
 command_exit=$?
 set -e
-end_ns="$(date +%s%N)"
+end_ns="$(now_ns)"
 elapsed_ms="$(( (end_ns - start_ns) / 1000000 ))"
 
 {

@@ -1870,7 +1870,6 @@ enum TypeSpaceDeclarationKind {
 fn strip_type_space_declarations(source: &str) -> String {
     rewrite_outside_strings_and_comments(source, |source, index, output| {
         let (kind, keyword_start) = match_type_space_declaration(source, index)?;
-        trim_trailing_inline_whitespace(output);
         let end = match kind {
             TypeSpaceDeclarationKind::Interface => {
                 find_interface_declaration_end(source, keyword_start)?
@@ -1879,6 +1878,7 @@ fn strip_type_space_declarations(source: &str) -> String {
                 find_type_alias_declaration_end(source, keyword_start)?
             }
         };
+        trim_trailing_inline_whitespace(output);
         Some(end)
     })
 }
@@ -1887,15 +1887,33 @@ fn match_type_space_declaration(
     source: &str,
     index: usize,
 ) -> Option<(TypeSpaceDeclarationKind, usize)> {
+    let match_after_declare = |declare_pos: usize| {
+        let after_declare = skip_inline_whitespace(source, declare_pos + "declare".len());
+        if after_declare == declare_pos + "declare".len() {
+            return None;
+        }
+        if starts_with_keyword(source, after_declare, "interface") {
+            Some((TypeSpaceDeclarationKind::Interface, after_declare))
+        } else if starts_with_keyword(source, after_declare, "type") {
+            Some((TypeSpaceDeclarationKind::TypeAlias, after_declare))
+        } else {
+            None
+        }
+    };
+
     let declaration = if starts_with_keyword(source, index, "export") {
         let after_export = skip_ascii_whitespace(source, index + "export".len());
         if starts_with_keyword(source, after_export, "interface") {
             Some((TypeSpaceDeclarationKind::Interface, after_export))
         } else if starts_with_keyword(source, after_export, "type") {
             Some((TypeSpaceDeclarationKind::TypeAlias, after_export))
+        } else if starts_with_keyword(source, after_export, "declare") {
+            match_after_declare(after_export)
         } else {
             None
         }
+    } else if starts_with_keyword(source, index, "declare") {
+        match_after_declare(index)
     } else if starts_with_keyword(source, index, "interface") {
         Some((TypeSpaceDeclarationKind::Interface, index))
     } else if starts_with_keyword(source, index, "type") {
@@ -1942,22 +1960,289 @@ fn skip_identifier(source: &str, index: usize) -> Option<usize> {
 }
 
 fn find_interface_declaration_end(source: &str, keyword_start: usize) -> Option<usize> {
-    let mut cursor = skip_ascii_whitespace(source, keyword_start + "interface".len());
-    cursor = skip_identifier(source, cursor)?;
-    let body_start = find_top_level_char(source, cursor, '{')?;
+    let after_kw = keyword_start + "interface".len();
+    let cursor = skip_inline_whitespace(source, after_kw);
+    if cursor == after_kw {
+        return None;
+    }
+    let cursor = skip_identifier(source, cursor)?;
+    let mut scan_cursor = cursor;
+    let mut state = LexicalRewriteState::Code;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut angle_depth = 0usize;
+    let mut prev_code_ch: Option<char> = None;
+    let mut body_start = None;
+
+    while let Some((index, ch)) = next_code_scan_char(source, &mut scan_cursor, &mut state) {
+        if paren_depth == 0 && bracket_depth == 0 && angle_depth == 0 {
+            if ch == '{' {
+                body_start = Some(index);
+                break;
+            }
+            if matches!(ch, ';' | '(' | ')') || (ch == '=' && !source[index..].starts_with("=>")) {
+                return None;
+            }
+        }
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '<' => angle_depth += 1,
+            '>' if prev_code_ch != Some('=') => angle_depth = angle_depth.saturating_sub(1),
+            _ => {}
+        }
+        if !ch.is_ascii_whitespace() {
+            prev_code_ch = Some(ch);
+        }
+    }
+
+    let body_start = body_start?;
     let body_end = find_matching_delimiter(source, body_start, '{', '}')?;
     let mut end = body_end + '}'.len_utf8();
-    end = skip_ascii_whitespace(source, end);
+    end = skip_inline_whitespace(source, end);
     if source[end..].starts_with(';') {
         end += 1;
     }
     Some(end)
 }
 
+fn find_matching_angle_bracket(source: &str, start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut cursor = start;
+    let mut state = LexicalRewriteState::Code;
+    let mut prev_code_ch: Option<char> = None;
+
+    while let Some((index, ch)) = next_code_scan_char(source, &mut cursor, &mut state) {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            '<' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => depth += 1,
+            '>' if paren_depth == 0
+                && bracket_depth == 0
+                && brace_depth == 0
+                && prev_code_ch != Some('=') =>
+            {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+        if !ch.is_ascii_whitespace() {
+            prev_code_ch = Some(ch);
+        }
+    }
+
+    None
+}
+
 fn find_type_alias_declaration_end(source: &str, keyword_start: usize) -> Option<usize> {
-    let mut cursor = skip_ascii_whitespace(source, keyword_start + "type".len());
-    cursor = skip_identifier(source, cursor)?;
-    find_top_level_statement_terminator(source, cursor)
+    let after_kw = keyword_start + "type".len();
+    let cursor = skip_inline_whitespace(source, after_kw);
+    if cursor == after_kw {
+        return None;
+    }
+    let mut cursor = skip_identifier(source, cursor)?;
+    let mut next_tok = next_code_token_index(source, cursor)?;
+    if source[next_tok..].starts_with('<') {
+        let close = find_matching_angle_bracket(source, next_tok)?;
+        cursor = close + 1;
+        next_tok = next_code_token_index(source, cursor)?;
+    }
+    if !source[next_tok..].starts_with('=') || source[next_tok..].starts_with("==") {
+        return None;
+    }
+    find_type_alias_rhs_end(source, next_tok + 1)
+}
+
+/// Scans the skipped gap between two `next_code_scan_char` emissions (which may
+/// contain string/template literals and line/block comments). Returns whether
+/// any literal was scanned and the byte offset (relative to `gap`) of any
+/// line terminator occurring *after* the last literal inside a comment.
+fn scan_type_alias_gap(gap: &str) -> (bool, Option<usize>) {
+    let bytes = gap.as_bytes();
+    let mut i = 0usize;
+    let mut saw_literal = false;
+    let mut trailing_comment_nl: Option<usize> = None;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == b'\n' {
+                    trailing_comment_nl = Some(i);
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                let mut had_nl = false;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    if bytes[i] == b'\n' {
+                        had_nl = true;
+                    }
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                if had_nl {
+                    trailing_comment_nl = Some(i);
+                }
+            }
+            b'\'' | b'"' | b'`' => {
+                let quote = bytes[i];
+                saw_literal = true;
+                trailing_comment_nl = None;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+
+    (saw_literal, trailing_comment_nl)
+}
+
+fn type_alias_continues_before(
+    source: &str,
+    last_sig_ch: Option<char>,
+    prev_sig_ch: Option<char>,
+    last_sig_end: usize,
+) -> bool {
+    match last_sig_ch {
+        None => true,
+        Some('=' | '|' | '&' | '?' | ':' | ',') => true,
+        Some('>') if prev_sig_ch == Some('=') => true,
+        Some(c) if is_identifier_char(c) => {
+            let word_start = source[..last_sig_end]
+                .char_indices()
+                .rev()
+                .take_while(|(_, wch)| is_identifier_char(*wch))
+                .last()
+                .map_or(last_sig_end, |(pos, _)| pos);
+            matches!(
+                &source[word_start..last_sig_end],
+                "extends"
+                    | "keyof"
+                    | "typeof"
+                    | "readonly"
+                    | "infer"
+                    | "unique"
+                    | "is"
+                    | "asserts"
+                    | "in"
+            )
+        }
+        _ => false,
+    }
+}
+
+fn type_alias_continues_after(source: &str, after_nl: usize) -> bool {
+    next_code_token_index(source, after_nl).is_some_and(|next_idx| {
+        let rest = &source[next_idx..];
+        rest.starts_with(['|', '&', '?', ':', '[', '.'])
+            || starts_with_keyword(source, next_idx, "extends")
+    })
+}
+
+fn find_type_alias_rhs_end(source: &str, start: usize) -> Option<usize> {
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut angle_depth = 0usize;
+    let mut cursor = start;
+    let mut state = LexicalRewriteState::Code;
+    let mut last_sig_ch: Option<char> = None;
+    let mut prev_sig_ch: Option<char> = None;
+    let mut last_sig_end: usize = start;
+
+    loop {
+        let prev_cursor = cursor;
+        let next_item = next_code_scan_char(source, &mut cursor, &mut state);
+        let gap_end = next_item.map_or(source.len(), |(idx, _)| idx);
+        let at_top = paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 && angle_depth == 0;
+
+        if prev_cursor < gap_end {
+            let (saw_literal, trailing_comment_nl) =
+                scan_type_alias_gap(&source[prev_cursor..gap_end]);
+            if saw_literal {
+                prev_sig_ch = last_sig_ch;
+                last_sig_ch = Some('"');
+                last_sig_end = prev_cursor;
+            }
+            if at_top && let Some(nl_rel) = trailing_comment_nl {
+                let split_pos = prev_cursor + nl_rel;
+                let after_split = if source.as_bytes().get(split_pos) == Some(&b'\n') {
+                    split_pos + 1
+                } else {
+                    split_pos
+                };
+                if !type_alias_continues_before(source, last_sig_ch, prev_sig_ch, last_sig_end)
+                    && !type_alias_continues_after(source, after_split)
+                {
+                    return Some(split_pos);
+                }
+            }
+        }
+
+        let Some((index, ch)) = next_item else {
+            break;
+        };
+
+        if at_top && ch == ';' {
+            return Some(index + ch.len_utf8());
+        }
+        if at_top
+            && ch == '\n'
+            && !type_alias_continues_before(source, last_sig_ch, prev_sig_ch, last_sig_end)
+            && !type_alias_continues_after(source, index + 1)
+        {
+            return Some(index);
+        }
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            '<' => angle_depth += 1,
+            '>' if last_sig_ch != Some('=') => angle_depth = angle_depth.saturating_sub(1),
+            _ => {}
+        }
+        if !ch.is_ascii_whitespace() {
+            prev_sig_ch = last_sig_ch;
+            last_sig_ch = Some(ch);
+            last_sig_end = index + ch.len_utf8();
+        }
+    }
+
+    if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 && angle_depth == 0 {
+        Some(source.len())
+    } else {
+        None
+    }
 }
 
 fn next_code_scan_char(
@@ -2139,42 +2424,6 @@ fn find_matching_delimiter(source: &str, start: usize, open: char, close: char) 
     }
 
     None
-}
-
-fn find_top_level_statement_terminator(source: &str, start: usize) -> Option<usize> {
-    let mut paren_depth = 0usize;
-    let mut bracket_depth = 0usize;
-    let mut brace_depth = 0usize;
-    let mut angle_depth = 0usize;
-    let mut cursor = start;
-    let mut state = LexicalRewriteState::Code;
-
-    while let Some((index, ch)) = next_code_scan_char(source, &mut cursor, &mut state) {
-        match ch {
-            '(' => paren_depth += 1,
-            ')' => paren_depth = paren_depth.saturating_sub(1),
-            '[' => bracket_depth += 1,
-            ']' => bracket_depth = bracket_depth.saturating_sub(1),
-            '{' => brace_depth += 1,
-            '}' => brace_depth = brace_depth.saturating_sub(1),
-            '<' => angle_depth += 1,
-            '>' => angle_depth = angle_depth.saturating_sub(1),
-            ';' if paren_depth == 0
-                && bracket_depth == 0
-                && brace_depth == 0
-                && angle_depth == 0 =>
-            {
-                return Some(index + ch.len_utf8());
-            }
-            _ => {}
-        }
-    }
-
-    if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 && angle_depth == 0 {
-        Some(source.len())
-    } else {
-        None
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2432,6 +2681,14 @@ fn skip_ascii_whitespace(source: &str, mut index: usize) -> usize {
     index
 }
 
+fn skip_inline_whitespace(source: &str, mut index: usize) -> usize {
+    let bytes = source.as_bytes();
+    while index < bytes.len() && matches!(bytes[index], b' ' | b'\t') {
+        index += 1;
+    }
+    index
+}
+
 fn next_code_token_index(source: &str, start: usize) -> Option<usize> {
     let mut cursor = start;
     let mut state = LexicalRewriteState::Code;
@@ -2607,7 +2864,7 @@ fn normalize_definite_assignment_assertions(source: &str) -> String {
 
 fn strip_const_assertions(source: &str) -> String {
     rewrite_outside_strings_and_comments(source, |source, index, output| {
-        if !starts_with_keyword(source, index, "as") {
+        if !starts_with_keyword(source, index, "as") || is_statement_start(source, index) {
             return None;
         }
 
@@ -2628,7 +2885,7 @@ fn lower_abstract_class_keywords(source: &str) -> String {
             return None;
         }
 
-        let class_start = skip_ascii_whitespace(source, index + "abstract".len());
+        let class_start = skip_inline_whitespace(source, index + "abstract".len());
         if class_start == index + "abstract".len()
             || !starts_with_keyword(source, class_start, "class")
         {
@@ -2648,22 +2905,20 @@ fn strip_implements_clauses(source: &str) -> String {
         }
 
         let mut cursor = index + "implements".len();
+        let mut state = LexicalRewriteState::Code;
         let mut paren_depth = 0usize;
         let mut bracket_depth = 0usize;
         let mut angle_depth = 0usize;
+        let mut prev_code_ch: Option<char> = None;
 
-        while cursor < source.len() {
-            let ch = source[cursor..]
-                .chars()
-                .next()
-                .expect("cursor should remain on a char boundary");
+        while let Some((char_index, ch)) = next_code_scan_char(source, &mut cursor, &mut state) {
             match ch {
                 '(' => paren_depth += 1,
                 ')' => paren_depth = paren_depth.saturating_sub(1),
                 '[' => bracket_depth += 1,
                 ']' => bracket_depth = bracket_depth.saturating_sub(1),
                 '<' => angle_depth += 1,
-                '>' => angle_depth = angle_depth.saturating_sub(1),
+                '>' if prev_code_ch != Some('=') => angle_depth = angle_depth.saturating_sub(1),
                 '{' if paren_depth == 0 && bracket_depth == 0 && angle_depth == 0 => {
                     trim_trailing_inline_whitespace(output);
                     if output
@@ -2673,11 +2928,13 @@ fn strip_implements_clauses(source: &str) -> String {
                     {
                         output.push(' ');
                     }
-                    return Some(cursor);
+                    return Some(char_index);
                 }
                 _ => {}
             }
-            cursor += ch.len_utf8();
+            if !ch.is_ascii_whitespace() {
+                prev_code_ch = Some(ch);
+            }
         }
 
         None
@@ -2685,16 +2942,54 @@ fn strip_implements_clauses(source: &str) -> String {
 }
 
 fn class_header_precedes_implements(source: &str, index: usize) -> bool {
-    let mut cursor = index;
-    while let Some((prev_index, ch)) = source[..cursor].char_indices().last() {
-        if matches!(ch, '\n' | ';' | '{' | '}') {
-            let header_start = prev_index + ch.len_utf8();
-            return source[header_start..index].contains("class ");
-        }
-        cursor = prev_index;
-    }
+    let prefix = &source[..index];
+    let mut cursor = 0usize;
+    let mut state = LexicalRewriteState::Code;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut angle_depth = 0usize;
+    let mut in_class_header = false;
+    let mut prev_code_ch: Option<char> = None;
 
-    source[..index].contains("class ")
+    while let Some((pos, ch)) = next_code_scan_char(prefix, &mut cursor, &mut state) {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '<' if in_class_header && paren_depth == 0 && bracket_depth == 0 => angle_depth += 1,
+            '>' if in_class_header
+                && paren_depth == 0
+                && bracket_depth == 0
+                && prev_code_ch != Some('=') =>
+            {
+                angle_depth = angle_depth.saturating_sub(1);
+            }
+            ';' | '{' | '}' if paren_depth == 0 && bracket_depth == 0 && angle_depth == 0 => {
+                in_class_header = false;
+                angle_depth = 0;
+            }
+            'c' if paren_depth == 0
+                && bracket_depth == 0
+                && angle_depth == 0
+                && prev_code_ch != Some('.')
+                && starts_with_keyword(prefix, pos, "class") =>
+            {
+                let after_class = pos + "class".len();
+                let is_property_key = next_code_token_index(prefix, after_class)
+                    .is_some_and(|next_idx| prefix[next_idx..].starts_with(':'));
+                if !is_property_key {
+                    in_class_header = true;
+                    angle_depth = 0;
+                }
+            }
+            _ => {}
+        }
+        if !ch.is_ascii_whitespace() {
+            prev_code_ch = Some(ch);
+        }
+    }
+    in_class_header
 }
 
 fn strip_type_annotations(source: &str) -> String {
@@ -4783,5 +5078,85 @@ abstract class Base { }"#;
         assert!(!source_looks_typescript(
             "const s = \"!:\"; const y = true ? 1 : 2;"
         ));
+    }
+
+    #[test]
+    fn type_space_stripping_handles_semicolonless_multiline_ambient_and_preserves_js_identifiers() {
+        // Semicolonless type aliases, multi-line unions, generic arrow types, and declare type/interface.
+        let ts = concat!(
+            "type Simple = number\n",
+            "type Mode =\n",
+            "  | \"a\" // first variant\n",
+            "  | \"b\" // second variant\n",
+            "type Mapper<T> = <U>(x: T) => U\n",
+            "declare interface AmbientEnv { KEY: string; }\n",
+            "export declare type AmbientId = string\n",
+            "const live = 42;\n",
+        );
+        let stripped = strip_type_space_declarations(ts);
+        assert!(
+            !stripped.contains("Simple")
+                && !stripped.contains("Mode")
+                && !stripped.contains("Mapper")
+                && !stripped.contains("AmbientEnv")
+                && !stripped.contains("AmbientId"),
+            "all type-space declarations must be stripped: {stripped:?}"
+        );
+        assert!(
+            stripped.contains("const live = 42;"),
+            "subsequent runtime statement must survive semicolonless type aliases: {stripped:?}"
+        );
+
+        // Plain JS identifiers across newlines or without `=` / `{` must NOT be erased or dedented.
+        let js_type_asi = "let type = 1;\n  type\nfoo = 2;\n  type = 3;\n";
+        assert_eq!(strip_type_space_declarations(js_type_asi), js_type_asi);
+
+        let js_iface_asi = "let interface = 1;\ninterface\nfoo();\nconst obj = { a: 1 };\n";
+        assert_eq!(strip_type_space_declarations(js_iface_asi), js_iface_asi);
+    }
+
+    #[test]
+    fn const_assertion_abstract_and_implements_respect_newlines_and_comments() {
+        // Standalone `as\nconst x = 2` is ASI + const declaration, NOT `as const`.
+        let as_asi = "let as = 1;\nas\nconst x = 2;\n";
+        assert_eq!(strip_const_assertions(as_asi), as_asi);
+        assert_eq!(
+            strip_const_assertions("const arr = [1, 2] as const;"),
+            "const arr = [1, 2];"
+        );
+
+        // `abstract\nclass` is ASI + class declaration (TS `[no LineTerminator here]`).
+        let abs_asi = "let abstract = 1;\nabstract\nclass C {}\n";
+        assert_eq!(lower_abstract_class_keywords(abs_asi), abs_asi);
+        assert_eq!(
+            lower_abstract_class_keywords("abstract class Base {}"),
+            "class Base {}"
+        );
+
+        // Multi-line `implements` with `{` inside a block comment (both before and after
+        // `implements`), parenthesized object literal in `extends`, generic object constraint,
+        // and `=>` inside generic args.
+        let impl_src = "class Service /* { */ extends mixin({ a: 1 })\n  implements /* { */ Disposable, Mapper<(x: number) => string> {\n  run() { return 1; }\n}";
+        let stripped = strip_implements_clauses(impl_src);
+        assert!(
+            !stripped.contains("implements") && !stripped.contains("Disposable"),
+            "multi-line implements clause with comment brace should be stripped: {stripped:?}"
+        );
+        let parser = CanonicalEs2020Parser;
+        crate::parser::Es2020Parser::parse(&parser, stripped.as_str(), ParseGoal::Script)
+            .expect("stripped multi-line implements class must parse as valid ES2020");
+
+        let generic_constraint_impl = "if (a < b) { class Boxed<T extends { a: number }> implements Disposable { run() {} } }";
+        let stripped_generic = strip_implements_clauses(generic_constraint_impl);
+        assert!(
+            !stripped_generic.contains("implements") && !stripped_generic.contains("Disposable"),
+            "generic constraint braces must not break class header detection: {stripped_generic:?}"
+        );
+
+        // Object property `{ class: implements }` and member `obj.class` are NOT class headers.
+        let obj_prop = "const obj = { class: implements }; function f() {}";
+        assert_eq!(strip_implements_clauses(obj_prop), obj_prop);
+        let member_access = "const x = obj.class\nconst implements = 1; function f() {}";
+        assert_eq!(strip_implements_clauses(member_access), member_access);
     }
 }

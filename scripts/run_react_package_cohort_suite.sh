@@ -5,7 +5,7 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
 target_dir="${CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_react_package_cohort}"
 artifact_root_setting="${REACT_PACKAGE_COHORT_ARTIFACT_ROOT:-artifacts/react_package_cohort}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
@@ -19,16 +19,34 @@ esac
 run_dir="${artifact_root}/${timestamp}"
 mkdir -p "$run_dir"
 
+use_rch=true
 if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for react package cohort heavy commands" >&2
-  exit 2
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "rch is required for react package cohort heavy commands" >&2
+    exit 2
+  fi
 fi
 
 run_rch() {
-  timeout "${rch_timeout_seconds}" rch exec --color never -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "$@"
+  if [[ "$use_rch" == true ]]; then
+    timeout "${rch_timeout_seconds}" rch exec --require-remote --color never -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  else
+    timeout "${rch_timeout_seconds}" env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  fi
 }
 
 rch_reject_local_fallback() {
@@ -73,7 +91,7 @@ run_step() {
     fi
   fi
 
-  if ! verify_rch_log "$command_text" "$log_path"; then
+  if [[ "$use_rch" == true ]] && ! verify_rch_log "$command_text" "$log_path"; then
     rm -f "$log_path"
     return 1
   fi
@@ -82,16 +100,18 @@ run_step() {
 }
 
 generate_bundle() {
-  local command_text="cargo run -p frankenengine-engine --bin franken_react_package_cohort -- --out-dir ${run_dir}"
+  local command_text="cargo run -p frankenengine-engine --features governance-surfaces --bin franken_react_package_cohort -- --out-dir ${run_dir}"
   local log_path
   local worker
 
   echo "==> ${command_text}"
   log_path="$(mktemp)"
 
-  if ! run_rch cargo run -p frankenengine-engine --bin franken_react_package_cohort -- --out-dir "${run_dir}" \
-    > >(tee "$log_path") 2>&1; then
-    if grep -Eq 'Remote command finished: exit=0' "$log_path"; then
+  local -a bundle_cmd=(
+    cargo run -p frankenengine-engine --features governance-surfaces --bin franken_react_package_cohort -- --out-dir "${run_dir}" # rch-cargo-allow: delegated to run_rch
+  )
+  if ! run_rch "${bundle_cmd[@]}" > >(tee "$log_path") 2>&1; then
+    if [[ "$use_rch" == true ]] && grep -Eq 'Remote command finished: exit=0' "$log_path"; then
       echo "==> recovered: remote execution succeeded; artifact retrieval timed out" | tee -a "$log_path"
     else
       rm -f "$log_path"
@@ -99,21 +119,23 @@ generate_bundle() {
     fi
   fi
 
-  if ! verify_rch_log "$command_text" "$log_path"; then
-    rm -f "$log_path"
-    return 1
-  fi
+  if [[ "$use_rch" == true ]]; then
+    if ! verify_rch_log "$command_text" "$log_path"; then
+      rm -f "$log_path"
+      return 1
+    fi
 
-  worker="$(
-    sed -n 's/.*Selected worker: \([^ ]*\) at .*/\1/p' "$log_path" | tail -n 1
-  )"
-  if [[ -z "$worker" ]]; then
-    echo "failed to determine rch worker for artifact sync" >&2
-    rm -f "$log_path"
-    return 1
-  fi
+    worker="$(
+      sed -n 's/.*Selected worker: \([^ ]*\) at .*/\1/p' "$log_path" | tail -n 1
+    )"
+    if [[ -z "$worker" ]]; then
+      echo "failed to determine rch worker for artifact sync" >&2
+      rm -f "$log_path"
+      return 1
+    fi
 
-  scp -q -r "${worker}:${run_dir}/." "$run_dir/"
+    scp -q -r "${worker}:${run_dir}/." "$run_dir/"
+  fi
   rm -f "$log_path"
 }
 
@@ -121,29 +143,29 @@ run_mode() {
   case "$mode" in
     check)
       run_step \
-        "cargo check -p frankenengine-engine --test react_package_cohort_integration --bin franken_react_package_cohort" \
-        cargo check -p frankenengine-engine --test react_package_cohort_integration --bin franken_react_package_cohort
+        "cargo check -p frankenengine-engine --features governance-surfaces --test react_package_cohort_integration --bin franken_react_package_cohort" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test react_package_cohort_integration --bin franken_react_package_cohort # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     test)
       run_step \
-        "cargo test -p frankenengine-engine --test react_package_cohort_integration -- --nocapture" \
-        cargo test -p frankenengine-engine --test react_package_cohort_integration -- --nocapture
+        "cargo test -p frankenengine-engine --features governance-surfaces --test react_package_cohort_integration -- --nocapture" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test react_package_cohort_integration -- --nocapture # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     clippy)
       run_step \
-        "cargo clippy -p frankenengine-engine --test react_package_cohort_integration --bin franken_react_package_cohort -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test react_package_cohort_integration --bin franken_react_package_cohort -- -D warnings
+        "cargo clippy -p frankenengine-engine --features governance-surfaces --test react_package_cohort_integration --bin franken_react_package_cohort -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test react_package_cohort_integration --bin franken_react_package_cohort -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     ci)
       run_step \
-        "cargo check -p frankenengine-engine --test react_package_cohort_integration --bin franken_react_package_cohort" \
-        cargo check -p frankenengine-engine --test react_package_cohort_integration --bin franken_react_package_cohort
+        "cargo check -p frankenengine-engine --features governance-surfaces --test react_package_cohort_integration --bin franken_react_package_cohort" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test react_package_cohort_integration --bin franken_react_package_cohort # rch-cargo-allow: delegated to run_step -> run_rch
       run_step \
-        "cargo test -p frankenengine-engine --test react_package_cohort_integration -- --nocapture" \
-        cargo test -p frankenengine-engine --test react_package_cohort_integration -- --nocapture
+        "cargo test -p frankenengine-engine --features governance-surfaces --test react_package_cohort_integration -- --nocapture" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test react_package_cohort_integration -- --nocapture # rch-cargo-allow: delegated to run_step -> run_rch
       run_step \
-        "cargo clippy -p frankenengine-engine --test react_package_cohort_integration --bin franken_react_package_cohort -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test react_package_cohort_integration --bin franken_react_package_cohort -- -D warnings
+        "cargo clippy -p frankenengine-engine --features governance-surfaces --test react_package_cohort_integration --bin franken_react_package_cohort -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test react_package_cohort_integration --bin franken_react_package_cohort -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     *)
       echo "usage: $0 [check|test|clippy|ci]" >&2

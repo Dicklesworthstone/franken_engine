@@ -5,7 +5,7 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
 cargo_build_jobs="${CARGO_BUILD_JOBS:-1}"
 artifact_root="${RGC_METADATA_SUBSTRATE_EVIDENCE_ARTIFACT_ROOT:-artifacts/rgc_metadata_substrate_evidence}"
 run_stamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -62,18 +62,37 @@ cleanup_registered_temp_paths() {
 
 trap cleanup_registered_temp_paths EXIT
 
+use_rch=true
 if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for metadata substrate evidence heavy commands" >&2
-  exit 2
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "rch is required for metadata substrate evidence heavy commands" >&2
+    exit 2
+  fi
 fi
 
 run_rch() {
-  RCH_EXEC_TIMEOUT_SECONDS="${rch_timeout_seconds}" \
-    rch exec -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
-    "$@"
+  if [[ "$use_rch" == true ]]; then
+    RCH_EXEC_TIMEOUT_SECONDS="${rch_timeout_seconds}" \
+      rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  else
+    env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  fi
 }
 
 run_rch_strict_logged() {
@@ -158,6 +177,7 @@ run_step() {
 
   if [[ "${run_rc}" -ne 0 ]]; then
     failed_command="${command_text} (exit=${run_rc})"
+    echo "metadata substrate evidence step failed: ${failed_command}" >&2
     return "${run_rc}"
   fi
 }
@@ -204,38 +224,38 @@ emit_run_artifact_paths() {
 case "${mode}" in
   check)
     run_step \
-      "cargo check -p frankenengine-engine --bin franken_metadata_substrate_evidence --test metadata_substrate_evidence_cli" \
-      cargo check -p frankenengine-engine --bin franken_metadata_substrate_evidence --test metadata_substrate_evidence_cli
+      "cargo check -p frankenengine-engine --features governance-surfaces --bin franken_metadata_substrate_evidence --test metadata_substrate_evidence_cli" \
+      cargo check -p frankenengine-engine --features governance-surfaces --bin franken_metadata_substrate_evidence --test metadata_substrate_evidence_cli # rch-cargo-allow: delegated to run_step -> run_rch
     ;;
   test)
     run_step \
-      "cargo test -p frankenengine-engine --test metadata_substrate_evidence_cli" \
-      cargo test -p frankenengine-engine --test metadata_substrate_evidence_cli
+      "cargo test -p frankenengine-engine --features governance-surfaces --test metadata_substrate_evidence_cli" \
+      cargo test -p frankenengine-engine --features governance-surfaces --test metadata_substrate_evidence_cli # rch-cargo-allow: delegated to run_step -> run_rch
     ;;
   clippy)
     run_step \
-      "cargo clippy -p frankenengine-engine --bin franken_metadata_substrate_evidence --test metadata_substrate_evidence_cli -- -D warnings" \
-      cargo clippy -p frankenengine-engine --bin franken_metadata_substrate_evidence --test metadata_substrate_evidence_cli -- -D warnings
+      "cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_metadata_substrate_evidence --test metadata_substrate_evidence_cli -- -D warnings" \
+      cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_metadata_substrate_evidence --test metadata_substrate_evidence_cli -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
     ;;
   run)
     run_step \
-      "cargo run -p frankenengine-engine --bin franken_metadata_substrate_evidence -- --out-dir ${run_dir}" \
-      cargo run -p frankenengine-engine --bin franken_metadata_substrate_evidence -- --out-dir "${run_dir}"
+      "cargo run -p frankenengine-engine --features governance-surfaces --bin franken_metadata_substrate_evidence -- --out-dir ${run_dir}" \
+      cargo run -p frankenengine-engine --features governance-surfaces --bin franken_metadata_substrate_evidence -- --out-dir "${run_dir}" # rch-cargo-allow: delegated to run_step -> run_rch
     emit_run_artifact_paths "${run_dir}"
     ;;
   ci)
     run_step \
-      "cargo check -p frankenengine-engine --bin franken_metadata_substrate_evidence --test metadata_substrate_evidence_cli" \
-      cargo check -p frankenengine-engine --bin franken_metadata_substrate_evidence --test metadata_substrate_evidence_cli
+      "cargo check -p frankenengine-engine --features governance-surfaces --bin franken_metadata_substrate_evidence --test metadata_substrate_evidence_cli" \
+      cargo check -p frankenengine-engine --features governance-surfaces --bin franken_metadata_substrate_evidence --test metadata_substrate_evidence_cli # rch-cargo-allow: delegated to run_step -> run_rch
     run_step \
-      "cargo test -p frankenengine-engine --test metadata_substrate_evidence_cli" \
-      cargo test -p frankenengine-engine --test metadata_substrate_evidence_cli
+      "cargo test -p frankenengine-engine --features governance-surfaces --test metadata_substrate_evidence_cli" \
+      cargo test -p frankenengine-engine --features governance-surfaces --test metadata_substrate_evidence_cli # rch-cargo-allow: delegated to run_step -> run_rch
     run_step \
-      "cargo clippy -p frankenengine-engine --bin franken_metadata_substrate_evidence --test metadata_substrate_evidence_cli -- -D warnings" \
-      cargo clippy -p frankenengine-engine --bin franken_metadata_substrate_evidence --test metadata_substrate_evidence_cli -- -D warnings
+      "cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_metadata_substrate_evidence --test metadata_substrate_evidence_cli -- -D warnings" \
+      cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_metadata_substrate_evidence --test metadata_substrate_evidence_cli -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
     run_step \
-      "cargo run -p frankenengine-engine --bin franken_metadata_substrate_evidence -- --out-dir ${run_dir}" \
-      cargo run -p frankenengine-engine --bin franken_metadata_substrate_evidence -- --out-dir "${run_dir}"
+      "cargo run -p frankenengine-engine --features governance-surfaces --bin franken_metadata_substrate_evidence -- --out-dir ${run_dir}" \
+      cargo run -p frankenengine-engine --features governance-surfaces --bin franken_metadata_substrate_evidence -- --out-dir "${run_dir}" # rch-cargo-allow: delegated to run_step -> run_rch
     emit_run_artifact_paths "${run_dir}"
     ;;
   *)

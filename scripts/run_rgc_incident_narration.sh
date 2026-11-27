@@ -26,6 +26,15 @@ cd "$script_dir/.."
 source "$script_dir/dw/lib/dw_e2e_lib.sh"
 
 mode="${1:-ci}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${script_dir}/../rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
+if [[ "${DW_RUN_LOCAL:-0}" != "1" ]] && ! command -v rch >/dev/null 2>&1; then
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    DW_RUN_LOCAL=1
+  else
+    echo "error: rch is required for rgc_incident_narration cargo runs (set DW_RUN_LOCAL=1 to opt in locally)" >&2
+    exit 2
+  fi
+fi
 dw_begin "rgc_incident_narration" "$mode"
 
 dw_rustflags="$(dw_compose_linker_policy_rustflags "${RUSTFLAGS:--C linker=cc -Clinker-features=-lld}")"
@@ -36,34 +45,42 @@ printf -v dw_rustflags_shell '%q' "$dw_rustflags"
 dw_cargo() {
   if [[ "${DW_RUN_LOCAL:-0}" == "1" ]]; then
     env -u CARGO_ENCODED_RUSTFLAGS RCH_CARGO_WRAPPER_BYPASS=1 \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
       ${DW_CARGO_TARGET_DIR:+CARGO_TARGET_DIR="$DW_CARGO_TARGET_DIR"} \
       RUSTFLAGS="$dw_rustflags" \
       "$@"
   else
     env -u CARGO_ENCODED_RUSTFLAGS \
-      rch exec -- env -u CARGO_ENCODED_RUSTFLAGS \
-      CARGO_INCREMENTAL=0 RUSTFLAGS="$dw_rustflags" "$@"
+      rch exec --require-remote -- env -u CARGO_ENCODED_RUSTFLAGS \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+      RUSTFLAGS="$dw_rustflags" "$@"
   fi
 }
 
 dw_cargo_label() {
   if [[ "${DW_RUN_LOCAL:-0}" == "1" ]]; then
-    printf 'DW_RUN_LOCAL env -u CARGO_ENCODED_RUSTFLAGS RCH_CARGO_WRAPPER_BYPASS=1 RUSTFLAGS=%s %s' "$dw_rustflags_shell" "$*"
+    printf 'DW_RUN_LOCAL env -u CARGO_ENCODED_RUSTFLAGS RCH_CARGO_WRAPPER_BYPASS=1 RUSTUP_TOOLCHAIN=%s RUSTFLAGS=%s %s' "$toolchain" "$dw_rustflags_shell" "$*"
   else
-    printf 'env -u CARGO_ENCODED_RUSTFLAGS rch exec -- env -u CARGO_ENCODED_RUSTFLAGS CARGO_INCREMENTAL=0 RUSTFLAGS=%s %s' "$dw_rustflags_shell" "$*"
+    printf 'env -u CARGO_ENCODED_RUSTFLAGS rch exec --require-remote -- env -u CARGO_ENCODED_RUSTFLAGS RUSTUP_TOOLCHAIN=%s CARGO_INCREMENTAL=0 RUSTFLAGS=%s %s' "$toolchain" "$dw_rustflags_shell" "$*"
   fi
 }
 
 run_check() {
-  dw_run_step "$(dw_cargo_label cargo check -p frankenengine-engine --test rgc_incident_narration)" \
+  local label
+  label="$(dw_cargo_label cargo check -p frankenengine-engine --features governance-surfaces --test rgc_incident_narration)" # rch-cargo-allow: label only
+  dw_run_step "$label" \
     dw_cargo \
-      cargo check -p frankenengine-engine --test rgc_incident_narration
+      cargo check -p frankenengine-engine --features governance-surfaces --test rgc_incident_narration # rch-cargo-allow: delegated to dw_cargo
 }
 
 run_clippy() {
-  dw_run_step "$(dw_cargo_label cargo clippy -p frankenengine-engine --test rgc_incident_narration -- -D warnings)" \
+  local label
+  label="$(dw_cargo_label cargo clippy -p frankenengine-engine --features governance-surfaces --test rgc_incident_narration -- -D warnings)" # rch-cargo-allow: label only
+  dw_run_step "$label" \
     dw_cargo \
-      cargo clippy -p frankenengine-engine --test rgc_incident_narration -- -D warnings
+      cargo clippy -p frankenengine-engine --features governance-surfaces --test rgc_incident_narration -- -D warnings # rch-cargo-allow: delegated to dw_cargo
 }
 
 # Extract the single-line JSON verdict marker printed by the gate lane into
@@ -91,15 +108,18 @@ extract_verdict_report() {
 }
 
 run_tests() {
+  local lib_label int_label
   # Receipt schema + replay-check unit lanes (bd-cixqu.24.2 + this bead).
-  dw_run_step "$(dw_cargo_label cargo test -p frankenengine-engine --lib galaxy_brain_explainability::tests::narration_)" \
+  lib_label="$(dw_cargo_label cargo test -p frankenengine-engine --features governance-surfaces --lib galaxy_brain_explainability::tests::narration_)" # rch-cargo-allow: label only
+  dw_run_step "$lib_label" \
     dw_cargo_results dw_cargo \
-      cargo test -p frankenengine-engine --lib galaxy_brain_explainability::tests::narration_
+      cargo test -p frankenengine-engine --features governance-surfaces --lib galaxy_brain_explainability::tests::narration_ # rch-cargo-allow: delegated to dw_cargo
   # Integration lanes: byte-identical replay, perturbation divergence with a
   # diff, and the verdict-marker emission the report is built from.
-  dw_run_step "$(dw_cargo_label cargo test -p frankenengine-engine --test rgc_incident_narration -- --nocapture)" \
+  int_label="$(dw_cargo_label cargo test -p frankenengine-engine --features governance-surfaces --test rgc_incident_narration -- --nocapture)" # rch-cargo-allow: label only
+  dw_run_step "$int_label" \
     dw_cargo_results dw_cargo \
-      cargo test -p frankenengine-engine --test rgc_incident_narration -- --nocapture
+      cargo test -p frankenengine-engine --features governance-surfaces --test rgc_incident_narration -- --nocapture # rch-cargo-allow: delegated to dw_cargo
   extract_verdict_report
 }
 

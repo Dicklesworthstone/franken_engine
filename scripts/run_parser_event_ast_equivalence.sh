@@ -9,8 +9,8 @@ parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
 scenario="${PARSER_EVENT_AST_EQUIVALENCE_SCENARIO:-parity}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
-target_dir="${CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_parser_event_ast_equivalence}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
+target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_parser_event_ast_equivalence}"
 artifact_root="${PARSER_EVENT_AST_EQUIVALENCE_ARTIFACT_ROOT:-artifacts/parser_event_ast_equivalence}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
 cargo_build_jobs="${CARGO_BUILD_JOBS:-1}"
@@ -40,9 +40,14 @@ replay_command="PARSER_EVENT_AST_EQUIVALENCE_SCENARIO=${scenario} ${0} ${mode}"
 
 mkdir -p "$run_dir"
 
+use_rch=true
 if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for parser event->AST equivalence heavy commands" >&2
-  exit 2
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "rch is required for parser event->AST equivalence heavy commands" >&2
+    exit 2
+  fi
 fi
 
 if ! command -v jq >/dev/null 2>&1; then
@@ -51,12 +56,27 @@ if ! command -v jq >/dev/null 2>&1; then
 fi
 
 run_rch() {
-  timeout "${rch_timeout_seconds}" \
-    rch exec -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
-    "$@"
+  if [[ "$use_rch" == true ]]; then
+    timeout "${rch_timeout_seconds}" \
+      rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  else
+    timeout "${rch_timeout_seconds}" \
+      env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  fi
 }
 
 rch_reject_local_fallback() {
@@ -107,13 +127,18 @@ run_step() {
 
   if ! run_rch "$@" > >(tee "$log_path") 2>&1; then
     remote_exit_code="$(rch_last_remote_exit_code "$log_path")"
-    if [[ "$remote_exit_code" == "0" ]] && rch_has_recoverable_artifact_timeout "$log_path"; then
+    if [[ "$use_rch" == true && "$remote_exit_code" == "0" ]] && rch_has_recoverable_artifact_timeout "$log_path"; then
       echo "==> recovered: remote execution succeeded; artifact retrieval timed out" | tee -a "$log_path"
     else
       rm -f "$log_path"
       failed_command="$command_text"
       return 1
     fi
+  fi
+
+  if [[ "$use_rch" != true ]]; then
+    rm -f "$log_path"
+    return 0
   fi
 
   remote_exit_code="$(rch_last_remote_exit_code "$log_path")"
@@ -147,50 +172,63 @@ run_step() {
 }
 
 run_test_scenario() {
+  local -a cmd=()
   case "${scenario}" in
     parity)
+      cmd=(
+        cargo test -p frankenengine-engine --features governance-surfaces --test parser_event_ast_equivalence -- # rch-cargo-allow: delegated to run_step -> run_rch
+        --skip parser_event_ast_equivalence_failure_case_has_replayable_error_codes
+        --skip parser_event_ast_equivalence_tamper_detection_is_deterministic
+        --skip parser_event_ast_equivalence_replay_scenarios_are_deterministic
+      )
       run_step \
-        "cargo test -p frankenengine-engine --test parser_event_ast_equivalence -- --skip parser_event_ast_equivalence_failure_case_has_replayable_error_codes --skip parser_event_ast_equivalence_tamper_detection_is_deterministic --skip parser_event_ast_equivalence_replay_scenarios_are_deterministic" \
-        cargo test -p frankenengine-engine --test parser_event_ast_equivalence -- \
-          --skip parser_event_ast_equivalence_failure_case_has_replayable_error_codes \
-          --skip parser_event_ast_equivalence_tamper_detection_is_deterministic \
-          --skip parser_event_ast_equivalence_replay_scenarios_are_deterministic || return $?
+        "cargo test -p frankenengine-engine --features governance-surfaces --test parser_event_ast_equivalence -- --skip parser_event_ast_equivalence_failure_case_has_replayable_error_codes --skip parser_event_ast_equivalence_tamper_detection_is_deterministic --skip parser_event_ast_equivalence_replay_scenarios_are_deterministic" \
+        "${cmd[@]}" || return $?
       ;;
     malformed)
+      cmd=(
+        cargo test -p frankenengine-engine --features governance-surfaces --test parser_event_ast_equivalence -- # rch-cargo-allow: delegated to run_step -> run_rch
+        --skip parser_event_ast_equivalence_success_cases_have_hash_parity_and_stable_witnesses
+        --skip parser_event_ast_equivalence_tamper_detection_is_deterministic
+        --skip parser_event_ast_equivalence_replay_scenarios_are_deterministic
+      )
       run_step \
-        "cargo test -p frankenengine-engine --test parser_event_ast_equivalence -- --skip parser_event_ast_equivalence_success_cases_have_hash_parity_and_stable_witnesses --skip parser_event_ast_equivalence_tamper_detection_is_deterministic --skip parser_event_ast_equivalence_replay_scenarios_are_deterministic" \
-        cargo test -p frankenengine-engine --test parser_event_ast_equivalence -- \
-          --skip parser_event_ast_equivalence_success_cases_have_hash_parity_and_stable_witnesses \
-          --skip parser_event_ast_equivalence_tamper_detection_is_deterministic \
-          --skip parser_event_ast_equivalence_replay_scenarios_are_deterministic || return $?
+        "cargo test -p frankenengine-engine --features governance-surfaces --test parser_event_ast_equivalence -- --skip parser_event_ast_equivalence_success_cases_have_hash_parity_and_stable_witnesses --skip parser_event_ast_equivalence_tamper_detection_is_deterministic --skip parser_event_ast_equivalence_replay_scenarios_are_deterministic" \
+        "${cmd[@]}" || return $?
       ;;
     tamper)
+      cmd=(
+        cargo test -p frankenengine-engine --features governance-surfaces --test parser_event_ast_equivalence -- # rch-cargo-allow: delegated to run_step -> run_rch
+        --skip parser_event_ast_equivalence_success_cases_have_hash_parity_and_stable_witnesses
+        --skip parser_event_ast_equivalence_failure_case_has_replayable_error_codes
+        --skip parser_event_ast_equivalence_replay_scenarios_are_deterministic
+      )
       run_step \
-        "cargo test -p frankenengine-engine --test parser_event_ast_equivalence -- --skip parser_event_ast_equivalence_success_cases_have_hash_parity_and_stable_witnesses --skip parser_event_ast_equivalence_failure_case_has_replayable_error_codes --skip parser_event_ast_equivalence_replay_scenarios_are_deterministic" \
-        cargo test -p frankenengine-engine --test parser_event_ast_equivalence -- \
-          --skip parser_event_ast_equivalence_success_cases_have_hash_parity_and_stable_witnesses \
-          --skip parser_event_ast_equivalence_failure_case_has_replayable_error_codes \
-          --skip parser_event_ast_equivalence_replay_scenarios_are_deterministic || return $?
+        "cargo test -p frankenengine-engine --features governance-surfaces --test parser_event_ast_equivalence -- --skip parser_event_ast_equivalence_success_cases_have_hash_parity_and_stable_witnesses --skip parser_event_ast_equivalence_failure_case_has_replayable_error_codes --skip parser_event_ast_equivalence_replay_scenarios_are_deterministic" \
+        "${cmd[@]}" || return $?
       ;;
     replay)
+      cmd=(
+        cargo test -p frankenengine-engine --features governance-surfaces --test parser_event_ast_equivalence -- # rch-cargo-allow: delegated to run_step -> run_rch
+        --skip parser_event_ast_equivalence_success_cases_have_hash_parity_and_stable_witnesses
+        --skip parser_event_ast_equivalence_failure_case_has_replayable_error_codes
+        --skip parser_event_ast_equivalence_tamper_detection_is_deterministic
+      )
       run_step \
-        "cargo test -p frankenengine-engine --test parser_event_ast_equivalence -- --skip parser_event_ast_equivalence_success_cases_have_hash_parity_and_stable_witnesses --skip parser_event_ast_equivalence_failure_case_has_replayable_error_codes --skip parser_event_ast_equivalence_tamper_detection_is_deterministic" \
-        cargo test -p frankenengine-engine --test parser_event_ast_equivalence -- \
-          --skip parser_event_ast_equivalence_success_cases_have_hash_parity_and_stable_witnesses \
-          --skip parser_event_ast_equivalence_failure_case_has_replayable_error_codes \
-          --skip parser_event_ast_equivalence_tamper_detection_is_deterministic || return $?
+        "cargo test -p frankenengine-engine --features governance-surfaces --test parser_event_ast_equivalence -- --skip parser_event_ast_equivalence_success_cases_have_hash_parity_and_stable_witnesses --skip parser_event_ast_equivalence_failure_case_has_replayable_error_codes --skip parser_event_ast_equivalence_tamper_detection_is_deterministic" \
+        "${cmd[@]}" || return $?
       ;;
     full)
-      run_step "cargo test -p frankenengine-engine --test parser_event_ast_equivalence" \
-        cargo test -p frankenengine-engine --test parser_event_ast_equivalence || return $?
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test parser_event_ast_equivalence" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test parser_event_ast_equivalence || return $? # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     matrix)
       run_step \
-        "cargo test -p frankenengine-engine --test parser_event_ast_equivalence -- --exact parser_event_ast_equivalence_matrix_dimensions_contract_is_complete" \
-        cargo test -p frankenengine-engine --test parser_event_ast_equivalence -- --exact parser_event_ast_equivalence_matrix_dimensions_contract_is_complete || return $?
+        "cargo test -p frankenengine-engine --features governance-surfaces --test parser_event_ast_equivalence -- --exact parser_event_ast_equivalence_matrix_dimensions_contract_is_complete" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test parser_event_ast_equivalence -- --exact parser_event_ast_equivalence_matrix_dimensions_contract_is_complete || return $? # rch-cargo-allow: delegated to run_step -> run_rch
       run_step \
-        "cargo test -p frankenengine-engine --test parser_event_ast_equivalence -- --exact parser_event_ast_equivalence_cases_cover_required_matrix_tiers" \
-        cargo test -p frankenengine-engine --test parser_event_ast_equivalence -- --exact parser_event_ast_equivalence_cases_cover_required_matrix_tiers || return $?
+        "cargo test -p frankenengine-engine --features governance-surfaces --test parser_event_ast_equivalence -- --exact parser_event_ast_equivalence_cases_cover_required_matrix_tiers" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test parser_event_ast_equivalence -- --exact parser_event_ast_equivalence_cases_cover_required_matrix_tiers || return $? # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
   esac
 }
@@ -198,22 +236,22 @@ run_test_scenario() {
 run_mode() {
   case "${mode}" in
     check)
-      run_step "cargo check -p frankenengine-engine --test parser_event_ast_equivalence" \
-        cargo check -p frankenengine-engine --test parser_event_ast_equivalence || return $?
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test parser_event_ast_equivalence" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test parser_event_ast_equivalence || return $? # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     test)
       run_test_scenario || return $?
       ;;
     clippy)
-      run_step "cargo clippy -p frankenengine-engine --test parser_event_ast_equivalence -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test parser_event_ast_equivalence -- -D warnings || return $?
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test parser_event_ast_equivalence -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test parser_event_ast_equivalence -- -D warnings || return $? # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     ci)
-      run_step "cargo check -p frankenengine-engine --test parser_event_ast_equivalence" \
-        cargo check -p frankenengine-engine --test parser_event_ast_equivalence || return $?
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test parser_event_ast_equivalence" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test parser_event_ast_equivalence || return $? # rch-cargo-allow: delegated to run_step -> run_rch
       run_test_scenario || return $?
-      run_step "cargo clippy -p frankenengine-engine --test parser_event_ast_equivalence -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test parser_event_ast_equivalence -- -D warnings || return $?
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test parser_event_ast_equivalence -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test parser_event_ast_equivalence -- -D warnings || return $? # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     *)
       echo "usage: $0 [check|test|clippy|ci]" >&2

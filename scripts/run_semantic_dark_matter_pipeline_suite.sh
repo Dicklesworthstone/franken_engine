@@ -5,9 +5,9 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly-2026-04-22}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
-default_target_dir="/tmp/rch_target_franken_engine_semantic_dark_matter_pipeline_${timestamp}_$$"
+default_target_dir="${root_dir}/target_rch_semantic_dark_matter_pipeline_${timestamp}_$$"
 target_dir="${CARGO_TARGET_DIR:-${default_target_dir}}"
 artifact_root="${SEMANTIC_DARK_MATTER_PIPELINE_ARTIFACT_ROOT:-artifacts/semantic_dark_matter_pipeline}"
 run_dir="${artifact_root}/${timestamp}"
@@ -28,11 +28,34 @@ replay_command="./scripts/e2e/semantic_dark_matter_pipeline_replay.sh ${mode}"
 
 mkdir -p "$run_dir" "$step_logs_dir"
 
+use_rch=true
+if ! command -v rch >/dev/null 2>&1; then
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "error: rch is required for semantic dark-matter pipeline suite" >&2
+    exit 2
+  fi
+fi
+
 run_rch() {
-  timeout "${rch_timeout_seconds}" rch exec -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "$@"
+  if [[ "$use_rch" == true ]]; then
+    timeout "${rch_timeout_seconds}" rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  else
+    timeout "${rch_timeout_seconds}" env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  fi
 }
 
 declare -a commands_run=()
@@ -112,29 +135,29 @@ run_mode() {
   case "$mode" in
     check)
       run_step \
-        "cargo check -p frankenengine-engine --test semantic_dark_matter_engine_integration" \
-        cargo check -p frankenengine-engine --test semantic_dark_matter_engine_integration
+        "cargo check -p frankenengine-engine --features governance-surfaces --test semantic_dark_matter_engine_integration" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test semantic_dark_matter_engine_integration # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     test)
       run_step \
-        "cargo test -p frankenengine-engine --test semantic_dark_matter_engine_integration -- --nocapture" \
-        cargo test -p frankenengine-engine --test semantic_dark_matter_engine_integration -- --nocapture
+        "cargo test -p frankenengine-engine --features governance-surfaces --test semantic_dark_matter_engine_integration -- --nocapture" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test semantic_dark_matter_engine_integration -- --nocapture # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     clippy)
       run_step \
-        "cargo clippy -p frankenengine-engine --test semantic_dark_matter_engine_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test semantic_dark_matter_engine_integration -- -D warnings
+        "cargo clippy -p frankenengine-engine --features governance-surfaces --test semantic_dark_matter_engine_integration -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test semantic_dark_matter_engine_integration -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     ci)
       run_step \
-        "cargo check -p frankenengine-engine --test semantic_dark_matter_engine_integration" \
-        cargo check -p frankenengine-engine --test semantic_dark_matter_engine_integration
+        "cargo check -p frankenengine-engine --features governance-surfaces --test semantic_dark_matter_engine_integration" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test semantic_dark_matter_engine_integration # rch-cargo-allow: delegated to run_step -> run_rch
       run_step \
-        "cargo test -p frankenengine-engine --test semantic_dark_matter_engine_integration -- --nocapture" \
-        cargo test -p frankenengine-engine --test semantic_dark_matter_engine_integration -- --nocapture
+        "cargo test -p frankenengine-engine --features governance-surfaces --test semantic_dark_matter_engine_integration -- --nocapture" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test semantic_dark_matter_engine_integration -- --nocapture # rch-cargo-allow: delegated to run_step -> run_rch
       run_step \
-        "cargo clippy -p frankenengine-engine --test semantic_dark_matter_engine_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test semantic_dark_matter_engine_integration -- -D warnings
+        "cargo clippy -p frankenengine-engine --features governance-surfaces --test semantic_dark_matter_engine_integration -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test semantic_dark_matter_engine_integration -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     *)
       echo "usage: $0 [check|test|clippy|ci]" >&2

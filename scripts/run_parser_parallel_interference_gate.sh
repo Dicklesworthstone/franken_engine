@@ -8,14 +8,14 @@ source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
 artifact_root="${PARSER_PARALLEL_INTERFERENCE_ARTIFACT_ROOT:-artifacts/parser_parallel_interference}"
 scenario_id="${PARSER_PARALLEL_INTERFERENCE_SCENARIO:-psrp-05-4-2}"
 arch_profile="${PARSER_PARALLEL_INTERFERENCE_ARCH_PROFILE:-${PARSER_FRONTIER_RUST_HOST}}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
 rch_build_timeout_sec="${RCH_BUILD_TIMEOUT_SEC:-${RCH_BUILD_TIMEOUT_SECONDS:-${rch_timeout_seconds}}}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
-default_target_dir_root="${PARSER_PARALLEL_INTERFERENCE_TARGET_DIR_ROOT:-/var/tmp/rch_target_franken_engine_parser_parallel_interference}"
+default_target_dir_root="${PARSER_PARALLEL_INTERFERENCE_TARGET_DIR_ROOT:-${root_dir}/target_rch_parser_parallel_interference}"
 if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
   target_dir="${CARGO_TARGET_DIR}"
   target_dir_strategy="explicit-env"
@@ -75,26 +75,47 @@ replay_command="env -u CARGO_ENCODED_RUSTFLAGS RUSTFLAGS=${parser_parallel_rustf
 
 mkdir -p "$run_dir"
 
+use_rch=true
 if ! command -v rch >/dev/null 2>&1; then
-  echo "error: rch is required for parser parallel interference gate runs" >&2
-  exit 2
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "error: rch is required for parser parallel interference gate runs" >&2
+    exit 2
+  fi
 fi
 
 run_rch() {
-  env -u CARGO_ENCODED_RUSTFLAGS \
-    RCH_BUILD_TIMEOUT_SEC="${rch_build_timeout_sec}" \
-    RCH_BUILD_TIMEOUT_SECONDS="${rch_build_timeout_sec}" \
-    timeout "${rch_timeout_seconds}" \
-    rch exec -- env -u CARGO_ENCODED_RUSTFLAGS \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "RUSTFLAGS=${parser_parallel_rustflags}" \
-    "$@"
+  if [[ "$use_rch" == true ]]; then
+    env -u CARGO_ENCODED_RUSTFLAGS \
+      RCH_BUILD_TIMEOUT_SEC="${rch_build_timeout_sec}" \
+      RCH_BUILD_TIMEOUT_SECONDS="${rch_build_timeout_sec}" \
+      timeout "${rch_timeout_seconds}" \
+      rch exec --require-remote -- env -u CARGO_ENCODED_RUSTFLAGS \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "RUSTFLAGS=${parser_parallel_rustflags}" \
+      "$@"
+  else
+    env -u CARGO_ENCODED_RUSTFLAGS \
+      timeout "${rch_timeout_seconds}" \
+      env -u CARGO_ENCODED_RUSTFLAGS \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "RUSTFLAGS=${parser_parallel_rustflags}" \
+      "$@"
+  fi
 }
 
 rch_strip_ansi() {
   local input="$1"
-  sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g' "$input"
+  sed -E $'s/\x1B\\[[0-9;]*[[:alpha:]]//g' "$input"
 }
 
 rch_reject_local_fallback() {
@@ -180,6 +201,18 @@ run_step() {
   echo "==> $command_text"
 
   run_rch "$@" > >(tee "$log_path") 2>&1 || run_rch_status=$?
+  if [[ "$use_rch" != true ]]; then
+    if [[ "$run_rch_status" -ne 0 ]]; then
+      failed_command="$command_text"
+      return 1
+    fi
+    if [[ "$command_text" == *"--exact"* ]] && rch_exact_filter_ran_zero_tests "$log_path"; then
+      echo "rch exact-filter step matched zero tests; failing closed" | tee -a "$log_path"
+      failed_command="${command_text} (zero-tests-matched-exact-filter)"
+      return 1
+    fi
+    return 0
+  fi
   remote_exit_code="$(rch_last_remote_exit_code "$log_path")"
   reported_timeout="$(rch_reported_timeout_seconds "$log_path")"
 
@@ -245,60 +278,61 @@ run_step() {
 
 run_test_lane() {
   run_step \
-    "cargo test -p frankenengine-engine --lib -- --exact parallel_parser::tests::chunk_plan_worker_count_capped_to_input_bytes" \
-    cargo test -p frankenengine-engine --lib -- --exact parallel_parser::tests::chunk_plan_worker_count_capped_to_input_bytes
+    "cargo test -p frankenengine-engine --features governance-surfaces --lib -- --exact parallel_parser::tests::chunk_plan_worker_count_capped_to_input_bytes" \
+    cargo test -p frankenengine-engine --features governance-surfaces --lib -- --exact parallel_parser::tests::chunk_plan_worker_count_capped_to_input_bytes # rch-cargo-allow: delegated to run_step -> run_rch
   run_step \
-    "cargo test -p frankenengine-engine --test parallel_interference_gate_integration -- --exact evaluate_gate_correct_run_count" \
-    cargo test -p frankenengine-engine --test parallel_interference_gate_integration -- --exact evaluate_gate_correct_run_count
+    "cargo test -p frankenengine-engine --features governance-surfaces --test parallel_interference_gate_integration -- --exact evaluate_gate_correct_run_count" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test parallel_interference_gate_integration -- --exact evaluate_gate_correct_run_count # rch-cargo-allow: delegated to run_step -> run_rch
   run_step \
-    "cargo test -p frankenengine-engine --test parallel_interference_gate_integration -- --exact evaluate_gate_many_worker_variations" \
-    cargo test -p frankenengine-engine --test parallel_interference_gate_integration -- --exact evaluate_gate_many_worker_variations
+    "cargo test -p frankenengine-engine --features governance-surfaces --test parallel_interference_gate_integration -- --exact evaluate_gate_many_worker_variations" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test parallel_interference_gate_integration -- --exact evaluate_gate_many_worker_variations # rch-cargo-allow: delegated to run_step -> run_rch
   run_step \
-    "cargo test -p frankenengine-engine --test parallel_interference_gate_integration -- --exact evaluate_gate_deterministic_repeated" \
-    cargo test -p frankenengine-engine --test parallel_interference_gate_integration -- --exact evaluate_gate_deterministic_repeated
+    "cargo test -p frankenengine-engine --features governance-surfaces --test parallel_interference_gate_integration -- --exact evaluate_gate_deterministic_repeated" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test parallel_interference_gate_integration -- --exact evaluate_gate_deterministic_repeated # rch-cargo-allow: delegated to run_step -> run_rch
   run_step \
-    "cargo test -p frankenengine-engine --test parallel_interference_gate_integration -- --exact evaluate_gate_operators_and_strings" \
-    cargo test -p frankenengine-engine --test parallel_interference_gate_integration -- --exact evaluate_gate_operators_and_strings
+    "cargo test -p frankenengine-engine --features governance-surfaces --test parallel_interference_gate_integration -- --exact evaluate_gate_operators_and_strings" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test parallel_interference_gate_integration -- --exact evaluate_gate_operators_and_strings # rch-cargo-allow: delegated to run_step -> run_rch
   run_step \
-    "cargo test -p frankenengine-engine --test parallel_interference_gate_integration -- --exact compare_witnesses_all_fields_differ" \
-    cargo test -p frankenengine-engine --test parallel_interference_gate_integration -- --exact compare_witnesses_all_fields_differ
+    "cargo test -p frankenengine-engine --features governance-surfaces --test parallel_interference_gate_integration -- --exact compare_witnesses_all_fields_differ" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test parallel_interference_gate_integration -- --exact compare_witnesses_all_fields_differ # rch-cargo-allow: delegated to run_step -> run_rch
   run_step \
-    "cargo test -p frankenengine-engine --test parallel_interference_gate_integration -- --exact build_replay_bundle_deduplicates_seeds_and_workers" \
-    cargo test -p frankenengine-engine --test parallel_interference_gate_integration -- --exact build_replay_bundle_deduplicates_seeds_and_workers
+    "cargo test -p frankenengine-engine --features governance-surfaces --test parallel_interference_gate_integration -- --exact build_replay_bundle_deduplicates_seeds_and_workers" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test parallel_interference_gate_integration -- --exact build_replay_bundle_deduplicates_seeds_and_workers # rch-cargo-allow: delegated to run_step -> run_rch
   run_step \
-    "cargo test -p frankenengine-engine --test parallel_interference_gate_integration -- --exact flake_rate_excess_mismatches_clamp_to_full_rate" \
-    cargo test -p frankenengine-engine --test parallel_interference_gate_integration -- --exact flake_rate_excess_mismatches_clamp_to_full_rate
+    "cargo test -p frankenengine-engine --features governance-surfaces --test parallel_interference_gate_integration -- --exact flake_rate_excess_mismatches_clamp_to_full_rate" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test parallel_interference_gate_integration -- --exact flake_rate_excess_mismatches_clamp_to_full_rate # rch-cargo-allow: delegated to run_step -> run_rch
   run_step \
-    "cargo test -p frankenengine-engine --test parallel_interference_gate_integration -- --exact operator_summary_multiple_classes_sorted_by_count" \
-    cargo test -p frankenengine-engine --test parallel_interference_gate_integration -- --exact operator_summary_multiple_classes_sorted_by_count
+    "cargo test -p frankenengine-engine --features governance-surfaces --test parallel_interference_gate_integration -- --exact operator_summary_multiple_classes_sorted_by_count" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test parallel_interference_gate_integration -- --exact operator_summary_multiple_classes_sorted_by_count # rch-cargo-allow: delegated to run_step -> run_rch
   run_step \
-    "cargo test -p frankenengine-engine --test parallel_parser_integration -- --exact parse_parallel_merge_witness_present" \
-    cargo test -p frankenengine-engine --test parallel_parser_integration -- --exact parse_parallel_merge_witness_present
+    "cargo test -p frankenengine-engine --features governance-surfaces --test parallel_parser_integration -- --exact parse_parallel_merge_witness_present" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test parallel_parser_integration -- --exact parse_parallel_merge_witness_present # rch-cargo-allow: delegated to run_step -> run_rch
 }
 
 run_mode() {
+  local clippy_label="env RUSTC_WORKSPACE_WRAPPER=clippy-driver RUSTFLAGS=${parser_parallel_clippy_rustflags_shell} cargo test -p frankenengine-engine --features governance-surfaces --lib --test parallel_interference_gate_integration --test parallel_parser_integration --no-run" # rch-cargo-allow: label only
+  local -a clippy_cmd=(
+    env RUSTC_WORKSPACE_WRAPPER=clippy-driver "RUSTFLAGS=${parser_parallel_clippy_rustflags}"
+    cargo test -p frankenengine-engine --features governance-surfaces --lib --test parallel_interference_gate_integration --test parallel_parser_integration --no-run # rch-cargo-allow: delegated to run_step -> run_rch
+  )
   case "$mode" in
     check)
       run_step \
-        "cargo test -p frankenengine-engine --lib --test parallel_interference_gate_integration --test parallel_parser_integration --no-run" \
-        cargo test -p frankenengine-engine --lib --test parallel_interference_gate_integration --test parallel_parser_integration --no-run
+        "cargo test -p frankenengine-engine --features governance-surfaces --lib --test parallel_interference_gate_integration --test parallel_parser_integration --no-run" \
+        cargo test -p frankenengine-engine --features governance-surfaces --lib --test parallel_interference_gate_integration --test parallel_parser_integration --no-run # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     test)
       run_test_lane
       ;;
     clippy)
-      run_step \
-        "env RUSTC_WORKSPACE_WRAPPER=clippy-driver RUSTFLAGS=${parser_parallel_clippy_rustflags_shell} cargo test -p frankenengine-engine --lib --test parallel_interference_gate_integration --test parallel_parser_integration --no-run" \
-        env RUSTC_WORKSPACE_WRAPPER=clippy-driver "RUSTFLAGS=${parser_parallel_clippy_rustflags}" cargo test -p frankenengine-engine --lib --test parallel_interference_gate_integration --test parallel_parser_integration --no-run
+      run_step "$clippy_label" "${clippy_cmd[@]}"
       ;;
     ci)
       run_step \
-        "cargo test -p frankenengine-engine --lib --test parallel_interference_gate_integration --test parallel_parser_integration --no-run" \
-        cargo test -p frankenengine-engine --lib --test parallel_interference_gate_integration --test parallel_parser_integration --no-run
+        "cargo test -p frankenengine-engine --features governance-surfaces --lib --test parallel_interference_gate_integration --test parallel_parser_integration --no-run" \
+        cargo test -p frankenengine-engine --features governance-surfaces --lib --test parallel_interference_gate_integration --test parallel_parser_integration --no-run # rch-cargo-allow: delegated to run_step -> run_rch
       run_test_lane
-      run_step \
-        "env RUSTC_WORKSPACE_WRAPPER=clippy-driver RUSTFLAGS=${parser_parallel_clippy_rustflags_shell} cargo test -p frankenengine-engine --lib --test parallel_interference_gate_integration --test parallel_parser_integration --no-run" \
-        env RUSTC_WORKSPACE_WRAPPER=clippy-driver "RUSTFLAGS=${parser_parallel_clippy_rustflags}" cargo test -p frankenengine-engine --lib --test parallel_interference_gate_integration --test parallel_parser_integration --no-run
+      run_step "$clippy_label" "${clippy_cmd[@]}"
       ;;
     *)
       echo "usage: $0 [check|test|clippy|ci]" >&2

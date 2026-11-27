@@ -5,7 +5,7 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
 target_dir="${CARGO_TARGET_DIR:-${root_dir}/.rch_target/observability_information_theoretic_${timestamp}}"
@@ -23,9 +23,14 @@ replay_command="${0} ${mode}"
 
 mkdir -p "$run_dir"
 
+use_rch=true
 if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for observability information-theoretic heavy commands" >&2
-  exit 2
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "rch is required for observability information-theoretic heavy commands" >&2
+    exit 2
+  fi
 fi
 
 if ! command -v jq >/dev/null 2>&1; then
@@ -34,11 +39,25 @@ if ! command -v jq >/dev/null 2>&1; then
 fi
 
 run_rch() {
-  timeout "${rch_timeout_seconds}" \
-    rch exec -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "$@"
+  if [[ "$use_rch" == true ]]; then
+    timeout "${rch_timeout_seconds}" \
+      rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  else
+    timeout "${rch_timeout_seconds}" \
+      env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  fi
 }
 
 rch_strip_ansi() {
@@ -106,7 +125,7 @@ run_step() {
 
   log_path="$(mktemp)"
   if ! run_rch "$@" > >(tee "$log_path") 2>&1; then
-    if rch_recovered_success "$log_path"; then
+    if [[ "$use_rch" == true ]] && rch_recovered_success "$log_path"; then
       echo "==> recovered: remote execution succeeded; artifact retrieval timed out" \
         | tee -a "$log_path"
     else
@@ -121,21 +140,23 @@ run_step() {
     fi
   fi
 
-  if ! rch_reject_local_fallback "$log_path"; then
-    rm -f "$log_path"
-    failed_command="${command_text} (rch-local-fallback-detected)"
-    return 1
-  fi
+  if [[ "$use_rch" == true ]]; then
+    if ! rch_reject_local_fallback "$log_path"; then
+      rm -f "$log_path"
+      failed_command="${command_text} (rch-local-fallback-detected)"
+      return 1
+    fi
 
-  remote_exit_code="$(rch_remote_exit_code "$log_path" || true)"
-  if [[ -n "$remote_exit_code" && "$remote_exit_code" != "0" ]]; then
-    if rch_recovered_success "$log_path"; then
-      echo "==> recovered: remote exit=${remote_exit_code} with successful build markers" \
-        | tee -a "$log_path"
-    else
-    rm -f "$log_path"
-    failed_command="${command_text} (remote-exit=${remote_exit_code})"
-    return 1
+    remote_exit_code="$(rch_remote_exit_code "$log_path" || true)"
+    if [[ -n "$remote_exit_code" && "$remote_exit_code" != "0" ]]; then
+      if rch_recovered_success "$log_path"; then
+        echo "==> recovered: remote exit=${remote_exit_code} with successful build markers" \
+          | tee -a "$log_path"
+      else
+        rm -f "$log_path"
+        failed_command="${command_text} (remote-exit=${remote_exit_code})"
+        return 1
+      fi
     fi
   fi
 
@@ -144,38 +165,45 @@ run_step() {
 }
 
 run_mode() {
+  local -a check_cmd=(
+    cargo check -p frankenengine-engine --features governance-surfaces # rch-cargo-allow: delegated to run_step -> run_rch
+    --test observability_channel_model
+    --test entropy_evidence_compressor_integration
+    --test entropy_evidence_compressor_enrichment_integration
+  )
+  local -a test_cmd=(
+    cargo test -p frankenengine-engine --features governance-surfaces # rch-cargo-allow: delegated to run_step -> run_rch
+    --test observability_channel_model
+    --test entropy_evidence_compressor_integration
+    --test entropy_evidence_compressor_enrichment_integration
+  )
+  local -a clippy_cmd=(
+    cargo clippy -p frankenengine-engine --features governance-surfaces # rch-cargo-allow: delegated to run_step -> run_rch
+    --test observability_channel_model
+    --test entropy_evidence_compressor_integration
+    --test entropy_evidence_compressor_enrichment_integration
+    -- -D warnings
+  )
   case "$mode" in
     check)
-      run_step "cargo check -p frankenengine-engine --test observability_channel_model --test entropy_evidence_compressor_integration --test entropy_evidence_compressor_enrichment_integration" \
-        cargo check -p frankenengine-engine --test observability_channel_model \
-          --test entropy_evidence_compressor_integration \
-          --test entropy_evidence_compressor_enrichment_integration || return $?
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test observability_channel_model --test entropy_evidence_compressor_integration --test entropy_evidence_compressor_enrichment_integration" \
+        "${check_cmd[@]}" || return $?
       ;;
     test)
-      run_step "cargo test -p frankenengine-engine --test observability_channel_model --test entropy_evidence_compressor_integration --test entropy_evidence_compressor_enrichment_integration" \
-        cargo test -p frankenengine-engine --test observability_channel_model \
-          --test entropy_evidence_compressor_integration \
-          --test entropy_evidence_compressor_enrichment_integration || return $?
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test observability_channel_model --test entropy_evidence_compressor_integration --test entropy_evidence_compressor_enrichment_integration" \
+        "${test_cmd[@]}" || return $?
       ;;
     clippy)
-      run_step "cargo clippy -p frankenengine-engine --test observability_channel_model --test entropy_evidence_compressor_integration --test entropy_evidence_compressor_enrichment_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test observability_channel_model \
-          --test entropy_evidence_compressor_integration \
-          --test entropy_evidence_compressor_enrichment_integration -- -D warnings || return $?
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test observability_channel_model --test entropy_evidence_compressor_integration --test entropy_evidence_compressor_enrichment_integration -- -D warnings" \
+        "${clippy_cmd[@]}" || return $?
       ;;
     ci)
-      run_step "cargo check -p frankenengine-engine --test observability_channel_model --test entropy_evidence_compressor_integration --test entropy_evidence_compressor_enrichment_integration" \
-        cargo check -p frankenengine-engine --test observability_channel_model \
-          --test entropy_evidence_compressor_integration \
-          --test entropy_evidence_compressor_enrichment_integration || return $?
-      run_step "cargo test -p frankenengine-engine --test observability_channel_model --test entropy_evidence_compressor_integration --test entropy_evidence_compressor_enrichment_integration" \
-        cargo test -p frankenengine-engine --test observability_channel_model \
-          --test entropy_evidence_compressor_integration \
-          --test entropy_evidence_compressor_enrichment_integration || return $?
-      run_step "cargo clippy -p frankenengine-engine --test observability_channel_model --test entropy_evidence_compressor_integration --test entropy_evidence_compressor_enrichment_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test observability_channel_model \
-          --test entropy_evidence_compressor_integration \
-          --test entropy_evidence_compressor_enrichment_integration -- -D warnings || return $?
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test observability_channel_model --test entropy_evidence_compressor_integration --test entropy_evidence_compressor_enrichment_integration" \
+        "${check_cmd[@]}" || return $?
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test observability_channel_model --test entropy_evidence_compressor_integration --test entropy_evidence_compressor_enrichment_integration" \
+        "${test_cmd[@]}" || return $?
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test observability_channel_model --test entropy_evidence_compressor_integration --test entropy_evidence_compressor_enrichment_integration -- -D warnings" \
+        "${clippy_cmd[@]}" || return $?
       ;;
     *)
       echo "usage: $0 [check|test|clippy|ci]" >&2

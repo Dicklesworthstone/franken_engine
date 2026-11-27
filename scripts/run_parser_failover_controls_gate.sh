@@ -8,8 +8,8 @@ source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
-target_dir="${CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_parser_failover_controls}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
+target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_parser_failover_controls}"
 artifact_root="${PARSER_FAILOVER_CONTROLS_ARTIFACT_ROOT:-artifacts/parser_failover_controls}"
 scenario_id="${PARSER_FAILOVER_CONTROLS_SCENARIO:-psrp-05-4-1}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -26,13 +26,34 @@ replay_command="${0} ${mode}"
 
 mkdir -p "$run_dir"
 
+use_rch=true
 if ! command -v rch >/dev/null 2>&1; then
-  echo "error: rch is required for parser failover controls gate runs" >&2
-  exit 2
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "error: rch is required for parser failover controls gate runs" >&2
+    exit 2
+  fi
 fi
 
 run_rch() {
-  RCH_QUIET=1 rch -q exec -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "$@"
+  if [[ "$use_rch" == true ]]; then
+    RCH_QUIET=1 rch -q exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  else
+    env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  fi
 }
 
 declare -a commands_run=()
@@ -52,45 +73,45 @@ run_step() {
 
 run_test_lane() {
   run_step \
-    "cargo test -p frankenengine-engine --test parallel_parser_integration -- --exact parse_merge_buffer_exceeded_falls_back_serial" \
-    cargo test -p frankenengine-engine --test parallel_parser_integration -- --exact parse_merge_buffer_exceeded_falls_back_serial
+    "cargo test -p frankenengine-engine --features governance-surfaces --test parallel_parser_integration -- --exact parse_merge_buffer_exceeded_falls_back_serial" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test parallel_parser_integration -- --exact parse_merge_buffer_exceeded_falls_back_serial # rch-cargo-allow: delegated to run_step -> run_rch
   run_step \
-    "cargo test -p frankenengine-engine --test parallel_parser_integration -- --exact log_entries_failover_include_trigger_transition_and_replay" \
-    cargo test -p frankenengine-engine --test parallel_parser_integration -- --exact log_entries_failover_include_trigger_transition_and_replay
+    "cargo test -p frankenengine-engine --features governance-surfaces --test parallel_parser_integration -- --exact log_entries_failover_include_trigger_transition_and_replay" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test parallel_parser_integration -- --exact log_entries_failover_include_trigger_transition_and_replay # rch-cargo-allow: delegated to run_step -> run_rch
   run_step \
-    "cargo test -p frankenengine-engine --test parallel_parser_integration -- --exact replay_envelope_includes_failover_decision" \
-    cargo test -p frankenengine-engine --test parallel_parser_integration -- --exact replay_envelope_includes_failover_decision
+    "cargo test -p frankenengine-engine --features governance-surfaces --test parallel_parser_integration -- --exact replay_envelope_includes_failover_decision" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test parallel_parser_integration -- --exact replay_envelope_includes_failover_decision # rch-cargo-allow: delegated to run_step -> run_rch
   run_step \
-    "cargo test -p frankenengine-engine --test parallel_parser_integration -- --exact failover_trigger_class_display" \
-    cargo test -p frankenengine-engine --test parallel_parser_integration -- --exact failover_trigger_class_display
+    "cargo test -p frankenengine-engine --features governance-surfaces --test parallel_parser_integration -- --exact failover_trigger_class_display" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test parallel_parser_integration -- --exact failover_trigger_class_display # rch-cargo-allow: delegated to run_step -> run_rch
   run_step \
-    "cargo test -p frankenengine-engine --test parallel_parser_integration -- --exact failover_decision_serde_roundtrip" \
-    cargo test -p frankenengine-engine --test parallel_parser_integration -- --exact failover_decision_serde_roundtrip
+    "cargo test -p frankenengine-engine --features governance-surfaces --test parallel_parser_integration -- --exact failover_decision_serde_roundtrip" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test parallel_parser_integration -- --exact failover_decision_serde_roundtrip # rch-cargo-allow: delegated to run_step -> run_rch
 }
 
 run_mode() {
   case "$mode" in
     check)
       run_step \
-        "cargo check -p frankenengine-engine --lib --test parallel_parser_integration" \
-        cargo check -p frankenengine-engine --lib --test parallel_parser_integration
+        "cargo check -p frankenengine-engine --features governance-surfaces --lib --test parallel_parser_integration" \
+        cargo check -p frankenengine-engine --features governance-surfaces --lib --test parallel_parser_integration # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     test)
       run_test_lane
       ;;
     clippy)
       run_step \
-        "cargo clippy -p frankenengine-engine --lib --test parallel_parser_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --lib --test parallel_parser_integration -- -D warnings
+        "cargo clippy -p frankenengine-engine --features governance-surfaces --lib --test parallel_parser_integration -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --lib --test parallel_parser_integration -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     ci)
       run_step \
-        "cargo check -p frankenengine-engine --lib --test parallel_parser_integration" \
-        cargo check -p frankenengine-engine --lib --test parallel_parser_integration
+        "cargo check -p frankenengine-engine --features governance-surfaces --lib --test parallel_parser_integration" \
+        cargo check -p frankenengine-engine --features governance-surfaces --lib --test parallel_parser_integration # rch-cargo-allow: delegated to run_step -> run_rch
       run_test_lane
       run_step \
-        "cargo clippy -p frankenengine-engine --lib --test parallel_parser_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --lib --test parallel_parser_integration -- -D warnings
+        "cargo clippy -p frankenengine-engine --features governance-surfaces --lib --test parallel_parser_integration -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --lib --test parallel_parser_integration -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     *)
       echo "usage: $0 [check|test|clippy|ci]" >&2

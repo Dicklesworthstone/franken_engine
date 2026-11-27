@@ -8,8 +8,8 @@ source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
-target_dir="${CARGO_TARGET_DIR:-/var/tmp/rch_target_franken_engine_frx_end_to_end_scenario_matrix}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
+target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_frx_end_to_end_scenario_matrix}"
 cargo_home="${CARGO_HOME:-${target_dir}/cargo_home}"
 artifact_root="${FRX_END_TO_END_SCENARIO_MATRIX_ARTIFACT_ROOT:-artifacts/frx_end_to_end_scenario_matrix}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
@@ -28,17 +28,36 @@ replay_command="${0} ${mode}"
 
 mkdir -p "$run_dir"
 
+use_rch=true
 if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for FRX end-to-end scenario matrix heavy commands" >&2
-  exit 2
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "rch is required for FRX end-to-end scenario matrix heavy commands" >&2
+    exit 2
+  fi
 fi
 
 run_rch() {
-  timeout "${rch_timeout_seconds}" rch exec -q -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "CARGO_HOME=${cargo_home}" \
-    "$@"
+  if [[ "$use_rch" == true ]]; then
+    timeout "${rch_timeout_seconds}" rch exec --require-remote -q -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_HOME=${cargo_home}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  else
+    timeout "${rch_timeout_seconds}" env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_HOME=${cargo_home}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  fi
 }
 
 rch_reject_local_fallback() {
@@ -83,7 +102,7 @@ run_step() {
 
   log_path="$(mktemp)"
   if ! run_rch "$@" > >(tee "$log_path") 2>&1; then
-    if rch_recovered_success "$log_path"; then
+    if [[ "$use_rch" == true ]] && rch_recovered_success "$log_path"; then
       echo "==> recovered: remote execution succeeded; artifact retrieval timed out" \
         | tee -a "$log_path"
     else
@@ -93,7 +112,7 @@ run_step() {
     fi
   fi
 
-  if ! rch_reject_local_fallback "$log_path"; then
+  if [[ "$use_rch" == true ]] && ! rch_reject_local_fallback "$log_path"; then
     rm -f "$log_path"
     failed_command="${command_text} (rch-local-fallback-detected)"
     return 1
@@ -105,28 +124,28 @@ run_step() {
 run_mode() {
   case "$mode" in
     check)
-      run_step "cargo check -p frankenengine-engine --test frx_end_to_end_scenario_matrix" \
-        cargo check -p frankenengine-engine --test frx_end_to_end_scenario_matrix
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test frx_end_to_end_scenario_matrix" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test frx_end_to_end_scenario_matrix # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     test)
-      run_step "cargo test -p frankenengine-engine --test frx_end_to_end_scenario_matrix" \
-        cargo test -p frankenengine-engine --test frx_end_to_end_scenario_matrix
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test frx_end_to_end_scenario_matrix" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test frx_end_to_end_scenario_matrix # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     clippy)
-      run_step "cargo clippy -p frankenengine-engine --test frx_end_to_end_scenario_matrix -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test frx_end_to_end_scenario_matrix -- -D warnings
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test frx_end_to_end_scenario_matrix -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test frx_end_to_end_scenario_matrix -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     replay)
-      run_step "cargo test -p frankenengine-engine --test frx_end_to_end_scenario_matrix -- --nocapture" \
-        cargo test -p frankenengine-engine --test frx_end_to_end_scenario_matrix -- --nocapture
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test frx_end_to_end_scenario_matrix -- --nocapture" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test frx_end_to_end_scenario_matrix -- --nocapture # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     ci)
-      run_step "cargo check -p frankenengine-engine --test frx_end_to_end_scenario_matrix" \
-        cargo check -p frankenengine-engine --test frx_end_to_end_scenario_matrix
-      run_step "cargo test -p frankenengine-engine --test frx_end_to_end_scenario_matrix" \
-        cargo test -p frankenengine-engine --test frx_end_to_end_scenario_matrix
-      run_step "cargo clippy -p frankenengine-engine --test frx_end_to_end_scenario_matrix -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test frx_end_to_end_scenario_matrix -- -D warnings
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test frx_end_to_end_scenario_matrix" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test frx_end_to_end_scenario_matrix # rch-cargo-allow: delegated to run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test frx_end_to_end_scenario_matrix" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test frx_end_to_end_scenario_matrix # rch-cargo-allow: delegated to run_step -> run_rch
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test frx_end_to_end_scenario_matrix -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test frx_end_to_end_scenario_matrix -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     *)
       echo "usage: $0 [check|test|clippy|replay|ci]" >&2

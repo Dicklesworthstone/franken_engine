@@ -143,8 +143,8 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for swarm live read-only snapshot bundles\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for source command and payload hashes\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1 && ! command -v openssl >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+  printf 'sha256sum, shasum, openssl, or python3 is required for source command and payload hashes\n' >&2
   exit 2
 fi
 if [[ -z "$swarm_ops_state_json" ]]; then
@@ -158,12 +158,34 @@ if [[ ! -f "$profile_json" ]]; then
 fi
 jq empty "$profile_json" >/dev/null
 
+parse_iso_epoch() {
+  local raw="$1"
+  if [[ -z "$raw" ]]; then
+    return 1
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$raw" <<'PY' 2>/dev/null && return 0
+import datetime, sys
+raw = sys.argv[1].strip()
+if not raw:
+    raise SystemExit(1)
+if raw.endswith(("Z", "z")):
+    raw = raw[:-1] + "+00:00"
+dt = datetime.datetime.fromisoformat(raw)
+if dt.tzinfo is None:
+    dt = dt.replace(tzinfo=datetime.timezone.utc)
+print(int(dt.timestamp()))
+PY
+  fi
+  date -u -d "$raw" +%s 2>/dev/null
+}
+
 if [[ -z "$source_revision" ]]; then
   source_revision="$(git -C "$root_dir" rev-parse HEAD 2>/dev/null || printf unknown)"
 fi
-now_epoch="$(date -u -d "$now_ts" +%s 2>/dev/null || true)"
+now_epoch="$(parse_iso_epoch "$now_ts" || true)"
 if [[ -z "$now_epoch" ]]; then
-  printf 'invalid --now-ts, expected ISO8601 timestamp accepted by date -d: %s\n' "$now_ts" >&2
+  printf 'invalid --now-ts, expected ISO8601 timestamp: %s\n' "$now_ts" >&2
   exit 64
 fi
 
@@ -185,11 +207,27 @@ sources_jsonl="${run_dir}/sources.jsonl"
 : >"$sources_jsonl"
 
 sha256_file() {
-  sha256sum "$1" | awk '{print $1}'
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$1" | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+  fi
 }
 
 sha256_text() {
-  printf '%s' "$1" | sha256sum | awk '{print $1}'
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s' "$1" | sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    printf '%s' "$1" | shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    printf '%s' "$1" | openssl dgst -sha256 | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode("utf-8")).hexdigest())' "$1"
+  fi
 }
 
 redact_json() {
@@ -221,7 +259,7 @@ age_seconds_for() {
     printf ''
     return 0
   fi
-  captured_epoch="$(date -u -d "$captured_at" +%s 2>/dev/null || true)"
+  captured_epoch="$(parse_iso_epoch "$captured_at" || true)"
   if [[ -z "$captured_epoch" ]]; then
     printf ''
     return 0

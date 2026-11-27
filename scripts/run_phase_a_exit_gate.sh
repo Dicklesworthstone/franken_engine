@@ -5,7 +5,11 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+pinned_toolchain=""
+if [[ -f "${root_dir}/rust-toolchain.toml" ]]; then
+  pinned_toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" || true)"
+fi
+toolchain="${RUSTUP_TOOLCHAIN:-${pinned_toolchain:-nightly}}"
 component="phase_a_exit_gate"
 bead_id="bd-1csl"
 artifact_root="${PHASE_A_GATE_ARTIFACT_ROOT:-artifacts/phase_a_exit_gate}"
@@ -16,7 +20,15 @@ trace_prefix="trace-phase-a-gate"
 decision_prefix="decision-phase-a-gate"
 policy_id="policy-phase-a-exit-gate-v1"
 
-timestamp="$(date -u +%Y%m%dT%H%M%S%NZ)"
+utc_timestamp_ns() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import datetime, time; ns = time.time_ns(); dt = datetime.datetime.fromtimestamp(ns // 1_000_000_000, tz=datetime.timezone.utc); print(dt.strftime("%Y%m%dT%H%M%S") + f"{ns % 1_000_000_000:09d}Z")'
+  else
+    date -u +%Y%m%dT%H%M%SZ
+  fi
+}
+
+timestamp="$(utc_timestamp_ns)"
 run_dir="${artifact_root}/${timestamp}"
 manifest_path="${run_dir}/run_manifest.json"
 events_path="${run_dir}/events.jsonl"
@@ -62,7 +74,8 @@ run_step() {
   local command_text="$1"
   shift
   local step_index="${#commands_run[@]}"
-  local log_path="${logs_dir}/step_$(printf '%02d' "$step_index").log"
+  local log_path
+  log_path="${logs_dir}/step_$(printf '%02d' "$step_index").log"
   commands_run+=("$command_text")
   command_logs+=("$log_path")
 
@@ -115,7 +128,7 @@ check_dependencies() {
   fi
 
   for dep in "${dependency_ids[@]}"; do
-    dependency_json="$(jq -c --arg dep "$dep" 'map(select(.id == $dep)) | .[0] // empty' "$dependency_index_path")"
+    dependency_json="$(jq -c --arg dep "$dep" '(if type == "array" then . else (.issues // []) end) | map(select(.id == $dep)) | .[0] // empty' "$dependency_index_path")"
     if [[ -z "$dependency_json" ]]; then
       status="unknown"
       title="lookup_failed"

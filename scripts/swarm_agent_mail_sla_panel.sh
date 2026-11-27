@@ -109,7 +109,29 @@ for numeric_value in "$ack_sla_seconds" "$inactive_sla_seconds"; do
     exit 64
   fi
 done
-now_epoch="$(date -u -d "$now_ts" +%s 2>/dev/null || true)"
+parse_iso_epoch() {
+  local raw="${1:-}"
+  if [[ -z "$raw" ]]; then
+    return 1
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$raw" <<'PY' 2>/dev/null && return 0
+import datetime, sys
+raw = sys.argv[1].strip()
+if not raw:
+    raise SystemExit(1)
+if raw.endswith(("Z", "z")):
+    raw = raw[:-1] + "+00:00"
+dt = datetime.datetime.fromisoformat(raw)
+if dt.tzinfo is None:
+    dt = dt.replace(tzinfo=datetime.timezone.utc)
+print(int(dt.timestamp()))
+PY
+  fi
+  date -u -d "$raw" +%s 2>/dev/null
+}
+
+now_epoch="$(parse_iso_epoch "$now_ts" || true)"
 if [[ -z "$now_epoch" ]]; then
   printf 'invalid --now-ts: %s\n' "$now_ts" >&2
   exit 64

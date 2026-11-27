@@ -7,16 +7,34 @@ cd "$ROOT_DIR"
 echo "=== Class Semantics E2E Test Suite ==="
 
 RCH_BIN="${RCH_BIN:-rch}"
-RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly}"
+pinned_toolchain=""
+if [[ -f "${ROOT_DIR}/rust-toolchain.toml" ]]; then
+    pinned_toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${ROOT_DIR}/rust-toolchain.toml" || true)"
+fi
+RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-${pinned_toolchain:-nightly}}"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
-CARGO_TARGET_DIR="${CLASS_SEMANTICS_E2E_CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_class_semantics_$(date +%s)_$$}"
-LOG="artifacts/test_classes_$(date +%s).jsonl"
+CARGO_TARGET_DIR="${CLASS_SEMANTICS_E2E_CARGO_TARGET_DIR:-${TMPDIR:-/tmp}/rch_target_franken_engine_class_semantics_$(date -u +%s)_$$}"
+LOG="artifacts/test_classes_$(date -u +%s).jsonl"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/fe_class_semantics.XXXXXX")"
 mkdir -p artifacts
 
-if ! command -v "$RCH_BIN" >/dev/null 2>&1; then
-    echo "Required rch binary not found: $RCH_BIN" >&2
+use_rch=0
+if command -v "$RCH_BIN" >/dev/null 2>&1; then
+    use_rch=1
+elif [[ "${CI:-}" == "true" || "${GITHUB_ACTIONS:-}" == "true" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=0
+else
+    echo "Required rch binary not found: $RCH_BIN (set CI=true or FRANKEN_ALLOW_LOCAL_CARGO=1 to run local cargo)" >&2
     exit 2
 fi
+
+now_ms() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import time; print(time.time_ns() // 1_000_000)'
+    else
+        printf '%s000\n' "$(date -u +%s)"
+    fi
+}
 
 run_frankenctl() {
     local step_name="$1"
@@ -24,34 +42,50 @@ run_frankenctl() {
 
     local output_file="artifacts/test_classes_${step_name}.rch.log"
 
-    "$RCH_BIN" exec -- env \
+    if [[ "$use_rch" -eq 1 ]]; then
+        "$RCH_BIN" exec --require-remote -- env \
+            "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" \
+            "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
+            "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
+            "CARGO_INCREMENTAL=0" \
+            "CARGO_PROFILE_DEV_DEBUG=0" \
+            "CARGO_PROFILE_TEST_DEBUG=0" \
+            cargo run --bin frankenctl -- "$@" 2>&1 | tee "$output_file"
+        local status=${PIPESTATUS[0]}
+
+        if grep -Eiq 'falling back to local|local fallback|running locally|\[RCH\] local \(|Dependency preflight blocked remote execution|RCH-E326' "$output_file"; then
+            echo "rch reported local fallback for $step_name; refusing local execution" >&2
+            return 125
+        fi
+
+        return "$status"
+    fi
+
+    env \
         "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" \
         "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
         "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
-        cargo run --bin frankenctl -- "$@" 2>&1 | tee "$output_file"
-    local status=${PIPESTATUS[0]}
-
-    if grep -Eiq 'falling back to local|local fallback|running locally|\[RCH\] local \(|Dependency preflight blocked remote execution|RCH-E326' "$output_file"; then
-        echo "rch reported local fallback for $step_name; refusing local execution" >&2
-        return 125
-    fi
-
-    return "$status"
+        "CARGO_INCREMENTAL=0" \
+        "CARGO_PROFILE_DEV_DEBUG=0" \
+        "CARGO_PROFILE_TEST_DEBUG=0" \
+        cargo run --bin frankenctl -- "$@" 2>&1 | tee "$output_file" # rch-cargo-allow: local CI / explicit opt-in fallback
+    return "${PIPESTATUS[0]}"
 }
 
 function run_test() {
     local test_name="$1"
     local test_file="$2"
     local expected_output="$3"
+    local result_file="${TMP_DIR}/${test_name}_result.json"
 
     echo "Running test: $test_name"
-    local start_time
-    start_time=$(date +%s.%N)
+    local start_ms
+    start_ms="$(now_ms)"
 
-    if run_frankenctl "$test_name" run --input "$test_file" --out /tmp/fe_result.json; then
+    if run_frankenctl "$test_name" run --input "$test_file" --out "$result_file"; then
         local exit_code=0
         local result
-        result=$(jq -r .execution_value /tmp/fe_result.json 2>/dev/null || echo "parse_error")
+        result=$(jq -r .execution_value "$result_file" 2>/dev/null || echo "parse_error")
         if [[ "$result" == "$expected_output" ]]; then
             echo "✓ $test_name PASSED"
             local status="pass"
@@ -66,13 +100,23 @@ function run_test() {
         local result="execution_error"
     fi
 
-    local end_time
-    end_time=$(date +%s.%N)
-    local duration
-    duration=$(echo "$end_time - $start_time" | bc -l)
+    local end_ms elapsed_ms duration
+    end_ms="$(now_ms)"
+    elapsed_ms=$((end_ms - start_ms))
+    if [[ "$elapsed_ms" -lt 0 ]]; then
+        elapsed_ms=0
+    fi
+    duration="$(awk -v ms="$elapsed_ms" 'BEGIN { printf "%.3f", ms / 1000.0 }')"
 
     # Log to JSONL
-    echo "{\"test\":\"$test_name\",\"exit\":$exit_code,\"time\":$duration,\"status\":\"$status\",\"result\":\"$result\",\"expected\":\"$expected_output\"}" >> "$LOG"
+    jq -cn \
+        --arg test "$test_name" \
+        --argjson exit "$exit_code" \
+        --argjson time "$duration" \
+        --arg status "$status" \
+        --arg result "$result" \
+        --arg expected "$expected_output" \
+        '{test:$test,exit:$exit,time:$time,status:$status,result:$result,expected:$expected}' >> "$LOG"
 }
 
 # Test 1: Basic class declaration and construction
@@ -272,8 +316,8 @@ EOF
 run_test "three_level_inheritance" "/tmp/fe_class_test13.js" "true"
 
 echo "=== Test Summary ==="
-total_tests=$(wc -l < "$LOG")
-passed_tests=$(jq -r 'select(.status == "pass")' "$LOG" | wc -l)
+total_tests=$(wc -l < "$LOG" | tr -d ' ')
+passed_tests=$(jq -c 'select(.status == "pass")' "$LOG" | wc -l | tr -d ' ')
 failed_tests=$((total_tests - passed_tests))
 
 echo "Total tests: $total_tests"

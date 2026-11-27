@@ -109,8 +109,55 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for topology placement receipt ledgers\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for topology placement receipt ledgers\n' >&2
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  else
+    return 127
+  fi
+}
+
+parse_iso_epoch() {
+  local raw="${1:-}"
+  if [[ -z "$raw" ]]; then
+    return 1
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$raw" <<'PY' 2>/dev/null && return 0
+import datetime, sys
+raw = sys.argv[1].strip()
+if not raw:
+    raise SystemExit(1)
+if raw.endswith(("Z", "z")):
+    raw = raw[:-1] + "+00:00"
+dt = datetime.datetime.fromisoformat(raw)
+if dt.tzinfo is None:
+    dt = dt.replace(tzinfo=datetime.timezone.utc)
+print(int(dt.timestamp()))
+PY
+  fi
+  date -u -d "$raw" +%s 2>/dev/null
+}
+
+epoch_to_iso_utc() {
+  local epoch="$1"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import datetime, sys; print(datetime.datetime.fromtimestamp(int(sys.argv[1]), tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$epoch"
+  elif date -u -r "$epoch" +%Y-%m-%dT%H:%M:%SZ >/dev/null 2>&1; then
+    date -u -r "$epoch" +%Y-%m-%dT%H:%M:%SZ
+  else
+    date -u -d "@${epoch}" +%Y-%m-%dT%H:%M:%SZ
+  fi
+}
+
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1 && ! command -v openssl >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+  printf 'sha256sum, shasum, openssl, or python3 is required for topology placement receipt ledgers\n' >&2
   exit 2
 fi
 if [[ ! -f "$placement_plan_json" ]]; then
@@ -134,17 +181,17 @@ fi
 if [[ -z "$reference_time" ]]; then
   reference_time="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 fi
-if ! date -u -d "$reference_time" +%s >/dev/null 2>&1; then
-  printf 'reference time must be parseable by date -u -d: %s\n' "$reference_time" >&2
+if ! parse_iso_epoch "$reference_time" >/dev/null 2>&1; then
+  printf 'reference time must be parseable as ISO-8601 UTC timestamp: %s\n' "$reference_time" >&2
   exit 64
 fi
 if [[ -z "$source_revision" ]]; then
   source_revision="$(git -C "$root_dir" rev-parse HEAD 2>/dev/null || printf unknown)"
 fi
 
-reference_epoch_seconds="$(date -u -d "$reference_time" +%s)"
+reference_epoch_seconds="$(parse_iso_epoch "$reference_time")"
 expires_epoch_seconds=$((reference_epoch_seconds + ttl_seconds))
-expires_at="$(date -u -d "@${expires_epoch_seconds}" +%Y-%m-%dT%H:%M:%SZ)"
+expires_at="$(epoch_to_iso_utc "$expires_epoch_seconds")"
 
 mkdir -p "$run_dir"
 receipt_path="${run_dir}/swarm_topology_placement_receipt.json"
@@ -236,11 +283,11 @@ if [[ -n "$adoption_observation_json" ]]; then
     append_preflight_reason "malformed_adoption_observation" "adoption_observation_json" "adoption observation is missing required fields"
   fi
   observation_time="$(jq -r '.observed_at // ""' "$observation_normalized")"
-  if ! date -u -d "$observation_time" +%s >/dev/null 2>&1; then
+  if ! parse_iso_epoch "$observation_time" >/dev/null 2>&1; then
     append_preflight_reason "malformed_adoption_observation" "adoption_observation_json" "adoption observation observed_at is not parseable"
     observation_epoch_seconds="null"
   else
-    observation_epoch_seconds="$(date -u -d "$observation_time" +%s)"
+    observation_epoch_seconds="$(parse_iso_epoch "$observation_time")"
   fi
 else
   observation_epoch_seconds="null"
@@ -383,7 +430,7 @@ jq -n \
       }
     }' >"$receipt_core_path"
 
-receipt_hash="$(jq -cS 'del(.artifact_paths)' "$receipt_core_path" | sha256sum | awk '{print $1}')"
+receipt_hash="$(jq -cS 'del(.artifact_paths)' "$receipt_core_path" | sha256_stdin)"
 receipt_id="swarm-topology-placement-receipt-${receipt_hash:0:16}"
 jq --arg receipt_id "$receipt_id" --arg receipt_hash "$receipt_hash" \
   '. + {receipt_id:$receipt_id, hash_basis:{receipt_hash:$receipt_hash}}' \
@@ -435,7 +482,7 @@ jq -n \
       mutation_policy: $r.mutation_policy
     }' >"$ledger_core_path"
 
-ledger_hash="$(jq -cS 'del(.artifact_paths)' "$ledger_core_path" | sha256sum | awk '{print $1}')"
+ledger_hash="$(jq -cS 'del(.artifact_paths)' "$ledger_core_path" | sha256_stdin)"
 ledger_id="swarm-topology-placement-ledger-${ledger_hash:0:16}"
 jq --arg ledger_id "$ledger_id" --arg ledger_hash "$ledger_hash" \
   '. + {ledger_id:$ledger_id, hash_basis:{ledger_hash:$ledger_hash}}' \

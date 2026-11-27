@@ -211,12 +211,48 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for swarm resource envelope normalization\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for swarm resource envelope normalization\n' >&2
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  else
+    return 127
+  fi
+}
+
+epoch_seconds() {
+  local raw="${1:-}"
+  if [[ -z "$raw" ]]; then
+    return 1
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$raw" <<'PY' 2>/dev/null && return 0
+import datetime, sys
+raw = sys.argv[1].strip()
+if not raw:
+    raise SystemExit(1)
+if raw.endswith(("Z", "z")):
+    raw = raw[:-1] + "+00:00"
+dt = datetime.datetime.fromisoformat(raw)
+if dt.tzinfo is None:
+    dt = dt.replace(tzinfo=datetime.timezone.utc)
+print(int(dt.timestamp()))
+PY
+  fi
+  date -u -d "$raw" +%s 2>/dev/null
+}
+
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1 && ! command -v openssl >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+  printf 'sha256sum, shasum, openssl, or python3 is required for swarm resource envelope normalization\n' >&2
   exit 2
 fi
-if [[ -n "$reference_time" ]] && ! date -u -d "$reference_time" +%s >/dev/null 2>&1; then
-  printf 'reference time must be parseable by date -u -d: %s\n' "$reference_time" >&2
+if [[ -n "$reference_time" ]] && ! epoch_seconds "$reference_time" >/dev/null 2>&1; then
+  printf 'reference time must be parseable as ISO-8601 UTC timestamp: %s\n' "$reference_time" >&2
   exit 64
 fi
 
@@ -294,7 +330,15 @@ record_problem() {
 }
 
 hash_file() {
-  sha256sum "$1" | awk '{print $1}'
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$1" | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+  fi
 }
 
 write_default_json() {
@@ -362,10 +406,6 @@ normalize_source_json() {
   fi
 
   append_source_entry "$source_id" "$input" "$output" "$required" "$status" "$missing_decision"
-}
-
-epoch_seconds() {
-  date -u -d "$1" +%s 2>/dev/null
 }
 
 check_required_snapshot_freshness() {
@@ -637,7 +677,7 @@ jq -s \
   }' "$source_entries_jsonl" >"$sources_path"
 
 source_fingerprint="$(jq -r '[.sources[] | .source_id + "=" + .content_hash] | sort | join("|")' "$sources_path")"
-envelope_id="swarm-resource-envelope-$(printf '%s' "$source_fingerprint" | sha256sum | awk '{print substr($1,1,16)}')"
+envelope_id="swarm-resource-envelope-$(printf '%s' "$source_fingerprint" | sha256_stdin | cut -c1-16)"
 observed_at="$(jq -r '[.sources[] | select((.observed_at // "") != "") | .observed_at] | sort | last // ""' "$sources_path")"
 
 # shellcheck disable=SC2094

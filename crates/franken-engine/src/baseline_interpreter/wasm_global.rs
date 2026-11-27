@@ -1056,6 +1056,16 @@ impl InterpreterCore {
         Ok(())
     }
 
+    fn observe_and_retain_wasm_label(&mut self, label: &mut Label) -> Result<(), InterpreterError> {
+        if let Some(pending) = &self.pending_hostcall_result_label {
+            *label = label.join(pending);
+        }
+        if *label != Label::Public {
+            self.join_into_pending_hostcall_result_label(Some(label.clone()))?;
+        }
+        Ok(())
+    }
+
     fn wasm_observe_input_label(&self, value: &Value) -> Label {
         let mut label = self
             .active_execution_context_label()
@@ -1900,17 +1910,29 @@ impl InterpreterCore {
                     "LinkError" => WasmErrorKind::Link,
                     _ => WasmErrorKind::Runtime,
                 };
+                let mut out_label =
+                    arg_label.join(&self.wasm_observe_input_label(&Value::Undefined));
                 let message = match self.builtin_arg(args, 0)? {
                     None | Some(Value::Undefined) => String::new(),
-                    Some(v) => self
-                        .conversion_to_string(Some(module), v)?
-                        .as_utf8_projection()
-                        .to_owned(),
+                    Some(v) => {
+                        out_label = out_label.join(&self.wasm_observe_input_label(&v));
+                        let s = self
+                            .conversion_to_string(Some(module), v)?
+                            .as_utf8_projection()
+                            .to_owned();
+                        self.observe_and_retain_wasm_label(&mut out_label)?;
+                        s
+                    }
                 };
                 let err_id = self.alloc_wasm_error_object(kind, message, Some(prototype))?;
-                if arg_label != Label::Public {
-                    self.join_object_mutation_label(err_id, &arg_label)?;
-                    self.join_into_pending_hostcall_result_label(Some(arg_label))?;
+                if out_label != Label::Public {
+                    self.set_own_runtime_property_label(
+                        err_id,
+                        &RuntimePropertyKey::String(JsString::from("message")),
+                        &out_label,
+                    )?;
+                    self.join_object_mutation_label(err_id, &out_label)?;
+                    self.join_into_pending_hostcall_result_label(Some(out_label))?;
                 }
                 Ok(Value::Object(err_id))
             }
@@ -1962,18 +1984,30 @@ impl InterpreterCore {
                     "LinkError" => WasmErrorKind::Link,
                     _ => WasmErrorKind::Runtime,
                 };
-                let arg_label = self.join_arg_range_label(args)?;
+                let mut out_label = self
+                    .join_arg_range_label(args)?
+                    .join(&self.wasm_observe_input_label(&Value::Undefined));
                 let message = match self.builtin_arg(args, 0)? {
                     None | Some(Value::Undefined) => String::new(),
-                    Some(v) => self
-                        .conversion_to_string(Some(module), v)?
-                        .as_utf8_projection()
-                        .to_owned(),
+                    Some(v) => {
+                        out_label = out_label.join(&self.wasm_observe_input_label(&v));
+                        let s = self
+                            .conversion_to_string(Some(module), v)?
+                            .as_utf8_projection()
+                            .to_owned();
+                        self.observe_and_retain_wasm_label(&mut out_label)?;
+                        s
+                    }
                 };
                 let err_id = self.alloc_wasm_error_object(kind, message, None)?;
-                if arg_label != Label::Public {
-                    self.join_object_mutation_label(err_id, &arg_label)?;
-                    self.join_into_pending_hostcall_result_label(Some(arg_label))?;
+                if out_label != Label::Public {
+                    self.set_own_runtime_property_label(
+                        err_id,
+                        &RuntimePropertyKey::String(JsString::from("message")),
+                        &out_label,
+                    )?;
+                    self.join_object_mutation_label(err_id, &out_label)?;
+                    self.join_into_pending_hostcall_result_label(Some(out_label))?;
                 }
                 Ok(Value::Object(err_id))
             }
@@ -1998,13 +2032,17 @@ impl InterpreterCore {
                 got: desc.type_name().to_string(),
             });
         }
+        let mut label = arg_label.join(&self.wasm_observe_input_label(&desc));
         let initial_val = self.get_v(
             module,
             &desc,
             &RuntimePropertyKey::String(JsString::from("initial")),
         )?;
+        self.observe_and_retain_wasm_label(&mut label)?;
+        label = label.join(&self.wasm_observe_input_label(&initial_val));
         let initial =
             self.wasm_to_enforce_range_u32(module, &initial_val, "WebAssembly.Memory.initial")?;
+        self.observe_and_retain_wasm_label(&mut label)?;
         if initial > WASM_MAX_PAGES {
             return Err(InterpreterError::RangeError {
                 message: format!("WebAssembly.Memory initial pages {initial} out of range"),
@@ -2016,11 +2054,14 @@ impl InterpreterCore {
             &desc,
             &RuntimePropertyKey::String(JsString::from("maximum")),
         )?;
+        self.observe_and_retain_wasm_label(&mut label)?;
+        label = label.join(&self.wasm_observe_input_label(&max_val));
         let maximum = if matches!(max_val, Value::Undefined) {
             WASM_MAX_PAGES
         } else {
             let max_pages =
                 self.wasm_to_enforce_range_u32(module, &max_val, "WebAssembly.Memory.maximum")?;
+            self.observe_and_retain_wasm_label(&mut label)?;
             if max_pages > WASM_MAX_PAGES {
                 return Err(InterpreterError::RangeError {
                     message: format!("WebAssembly.Memory maximum pages {max_pages} out of range"),
@@ -2041,13 +2082,6 @@ impl InterpreterCore {
             .ok_or_else(|| InterpreterError::RangeError {
                 message: "WebAssembly.Memory byte size overflow".to_string(),
             })?;
-        let mut label = arg_label
-            .join(&self.wasm_observe_input_label(&desc))
-            .join(&self.wasm_observe_input_label(&initial_val))
-            .join(&self.wasm_observe_input_label(&max_val));
-        if let Some(coercion_label) = &self.pending_hostcall_result_label {
-            label = label.join(coercion_label);
-        }
         let buf_obj = self.alloc_array_buffer_object(byte_len)?;
         let mem_obj = self.alloc_object_with_prototype(Some(prototype))?;
         let prev_bytes = self.wasm_runtime_memory_bytes();
@@ -2141,16 +2175,19 @@ impl InterpreterCore {
                 got: desc.type_name().to_string(),
             });
         }
+        let mut label = arg_label.join(&self.wasm_observe_input_label(&desc));
         let elem_val = self.get_v(
             module,
             &desc,
             &RuntimePropertyKey::String(JsString::from("element")),
         )?;
-        let elem_label = self.wasm_observe_input_label(&elem_val);
+        self.observe_and_retain_wasm_label(&mut label)?;
+        label = label.join(&self.wasm_observe_input_label(&elem_val));
         let elem_str = self
             .conversion_to_string(Some(module), elem_val)?
             .as_utf8_projection()
             .to_owned();
+        self.observe_and_retain_wasm_label(&mut label)?;
         let element_is_externref = match elem_str.as_str() {
             "anyfunc" | "funcref" => false,
             "externref" => true,
@@ -2168,8 +2205,11 @@ impl InterpreterCore {
             &desc,
             &RuntimePropertyKey::String(JsString::from("initial")),
         )?;
+        self.observe_and_retain_wasm_label(&mut label)?;
+        label = label.join(&self.wasm_observe_input_label(&initial_val));
         let initial =
             self.wasm_to_enforce_range_u32(module, &initial_val, "WebAssembly.Table.initial")?;
+        self.observe_and_retain_wasm_label(&mut label)?;
         if initial > WASM_MAX_TABLE_ELEMENTS {
             return Err(InterpreterError::RangeError {
                 message: format!("WebAssembly.Table initial length {initial} out of range"),
@@ -2181,11 +2221,14 @@ impl InterpreterCore {
             &desc,
             &RuntimePropertyKey::String(JsString::from("maximum")),
         )?;
+        self.observe_and_retain_wasm_label(&mut label)?;
+        label = label.join(&self.wasm_observe_input_label(&max_val));
         let maximum = if matches!(max_val, Value::Undefined) {
             WASM_MAX_TABLE_ELEMENTS
         } else {
             let max_len =
                 self.wasm_to_enforce_range_u32(module, &max_val, "WebAssembly.Table.maximum")?;
+            self.observe_and_retain_wasm_label(&mut label)?;
             if max_len > WASM_MAX_TABLE_ELEMENTS {
                 return Err(InterpreterError::RangeError {
                     message: format!("WebAssembly.Table maximum length {max_len} out of range"),
@@ -2215,15 +2258,8 @@ impl InterpreterCore {
             init_arg.clone()
         };
 
-        let mut label = arg_label
-            .join(&self.wasm_observe_input_label(&desc))
-            .join(&elem_label)
-            .join(&self.wasm_observe_input_label(&initial_val))
-            .join(&self.wasm_observe_input_label(&max_val))
-            .join(&self.wasm_observe_input_label(&init_arg));
-        if let Some(coercion_label) = &self.pending_hostcall_result_label {
-            label = label.join(coercion_label);
-        }
+        label = label.join(&self.wasm_observe_input_label(&init_arg));
+        self.observe_and_retain_wasm_label(&mut label)?;
         let entries_bytes = (initial as u64).saturating_mul(16);
         if entries_bytes > 0 {
             self.check_temporary_memory_budget(entries_bytes)?;
@@ -2268,16 +2304,19 @@ impl InterpreterCore {
                 got: desc.type_name().to_string(),
             });
         }
+        let mut label = arg_label.join(&self.wasm_observe_input_label(&desc));
         let type_val = self.get_v(
             module,
             &desc,
             &RuntimePropertyKey::String(JsString::from("value")),
         )?;
-        let type_label = self.wasm_observe_input_label(&type_val);
+        self.observe_and_retain_wasm_label(&mut label)?;
+        label = label.join(&self.wasm_observe_input_label(&type_val));
         let type_str = self
             .conversion_to_string(Some(module), type_val)?
             .as_utf8_projection()
             .to_owned();
+        self.observe_and_retain_wasm_label(&mut label)?;
         let value_type =
             wasm_value_type_from_str(&type_str).ok_or_else(|| InterpreterError::TypeError {
                 expected: "wasm value type ('i32', 'i64', 'f32', 'f64')".to_string(),
@@ -2288,9 +2327,12 @@ impl InterpreterCore {
             &desc,
             &RuntimePropertyKey::String(JsString::from("mutable")),
         )?;
+        self.observe_and_retain_wasm_label(&mut label)?;
+        label = label.join(&self.wasm_observe_input_label(&mutable_val));
         let mutable = mutable_val.is_truthy();
 
         let init_arg = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
+        label = label.join(&self.wasm_observe_input_label(&init_arg));
         let initial_value = if matches!(init_arg, Value::Undefined) {
             match value_type {
                 WasmValueType::I32 => WasmBoundaryValue::I32(0),
@@ -2299,17 +2341,10 @@ impl InterpreterCore {
                 WasmValueType::F64 => WasmBoundaryValue::F64Bits(0),
             }
         } else {
-            self.js_value_to_wasm(module, &init_arg, value_type)?
+            let v = self.js_value_to_wasm(module, &init_arg, value_type)?;
+            self.observe_and_retain_wasm_label(&mut label)?;
+            v
         };
-
-        let mut label = arg_label
-            .join(&self.wasm_observe_input_label(&desc))
-            .join(&type_label)
-            .join(&self.wasm_observe_input_label(&mutable_val))
-            .join(&self.wasm_observe_input_label(&init_arg));
-        if let Some(coercion_label) = &self.pending_hostcall_result_label {
-            label = label.join(coercion_label);
-        }
         let global_obj = self.alloc_object_with_prototype(Some(prototype))?;
         let prev_bytes = self.wasm_runtime_memory_bytes();
         self.wasm_runtime.globals.insert(
@@ -2687,6 +2722,7 @@ impl InterpreterCore {
                         if let Some(buf_store) = self.binary_storage_label_ref(buffer_object) {
                             out_label = out_label.join(buf_store);
                         }
+                        self.observe_and_retain_wasm_label(&mut out_label)?;
                         let old_pages = current_pages;
                         let new_pages = old_pages.checked_add(delta).ok_or_else(|| {
                             InterpreterError::RangeError {
@@ -2738,7 +2774,7 @@ impl InterpreterCore {
                     WasmMemoryBacking::InstanceBacked {
                         instance_object,
                         export_name,
-                        ..
+                        buffer_object,
                     } => {
                         let mem_in_label = self.sync_instance_memory_js_to_wasm(instance_object)?;
                         out_label = out_label.join(&mem_in_label);
@@ -2748,6 +2784,7 @@ impl InterpreterCore {
                         if let Some(inst_mut) = self.object_mutation_labels.get(&instance_object) {
                             out_label = out_label.join(inst_mut);
                         }
+                        self.observe_and_retain_wasm_label(&mut out_label)?;
                         let (cur_pages, max_pages) = self
                             .wasm_runtime
                             .instances
@@ -2764,18 +2801,32 @@ impl InterpreterCore {
                                 (cur, max)
                             })
                             .unwrap_or((0, WASM_MAX_PAGES));
-                        if cur_pages.checked_add(delta).is_none_or(|n| n > max_pages) {
+                        let Some(new_pages) = cur_pages.checked_add(delta) else {
+                            return Err(InterpreterError::RangeError {
+                                message: "WebAssembly.Memory.grow failed: maximum exceeded"
+                                    .to_string(),
+                            });
+                        };
+                        if new_pages > max_pages {
                             return Err(InterpreterError::RangeError {
                                 message: "WebAssembly.Memory.grow failed: maximum exceeded"
                                     .to_string(),
                             });
                         }
-                        let growth_bytes = (delta as u64)
-                            .saturating_mul(WASM_PAGE_BYTES as u64)
-                            .saturating_mul(2);
-                        if growth_bytes > 0 {
-                            self.check_temporary_memory_budget(growth_bytes)?;
-                        }
+                        let attached_js_bytes = self
+                            .heap
+                            .get(buffer_object.0 as usize)
+                            .and_then(|obj| obj.array_buffer.as_deref())
+                            .filter(|ab| !ab.detached)
+                            .map_or(0u64, |ab| ab.bytes.len() as u64);
+                        let delta_bytes = (delta as u64).saturating_mul(WASM_PAGE_BYTES as u64);
+                        let new_js_bytes =
+                            (new_pages as u64).saturating_mul(WASM_PAGE_BYTES as u64);
+                        let js_net_growth = new_js_bytes.saturating_sub(attached_js_bytes);
+                        let growth_bytes = delta_bytes
+                            .saturating_add(js_net_growth)
+                            .saturating_add(WASM_HANDLE_BASE_BYTES.max(512));
+                        self.check_temporary_memory_budget(growth_bytes)?;
                         let prev_bytes = self.wasm_runtime_memory_bytes();
                         let grown = {
                             let rec = self
@@ -2896,6 +2947,7 @@ impl InterpreterCore {
                 }
                 enum TableGetOutcome {
                     Value(Value),
+                    RangeOutOfBounds(String),
                     WasmError(WasmNumericVmError),
                 }
                 let outcome = {
@@ -2907,15 +2959,13 @@ impl InterpreterCore {
                     out_label = out_label.join(&rec.label);
                     match &rec.backing {
                         WasmTableBacking::Standalone { entries, .. } => {
-                            let val = entries.get(index as usize).cloned().ok_or_else(|| {
-                                InterpreterError::RangeError {
-                                    message: format!(
-                                        "WebAssembly.Table.get index {index} out of bounds (length {})",
-                                        entries.len()
-                                    ),
-                                }
-                            })?;
-                            TableGetOutcome::Value(val)
+                            match entries.get(index as usize).cloned() {
+                                Some(val) => TableGetOutcome::Value(val),
+                                None => TableGetOutcome::RangeOutOfBounds(format!(
+                                    "WebAssembly.Table.get index {index} out of bounds (length {})",
+                                    entries.len()
+                                )),
+                            }
                         }
                         WasmTableBacking::InstanceBacked {
                             instance_object,
@@ -2943,20 +2993,20 @@ impl InterpreterCore {
                                 Ok(None) => TableGetOutcome::Value(Value::Null),
                                 Err(WasmNumericVmError::State(
                                     WasmStateError::TableElementOutOfBounds { .. },
-                                )) => {
-                                    return Err(InterpreterError::RangeError {
-                                        message: format!(
-                                            "WebAssembly.Table.get index {index} out of bounds"
-                                        ),
-                                    });
-                                }
+                                )) => TableGetOutcome::RangeOutOfBounds(format!(
+                                    "WebAssembly.Table.get index {index} out of bounds"
+                                )),
                                 Err(error) => TableGetOutcome::WasmError(error),
                             }
                         }
                     }
                 };
+                self.observe_and_retain_wasm_label(&mut out_label)?;
                 let result = match outcome {
                     TableGetOutcome::Value(val) => val,
+                    TableGetOutcome::RangeOutOfBounds(message) => {
+                        return Err(InterpreterError::RangeError { message });
+                    }
                     TableGetOutcome::WasmError(error) => {
                         return Err(self.throw_wasm_error(
                             classify_wasm_error(&error),
@@ -3003,13 +3053,13 @@ impl InterpreterCore {
                         export_name: String,
                     },
                 }
-                let target = {
+                let (target, rec_label) = {
                     let rec = self
                         .wasm_runtime
                         .tables
                         .get(&table_obj)
                         .ok_or(InterpreterError::ObjectNotFound { id: table_obj.0 })?;
-                    match &rec.backing {
+                    let target = match &rec.backing {
                         WasmTableBacking::Standalone {
                             element_is_externref,
                             ..
@@ -3023,8 +3073,22 @@ impl InterpreterCore {
                             instance_object: *instance_object,
                             export_name: export_name.clone(),
                         },
-                    }
+                    };
+                    (target, rec.label.clone())
                 };
+                let mut err_label = write_label.join(&rec_label);
+                if let TableSetTarget::InstanceBacked {
+                    instance_object, ..
+                } = &target
+                {
+                    if let Some(inst) = self.wasm_runtime.instances.get(instance_object) {
+                        err_label = err_label.join(&inst.label);
+                    }
+                    if let Some(inst_mut) = self.object_mutation_labels.get(instance_object) {
+                        err_label = err_label.join(inst_mut);
+                    }
+                }
+                self.observe_and_retain_wasm_label(&mut err_label)?;
                 match target {
                     TableSetTarget::Standalone {
                         element_is_externref,
@@ -3180,6 +3244,7 @@ impl InterpreterCore {
                     (target, rec.label.clone())
                 };
                 out_label = out_label.join(&rec_label);
+                self.observe_and_retain_wasm_label(&mut out_label)?;
                 let old_len = match target {
                     TableGrowTarget::Standalone {
                         element_is_externref,
@@ -3261,6 +3326,7 @@ impl InterpreterCore {
                         if let Some(inst_mut) = self.object_mutation_labels.get(&instance_object) {
                             out_label = out_label.join(inst_mut);
                         }
+                        self.observe_and_retain_wasm_label(&mut out_label)?;
                         let (cur_len, max_len) = self
                             .wasm_runtime
                             .instances
@@ -3455,8 +3521,12 @@ impl InterpreterCore {
                             .wasm_runtime
                             .instances
                             .get_mut(&instance_object)
-                            .map(|inst| inst.instance.set_global_export(&export_name, converted));
-                        if let Some(Err(error)) = set_result {
+                            .ok_or(InterpreterError::ObjectNotFound {
+                                id: instance_object.0,
+                            })?
+                            .instance
+                            .set_global_export(&export_name, converted);
+                        if let Err(error) = set_result {
                             return Err(self.throw_wasm_error(
                                 classify_wasm_error(&error),
                                 error.to_string(),

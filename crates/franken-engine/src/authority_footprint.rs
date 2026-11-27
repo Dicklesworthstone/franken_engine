@@ -487,7 +487,7 @@ impl SourceMapLookup {
         if line_1 == 0 {
             return None;
         }
-        let gen_line = (line_1 - 1) as usize;
+        let gen_line = usize::try_from(line_1 - 1).ok()?;
         let gen_col = column_1.saturating_sub(1);
         let segments = self.lines.get(gen_line)?;
         let idx = segments.partition_point(|seg| seg.generated_column <= gen_col);
@@ -497,10 +497,15 @@ impl SourceMapLookup {
         let seg = segments[idx - 1];
         let (orig_line, orig_col) = seg.original?;
         let col_delta = gen_col.saturating_sub(seg.generated_column);
-        Some((orig_line + 1, orig_col.saturating_add(col_delta) + 1))
+        Some((
+            orig_line.saturating_add(1),
+            orig_col.saturating_add(col_delta).saturating_add(1),
+        ))
     }
 
     fn remap_location(&self, location: &SourceLocation) -> SourceLocation {
+        let max_mapped_line = self.lines.len() as u64;
+        let scan_end = location.end_line.min(max_mapped_line);
         let remapped_start = self
             .remap_point(location.start_line, location.start_column)
             .or_else(|| {
@@ -508,7 +513,7 @@ impl SourceMapLookup {
                 // `function Foo(p: Props) {` header), fall back to the first
                 // mapped line inside the span so we stay on original coordinates
                 // rather than leaking generated line numbers past EOF.
-                (location.start_line..=location.end_line).find_map(|line| self.remap_point(line, 1))
+                (location.start_line..=scan_end).find_map(|line| self.remap_point(line, 1))
             });
         let Some((start_line, start_column)) = remapped_start else {
             return location.clone();
@@ -516,7 +521,7 @@ impl SourceMapLookup {
         let remapped_end = self
             .remap_point(location.end_line, location.end_column)
             .or_else(|| {
-                (location.start_line..=location.end_line)
+                (location.start_line..=scan_end)
                     .rev()
                     .find_map(|line| self.remap_point(line, 1))
             });
@@ -1491,5 +1496,19 @@ mod tests {
                 .is_some_and(|reason| reason.contains("jsx/tsx compilation failed")),
             "{broken:?}"
         );
+
+        // SourceMapLookup must stay bounded on malformed giant line ranges and
+        // tolerate line_1 == 0 without panicking or spinning.
+        let lookup = SourceMapLookup::from_source_map_json(r#"{"version":3,"mappings":"AAAA"}"#)
+            .expect("valid minimal source map");
+        assert_eq!(lookup.remap_point(0, 1), None);
+        assert_eq!(lookup.remap_point(u64::MAX, 1), None);
+        let giant = SourceLocation {
+            start_line: 100,
+            start_column: 1,
+            end_line: u64::MAX,
+            end_column: 1,
+        };
+        assert_eq!(lookup.remap_location(&giant), giant);
     }
 }

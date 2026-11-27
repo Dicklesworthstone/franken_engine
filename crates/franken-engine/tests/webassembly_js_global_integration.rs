@@ -990,4 +990,131 @@ fn webassembly_ifc_preserves_taint_across_funcref_table_and_descriptor_getters()
         Label::Secret,
         "WebAssembly.Global setter coercing Secret via valueOf must taint Global"
     );
+
+    // D. Multi-step descriptor getters: a Secret earlier getter (`element` / `initial` / `value`)
+    //    MUST NOT be clobbered when a later getter (`initial` / `maximum` / `mutable`) runs and
+    //    produces a Public value.
+    let multi_getter_mem_js = r#"
+        const s = "__secret_mem_init__";
+        const mem = new WebAssembly.Memory({
+            get initial() { return s; },
+            get maximum() { return 4; },
+        });
+        mem.buffer.byteLength;
+    "#;
+    let (val_d, label_d) =
+        run_with_secret_placeholder(multi_getter_mem_js, "__secret_mem_init__", Value::Int(1));
+    assert_eq!(val_d, Value::Int(65_536));
+    assert_eq!(
+        label_d,
+        Label::Secret,
+        "subsequent Public maximum getter must not clobber earlier Secret initial getter"
+    );
+
+    let multi_getter_table_js = r#"
+        const s = "__secret_tbl_elem__";
+        const t = new WebAssembly.Table({
+            get element() { return s; },
+            get initial() { return 1; },
+            get maximum() { return 3; },
+        });
+        t.length;
+    "#;
+    let (val_e, label_e) = run_with_secret_placeholder(
+        multi_getter_table_js,
+        "__secret_tbl_elem__",
+        Value::str("funcref"),
+    );
+    assert_eq!(val_e, Value::Int(1));
+    assert_eq!(
+        label_e,
+        Label::Secret,
+        "subsequent Public initial/maximum getters must not clobber earlier Secret element getter"
+    );
+
+    let multi_getter_global_js = r#"
+        const s = "__secret_global_ty__";
+        const g = new WebAssembly.Global({
+            get value() { return s; },
+            get mutable() { return true; },
+        }, 7);
+        g.value;
+    "#;
+    let (val_f, label_f) = run_with_secret_placeholder(
+        multi_getter_global_js,
+        "__secret_global_ty__",
+        Value::str("i32"),
+    );
+    assert_eq!(val_f, Value::Int(7));
+    assert_eq!(
+        label_f,
+        Label::Secret,
+        "subsequent Public mutable getter must not clobber earlier Secret value-type getter"
+    );
+
+    let error_to_string_js = r#"
+        const s = "__secret_err_msg__";
+        const err = new WebAssembly.RuntimeError({ toString() { return s; } });
+        err.message;
+    "#;
+    let (val_g, label_g) =
+        run_with_secret_placeholder(error_to_string_js, "__secret_err_msg__", Value::str("boom"));
+    assert_eq!(val_g, Value::str("boom"));
+    assert_eq!(
+        label_g,
+        Label::Secret,
+        "WebAssembly.RuntimeError message coercion via toString() must preserve Secret taint"
+    );
+
+    // H. Validation RangeError thrown after a later Public descriptor getter must
+    //    NOT launder an earlier Secret getter's taint when caught by guest code.
+    let multi_getter_err_js = r#"
+        const s = "__secret_mem_bad_init__";
+        let caught = "none";
+        try {
+            new WebAssembly.Memory({
+                get initial() { return s; },
+                get maximum() { return 1; },
+            });
+        } catch (e) {
+            caught = e.name;
+        }
+        caught;
+    "#;
+    let (val_h, label_h) = run_with_secret_placeholder(
+        multi_getter_err_js,
+        "__secret_mem_bad_init__",
+        Value::Int(2),
+    );
+    assert_eq!(val_h, Value::str("RangeError"));
+    assert_eq!(
+        label_h,
+        Label::Secret,
+        "RangeError thrown after later Public maximum getter must retain earlier Secret initial taint"
+    );
+
+    // I. Out-of-bounds / max-exceeded RangeError on a Secret-sized Memory or Table
+    //    must preserve Label::Secret on the caught exception (no length oracle).
+    let secret_grow_err_js = r#"
+        const s = "__secret_mem_grow_init__";
+        const mem = new WebAssembly.Memory({ initial: s, maximum: 2 });
+        let caught = "none";
+        try {
+            mem.grow(1);
+        } catch (e) {
+            caught = e.name;
+        }
+        caught;
+    "#;
+    let (val_i, label_i) = run_with_secret_placeholder(
+        secret_grow_err_js,
+        "__secret_mem_grow_init__",
+        Value::Int(2),
+    );
+    assert_eq!(val_i, Value::str("RangeError"));
+    assert_eq!(
+        label_i,
+        Label::Secret,
+        "Memory.prototype.grow RangeError on Secret-sized Memory must retain Secret taint"
+    );
 }

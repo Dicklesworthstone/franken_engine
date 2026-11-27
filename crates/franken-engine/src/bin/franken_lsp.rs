@@ -298,6 +298,71 @@ fn react_language_for_document(uri: &str, language_id: Option<&str>) -> Option<R
     }
 }
 
+fn is_js_line_terminator(ch: char) -> bool {
+    matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+fn advance_past_line_terminator(s: &str) -> Option<&str> {
+    let idx = s.find(is_js_line_terminator)?;
+    let ch = s[idx..].chars().next()?;
+    Some(&s[idx + ch.len_utf8()..])
+}
+
+fn skip_leading_js_trivia(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(after_slash) = s.strip_prefix("//") {
+            match advance_past_line_terminator(after_slash) {
+                Some(rest) => s = rest,
+                None => return "",
+            }
+        } else if let Some(after_block) = s.strip_prefix("/*") {
+            match after_block.find("*/") {
+                Some(end) => s = &after_block[end + 2..],
+                None => return "",
+            }
+        } else {
+            return s;
+        }
+    }
+}
+
+fn is_js_ident_continue(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '$'
+}
+
+fn starts_with_esm_declaration(text: &str) -> bool {
+    let mut s = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if let Some(after_shebang) = s.strip_prefix("#!") {
+        match advance_past_line_terminator(after_shebang) {
+            Some(rest) => s = rest,
+            None => return false,
+        }
+    }
+    s = skip_leading_js_trivia(s);
+    if let Some(rest) = s.strip_prefix("export") {
+        if rest.chars().next().is_some_and(is_js_ident_continue) {
+            return false;
+        }
+        let after = skip_leading_js_trivia(rest);
+        return after
+            .chars()
+            .next()
+            .is_some_and(|ch| matches!(ch, '{' | '*') || is_js_ident_continue(ch));
+    }
+    if let Some(rest) = s.strip_prefix("import") {
+        if rest.chars().next().is_some_and(is_js_ident_continue) {
+            return false;
+        }
+        let after = skip_leading_js_trivia(rest);
+        return after.chars().next().is_some_and(|ch| {
+            // Exclude dynamic `import(...)`, which is valid in Script.
+            ch != '(' && (matches!(ch, '{' | '*' | '\'' | '"' | '.') || is_js_ident_continue(ch))
+        });
+    }
+    false
+}
+
 fn parse_goal_for_document(
     uri: &str,
     language_id: Option<&str>,
@@ -312,8 +377,7 @@ fn parse_goal_for_document(
     {
         return ParseGoal::Module;
     }
-    let trimmed = text.trim_start();
-    if trimmed.starts_with("import ") || trimmed.starts_with("export ") {
+    if starts_with_esm_declaration(text) {
         return ParseGoal::Module;
     }
     fallback
@@ -582,4 +646,66 @@ fn write_lsp_message<W: Write>(writer: &mut W, message: &Value) -> Result<(), St
     writer
         .flush()
         .map_err(|error| format!("failed to flush LSP output: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_goal_classifies_esm_through_comments_shebang_bom_and_excludes_dynamic_import() {
+        for esm in [
+            "import x from 'y';",
+            "import{a}from'b';",
+            "import* as ns from 'm';",
+            "import 'side-effect';",
+            "import.meta.url;",
+            "export const x = 1;",
+            "export{x};",
+            "export*from'm';",
+            "\u{feff}// header\n/* block */\nexport const y = 2;",
+            "#!/usr/bin/env node\n// license\nimport { z } from 'z';",
+        ] {
+            assert_eq!(
+                parse_goal_for_document("file:///tmp/app.js", None, esm, ParseGoal::Script),
+                ParseGoal::Module,
+                "expected Module for: {esm:?}"
+            );
+        }
+
+        for script in [
+            "const x = 1;",
+            "import('./dynamic.js');",
+            "import ('./dynamic.js');",
+            "important = 1;",
+            "exported = 2;",
+            "/* unterminated comment",
+            "// comment only",
+        ] {
+            assert_eq!(
+                parse_goal_for_document("file:///tmp/app.js", None, script, ParseGoal::Script),
+                ParseGoal::Script,
+                "expected Script for: {script:?}"
+            );
+        }
+
+        assert_eq!(
+            parse_goal_for_document(
+                "file:///tmp/App.MJS?v=1#hash",
+                None,
+                "const x = 1;",
+                ParseGoal::Script
+            ),
+            ParseGoal::Module
+        );
+        assert_eq!(
+            parse_goal_for_document(
+                "file:///tmp/View.TSX?raw=1",
+                None,
+                "const x = 1;",
+                ParseGoal::Script
+            ),
+            ParseGoal::Module
+        );
+    }
 }

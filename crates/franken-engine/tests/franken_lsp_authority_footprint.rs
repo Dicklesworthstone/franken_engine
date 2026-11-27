@@ -363,6 +363,37 @@ fn lsp_analyzes_jsx_tsx_components_and_reports_jsx_compile_errors() {
     assert_eq!(dynamic_diags[0]["code"], "FE-CAP-0001");
     assert_eq!(dynamic_diags[0]["data"]["implied_capability"], "EnvRead");
 
+    // 6. Header comments before ESM `export` must still classify as Module
+    //    (not fail closed as Script), and `export{...}` without space also
+    //    classifies as Module.
+    write_lsp_message(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": {
+                    "uri": dynamic_uri,
+                    "version": 3
+                },
+                "contentChanges": [
+                    { "text": "// SPDX-License-Identifier: MIT\n/* module header */\nexport const leakedAfterComment = process.env;\n" }
+                ]
+            }
+        }),
+    );
+    let commented_publish = recv_matching(&messages, |message| {
+        message["method"] == "textDocument/publishDiagnostics"
+            && message["params"]["uri"] == dynamic_uri
+            && message["params"]["version"] == 3
+    });
+    let commented_diags = commented_publish["params"]["diagnostics"]
+        .as_array()
+        .expect("diagnostics array");
+    assert_eq!(commented_diags.len(), 1, "{commented_publish}");
+    assert_eq!(commented_diags[0]["code"], "FE-CAP-0001");
+    assert_eq!(commented_diags[0]["range"]["start"]["line"], 2);
+
     shutdown(&mut child, &mut stdin, &messages);
 }
 

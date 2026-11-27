@@ -6684,20 +6684,23 @@ pub fn lower_ir2_to_ir3(
     // silently swapping fields as this contract evolves.
     // After the main code + Halt, each body is lowered into the instruction
     // stream and registered in function_table.  Index 0 is reserved for main.
-    #[derive(Clone)]
-    struct DeferredFunction {
-        body_ops: Vec<Ir1Op>,
-        param_names: Vec<String>,
-        name: Option<String>,
+    struct DeferredFunction<'a> {
+        // Every carrier below borrows from immutable IR2 except `free_vars`
+        // (resolved runtime capture names), avoiding quadratic O(depth * size)
+        // clones of nested function bodies when deferring IR3 emission
+        // (bd-qzf31).
+        body_ops: &'a [Ir1Op],
+        param_names: &'a [String],
+        name: Option<&'a str>,
         free_vars: Vec<String>,
-        free_var_ids: Vec<BindingId>,
-        local_lexical_bindings: Vec<ResolvedBinding>,
+        free_var_ids: &'a [BindingId],
+        local_lexical_bindings: &'a [ResolvedBinding],
         is_generator: bool,
         is_arrow: bool,
         arrow_lexical_context: ArrowLexicalContextUsage,
         rest_param_index: Option<u32>,
     }
-    let mut deferred_functions = Vec::<DeferredFunction>::new();
+    let mut deferred_functions = Vec::<DeferredFunction<'_>>::new();
 
     // Build name→BindingId lookup from the module's scope tree so the
     // IR3 lowering can resolve free-variable names to register indices.
@@ -7791,7 +7794,8 @@ pub fn lower_ir2_to_ir3(
                     // If the function has free variables, put the current
                     // scope's bindings onto the scope chain so
                     // CreateClosure can capture them.
-                    if !temp_free_vars.is_empty() {
+                    let pushed_temp_scope = !temp_free_vars.is_empty();
+                    if pushed_temp_scope {
                         ir3.instructions.push(Ir3Instruction::PushScope);
                         for (fv, outer_binding_id) in &temp_free_vars {
                             emit_temporary_capture_alias(
@@ -7803,15 +7807,14 @@ pub fn lower_ir2_to_ir3(
                     }
                     let function_index = deferred_functions.len() as u32 + 1;
                     deferred_functions.push(DeferredFunction {
-                        body_ops: body_ops.clone(),
-                        param_names: param_names.clone(),
-                        name: Some(name.clone()),
-                        free_vars: runtime_free_vars.clone(),
-                        free_var_ids: free_var_ids.clone(),
+                        body_ops: body_ops.as_slice(),
+                        param_names: param_names.as_slice(),
+                        name: Some(name.as_str()),
+                        free_vars: runtime_free_vars,
+                        free_var_ids: free_var_ids.as_slice(),
                         local_lexical_bindings: local_lexical_bindings
                             .as_deref()
-                            .cloned()
-                            .unwrap_or_default(),
+                            .map_or(&[][..], Vec::as_slice),
                         is_generator: *is_generator,
                         is_arrow: false,
                         arrow_lexical_context: ArrowLexicalContextUsage::default(),
@@ -7859,7 +7862,7 @@ pub fn lower_ir2_to_ir3(
                             });
                         }
                     }
-                    if !temp_free_vars.is_empty() {
+                    if pushed_temp_scope {
                         ir3.instructions.push(Ir3Instruction::PopScope);
                     }
                 }
@@ -7906,7 +7909,8 @@ pub fn lower_ir2_to_ir3(
                     .collect();
                 // If the function has free variables, put them on the
                 // scope chain before capturing.
-                if !temp_free_vars.is_empty() {
+                let pushed_temp_scope = !temp_free_vars.is_empty();
+                if pushed_temp_scope {
                     ir3.instructions.push(Ir3Instruction::PushScope);
                     for (fv, outer_binding_id) in &temp_free_vars {
                         emit_temporary_capture_alias(
@@ -7923,15 +7927,14 @@ pub fn lower_ir2_to_ir3(
                     ArrowLexicalContextUsage::default()
                 };
                 deferred_functions.push(DeferredFunction {
-                    body_ops: body_ops.clone(),
-                    param_names: param_names.clone(),
-                    name: name.clone(),
-                    free_vars: runtime_free_vars.clone(),
-                    free_var_ids: free_var_ids.clone(),
+                    body_ops: body_ops.as_slice(),
+                    param_names: param_names.as_slice(),
+                    name: name.as_deref(),
+                    free_vars: runtime_free_vars,
+                    free_var_ids: free_var_ids.as_slice(),
                     local_lexical_bindings: local_lexical_bindings
                         .as_deref()
-                        .cloned()
-                        .unwrap_or_default(),
+                        .map_or(&[][..], Vec::as_slice),
                     is_generator: *is_generator,
                     is_arrow: *is_arrow,
                     arrow_lexical_context,
@@ -7971,7 +7974,7 @@ pub fn lower_ir2_to_ir3(
                 if pushed_arrow_lexical_scope {
                     ir3.instructions.push(Ir3Instruction::PopScope);
                 }
-                if !temp_free_vars.is_empty() {
+                if pushed_temp_scope {
                     ir3.instructions.push(Ir3Instruction::PopScope);
                 }
                 value_stack.push(dst);
@@ -8379,12 +8382,25 @@ pub fn lower_ir2_to_ir3(
             is_arrow: fn_is_arrow,
             arrow_lexical_context: fn_arrow_lexical_context,
             rest_param_index: fn_rest_param_index,
-        } = deferred_functions[deferred_idx].clone();
+        } = {
+            let deferred = &mut deferred_functions[deferred_idx];
+            DeferredFunction {
+                body_ops: deferred.body_ops,
+                param_names: deferred.param_names,
+                name: deferred.name,
+                free_vars: std::mem::take(&mut deferred.free_vars),
+                free_var_ids: deferred.free_var_ids,
+                local_lexical_bindings: deferred.local_lexical_bindings,
+                is_generator: deferred.is_generator,
+                is_arrow: deferred.is_arrow,
+                arrow_lexical_context: deferred.arrow_lexical_context,
+                rest_param_index: deferred.rest_param_index,
+            }
+        };
         deferred_idx += 1;
         validate_deferred_rest_parameter_abi(param_names.len(), fn_rest_param_index)?;
-        let fn_is_async = is_async_function_body(&body_ops);
-        let (body_ops, param_names, fn_name, free_vars, free_var_ids) =
-            (&body_ops, &param_names, &fn_name, &free_vars, &free_var_ids);
+        let fn_is_async = is_async_function_body(body_ops);
+        let free_vars = &free_vars;
         let entry = u32::try_from(ir3.instructions.len()).map_err(|_| {
             LoweringPipelineError::InvariantViolation {
                 detail: "IR3 instruction stream exceeds addressable size",
@@ -8566,21 +8582,11 @@ pub fn lower_ir2_to_ir3(
         // Classify and infer the whole function body as one flow frame before
         // lowering it.  Per-op classification alone loses the accumulated
         // source label needed to guard a later declassification hostcall.
-        let mut body_ir2_ops = body_ops
-            .iter()
-            .map(|body_ir1| {
-                let (effect, required_capability, flow) = classify_ir1_op(body_ir1);
-                Ir2Op {
-                    inner: body_ir1.clone(),
-                    effect,
-                    required_capability,
-                    flow,
-                }
-            })
-            .collect::<Vec<_>>();
-        infer_ir2_flow_annotations_for_ops(&mut body_ir2_ops);
+        // Borrowing `&'a Ir1Op` avoids cloning nested function bodies on every
+        // deferred emission (bd-qzf31).
+        let body_ir2_ops = classify_and_infer_ir1_body_flow(body_ops);
         for ir2_op in &body_ir2_ops {
-            let body_ir1 = &ir2_op.inner;
+            let body_ir1 = ir2_op.inner;
             // An explicit source return is encoded as `[value, Pop, Return]`.
             // Treat the remembered Pop register as an adjacency marker so a
             // control-flow carrier left below it on the linear value stack
@@ -9014,7 +9020,7 @@ pub fn lower_ir2_to_ir3(
                     fn_value_stack.push(dst);
                 }
                 Ir1Op::GetProperty { key } | Ir1Op::GetPropertyWithReceiver { key } => {
-                    let receiver = matches!(&ir2_op.inner, Ir1Op::GetPropertyWithReceiver { .. })
+                    let receiver = matches!(body_ir1, Ir1Op::GetPropertyWithReceiver { .. })
                         .then(|| fn_value_stack.pop().unwrap_or(0));
                     let (obj, key_reg) = match key {
                         Ir1PropertyKey::Static(k) => {
@@ -9055,7 +9061,7 @@ pub fn lower_ir2_to_ir3(
                 | Ir1Op::SetPropertyWithReceiverStrict { key }
                 | Ir1Op::DefineOwnProperty { key, .. } => {
                     let receiver = matches!(
-                        &ir2_op.inner,
+                        body_ir1,
                         Ir1Op::SetPropertyWithReceiver { .. }
                             | Ir1Op::SetPropertyWithReceiverStrict { .. }
                     )
@@ -9079,11 +9085,7 @@ pub fn lower_ir2_to_ir3(
                         }
                     };
                     ir3.instructions.push(lower_property_set_to_ir3(
-                        &ir2_op.inner,
-                        obj,
-                        key_reg,
-                        value,
-                        receiver,
+                        body_ir1, obj, key_reg, value, receiver,
                     ));
                     fn_value_stack.push(value);
                 }
@@ -9106,7 +9108,7 @@ pub fn lower_ir2_to_ir3(
                             (obj, key_reg)
                         }
                     };
-                    ir3.instructions.push(match &ir2_op.inner {
+                    ir3.instructions.push(match body_ir1 {
                         Ir1Op::DefineAccessor { kind, .. } => Ir3Instruction::DefineAccessor {
                             obj,
                             key: key_reg,
@@ -9156,7 +9158,7 @@ pub fn lower_ir2_to_ir3(
                     };
                     let dst = alloc_register(&mut fn_reg);
                     ir3.instructions.push(
-                        if matches!(&ir2_op.inner, Ir1Op::DeletePropertyStrict { .. }) {
+                        if matches!(body_ir1, Ir1Op::DeletePropertyStrict { .. }) {
                             Ir3Instruction::DeletePropertyStrict {
                                 obj,
                                 key: key_reg,
@@ -9434,21 +9436,6 @@ pub fn lower_ir2_to_ir3(
                         })
                         .collect();
                     let function_index = deferred_functions.len() as u32 + 1;
-                    deferred_functions.push(DeferredFunction {
-                        body_ops: inner_body.clone(),
-                        param_names: inner_params.clone(),
-                        name: Some(inner_name.clone()),
-                        free_vars: inner_runtime_fv.clone(),
-                        free_var_ids: inner_fv_ids.clone(),
-                        local_lexical_bindings: inner_local_lexical_bindings
-                            .as_deref()
-                            .cloned()
-                            .unwrap_or_default(),
-                        is_generator: *inner_gen,
-                        is_arrow: false,
-                        arrow_lexical_context: ArrowLexicalContextUsage::default(),
-                        rest_param_index: *inner_rest,
-                    });
                     let pushed_capture_scope = emit_exact_nested_capture_scope(
                         &mut ir3,
                         &mut fn_binding_regs,
@@ -9458,6 +9445,20 @@ pub fn lower_ir2_to_ir3(
                         inner_fv_ids,
                         inner_fv_outer_ids,
                     )?;
+                    deferred_functions.push(DeferredFunction {
+                        body_ops: inner_body.as_slice(),
+                        param_names: inner_params.as_slice(),
+                        name: Some(inner_name.as_str()),
+                        free_vars: inner_runtime_fv,
+                        free_var_ids: inner_fv_ids.as_slice(),
+                        local_lexical_bindings: inner_local_lexical_bindings
+                            .as_deref()
+                            .map_or(&[][..], Vec::as_slice),
+                        is_generator: *inner_gen,
+                        is_arrow: false,
+                        arrow_lexical_context: ArrowLexicalContextUsage::default(),
+                        rest_param_index: *inner_rest,
+                    });
                     if *inner_gen && is_async_function_body(inner_body) {
                         ir3.instructions.push(Ir3Instruction::CreateAsyncGenerator {
                             dst,
@@ -9538,21 +9539,6 @@ pub fn lower_ir2_to_ir3(
                     } else {
                         ArrowLexicalContextUsage::default()
                     };
-                    deferred_functions.push(DeferredFunction {
-                        body_ops: inner_body.clone(),
-                        param_names: inner_params.clone(),
-                        name: inner_name.clone(),
-                        free_vars: inner_runtime_fv.clone(),
-                        free_var_ids: inner_fv_ids.clone(),
-                        local_lexical_bindings: inner_local_lexical_bindings
-                            .as_deref()
-                            .cloned()
-                            .unwrap_or_default(),
-                        is_generator: *inner_gen,
-                        is_arrow: *inner_is_arrow,
-                        arrow_lexical_context: inner_arrow_lexical_context,
-                        rest_param_index: *inner_rest,
-                    });
                     let pushed_capture_scope = emit_exact_nested_capture_scope(
                         &mut ir3,
                         &mut fn_binding_regs,
@@ -9562,6 +9548,20 @@ pub fn lower_ir2_to_ir3(
                         inner_fv_ids,
                         inner_fv_outer_ids,
                     )?;
+                    deferred_functions.push(DeferredFunction {
+                        body_ops: inner_body.as_slice(),
+                        param_names: inner_params.as_slice(),
+                        name: inner_name.as_deref(),
+                        free_vars: inner_runtime_fv,
+                        free_var_ids: inner_fv_ids.as_slice(),
+                        local_lexical_bindings: inner_local_lexical_bindings
+                            .as_deref()
+                            .map_or(&[][..], Vec::as_slice),
+                        is_generator: *inner_gen,
+                        is_arrow: *inner_is_arrow,
+                        arrow_lexical_context: inner_arrow_lexical_context,
+                        rest_param_index: *inner_rest,
+                    });
                     let pushed_arrow_lexical_scope = emit_arrow_lexical_capture_scope(
                         &mut ir3,
                         &mut fn_reg,
@@ -10032,7 +10032,7 @@ pub fn lower_ir2_to_ir3(
             entry,
             arity,
             frame_size: fn_reg.max(1),
-            name: fn_name.clone(),
+            name: fn_name.map(str::to_string),
             is_generator: fn_is_generator,
             rest_param_index: fn_rest_param_index,
         });
@@ -13655,29 +13655,45 @@ fn classify_ir1_op(
     }
 }
 
-fn infer_ir2_flow_annotations(ir2: &mut Ir2Module) -> FlowInferenceMetrics {
-    infer_ir2_flow_annotations_for_ops(&mut ir2.ops)
+struct BorrowedIr2Op<'a> {
+    inner: &'a Ir1Op,
+    effect: EffectBoundary,
+    required_capability: Option<CapabilityTag>,
+    flow: Option<FlowAnnotation>,
 }
 
-fn infer_ir2_flow_annotations_for_ops(ops: &mut [Ir2Op]) -> FlowInferenceMetrics {
-    let mut binding_labels = BTreeMap::<BindingId, Label>::new();
-    let mut last_label = Label::Public;
-    let mut metrics = FlowInferenceMetrics {
-        total_flow_ops: 0,
-        static_proven_ops: 0,
-        runtime_check_ops: 0,
-    };
+struct FlowInferenceState {
+    binding_labels: BTreeMap<BindingId, Label>,
+    last_label: Label,
+    metrics: FlowInferenceMetrics,
+}
 
-    for op in ops {
+impl FlowInferenceState {
+    fn new() -> Self {
+        Self {
+            binding_labels: BTreeMap::new(),
+            last_label: Label::Public,
+            metrics: FlowInferenceMetrics {
+                total_flow_ops: 0,
+                static_proven_ops: 0,
+                runtime_check_ops: 0,
+            },
+        }
+    }
+
+    fn step(
+        &mut self,
+        inner: &Ir1Op,
+        effect: &EffectBoundary,
+        required_capability: Option<&CapabilityTag>,
+        flow: &mut Option<FlowAnnotation>,
+    ) {
         let inferred_data_label =
-            infer_data_label_for_op(&op.inner, &binding_labels, last_label.clone());
-        let inferred_sink_clearance = infer_sink_clearance(
-            &op.effect,
-            op.required_capability.as_ref(),
-            &inferred_data_label,
-        );
+            infer_data_label_for_op(inner, &self.binding_labels, self.last_label.clone());
+        let inferred_sink_clearance =
+            infer_sink_clearance(effect, required_capability, &inferred_data_label);
         let requires_declassification = !inferred_data_label.can_flow_to(&inferred_sink_clearance);
-        let runtime_guard_needed = op.required_capability.as_ref().is_some_and(|capability| {
+        let runtime_guard_needed = required_capability.is_some_and(|capability| {
             flow_requires_runtime_check(
                 Some(&FlowAnnotation {
                     data_label: inferred_data_label.clone(),
@@ -13687,36 +13703,68 @@ fn infer_ir2_flow_annotations_for_ops(ops: &mut [Ir2Op]) -> FlowInferenceMetrics
                 capability,
             )
         });
-        let should_annotate = op.flow.is_some() || !matches!(op.effect, EffectBoundary::Pure);
+        let should_annotate = flow.is_some() || !matches!(effect, EffectBoundary::Pure);
         if should_annotate {
-            metrics.total_flow_ops = metrics.total_flow_ops.saturating_add(1);
+            self.metrics.total_flow_ops = self.metrics.total_flow_ops.saturating_add(1);
             if requires_declassification || runtime_guard_needed {
-                metrics.runtime_check_ops = metrics.runtime_check_ops.saturating_add(1);
+                self.metrics.runtime_check_ops = self.metrics.runtime_check_ops.saturating_add(1);
             } else {
-                metrics.static_proven_ops = metrics.static_proven_ops.saturating_add(1);
+                self.metrics.static_proven_ops = self.metrics.static_proven_ops.saturating_add(1);
             }
-            op.flow = Some(FlowAnnotation {
+            *flow = Some(FlowAnnotation {
                 data_label: inferred_data_label.clone(),
                 sink_clearance: inferred_sink_clearance,
                 declassification_required: requires_declassification,
             });
         } else {
-            op.flow = None;
+            *flow = None;
         }
 
-        if let Ir1Op::StoreBinding { binding_id } = &op.inner {
-            binding_labels.insert(*binding_id, inferred_data_label.clone());
+        if let Ir1Op::StoreBinding { binding_id } = inner {
+            self.binding_labels
+                .insert(*binding_id, inferred_data_label.clone());
         }
-        if let Ir1Op::LoadBinding { binding_id } = &op.inner
-            && let Some(existing) = binding_labels.get(binding_id)
+        if let Ir1Op::LoadBinding { binding_id } = inner
+            && let Some(existing) = self.binding_labels.get(binding_id)
         {
-            last_label = existing.clone();
-            continue;
+            self.last_label = existing.clone();
+            return;
         }
-        last_label = inferred_data_label;
+        self.last_label = inferred_data_label;
     }
+}
 
-    metrics
+fn classify_and_infer_ir1_body_flow(body_ops: &[Ir1Op]) -> Vec<BorrowedIr2Op<'_>> {
+    let mut state = FlowInferenceState::new();
+    let mut out = Vec::with_capacity(body_ops.len());
+    for inner in body_ops {
+        let (effect, required_capability, mut flow) = classify_ir1_op(inner);
+        state.step(inner, &effect, required_capability.as_ref(), &mut flow);
+        out.push(BorrowedIr2Op {
+            inner,
+            effect,
+            required_capability,
+            flow,
+        });
+    }
+    out
+}
+
+fn infer_ir2_flow_annotations(ir2: &mut Ir2Module) -> FlowInferenceMetrics {
+    infer_ir2_flow_annotations_for_ops(&mut ir2.ops)
+}
+
+fn infer_ir2_flow_annotations_for_ops(ops: &mut [Ir2Op]) -> FlowInferenceMetrics {
+    let mut state = FlowInferenceState::new();
+    for op in ops {
+        state.step(
+            &op.inner,
+            &op.effect,
+            op.required_capability.as_ref(),
+            &mut op.flow,
+        );
+    }
+    state.metrics
 }
 
 fn infer_data_label_for_op(
@@ -23430,5 +23478,66 @@ mod tests {
             first_store, internal_source.binding_id,
             "initializer should land in the internal source binding"
         );
+    }
+
+    #[test]
+    fn deeply_nested_deferred_functions_lower_deterministically_with_exact_captures_bd_qzf31() {
+        use crate::ast::ParseGoal;
+        use crate::baseline_interpreter::{InterpreterConfig, QuickJsLane, V8Lane, Value};
+        use crate::parser::{CanonicalEs2020Parser, Es2020Parser};
+
+        let depth = 16usize;
+        let mut source = String::from("let acc = 1;\n");
+        for level in 0..depth {
+            source.push_str(&format!(
+                "function f{level}(p{level}) {{ let l{level} = p{level} + {level};\n"
+            ));
+        }
+        source.push_str("const leaf = (x) => acc");
+        for level in 0..depth {
+            source.push_str(&format!(" + l{level}"));
+        }
+        source.push_str(" + x;\nreturn leaf(2);\n");
+        for level in (0..depth).rev() {
+            source.push_str(&format!("}}\nreturn f{level}({});\n", level + 1));
+        }
+        // Replace final top-level `return f0(1);` with an expression statement.
+        let source = source.trim_end_matches("return f0(1);\n").to_string() + "f0(1);\n";
+
+        let tree = CanonicalEs2020Parser
+            .parse(source.as_str(), ParseGoal::Script)
+            .expect("nested function script should parse");
+        let ir0 = Ir0Module::from_syntax_tree(tree, "nested-deferred-bd-qzf31");
+        let ctx = LoweringContext::new("trace-qzf31", "decision-qzf31", "policy-qzf31");
+        let first = lower_ir0_to_ir3(&ir0, &ctx).expect("first lowering should succeed");
+        let second = lower_ir0_to_ir3(&ir0, &ctx).expect("second lowering should succeed");
+
+        assert_eq!(first.ir3.content_hash(), second.ir3.content_hash());
+        // main + `depth` named functions + 1 arrow leaf
+        assert_eq!(first.ir3.function_table.len(), depth + 2);
+        assert_eq!(first.ir3.function_table[0].name.as_deref(), Some("main"));
+        assert_eq!(first.ir3.function_table[1].name.as_deref(), Some("f0"));
+
+        // Expected value: acc(1) + sum_{i=0..depth}((i+1) + i) + 2
+        let expected: i64 = 1 + (0..depth as i64).map(|i| 2 * i + 1).sum::<i64>() + 2;
+        let grants = BTreeSet::from([
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+        ]);
+        let mut qjs = InterpreterConfig::quickjs_defaults();
+        qjs.granted_capabilities = grants.clone();
+        let mut v8 = InterpreterConfig::v8_defaults();
+        v8.granted_capabilities = grants;
+
+        let qjs_val = QuickJsLane::with_config(qjs)
+            .execute(&first.ir3, "trace-qzf31")
+            .expect("QuickJsLane execution should succeed")
+            .value;
+        let v8_val = V8Lane::with_config(v8)
+            .execute(&first.ir3, "trace-qzf31")
+            .expect("V8Lane execution should succeed")
+            .value;
+        assert_eq!(qjs_val, Value::Int(expected));
+        assert_eq!(v8_val, Value::Int(expected));
     }
 }

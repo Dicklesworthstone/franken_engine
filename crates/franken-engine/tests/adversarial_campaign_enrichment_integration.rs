@@ -5,6 +5,7 @@
 //! mutation engine edge cases, grammar feedback, minimizer edge cases,
 //! and CampaignGenerator lifecycle scenarios.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

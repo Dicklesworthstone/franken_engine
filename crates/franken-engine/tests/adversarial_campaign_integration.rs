@@ -4,6 +4,7 @@
 //! red-blue calibration, suppression gate, statistical helpers, and
 //! campaign lifecycle flows.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

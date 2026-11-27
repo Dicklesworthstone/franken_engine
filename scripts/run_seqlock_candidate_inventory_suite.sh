@@ -5,11 +5,12 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+default_toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || true)"
+toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
 rch_build_timeout_sec="${RCH_BUILD_TIMEOUT_SEC:-1800}"
 artifact_root="${SEQLOCK_CANDIDATE_ARTIFACT_ROOT:-target/debug/seqlock_candidate_inventory}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
-target_dir="${CARGO_TARGET_DIR:-/var/tmp/rch_target_franken_engine_seqlock_candidate_inventory_${timestamp}}"
+target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_seqlock_candidate_inventory_${timestamp}}"
 generated_at_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 run_dir="${artifact_root}/${timestamp}"
 manifest_path="${run_dir}/suite_run_manifest.json"
@@ -20,11 +21,25 @@ run_id="run-seqlock-candidate-inventory-${timestamp}"
 source_commit="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
 suite_commands_path="${run_dir}/suite_commands.txt"
 
+use_local_ci_runner=false
+if ! command -v rch >/dev/null 2>&1; then
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_local_ci_runner=true
+  else
+    echo "rch is required for seqlock candidate inventory suite commands" >&2
+    exit 2
+  fi
+fi
+
 mkdir -p "$run_dir"
 
 run_rch() {
-  RCH_BUILD_TIMEOUT_SEC="${rch_build_timeout_sec}" \
-    rch exec -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "$@"
+  if [[ "$use_local_ci_runner" == true ]]; then
+    env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" "$@"
+  else
+    RCH_BUILD_TIMEOUT_SEC="${rch_build_timeout_sec}" \
+      rch exec --require-remote -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" "$@"
+  fi
 }
 
 declare -a commands_run=()
@@ -78,49 +93,31 @@ verify_bundle() {
 run_mode() {
   case "$mode" in
     check)
-      run_step "cargo check -p frankenengine-engine --test seqlock_candidate_inventory --bin franken_seqlock_candidate_inventory" \
-        cargo check -p frankenengine-engine --test seqlock_candidate_inventory --bin franken_seqlock_candidate_inventory
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test seqlock_candidate_inventory --bin franken_seqlock_candidate_inventory" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test seqlock_candidate_inventory --bin franken_seqlock_candidate_inventory # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     test)
-      run_step "cargo test -p frankenengine-engine --test seqlock_candidate_inventory --bin franken_seqlock_candidate_inventory" \
-        cargo test -p frankenengine-engine --test seqlock_candidate_inventory --bin franken_seqlock_candidate_inventory
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test seqlock_candidate_inventory --bin franken_seqlock_candidate_inventory" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test seqlock_candidate_inventory --bin franken_seqlock_candidate_inventory # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     clippy)
-      run_step "cargo clippy -p frankenengine-engine --test seqlock_candidate_inventory --bin franken_seqlock_candidate_inventory -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test seqlock_candidate_inventory --bin franken_seqlock_candidate_inventory -- -D warnings
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test seqlock_candidate_inventory --bin franken_seqlock_candidate_inventory -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test seqlock_candidate_inventory --bin franken_seqlock_candidate_inventory -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     run)
-      run_step "cargo run -p frankenengine-engine --bin franken_seqlock_candidate_inventory -- --artifact-dir ${run_dir} --trace-id ${trace_id} --decision-id ${decision_id} --policy-id ${policy_id} --run-id ${run_id} --generated-at-utc ${generated_at_utc} --source-commit ${source_commit} --toolchain ${toolchain} --summary" \
-        cargo run -p frankenengine-engine --bin franken_seqlock_candidate_inventory -- \
-          --artifact-dir "${run_dir}" \
-          --trace-id "${trace_id}" \
-          --decision-id "${decision_id}" \
-          --policy-id "${policy_id}" \
-          --run-id "${run_id}" \
-          --generated-at-utc "${generated_at_utc}" \
-          --source-commit "${source_commit}" \
-          --toolchain "${toolchain}" \
-          --summary
+      run_step "cargo run -p frankenengine-engine --features governance-surfaces --bin franken_seqlock_candidate_inventory -- --artifact-dir ${run_dir} --trace-id ${trace_id} --decision-id ${decision_id} --policy-id ${policy_id} --run-id ${run_id} --generated-at-utc ${generated_at_utc} --source-commit ${source_commit} --toolchain ${toolchain} --summary" \
+        cargo run -p frankenengine-engine --features governance-surfaces --bin franken_seqlock_candidate_inventory -- --artifact-dir "${run_dir}" --trace-id "${trace_id}" --decision-id "${decision_id}" --policy-id "${policy_id}" --run-id "${run_id}" --generated-at-utc "${generated_at_utc}" --source-commit "${source_commit}" --toolchain "${toolchain}" --summary # rch-cargo-allow: executed via run_step -> run_rch
       verify_bundle
       ;;
     ci)
-      run_step "cargo check -p frankenengine-engine --test seqlock_candidate_inventory --bin franken_seqlock_candidate_inventory" \
-        cargo check -p frankenengine-engine --test seqlock_candidate_inventory --bin franken_seqlock_candidate_inventory
-      run_step "cargo test -p frankenengine-engine --test seqlock_candidate_inventory --bin franken_seqlock_candidate_inventory" \
-        cargo test -p frankenengine-engine --test seqlock_candidate_inventory --bin franken_seqlock_candidate_inventory
-      run_step "cargo clippy -p frankenengine-engine --test seqlock_candidate_inventory --bin franken_seqlock_candidate_inventory -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test seqlock_candidate_inventory --bin franken_seqlock_candidate_inventory -- -D warnings
-      run_step "cargo run -p frankenengine-engine --bin franken_seqlock_candidate_inventory -- --artifact-dir ${run_dir} --trace-id ${trace_id} --decision-id ${decision_id} --policy-id ${policy_id} --run-id ${run_id} --generated-at-utc ${generated_at_utc} --source-commit ${source_commit} --toolchain ${toolchain} --summary" \
-        cargo run -p frankenengine-engine --bin franken_seqlock_candidate_inventory -- \
-          --artifact-dir "${run_dir}" \
-          --trace-id "${trace_id}" \
-          --decision-id "${decision_id}" \
-          --policy-id "${policy_id}" \
-          --run-id "${run_id}" \
-          --generated-at-utc "${generated_at_utc}" \
-          --source-commit "${source_commit}" \
-          --toolchain "${toolchain}" \
-          --summary
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test seqlock_candidate_inventory --bin franken_seqlock_candidate_inventory" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test seqlock_candidate_inventory --bin franken_seqlock_candidate_inventory # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test seqlock_candidate_inventory --bin franken_seqlock_candidate_inventory" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test seqlock_candidate_inventory --bin franken_seqlock_candidate_inventory # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test seqlock_candidate_inventory --bin franken_seqlock_candidate_inventory -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test seqlock_candidate_inventory --bin franken_seqlock_candidate_inventory -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo run -p frankenengine-engine --features governance-surfaces --bin franken_seqlock_candidate_inventory -- --artifact-dir ${run_dir} --trace-id ${trace_id} --decision-id ${decision_id} --policy-id ${policy_id} --run-id ${run_id} --generated-at-utc ${generated_at_utc} --source-commit ${source_commit} --toolchain ${toolchain} --summary" \
+        cargo run -p frankenengine-engine --features governance-surfaces --bin franken_seqlock_candidate_inventory -- --artifact-dir "${run_dir}" --trace-id "${trace_id}" --decision-id "${decision_id}" --policy-id "${policy_id}" --run-id "${run_id}" --generated-at-utc "${generated_at_utc}" --source-commit "${source_commit}" --toolchain "${toolchain}" --summary # rch-cargo-allow: executed via run_step -> run_rch
       verify_bundle
       ;;
     *)

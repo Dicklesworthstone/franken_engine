@@ -8,7 +8,8 @@ source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+default_toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || true)"
+toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
 target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_v8_supremacy_evidence_bundle_${mode}_$$}"
 artifact_root="${V8_SUPREMACY_EVIDENCE_BUNDLE_ARTIFACT_ROOT:-artifacts/v8_supremacy_evidence_bundle}"
 run_timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -34,27 +35,54 @@ policy_id="RGC-705C"
 component="v8_supremacy_evidence_bundle_suite"
 replay_command="./scripts/e2e/v8_supremacy_evidence_bundle_replay.sh ${mode}"
 
-mkdir -p "$run_dir" "$step_logs_dir"
-
+use_local_ci_runner=false
 if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for V8 supremacy evidence bundle heavy commands" >&2
-  exit 2
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_local_ci_runner=true
+  else
+    echo "rch is required for V8 supremacy evidence bundle heavy commands" >&2
+    exit 2
+  fi
 fi
 
+mkdir -p "$run_dir" "$step_logs_dir"
+
 run_rch() {
-  timeout --kill-after=30 "${rch_timeout_seconds}" \
-    rch exec -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "$@"
+  local -a timeout_prefix=()
+  if command -v timeout >/dev/null 2>&1; then
+    timeout_prefix=(timeout --kill-after=30 "${rch_timeout_seconds}")
+  fi
+  if [[ "$use_local_ci_runner" == true ]]; then
+    "${timeout_prefix[@]}" env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  else
+    "${timeout_prefix[@]}" \
+      rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  fi
 }
 
 rch_strip_ansi() {
-  sed -E $'s/\x1B\\[[0-9;]*[[:alpha:]]//g' "$1"
+  local esc
+  esc="$(printf '\033')"
+  sed -E "s/${esc}\\[[0-9;]*[[:alpha:]]//g" "$1"
 }
 
 rch_reject_local_fallback() {
   local log_path="$1"
+  if [[ "$use_local_ci_runner" == true ]]; then
+    return 0
+  fi
   if rch_strip_ansi "$log_path" | grep -Eiq 'Remote toolchain failure, falling back to local|falling back to local|fallback to local|local fallback|running locally|\[RCH\] local \(|Failed to query daemon:.*running locally|Dependency preflight blocked remote execution|RCH-E326'; then
     echo "rch reported local fallback; refusing local execution for heavy command" >&2
     return 1
@@ -126,29 +154,29 @@ run_mode() {
   case "$mode" in
     check)
       run_step \
-        "cargo check -p frankenengine-engine --test supremacy_evidence_bundle_integration" \
-        cargo check -p frankenengine-engine --test supremacy_evidence_bundle_integration
+        "cargo check -p frankenengine-engine --features governance-surfaces --test supremacy_evidence_bundle_integration" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test supremacy_evidence_bundle_integration # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     test)
       run_step \
-        "cargo test -p frankenengine-engine --test supremacy_evidence_bundle_integration" \
-        cargo test -p frankenengine-engine --test supremacy_evidence_bundle_integration
+        "cargo test -p frankenengine-engine --features governance-surfaces --test supremacy_evidence_bundle_integration" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test supremacy_evidence_bundle_integration # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     clippy)
       run_step \
-        "cargo clippy -p frankenengine-engine --test supremacy_evidence_bundle_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test supremacy_evidence_bundle_integration -- -D warnings
+        "cargo clippy -p frankenengine-engine --features governance-surfaces --test supremacy_evidence_bundle_integration -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test supremacy_evidence_bundle_integration -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     ci)
       run_step \
-        "cargo check -p frankenengine-engine --test supremacy_evidence_bundle_integration" \
-        cargo check -p frankenengine-engine --test supremacy_evidence_bundle_integration
+        "cargo check -p frankenengine-engine --features governance-surfaces --test supremacy_evidence_bundle_integration" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test supremacy_evidence_bundle_integration # rch-cargo-allow: executed via run_step -> run_rch
       run_step \
-        "cargo test -p frankenengine-engine --test supremacy_evidence_bundle_integration" \
-        cargo test -p frankenengine-engine --test supremacy_evidence_bundle_integration
+        "cargo test -p frankenengine-engine --features governance-surfaces --test supremacy_evidence_bundle_integration" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test supremacy_evidence_bundle_integration # rch-cargo-allow: executed via run_step -> run_rch
       run_step \
-        "cargo clippy -p frankenengine-engine --test supremacy_evidence_bundle_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test supremacy_evidence_bundle_integration -- -D warnings
+        "cargo clippy -p frankenengine-engine --features governance-surfaces --test supremacy_evidence_bundle_integration -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test supremacy_evidence_bundle_integration -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     *)
       echo "usage: $0 [check|test|clippy|ci]" >&2

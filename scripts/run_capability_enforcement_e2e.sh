@@ -10,17 +10,33 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 DEFAULT_MODE="test"
-DEFAULT_TIMESTAMP="$(date +%Y%m%dT%H%M%SZ)"
+DEFAULT_TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 DEFAULT_OUT_DIR="$PROJECT_ROOT/artifacts/capability_enforcement_e2e/$DEFAULT_TIMESTAMP"
 
 MODE="${1:-$DEFAULT_MODE}"
 TIMESTAMP="${CAPABILITY_E2E_TIMESTAMP:-$DEFAULT_TIMESTAMP}"
 OUT_DIR="${CAPABILITY_E2E_OUT_DIR:-$DEFAULT_OUT_DIR}"
 RCH_BIN="${RCH_BIN:-rch}"
-CARGO_TARGET_DIR="${CAPABILITY_E2E_CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_capability_e2e_${TIMESTAMP}}"
+default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "$PROJECT_ROOT/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
+CARGO_TARGET_DIR="${CAPABILITY_E2E_CARGO_TARGET_DIR:-$PROJECT_ROOT/target_rch_capability_e2e_${TIMESTAMP}}"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
 CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
+CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
 RCH_TIMEOUT_SECONDS="${RCH_EXEC_TIMEOUT_SECONDS:-1800}"
+
+iso8601_utc_now() {
+    date -u '+%Y-%m-%dT%H:%M:%SZ'
+}
+
+now_ms() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import time; print(int(time.time() * 1000))'
+    else
+        printf '%s000\n' "$(date +%s)"
+    fi
+}
 
 mkdir -p "$OUT_DIR/command_logs"
 
@@ -31,16 +47,21 @@ CAPABILITY_MATRIX="$OUT_DIR/capability_matrix_report.json"
 : > "$EVENTS_LOG"
 : > "$COMMANDS_LOG"
 
-if ! command -v "$RCH_BIN" >/dev/null 2>&1; then
-    echo "Required rch binary not found: $RCH_BIN" >&2
-    exit 127
+USE_RCH=0
+if command -v "$RCH_BIN" >/dev/null 2>&1; then
+    USE_RCH=1
+elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    USE_RCH=0
+elif [[ "$MODE" != "replay" && "$MODE" != "-h" && "$MODE" != "--help" ]]; then
+    echo "Required rch binary not found: $RCH_BIN (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 or run under GITHUB_ACTIONS=true for local execution)" >&2
+    exit 2
 fi
 
 echo "=== Capability Enforcement E2E Test Suite ===" | tee -a "$COMMANDS_LOG"
 echo "Mode: $MODE" | tee -a "$COMMANDS_LOG"
 echo "Output: $OUT_DIR" | tee -a "$COMMANDS_LOG"
 echo "RCH target dir: $CARGO_TARGET_DIR" | tee -a "$COMMANDS_LOG"
-echo "Started: $(date -Iseconds)" | tee -a "$COMMANDS_LOG"
+echo "Started: $(iso8601_utc_now)" | tee -a "$COMMANDS_LOG"
 
 TEST_COUNT=0
 PASS_COUNT=0
@@ -65,7 +86,7 @@ write_event() {
         --argjson duration_ms "$duration_ms" \
         --arg log_path "$log_path" \
         --arg command "$command_text" \
-        --arg timestamp "$(date -Iseconds)" \
+        --arg timestamp "$(iso8601_utc_now)" \
         '{
           test_id: $test_id,
           test_name: $test_name,
@@ -87,25 +108,47 @@ run_rch_cargo() {
 
     TEST_COUNT=$((TEST_COUNT + 1))
     log_file="$OUT_DIR/command_logs/$(printf '%02d' "$TEST_COUNT")_${test_name}.log"
-    command_text="rch exec -- env CARGO_TARGET_DIR=$CARGO_TARGET_DIR CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS CARGO_INCREMENTAL=$CARGO_INCREMENTAL cargo $*"
+    if [[ "$USE_RCH" -eq 1 ]]; then
+        command_text="rch exec --require-remote -- env RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN CARGO_TARGET_DIR=$CARGO_TARGET_DIR CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS CARGO_INCREMENTAL=$CARGO_INCREMENTAL CARGO_PROFILE_DEV_DEBUG=$CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG=$CARGO_PROFILE_TEST_DEBUG cargo $*"
+    else
+        command_text="env RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN CARGO_TARGET_DIR=$CARGO_TARGET_DIR CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS CARGO_INCREMENTAL=$CARGO_INCREMENTAL CARGO_PROFILE_DEV_DEBUG=$CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG=$CARGO_PROFILE_TEST_DEBUG cargo $*" # rch-cargo-allow: local CI / explicit opt-in fallback command log
+    fi
 
     echo "Running $test_name: $command_text" | tee -a "$COMMANDS_LOG"
-    start_time=$(date +%s%3N)
-    if timeout "$RCH_TIMEOUT_SECONDS" "$RCH_BIN" exec -- env \
-        "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
-        "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
-        "CARGO_INCREMENTAL=$CARGO_INCREMENTAL" \
-        cargo "$@" > "$log_file" 2>&1; then
-        exit_code=0
+    start_time=$(now_ms)
+    if [[ "$USE_RCH" -eq 1 ]]; then
+        if timeout "$RCH_TIMEOUT_SECONDS" "$RCH_BIN" exec --require-remote -- env \
+            "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" \
+            "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
+            "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
+            "CARGO_INCREMENTAL=$CARGO_INCREMENTAL" \
+            "CARGO_PROFILE_DEV_DEBUG=$CARGO_PROFILE_DEV_DEBUG" \
+            "CARGO_PROFILE_TEST_DEBUG=$CARGO_PROFILE_TEST_DEBUG" \
+            cargo "$@" > "$log_file" 2>&1; then
+            exit_code=0
+        else
+            exit_code=$?
+        fi
     else
-        exit_code=$?
+        if timeout "$RCH_TIMEOUT_SECONDS" env \
+            "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" \
+            "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
+            "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
+            "CARGO_INCREMENTAL=$CARGO_INCREMENTAL" \
+            "CARGO_PROFILE_DEV_DEBUG=$CARGO_PROFILE_DEV_DEBUG" \
+            "CARGO_PROFILE_TEST_DEBUG=$CARGO_PROFILE_TEST_DEBUG" \
+            cargo "$@" > "$log_file" 2>&1; then # rch-cargo-allow: local CI / explicit opt-in fallback
+            exit_code=0
+        else
+            exit_code=$?
+        fi
     fi
-    end_time=$(date +%s%3N)
+    end_time=$(now_ms)
     duration_ms=$((end_time - start_time))
 
-    if grep -Eiq 'Remote toolchain failure, falling back to local|falling back to local|fallback to local|local fallback|\[RCH\] local \(|running locally' "$log_file"; then
+    if [[ "$USE_RCH" -eq 1 ]] && grep -Eiq 'Remote toolchain failure, falling back to local|falling back to local|fallback to local|local fallback|\[RCH\] local \(|running locally|Dependency preflight blocked remote execution|RCH-E326' "$log_file"; then
         echo "rch reported local fallback for $test_name" | tee -a "$COMMANDS_LOG"
-        exit_code=1
+        exit_code=125
     fi
 
     if [ "$exit_code" -eq 0 ]; then
@@ -140,7 +183,7 @@ write_reports() {
     fi
 
     jq -n \
-        --arg generated_at "$(date -Iseconds)" \
+        --arg generated_at "$(iso8601_utc_now)" \
         --argjson total "$TEST_COUNT" \
         --argjson passed "$PASS_COUNT" \
         --argjson failed "$FAIL_COUNT" \
@@ -163,7 +206,7 @@ write_reports() {
         }' > "$CAPABILITY_MATRIX"
 
     jq -n \
-        --arg generated_at "$(date -Iseconds)" \
+        --arg generated_at "$(iso8601_utc_now)" \
         --arg mode "$MODE" \
         --arg outcome "$outcome" \
         --arg out_dir "$OUT_DIR" \
@@ -233,7 +276,7 @@ case "$MODE" in
 esac
 
 write_reports
-echo "Completed: $(date -Iseconds)" | tee -a "$COMMANDS_LOG"
+echo "Completed: $(iso8601_utc_now)" | tee -a "$COMMANDS_LOG"
 echo "Results: $PASS_COUNT/$TEST_COUNT commands passed" | tee -a "$COMMANDS_LOG"
 echo "Artifacts: $OUT_DIR" | tee -a "$COMMANDS_LOG"
 

@@ -15,8 +15,11 @@ set -euo pipefail
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "${script_dir}/../.." && pwd)"
 RCH_BIN="${RCH_BIN:-rch}"
-RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly-2026-09-21}"
+default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${repo_root}/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
+CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
 target_dir="${CARGO_TARGET_DIR:-${IFC_DECLASSIFICATION_CARGO_TARGET_DIR:-${repo_root}/target_rch_ifc_declassification}}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
 artifact_dir="${IFC_DECLASSIFICATION_ARTIFACT_DIR:-${repo_root}/artifacts/live_ifc_declassification_example/${timestamp}}"
@@ -52,13 +55,15 @@ cargo_args=(
     env
     "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}"
     "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}"
+    "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}"
+    "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG}"
     "CARGO_TARGET_DIR=${target_dir}"
     "IFC_DECLASSIFICATION_OUTPUT_DIR=${live_artifacts_dir}"
     cargo run -p frankenengine-engine --example live_ifc_declassification_example --no-default-features # rch-cargo-allow: wrapped by rch exec unless GITHUB_ACTIONS=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1
 )
 
 if [[ "${EXEC_MODE}" == "rch" ]]; then
-    example_cmd=("${RCH_BIN}" exec -- "${cargo_args[@]}")
+    example_cmd=("${RCH_BIN}" exec --require-remote -- "${cargo_args[@]}")
 else
     example_cmd=("${cargo_args[@]}")
 fi

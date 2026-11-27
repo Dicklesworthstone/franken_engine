@@ -63,6 +63,7 @@ def repetition_scope_smoke(root: Path) -> None:
     assert scope["runtime_scenario_pair_count"] == CONTRACT.runtime_scenario_pair_count
     assert scope["claim_verdict_producer"] == CONTRACT.claim_verdict_producer
     assert scope["corpus_contract_path"] == "docs/red_team_scenario_corpus_v2.json"
+    assert scope["corpus_contract_sha256"] == CONTRACT.source_sha256
     assert "not the FE-CLAIM-011 verdict" in (trial / "summary.md").read_text(encoding="utf-8")
     scoped.validate_repetition_bundle(trial)
 
@@ -142,6 +143,10 @@ def aggregate_scope_smoke(root: Path) -> None:
         if row["scenario_id"] == "reflect_apply_authority_smuggling"
     )
     target["attack_class"] = "prototype_pollution"
+    expect_semantic_error(lambda: verify_annotations(tampered))
+
+    tampered = json.loads(json.dumps(harness))
+    tampered["corpus_contract_sha256"] = "sha256:" + "0" * 64
     expect_semantic_error(lambda: verify_annotations(tampered))
 
     harness["scenario_set"] = "legacy-five-scenario-set"

@@ -5,7 +5,9 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+default_toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || true)"
+toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
+rch_bin="${RCH_BIN:-rch}"
 target_dir="${CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_controller_interference}"
 seed="${CONTROLLER_INTERFERENCE_SEED:-controller-interference-seed-v1}"
 artifact_root="${CONTROLLER_INTERFERENCE_ARTIFACT_ROOT:-artifacts/controller_interference}"
@@ -20,10 +22,24 @@ decision_id="decision-controller-interference-${timestamp}"
 policy_id="policy-controller-interference-v1"
 component="controller_interference_suite"
 
+use_local_ci_runner=false
+if ! command -v "$rch_bin" >/dev/null 2>&1; then
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_local_ci_runner=true
+  else
+    echo "rch is required for controller interference suite runs" >&2
+    exit 2
+  fi
+fi
+
 mkdir -p "$run_dir"
 
 run_rch() {
-  rch exec -- env "RUSTUP_TOOLCHAIN=$toolchain" "CARGO_TARGET_DIR=$target_dir" "$@"
+  if [[ "$use_local_ci_runner" == true ]]; then
+    env "RUSTUP_TOOLCHAIN=$toolchain" "CARGO_TARGET_DIR=$target_dir" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" "$@"
+  else
+    "$rch_bin" exec --require-remote -- env "RUSTUP_TOOLCHAIN=$toolchain" "CARGO_TARGET_DIR=$target_dir" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" "$@"
+  fi
 }
 
 reject_local_fallback() {
@@ -50,7 +66,7 @@ run_step() {
     failed_command="$command_text"
     return 1
   fi
-  if ! reject_local_fallback "$log_path"; then
+  if [[ "$use_local_ci_runner" != true ]] && ! reject_local_fallback "$log_path"; then
     rm -f "$log_path"
     failed_command="$command_text"
     return 1
@@ -61,22 +77,22 @@ run_step() {
 run_mode() {
   case "$mode" in
     check)
-      run_step "cargo check -p frankenengine-engine --test controller_interference" \
-        cargo check -p frankenengine-engine --test controller_interference
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test controller_interference" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test controller_interference # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     test)
-      run_step "cargo test -p frankenengine-engine --test controller_interference" \
-        cargo test -p frankenengine-engine --test controller_interference
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test controller_interference" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test controller_interference # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     clippy)
-      run_step "cargo clippy -p frankenengine-engine --test controller_interference -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test controller_interference -- -D warnings
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test controller_interference -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test controller_interference -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     ci)
-      run_step "cargo check -p frankenengine-engine --test controller_interference" \
-        cargo check -p frankenengine-engine --test controller_interference
-      run_step "cargo test -p frankenengine-engine --test controller_interference" \
-        cargo test -p frankenengine-engine --test controller_interference
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test controller_interference" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test controller_interference # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test controller_interference" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test controller_interference # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     *)
       echo "usage: $0 [check|test|clippy|ci]" >&2
@@ -157,8 +173,4 @@ write_manifest() {
 }
 
 trap 'write_manifest $?' EXIT
-if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for controller interference suite runs" >&2
-  exit 2
-fi
 run_mode

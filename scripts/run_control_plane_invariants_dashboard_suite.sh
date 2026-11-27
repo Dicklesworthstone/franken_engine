@@ -5,7 +5,9 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+default_toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || true)"
+toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
+rch_bin="${RCH_BIN:-rch}"
 target_dir="${CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_control_plane_invariants_dashboard}"
 artifact_root="${CONTROL_PLANE_INVARIANTS_DASHBOARD_ARTIFACT_ROOT:-artifacts/control_plane_invariants_dashboard}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -19,14 +21,24 @@ decision_id="decision-control-plane-invariants-dashboard-${timestamp}"
 policy_id="policy-control-plane-invariants-dashboard-v1"
 component="control_plane_invariants_dashboard_suite"
 
+use_local_ci_runner=false
+if ! command -v "$rch_bin" >/dev/null 2>&1; then
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_local_ci_runner=true
+  else
+    echo "error: rch is required for this suite" >&2
+    exit 2
+  fi
+fi
+
 mkdir -p "$run_dir"
 
 run_rch() {
-  if ! command -v rch >/dev/null 2>&1; then
-    echo "error: rch is required for this suite" >&2
-    exit 3
+  if [[ "$use_local_ci_runner" == true ]]; then
+    env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" "$@"
+  else
+    "$rch_bin" exec --require-remote -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" "$@"
   fi
-  rch exec -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "$@"
 }
 
 declare -a commands_run=()
@@ -48,10 +60,10 @@ run_step() {
 run_optional_lib_variant_test() {
   if [[ "${CONTROL_PLANE_INVARIANTS_DASHBOARD_RUN_LIB_VARIANT_TEST:-0}" == "1" ]]; then
     run_step "cargo test -p frankenengine-engine --lib frankentui_all_payload_variants_serialize -- --exact" \
-      cargo test -p frankenengine-engine --lib frankentui_all_payload_variants_serialize -- --exact
+      cargo test -p frankenengine-engine --lib frankentui_all_payload_variants_serialize -- --exact # rch-cargo-allow: executed via run_step -> run_rch
   else
     commands_run+=(
-      "SKIPPED optional: cargo test -p frankenengine-engine --lib frankentui_all_payload_variants_serialize -- --exact"
+      "SKIPPED optional: cargo test -p frankenengine-engine --lib frankentui_all_payload_variants_serialize -- --exact" # rch-cargo-allow: log-only skipped command string
     )
     echo "==> skipped optional lib-wide payload-variant test (set CONTROL_PLANE_INVARIANTS_DASHBOARD_RUN_LIB_VARIANT_TEST=1 to enable)"
   fi
@@ -60,30 +72,30 @@ run_optional_lib_variant_test() {
 run_mode() {
   case "$mode" in
     check)
-      run_step "cargo check -p frankenengine-engine --lib" \
-        cargo check -p frankenengine-engine --lib
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --lib --test frankentui_adapter" \
+        cargo check -p frankenengine-engine --features governance-surfaces --lib --test frankentui_adapter # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     test)
       run_step "cargo test -p frankenengine-engine --lib control_plane_invariants_dashboard_" \
-        cargo test -p frankenengine-engine --lib control_plane_invariants_dashboard_
-      run_step "cargo test -p frankenengine-engine --test frankentui_adapter control_plane_invariants_dashboard_round_trips_with_alerts -- --exact" \
-        cargo test -p frankenengine-engine --test frankentui_adapter control_plane_invariants_dashboard_round_trips_with_alerts -- --exact
+        cargo test -p frankenengine-engine --lib control_plane_invariants_dashboard_ # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test frankentui_adapter control_plane_invariants_dashboard_round_trips_with_alerts -- --exact" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test frankentui_adapter control_plane_invariants_dashboard_round_trips_with_alerts -- --exact # rch-cargo-allow: executed via run_step -> run_rch
       run_optional_lib_variant_test
       ;;
     clippy)
-      run_step "cargo clippy -p frankenengine-engine --lib --test frankentui_adapter -- -D warnings" \
-        cargo clippy -p frankenengine-engine --lib --test frankentui_adapter -- -D warnings
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --lib --test frankentui_adapter -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --lib --test frankentui_adapter -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     ci)
-      run_step "cargo check -p frankenengine-engine --lib" \
-        cargo check -p frankenengine-engine --lib
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --lib --test frankentui_adapter" \
+        cargo check -p frankenengine-engine --features governance-surfaces --lib --test frankentui_adapter # rch-cargo-allow: executed via run_step -> run_rch
       run_step "cargo test -p frankenengine-engine --lib control_plane_invariants_dashboard_" \
-        cargo test -p frankenengine-engine --lib control_plane_invariants_dashboard_
-      run_step "cargo test -p frankenengine-engine --test frankentui_adapter control_plane_invariants_dashboard_round_trips_with_alerts -- --exact" \
-        cargo test -p frankenengine-engine --test frankentui_adapter control_plane_invariants_dashboard_round_trips_with_alerts -- --exact
+        cargo test -p frankenengine-engine --lib control_plane_invariants_dashboard_ # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test frankentui_adapter control_plane_invariants_dashboard_round_trips_with_alerts -- --exact" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test frankentui_adapter control_plane_invariants_dashboard_round_trips_with_alerts -- --exact # rch-cargo-allow: executed via run_step -> run_rch
       run_optional_lib_variant_test
-      run_step "cargo clippy -p frankenengine-engine --lib --test frankentui_adapter -- -D warnings" \
-        cargo clippy -p frankenengine-engine --lib --test frankentui_adapter -- -D warnings
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --lib --test frankentui_adapter -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --lib --test frankentui_adapter -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     *)
       echo "usage: $0 [check|test|clippy|ci]" >&2

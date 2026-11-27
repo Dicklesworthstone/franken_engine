@@ -5,7 +5,9 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+default_toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || true)"
+toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
+rch_bin="${RCH_BIN:-rch}"
 target_dir="${CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_flamegraph_pipeline}"
 artifact_root="${FLAMEGRAPH_PIPELINE_ARTIFACT_ROOT:-artifacts/flamegraph_pipeline}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -20,10 +22,24 @@ decision_id="decision-flamegraph-pipeline-suite-${timestamp}"
 policy_id="policy-flamegraph-pipeline-suite-v1"
 component="flamegraph_pipeline_suite"
 
+use_local_ci_runner=false
+if ! command -v "$rch_bin" >/dev/null 2>&1; then
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_local_ci_runner=true
+  else
+    echo "rch is required for flamegraph pipeline suite Cargo commands" >&2
+    exit 2
+  fi
+fi
+
 mkdir -p "$logs_dir"
 
 run_rch() {
-  rch exec -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "$@"
+  if [[ "$use_local_ci_runner" == true ]]; then
+    env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" "$@"
+  else
+    "$rch_bin" exec --require-remote -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" "$@"
+  fi
 }
 
 json_escape() {
@@ -44,7 +60,8 @@ run_step() {
   local command_text="$1"
   shift
   local step_index="${#commands_run[@]}"
-  local log_path="${logs_dir}/step_$(printf '%02d' "$step_index").log"
+  local log_path
+  log_path="${logs_dir}/step_$(printf '%02d' "$step_index").log"
   commands_run+=("$command_text")
   command_logs+=("$log_path")
   echo "==> $command_text"
@@ -57,18 +74,18 @@ run_step() {
 }
 
 run_check() {
-  run_step "cargo check -p frankenengine-engine --test flamegraph_pipeline" \
-    run_rch cargo check -p frankenengine-engine --test flamegraph_pipeline
+  run_step "cargo check -p frankenengine-engine --features governance-surfaces --test flamegraph_pipeline" \
+    run_rch cargo check -p frankenengine-engine --features governance-surfaces --test flamegraph_pipeline
 }
 
 run_test() {
-  run_step "cargo test -p frankenengine-engine --test flamegraph_pipeline" \
-    run_rch cargo test -p frankenengine-engine --test flamegraph_pipeline
+  run_step "cargo test -p frankenengine-engine --features governance-surfaces --test flamegraph_pipeline" \
+    run_rch cargo test -p frankenengine-engine --features governance-surfaces --test flamegraph_pipeline
 }
 
 run_clippy() {
-  run_step "cargo clippy -p frankenengine-engine --test flamegraph_pipeline -- -D warnings" \
-    run_rch cargo clippy -p frankenengine-engine --test flamegraph_pipeline -- -D warnings
+  run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test flamegraph_pipeline -- -D warnings" \
+    run_rch cargo clippy -p frankenengine-engine --features governance-surfaces --test flamegraph_pipeline -- -D warnings
 }
 
 run_mode() {

@@ -110,7 +110,31 @@ if ! [[ "$default_max_age_days" =~ ^[0-9]+$ ]]; then
   printf 'invalid --max-age-days: %s\n' "$default_max_age_days" >&2
   exit 64
 fi
-now_epoch="$(date -u -d "$now_ts" +%s 2>/dev/null || true)"
+parse_epoch() {
+  local ts="$1"
+  if [[ -z "$ts" || "$ts" == "null" ]]; then
+    return 1
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$ts" <<'PY' 2>/dev/null
+import datetime, re, sys
+s = sys.argv[1].strip()
+m = re.fullmatch(r"(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z", s)
+if m:
+    s = f"{m.group(1)}-{m.group(2)}-{m.group(3)}T{m.group(4)}:{m.group(5)}:{m.group(6)}+00:00"
+elif s.endswith("Z"):
+    s = s[:-1] + "+00:00"
+dt = datetime.datetime.fromisoformat(s)
+if dt.tzinfo is None:
+    dt = dt.replace(tzinfo=datetime.timezone.utc)
+print(int(dt.timestamp()))
+PY
+    return $?
+  fi
+  date -u -d "$ts" +%s 2>/dev/null
+}
+
+now_epoch="$(parse_epoch "$now_ts" || true)"
 if [[ -z "$now_epoch" ]]; then
   printf 'invalid --now-ts: %s\n' "$now_ts" >&2
   exit 64
@@ -165,14 +189,6 @@ state_rank() {
     observed) printf '3\n' ;;
     *) printf '0\n' ;;
   esac
-}
-
-parse_epoch() {
-  local ts="$1"
-  if [[ -z "$ts" || "$ts" == "null" ]]; then
-    return 1
-  fi
-  date -u -d "$ts" +%s 2>/dev/null
 }
 
 artifact_manifest_for() {

@@ -158,6 +158,26 @@ iso_to_epoch_ms() {
     return 1
   fi
 
+  if command -v python3 >/dev/null 2>&1; then
+    if epoch="$(python3 - "$iso" <<'PY' 2>/dev/null
+import datetime, re, sys
+s = sys.argv[1].strip()
+m = re.fullmatch(r"(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z", s)
+if m:
+    s = f"{m.group(1)}-{m.group(2)}-{m.group(3)}T{m.group(4)}:{m.group(5)}:{m.group(6)}+00:00"
+elif s.endswith("Z"):
+    s = s[:-1] + "+00:00"
+dt = datetime.datetime.fromisoformat(s)
+if dt.tzinfo is None:
+    dt = dt.replace(tzinfo=datetime.timezone.utc)
+print(int(dt.timestamp()))
+PY
+)"; then
+      printf '%s000\n' "$epoch"
+      return 0
+    fi
+  fi
+
   if epoch="$(date -u -d "$iso" +%s 2>/dev/null)"; then
     printf '%s000\n' "$epoch"
     return 0

@@ -276,13 +276,37 @@ validate_exemption() {
     return 1
   fi
 
-  approved_epoch="$(date -u -d "$exemption_approved_at_utc" +%s 2>/dev/null || true)"
+parse_iso_epoch_utc() {
+  local ts="$1"
+  if [[ -z "$ts" ]]; then
+    return 1
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$ts" <<'PY' 2>/dev/null
+import datetime, re, sys
+s = sys.argv[1].strip()
+m = re.fullmatch(r"(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z", s)
+if m:
+    s = f"{m.group(1)}-{m.group(2)}-{m.group(3)}T{m.group(4)}:{m.group(5)}:{m.group(6)}+00:00"
+elif s.endswith("Z"):
+    s = s[:-1] + "+00:00"
+dt = datetime.datetime.fromisoformat(s)
+if dt.tzinfo is None:
+    dt = dt.replace(tzinfo=datetime.timezone.utc)
+print(int(dt.timestamp()))
+PY
+    return $?
+  fi
+  date -u -d "$ts" +%s 2>/dev/null
+}
+
+  approved_epoch="$(parse_iso_epoch_utc "$exemption_approved_at_utc" || true)"
   if [[ -z "$approved_epoch" ]]; then
     exemption_validation_error="invalid approved_at_utc timestamp: $exemption_approved_at_utc"
     return 1
   fi
 
-  expiry_epoch="$(date -u -d "$exemption_expires_at_utc" +%s 2>/dev/null || true)"
+  expiry_epoch="$(parse_iso_epoch_utc "$exemption_expires_at_utc" || true)"
   if [[ -z "$expiry_epoch" ]]; then
     exemption_validation_error="invalid expires_at_utc timestamp: $exemption_expires_at_utc"
     return 1

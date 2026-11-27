@@ -31,17 +31,25 @@ else
   exit 2
 fi
 
+now_ms() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import time; print(int(time.time() * 1000))'
+  else
+    printf '%s000\n' "$(date +%s)"
+  fi
+}
+
 run_decision_demo() {
   local receipt_output="$1"
   local stderr_output="$2"
 
   if [[ "$EXEC_MODE" == "rch" ]]; then
-    printf 'rch exec -- env RUSTUP_TOOLCHAIN=%q CARGO_BUILD_JOBS=%q CARGO_TARGET_DIR=%q cargo run --bin franken-decision-demo\n' \
+    printf 'rch exec --require-remote -- env RUSTUP_TOOLCHAIN=%q CARGO_BUILD_JOBS=%q CARGO_TARGET_DIR=%q cargo run --bin franken-decision-demo\n' \
       "$RUSTUP_TOOLCHAIN" "$CARGO_BUILD_JOBS" "$CARGO_TARGET_DIR" >>"${commands_path}"
 
     (
       cd "${repo_root}"
-      "$RCH_BIN" exec -- env \
+      "$RCH_BIN" exec --require-remote -- env \
         "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" \
         "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
         "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
@@ -79,12 +87,12 @@ run_decision_demo() {
 }
 
 cd "${repo_root}"
-start_ms="$(date +%s%3N)"
+start_ms="$(now_ms)"
 set +e
 run_decision_demo "${receipt_path}" "${run_dir}/cargo.stderr"
 cargo_exit=$?
 set -e
-end_ms="$(date +%s%3N)"
+end_ms="$(now_ms)"
 duration_ms=$((end_ms - start_ms))
 
 validation_exit=0

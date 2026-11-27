@@ -57,6 +57,31 @@ success() {
     echo -e "${GREEN}[SUCCESS] $*${NC}" >&2
 }
 
+iso8601_utc_now() {
+    date -u '+%Y-%m-%dT%H:%M:%SZ'
+}
+
+iso8601_utc_offset_seconds() {
+    local delta_seconds="$1"
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$delta_seconds" <<'PY'
+import datetime, sys
+dt = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=int(sys.argv[1]))
+print(dt.strftime("%Y-%m-%dT%H:%M:%SZ"))
+PY
+    else
+        date -u -d "${delta_seconds} seconds" '+%Y-%m-%dT%H:%M:%SZ'
+    fi
+}
+
+now_ms() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import time; print(int(time.time() * 1000))'
+    else
+        printf '%s000\n' "$(date +%s)"
+    fi
+}
+
 # Create working directory and preserve artifacts
 setup_workspace() {
     log "Setting up workspace: $E2E_WORK_DIR"
@@ -79,11 +104,11 @@ setup_workspace() {
         "inline python replay consistency checks",
         "does not satisfy bd-djejh.6 no-mock lifecycle proof"
     ],
-    "start_time": "$(date -Iseconds)",
+    "start_time": "$(iso8601_utc_now)",
     "project_root": "$PROJECT_ROOT",
     "work_dir": "$E2E_WORK_DIR",
     "git_commit": "$(cd "$PROJECT_ROOT" && git rev-parse HEAD)",
-    "git_status_clean": $(cd "$PROJECT_ROOT" && git status --porcelain | wc -l | awk '{print ($1 == 0)}'),
+    "git_status_clean": $(cd "$PROJECT_ROOT" && git status --porcelain | wc -l | awk '{print ($1 == 0 ? "true" : "false")}'),
     "environment": {
         "agent_name": "${AGENT_NAME:-unknown}",
         "hostname": "$(hostname)",
@@ -219,7 +244,8 @@ execute_stale_agent_tools() {
     log "Running stale/expired agent scenario"
 
     # Simulate stale agent by using old timestamp
-    local stale_timestamp="$(date -d '2 hours ago' -Iseconds)"
+    local stale_timestamp
+    stale_timestamp="$(iso8601_utc_offset_seconds -7200)"
     append_event "$events_file" "agent_staleness_detected" "warning" "agent last seen $stale_timestamp" "$stale_timestamp"
 
     # Run basic tools but mark as potentially stale
@@ -238,9 +264,9 @@ execute_degraded_agent_mail() {
 
     # Test for degraded agent mail performance
     if command -v python3 > /dev/null && command -v curl > /dev/null; then
-        start_time=$(date +%s%3N)
+        start_time=$(now_ms)
         if curl -s --max-time 5 http://127.0.0.1:8765/api/mcp > /dev/null 2>&1; then
-            end_time=$(date +%s%3N)
+            end_time=$(now_ms)
             response_time=$((end_time - start_time))
             if [ $response_time -gt 5000 ]; then
                 append_event "$events_file" "agent_mail_degraded" "warning" "agent mail responses taking ${response_time}ms (>5s threshold)"
@@ -304,7 +330,7 @@ append_event() {
     local event_type="$2"
     local status="$3"
     local message="$4"
-    local timestamp="${5:-$(date -Iseconds)}"
+    local timestamp="${5:-$(iso8601_utc_now)}"
 
     # Write single-line JSON for proper JSONL format
     printf '{"timestamp":"%s","event_type":"%s","status":"%s","message":"%s","scenario":"%s","evidence_mode":"%s","sequence":%d}\n' \
@@ -445,7 +471,7 @@ status = {
     "shadow_truth_state": "synthetic_drill",
     "fail_closed_events": 0,
     "total_events": len(events),
-    "composition_timestamp": "$(date -Iseconds)",
+    "composition_timestamp": "$(iso8601_utc_now)",
     "scenario": "$SCENARIO"
 }
 with open('$status_file', 'w') as f:
@@ -551,7 +577,7 @@ with open('$replay_report', 'r') as f:
 # Truth gate evaluation
 truth_gate = {
     "gate_id": "shadow_daemon_truth_gate_$(date +%s)",
-    "evaluation_timestamp": "$(date -Iseconds)",
+    "evaluation_timestamp": "$(iso8601_utc_now)",
     "scenario": "$SCENARIO",
     "proof_class": "synthetic_drill",
     "no_mock_proof": False,
@@ -669,18 +695,42 @@ finalize_artifacts() {
     log "Finalizing artifact preservation"
 
     # Update run manifest with final status
-    python3 <<EOF
+    python3 - "$E2E_WORK_DIR" <<'EOF'
+import datetime
 import json
+import os
+import sys
 
-with open('$E2E_WORK_DIR/run_manifest.json', 'r') as f:
+work_dir = sys.argv[1]
+manifest_path = os.path.join(work_dir, "run_manifest.json")
+artifacts_dir = os.path.join(work_dir, "artifacts")
+
+with open(manifest_path, "r", encoding="utf-8") as f:
     manifest = json.load(f)
 
-manifest["end_time"] = "$(date -Iseconds)"
-manifest["duration_seconds"] = $(( $(date +%s) - $(date -d "$(jq -r .start_time "$E2E_WORK_DIR/run_manifest.json")" +%s) ))
+now_utc = datetime.datetime.now(datetime.timezone.utc)
+start_raw = manifest.get("start_time", "")
+try:
+    start_dt = datetime.datetime.fromisoformat(start_raw.replace("Z", "+00:00"))
+    if start_dt.tzinfo is None:
+        start_dt = start_dt.replace(tzinfo=datetime.timezone.utc)
+    duration_seconds = max(0, int((now_utc - start_dt).total_seconds()))
+except ValueError:
+    duration_seconds = 0
+
+total_files = 0
+total_size_bytes = 0
+for root, _, files in os.walk(artifacts_dir):
+    for name in files:
+        total_files += 1
+        total_size_bytes += os.path.getsize(os.path.join(root, name))
+
+manifest["end_time"] = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+manifest["duration_seconds"] = duration_seconds
 manifest["final_status"] = "completed_synthetic"
 manifest["artifact_summary"] = {
-    "total_files": $(find "$E2E_WORK_DIR/artifacts" -type f | wc -l),
-    "total_size_bytes": $(du -sb "$E2E_WORK_DIR/artifacts" | cut -f1),
+    "total_files": total_files,
+    "total_size_bytes": total_size_bytes,
     "preserved_artifacts": [
         "run_manifest.json",
         "artifacts/events.jsonl",
@@ -694,7 +744,7 @@ manifest["artifact_summary"] = {
     ]
 }
 
-with open('$E2E_WORK_DIR/run_manifest.json', 'w') as f:
+with open(manifest_path, "w", encoding="utf-8") as f:
     json.dump(manifest, f, indent=2)
 EOF
 

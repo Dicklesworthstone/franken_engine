@@ -16,10 +16,28 @@ REPORT="$ARTIFACTS_DIR/memory_budget_report.json"
 OUTPUT_LOG="$ARTIFACTS_DIR/memory_budget_adversarial_output.txt"
 
 RCH_BIN="${RCH_BIN:-rch}"
+default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "$PROJECT_ROOT/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
+CARGO_TARGET_DIR="${MEMORY_BUDGET_E2E_CARGO_TARGET_DIR:-$PROJECT_ROOT/target_rch_memory_budget_e2e_${TIMESTAMP}}"
 RCH_VISIBILITY="${RCH_VISIBILITY:-verbose}"
 RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS="${RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS:-600}"
 RCH_PRIORITY="${RCH_PRIORITY:-low}"
-RCH_CARGO_ENV=(CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=1)
+RCH_CARGO_ENV=(
+    "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN"
+    "CARGO_TARGET_DIR=$CARGO_TARGET_DIR"
+    "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}"
+    "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-1}"
+    "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}"
+    "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}"
+)
+
+now_ms() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import time; print(int(time.time() * 1000))'
+    else
+        printf '%s000\n' "$(date +%s)"
+    fi
+}
 
 TEST_TARGET="memory_budget_adversarial"
 TEST_CASES=(
@@ -38,11 +56,29 @@ mkdir -p "$ARTIFACTS_DIR"
 : > "$EVENTS_LOG"
 : > "$COMMANDS_LOG"
 
-RUN_COMMAND=(
-    "$RCH_BIN" exec -- env
-    "${RCH_CARGO_ENV[@]}"
-    cargo test -p frankenengine-engine --test "$TEST_TARGET" -- --nocapture
-)
+USE_RCH=0
+if command -v "$RCH_BIN" >/dev/null 2>&1; then
+    USE_RCH=1
+elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    USE_RCH=0
+else
+    echo "Required rch binary not found: $RCH_BIN (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 or run under GITHUB_ACTIONS=true for local execution)" >&2
+    exit 2
+fi
+
+if [[ "$USE_RCH" -eq 1 ]]; then
+    RUN_COMMAND=(
+        "$RCH_BIN" exec --require-remote -- env
+        "${RCH_CARGO_ENV[@]}"
+        cargo test -p frankenengine-engine --test "$TEST_TARGET" -- --nocapture # rch-cargo-allow: executed via rch exec --require-remote
+    )
+else
+    RUN_COMMAND=(
+        env
+        "${RCH_CARGO_ENV[@]}"
+        cargo test -p frankenengine-engine --test "$TEST_TARGET" -- --nocapture # rch-cargo-allow: local CI / explicit opt-in fallback
+    )
+fi
 
 echo "=== Memory Budget E2E Test Suite ==="
 echo "Timestamp: $TIMESTAMP"
@@ -95,8 +131,8 @@ with open(manifest_path, "w", encoding="utf-8") as fh:
     fh.write("\n")
 PY
 
-echo "Running rch-backed Rust target: $TEST_TARGET"
-start_time="$(date +%s%3N)"
+echo "Running Rust target: $TEST_TARGET"
+start_time="$(now_ms)"
 set +e
 RCH_VISIBILITY="$RCH_VISIBILITY" \
     RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS="$RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS" \
@@ -104,8 +140,15 @@ RCH_VISIBILITY="$RCH_VISIBILITY" \
     "${RUN_COMMAND[@]}" > "$OUTPUT_LOG" 2>&1
 command_exit=$?
 set -e
-end_time="$(date +%s%3N)"
+end_time="$(now_ms)"
 duration_ms=$((end_time - start_time))
+
+local_fallback_detected=0
+if [[ "$USE_RCH" -eq 1 ]] && grep -Eiq 'falling back to local|local fallback|running locally|\[RCH\] local \(|Dependency preflight blocked remote execution|RCH-E326' "$OUTPUT_LOG"; then
+    echo "rch reported local fallback; refusing local execution (see $OUTPUT_LOG)" >&2
+    command_exit=125
+    local_fallback_detected=1
+fi
 
 python3 - "$EVENTS_LOG" "$REPORT" "$OUTPUT_LOG" "$command_exit" "$duration_ms" "${TEST_CASES[@]}" << 'PY'
 import datetime
@@ -232,6 +275,10 @@ echo "- Commands log: $COMMANDS_LOG"
 echo "- Rust output: $OUTPUT_LOG"
 echo "- Summary report: $REPORT"
 
+if [[ "$local_fallback_detected" -ne 0 ]]; then
+    echo "Memory budget E2E refused rch local fallback; inspect $OUTPUT_LOG." >&2
+    exit 125
+fi
 if [[ "$failed_tests" == "0" ]]; then
     echo "All memory budget tests completed successfully."
     exit 0

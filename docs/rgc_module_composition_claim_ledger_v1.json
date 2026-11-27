@@ -25,20 +25,21 @@
       "title": "Parser frontier harness replay bundle",
       "parent_surface": "parser_frontier_harness",
       "proof_posture": "observed",
-      "source_kind": "readme_contract",
-      "source_path": "README.md",
+      "source_kind": "docs_contract",
+      "source_path": "docs/operator-gates/RGC_GATES_REFERENCE.md",
       "source_span": {
-        "start_line": 438,
-        "end_line": 444,
+        "start_line": 669,
+        "end_line": 681,
         "must_contain": [
-          "The parser frontier harness composes the optional chaining, tagged-meta frontier,",
-          "and parser-gap inventory lanes into one replayable evidence bundle.",
+          "aggregates the existing parser frontier proof surfaces into one",
+          "replayable harness: the optional-chaining suite, the tagged-template/meta-property",
+          "frontier suite, and the parser-gap inventory bundle.",
           "./scripts/run_parser_frontier_harness.sh ci"
         ]
       },
-      "claim_summary": "README promises one replayable evidence bundle that composes the optional-chaining frontier, tagged-meta frontier, and parser-gap inventory lanes.",
+      "claim_summary": "Operator gates reference promises one replayable evidence bundle that composes the optional-chaining frontier, tagged-meta frontier, and parser-gap inventory lanes.",
       "primary_paths": [
-        "README.md",
+        "docs/operator-gates/RGC_GATES_REFERENCE.md",
         "scripts/run_parser_frontier_harness.sh",
         "scripts/e2e/parser_frontier_harness_replay.sh",
         "crates/franken-engine/tests/parser_frontier_harness.rs"

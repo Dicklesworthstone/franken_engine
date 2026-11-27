@@ -22,19 +22,36 @@ echo "   Output: $output_dir"
 
 mkdir -p "$output_dir"
 
-# Build the example. Prefer rch when it is available, but fall back to a local
-# cargo build so the smoke still runs without remote workers and can reuse a warm
-# CARGO_TARGET_DIR. RCH_CARGO_WRAPPER_BYPASS=1 forces the local path. The example
-# target is registered under `frankenengine-engine` (Cargo.toml `[[example]]`).
+# Build the example via rch when available, falling back to local cargo only on
+# hosted GitHub Actions runners or when FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 is
+# explicitly set (fail closed with exit 2 otherwise). The example target is
+# registered under `frankenengine-engine` (Cargo.toml `[[example]]`).
+toolchain_from_file=""
+if [[ -f "${root_dir}/rust-toolchain.toml" ]]; then
+    toolchain_from_file="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml")"
+fi
+rustup_toolchain="${RUSTUP_TOOLCHAIN:-${toolchain_from_file:-nightly-2026-09-21}}"
+cargo_incremental="${CARGO_INCREMENTAL:-0}"
+cargo_build_jobs="${CARGO_BUILD_JOBS:-1}"
+rch_bin="${RCH_BIN:-rch}"
+
 echo "📦 Building live guardplane decision example..."
-if command -v rch >/dev/null 2>&1 && [[ "${RCH_CARGO_WRAPPER_BYPASS:-0}" != "1" ]]; then
-    RCH_ENV_ALLOWLIST="${RCH_ENV_ALLOWLIST:-CARGO_TARGET_DIR}" \
-        rch exec -- env CARGO_TARGET_DIR="$target_dir" \
-        cargo build --example live_guardplane_decision_example --release
+cargo_args=(
+    env
+    "RUSTUP_TOOLCHAIN=${rustup_toolchain}"
+    "CARGO_TARGET_DIR=${target_dir}"
+    "CARGO_INCREMENTAL=${cargo_incremental}"
+    "CARGO_BUILD_JOBS=${cargo_build_jobs}"
+    cargo build -p frankenengine-engine --example live_guardplane_decision_example --release # rch-cargo-allow: wrapped by rch exec unless GITHUB_ACTIONS=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1
+)
+if command -v "$rch_bin" >/dev/null 2>&1; then
+    RCH_ENV_ALLOWLIST="${RCH_ENV_ALLOWLIST:-CARGO_TARGET_DIR,RUSTUP_TOOLCHAIN,CARGO_INCREMENTAL,CARGO_BUILD_JOBS}" \
+        "$rch_bin" exec -- "${cargo_args[@]}"
+elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    "${cargo_args[@]}"
 else
-    CARGO_TARGET_DIR="$target_dir" CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}" \
-        cargo build -p frankenengine-engine \
-        --example live_guardplane_decision_example --release
+    echo "rch is required for live guardplane decision smoke builds (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 or run under GITHUB_ACTIONS=true for local execution)" >&2
+    exit 2
 fi
 
 # Run the example and capture output

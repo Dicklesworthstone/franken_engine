@@ -180,7 +180,7 @@ def load_cargo_metadata(repo: Path) -> dict:
         cwd=repo,
         capture_output=True,
         timeout=300,
-        env={**_clean_env(), "RCH_CARGO_WRAPPER_BYPASS": "1"},
+        env=_clean_env(),
     )
     if completed.returncode != 0:
         stderr = completed.stderr.decode("utf-8", errors="replace")[-4000:]
@@ -192,8 +192,12 @@ def _clean_env() -> dict[str, str]:
     import os
 
     env = dict(os.environ)
-    # Inherited encoded flags confuse a bare `cargo metadata` invocation.
+    # Inherited encoded flags confuse a bare `cargo metadata` invocation, and
+    # `cargo metadata` is read-only (not intercepted by rch), so stripping
+    # RCH_CARGO_WRAPPER_BYPASS avoids the rch shim's fail-closed bypass error
+    # when RCH_REQUIRE_REMOTE is enabled.
     env.pop("CARGO_ENCODED_RUSTFLAGS", None)
+    env.pop("RCH_CARGO_WRAPPER_BYPASS", None)
     return env
 
 

@@ -1874,7 +1874,7 @@ Execution-profile policy is pinned by [`docs/RGC_EXECUTION_PROFILE_CONTRACT_MIGR
 ```toml
 [execution_profiles]
 baseline_deterministic_profile_enabled = true
-baseline_throughput_profile_enabled    = true
+baseline_throughput_profile_enabled = true
 fallback_lane = "baseline_deterministic_profile"
 ```
 

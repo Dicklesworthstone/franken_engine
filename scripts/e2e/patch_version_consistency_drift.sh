@@ -79,7 +79,10 @@ EOF
 
 report="${WORK}/report.json"
 set +e
-RCH_CARGO_WRAPPER_BYPASS=1 python3 "$GUARD" --repo-root "$WORK" --json "$report" >"${WORK}/stdout.txt" 2>"${WORK}/stderr.txt"
+# `cargo metadata` is read-only and is not intercepted by rch; unsetting any
+# caller-provided RCH_CARGO_WRAPPER_BYPASS avoids the shim's fail-closed check
+# under RCH_REQUIRE_REMOTE=1 so the drill executes instead of skipping.
+env -u RCH_CARGO_WRAPPER_BYPASS python3 "$GUARD" --repo-root "$WORK" --json "$report" >"${WORK}/stdout.txt" 2>"${WORK}/stderr.txt"
 guard_exit=$?
 set -e
 

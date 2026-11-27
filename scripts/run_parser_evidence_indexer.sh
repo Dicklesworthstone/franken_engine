@@ -8,8 +8,8 @@ source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
-target_dir="${CARGO_TARGET_DIR:-/data/tmp/rch_target_franken_engine_parser_evidence_indexer}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
+target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_parser_evidence_indexer}"
 artifact_root="${PARSER_EVIDENCE_INDEXER_ARTIFACT_ROOT:-artifacts/parser_evidence_indexer}"
 scenario_id="${PARSER_EVIDENCE_INDEXER_SCENARIO:-psrp-09-5-2}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -26,13 +26,34 @@ replay_command="${0} ${mode}"
 
 mkdir -p "$run_dir"
 
+use_rch=true
 if ! command -v rch >/dev/null 2>&1; then
-  echo "error: rch is required for parser evidence indexer runs" >&2
-  exit 2
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "error: rch is required for parser evidence indexer runs" >&2
+    exit 2
+  fi
 fi
 
 run_rch() {
-  rch exec -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "$@"
+  if [[ "$use_rch" == true ]]; then
+    rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  else
+    env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  fi
 }
 
 declare -a commands_run=()
@@ -51,20 +72,32 @@ run_step() {
 }
 
 run_test_lane() {
+  local -a lib_cmd=(
+    cargo test -p frankenengine-engine --lib parser_evidence_indexer # rch-cargo-allow: passed to run_step -> run_rch
+  )
+  local -a int_cmd=(
+    cargo test -p frankenengine-engine --test parser_evidence_indexer # rch-cargo-allow: passed to run_step -> run_rch
+  )
   run_step \
     "cargo test -p frankenengine-engine --lib parser_evidence_indexer" \
-    cargo test -p frankenengine-engine --lib parser_evidence_indexer || return $?
+    "${lib_cmd[@]}" || return $?
   run_step \
     "cargo test -p frankenengine-engine --test parser_evidence_indexer" \
-    cargo test -p frankenengine-engine --test parser_evidence_indexer || return $?
+    "${int_cmd[@]}" || return $?
 }
 
 run_mode() {
+  local -a check_cmd=(
+    cargo check -p frankenengine-engine --lib --test parser_evidence_indexer # rch-cargo-allow: passed to run_step -> run_rch
+  )
+  local -a clippy_cmd=(
+    cargo clippy -p frankenengine-engine --lib --test parser_evidence_indexer -- -D warnings # rch-cargo-allow: passed to run_step -> run_rch
+  )
   case "$mode" in
     check)
       run_step \
         "cargo check -p frankenengine-engine --lib --test parser_evidence_indexer" \
-        cargo check -p frankenengine-engine --lib --test parser_evidence_indexer || return $?
+        "${check_cmd[@]}" || return $?
       ;;
     test)
       run_test_lane || return $?
@@ -72,16 +105,16 @@ run_mode() {
     clippy)
       run_step \
         "cargo clippy -p frankenengine-engine --lib --test parser_evidence_indexer -- -D warnings" \
-        cargo clippy -p frankenengine-engine --lib --test parser_evidence_indexer -- -D warnings || return $?
+        "${clippy_cmd[@]}" || return $?
       ;;
     ci)
       run_step \
         "cargo check -p frankenengine-engine --lib --test parser_evidence_indexer" \
-        cargo check -p frankenengine-engine --lib --test parser_evidence_indexer || return $?
+        "${check_cmd[@]}" || return $?
       run_test_lane || return $?
       run_step \
         "cargo clippy -p frankenengine-engine --lib --test parser_evidence_indexer -- -D warnings" \
-        cargo clippy -p frankenengine-engine --lib --test parser_evidence_indexer -- -D warnings || return $?
+        "${clippy_cmd[@]}" || return $?
       ;;
     *)
       echo "usage: $0 [check|test|clippy|ci]" >&2

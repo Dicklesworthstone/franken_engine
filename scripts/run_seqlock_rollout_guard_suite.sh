@@ -5,7 +5,7 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
 rch_exec_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
 rch_build_timeout_sec="${RCH_BUILD_TIMEOUT_SEC:-${RCH_BUILD_TIMEOUT_SECONDS:-1800}}"
 artifact_root="${SEQLOCK_ROLLOUT_GUARD_ARTIFACT_ROOT:-artifacts/seqlock_rollout_guard}"
@@ -32,15 +32,18 @@ run_rch() {
   RCH_BUILD_TIMEOUT_SEC="${rch_build_timeout_sec}" \
     RCH_BUILD_TIMEOUT_SECONDS="${rch_build_timeout_sec}" \
     timeout --kill-after=30 "${rch_exec_timeout_seconds}" \
-    rch exec -- env \
+    rch exec --require-remote -- env \
     "RUSTUP_TOOLCHAIN=${toolchain}" \
     "CARGO_TARGET_DIR=${target_dir}" \
     "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+    "CARGO_INCREMENTAL=0" \
+    "CARGO_PROFILE_DEV_DEBUG=0" \
+    "CARGO_PROFILE_TEST_DEBUG=0" \
     "$@"
 }
 
 rch_strip_ansi() {
-  sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g' "$1"
+  sed -E $'s/\x1B\\[[0-9;]*[[:alpha:]]//g' "$1"
 }
 
 rch_reject_local_fallback() {
@@ -243,68 +246,80 @@ verify_bundle() {
 }
 
 run_mode() {
+  local -a check_bin_cmd=(
+    cargo check -p frankenengine-engine --features governance-surfaces --bin franken_seqlock_rollout_guard # rch-cargo-allow: passed to run_step -> run_rch
+  )
+  local -a check_test_cmd=(
+    cargo check -p frankenengine-engine --features governance-surfaces --test seqlock_rollout_guard # rch-cargo-allow: passed to run_step -> run_rch
+  )
+  local -a test_lib_cmd=(
+    cargo test -p frankenengine-engine --lib seqlock_rollout_guard # rch-cargo-allow: passed to run_step -> run_rch
+  )
+  local -a test_int_cmd=(
+    cargo test -p frankenengine-engine --features governance-surfaces --test seqlock_rollout_guard # rch-cargo-allow: passed to run_step -> run_rch
+  )
+  local -a clippy_bin_cmd=(
+    cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_seqlock_rollout_guard -- -D warnings # rch-cargo-allow: passed to run_step -> run_rch
+  )
+  local -a clippy_test_cmd=(
+    cargo clippy -p frankenengine-engine --features governance-surfaces --test seqlock_rollout_guard -- -D warnings # rch-cargo-allow: passed to run_step -> run_rch
+  )
+  local -a run_bin_cmd=(
+    cargo run -p frankenengine-engine --features governance-surfaces --bin franken_seqlock_rollout_guard -- # rch-cargo-allow: passed to run_step -> run_rch
+    --artifact-dir "${run_dir}"
+    --trace-id "${trace_id}"
+    --decision-id "${decision_id}"
+    --policy-id "${policy_id}"
+    --run-id "${run_id}"
+    --generated-at-utc "${generated_at_utc}"
+    --source-commit "${source_commit}"
+    --toolchain "${toolchain}"
+    --summary
+  )
   case "$mode" in
     check)
       require_heavy_command_prerequisites || return $?
-      run_step "cargo check -p frankenengine-engine --bin franken_seqlock_rollout_guard" \
-        cargo check -p frankenengine-engine --bin franken_seqlock_rollout_guard
-      run_step "cargo check -p frankenengine-engine --test seqlock_rollout_guard" \
-        cargo check -p frankenengine-engine --test seqlock_rollout_guard
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --bin franken_seqlock_rollout_guard" \
+        "${check_bin_cmd[@]}"
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test seqlock_rollout_guard" \
+        "${check_test_cmd[@]}"
       ;;
     test)
       require_heavy_command_prerequisites || return $?
       run_step "cargo test -p frankenengine-engine --lib seqlock_rollout_guard" \
-        cargo test -p frankenengine-engine --lib seqlock_rollout_guard
-      run_step "cargo test -p frankenengine-engine --test seqlock_rollout_guard" \
-        cargo test -p frankenengine-engine --test seqlock_rollout_guard
+        "${test_lib_cmd[@]}"
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test seqlock_rollout_guard" \
+        "${test_int_cmd[@]}"
       ;;
     clippy)
       require_heavy_command_prerequisites || return $?
-      run_step "cargo clippy -p frankenengine-engine --bin franken_seqlock_rollout_guard -- -D warnings" \
-        cargo clippy -p frankenengine-engine --bin franken_seqlock_rollout_guard -- -D warnings
-      run_step "cargo clippy -p frankenengine-engine --test seqlock_rollout_guard -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test seqlock_rollout_guard -- -D warnings
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_seqlock_rollout_guard -- -D warnings" \
+        "${clippy_bin_cmd[@]}"
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test seqlock_rollout_guard -- -D warnings" \
+        "${clippy_test_cmd[@]}"
       ;;
     run)
       require_heavy_command_prerequisites || return $?
-      run_step "cargo run -p frankenengine-engine --bin franken_seqlock_rollout_guard -- --artifact-dir ${run_dir} --trace-id ${trace_id} --decision-id ${decision_id} --policy-id ${policy_id} --run-id ${run_id} --generated-at-utc ${generated_at_utc} --source-commit ${source_commit} --toolchain ${toolchain} --summary" \
-        cargo run -p frankenengine-engine --bin franken_seqlock_rollout_guard -- \
-          --artifact-dir "${run_dir}" \
-          --trace-id "${trace_id}" \
-          --decision-id "${decision_id}" \
-          --policy-id "${policy_id}" \
-          --run-id "${run_id}" \
-          --generated-at-utc "${generated_at_utc}" \
-          --source-commit "${source_commit}" \
-          --toolchain "${toolchain}" \
-          --summary
+      run_step "cargo run -p frankenengine-engine --features governance-surfaces --bin franken_seqlock_rollout_guard -- --artifact-dir ${run_dir} --trace-id ${trace_id} --decision-id ${decision_id} --policy-id ${policy_id} --run-id ${run_id} --generated-at-utc ${generated_at_utc} --source-commit ${source_commit} --toolchain ${toolchain} --summary" \
+        "${run_bin_cmd[@]}"
       verify_bundle
       ;;
     ci)
       require_heavy_command_prerequisites || return $?
-      run_step "cargo check -p frankenengine-engine --bin franken_seqlock_rollout_guard" \
-        cargo check -p frankenengine-engine --bin franken_seqlock_rollout_guard
-      run_step "cargo check -p frankenengine-engine --test seqlock_rollout_guard" \
-        cargo check -p frankenengine-engine --test seqlock_rollout_guard
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --bin franken_seqlock_rollout_guard" \
+        "${check_bin_cmd[@]}"
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test seqlock_rollout_guard" \
+        "${check_test_cmd[@]}"
       run_step "cargo test -p frankenengine-engine --lib seqlock_rollout_guard" \
-        cargo test -p frankenengine-engine --lib seqlock_rollout_guard
-      run_step "cargo test -p frankenengine-engine --test seqlock_rollout_guard" \
-        cargo test -p frankenengine-engine --test seqlock_rollout_guard
-      run_step "cargo clippy -p frankenengine-engine --bin franken_seqlock_rollout_guard -- -D warnings" \
-        cargo clippy -p frankenengine-engine --bin franken_seqlock_rollout_guard -- -D warnings
-      run_step "cargo clippy -p frankenengine-engine --test seqlock_rollout_guard -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test seqlock_rollout_guard -- -D warnings
-      run_step "cargo run -p frankenengine-engine --bin franken_seqlock_rollout_guard -- --artifact-dir ${run_dir} --trace-id ${trace_id} --decision-id ${decision_id} --policy-id ${policy_id} --run-id ${run_id} --generated-at-utc ${generated_at_utc} --source-commit ${source_commit} --toolchain ${toolchain} --summary" \
-        cargo run -p frankenengine-engine --bin franken_seqlock_rollout_guard -- \
-          --artifact-dir "${run_dir}" \
-          --trace-id "${trace_id}" \
-          --decision-id "${decision_id}" \
-          --policy-id "${policy_id}" \
-          --run-id "${run_id}" \
-          --generated-at-utc "${generated_at_utc}" \
-          --source-commit "${source_commit}" \
-          --toolchain "${toolchain}" \
-          --summary
+        "${test_lib_cmd[@]}"
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test seqlock_rollout_guard" \
+        "${test_int_cmd[@]}"
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_seqlock_rollout_guard -- -D warnings" \
+        "${clippy_bin_cmd[@]}"
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test seqlock_rollout_guard -- -D warnings" \
+        "${clippy_test_cmd[@]}"
+      run_step "cargo run -p frankenengine-engine --features governance-surfaces --bin franken_seqlock_rollout_guard -- --artifact-dir ${run_dir} --trace-id ${trace_id} --decision-id ${decision_id} --policy-id ${policy_id} --run-id ${run_id} --generated-at-utc ${generated_at_utc} --source-commit ${source_commit} --toolchain ${toolchain} --summary" \
+        "${run_bin_cmd[@]}"
       verify_bundle
       ;;
     *)

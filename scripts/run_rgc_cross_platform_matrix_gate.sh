@@ -8,7 +8,8 @@ source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${root_dir}/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
 artifact_root="${RGC_CROSS_PLATFORM_MATRIX_ARTIFACT_ROOT:-artifacts/rgc_cross_platform_matrix}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
 rch_ready_attempts="${RCH_READY_ATTEMPTS:-18}"
@@ -17,7 +18,7 @@ rch_step_retry_attempts="${RCH_STEP_RETRY_ATTEMPTS:-3}"
 rch_step_retry_sleep_seconds="${RCH_STEP_RETRY_SLEEP_SECONDS:-2}"
 require_matrix="${RGC_CROSS_PLATFORM_REQUIRE_MATRIX:-0}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
-default_target_dir="/data/projects/franken_engine/target_rch_rgc_cross_platform_matrix"
+default_target_dir="${root_dir}/target_rch_rgc_cross_platform_matrix"
 target_dir="${CARGO_TARGET_DIR:-${default_target_dir}}"
 
 run_dir="${artifact_root}/${timestamp}"
@@ -63,16 +64,38 @@ auto_discovered_manifest_set_dir=""
 mkdir -p "$run_dir"
 : >"$matrix_deltas_path"
 
-if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for cross-platform matrix heavy commands" >&2
+rch_bin="${RCH_BIN:-rch}"
+use_rch=0
+if [[ "$mode" == "matrix" && "${RGC_CROSS_PLATFORM_SKIP_CARGO:-0}" == "1" ]]; then
+  use_rch=0
+elif command -v "$rch_bin" >/dev/null 2>&1; then
+  use_rch=1
+elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+  use_rch=0
+else
+  echo "rch is required for cross-platform matrix heavy commands outside CI (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 or run under GITHUB_ACTIONS=true)" >&2
   exit 2
 fi
 
 run_rch() {
   timeout "${rch_timeout_seconds}" \
-    rch exec -- env \
+    "$rch_bin" exec --require-remote -- env \
     "RUSTUP_TOOLCHAIN=${toolchain}" \
     "CARGO_TARGET_DIR=${target_dir}" \
+    "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
+    "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+    "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+    "$@"
+}
+
+run_local_step() {
+  timeout "${rch_timeout_seconds}" \
+    env \
+    "RUSTUP_TOOLCHAIN=${toolchain}" \
+    "CARGO_TARGET_DIR=${target_dir}" \
+    "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
+    "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+    "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
     "$@"
 }
 
@@ -445,7 +468,7 @@ ensure_rch_ready() {
   local sleep_seconds="${2:-2}"
   local attempt
   for ((attempt = 1; attempt <= attempts; attempt++)); do
-    if rch check >/dev/null 2>&1; then
+    if "$rch_bin" check >/dev/null 2>&1; then
       return 0
     fi
     sleep "${sleep_seconds}"
@@ -462,6 +485,21 @@ run_step_expect_exit() {
 
   commands_run+=("$command_text")
   echo "==> $command_text"
+  if [[ "$use_rch" -eq 0 ]]; then
+    log_path="$(mktemp "${run_dir}/local-log.XXXXXX")"
+    step_logs+=("$log_path")
+    run_status=0
+    set +e
+    run_local_step "$@" 2>&1 | tee "$log_path"
+    run_status=${PIPESTATUS[0]}
+    set -e
+    if [[ "$run_status" -ne "$expected_exit" ]]; then
+      failed_command="${command_text} (local-exit=${run_status}, expected=${expected_exit})"
+      return 1
+    fi
+    return 0
+  fi
+
   for ((attempt = 1; attempt <= rch_step_retry_attempts; attempt++)); do
     log_path="$(mktemp "${run_dir}/rch-log.XXXXXX")"
     step_logs+=("$log_path")
@@ -486,7 +524,7 @@ run_step_expect_exit() {
       if [[ "$attempt" -lt "$rch_step_retry_attempts" ]]; then
         echo "==> warning: detected rch local fallback signature (attempt ${attempt}/${rch_step_retry_attempts}); retrying step after daemon nudge" \
           | tee -a "$log_path"
-        rch daemon start >/dev/null 2>&1 || true
+        "$rch_bin" daemon start >/dev/null 2>&1 || true
         sleep "${rch_step_retry_sleep_seconds}"
         continue
       fi
@@ -522,7 +560,7 @@ run_step_expect_exit() {
             echo "==> warning: rch command exited ${run_status} without acceptable remote marker (attempt ${attempt}/${rch_step_retry_attempts}); retrying" \
               | tee -a "$log_path"
           fi
-          rch daemon start >/dev/null 2>&1 || true
+          "$rch_bin" daemon start >/dev/null 2>&1 || true
           sleep "${rch_step_retry_sleep_seconds}"
           continue
         fi
@@ -1023,15 +1061,15 @@ run_mode() {
       run_step "jq empty ${contract_json_path}" jq empty "$contract_json_path" || return $?
       run_step "test -f ${contract_doc_path}" test -f "$contract_doc_path" || return $?
       run_step "cargo check -p frankenengine-engine --test rgc_cross_platform_matrix" \
-        cargo check -p frankenengine-engine --test rgc_cross_platform_matrix || return $?
+        cargo check -p frankenengine-engine --test rgc_cross_platform_matrix || return $? # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     test)
       run_step "cargo test -p frankenengine-engine --test rgc_cross_platform_matrix" \
-        cargo test -p frankenengine-engine --test rgc_cross_platform_matrix || return $?
+        cargo test -p frankenengine-engine --test rgc_cross_platform_matrix || return $? # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     clippy)
       run_step "cargo clippy -p frankenengine-engine --test rgc_cross_platform_matrix -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test rgc_cross_platform_matrix -- -D warnings || return $?
+        cargo clippy -p frankenengine-engine --test rgc_cross_platform_matrix -- -D warnings || return $? # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     ci)
       run_mode check || return $?
@@ -1051,8 +1089,7 @@ run_mode() {
       if [[ "${RGC_CROSS_PLATFORM_SKIP_CARGO:-0}" != "1" ]]; then
         run_step \
           "cargo test -p frankenengine-engine --test rgc_cross_platform_matrix -- --exact rgc_063_drift_classifier_assigns_expected_classes" \
-          cargo test -p frankenengine-engine --test rgc_cross_platform_matrix -- --exact rgc_063_drift_classifier_assigns_expected_classes \
-          || return $?
+          cargo test -p frankenengine-engine --test rgc_cross_platform_matrix -- --exact rgc_063_drift_classifier_assigns_expected_classes || return $? # rch-cargo-allow: executed via run_step -> run_rch
       fi
       evaluate_matrix || return $?
       ;;

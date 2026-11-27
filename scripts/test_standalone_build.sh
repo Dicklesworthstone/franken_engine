@@ -532,27 +532,27 @@ run_mode() {
       run_rch_lane \
         "standalone-check" \
         "cargo check -p frankenengine-engine --no-default-features" \
-        cargo check -p frankenengine-engine --no-default-features || run_failures=$((run_failures + 1))
+        cargo check -p frankenengine-engine --no-default-features || run_failures=$((run_failures + 1)) # rch-cargo-allow: executed via run_rch_lane (rch exec)
       ;;
     standalone-test)
       run_rch_lane \
         "standalone-test" \
         "cargo test -p frankenengine-engine --no-default-features" \
-        cargo test -p frankenengine-engine --no-default-features || run_failures=$((run_failures + 1))
+        cargo test -p frankenengine-engine --no-default-features || run_failures=$((run_failures + 1)) # rch-cargo-allow: executed via run_rch_lane (rch exec)
       run_rch_lane \
         "standalone-fleet-test" \
         "cargo test -p frankenengine-control-plane-integration-tests --no-default-features --test fleet_quarantine_integration" \
-        cargo test -p frankenengine-control-plane-integration-tests --no-default-features --test fleet_quarantine_integration || run_failures=$((run_failures + 1))
+        cargo test -p frankenengine-control-plane-integration-tests --no-default-features --test fleet_quarantine_integration || run_failures=$((run_failures + 1)) # rch-cargo-allow: executed via run_rch_lane (rch exec)
       run_rch_lane \
         "standalone-buffer-test" \
         "cargo test -p frankenengine-control-plane-integration-tests --no-default-features --test buffer_value_bd_9vouw_104" \
-        cargo test -p frankenengine-control-plane-integration-tests --no-default-features --test buffer_value_bd_9vouw_104 || run_failures=$((run_failures + 1))
+        cargo test -p frankenengine-control-plane-integration-tests --no-default-features --test buffer_value_bd_9vouw_104 || run_failures=$((run_failures + 1)) # rch-cargo-allow: executed via run_rch_lane (rch exec)
       ;;
     standalone-release)
       run_rch_lane \
         "standalone-release" \
         "cargo build --release --no-default-features -p frankenengine-engine --bin frankenctl" \
-        cargo build --release --no-default-features -p frankenengine-engine --bin frankenctl || run_failures=$((run_failures + 1))
+        cargo build --release --no-default-features -p frankenengine-engine --bin frankenctl || run_failures=$((run_failures + 1)) # rch-cargo-allow: executed via run_rch_lane (rch exec)
       ;;
     full-check)
       if [[ "${#missing_external_dependency_paths[@]}" -gt 0 ]]; then
@@ -561,7 +561,7 @@ run_mode() {
         run_rch_lane \
           "full-check" \
           "cargo check -p frankenengine-engine --all-features" \
-          cargo check -p frankenengine-engine --all-features || run_failures=$((run_failures + 1))
+          cargo check -p frankenengine-engine --all-features || run_failures=$((run_failures + 1)) # rch-cargo-allow: executed via run_rch_lane (rch exec)
       fi
       ;;
     full-integration)
@@ -580,30 +580,30 @@ run_mode() {
       run_rch_lane \
         "standalone-check" \
         "cargo check -p frankenengine-engine --no-default-features" \
-        cargo check -p frankenengine-engine --no-default-features || run_failures=$((run_failures + 1))
+        cargo check -p frankenengine-engine --no-default-features || run_failures=$((run_failures + 1)) # rch-cargo-allow: executed via run_rch_lane (rch exec)
       run_rch_lane \
         "standalone-test" \
         "cargo test -p frankenengine-engine --no-default-features" \
-        cargo test -p frankenengine-engine --no-default-features || run_failures=$((run_failures + 1))
+        cargo test -p frankenengine-engine --no-default-features || run_failures=$((run_failures + 1)) # rch-cargo-allow: executed via run_rch_lane (rch exec)
       run_rch_lane \
         "standalone-fleet-test" \
         "cargo test -p frankenengine-control-plane-integration-tests --no-default-features --test fleet_quarantine_integration" \
-        cargo test -p frankenengine-control-plane-integration-tests --no-default-features --test fleet_quarantine_integration || run_failures=$((run_failures + 1))
+        cargo test -p frankenengine-control-plane-integration-tests --no-default-features --test fleet_quarantine_integration || run_failures=$((run_failures + 1)) # rch-cargo-allow: executed via run_rch_lane (rch exec)
       run_rch_lane \
         "standalone-buffer-test" \
         "cargo test -p frankenengine-control-plane-integration-tests --no-default-features --test buffer_value_bd_9vouw_104" \
-        cargo test -p frankenengine-control-plane-integration-tests --no-default-features --test buffer_value_bd_9vouw_104 || run_failures=$((run_failures + 1))
+        cargo test -p frankenengine-control-plane-integration-tests --no-default-features --test buffer_value_bd_9vouw_104 || run_failures=$((run_failures + 1)) # rch-cargo-allow: executed via run_rch_lane (rch exec)
       run_rch_lane \
         "standalone-release" \
         "cargo build --release --no-default-features -p frankenengine-engine --bin frankenctl" \
-        cargo build --release --no-default-features -p frankenengine-engine --bin frankenctl || run_failures=$((run_failures + 1))
+        cargo build --release --no-default-features -p frankenengine-engine --bin frankenctl || run_failures=$((run_failures + 1)) # rch-cargo-allow: executed via run_rch_lane (rch exec)
       if [[ "${#missing_external_dependency_paths[@]}" -gt 0 ]]; then
         mark_full_check_skipped "missing sibling dependency Cargo.toml for: ${missing_external_dependency_paths[*]}"
       else
         run_rch_lane \
           "full-check" \
           "cargo check -p frankenengine-engine --all-features" \
-          cargo check -p frankenengine-engine --all-features || run_failures=$((run_failures + 1))
+          cargo check -p frankenengine-engine --all-features || run_failures=$((run_failures + 1)) # rch-cargo-allow: executed via run_rch_lane (rch exec)
       fi
       # bd-cixqu.13.1 — sibling-presence smoke as part of ci.
       run_full_integration_lane

@@ -62,8 +62,10 @@ export LC_ALL=C
 export LANG=C
 export LANGUAGE=C
 
-readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly SCRIPT_DIR
+PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+readonly PROJECT_DIR
 cd "${PROJECT_DIR}"
 
 mode="${1:-ci}"
@@ -71,7 +73,8 @@ explicit_output_dir="${2:-}"
 
 readonly GATE_NAME="rgc_capability_typed_compile_time"
 readonly ARTIFACT_ROOT="${RGC_CAPABILITY_TYPED_COMPILE_TIME_ARTIFACT_ROOT:-artifacts/${GATE_NAME}}"
-readonly TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+readonly TIMESTAMP
 readonly REPLAY_PIN="${RGC_CAPABILITY_TYPED_COMPILE_TIME_REPLAY_RUN_DIR:-}"
 
 if [[ -n "${explicit_output_dir}" ]]; then
@@ -252,22 +255,46 @@ run_cargo_test() {
     cargo_detail="selftest mode does not invoke cargo; rely on layer 1 + manual rch verification"
     cargo_exit=0
   else
-    set +e
-    # Prefer rch for remote offload, but run locally when rch is unavailable or
-    # the caller has opted into a local build (RCH_CARGO_WRAPPER_BYPASS=1). The
-    # local path is the reliable one on a well-provisioned host; remote workers
-    # can OOM linking the larger integration-test binaries.
-    if command -v rch >/dev/null 2>&1 && [[ "${RCH_CARGO_WRAPPER_BYPASS:-0}" != "1" ]]; then
-      rch exec "env CARGO_INCREMENTAL=0 cargo test -p frankenengine-engine --test ${test_target} -- --nocapture" \
-        >"${cargo_log}" 2>&1
+    local default_toolchain rustup_toolchain rch_bin use_rch=0
+    default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${PROJECT_DIR}/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+    rustup_toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
+    rch_bin="${RCH_BIN:-rch}"
+    if command -v "${rch_bin}" >/dev/null 2>&1; then
+      use_rch=1
+    elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+      use_rch=0
     else
-      env CARGO_INCREMENTAL=0 cargo test -p frankenengine-engine --test "${test_target}" -- --nocapture \
-        >"${cargo_log}" 2>&1
+      echo "ERROR: rch is required for ${layer_name} cargo test outside CI (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 or run under GITHUB_ACTIONS=true)" >&2
+      rm -f "${cargo_log}"
+      exit 2
+    fi
+
+    set +e
+    if [[ "${use_rch}" -eq 1 ]]; then
+      "${rch_bin}" exec --require-remote -- env \
+        "RUSTUP_TOOLCHAIN=${rustup_toolchain}" \
+        "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
+        "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+        "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+        cargo test -p frankenengine-engine --test "${test_target}" -- --nocapture >"${cargo_log}" 2>&1 # rch-cargo-allow: wrapped by "${rch_bin}" exec --require-remote above
+    else
+      env \
+        "RUSTUP_TOOLCHAIN=${rustup_toolchain}" \
+        "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
+        "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+        "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+        cargo test -p frankenengine-engine --test "${test_target}" -- --nocapture >"${cargo_log}" 2>&1 # rch-cargo-allow: local CI / explicit opt-in fallback
     fi
     cargo_exit=$?
     set -e
 
-    if [[ "${cargo_exit}" -ne 0 ]]; then
+    if [[ "${use_rch}" -eq 1 ]] && grep -Eiq 'falling back to local|local fallback|running locally|\[RCH\] local \(|Dependency preflight blocked remote execution|RCH-E326' "${cargo_log}"; then
+      cargo_exit=125
+      cargo_outcome="fail"
+      cargo_detail="rch reported local fallback; refusing local execution"
+    fi
+
+    if [[ "${cargo_exit}" -ne 0 && "${cargo_outcome}" != "fail" ]]; then
       cargo_outcome="fail"
       # Truncate the failure detail to the last 80 lines so the bundle
       # stays compact.

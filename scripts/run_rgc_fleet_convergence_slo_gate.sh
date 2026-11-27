@@ -42,8 +42,10 @@ export LC_ALL=C
 export LANG=C
 export LANGUAGE=C
 
-readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly SCRIPT_DIR
+PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+readonly PROJECT_DIR
 cd "${PROJECT_DIR}"
 
 mode="${1:-ci}"
@@ -51,7 +53,8 @@ explicit_output_dir="${2:-}"
 
 readonly GATE_NAME="rgc_fleet_convergence_slo_gate"
 readonly ARTIFACT_ROOT="${RGC_FLEET_CONVERGENCE_SLO_ARTIFACT_ROOT:-artifacts/${GATE_NAME}}"
-readonly TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+readonly TIMESTAMP
 readonly REPLAY_PIN="${RGC_FLEET_CONVERGENCE_SLO_REPLAY_RUN_DIR:-}"
 readonly SLO_CONTRACT="${FLEET_CONVERGENCE_SLO_CONTRACT:-docs/fleet_convergence_slo_v1.json}"
 readonly PARTITION_PROFILES_PATH="docs/fleet_partition_fault_profiles_v1.json"
@@ -320,6 +323,29 @@ run_ci_mode() {
 # partition mode — bd-cixqu.2.6 negative-profile refusal lane (legacy)
 # ---------------------------------------------------------------------------
 
+run_partition_cargo() {
+  local default_toolchain rustup_toolchain rch_bin
+  default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${PROJECT_DIR}/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+  rustup_toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
+  rch_bin="${RCH_BIN:-rch}"
+  if command -v "${rch_bin}" >/dev/null 2>&1; then
+    "${rch_bin}" exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${rustup_toolchain}" \
+      "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
+      "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+      cargo "$@" # rch-cargo-allow: wrapped by "${rch_bin}" exec --require-remote above
+  elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    env \
+      "RUSTUP_TOOLCHAIN=${rustup_toolchain}" \
+      "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
+      "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+      cargo "$@" # rch-cargo-allow: local CI / explicit opt-in fallback
+  else
+    echo "ERROR: rch is required for partition mode Cargo execution outside CI (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 or run under GITHUB_ACTIONS=true)" >&2
+    return 2
+  fi
+}
+
 run_partition_mode() {
   if [[ ! -f "${PARTITION_PROFILES_PATH}" ]]; then
     echo "ERROR: Fleet partition fault profiles not found at ${PARTITION_PROFILES_PATH}" >&2
@@ -334,11 +360,15 @@ run_partition_mode() {
   local profile
   for profile in "${impossible_profiles[@]}"; do
     printf -- '--- Testing impossible profile: %s ---\n' "${profile}"
-    if cargo run --bin convergence_slo_gate_test -- \
+    local step_rc=0
+    run_partition_cargo run --bin convergence_slo_gate_test -- \
         --profile "${profile}" \
         --profiles-path "${PARTITION_PROFILES_PATH}" \
         --expect-refusal \
-        --check-manifest-failure; then
+        --check-manifest-failure || step_rc=$?
+    if [[ "${step_rc}" -eq 2 ]]; then
+      return 2
+    elif [[ "${step_rc}" -eq 0 ]]; then
       printf -- 'OK Profile %s correctly refused convergence claim\n' "${profile}"
       emit_event "partition_refusal" "${profile}" "pass" "refused as expected"
     else
@@ -350,10 +380,14 @@ run_partition_mode() {
 
   for profile in "${stable_profiles[@]}"; do
     printf -- '--- Testing stable profile: %s ---\n' "${profile}"
-    if cargo run --bin convergence_slo_gate_test -- \
+    local step_rc=0
+    run_partition_cargo run --bin convergence_slo_gate_test -- \
         --profile "${profile}" \
         --profiles-path "${PARTITION_PROFILES_PATH}" \
-        --expect-success; then
+        --expect-success || step_rc=$?
+    if [[ "${step_rc}" -eq 2 ]]; then
+      return 2
+    elif [[ "${step_rc}" -eq 0 ]]; then
       printf -- 'OK Profile %s correctly allowed convergence claim\n' "${profile}"
       emit_event "stable_admission" "${profile}" "pass" "admitted as expected"
     else

@@ -119,8 +119,16 @@ append_event() {
     }' >>"$events_path"
 }
 
+now_ns() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import time; print(time.monotonic_ns())'
+  else
+    printf '%s000000000\n' "$(date +%s)"
+  fi
+}
+
 run_rch() {
-  if [[ "${GITHUB_ACTIONS:-}" == "true" ]] && ! command -v "$rch_bin" >/dev/null 2>&1; then
+  if [[ "${GITHUB_ACTIONS:-}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]] && ! command -v "$rch_bin" >/dev/null 2>&1; then
     timeout "$rch_timeout_seconds" \
       env -u CARGO_ENCODED_RUSTFLAGS \
         "RUSTUP_TOOLCHAIN=${toolchain}" \
@@ -165,13 +173,16 @@ fi
 append_event "gate.start" "info" "mode=${mode}; run_dir=${run_dir}"
 
 preflight_error=""
-for required_tool in jq git sha256sum timeout diff; do
+for required_tool in jq git timeout diff; do
   if ! command -v "$required_tool" >/dev/null 2>&1; then
     preflight_error="missing required tool: ${required_tool}"
     break
   fi
 done
-if [[ -z "$preflight_error" ]] && [[ "${GITHUB_ACTIONS:-}" != "true" ]] && ! command -v "$rch_bin" >/dev/null 2>&1; then
+if [[ -z "$preflight_error" ]] && ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+  preflight_error="missing required sha256 tool: sha256sum or shasum"
+fi
+if [[ -z "$preflight_error" ]] && [[ "${GITHUB_ACTIONS:-}" != "true" && "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" != "1" ]] && ! command -v "$rch_bin" >/dev/null 2>&1; then
   preflight_error="missing required rch executable: ${rch_bin}"
 fi
 if [[ -z "$preflight_error" && ! -f "$ledger_path" ]]; then
@@ -216,13 +227,13 @@ else
 
   if [[ "$mode" == "ci" ]]; then
     record_rch_command cargo test --locked --manifest-path "$tool_manifest" --all-targets # rch-cargo-allow: log-only command recorder; execution runs via run_rch
-    start_ns="$(date +%s%N)"
+    start_ns="$(now_ns)"
     set +e
     run_rch cargo test --locked --manifest-path "$tool_manifest" --all-targets \
       >"${logs_dir}/targeted_tests.log" 2>&1
     test_exit="$?"
     set -e
-    duration_us=$((($(date +%s%N) - start_ns) / 1000))
+    duration_us=$((($(now_ns) - start_ns) / 1000))
     if [[ "$test_exit" -eq 0 ]]; then
       append_event "gate.targeted_tests" "pass" "unit and integration tests passed" "" "$duration_us"
     else
@@ -231,7 +242,7 @@ else
   fi
 
   record_rch_command cargo build --locked --manifest-path "$tool_manifest" --bin franken_execution_truth_ledger # rch-cargo-allow: log-only command recorder; execution runs via run_rch
-  start_ns="$(date +%s%N)"
+  start_ns="$(now_ns)"
   set +e
   run_rch cargo build --locked --manifest-path "$tool_manifest" \
     --bin franken_execution_truth_ledger \
@@ -245,7 +256,7 @@ else
     tool_build_error="remote build did not retrieve one regular executable validator"
     tool_build_exit=2
   fi
-  duration_us=$((($(date +%s%N) - start_ns) / 1000))
+  duration_us=$((($(now_ns) - start_ns) / 1000))
   if [[ "$tool_build_exit" -eq 0 ]]; then
     append_event "gate.tool_build" "pass" "strict RCH build retrieved the validator executable" "" "$duration_us"
   else
@@ -269,7 +280,7 @@ else
       --scenario-id "$scenario_id" \
       --seed "$seed" \
       --attempt "$attempt"
-    start_ns="$(date +%s%N)"
+    start_ns="$(now_ns)"
     set +e
     timeout "$rch_timeout_seconds" \
       "$tool_binary" validate \
@@ -333,7 +344,7 @@ else
     if [[ -n "$validation_contract_error" ]]; then
       validate_exit=2
     fi
-    duration_us=$((($(date +%s%N) - start_ns) / 1000))
+    duration_us=$((($(now_ns) - start_ns) / 1000))
     if [[ "$validate_exit" -eq 0 ]]; then
       append_event "gate.validate" "pass" "live ledger validation passed" "" "$duration_us"
     else
@@ -347,7 +358,7 @@ else
     record_local_command "$tool_binary" render \
       --repo-root "$root_dir" \
       --ledger "$ledger_path"
-    start_ns="$(date +%s%N)"
+    start_ns="$(now_ns)"
     set +e
     timeout "$rch_timeout_seconds" \
       "$tool_binary" render \
@@ -368,7 +379,7 @@ else
     else
       render_exit=0
     fi
-    duration_us=$((($(date +%s%N) - start_ns) / 1000))
+    duration_us=$((($(now_ns) - start_ns) / 1000))
     if [[ "$render_exit" -eq 0 ]]; then
       append_event "gate.render" "pass" "deterministic Markdown rendered" "" "$duration_us"
     else
@@ -377,12 +388,12 @@ else
 
     if [[ "$render_exit" -eq 0 ]]; then
       printf 'diff -u %q %q\n' "$markdown_path" "$generated_markdown_path" >>"$commands_path"
-      start_ns="$(date +%s%N)"
+      start_ns="$(now_ns)"
       set +e
       diff -u "$markdown_path" "$generated_markdown_path" >"$render_diff_path"
       diff_exit="$?"
       set -e
-      duration_us=$((($(date +%s%N) - start_ns) / 1000))
+      duration_us=$((($(now_ns) - start_ns) / 1000))
       if [[ "$diff_exit" -eq 0 ]]; then
         append_event "gate.render_drift" "pass" "committed Markdown matches generated output" "" "$duration_us"
       else

@@ -163,11 +163,22 @@ if [[ -f "$posture_md" ]]; then
   check $? "posture md: states provisional / not-full-official"
 fi
 
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  fi
+}
+
 # --- emit standard bundle ---
 set -e
 verdict=$([[ "$fail" -eq 0 ]] && echo "pass" || echo "fail")
-report_sha="$(sha256sum "$report_path" | cut -d' ' -f1)"
-events_sha="$(sha256sum "$events_path" | cut -d' ' -f1)"
+report_sha="$(sha256_file "$report_path")"
+events_sha="$(sha256_file "$events_path")"
 git_rev="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
 
 jq -nc \

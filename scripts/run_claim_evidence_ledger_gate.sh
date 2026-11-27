@@ -161,13 +161,24 @@ committed_root="$(grep -m1 'committed root' "$report_path" | awk '{print $4}' ||
 recomputed_root="$(grep -m1 'recomputed root' "$report_path" | awk '{print $3}' || true)"
 append_event "gate.verify" "$verdict" "exit=${verify_exit}"
 
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  fi
+}
+
 # ---------------------------------------------------------------------------
 # Step 2 — emit trace ids + content-addressed run manifest
 # ---------------------------------------------------------------------------
-report_sha="$(sha256sum "$report_path" | cut -d' ' -f1)"
-events_sha="$(sha256sum "$events_path" | cut -d' ' -f1)"
-commands_sha="$(sha256sum "$commands_path" | cut -d' ' -f1)"
-root_file_sha="$(sha256sum docs/claim_evidence_ledger_root.txt 2>/dev/null | cut -d' ' -f1 || echo missing)"
+report_sha="$(sha256_file "$report_path")"
+events_sha="$(sha256_file "$events_path")"
+commands_sha="$(sha256_file "$commands_path")"
+root_file_sha="$(if [[ -f docs/claim_evidence_ledger_root.txt ]]; then sha256_file docs/claim_evidence_ledger_root.txt; else echo missing; fi)"
 git_rev="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
 
 jq -nc \

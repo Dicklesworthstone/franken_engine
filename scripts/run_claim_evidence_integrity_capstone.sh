@@ -112,6 +112,17 @@ results_path="${run_dir}/.subgate_results.jsonl"
 overall_exit=0
 declare -i step_index=0
 
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  fi
+}
+
 # run_subgate <track> <label> <expected> -- <command...>
 #   track    : the CEI track letter(s) this sub-gate covers (for the manifest)
 #   label    : short stable id used in the step log name and manifest
@@ -145,7 +156,7 @@ run_subgate() {
   fi
 
   local log_sha
-  log_sha="$(sha256sum "$log" | cut -d' ' -f1)"
+  log_sha="$(sha256_file "$log")"
 
   jq -nc \
     --arg label "$label" \
@@ -193,8 +204,8 @@ effective_exit="$overall_exit"
 [[ "$mode" == "dev" ]] && effective_exit=0
 
 git_rev="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
-commands_sha="$(sha256sum "$commands_path" | cut -d' ' -f1)"
-events_sha="$(sha256sum "$events_path" | cut -d' ' -f1)"
+commands_sha="$(sha256_file "$commands_path")"
+events_sha="$(sha256_file "$events_path")"
 failed_labels="$(jq -r 'select(.verdict=="fail") | .label' "$results_path" | paste -sd, - 2>/dev/null || true)"
 
 jq -n \

@@ -476,12 +476,7 @@ fn run() -> Result<ExitCode, String> {
     let collected = collect(&args)?;
 
     if args.coverage_summary {
-        let limitations = vec![
-            "scope: ES2020-normative observable surface (language/* + built-ins/*); excludes intl402, annexB, proposals, and harness".to_string(),
-            "EXECUTED means the engine evaluated a positive case without an engine error, or correctly rejected a negative case; assertion outcomes are NOT verified — this is an execution-coverage measure, not a spec-conformance pass-rate".to_string(),
-            "the stricter harness-based ES2020 conformance pass-rate (assertions enforced, Test262 includes preloaded) is far lower — see docs/test262_real_corpus_pass_rate_v1.json; this executed-% must not be read as a conformance score".to_string(),
-            "the runner does not preload Test262 harness includes (assert.js, sta.js, propertyHelper.js), so cases that call those helpers are recorded as engine errors and excluded from executed".to_string(),
-        ];
+        let limitations = coverage_summary_limitations();
         let commit = if collected.corpus_commit.is_empty() {
             "unknown".to_string()
         } else {
@@ -603,6 +598,15 @@ fn run() -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn coverage_summary_limitations() -> Vec<String> {
+    vec![
+        "scope: ES2020-normative observable surface (language/* + built-ins/*); excludes intl402, annexB, proposals, and harness".to_string(),
+        "EXECUTED means the engine evaluated a positive case without an engine error, or correctly rejected a negative case; assertion outcomes are NOT verified — this is an execution-coverage measure, not a spec-conformance pass-rate".to_string(),
+        "the stricter assertion-enforced ES2020 conformance pass-rate (2026-06-21 snapshot; that runner also did not preload Test262 harness includes) is far lower — see docs/test262_real_corpus_pass_rate_v1.json; this executed-% must not be read as a conformance score".to_string(),
+        "the runner does not preload Test262 harness includes (assert.js, sta.js, propertyHelper.js), so cases that call those helpers are recorded as engine errors and excluded from executed".to_string(),
+    ]
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
@@ -610,5 +614,27 @@ fn main() -> ExitCode {
             eprintln!("error: {message}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::coverage_summary_limitations;
+
+    #[test]
+    fn coverage_summary_limitations_do_not_falsely_claim_preloaded_includes_bd_9vouw_10() {
+        let limitations = coverage_summary_limitations();
+        assert!(
+            limitations
+                .iter()
+                .all(|line| !line.contains("Test262 includes preloaded")),
+            "limitations must not falsely claim Test262 includes are preloaded: {limitations:?}"
+        );
+        assert!(
+            limitations
+                .iter()
+                .any(|line| line.contains("does not preload Test262 harness includes")),
+            "limitations must state that Test262 harness includes are not preloaded"
+        );
     }
 }

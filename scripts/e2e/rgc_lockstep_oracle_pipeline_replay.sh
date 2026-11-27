@@ -161,14 +161,21 @@ verify_bundle_integrity() {
 
     echo "Verifying bundle integrity using manifest..." | ts '%Y-%m-%dT%H:%M:%S%z '
 
+    if ! jq -e '(.file_manifest | type == "object") and ((.file_manifest | length) > 0)' "${manifest_file}" >/dev/null 2>&1; then
+        echo "ERROR: Manifest missing non-empty file_manifest object: ${manifest_file}" | ts '%Y-%m-%dT%H:%M:%S%z '
+        return 1
+    fi
+
     # Verify all files listed in manifest exist and have correct hashes.
     # Use process substitution instead of a pipeline so verification_failed
-    # mutates the parent shell rather than a discarded subshell.
+    # and checked_entries mutate the parent shell rather than a discarded subshell.
     local verification_failed=false
+    local checked_entries=0
     local file_path expected_hash full_path actual_hash
 
     while read -r file_path expected_hash; do
         [[ -z "${file_path}" ]] && continue
+        checked_entries=$((checked_entries + 1))
         full_path="${bundle_dir}/${file_path}"
 
         if [[ ! -f "${full_path}" ]]; then
@@ -184,7 +191,7 @@ verify_bundle_integrity() {
         fi
     done < <(jq -r '.file_manifest | to_entries[] | "\(.key) \(.value)"' "${manifest_file}")
 
-    if [[ "${verification_failed}" == "true" ]]; then
+    if [[ "${verification_failed}" == "true" || "${checked_entries}" -eq 0 ]]; then
         echo "ERROR: Bundle integrity verification failed" | ts '%Y-%m-%dT%H:%M:%S%z '
         return 1
     fi

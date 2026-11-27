@@ -81,7 +81,14 @@ if ! command -v jq >/dev/null 2>&1; then
   exit 3
 fi
 
-if [[ "$skip_remote" != "1" ]] && ! command -v rch >/dev/null 2>&1; then
+requires_rch=0
+case "$mode" in
+  standalone-check|standalone-test|standalone-release|full-check|ci)
+    requires_rch=1
+    ;;
+esac
+
+if [[ "$requires_rch" -eq 1 && "$skip_remote" != "1" ]] && ! command -v rch >/dev/null 2>&1; then
   echo "error: rch is required unless STANDALONE_BUILD_GATE_SKIP_REMOTE=1" >&2
   exit 4
 fi
@@ -403,8 +410,11 @@ run_sibling_isolation_lane() {
   fi
 
   # (2) The resolved standalone graph must name no /dp path at all.
+  # `cargo tree` is read-only and not intercepted by rch; stripping
+  # RCH_CARGO_WRAPPER_BYPASS avoids the rch shim's fail-closed bypass error
+  # when RCH_REQUIRE_REMOTE is enabled.
   if command -v cargo >/dev/null 2>&1; then
-    if tree_out="$(RCH_CARGO_WRAPPER_BYPASS=1 cargo tree -p frankenengine-engine \
+    if tree_out="$(env -u RCH_CARGO_WRAPPER_BYPASS cargo tree -p frankenengine-engine \
       --no-default-features -e normal,dev 2>>"$log_path")"; then
       leaked="$(printf '%s\n' "$tree_out" | grep -c '/dp/' || true)"
       {
@@ -466,7 +476,7 @@ run_patch_version_consistency_lane() {
 
   printf -- '-- assertion 1: no patched crate is version-skewed\n' >>"$log_path"
   set +e
-  RCH_CARGO_WRAPPER_BYPASS=1 python3 scripts/check_patch_version_consistency.py \
+  env -u RCH_CARGO_WRAPPER_BYPASS python3 scripts/check_patch_version_consistency.py \
     --json "$report_path" >>"$log_path" 2>&1
   guard_exit=$?
   set -e

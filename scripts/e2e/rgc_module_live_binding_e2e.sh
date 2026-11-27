@@ -25,8 +25,34 @@ cd "${ROOT_DIR}" || exit 1
 
 MODE="${1:-ci}"
 EXPLICIT_OUT_DIR="${2:-}"
+DEFAULT_TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${ROOT_DIR}/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+TOOLCHAIN="${RUSTUP_TOOLCHAIN:-${DEFAULT_TOOLCHAIN:-nightly-2026-09-21}}"
+RCH_BIN="${RCH_BIN:-rch}"
+TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target_rch_rgc_module_live_binding}"
 TIMESTAMP="${RGC_MODULE_LIVE_BINDING_RUN_TS:-$(date -u +%Y%m%dT%H%M%SZ)}"
 ARTIFACT_ROOT="${RGC_MODULE_LIVE_BINDING_ARTIFACT_ROOT:-artifacts/rgc_module_live_binding}"
+
+if ! command -v jq >/dev/null 2>&1; then
+  echo "ERROR: jq is required" >&2
+  exit 2
+fi
+
+if [[ "${MODE}" != "ci" && "${MODE}" != "selftest" ]]; then
+  echo "usage: $0 [ci|selftest] [output_dir]" >&2
+  exit 2
+fi
+
+USE_LOCAL_CI_RUNNER=false
+if [[ "${MODE}" == "ci" ]]; then
+  if ! command -v "${RCH_BIN}" >/dev/null 2>&1; then
+    if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+      USE_LOCAL_CI_RUNNER=true
+    else
+      echo "ERROR: rch is required in ci mode (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 only in CI)" >&2
+      exit 2
+    fi
+  fi
+fi
 
 if [[ -n "${EXPLICIT_OUT_DIR}" ]]; then
   RUN_DIR="${EXPLICIT_OUT_DIR}"
@@ -47,11 +73,6 @@ POLICY_ID="policy-rgc-309a-module-live-binding-v1"
 
 : > "${EVENTS_PATH}"
 printf './scripts/e2e/rgc_module_live_binding_e2e.sh %s\n' "${MODE}" > "${COMMANDS_PATH}"
-
-if ! command -v jq >/dev/null 2>&1; then
-  echo "ERROR: jq is required" >&2
-  exit 2
-fi
 
 emit_event() {
   local phase="$1"
@@ -114,31 +135,35 @@ INTEGRATION_EXIT=0
 UNIT_EXIT=0
 
 run_rch_suite() {
-  local phase="$1"
+  local _phase="$1"
   local log_file="$2"
   shift 2
+  local rc=0
+  if [[ "${USE_LOCAL_CI_RUNNER}" == true ]]; then
+    printf 'env RUSTUP_TOOLCHAIN=%s CARGO_TARGET_DIR=%s %s\n' "${TOOLCHAIN}" "${TARGET_DIR}" "$*" >> "${COMMANDS_PATH}"
+    set +e
+    env "RUSTUP_TOOLCHAIN=${TOOLCHAIN}" "CARGO_TARGET_DIR=${TARGET_DIR}" "$@" > "${log_file}" 2>&1
+    rc=$?
+    set -e
+    return "${rc}"
+  fi
   local -a worker_args=()
   if [[ -n "${RCH_WORKER:-}" ]]; then
-    rch workers probe "${RCH_WORKER}" >/dev/null 2>&1 || true
+    "${RCH_BIN}" workers probe "${RCH_WORKER}" >/dev/null 2>&1 || true
     worker_args=(--worker "${RCH_WORKER}")
   fi
-  printf 'rch exec %s -- %s\n' "${worker_args[*]:-}" "$*" >> "${COMMANDS_PATH}"
+  printf '%s exec --require-remote %s -- env RUSTUP_TOOLCHAIN=%s CARGO_TARGET_DIR=%s %s\n' "${RCH_BIN}" "${worker_args[*]:-}" "${TOOLCHAIN}" "${TARGET_DIR}" "$*" >> "${COMMANDS_PATH}"
   set +e
-  RCH_REQUIRE_REMOTE=1 rch exec "${worker_args[@]}" -- "$@" > "${log_file}" 2>&1
-  local rc=$?
+  RCH_REQUIRE_REMOTE=1 "${RCH_BIN}" exec --require-remote "${worker_args[@]}" -- env "RUSTUP_TOOLCHAIN=${TOOLCHAIN}" "CARGO_TARGET_DIR=${TARGET_DIR}" "$@" > "${log_file}" 2>&1
+  rc=$?
   set -e
   return "${rc}"
 }
 
 if [[ "${MODE}" == "ci" ]]; then
-  if ! command -v rch >/dev/null 2>&1; then
-    echo "ERROR: rch is required in ci mode" >&2
-    exit 2
-  fi
-
   if run_rch_suite "shipped_frankenctl_e2e" "${RUN_DIR}/shipped_e2e.log" \
-    env CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_INCREMENTAL=false CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
-    cargo test -j 2 -p frankenengine-engine --test esm_live_bindings_bd_1lsy_4_10_1 -- --nocapture --test-threads=2; then
+    CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_INCREMENTAL=false CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+    cargo test -j 2 -p frankenengine-engine --no-default-features --test esm_live_bindings_bd_1lsy_4_10_1 -- --nocapture --test-threads=2; then # rch-cargo-allow: executed via run_rch_suite -> rch exec --require-remote
     SHIPPED_OUTCOME="pass"
     emit_event "shipped_frankenctl_e2e" "esm_live_bindings_bd_1lsy_4_10_1" "pass" "4 shipped frankenctl module-graph scenarios passed"
   else
@@ -148,12 +173,8 @@ if [[ "${MODE}" == "ci" ]]; then
   fi
 
   if run_rch_suite "module_live_binding_integration" "${RUN_DIR}/integration.log" \
-    env CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_INCREMENTAL=false CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
-    cargo test -j 2 -p frankenengine-engine \
-      --test esm_star_reexport_bd_332pq \
-      --test entry_module_import_cycles_bd_j8f7q \
-      --test module_namespace_to_string_tag_bd_9vouw_399 \
-      -- --test-threads=2; then
+    CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_INCREMENTAL=false CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+    cargo test -j 2 -p frankenengine-engine --no-default-features --test esm_star_reexport_bd_332pq --test entry_module_import_cycles_bd_j8f7q --test module_namespace_to_string_tag_bd_9vouw_399 -- --test-threads=2; then # rch-cargo-allow: executed via run_rch_suite -> rch exec --require-remote
     INTEGRATION_OUTCOME="pass"
     emit_event "module_live_binding_integration" "esm_star_reexport_cycles_namespace" "pass" "shipped star-reexport, cyclic instantiation, and exotic namespace integration suites passed"
   else
@@ -163,8 +184,8 @@ if [[ "${MODE}" == "ci" ]]; then
   fi
 
   if run_rch_suite "baseline_namespace_unit" "${RUN_DIR}/unit.log" \
-    env CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_INCREMENTAL=false CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
-    cargo test -j 2 -p frankenengine-engine --lib module_namespace_prototype_is_null -- --test-threads=2; then
+    CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_INCREMENTAL=false CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+    cargo test -j 2 -p frankenengine-engine --no-default-features --lib module_namespace_prototype_is_null -- --test-threads=2; then # rch-cargo-allow: executed via run_rch_suite -> rch exec --require-remote
     UNIT_OUTCOME="pass"
     emit_event "baseline_namespace_unit" "module_namespace_prototype_is_null" "pass" "baseline interpreter namespace exotic prototype & cache identity unit checks passed"
   else
@@ -174,9 +195,6 @@ if [[ "${MODE}" == "ci" ]]; then
   fi
 elif [[ "${MODE}" == "selftest" ]]; then
   emit_event "selftest" "schema_contract" "pass" "validated deterministic artifact emission without cargo"
-else
-  echo "usage: $0 [ci|selftest] [output_dir]" >&2
-  exit 2
 fi
 
 VERDICT="pass"

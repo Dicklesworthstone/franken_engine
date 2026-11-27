@@ -5,7 +5,8 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+default_toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || true)"
+toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
 artifact_root="${PARSER_ORACLE_ARTIFACT_ROOT:-artifacts/parser_oracle}"
 partition="${PARSER_ORACLE_PARTITION:-smoke}"
@@ -132,8 +133,12 @@ run_rch() {
     echo "parser oracle gate refused nested rch exec inside active remote rch session (bd-9vouw.470)" >&2
     return 2
   fi
-  env -u CARGO_ENCODED_RUSTFLAGS timeout "${rch_timeout_seconds}" \
-    rch exec -- env -u CARGO_ENCODED_RUSTFLAGS \
+  local -a timeout_prefix=()
+  if command -v timeout >/dev/null 2>&1; then
+    timeout_prefix=(timeout "${rch_timeout_seconds}")
+  fi
+  env -u CARGO_ENCODED_RUSTFLAGS "${timeout_prefix[@]}" \
+    rch exec --require-remote -- env -u CARGO_ENCODED_RUSTFLAGS \
     "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "RUSTFLAGS=${parser_oracle_flags}" "$@"
 }
 
@@ -787,7 +792,7 @@ write_supporting_artifacts() {
 ## Replay
 
 \`\`\`bash
-${parser_oracle_replay_prefix} cargo run -p frankenengine-engine --bin franken_parser_oracle_report -- \
+${parser_oracle_replay_prefix} cargo run -p frankenengine-engine --features governance-surfaces --bin franken_parser_oracle_report -- \
   --partition ${partition} \
   --gate-mode ${gate_mode} \
   --seed ${seed} \
@@ -1085,23 +1090,24 @@ handle_signal() {
 run_mode() {
   case "$mode" in
     check)
-      run_step "cargo check -p frankenengine-engine --lib --bin franken_parser_oracle_report" \
-        cargo check -p frankenengine-engine --lib --bin franken_parser_oracle_report || return 1
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --lib --bin franken_parser_oracle_report" \
+        cargo check -p frankenengine-engine --features governance-surfaces --lib --bin franken_parser_oracle_report || return 1 # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     test)
       run_step "cargo test -p frankenengine-engine --test parser_oracle_gate" \
-        cargo test -p frankenengine-engine --test parser_oracle_gate || return 1
+        cargo test -p frankenengine-engine --test parser_oracle_gate || return 1 # rch-cargo-allow: executed via run_step -> run_rch
       run_step "cargo test -p frankenengine-engine --test parser_phase0_semantic_fixtures --test parser_phase0_metamorphic" \
-        cargo test -p frankenengine-engine --test parser_phase0_semantic_fixtures --test parser_phase0_metamorphic || return 1
+        cargo test -p frankenengine-engine --test parser_phase0_semantic_fixtures --test parser_phase0_metamorphic || return 1 # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     ci)
-      run_step "cargo check -p frankenengine-engine --lib --bin franken_parser_oracle_report" \
-        cargo check -p frankenengine-engine --lib --bin franken_parser_oracle_report || return 1
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --lib --bin franken_parser_oracle_report" \
+        cargo check -p frankenengine-engine --features governance-surfaces --lib --bin franken_parser_oracle_report || return 1 # rch-cargo-allow: executed via run_step -> run_rch
       run_step "cargo test -p frankenengine-engine --test parser_oracle_gate --test parser_phase0_semantic_fixtures --test parser_phase0_metamorphic" \
-        cargo test -p frankenengine-engine --test parser_oracle_gate --test parser_phase0_semantic_fixtures --test parser_phase0_metamorphic || return 1
+        cargo test -p frankenengine-engine --test parser_oracle_gate --test parser_phase0_semantic_fixtures --test parser_phase0_metamorphic || return 1 # rch-cargo-allow: executed via run_step -> run_rch
 
-      run_step "cargo run -p frankenengine-engine --bin franken_parser_oracle_report -- --partition ${partition} --gate-mode ${gate_mode} --seed ${seed} --trace-id ${trace_id} --decision-id ${decision_id} --policy-id ${policy_id} --fixture-catalog ${fixture_catalog} --out ${relation_report_path}" \
-        cargo run -p frankenengine-engine --bin franken_parser_oracle_report -- \
+      local -a oracle_report_cmd=(cargo run -p frankenengine-engine --features governance-surfaces --bin franken_parser_oracle_report --) # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo run -p frankenengine-engine --features governance-surfaces --bin franken_parser_oracle_report -- --partition ${partition} --gate-mode ${gate_mode} --seed ${seed} --trace-id ${trace_id} --decision-id ${decision_id} --policy-id ${policy_id} --fixture-catalog ${fixture_catalog} --out ${relation_report_path}" \
+        "${oracle_report_cmd[@]}" \
           --partition "$partition" \
           --gate-mode "$gate_mode" \
           --seed "$seed" \
@@ -1139,8 +1145,9 @@ run_mode() {
 
       local pairs
       pairs="$(pairs_for_partition "$partition")"
+      local -a metamorphic_cmd=(cargo run -p frankenengine-metamorphic --bin run_metamorphic_suite --) # rch-cargo-allow: executed via run_step -> run_rch
       run_step "cargo run -p frankenengine-metamorphic --bin run_metamorphic_suite -- --pairs ${pairs} --seed ${seed} --trace-id ${trace_id} --decision-id ${decision_id} --policy-id ${policy_id} --evidence ${evidence_path} --events ${relation_events_path} --failures-dir ${failures_dir} --relation parser_whitespace_invariance --relation parser_comment_invariance --relation parser_parenthesization_invariance --relation parser_asi_equivalence --relation parser_unicode_escape_equivalence --relation parser_source_position_independence" \
-        cargo run -p frankenengine-metamorphic --bin run_metamorphic_suite -- \
+        "${metamorphic_cmd[@]}" \
           --pairs "$pairs" \
           --seed "$seed" \
           --trace-id "$trace_id" \

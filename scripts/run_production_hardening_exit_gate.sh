@@ -65,7 +65,12 @@ create_run_directory() {
 run_cargo_command() {
     local description="$1"
     local command_slug log_file exit_code
+    local -a timeout_prefix=()
     shift
+
+    if command -v timeout >/dev/null 2>&1; then
+        timeout_prefix=(timeout "${RCH_TIMEOUT_SECONDS}")
+    fi
 
     command_slug="$(printf '%s' "$description" | tr '[:upper:]' '[:lower:]' | tr ' ' '_' | tr -cd '[:alnum:]_-' | cut -c1-50)"
     log_file="${RUN_DIR}/command_logs/$(printf '%03d' "${COMMAND_COUNTER}")_${command_slug}.log"
@@ -75,7 +80,7 @@ run_cargo_command() {
     if command -v "${RCH_BIN}" >/dev/null 2>&1; then
         log_info "Command: ${RCH_BIN} exec --require-remote -- env RUSTUP_TOOLCHAIN=${TOOLCHAIN} CARGO_TARGET_DIR=${CARGO_TARGET_DIR} CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} CARGO_INCREMENTAL=${CARGO_INCREMENTAL} CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0} CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0} cargo $*"
 
-        if timeout "${RCH_TIMEOUT_SECONDS}" "${RCH_BIN}" exec --require-remote -- env \
+        if "${timeout_prefix[@]}" "${RCH_BIN}" exec --require-remote -- env \
             "RUSTUP_TOOLCHAIN=${TOOLCHAIN}" \
             "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" \
             "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" \
@@ -95,7 +100,7 @@ run_cargo_command() {
     elif [[ "${GITHUB_ACTIONS:-}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
         log_info "Command (local CI/opt-in): env RUSTUP_TOOLCHAIN=${TOOLCHAIN} CARGO_TARGET_DIR=${CARGO_TARGET_DIR} CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} CARGO_INCREMENTAL=${CARGO_INCREMENTAL} cargo $*"
 
-        if timeout "${RCH_TIMEOUT_SECONDS}" env \
+        if "${timeout_prefix[@]}" env \
             "RUSTUP_TOOLCHAIN=${TOOLCHAIN}" \
             "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" \
             "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" \
@@ -131,7 +136,7 @@ check_compilation() {
 
     run_cargo_command \
         "Verify production hardening gate module compiles" \
-        check -p frankenengine-engine --lib
+        check -p frankenengine-engine --features governance-surfaces --lib --test production_hardening_exit_gate --test production_hardening_exit_gate_integration
 }
 
 # Execute integration tests
@@ -140,7 +145,7 @@ run_integration_tests() {
 
     run_cargo_command \
         "Execute production hardening integration tests" \
-        test -p frankenengine-engine --test production_hardening_exit_gate_integration --lib -- --nocapture
+        test -p frankenengine-engine --features governance-surfaces --test production_hardening_exit_gate_integration -- --nocapture
 }
 
 # Execute E2E tests
@@ -149,7 +154,7 @@ run_e2e_tests() {
 
     run_cargo_command \
         "Execute production hardening E2E tests" \
-        test -p frankenengine-engine --test production_hardening_exit_gate --lib -- --nocapture
+        test -p frankenengine-engine --features governance-surfaces --test production_hardening_exit_gate -- --nocapture
 }
 
 # Security matrix validation
@@ -159,7 +164,7 @@ validate_security_matrix() {
     # Test security attack vector containment
     run_cargo_command \
         "Validate security matrix attack simulation" \
-        test -p frankenengine-engine --test production_hardening_exit_gate --lib test_security_matrix_attack_simulation -- --nocapture
+        test -p frankenengine-engine --features governance-surfaces --test production_hardening_exit_gate --lib test_security_matrix_attack_simulation -- --nocapture
 
     log_info "Security matrix validation: 4 attack vectors validated with SLO compliance"
 }
@@ -171,7 +176,7 @@ validate_fuzz_campaigns() {
     # Test fuzz campaign configuration
     run_cargo_command \
         "Validate fuzz campaign comprehensive coverage" \
-        test -p frankenengine-engine --test production_hardening_exit_gate --lib test_fuzz_campaign_comprehensive_coverage -- --nocapture
+        test -p frankenengine-engine --features governance-surfaces --test production_hardening_exit_gate --lib test_fuzz_campaign_comprehensive_coverage -- --nocapture
 
     log_info "Fuzz campaigns: 144+ CPU hours across 6 targets (parser, IR, execution, hostcall, policy, evidence)"
 }
@@ -183,7 +188,7 @@ validate_property_tests() {
     # Test property-based invariants
     run_cargo_command \
         "Validate property-based invariant testing" \
-        test -p frankenengine-engine --test production_hardening_exit_gate --lib test_property_based_invariant_validation -- --nocapture
+        test -p frankenengine-engine --features governance-surfaces --test production_hardening_exit_gate --lib test_property_based_invariant_validation -- --nocapture
 
     log_info "Property-based tests: Parser, IR, execution invariants + policy monotonicity + evidence determinism"
 }
@@ -195,7 +200,7 @@ validate_metamorphic_tests() {
     # Test metamorphic preservation
     run_cargo_command \
         "Validate metamorphic semantic preservation" \
-        test -p frankenengine-engine --test production_hardening_exit_gate --lib test_metamorphic_semantic_preservation -- --nocapture
+        test -p frankenengine-engine --features governance-surfaces --test production_hardening_exit_gate --lib test_metamorphic_semantic_preservation -- --nocapture
 
     log_info "Metamorphic tests: Optimization level, policy merge order, code reordering preservation"
 }
@@ -207,7 +212,7 @@ validate_rollout_ladder() {
     # Test rollout progression
     run_cargo_command \
         "Validate rollout ladder progressive thresholds" \
-        test -p frankenengine-engine --test production_hardening_exit_gate --lib test_rollout_ladder_progressive_validation -- --nocapture
+        test -p frankenengine-engine --features governance-surfaces --test production_hardening_exit_gate --lib test_rollout_ladder_progressive_validation -- --nocapture
 
     log_info "Rollout ladder: Shadow → Canary → Ramp → Default with progressive metric thresholds"
 }
@@ -219,7 +224,7 @@ validate_fault_injection() {
     # Test fault injection recovery
     run_cargo_command \
         "Validate fault injection autonomous recovery" \
-        test -p frankenengine-engine --test production_hardening_exit_gate --lib test_fault_injection_autonomous_recovery -- --nocapture
+        test -p frankenengine-engine --features governance-surfaces --test production_hardening_exit_gate --lib test_fault_injection_autonomous_recovery -- --nocapture
 
     log_info "Fault injection: Network, node, key, revocation, clock skew recovery within SLO"
 }
@@ -231,7 +236,7 @@ validate_quarantine_drills() {
     # Test quarantine containment
     run_cargo_command \
         "Validate quarantine fleet-wide containment" \
-        test -p frankenengine-engine --test production_hardening_exit_gate --lib test_quarantine_fleet_wide_containment -- --nocapture
+        test -p frankenengine-engine --features governance-surfaces --test production_hardening_exit_gate --lib test_quarantine_fleet_wide_containment -- --nocapture
 
     log_info "Quarantine drills: CPU bomb, memory exhaustion, privilege escalation autonomous containment"
 }
@@ -243,7 +248,7 @@ validate_replay_audit() {
     # Test deterministic replay
     run_cargo_command \
         "Validate replay audit deterministic incidents" \
-        test -p frankenengine-engine --test production_hardening_exit_gate --lib test_replay_audit_deterministic_incidents -- --nocapture
+        test -p frankenengine-engine --features governance-surfaces --test production_hardening_exit_gate --lib test_replay_audit_deterministic_incidents -- --nocapture
 
     log_info "Replay audit: High/critical incidents in canary/production with deterministic replay"
 }
@@ -255,7 +260,7 @@ validate_evidence_collection() {
     # Test evidence artifacts
     run_cargo_command \
         "Validate evidence artifact collection" \
-        test -p frankenengine-engine --test production_hardening_exit_gate --lib test_evidence_artifact_comprehensive_collection -- --nocapture
+        test -p frankenengine-engine --features governance-surfaces --test production_hardening_exit_gate --lib test_evidence_artifact_comprehensive_collection -- --nocapture
 
     log_info "Evidence collection: Security, fuzz, properties, faults, quarantine, replay artifacts"
 }
@@ -267,7 +272,7 @@ generate_operational_readiness_report() {
     # Test operational readiness report
     run_cargo_command \
         "Generate operational readiness report" \
-        test -p frankenengine-engine --test production_hardening_exit_gate_integration --lib test_operational_readiness_report_generation -- --nocapture
+        test -p frankenengine-engine --features governance-surfaces --test production_hardening_exit_gate_integration --lib test_operational_readiness_report_generation -- --nocapture
 
     log_info "Operational readiness report: Security, performance, reliability, operational assessments"
 }
@@ -279,7 +284,7 @@ execute_production_hardening_gate() {
     # Execute complete gate
     run_cargo_command \
         "Execute complete production hardening gate" \
-        test -p frankenengine-engine --test production_hardening_exit_gate --lib test_production_hardening_gate_e2e -- --nocapture
+        test -p frankenengine-engine --features governance-surfaces --test production_hardening_exit_gate --lib test_production_hardening_gate_e2e -- --nocapture
 
     log_success "Production Hardening Gate execution completed successfully"
 }
@@ -290,7 +295,7 @@ run_clippy_validation() {
 
     run_cargo_command \
         "Run clippy on production hardening gate" \
-        clippy -p frankenengine-engine --tests --lib -- -D warnings
+        clippy -p frankenengine-engine --features governance-surfaces --lib --test production_hardening_exit_gate --test production_hardening_exit_gate_integration -- -D warnings
 }
 
 # Generate summary report

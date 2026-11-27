@@ -93,13 +93,13 @@ fi
 
 # Test 2: Integration tests with interpreter hooks
 echo "Running guardplane calibration integration tests..."
-run_rch_cargo_step guardplane_calibration_integration cargo test -p frankenengine-engine --test guardplane_calibration_integration -- --nocapture
+run_rch_cargo_step guardplane_calibration_integration cargo test -p frankenengine-engine --features governance-surfaces --test guardplane_calibration_integration -- --nocapture
 integration_exit="$last_rch_exit"
 echo "{\"test\":\"integration_tests\",\"exit\":$integration_exit,\"time\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}" >> "$LOG"
 
 # Test 3: Enrichment integration tests
 echo "Running guardplane calibration enrichment tests..."
-run_rch_cargo_step guardplane_calibration_enrichment cargo test -p frankenengine-engine --test guardplane_calibration_enrichment_integration -- --nocapture
+run_rch_cargo_step guardplane_calibration_enrichment cargo test -p frankenengine-engine --features governance-surfaces --test guardplane_calibration_enrichment_integration -- --nocapture
 enrichment_exit="$last_rch_exit"
 echo "{\"test\":\"enrichment_tests\",\"exit\":$enrichment_exit,\"time\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}" >> "$LOG"
 

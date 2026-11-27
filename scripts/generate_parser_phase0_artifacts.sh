@@ -4,7 +4,7 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$repo_root"
 
-artifact_dir="artifacts/parser_phase0"
+artifact_dir="${PARSER_PHASE0_ARTIFACT_DIR:-artifacts/parser_phase0}"
 mkdir -p "$artifact_dir"
 
 baseline_json="$artifact_dir/baseline.json"
@@ -49,9 +49,9 @@ export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${repo_root}/target/parser_phase0_artifacts}"
 
 if [[ "$use_local_ci_runner" == true ]]; then
-  phase0_report_command=(env "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" "RUSTC_WRAPPER=${RUSTC_WRAPPER}" "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}" "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG}" "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" cargo run -p frankenengine-engine --bin franken_parser_phase0_report --quiet) # rch-cargo-allow: guarded by GITHUB_ACTIONS=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1
+  phase0_report_command=(env "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" "RUSTC_WRAPPER=${RUSTC_WRAPPER}" "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}" "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG}" "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" cargo run -p frankenengine-engine --features governance-surfaces --bin franken_parser_phase0_report --quiet) # rch-cargo-allow: guarded by GITHUB_ACTIONS=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1
 else
-  phase0_report_command=(rch exec --require-remote -- env "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" "RUSTC_WRAPPER=${RUSTC_WRAPPER}" "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}" "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG}" "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" cargo run -p frankenengine-engine --bin franken_parser_phase0_report --quiet)
+  phase0_report_command=(rch exec --require-remote -- env "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" "RUSTC_WRAPPER=${RUSTC_WRAPPER}" "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}" "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG}" "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" cargo run -p frankenengine-engine --features governance-surfaces --bin franken_parser_phase0_report --quiet)
 fi
 
 # Generate baseline report or fallback to degraded state

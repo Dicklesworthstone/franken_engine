@@ -14,12 +14,13 @@ target_dir="${CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_one_lever_${times
 run_dir="$artifact_root/$timestamp"
 manifest_path="$run_dir/run_manifest.json"
 logs_dir="$run_dir/logs"
+rch_bin="${RCH_BIN:-rch}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
 
 mkdir -p "$run_dir" "$logs_dir"
 
 use_local_ci_runner=false
-if ! command -v rch >/dev/null 2>&1; then
+if ! command -v "$rch_bin" >/dev/null 2>&1; then
   if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
     use_local_ci_runner=true
   else
@@ -29,10 +30,14 @@ if ! command -v rch >/dev/null 2>&1; then
 fi
 
 run_rch() {
+  local -a timeout_prefix=()
+  if command -v timeout >/dev/null 2>&1; then
+    timeout_prefix=(timeout "${rch_timeout_seconds}")
+  fi
   if [[ "$use_local_ci_runner" == true ]]; then
-    timeout "${rch_timeout_seconds}" env "RUSTUP_TOOLCHAIN=$toolchain" "CARGO_TARGET_DIR=$target_dir" "$@"
+    "${timeout_prefix[@]}" env "RUSTUP_TOOLCHAIN=$toolchain" "CARGO_TARGET_DIR=$target_dir" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" "$@"
   else
-    timeout "${rch_timeout_seconds}" rch exec -- env "RUSTUP_TOOLCHAIN=$toolchain" "CARGO_TARGET_DIR=$target_dir" "$@"
+    "${timeout_prefix[@]}" "$rch_bin" exec --require-remote -- env "RUSTUP_TOOLCHAIN=$toolchain" "CARGO_TARGET_DIR=$target_dir" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" "$@"
   fi
 }
 
@@ -78,28 +83,28 @@ run_step() {
 run_mode() {
   case "$mode" in
     check)
-      run_step "cargo check -p frankenengine-engine --test one_lever_policy" \
-        cargo check -p frankenengine-engine --test one_lever_policy # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test one_lever_policy" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test one_lever_policy # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     test)
       run_step "cargo test -p frankenengine-engine --lib one_lever_policy" \
         cargo test -p frankenengine-engine --lib one_lever_policy # rch-cargo-allow: executed via run_step -> run_rch
-      run_step "cargo test -p frankenengine-engine --test one_lever_policy" \
-        cargo test -p frankenengine-engine --test one_lever_policy # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test one_lever_policy" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test one_lever_policy # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     clippy)
-      run_step "cargo clippy -p frankenengine-engine --test one_lever_policy -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test one_lever_policy -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test one_lever_policy -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test one_lever_policy -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     ci)
-      run_step "cargo check -p frankenengine-engine --test one_lever_policy" \
-        cargo check -p frankenengine-engine --test one_lever_policy # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test one_lever_policy" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test one_lever_policy # rch-cargo-allow: executed via run_step -> run_rch
       run_step "cargo test -p frankenengine-engine --lib one_lever_policy" \
         cargo test -p frankenengine-engine --lib one_lever_policy # rch-cargo-allow: executed via run_step -> run_rch
-      run_step "cargo test -p frankenengine-engine --test one_lever_policy" \
-        cargo test -p frankenengine-engine --test one_lever_policy # rch-cargo-allow: executed via run_step -> run_rch
-      run_step "cargo clippy -p frankenengine-engine --test one_lever_policy -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test one_lever_policy -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test one_lever_policy" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test one_lever_policy # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test one_lever_policy -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test one_lever_policy -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     *)
       echo "usage: $0 [check|test|clippy|ci]" >&2

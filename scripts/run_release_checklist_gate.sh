@@ -5,11 +5,13 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-}"
-toolchain_display="${toolchain:-default}"
+default_toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || true)"
+toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
+toolchain_display="${toolchain}"
 target_dir="${CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_release_checklist_gate}"
 cargo_build_jobs="${CARGO_BUILD_JOBS:-1}"
 cargo_incremental="${CARGO_INCREMENTAL:-0}"
+rch_bin="${RCH_BIN:-rch}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
 component="release_checklist_gate"
 bead_id="bd-ag4"
@@ -21,26 +23,39 @@ commands_path="${run_dir}/commands.txt"
 
 mkdir -p "$run_dir"
 
-if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for release checklist gate heavy commands" >&2
-  exit 2
+use_local_ci_runner=false
+if ! command -v "$rch_bin" >/dev/null 2>&1; then
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_local_ci_runner=true
+  else
+    echo "rch is required for release checklist gate heavy commands" >&2
+    exit 2
+  fi
 fi
 
 run_rch() {
-  local -a env_args=(
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
-    "CARGO_INCREMENTAL=${cargo_incremental}" \
-  )
-  if [[ -n "$toolchain" ]]; then
-    env_args+=("RUSTUP_TOOLCHAIN=${toolchain}")
+  local -a timeout_prefix=()
+  if command -v timeout >/dev/null 2>&1; then
+    timeout_prefix=(timeout "${rch_timeout_seconds}")
   fi
-  rch exec -- env "${env_args[@]}" "$@"
+  local -a env_args=(
+    "CARGO_TARGET_DIR=${target_dir}"
+    "CARGO_BUILD_JOBS=${cargo_build_jobs}"
+    "CARGO_INCREMENTAL=${cargo_incremental}"
+    "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}"
+    "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}"
+    "RUSTUP_TOOLCHAIN=${toolchain}"
+  )
+  if [[ "$use_local_ci_runner" == true ]]; then
+    "${timeout_prefix[@]}" env "${env_args[@]}" "$@"
+  else
+    "${timeout_prefix[@]}" "$rch_bin" exec --require-remote -- env "${env_args[@]}" "$@"
+  fi
 }
 
 reject_local_fallback() {
   local log_path="$1"
-  if grep -Eiq 'Remote toolchain failure, falling back to local|falling back to local|fallback to local|local fallback|\[RCH\] local \(|running locally' "$log_path"; then
+  if grep -Eiq 'Remote toolchain failure, falling back to local|falling back to local|fallback to local|local fallback|\[RCH\] local \(|running locally|RCH-E326' "$log_path"; then
     echo "rch reported local fallback; refusing local execution for heavy command" >&2
     return 1
   fi
@@ -59,7 +74,7 @@ run_step() {
   echo "==> $command_text"
 
   log_path="${run_dir}/rch-log-${step_index}.log"
-  if ! timeout "${rch_timeout_seconds}" run_rch "$@" > >(tee "$log_path") 2>&1; then
+  if ! run_rch "$@" > >(tee "$log_path") 2>&1; then
     run_status="$?"
     if [[ "$run_status" == "124" ]]; then
       failed_command="${command_text} (outer-timeout=${rch_timeout_seconds}s)"
@@ -69,29 +84,45 @@ run_step() {
     return 1
   fi
 
-  if ! reject_local_fallback "$log_path"; then
+  if [[ "$use_local_ci_runner" != true ]] && ! reject_local_fallback "$log_path"; then
     failed_command="${command_text} (rch-local-fallback-detected)"
     return 1
   fi
 }
 
+run_local_script_step() {
+  local command_text="$1"
+  local log_path step_index run_status
+  shift
+  step_index="${#commands_run[@]}"
+  commands_run+=("$command_text")
+  echo "==> $command_text"
+
+  log_path="${run_dir}/step-log-${step_index}.log"
+  if ! "$@" > >(tee "$log_path") 2>&1; then
+    run_status="$?"
+    failed_command="${command_text} (exit=${run_status})"
+    return 1
+  fi
+}
+
 run_check() {
-  run_step "cargo check -p frankenengine-engine --test release_checklist_gate" \
-    cargo check -p frankenengine-engine --test release_checklist_gate
+  run_step "cargo check -p frankenengine-engine --features governance-surfaces --test release_checklist_gate" \
+    cargo check -p frankenengine-engine --features governance-surfaces --test release_checklist_gate # rch-cargo-allow: executed via run_step -> run_rch
 }
 
 run_test() {
-  run_step "cargo test -p frankenengine-engine --test release_checklist_gate" \
-    cargo test -p frankenengine-engine --test release_checklist_gate
+  run_step "cargo test -p frankenengine-engine --features governance-surfaces --test release_checklist_gate" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test release_checklist_gate # rch-cargo-allow: executed via run_step -> run_rch
 }
 
 run_clippy() {
-  run_step "cargo clippy -p frankenengine-engine --test release_checklist_gate -- -D warnings" \
-    cargo clippy -p frankenengine-engine --test release_checklist_gate -- -D warnings
+  run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test release_checklist_gate -- -D warnings" \
+    cargo clippy -p frankenengine-engine --features governance-surfaces --test release_checklist_gate -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
 }
 
 run_zero_placeholder_gate() {
-  run_step "zero-placeholder gate security validation" \
+  run_local_script_step "zero-placeholder gate security validation" \
     ./scripts/run_rgc_zero_placeholder_gate.sh ci
 }
 

@@ -6,6 +6,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+RCH_BIN="${RCH_BIN:-rch}"
+default_toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${PROJECT_ROOT}/rust-toolchain.toml" 2>/dev/null || true)"
+export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
 target_dir="${CARGO_TARGET_DIR:-target}"
 if [[ "$target_dir" != /* ]]; then
     target_dir="$PROJECT_ROOT/$target_dir"
@@ -13,15 +16,26 @@ fi
 export RUSTC_WRAPPER="${RUSTC_WRAPPER:-}"
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
+export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
+export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
 export CARGO_TARGET_DIR="$target_dir"
 
-if ! command -v rch >/dev/null 2>&1; then
-    echo "rch is required for Test262 conformance Cargo execution" >&2
-    exit 2
+use_local_ci_runner=false
+if ! command -v "$RCH_BIN" >/dev/null 2>&1; then
+    if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+        use_local_ci_runner=true
+    else
+        echo "rch is required for Test262 conformance Cargo execution" >&2
+        exit 2
+    fi
 fi
 
 run_rch_cargo() {
-    rch exec -- env "RUSTC_WRAPPER=${RUSTC_WRAPPER}" "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}" "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" cargo "$@"
+    if [[ "$use_local_ci_runner" == true ]]; then
+        env "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" "RUSTC_WRAPPER=${RUSTC_WRAPPER}" "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}" "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG}" "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG}" "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" cargo "$@" # rch-cargo-allow: guarded by GITHUB_ACTIONS=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1
+    else
+        "$RCH_BIN" exec --require-remote -- env "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" "RUSTC_WRAPPER=${RUSTC_WRAPPER}" "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}" "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG}" "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG}" "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" cargo "$@"
+    fi
 }
 
 echo "🧪 Real Test262 Conformance Integration (BD-24POU)"
@@ -46,7 +60,7 @@ echo "🔄 Step 1: Test262 Case Vector Generation"
 echo "========================================="
 echo "Current status: Using checked-in vectors derived from official tc39/test262 sources"
 echo "To refresh from a pinned checkout, run:"
-echo "  rch exec -- env CARGO_TARGET_DIR=$CARGO_TARGET_DIR cargo run -p frankenengine-engine --bin franken_test262_generator -- --test262-repo ./test262 --output $CASE_VECTORS"
+echo "  rch exec --require-remote -- env RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN CARGO_TARGET_DIR=$CARGO_TARGET_DIR cargo run -p frankenengine-engine --features governance-surfaces --bin franken_test262_generator -- --test262-repo ./test262 --output $CASE_VECTORS"
 echo
 
 # Validate case vectors format
@@ -55,7 +69,7 @@ if [[ -f "$CASE_VECTORS" ]]; then
     echo "✅ Case vectors file exists: $CASE_VECTORS"
 
     # Count vectors
-    VECTOR_COUNT=$(wc -l < "$CASE_VECTORS")
+    VECTOR_COUNT=$(wc -l < "$CASE_VECTORS" | tr -d ' ')
     echo "  📊 Found $VECTOR_COUNT test case vectors"
 
     # Show sample vector
@@ -63,7 +77,7 @@ if [[ -f "$CASE_VECTORS" ]]; then
     head -1 "$CASE_VECTORS" | python3 -m json.tool | sed 's/^/    /'
 
     # Validate JSON format
-    if python3 -c "import json, sys; [json.loads(line) for line in open('$CASE_VECTORS')]" 2>/dev/null; then
+    if python3 -c 'import json, sys; [json.loads(line) for line in open(sys.argv[1], encoding="utf-8")]' "$CASE_VECTORS" 2>/dev/null; then
         echo "  ✅ All vectors are valid JSON"
     else
         echo "  ❌ Invalid JSON in case vectors"
@@ -104,13 +118,22 @@ echo "  Running franken_test262_runner with real case vectors..."
 cd "$PROJECT_ROOT"
 
 # Execute the Test262 runner with the checked-in Test262-derived vectors.
-if timeout 300 rch exec -- env "RUSTC_WRAPPER=${RUSTC_WRAPPER}" "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}" "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" cargo run -p frankenengine-engine --bin franken_test262_runner -- \
+timeout_prefix=()
+if command -v timeout >/dev/null 2>&1; then
+    timeout_prefix=(timeout 300)
+fi
+if [[ "$use_local_ci_runner" == true ]]; then
+    runner_cmd=("${timeout_prefix[@]}" env "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" "RUSTC_WRAPPER=${RUSTC_WRAPPER}" "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}" "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG}" "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG}" "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" cargo run -p frankenengine-engine --bin franken_test262_runner --) # rch-cargo-allow: guarded by GITHUB_ACTIONS=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1
+else
+    runner_cmd=("${timeout_prefix[@]}" "$RCH_BIN" exec --require-remote -- env "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" "RUSTC_WRAPPER=${RUSTC_WRAPPER}" "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}" "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG}" "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG}" "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" cargo run -p frankenengine-engine --bin franken_test262_runner --)
+fi
+if "${runner_cmd[@]}" \
     --pins "$PINS" \
     --profile "$PROFILE" \
     --waivers "$WAIVERS" \
     --case-vectors "$CASE_VECTORS" \
     --output-root "$ARTIFACTS_DIR" \
-    --run-date "$(date +%Y-%m-%d)" \
+    --run-date "$(date -u +%Y-%m-%d)" \
     --worker-count 4; then
 
     echo "  ✅ Test262 runner completed successfully"
@@ -127,7 +150,7 @@ echo "==========================="
 if [[ -d "$ARTIFACTS_DIR" ]]; then
     echo "📁 Generated artifacts:"
     find "$ARTIFACTS_DIR" -type f | while read -r file; do
-        echo "  - $(basename "$file") ($(wc -c < "$file") bytes)"
+        echo "  - $(basename "$file") ($(wc -c < "$file" | tr -d ' ') bytes)"
     done
 
     echo
@@ -135,13 +158,15 @@ if [[ -d "$ARTIFACTS_DIR" ]]; then
 
     # Look for observed results
     if [[ -f "$ARTIFACTS_DIR/observed_results.jsonl" ]]; then
-        OBSERVED_COUNT=$(wc -l < "$ARTIFACTS_DIR/observed_results.jsonl")
+        OBSERVED_COUNT=$(wc -l < "$ARTIFACTS_DIR/observed_results.jsonl" | tr -d ' ')
         echo "  📈 Observed results: $OBSERVED_COUNT test cases"
 
         # Count pass/fail
         if command -v jq >/dev/null; then
-            PASS_COUNT=$(jq -r '.outcome' "$ARTIFACTS_DIR/observed_results.jsonl" 2>/dev/null | grep -c "Pass" || echo 0)
-            FAIL_COUNT=$(jq -r '.outcome' "$ARTIFACTS_DIR/observed_results.jsonl" 2>/dev/null | grep -c "Fail" || echo 0)
+            PASS_COUNT="$(jq -r '.outcome' "$ARTIFACTS_DIR/observed_results.jsonl" 2>/dev/null | grep -c "Pass" || true)"
+            PASS_COUNT="${PASS_COUNT:-0}"
+            FAIL_COUNT="$(jq -r '.outcome' "$ARTIFACTS_DIR/observed_results.jsonl" 2>/dev/null | grep -c "Fail" || true)"
+            FAIL_COUNT="${FAIL_COUNT:-0}"
             echo "  ✅ Passed: $PASS_COUNT"
             echo "  ❌ Failed: $FAIL_COUNT"
 

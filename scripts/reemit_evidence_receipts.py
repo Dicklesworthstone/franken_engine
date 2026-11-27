@@ -85,7 +85,12 @@ from check_evidence_drift import environment_fingerprint  # noqa: E402
 # not executable: .../target_icydeer/debug/frankenctl") while the claim itself was
 # fine. Both are now overridable, and the default target is the ordinary cargo
 # target directory rather than one agent's scratch dir.
-AGENT = os.environ.get("REEMIT_AGENT") or os.environ.get("AGENT_NAME") or "icydeer"
+AGENT = (
+    os.environ.get("REEMIT_AGENT")
+    or os.environ.get("AGENT_NAME")
+    or os.environ.get("GITHUB_ACTOR")
+    or "icydeer"
+)
 WARM_TARGET = os.environ.get("REEMIT_TARGET_DIR") or str(REPO / "target")
 MATRIX = REPO / "docs" / "claim_to_proof_matrix_v1.json"
 EVIDENCE_DIR = REPO / "docs" / "evidence"
@@ -173,6 +178,10 @@ def substitute(command: str) -> str:
     cmd = cmd.replace("rch exec -- env ", "")
     cmd = cmd.replace("rch exec -- ", "")
     cmd = cmd.replace(f"/tmp/rch_target_{AGENT}", WARM_TARGET)
+    # FE-CLAIM-001 embeds `/data/projects/franken_engine/target_<agent>`; rewrite
+    # it to WARM_TARGET so GitHub-hosted runners and alternate checkouts never
+    # fail trying to create `/data/projects/franken_engine` (bd-pa12f).
+    cmd = cmd.replace(f"/data/projects/franken_engine/target_{AGENT}", WARM_TARGET)
     # Only redirect a binary path if the redirected binary actually exists.
     # Rewriting it unconditionally is how a present-and-working frankenctl gets
     # replaced by a path that was never built, turning a passing claim into a
@@ -258,11 +267,14 @@ def run_command(
     env = dict(os.environ)
     env.pop("CARGO_ENCODED_RUSTFLAGS", None)
     env["RCH_CARGO_WRAPPER_BYPASS"] = "1"
-    rustflags = env.get("RUSTFLAGS") or "-C linker=cc -Clinker-features=-lld"
-    if not linker_policy_is_effective(rustflags):
-        rustflags = f"{rustflags} -Clinker-features=-lld"
-    env["RUSTFLAGS"] = rustflags
+    if sys.platform == "linux":
+        rustflags = env.get("RUSTFLAGS") or "-C linker=cc -Clinker-features=-lld"
+        if not linker_policy_is_effective(rustflags):
+            rustflags = f"{rustflags} -Clinker-features=-lld"
+        env["RUSTFLAGS"] = rustflags
     env.setdefault("CARGO_INCREMENTAL", "0")
+    env.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
+    env.setdefault("CARGO_PROFILE_TEST_DEBUG", "0")
     # Pin the build tree for anything that does not pin its own.
     #
     # This used to test `"cargo" in command`, which silently exempted every

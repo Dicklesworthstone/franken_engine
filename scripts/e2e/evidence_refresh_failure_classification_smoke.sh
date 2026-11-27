@@ -46,7 +46,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, "scripts")
-from reemit_evidence_receipts import classify_failure, load_signatures
+from reemit_evidence_receipts import WARM_TARGET, classify_failure, load_signatures, substitute
 
 failures: list[str] = []
 
@@ -165,12 +165,40 @@ reemit_calls = [
     if "reemit(cid" in line and not line.strip().startswith("#")
 ]
 check("exactly one receipt-writing call site", len(reemit_calls) == 1, str(reemit_calls))
-guarded = "if code == 0:\n            reemit(cid, command, commit)" in src
+guarded = "if code == 0:\n            reemit(cid, command, claim_commit, dirty)" in src
 check("receipt write is guarded by `code == 0`", guarded)
 check(
     "infrastructure branch writes no receipt",
     'result["status"] = "infrastructure"' in src
     and "reemit(cid" not in src.split('elif kind == "infrastructure":')[1].split("else:")[0],
+)
+
+# ------------------------------------------------- hosted-runner substitution
+print("\nhosted-runner command substitution (bd-pa12f)")
+fe_claim_001_cmd = (
+    'CARGO_TARGET_DIR=/data/projects/franken_engine/target_<agent> '
+    'CARGO_INCREMENTAL=0 cargo check -p frankenengine-engine --tests'
+)
+sub_001 = substitute(fe_claim_001_cmd)
+check(
+    "FE-CLAIM-001 rewrites hardcoded /data/projects target_<agent> to WARM_TARGET",
+    f"CARGO_TARGET_DIR={WARM_TARGET} " in sub_001 and "/data/projects/franken_engine/target_" not in sub_001,
+    sub_001,
+)
+fe_claim_003_cmd = (
+    "rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_<agent> "
+    "cargo test -p frankenengine-engine --test deterministic_replay_integration"
+)
+sub_003 = substitute(fe_claim_003_cmd)
+check(
+    "FE-CLAIM-003 strips rch exec and rewrites /tmp/rch_target_<agent>",
+    "rch exec" not in sub_003 and f"CARGO_TARGET_DIR={WARM_TARGET} " in sub_003,
+    sub_003,
+)
+check(
+    "debuginfo defaults to 0 for hosted runner disk headroom",
+    'env.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")' in src
+    and 'env.setdefault("CARGO_PROFILE_TEST_DEBUG", "0")' in src,
 )
 
 # ------------------------------------------------------------------- exit codes

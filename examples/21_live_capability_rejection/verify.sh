@@ -147,6 +147,30 @@ cat > "${capability_evidence}" <<EOF
 }
 EOF
 
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$1" | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+  fi
+}
+
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  fi
+}
+
 # Generate denial decision receipt
 denial_receipt="${artifact_dir}/denial_decision_receipt.json"
 cat > "${denial_receipt}" <<EOF
@@ -158,7 +182,7 @@ cat > "${denial_receipt}" <<EOF
   "decision": "denied",
   "reason": "capability_not_granted_in_profile",
   "policy_profile": "compute_only",
-  "evidence_hash": "$(sha256sum "${ambient_stderr}" | cut -d' ' -f1)",
+  "evidence_hash": "$(sha256_file "${ambient_stderr}")",
   "generated_at_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 }
 EOF
@@ -261,7 +285,7 @@ echo "📄 Generated files:"
 find "${artifact_dir}" -type f -exec basename {} \; | sort
 
 # Compute overall artifact hash
-artifact_bundle_hash="$(find "${artifact_dir}" -type f -print0 | sort -z | xargs -0 cat | sha256sum | cut -d' ' -f1)"
+artifact_bundle_hash="$(find "${artifact_dir}" -type f -print0 | sort -z | xargs -0 cat | sha256_stdin)"
 echo ""
 echo "🔒 Artifact bundle hash: ${artifact_bundle_hash}"
 

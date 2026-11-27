@@ -4,6 +4,7 @@
 //! receipt signing/verification, event emission, statistics, deterministic
 //! replay, and serde round-trips for every public type.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

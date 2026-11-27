@@ -13,6 +13,8 @@
 //! rejection report naming the refused access, its required effect and span.
 //! No-claim: that rejection report is not a signed evidence entry.
 
+#![forbid(unsafe_code)]
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;

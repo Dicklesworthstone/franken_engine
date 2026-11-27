@@ -22,6 +22,7 @@
 // Ir3Instruction::Add fields renamed (dest/left/right -> dst/lhs/rhs),
 // Ir3Instruction::Hostcall variant gone, VerificationContext gained new
 // required fields. Rewriting all 500+ lines is beyond scope.
+#![forbid(unsafe_code)]
 #![cfg(any())]
 
 use std::collections::BTreeSet;

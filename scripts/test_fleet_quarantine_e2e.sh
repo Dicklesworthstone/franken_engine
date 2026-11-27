@@ -31,8 +31,13 @@ mkdir -p "$TEST_OUTPUT_DIR"
 : > "$CONVERGENCE_SOURCE"
 : > "$TEE_SOURCE"
 
-if ! command -v "$RCH_BIN" >/dev/null 2>&1; then
-    echo "Required rch binary not found: $RCH_BIN" >&2
+use_rch=0
+if command -v "$RCH_BIN" >/dev/null 2>&1; then
+    use_rch=1
+elif [[ "${CI:-}" == "true" || "${GITHUB_ACTIONS:-}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=0
+else
+    echo "Required rch binary not found: $RCH_BIN (set CI=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 for local execution)" >&2
     exit 127
 fi
 
@@ -45,7 +50,7 @@ echo "RCH manages remote target and cache paths"
 
 # Initialize test log
 cat > "$LOG" << EOF
-{"suite":"fleet_quarantine_e2e","started":"$(date -Iseconds)","instances":10,"timestamp":"$TIMESTAMP"}
+{"suite":"fleet_quarantine_e2e","started":"$(date -u +%Y-%m-%dT%H:%M:%SZ)","instances":10,"timestamp":"$TIMESTAMP"}
 EOF
 
 echo "Starting fleet quarantine integration tests..."
@@ -60,11 +65,23 @@ extract_test_markers() {
 }
 
 run_rch_cargo_test() {
-    RCH_REQUIRE_REMOTE=1 RCH_NO_SELF_HEALING=1 "$RCH_BIN" exec -- env \
-        "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" \
-        "CARGO_INCREMENTAL=$CARGO_INCREMENTAL" \
-        "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
-        cargo test -p frankenengine-control-plane-integration-tests --no-default-features "$@"
+    if [[ "$use_rch" -eq 1 ]]; then
+        RCH_REQUIRE_REMOTE=1 RCH_NO_SELF_HEALING=1 "$RCH_BIN" exec --require-remote -- env \
+            "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" \
+            "CARGO_INCREMENTAL=$CARGO_INCREMENTAL" \
+            "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
+            "CARGO_PROFILE_DEV_DEBUG=0" \
+            "CARGO_PROFILE_TEST_DEBUG=0" \
+            cargo test -p frankenengine-control-plane-integration-tests --no-default-features "$@"
+    else
+        env \
+            "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" \
+            "CARGO_INCREMENTAL=$CARGO_INCREMENTAL" \
+            "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
+            "CARGO_PROFILE_DEV_DEBUG=0" \
+            "CARGO_PROFILE_TEST_DEBUG=0" \
+            cargo test -p frankenengine-control-plane-integration-tests --no-default-features "$@" # rch-cargo-allow: local CI / explicit opt-in fallback
+    fi
 }
 
 require_remote_result() {
@@ -195,7 +212,7 @@ if [ $test9_exit -ne 0 ]; then failed_tests=$((failed_tests + 1)); fi
 if [ $test10_exit -ne 0 ]; then failed_tests=$((failed_tests + 1)); fi
 
 passed_tests=$((total_tests - failed_tests))
-success_rate=$(echo "scale=2; $passed_tests * 100 / $total_tests" | bc -l)
+success_rate="$(awk -v p="$passed_tests" -v t="$total_tests" 'BEGIN { printf "%.2f", (p * 100.0) / t }')"
 
 echo ""
 echo "=== Fleet Quarantine E2E Test Results ==="
@@ -208,7 +225,7 @@ echo "Success rate: ${success_rate}%"
 cat > "$ARTIFACTS/fleet_quarantine_summary.json" << EOF
 {
   "test_suite": "fleet_quarantine_e2e",
-  "timestamp": "$(date -Iseconds)",
+  "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "execution_summary": {
     "total_tests": $total_tests,
     "passed_tests": $passed_tests,
@@ -253,7 +270,7 @@ if [ ! -s "$CONVERGENCE_SOURCE" ]; then
 fi
 
 jq -s \
-    --arg ts "$(date -Iseconds)" \
+    --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --arg source_file "$CONVERGENCE_SOURCE" \
     --arg log_file "$LOG" '
 def percentile($values; $p):
@@ -304,7 +321,7 @@ jq -e '
 # explicitly non-authoritative and fails closed for evidence gates.
 if [ -s "$TEE_SOURCE" ]; then
     jq -s \
-        --arg ts "$(date -Iseconds)" \
+        --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
         --arg source_file "$TEE_SOURCE" '
 .[0] + {
   authoritative: false,
@@ -322,7 +339,7 @@ else
   "fail_closed_for_evidence_gates": true,
   "evidence_gate_status": "fail_closed_no_test_output",
   "source_available": false,
-  "verification_timestamp": "$(date -Iseconds)",
+  "verification_timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "source_artifact": "$TEE_SOURCE"
 }
 EOF
@@ -336,7 +353,7 @@ jq -e '
 
 # Final log entry
 cat >> "$LOG" << EOF
-{"suite":"fleet_quarantine_e2e","completed":"$(date -Iseconds)","total":$total_tests,"passed":$passed_tests,"failed":$failed_tests,"success_rate":$success_rate}
+{"suite":"fleet_quarantine_e2e","completed":"$(date -u +%Y-%m-%dT%H:%M:%SZ)","total":$total_tests,"passed":$passed_tests,"failed":$failed_tests,"success_rate":$success_rate}
 EOF
 
 echo ""

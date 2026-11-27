@@ -9,9 +9,13 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "${script_dir}/.." && pwd)"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
 RCH_BIN="${RCH_BIN:-rch}"
-RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly}"
+pinned_toolchain=""
+if [[ -f "${repo_root}/rust-toolchain.toml" ]]; then
+    pinned_toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${repo_root}/rust-toolchain.toml" || true)"
+fi
+RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-${pinned_toolchain:-nightly-2026-09-21}}"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
-CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_async_generators_${timestamp}_$$}"
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${TMPDIR:-/tmp}/rch_target_franken_engine_async_generators_${timestamp}_$$}"
 LOG="artifacts/test_async_generators_${timestamp}.jsonl"
 ARTIFACTS="artifacts/async_generators_evidence/${timestamp}"
 cargo_stdout="${ARTIFACTS}/cargo_build_stdout.log"
@@ -26,31 +30,56 @@ echo "=== Async Generators & for-await-of Integration Test ==="
 echo "Artifacts directory: $ARTIFACTS"
 echo "Log file: $LOG"
 
-printf '{"suite":"async_generators_integration","started":"%s"}\n' "$(date -Iseconds)" >> "$LOG"
+printf '{"suite":"async_generators_integration","started":"%s"}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$LOG"
 
-if ! command -v "${RCH_BIN}" >/dev/null 2>&1; then
-    echo "Required rch binary not found: ${RCH_BIN}" >&2
+use_rch=0
+if command -v "${RCH_BIN}" >/dev/null 2>&1; then
+    use_rch=1
+elif [[ "${CI:-}" == "true" || "${GITHUB_ACTIONS:-}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=0
+else
+    echo "Required rch binary not found: ${RCH_BIN} (set CI=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 for local execution)" >&2
     exit 2
 fi
 
 run_rch_cargo_build() {
-    printf 'rch exec -- env RUSTUP_TOOLCHAIN=%q CARGO_BUILD_JOBS=%q CARGO_TARGET_DIR=%q cargo build -p frankenengine-engine --bin frankenctl\n' \
-        "${RUSTUP_TOOLCHAIN}" "${CARGO_BUILD_JOBS}" "${CARGO_TARGET_DIR}" > "$commands_path"
+    if [[ "$use_rch" -eq 1 ]]; then
+        printf '%q exec --require-remote -- env RUSTUP_TOOLCHAIN=%q CARGO_BUILD_JOBS=%q CARGO_TARGET_DIR=%q CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo build -p frankenengine-engine --bin frankenctl\n' \
+            "${RCH_BIN}" "${RUSTUP_TOOLCHAIN}" "${CARGO_BUILD_JOBS}" "${CARGO_TARGET_DIR}" > "$commands_path"
 
-    set +e
-    "${RCH_BIN}" exec -- env \
-        "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" \
-        "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" \
-        "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" \
-        cargo build -p frankenengine-engine --bin frankenctl > "$cargo_stdout" 2> "$cargo_stderr"
-    local status=$?
-    set -e
+        set +e
+        "${RCH_BIN}" exec --require-remote -- env \
+            "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" \
+            "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" \
+            "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" \
+            "CARGO_INCREMENTAL=0" \
+            "CARGO_PROFILE_DEV_DEBUG=0" \
+            "CARGO_PROFILE_TEST_DEBUG=0" \
+            cargo build -p frankenengine-engine --bin frankenctl > "$cargo_stdout" 2> "$cargo_stderr"
+        local status=$?
+        set -e
 
-    if grep -Eiq 'falling back to local|local fallback|running locally|\[RCH\] local \(|Dependency preflight blocked remote execution|RCH-E326' "$cargo_stdout" "$cargo_stderr"; then
-        cat "$cargo_stdout" >&2
-        cat "$cargo_stderr" >&2
-        echo "rch reported local fallback; refusing local execution" >&2
-        return 125
+        if grep -Eiq 'falling back to local|local fallback|running locally|\[RCH\] local \(|Dependency preflight blocked remote execution|RCH-E326' "$cargo_stdout" "$cargo_stderr"; then
+            cat "$cargo_stdout" >&2
+            cat "$cargo_stderr" >&2
+            echo "rch reported local fallback; refusing local execution" >&2
+            return 125
+        fi
+    else
+        printf 'env RUSTUP_TOOLCHAIN=%q CARGO_BUILD_JOBS=%q CARGO_TARGET_DIR=%q CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo build -p frankenengine-engine --bin frankenctl\n' \
+            "${RUSTUP_TOOLCHAIN}" "${CARGO_BUILD_JOBS}" "${CARGO_TARGET_DIR}" > "$commands_path"
+
+        set +e
+        env \
+            "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" \
+            "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" \
+            "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" \
+            "CARGO_INCREMENTAL=0" \
+            "CARGO_PROFILE_DEV_DEBUG=0" \
+            "CARGO_PROFILE_TEST_DEBUG=0" \
+            cargo build -p frankenengine-engine --bin frankenctl > "$cargo_stdout" 2> "$cargo_stderr" # rch-cargo-allow: local CI / explicit opt-in fallback
+        local status=$?
+        set -e
     fi
 
     if [[ "$status" -ne 0 ]]; then
@@ -85,7 +114,7 @@ run_test() {
 
     jq -nc \
         --arg test "$name" \
-        --arg time "$(date -Iseconds)" \
+        --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
         --arg js_path "$js_path" \
         --arg out_path "$out_path" \
         --arg stdout_path "$stdout_path" \
@@ -209,7 +238,7 @@ echo "Failed: $failed_tests"
 cat > "$ARTIFACTS/test_summary.json" << EOF
 {
   "test_suite": "async_generators_integration",
-  "timestamp": "$(date -Iseconds)",
+  "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "total_test_cases": $total_tests,
   "passed_test_cases": $passed_tests,
   "failed_test_cases": $failed_tests,
@@ -232,7 +261,7 @@ cat > "$ARTIFACTS/test_summary.json" << EOF
 EOF
 
 printf '{"suite":"async_generators_integration","completed":"%s","total":%s,"passed":%s,"failed":%s}\n' \
-    "$(date -Iseconds)" "$total_tests" "$passed_tests" "$failed_tests" >> "$LOG"
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$total_tests" "$passed_tests" "$failed_tests" >> "$LOG"
 
 if [[ "$failed_tests" -eq 0 ]]; then
     echo "✅ All async generators integration tests passed!"

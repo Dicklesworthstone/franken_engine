@@ -4,8 +4,9 @@ set -euo pipefail
 # End-to-end test for async/await implementation - RC-2.4
 # Tests basic async function execution, await expressions, and Promise integration
 
-LOG="artifacts/test_async_await_$(date +%s).jsonl"
-ARTIFACTS="artifacts/async_await_evidence/$(date +%Y%m%d_%H%M%S)"
+LOG="artifacts/test_async_await_$(date -u +%s).jsonl"
+ARTIFACTS="artifacts/async_await_evidence/$(date -u +%Y%m%d_%H%M%S)"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/fe_async_await.XXXXXX")"
 mkdir -p "$(dirname "$LOG")"
 mkdir -p "$ARTIFACTS"
 
@@ -13,28 +14,34 @@ echo "=== Async/Await Integration Test ==="
 echo "Artifacts directory: $ARTIFACTS"
 echo "Log file: $LOG"
 
-echo '{"suite":"async_await_integration","started":"'$(date -Iseconds)'"}' >> "$LOG"
+printf '{"suite":"async_await_integration","started":"%s"}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$LOG"
 
 run_test() {
   local name=$1 js_content=$2
+  local js_path="${TMP_DIR}/fe_async_${name}.js"
+  local out_path="${TMP_DIR}/fe_async_${name}.json"
+  local test_exit=0
   echo "Running test: $name"
-  echo "$js_content" > "/tmp/fe_async_${name}.js"
+  printf '%s\n' "$js_content" > "$js_path"
 
   # Try to run with frankenctl (will fail until fully implemented)
   if command -v frankenctl >/dev/null 2>&1; then
-    frankenctl run --input "/tmp/fe_async_${name}.js" --out "/tmp/fe_async_${name}.json" 2>&1
+    set +e
+    frankenctl run --input "$js_path" --out "$out_path" 2>&1
     test_exit=$?
+    set -e
   else
     echo "frankenctl not available, marking as pending implementation"
     test_exit=127 # Command not found
   fi
 
-  echo "{\"test\":\"$name\",\"exit\":$test_exit,\"time\":\"$(date -Iseconds)\"}" >> "$LOG"
-  return $test_exit
+  printf '{"test":"%s","exit":%d,"time":"%s"}\n' "$name" "$test_exit" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$LOG"
+  return "$test_exit"
 }
 
 # Test 1: Basic async function that returns a value
 echo "Test 1: Basic async function return"
+test1_exit=0
 run_test "basic_async_return" "
 async function getValue() {
   return 42;
@@ -42,11 +49,11 @@ async function getValue() {
 getValue().then(result => {
   console.log('Result:', result); // Should be 42
 });
-"
-test1_exit=$?
+" || test1_exit=$?
 
 # Test 2: Async function with await
 echo "Test 2: Async function with await"
+test2_exit=0
 run_test "async_with_await" "
 async function addAsync(a, b) {
   const result = await Promise.resolve(a + b);
@@ -55,11 +62,11 @@ async function addAsync(a, b) {
 addAsync(40, 2).then(result => {
   console.log('Sum:', result); // Should be 42
 });
-"
-test2_exit=$?
+" || test2_exit=$?
 
 # Test 3: Sequential awaits
 echo "Test 3: Sequential awaits"
+test3_exit=0
 run_test "sequential_awaits" "
 async function sequence() {
   const a = await Promise.resolve(10);
@@ -70,11 +77,11 @@ async function sequence() {
 sequence().then(result => {
   console.log('Sequence result:', result); // Should be 60
 });
-"
-test3_exit=$?
+" || test3_exit=$?
 
 # Test 4: Async function calling async function
 echo "Test 4: Async calling async"
+test4_exit=0
 run_test "async_calls_async" "
 async function helper(x) {
   return await Promise.resolve(x * 2);
@@ -86,11 +93,11 @@ async function main() {
 main().then(result => {
   console.log('Nested async result:', result); // Should be 42
 });
-"
-test4_exit=$?
+" || test4_exit=$?
 
 # Test 5: Error propagation in async functions
 echo "Test 5: Async error propagation"
+test5_exit=0
 run_test "async_error_propagation" "
 async function throwError() {
   throw new Error('async error');
@@ -106,11 +113,11 @@ async function catchError() {
 catchError().then(result => {
   console.log('Error handling result:', result); // Should be 'caught: async error'
 });
-"
-test5_exit=$?
+" || test5_exit=$?
 
 # Test 6: Await non-promise value
 echo "Test 6: Await non-promise"
+test6_exit=0
 run_test "await_non_promise" "
 async function awaitValue() {
   const result = await 42; // await non-promise should resolve immediately
@@ -119,8 +126,7 @@ async function awaitValue() {
 awaitValue().then(result => {
   console.log('Non-promise await result:', result); // Should be 42
 });
-"
-test6_exit=$?
+" || test6_exit=$?
 
 # Calculate results
 total_tests=6
@@ -145,7 +151,7 @@ echo "Failed: $failed_tests"
 cat > "$ARTIFACTS/test_summary.json" << EOF
 {
   "test_suite": "async_await_integration",
-  "timestamp": "$(date -Iseconds)",
+  "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "total_test_cases": $total_tests,
   "passed_test_cases": $passed_tests,
   "failed_test_cases": $failed_tests,
@@ -162,7 +168,8 @@ cat > "$ARTIFACTS/test_summary.json" << EOF
 }
 EOF
 
-echo '{"suite":"async_await_integration","completed":"'$(date -Iseconds)'","total":'$total_tests',"passed":'$passed_tests',"failed":'$failed_tests'}' >> "$LOG"
+printf '{"suite":"async_await_integration","completed":"%s","total":%d,"passed":%d,"failed":%d}\n' \
+  "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$total_tests" "$passed_tests" "$failed_tests" >> "$LOG"
 
 if [ $failed_tests -eq 0 ]; then
     echo "✅ All async/await integration tests passed!"

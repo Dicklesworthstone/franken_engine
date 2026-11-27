@@ -1,12 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
-LOG="artifacts/test_promise_combinators_$(date +%s).jsonl"
+mkdir -p artifacts
+LOG="artifacts/test_promise_combinators_$(date -u +%s).jsonl"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/fe_promise_combinators.XXXXXX")"
 
 run_test() {
   local name=$1 js=$2
-  echo "$js" > "/tmp/fe_pc_${name}.js"
-  frankenctl run --input "/tmp/fe_pc_${name}.js" --out "/tmp/fe_pc_${name}.json" 2>&1
-  echo "{\"test\":\"$name\",\"exit\":$?,\"time\":\"$(date -Iseconds)\"}" >> "$LOG"
+  local js_path="${TMP_DIR}/fe_pc_${name}.js"
+  local out_path="${TMP_DIR}/fe_pc_${name}.json"
+  local test_exit=0
+  printf '%s\n' "$js" > "$js_path"
+  set +e
+  frankenctl run --input "$js_path" --out "$out_path" 2>&1
+  test_exit=$?
+  set -e
+  printf '{"test":"%s","exit":%d,"time":"%s"}\n' "$name" "$test_exit" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$LOG"
+  return "$test_exit"
 }
 
 echo "Running Promise combinator E2E tests..."
@@ -19,6 +28,4 @@ run_test "any_first_fulfill" "Promise.any([Promise.reject('a'), Promise.resolve(
 run_test "any_all_reject" "Promise.any([Promise.reject('a'), Promise.reject('b')]).catch(e => e);"
 
 echo "Results logged to: $LOG"
-rm -f /tmp/fe_pc_*.js /tmp/fe_pc_*.json
-
 echo "Promise combinator E2E tests completed successfully"

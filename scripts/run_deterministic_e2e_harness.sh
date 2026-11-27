@@ -4,11 +4,14 @@ set -euo pipefail
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
+# shellcheck source=scripts/e2e/parser_deterministic_env.sh
 source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+default_toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || true)"
+toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
+rch_bin="${RCH_BIN:-rch}"
 target_dir="${CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine}"
 artifact_root="${DETERMINISTIC_E2E_HARNESS_ARTIFACT_ROOT:-artifacts/deterministic_e2e_harness}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
@@ -25,6 +28,16 @@ decision_id="decision-deterministic-e2e-harness-${timestamp}"
 policy_id="policy-deterministic-e2e-harness-v1"
 component="deterministic_e2e_harness_lane"
 
+use_local_ci_runner=false
+if ! command -v "$rch_bin" >/dev/null 2>&1; then
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_local_ci_runner=true
+  else
+    echo "error: rch is required for deterministic e2e harness runs" >&2
+    exit 2
+  fi
+fi
+
 mkdir -p "${run_dir}" "${step_logs_dir}"
 
 declare -a commands_run=()
@@ -34,12 +47,16 @@ manifest_written=false
 step_log_index=0
 
 run_rch() {
-  if ! command -v rch >/dev/null 2>&1; then
-    echo "error: rch is required for deterministic e2e harness runs" >&2
-    return 127
+  local -a timeout_prefix=()
+  if command -v timeout >/dev/null 2>&1; then
+    timeout_prefix=(timeout "${rch_timeout_seconds}")
   fi
-  timeout "${rch_timeout_seconds}" \
-    rch exec -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "$@"
+  if [[ "$use_local_ci_runner" == true ]]; then
+    "${timeout_prefix[@]}" env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" "$@"
+  else
+    "${timeout_prefix[@]}" \
+      "$rch_bin" exec --require-remote -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" "$@"
+  fi
 }
 
 rch_remote_exit_code() {
@@ -111,15 +128,17 @@ run_step() {
     fi
   fi
 
-  if ! rch_reject_local_fallback "$log_path"; then
-    failed_command="${command_text} (rch-local-fallback-detected)"
-    return 1
-  fi
+  if [[ "$use_local_ci_runner" != true ]]; then
+    if ! rch_reject_local_fallback "$log_path"; then
+      failed_command="${command_text} (rch-local-fallback-detected)"
+      return 1
+    fi
 
-  remote_exit_code="$(rch_remote_exit_code "$log_path" || true)"
-  if [[ -n "$remote_exit_code" && "$remote_exit_code" != "0" ]]; then
-    failed_command="${command_text} (rch-exit=${status}; remote-exit=${remote_exit_code})"
-    return 1
+    remote_exit_code="$(rch_remote_exit_code "$log_path" || true)"
+    if [[ -n "$remote_exit_code" && "$remote_exit_code" != "0" ]]; then
+      failed_command="${command_text} (rch-exit=${status}; remote-exit=${remote_exit_code})"
+      return 1
+    fi
   fi
 }
 
@@ -127,24 +146,24 @@ run_mode() {
   local selected_mode="${1:-${mode}}"
   case "${selected_mode}" in
     check)
-      run_step "cargo check -p frankenengine-engine --test e2e_harness --test e2e_harness_integration" \
-        cargo check -p frankenengine-engine --test e2e_harness --test e2e_harness_integration
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test e2e_harness --test e2e_harness_integration" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test e2e_harness --test e2e_harness_integration # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     test)
       run_step "cargo test -p frankenengine-engine --test e2e_harness -- --exact scenario_matrix_emits_evidence_packs_for_baseline_differential_chaos_and_cross_arch" \
-        cargo test -p frankenengine-engine --test e2e_harness -- --exact scenario_matrix_emits_evidence_packs_for_baseline_differential_chaos_and_cross_arch
+        cargo test -p frankenengine-engine --test e2e_harness -- --exact scenario_matrix_emits_evidence_packs_for_baseline_differential_chaos_and_cross_arch # rch-cargo-allow: executed via run_step -> run_rch
       run_step "cargo test -p frankenengine-engine --test e2e_harness -- --exact advanced_scenario_matrix_selector_filters_classes_and_faults" \
-        cargo test -p frankenengine-engine --test e2e_harness -- --exact advanced_scenario_matrix_selector_filters_classes_and_faults
-      run_step "cargo test -p frankenengine-engine --test e2e_harness_integration -- --exact public_advanced_scenario_registry_runs_and_emits_artifact_packs" \
-        cargo test -p frankenengine-engine --test e2e_harness_integration -- --exact public_advanced_scenario_registry_runs_and_emits_artifact_packs
-      run_step "cargo test -p frankenengine-engine --test e2e_harness_integration -- --exact public_advanced_scenario_selector_can_filter_fault_injection" \
-        cargo test -p frankenengine-engine --test e2e_harness_integration -- --exact public_advanced_scenario_selector_can_filter_fault_injection
+        cargo test -p frankenengine-engine --test e2e_harness -- --exact advanced_scenario_matrix_selector_filters_classes_and_faults # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test e2e_harness_integration -- --exact public_advanced_scenario_registry_runs_and_emits_artifact_packs" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test e2e_harness_integration -- --exact public_advanced_scenario_registry_runs_and_emits_artifact_packs # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test e2e_harness_integration -- --exact public_advanced_scenario_selector_can_filter_fault_injection" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test e2e_harness_integration -- --exact public_advanced_scenario_selector_can_filter_fault_injection # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     clippy)
       run_step "cargo clippy -p frankenengine-engine --test e2e_harness -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test e2e_harness -- -D warnings
+        cargo clippy -p frankenengine-engine --test e2e_harness -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
       run_step "cargo clippy -p frankenengine-engine --test e2e_harness_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test e2e_harness_integration -- -D warnings
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test e2e_harness_integration -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     ci)
       run_mode check

@@ -5,7 +5,9 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+default_toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || true)"
+toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
+rch_bin="${RCH_BIN:-rch}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
 target_dir="${CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_governance_scorecard_${timestamp}}"
 artifact_root="${GOVERNANCE_SCORECARD_ARTIFACT_ROOT:-artifacts/governance_scorecard}"
@@ -16,10 +18,28 @@ logs_dir="$run_dir/logs"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
 bead_id="${GOVERNANCE_SCORECARD_BEAD_ID:-bd-12n5}"
 
+use_local_ci_runner=false
+if ! command -v "$rch_bin" >/dev/null 2>&1; then
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_local_ci_runner=true
+  else
+    echo "rch is required for governance scorecard suite Cargo commands" >&2
+    exit 2
+  fi
+fi
+
 mkdir -p "$run_dir" "$logs_dir"
 
 run_rch() {
-  timeout "${rch_timeout_seconds}" rch exec -- env "RUSTUP_TOOLCHAIN=$toolchain" "CARGO_TARGET_DIR=$target_dir" "$@"
+  local -a timeout_prefix=()
+  if command -v timeout >/dev/null 2>&1; then
+    timeout_prefix=(timeout "${rch_timeout_seconds}")
+  fi
+  if [[ "$use_local_ci_runner" == true ]]; then
+    "${timeout_prefix[@]}" env "RUSTUP_TOOLCHAIN=$toolchain" "CARGO_TARGET_DIR=$target_dir" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" "$@"
+  else
+    "${timeout_prefix[@]}" "$rch_bin" exec --require-remote -- env "RUSTUP_TOOLCHAIN=$toolchain" "CARGO_TARGET_DIR=$target_dir" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" "$@"
+  fi
 }
 
 declare -a commands_run=()
@@ -33,7 +53,8 @@ run_step() {
   local command_text="$1"
   shift
   local step_index="${#commands_run[@]}"
-  local log_path="${logs_dir}/step_$(printf '%02d' "$step_index").log"
+  local log_path
+  log_path="${logs_dir}/step_$(printf '%02d' "$step_index").log"
   commands_run+=("$command_text")
   command_logs+=("$log_path")
   echo "==> $command_text"
@@ -65,24 +86,24 @@ json_or_null() {
 run_mode() {
   case "$mode" in
     check)
-      run_step "cargo check -p frankenengine-engine --test governance_scorecard" \
-        cargo check -p frankenengine-engine --test governance_scorecard
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test governance_scorecard" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test governance_scorecard # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     test)
-      run_step "cargo test -p frankenengine-engine --test governance_scorecard" \
-        cargo test -p frankenengine-engine --test governance_scorecard
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test governance_scorecard" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test governance_scorecard # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     clippy)
-      run_step "cargo clippy -p frankenengine-engine --test governance_scorecard -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test governance_scorecard -- -D warnings
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test governance_scorecard -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test governance_scorecard -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     ci)
-      run_step "cargo check -p frankenengine-engine --test governance_scorecard" \
-        cargo check -p frankenengine-engine --test governance_scorecard
-      run_step "cargo test -p frankenengine-engine --test governance_scorecard" \
-        cargo test -p frankenengine-engine --test governance_scorecard
-      run_step "cargo clippy -p frankenengine-engine --test governance_scorecard -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test governance_scorecard -- -D warnings
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test governance_scorecard" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test governance_scorecard # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test governance_scorecard" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test governance_scorecard # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test governance_scorecard -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test governance_scorecard -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     *)
       echo "usage: $0 [check|test|clippy|ci]" >&2

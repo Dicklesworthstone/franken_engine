@@ -6,6 +6,8 @@
 //! elevated risk → revocation under hostile risk → content-hashed receipts
 //! for every decision → deterministic internal report with recommendations.
 
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::bayesian_posterior::Posterior;
 use frankenengine_engine::capability::RuntimeCapability;
 use frankenengine_engine::capability_lease::{

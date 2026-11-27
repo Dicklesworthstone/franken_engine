@@ -3,6 +3,8 @@
 //! These tests verify that the guardplane hooks correctly assess risk and
 //! enforce containment policies during interpreter execution.
 
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::ast::SourceSpan;
 use frankenengine_engine::evidence_ledger::LabEvidenceAuthority;
 use frankenengine_engine::guardplane_integration::{

@@ -5,6 +5,7 @@
 //! audit_source finding generation, audit_all pass/fail semantics, serde
 //! roundtrips for all public types, and pattern matching accuracy.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

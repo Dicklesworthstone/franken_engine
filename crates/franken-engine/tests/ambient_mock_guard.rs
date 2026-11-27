@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![allow(clippy::needless_borrows_for_generic_args)]
 
 use std::fs;

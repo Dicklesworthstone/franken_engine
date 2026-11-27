@@ -24,7 +24,7 @@ Each rule pays for itself by closing a class of failure that binding-led runtime
 |---|---|---|
 | **Native-only core execution** (`Charter §2`) | Binding-led runtimes ship with megabytes of upstream unsafe C++/Zig that is *outside* the IFC/capability algebra. Retrofitting type-safe authority membranes around them is structurally lossy. | The lowering pipeline owns parser-to-scheduler semantics in Rust with `#![forbid(unsafe_code)]`. IFC labels are computed at IR2; capability checks gate every hostcall edge. |
 | **Deterministic replay** (`Charter §3`) | Streaming policy decisions made under wall-clock pressure are not reproducible from a postmortem. Forensic causation breaks. | Replay captures the IR3 program, policy snapshot, model snapshot, evidence stream, and randomness transcript. The `bd-2488a` coverage gate fails closed unless every high-severity decision in the declared inventory replays byte-for-byte. |
-| **Signed evidence for containment** (`Charter §3` + `§6`) | Containment actions taken without auditable evidence become indistinguishable from misconfiguration; rolling them back leaves no record that they happened. | Every evidence entry is Ed25519-signed with the originating runtime's key; chained `prev_hash` fields make any retroactive edit detectable; the artifact bundle ships with a `run_manifest.json` carrying schema id, host facts, content hashes, and operator-verification commands. |
+| **Signed evidence for containment** (`Charter §3` + `§6`) | Containment actions taken without auditable evidence become indistinguishable from misconfiguration; rolling them back leaves no record that they happened. | Runtime evidence entries are Ed25519-signed with the invocation's runtime authority key and batch-sealed via chained `EvidenceChainReceipt` envelopes (individual `EvidenceEntry` records carry no `prev_hash`); artifact bundles ship with a `run_manifest.json` carrying schema id, host facts, content hashes, and operator-verification commands. |
 | **Claim-language constraints** (`Charter §7`) | Documentation drifts ahead of evidence faster than evidence is rebuilt. README claims become marketing. | The `docs/CLAIM_TO_PROOF_MATRIX_V1.md` gate refuses prose whose actual wording state is stronger than `allowed_state` and emits exact `downgrade_text` for any violation. Forbidden absolute-superiority terms (`guarantees`, `unbreakable`, `always`, `proves`, `category-defining`, `>=Nx faster`) require backing artifacts. |
 
 The rules compose. A containment action is replay-anchored *and* signed, so a counterfactual replay under a different policy snapshot can reconstruct what *would* have happened, and the result is itself signed evidence rather than a footnote.
@@ -551,7 +551,7 @@ The gap between "in scope" and "out of scope" is intentionally explicit. The goa
 
 ## Walk-Through of a Hostcall
 
-A hostcall is the only way control or data leaves a JavaScript context. Tracing one (say, an extension trying to call `host.fs.readFile('/etc/passwd')`) shows every membrane the runtime erects.
+A hostcall is the only way control or data leaves a JavaScript context. The architectural sketch below traces every target membrane for a call such as `host.fs.readFile('/etc/passwd')`; on the current `frankenctl run` path, capability set-membership, HostIo confidentiality, and guardplane host-effect hooks are wired live, while `CapabilityProfile::subsumes`, `aara_resource_consumer` budget decrement, and runtime `ifc.check_flow` remain separate library/governance surfaces (`bd-9vouw.8`).
 
 ```mermaid
 sequenceDiagram
@@ -590,9 +590,9 @@ sequenceDiagram
 
 A few things to notice:
 
-- **No bypass path.** Steps 2–5 each have explicit fail-closed defaults. A missing capability profile, missing flow policy, or missing budget all reject the call.
-- **Evidence is non-negotiable.** Step 9 is part of the call, not a logger that can be turned off.
-- **Replay-safe.** Every input to the decision (capability profile id, flow policy id, AARA certificate id, security epoch) is content-hashed and recorded; a replay reads the same inputs and must reach the same decision.
+- **Fail-closed membranes (live vs. target).** On live hostcalls, unknown tags, missing `granted_capabilities` set membership, and static/HostIo IFC violations fail closed; `aara_resource_consumer` certificate decrement and runtime `ifc.check_flow` enforcement are not yet wired into the interpreter hostcall dispatch (`bd-9vouw.8`).
+- **Evidence emission.** Live host-effect decisions emit signed `EvidenceEntry` records sealed into an `EvidenceChainReceipt` batch and feed the guardplane hook (`guardplane_hook_scope=host_effects`).
+- **Replay-safe.** Decision inputs on the replayable path (policy snapshot, capability grants, security epoch, and witness hashes) are content-hashed and recorded so strict replay checks the same decision surface.
 - **Composes with the guardplane.** Step 10 is what makes a *pattern* of hostcalls (not just one) actionable for containment.
 
 Tagged hostcalls and their `RuntimeCapability` mappings are the namespace boundary between the extension's view of "what it can call" and the runtime's view of "what authority that call requires". A new hostcall is *not* a code change in the extension API; it requires a new typed capability variant and a new typed entry in the dispatch.

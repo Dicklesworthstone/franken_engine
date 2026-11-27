@@ -15,7 +15,7 @@ echo "=== Profiling Infrastructure Test ==="
 echo "Artifacts directory: $ARTIFACTS"
 echo "Log file: $LOG"
 
-printf '{"suite":"profiling_infrastructure","started":"%s"}\n' "$(date -Iseconds)" >> "$LOG"
+printf '{"suite":"profiling_infrastructure","started":"%s"}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$LOG"
 
 captured_profiles=()
 
@@ -35,11 +35,11 @@ emit_degraded_marker() {
     "cli_supports_runtime_profiling": $cli_supports_runtime_profiling,
     "engine_hooks_implemented": $engine_hooks_implemented,
     "optimization_report_emitted": false,
-    "time": "$(date -Iseconds)"
+    "time": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 }
 EOF
 
-    echo "{\"suite\":\"profiling_infrastructure\",\"status\":\"$status\",\"authoritative\":false,\"reason\":\"$reason\",\"time\":\"$(date -Iseconds)\"}" >> "$LOG"
+    echo "{\"suite\":\"profiling_infrastructure\",\"status\":\"$status\",\"authoritative\":false,\"reason\":\"$reason\",\"time\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}" >> "$LOG"
 }
 
 detect_runtime_profiling_support() {
@@ -107,7 +107,7 @@ run_profiled_benchmark() {
 
     if [[ ! -f "$js_file" ]]; then
         echo "⚠️ Benchmark file not found: $js_file"
-        echo "{\"benchmark\":\"$name\",\"status\":\"skipped\",\"reason\":\"file_not_found\",\"time\":\"$(date -Iseconds)\"}" >> "$LOG"
+        echo "{\"benchmark\":\"$name\",\"status\":\"skipped\",\"reason\":\"file_not_found\",\"time\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}" >> "$LOG"
         return 1
     fi
 
@@ -132,9 +132,9 @@ run_profiled_benchmark() {
 
     if [[ $benchmark_exit -eq 0 ]]; then
         captured_profiles+=("$profile_out")
-        echo "{\"benchmark\":\"$name\",\"exit\":$benchmark_exit,\"authoritative\":true,\"profile_artifact\":\"$profile_out\",\"time\":\"$(date -Iseconds)\"}" >> "$LOG"
+        echo "{\"benchmark\":\"$name\",\"exit\":$benchmark_exit,\"authoritative\":true,\"profile_artifact\":\"$profile_out\",\"time\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}" >> "$LOG"
     else
-        echo "{\"benchmark\":\"$name\",\"exit\":$benchmark_exit,\"authoritative\":false,\"profile_artifact\":\"\",\"frankenctl_log\":\"$frankenctl_log\",\"time\":\"$(date -Iseconds)\"}" >> "$LOG"
+        echo "{\"benchmark\":\"$name\",\"exit\":$benchmark_exit,\"authoritative\":false,\"profile_artifact\":\"\",\"frankenctl_log\":\"$frankenctl_log\",\"time\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}" >> "$LOG"
     fi
 
     return $benchmark_exit
@@ -190,7 +190,7 @@ if [[ $total_passed -gt 0 ]]; then
         cat << EOF
 {
     "report_metadata": {
-        "generated_at": "$(date -Iseconds)",
+        "generated_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
         "profiling_session": "$ARTIFACTS",
         "authoritative": true,
         "source": "frankenctl profile captures",
@@ -222,7 +222,7 @@ else
     "authoritative": false,
     "reason": "no_real_profile_captures",
     "optimization_report_emitted": false,
-    "time": "$(date -Iseconds)"
+    "time": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 }
 EOF
 fi
@@ -239,7 +239,7 @@ else
 fi
 
 printf '{"suite":"profiling_infrastructure","completed":"%s","total":%s,"passed":%s,"failed":%s}\n' \
-    "$(date -Iseconds)" \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     "$total_benchmarks" \
     "$total_passed" \
     "$total_failed" >> "$LOG"

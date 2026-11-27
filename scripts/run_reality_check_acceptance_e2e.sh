@@ -42,7 +42,7 @@ RUN_MANIFEST="$OUT_DIR/run_manifest.json"
 echo "=== Final Integration Acceptance Suite (RC-END) ===" | tee -a "$COMMANDS_LOG"
 echo "Timestamp: $TIMESTAMP" | tee -a "$COMMANDS_LOG"
 echo "Output: $OUT_DIR" | tee -a "$COMMANDS_LOG"
-echo "Started: $(date -Iseconds)" | tee -a "$COMMANDS_LOG"
+echo "Started: $(date -u +%Y-%m-%dT%H:%M:%SZ)" | tee -a "$COMMANDS_LOG"
 
 # Test results tracking
 TOTAL_TESTS=0
@@ -85,7 +85,7 @@ log_fail_closed_artifact() {
     cat > "$artifact_path" << EOF
 {
   "schema_version": "franken-engine.reality-check.fail-closed.v1",
-  "generated_at": "$(date -Iseconds)",
+  "generated_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "goal": "$goal",
   "status": "FAIL",
   "reason": "$reason",
@@ -123,11 +123,14 @@ run_rch_acceptance_command() {
 
     local artifact_path="$OUT_DIR/$evidence_path"
     mkdir -p "$(dirname "$artifact_path")"
-    echo "Command: RCH_REQUIRE_REMOTE=1 RCH_NO_SELF_HEALING=1 $RCH_BIN exec -- env RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS $*" | tee -a "$COMMANDS_LOG"
+    echo "Command: RCH_REQUIRE_REMOTE=1 RCH_NO_SELF_HEALING=1 $RCH_BIN exec --require-remote -- env RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 $*" | tee -a "$COMMANDS_LOG"
 
-    if RCH_REQUIRE_REMOTE=1 RCH_NO_SELF_HEALING=1 "$RCH_BIN" exec -- env \
+    if RCH_REQUIRE_REMOTE=1 RCH_NO_SELF_HEALING=1 "$RCH_BIN" exec --require-remote -- env \
         "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" \
         "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
+        "CARGO_INCREMENTAL=0" \
+        "CARGO_PROFILE_DEV_DEBUG=0" \
+        "CARGO_PROFILE_TEST_DEBUG=0" \
         "$@" > "$artifact_path" 2>&1; then
         if grep -Eiq 'falling back to local|local fallback|running locally|\[RCH\] local \(|Dependency preflight blocked remote execution|RCH-E326' "$artifact_path"; then
             log_test_result "$goal" "FAIL" "$evidence_path" "rch local fallback detected; refusing local execution"
@@ -627,7 +630,7 @@ if [ -f "$PROJECT_ROOT/crates/franken-engine/tests/fleet_quarantine_integration.
         "fleet_evidence/fleet_quarantine_integration.log" \
         "Fleet quarantine integration test executed successfully" \
         "Fleet quarantine integration test failed" \
-        cargo test -p frankenengine-control-plane-integration-tests --no-default-features --test fleet_quarantine_integration test_convergence_slo_met -- --exact --nocapture
+        cargo test -p frankenengine-control-plane-integration-tests --no-default-features --test fleet_quarantine_integration test_convergence_slo_met -- --exact --nocapture # rch-cargo-allow: executed via run_rch_acceptance_command (rch exec --require-remote)
 else
     log_fail_closed_artifact \
         "fleet_quarantine" \
@@ -671,9 +674,9 @@ if command -v "$RCH_BIN" >/dev/null 2>&1; then
     run_rch_acceptance_command \
         "standalone_build" \
         "build_evidence/standalone_build.log" \
-        "rch-backed cargo check --no-default-features passed" \
+        "rch-backed standalone no-default-features check passed" \
         "Standalone build failed" \
-        cargo check --no-default-features
+        cargo check --no-default-features # rch-cargo-allow: executed via run_rch_acceptance_command (rch exec --require-remote)
 else
     log_fail_closed_artifact \
         "standalone_build" \
@@ -713,14 +716,14 @@ echo "=== Generating Final Reports ===" | tee -a "$COMMANDS_LOG"
 cat > "$ACCEPTANCE_REPORT" << EOF
 {
   "schema_version": "franken-engine.reality-check-acceptance.v1",
-  "generated_at": "$(date -Iseconds)",
+  "generated_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "test_suite": "Final Integration Acceptance Suite (RC-END)",
   "overall_verdict": "$( [ $FAILED_TESTS -eq 0 ] && echo "ALL_PASS" || echo "FAIL_CLOSED" )",
   "summary": {
     "total_tests": $TOTAL_TESTS,
     "passed": $PASSED_TESTS,
     "failed": $FAILED_TESTS,
-    "pass_rate": "$(echo "scale=1; $PASSED_TESTS * 100 / $TOTAL_TESTS" | bc -l)%"
+    "pass_rate": "$(awk -v p="$PASSED_TESTS" -v t="$TOTAL_TESTS" 'BEGIN { if (t <= 0) printf "0.0"; else printf "%.1f", (p * 100.0) / t }')%"
   },
   "vision_goals": {
 EOF
@@ -807,7 +810,7 @@ cat > "$RUN_MANIFEST" << EOF
 {
   "schema_version": "franken-engine.reality-check-acceptance.run-manifest.v1",
   "component": "reality_check_acceptance",
-  "generated_at": "$(date -Iseconds)",
+  "generated_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "test_suite_id": "rc-end-final-integration",
   "outcome": "$( [ $FAILED_TESTS -eq 0 ] && echo "pass" || echo "fail_closed" )",
   "total_tests": $TOTAL_TESTS,
@@ -837,7 +840,7 @@ cat > "$RUN_MANIFEST" << EOF
 }
 EOF
 
-echo "Completed: $(date -Iseconds)" | tee -a "$COMMANDS_LOG"
+echo "Completed: $(date -u +%Y-%m-%dT%H:%M:%SZ)" | tee -a "$COMMANDS_LOG"
 echo "Total tests: $TOTAL_TESTS, Passed: $PASSED_TESTS, Failed: $FAILED_TESTS" | tee -a "$COMMANDS_LOG"
 echo "Artifacts: $OUT_DIR" | tee -a "$COMMANDS_LOG"
 

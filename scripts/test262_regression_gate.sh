@@ -21,9 +21,13 @@ RUN_DATE="${TEST262_GATE_RUN_DATE:-$(date -u +%Y-%m-%d)}"
 WORKER_COUNT="${TEST262_GATE_WORKER_COUNT:-8}"
 ACKNOWLEDGE_PASS_REGRESSION="${TEST262_GATE_ACKNOWLEDGE_PASS_REGRESSION:-false}"
 RCH_BIN="${RCH_BIN:-rch}"
-RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly}"
+pinned_toolchain=""
+if [[ -f "${PROJECT_ROOT}/rust-toolchain.toml" ]]; then
+    pinned_toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${PROJECT_ROOT}/rust-toolchain.toml" || true)"
+fi
+RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-${pinned_toolchain:-nightly-2026-09-21}}"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
-CARGO_TARGET_DIR="${TEST262_GATE_CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_test262_gate_$(date +%s)_$$}"
+CARGO_TARGET_DIR="${TEST262_GATE_CARGO_TARGET_DIR:-${TMPDIR:-/tmp}/rch_target_franken_engine_test262_gate_$(date -u +%s)_$$}"
 
 echo "🚦 Test262 Regression Gate"
 echo "Mode: $GATE_MODE"
@@ -45,16 +49,38 @@ require_command() {
 run_rch_runner() {
     local log_file="$1"
     shift
+    local status=0
 
-    "$RCH_BIN" exec -- env \
-        "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" \
-        "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
-        "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
-        "$@" > >(tee "$log_file") 2>&1
-    local status=$?
+    if command -v "$RCH_BIN" >/dev/null 2>&1; then
+        set +e
+        "$RCH_BIN" exec --require-remote -- env \
+            "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" \
+            "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
+            "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
+            "CARGO_INCREMENTAL=0" \
+            "CARGO_PROFILE_DEV_DEBUG=0" \
+            "CARGO_PROFILE_TEST_DEBUG=0" \
+            "$@" > >(tee "$log_file") 2>&1
+        status=$?
+        set -e
 
-    if grep -Eiq 'falling back to local|local fallback|running locally|\[RCH\] local \(|Dependency preflight blocked remote execution|RCH-E326' "$log_file"; then
-        fail "rch reported local fallback while running franken_test262_runner"
+        if grep -Eiq 'falling back to local|local fallback|running locally|\[RCH\] local \(|Dependency preflight blocked remote execution|RCH-E326' "$log_file"; then
+            fail "rch reported local fallback while running franken_test262_runner"
+        fi
+    elif [[ "${CI:-}" == "true" || "${GITHUB_ACTIONS:-}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+        set +e
+        env \
+            "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" \
+            "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
+            "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
+            "CARGO_INCREMENTAL=0" \
+            "CARGO_PROFILE_DEV_DEBUG=0" \
+            "CARGO_PROFILE_TEST_DEBUG=0" \
+            "$@" > >(tee "$log_file") 2>&1 # rch-cargo-allow: local CI / explicit opt-in fallback
+        status=$?
+        set -e
+    else
+        fail "Required command not found: $RCH_BIN (set CI=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 for local execution)"
     fi
 
     return "$status"
@@ -90,7 +116,9 @@ decimal_less_than() {
 }
 
 truthy() {
-    case "${1,,}" in
+    local lowered
+    lowered="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
+    case "$lowered" in
         1|true|yes|y|on) return 0 ;;
         *) return 1 ;;
     esac
@@ -117,7 +145,7 @@ if [[ ! -f "$HIGH_WATER_MARK_FILE" && "$GATE_MODE" != "update" ]]; then
     BASELINE_HWM_JSON="$ARTIFACTS_DIR/baseline_high_water_mark.json"
 
     BASELINE_RUNNER_ARGS=(
-        cargo run -p frankenengine-engine --bin franken_test262_runner --
+        cargo run -p frankenengine-engine --bin franken_test262_runner -- # rch-cargo-allow: executed via run_rch_runner (rch exec --require-remote)
         --pins "$PINS_FILE"
         --profile "$PROFILE_FILE"
         --waivers "$WAIVERS_FILE"
@@ -238,7 +266,7 @@ case "$GATE_MODE" in
         cat > "$ARTIFACTS_DIR/validation_report.json" << EOF
 {
   "schema_version": "franken-engine.test262-gate-validation.v1",
-  "timestamp": "$(date -Iseconds)",
+  "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "gate_mode": "validate",
   "validation_passed": $VALIDATION_PASSED,
   "high_water_mark": {
@@ -272,10 +300,13 @@ EOF
     "report")
         echo "📋 Generating Test262 conformance report..."
 
+        WAIVER_COUNT="$(grep -c "\\[\\[waiver\\]\\]" "$PROJECT_ROOT/crates/franken-engine/tests/test262_conformance_waivers.toml" || true)"
+        WAIVER_COUNT="${WAIVER_COUNT:-0}"
+
         cat > "$ARTIFACTS_DIR/conformance_report.json" << EOF
 {
   "schema_version": "franken-engine.test262-conformance-report.v1",
-  "timestamp": "$(date -Iseconds)",
+  "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "report_type": "current_status",
   "engine_profile": "FrankenEngine baseline interpreter",
   "test_suite": {
@@ -296,7 +327,7 @@ EOF
     }
   },
   "waivers": {
-    "count": $(grep -c "\\[\\[waiver\\]\\]" "$PROJECT_ROOT/crates/franken-engine/tests/test262_conformance_waivers.toml" || echo "0"),
+    "count": $WAIVER_COUNT,
     "policy": "documented_known_failures_only"
   },
   "next_steps": [
@@ -322,7 +353,7 @@ EOF
         CANDIDATE_HWM_JSON="$ARTIFACTS_DIR/candidate_high_water_mark.json"
 
         RUNNER_ARGS=(
-            cargo run -p frankenengine-engine --bin franken_test262_runner --
+            cargo run -p frankenengine-engine --bin franken_test262_runner -- # rch-cargo-allow: executed via run_rch_runner (rch exec --require-remote)
             --pins "$PINS_FILE"
             --profile "$PROFILE_FILE"
             --waivers "$WAIVERS_FILE"
@@ -428,7 +459,7 @@ EOF
         cat > "$ARTIFACTS_DIR/update_report.json" << EOF
 {
   "schema_version": "franken-engine.test262-high-water-update.v1",
-  "timestamp": "$(date -Iseconds)",
+  "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "gate_mode": "update",
   "high_water_mark_file": "$HIGH_WATER_MARK_FILE",
   "previous_pass_rate": $HWM_PASS_RATE,

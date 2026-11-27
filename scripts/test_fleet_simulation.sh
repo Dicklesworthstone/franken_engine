@@ -7,18 +7,27 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-RUN_TIMESTAMP="$(date +%s)"
+RUN_TIMESTAMP="$(date -u +%s)"
 RCH_BIN="${RCH_BIN:-rch}"
-CARGO_TARGET_DIR="${FLEET_SIMULATION_E2E_CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_fleet_simulation_${RUN_TIMESTAMP}_$$}"
+CARGO_TARGET_DIR="${FLEET_SIMULATION_E2E_CARGO_TARGET_DIR:-${TMPDIR:-/tmp}/rch_target_franken_engine_fleet_simulation_${RUN_TIMESTAMP}_$$}"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
-RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly}"
-LOG="artifacts/test_fleet_simulation_$(date +%s).jsonl"
-ARTIFACTS="artifacts/fleet_simulation_evidence/$(date +%Y%m%d_%H%M%S)"
+pinned_toolchain=""
+if [[ -f "${ROOT_DIR}/rust-toolchain.toml" ]]; then
+    pinned_toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${ROOT_DIR}/rust-toolchain.toml" || true)"
+fi
+RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-${pinned_toolchain:-nightly-2026-09-21}}"
+LOG="artifacts/test_fleet_simulation_$(date -u +%s).jsonl"
+ARTIFACTS="artifacts/fleet_simulation_evidence/$(date -u +%Y%m%d_%H%M%S)"
 mkdir -p "$(dirname "$LOG")"
 mkdir -p "$ARTIFACTS"
 
-if ! command -v "$RCH_BIN" >/dev/null 2>&1; then
-    echo "Required rch binary not found: $RCH_BIN" >&2
+use_rch=0
+if command -v "$RCH_BIN" >/dev/null 2>&1; then
+    use_rch=1
+elif [[ "${CI:-}" == "true" || "${GITHUB_ACTIONS:-}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=0
+else
+    echo "Required rch binary not found: $RCH_BIN (set CI=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 for local execution)" >&2
     exit 2
 fi
 
@@ -27,24 +36,44 @@ echo "Artifacts directory: $ARTIFACTS"
 echo "Log file: $LOG"
 echo "RCH target dir: $CARGO_TARGET_DIR"
 
-printf '{"suite":"fleet_simulation","started":"%s"}\n' "$(date -Iseconds)" >> "$LOG"
+printf '{"suite":"fleet_simulation","started":"%s"}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$LOG"
 
 run_rch_cargo_test() {
     local step_name="$1"
     shift
 
     local output_file="${ARTIFACTS}/${step_name}.rch.log"
+    local status=0
 
-    "$RCH_BIN" exec -- env \
-        "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" \
-        "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
-        "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
-        cargo test "$@" 2>&1 | tee "$output_file"
-    local status=${PIPESTATUS[0]}
+    if [[ "$use_rch" -eq 1 ]]; then
+        set +e
+        "$RCH_BIN" exec --require-remote -- env \
+            "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" \
+            "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
+            "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
+            "CARGO_INCREMENTAL=0" \
+            "CARGO_PROFILE_DEV_DEBUG=0" \
+            "CARGO_PROFILE_TEST_DEBUG=0" \
+            cargo test "$@" 2>&1 | tee "$output_file"
+        status=${PIPESTATUS[0]}
+        set -e
 
-    if grep -Eiq 'falling back to local|local fallback|running locally|\[RCH\] local \(|Dependency preflight blocked remote execution|RCH-E326' "$output_file"; then
-        echo "rch reported local fallback for $step_name; refusing local execution" >&2
-        return 125
+        if grep -Eiq 'falling back to local|local fallback|running locally|\[RCH\] local \(|Dependency preflight blocked remote execution|RCH-E326' "$output_file"; then
+            echo "rch reported local fallback for $step_name; refusing local execution" >&2
+            return 125
+        fi
+    else
+        set +e
+        env \
+            "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" \
+            "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
+            "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
+            "CARGO_INCREMENTAL=0" \
+            "CARGO_PROFILE_DEV_DEBUG=0" \
+            "CARGO_PROFILE_TEST_DEBUG=0" \
+            cargo test "$@" 2>&1 | tee "$output_file" # rch-cargo-allow: local CI / explicit opt-in fallback
+        status=${PIPESTATUS[0]}
+        set -e
     fi
 
     return "$status"
@@ -62,7 +91,7 @@ run_fleet_test() {
         test_exit=$?
     fi
 
-    echo "{\"test\":\"$test_name\",\"exit\":$test_exit,\"time\":\"$(date -Iseconds)\"}" >> "$LOG"
+    echo "{\"test\":\"$test_name\",\"exit\":$test_exit,\"time\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}" >> "$LOG"
     return $test_exit
 }
 
@@ -134,7 +163,7 @@ if run_rch_cargo_test "full_simulation" --lib -p frankenengine-engine fleet_simu
 else
     test10_exit=$?
 fi
-echo "{\"test\":\"full_simulation\",\"exit\":$test10_exit,\"time\":\"$(date -Iseconds)\"}" >> "$LOG"
+echo "{\"test\":\"full_simulation\",\"exit\":$test10_exit,\"time\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}" >> "$LOG"
 
 # Calculate results
 total_tests=10
@@ -167,7 +196,7 @@ echo "Failed: $failed_tests"
 cat > "$ARTIFACTS/test_summary.json" << EOF
 {
   "test_suite": "fleet_simulation",
-  "timestamp": "$(date -Iseconds)",
+  "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "total_test_cases": $total_tests,
   "passed_test_cases": $passed_tests,
   "failed_test_cases": $failed_tests,
@@ -192,7 +221,7 @@ EOF
 cat > "$ARTIFACTS/run_manifest.json" << EOF
 {
   "schema_version": "franken-engine.fleet-simulation-e2e.v1",
-  "generated_at": "$(date -Iseconds)",
+  "generated_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "test_suite": "fleet_simulation",
   "all_tests_passed": $all_tests_passed,
   "total_test_cases": $total_tests,
@@ -216,10 +245,10 @@ cat > "$ARTIFACTS/run_manifest.json" << EOF
 }
 EOF
 
-echo "{\"manifest\":\"fleet_simulation_run_manifest\",\"path\":\"$ARTIFACTS/run_manifest.json\",\"time\":\"$(date -Iseconds)\"}" >> "$LOG"
+echo "{\"manifest\":\"fleet_simulation_run_manifest\",\"path\":\"$ARTIFACTS/run_manifest.json\",\"time\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}" >> "$LOG"
 
 printf '{"suite":"fleet_simulation","completed":"%s","total":%s,"passed":%s,"failed":%s}\n' \
-    "$(date -Iseconds)" "$total_tests" "$passed_tests" "$failed_tests" >> "$LOG"
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$total_tests" "$passed_tests" "$failed_tests" >> "$LOG"
 
 if [ "$failed_tests" -eq 0 ]; then
     echo "✅ All fleet simulation tests passed!"

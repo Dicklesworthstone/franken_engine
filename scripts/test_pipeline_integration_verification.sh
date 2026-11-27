@@ -12,7 +12,11 @@ component="pipeline_integration_verification"
 trace_id="trace-pipeline-integration-verification"
 decision_id="decision-pipeline-integration-verification"
 policy_id="policy-pipeline-integration-verification"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly-x86_64-unknown-linux-gnu}"
+pinned_toolchain=""
+if [[ -f "${root_dir}/rust-toolchain.toml" ]]; then
+  pinned_toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" || true)"
+fi
+toolchain="${RUSTUP_TOOLCHAIN:-${pinned_toolchain:-nightly-2026-09-21}}"
 case "${toolchain}" in
   *-x86_64-unknown-linux-gnu)
     toolchain_bin_dir="${RUSTUP_HOME:-${HOME}/.rustup}/toolchains/${toolchain}/bin"
@@ -139,7 +143,7 @@ declare -a failed_tests=()
 declare -a errored_tests=()
 
 cat >"${jsonl_log_path}" <<EOF
-{"suite":"pipeline_verification","schema_version":"franken-engine.pipeline-integration-verification.log.v1","bead_id":"${bead_id}","started":"$(date -Iseconds)","component":"${component}"}
+{"suite":"pipeline_verification","schema_version":"franken-engine.pipeline-integration-verification.log.v1","bead_id":"${bead_id}","started":"$(date -u +%Y-%m-%dT%H:%M:%SZ)","component":"${component}"}
 EOF
 
 jq -nc \
@@ -149,7 +153,7 @@ jq -nc \
   --arg policy_id "${policy_id}" \
   --arg component "${component}" \
   --arg bead_id "${bead_id}" \
-  --arg started_at "$(date -Iseconds)" \
+  --arg started_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   '{
     schema_version: $schema_version,
     trace_id: $trace_id,
@@ -303,20 +307,42 @@ run_test() {
   commands_run+=("${command_text}")
 
   set +e
-  timeout "${rch_timeout_seconds}" \
-    rch exec -- env \
-    "PATH=${toolchain_bin_dir}:${PATH}" \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
-    cargo run -p frankenengine-engine --bin frankenctl -- \
-    run \
-    --input "${specimen_path}" \
-    --extension-id "pipeline-verification-${name}" \
-    --out "${report_file}" \
-    > >(tee "${stdout_log}") \
-    2> >(tee "${step_log}" >&2)
-  status=$?
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "${rch_timeout_seconds}" \
+      rch exec --require-remote -- env \
+      "PATH=${toolchain_bin_dir}:${PATH}" \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      cargo run -p frankenengine-engine --bin frankenctl -- \
+      run \
+      --input "${specimen_path}" \
+      --extension-id "pipeline-verification-${name}" \
+      --out "${report_file}" \
+      > >(tee "${stdout_log}") \
+      2> >(tee "${step_log}" >&2)
+    status=$?
+  else
+    rch exec --require-remote -- env \
+      "PATH=${toolchain_bin_dir}:${PATH}" \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      cargo run -p frankenengine-engine --bin frankenctl -- \
+      run \
+      --input "${specimen_path}" \
+      --extension-id "pipeline-verification-${name}" \
+      --out "${report_file}" \
+      > >(tee "${stdout_log}") \
+      2> >(tee "${step_log}" >&2)
+    status=$?
+  fi
   set -e
 
   if ! rch_reject_local_fallback "${step_log}"; then
@@ -334,7 +360,7 @@ run_test() {
       --arg stdout_log "${stdout_log_rel}" \
       --arg report_path "${report_rel}" \
       --arg specimen_path "${specimen_rel}" \
-      --arg time "$(date -Iseconds)" \
+      --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
       '{
         test: $test,
         status: $status,
@@ -394,7 +420,7 @@ run_test() {
       --arg stdout_log "${stdout_log_rel}" \
       --arg report_path "${report_rel}" \
       --arg specimen_path "${specimen_rel}" \
-      --arg time "$(date -Iseconds)" \
+      --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
       '{
         test: $test,
         status: $status,
@@ -476,7 +502,7 @@ run_test() {
       --arg stdout_log "${stdout_log_rel}" \
       --arg report_path "${report_rel}" \
       --arg specimen_path "${specimen_rel}" \
-      --arg time "$(date -Iseconds)" \
+      --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
       '{
         test: $test,
         status: $status,
@@ -540,7 +566,7 @@ run_test() {
     --arg report_path "${report_rel}" \
     --arg report_source "${report_source}" \
     --arg specimen_path "${specimen_rel}" \
-    --arg time "$(date -Iseconds)" \
+    --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     '{
       test: $test,
       status: $status,
@@ -603,7 +629,7 @@ jq -nc \
   --arg policy_id "${policy_id}" \
   --arg component "${component}" \
   --arg outcome "${overall_outcome}" \
-  --arg completed_at "$(date -Iseconds)" \
+  --arg completed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   --argjson pass_count "${pass_count}" \
   --argjson fail_count "${fail_count}" \
   --argjson error_count "${error_count}" \
@@ -628,7 +654,7 @@ printf '\n' >>"${events_path}"
 
 jq -nc \
   --arg summary_status "${overall_outcome}" \
-  --arg time "$(date -Iseconds)" \
+  --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   --argjson pass_count "${pass_count}" \
   --argjson fail_count "${fail_count}" \
   --argjson error_count "${error_count}" \

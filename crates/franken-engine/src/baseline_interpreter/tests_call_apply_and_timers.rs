@@ -7981,6 +7981,40 @@ mod event_loop_timer_microtask_tests {
             }
             core.sync_estimated_memory_bytes().unwrap();
         }
+
+        // 3. Direct BuiltinFunctionKind::QueueMicrotask dispatch preserves
+        //    argument-register provenance for Secret while keeping Public Public.
+        let empty_mod = Ir3Module::new(
+            ContentHash::compute(b"queue-microtask-builtin-ifc"),
+            "queue-microtask-builtin-ifc",
+        );
+        for expected_label in [Label::Public, Label::Secret] {
+            core.write_reg_with_label(0, callback.clone(), expected_label.clone())
+                .unwrap();
+            core.dispatch_builtin_function(
+                &empty_mod,
+                &BuiltinFunction::new_kind(BuiltinFunctionKind::QueueMicrotask),
+                RegRange { start: 0, count: 1 },
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+            match core.event_loop.microtasks.dequeue() {
+                Some(crate::promise_model::Microtask::QueuedCallback { label, .. }) => {
+                    assert_eq!(label, expected_label);
+                }
+                other => {
+                    panic!(
+                        "expected QueuedCallback with {expected_label:?} via builtin dispatch, got {other:?}"
+                    )
+                }
+            }
+            core.sync_estimated_memory_bytes().unwrap();
+        }
     }
 
     #[test]

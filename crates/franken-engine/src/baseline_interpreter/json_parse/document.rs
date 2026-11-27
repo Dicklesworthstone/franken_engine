@@ -25,7 +25,7 @@ impl InterpreterCore {
     /// and sparse Public label writes. Returns `Ok(None)` on any syntax error,
     /// `\uXXXX` escape, `"__proto__"` key, or memory limit so the caller rolls
     /// back cleanly and falls through to the canonical UTF-16 parser.
-    pub(super) fn try_json_parse_ascii_document(
+    pub(in crate::baseline_interpreter) fn try_json_parse_ascii_document(
         &mut self,
         text: &str,
         protos: Option<(ObjectId, ObjectId)>,
@@ -165,8 +165,6 @@ impl InterpreterCore {
                         if pos != bytes.len() {
                             return Ok(None);
                         }
-                        self.last_post_run_epoch = None;
-                        self.seed_epoch = self.seed_epoch.wrapping_add(1);
                         return Ok(Some(value));
                     };
                     self.json_charge_work()?;

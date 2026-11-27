@@ -57,10 +57,17 @@ impl InterpreterCore {
             || !obj.property_labels.exact_is_empty()
             || obj.properties.exact_len() != obj.properties.len()
             || obj.properties.get("exec").is_some()
-            || obj
-                .properties
-                .get("lastIndex")
-                .is_some_and(Value::is_object_like)
+            || obj.properties.get("lastIndex").is_none_or(|value| {
+                !matches!(
+                    value,
+                    Value::Undefined
+                        | Value::Null
+                        | Value::Bool(_)
+                        | Value::Int(_)
+                        | Value::Float(_)
+                        | Value::Str(_)
+                )
+            })
             || obj.is_null_prototype
         {
             return Ok(None);
@@ -1399,6 +1406,7 @@ impl InterpreterCore {
                                 self.heap_object_count_u32(),
                             ));
                         }
+                        self.before_seed_surface_write();
                         let mut cur_idx = start_u32;
                         let mut pushed_all = true;
                         for i in 0..args.count {
@@ -1427,8 +1435,6 @@ impl InterpreterCore {
                             }
                         }
                         if pushed_all {
-                            self.last_post_run_epoch = None;
-                            self.seed_epoch = self.seed_epoch.wrapping_add(1);
                             self.gc_write_barrier(arr_id);
                             return Ok(Value::Int(i64::from(cur_idx)));
                         }
@@ -1511,6 +1517,7 @@ impl InterpreterCore {
                 }
                 let last = len - 1;
                 if self.all_register_labels_public
+                    && self.pending_lazy_seeds.is_empty()
                     && self.active_execution_context_label().is_none()
                     && self.mapped_argument_bindings.is_empty()
                     && self.object_mutation_labels.is_empty()
@@ -1584,6 +1591,7 @@ impl InterpreterCore {
                     return Ok(Value::Undefined);
                 }
                 if self.all_register_labels_public
+                    && self.pending_lazy_seeds.is_empty()
                     && self.active_execution_context_label().is_none()
                     && self.mapped_argument_bindings.is_empty()
                     && self.object_mutation_labels.is_empty()
@@ -5639,7 +5647,8 @@ impl InterpreterCore {
             }
             BuiltinFunctionKind::QueueMicrotask => {
                 let callback = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-                self.queue_microtask_from_value(&callback)
+                let ifc_label = self.join_arg_range_label(args)?;
+                self.queue_microtask_from_value_with_label(&callback, ifc_label)
             }
             BuiltinFunctionKind::TimerHasRef
             | BuiltinFunctionKind::TimerRef

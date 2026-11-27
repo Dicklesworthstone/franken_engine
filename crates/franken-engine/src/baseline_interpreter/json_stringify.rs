@@ -403,29 +403,53 @@ impl InterpreterCore {
         replacer: &Value,
     ) -> Result<Value, InterpreterError> {
         let mut value = self.json_stringify_get(module, object, holder.clone(), key)?;
-        let backing = if matches!(value, Value::BigInt(_)) {
-            Some(self.ensure_builtin_prototype("BigInt")?)
+        let to_json_method = if matches!(value, Value::BigInt(_)) {
+            let backing = self.ensure_builtin_prototype("BigInt")?;
+            Some(self.json_stringify_get(
+                module,
+                backing,
+                value.clone(),
+                &JsString::from("toJSON"),
+            )?)
         } else if value.is_object_like() {
-            self.iterator_carrier_backing_id(&value, "JSON object")?
+            if let Some(backing) = self.iterator_carrier_backing_id(&value, "JSON object")? {
+                Some(self.json_stringify_get(
+                    module,
+                    backing,
+                    value.clone(),
+                    &JsString::from("toJSON"),
+                )?)
+            } else if let Some(module_ref) = module {
+                self.json_charge_work()?;
+                let method = self.get_v(
+                    module_ref,
+                    &value,
+                    &RuntimePropertyKey::String(JsString::from("toJSON")),
+                )?;
+                let label = self.json_parse_context_label()?;
+                self.json_observe_label(label)?;
+                self.json_observe_reachable_value(&method)?;
+                Some(method)
+            } else {
+                None
+            }
         } else {
             None
         };
-        if let Some(backing) = backing {
-            let method =
-                self.json_stringify_get(module, backing, value.clone(), &JsString::from("toJSON"))?;
-            if method.is_callable() {
-                let context = self.json_parse_context_label()?;
-                let (result, label) = self.invoke_inline_method_call_with_argument_label(
-                    module,
-                    method,
-                    value,
-                    vec![Value::Str(key.clone())],
-                    Some(context),
-                )?;
-                self.json_observe_label(label)?;
-                self.json_observe_reachable_value(&result)?;
-                value = result;
-            }
+        if let Some(method) = to_json_method
+            && method.is_callable()
+        {
+            let context = self.json_parse_context_label()?;
+            let (result, label) = self.invoke_inline_method_call_with_argument_label(
+                module,
+                method,
+                value,
+                vec![Value::Str(key.clone())],
+                Some(context),
+            )?;
+            self.json_observe_label(label)?;
+            self.json_observe_reachable_value(&result)?;
+            value = result;
         }
         if replacer.is_callable() {
             let context = self.json_parse_context_label()?;
@@ -843,10 +867,15 @@ impl InterpreterCore {
             }
         }
 
-        // Fast-handle root primitives without touching Vec<u8> for omitted values.
-        if matches!(input, Value::Undefined | Value::Symbol(_)) || input.is_callable() {
+        // Fast-handle root omitted primitives without touching Vec<u8>.
+        // Callables are objects and may define `toJSON` (own or on
+        // `Function.prototype`), so they fall through to the canonical path.
+        if matches!(input, Value::Undefined | Value::Symbol(_)) {
             self.json_charge_work()?;
             return Ok(Some(Value::Undefined));
+        }
+        if input.is_callable() {
+            return Ok(None);
         }
 
         const MAX_FAST_DEPTH: usize = 64;
@@ -1015,8 +1044,10 @@ impl InterpreterCore {
                     let in_array = frames
                         .last()
                         .is_some_and(|frame| matches!(frame, FastContainer::Array { .. }));
-                    let omitted =
-                        matches!(val, Value::Undefined | Value::Symbol(_)) || val.is_callable();
+                    if val.is_callable() {
+                        break;
+                    }
+                    let omitted = matches!(val, Value::Undefined | Value::Symbol(_));
                     if omitted {
                         if frames.is_empty() {
                             return Ok(());
@@ -1157,6 +1188,12 @@ impl InterpreterCore {
                                         || obj.array_buffer.is_some()
                                         || obj.typed_array.is_some()
                                         || obj.data_view.is_some()
+                                        || obj.blob.is_some()
+                                        || obj.host_slots.is_some()
+                                        || obj.date_value.is_some()
+                                        || obj.regexp.is_some()
+                                        || obj.collection_storage.is_some()
+                                        || obj.weak_ref_target.is_some()
                                         || obj.is_import_meta
                                         || !obj.property_labels.exact_is_empty()
                                         || obj.properties.exact_len() != obj.properties.len()

@@ -275,16 +275,13 @@ impl InterpreterCore {
             };
             let heap_checkpoint = self.heap.len();
             let memory_checkpoint = self.estimated_memory_bytes;
-            let seed_checkpoint = self.seed_epoch;
             match self.try_json_parse_ascii_document(ascii_text, protos) {
                 Ok(Some(value)) => return Ok(value),
                 Ok(None) => {
                     self.rollback_json_parse(heap_checkpoint, memory_checkpoint);
-                    self.seed_epoch = seed_checkpoint;
                 }
                 Err(error) => {
                     self.rollback_json_parse(heap_checkpoint, memory_checkpoint);
-                    self.seed_epoch = seed_checkpoint;
                     return Err(error);
                 }
             }

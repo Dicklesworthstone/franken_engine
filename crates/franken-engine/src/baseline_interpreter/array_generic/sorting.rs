@@ -325,6 +325,7 @@ impl InterpreterCore {
             if !still_plain {
                 return Ok(None);
             }
+            self.before_seed_surface_write();
             for (idx, value) in non_undefined.drain(..).enumerate() {
                 if !self.heap.value.overwrite_plain_dense_index(
                     object.0 as usize,
@@ -336,8 +337,6 @@ impl InterpreterCore {
                 }
             }
             self.native_hole_reads.set(projected_reads);
-            self.last_post_run_epoch = None;
-            self.seed_epoch = self.seed_epoch.wrapping_add(1);
             self.gc_write_barrier(object);
             Ok(Some(self.generic_object_value(object)))
         })();

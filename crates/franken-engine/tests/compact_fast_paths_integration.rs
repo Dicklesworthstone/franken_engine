@@ -738,3 +738,181 @@ fn fast_wave5_class_instantiation_and_dense_sort_with_undefined_match_tier_r() {
         .expect("Tier-I class+sort");
     assert_eq!(i.execution_value, r.value.to_string());
 }
+
+#[test]
+fn fast_wave5_proto_ic_invalidation_regexp_last_index_json_to_json_and_readonly_length_match_tier_r()
+ {
+    // 1. Overwriting an EXISTING own property on a user prototype or String.prototype
+    //    via Tier-I in-place slot write must not serve stale cached values.
+    let proto_overwrite_src = r#"
+        var proto = { v: 1 };
+        var obj = Object.create(proto);
+        var sum = 0;
+        for (var i = 0; i < 20; i++) {
+            if (i === 10) {
+                proto.v = 5;
+            }
+            sum = sum + obj.v;
+        }
+        String.prototype.customTag = 2;
+        var ssum = 0;
+        for (var j = 0; j < 20; j++) {
+            if (j === 10) {
+                String.prototype.customTag = 7;
+            }
+            ssum = ssum + "abc".customTag;
+        }
+        delete String.prototype.customTag;
+        sum * 1000 + ssum;
+    "#;
+    assert_tier_i_matches_tier_r(proto_overwrite_src, Value::Int(60_090), 500_000);
+
+    // 2. Deleting a virtual builtin prototype method + touching another property
+    //    must never re-intern the pre-deletion shape and serve the deleted method.
+    let delete_virtual_src = r#"
+        var savedPush = Array.prototype.push;
+        var savedSlice = String.prototype.slice;
+        var a = [];
+        var hitUndefined = 0;
+        var strUndefined = 0;
+        for (var i = 0; i < 12; i++) {
+            if (i === 6) {
+                delete Array.prototype.push;
+                var _touchArr = a.pop;
+                delete String.prototype.slice;
+                var _touchStr = "hi".substr;
+            }
+            var p = a.push;
+            if (p === undefined) {
+                hitUndefined = hitUndefined + 1;
+            }
+            var sl = "hi".slice;
+            if (sl === undefined) {
+                strUndefined = strUndefined + 1;
+            }
+        }
+        Array.prototype.push = savedPush;
+        String.prototype.slice = savedSlice;
+        hitUndefined * 10 + strUndefined;
+    "#;
+    let dm = lower_script(delete_virtual_src);
+    let dr = InterpreterCore::new(quickjs_config(500_000), "del-virt-r")
+        .execute(&dm)
+        .expect("Tier-R delete virtual proto");
+    let di = build_orchestrator(500_000)
+        .execute(&script_package(delete_virtual_src))
+        .expect("Tier-I delete virtual proto");
+    assert_eq!(dr.value, Value::Int(66));
+    assert_eq!(di.execution_value, "66");
+
+    // 3. An object with an own accessor must never alias `{}`'s shape and bypass its getter.
+    let accessor_alias_src = r#"
+        var proto = { k: 1 };
+        var plain = Object.create(proto);
+        var withGetter = Object.create(proto);
+        Object.defineProperty(withGetter, "k", {
+            get: function() { return 100; },
+            enumerable: true,
+            configurable: true
+        });
+        var acc = 0;
+        for (var i = 0; i < 10; i++) {
+            var cur = (i & 1) === 0 ? plain : withGetter;
+            acc = acc + cur.k;
+        }
+        acc;
+    "#;
+    let am = lower_script(accessor_alias_src);
+    let ar = InterpreterCore::new(quickjs_config(500_000), "acc-alias-r")
+        .execute(&am)
+        .expect("Tier-R accessor shape");
+    let ai = build_orchestrator(500_000)
+        .execute(&script_package(accessor_alias_src))
+        .expect("Tier-I accessor shape");
+    assert_eq!(ar.value, Value::Int(505));
+    assert_eq!(ai.execution_value, "505");
+
+    // 4. Non-writable `length` on an array must throw TypeError on `push` in Tier-I.
+    let readonly_len_src = r#"
+        var a = [1, 2];
+        Object.defineProperty(a, "length", { writable: false });
+        var caught = 0;
+        for (var i = 0; i < 6; i++) {
+            try {
+                a.push(9);
+            } catch (e) {
+                caught = caught + 1;
+            }
+        }
+        caught * 10 + a.length;
+    "#;
+    let rm = lower_script(readonly_len_src);
+    let rr = InterpreterCore::new(quickjs_config(500_000), "ro-len-r")
+        .execute(&rm)
+        .expect("Tier-R readonly length");
+    let ri = build_orchestrator(500_000)
+        .execute(&script_package(readonly_len_src))
+        .expect("Tier-I readonly length");
+    assert_eq!(rr.value, Value::Int(62));
+    assert_eq!(ri.execution_value, "62");
+
+    // 5. `RegExp.prototype.test` must still run `ToLength(Get(R, "lastIndex"))`
+    //    and throw TypeError for Symbol/BigInt lastIndex on non-global regexes.
+    let regexp_li_src = r#"
+        var r1 = /abc/;
+        r1.lastIndex = Symbol("li");
+        var r2 = /abc/;
+        r2.lastIndex = 1n;
+        var symCaught = 0;
+        var biCaught = 0;
+        for (var i = 0; i < 6; i++) {
+            try {
+                r1.test("abc");
+            } catch (e) {
+                symCaught = symCaught + 1;
+            }
+            try {
+                r2.test("abc");
+            } catch (e) {
+                biCaught = biCaught + 1;
+            }
+        }
+        symCaught * 10 + biCaught;
+    "#;
+    let rlm = lower_script(regexp_li_src);
+    let rlr = InterpreterCore::new(quickjs_config(500_000), "re-li-r")
+        .execute(&rlm)
+        .expect("Tier-R regexp lastIndex");
+    let rli = build_orchestrator(500_000)
+        .execute(&script_package(regexp_li_src))
+        .expect("Tier-I regexp lastIndex");
+    assert_eq!(rlr.value, Value::Int(66));
+    assert_eq!(rli.execution_value, "66");
+
+    // 6. `JSON.stringify` must invoke own `fn.toJSON` and `Function.prototype.toJSON`
+    //    at root, inside objects, and inside arrays.
+    let fn_to_json_src = r#"
+        var f = function() {};
+        f.toJSON = function() { return "own-fn"; };
+        var ownRoot = JSON.stringify(f);
+        var ownObj = JSON.stringify({ f: f });
+        var ownArr = JSON.stringify([f]);
+        Function.prototype.toJSON = function() { return "proto-fn"; };
+        var g = function() {};
+        var protoRoot = JSON.stringify(g);
+        var protoObj = JSON.stringify({ g: g });
+        var protoArr = JSON.stringify([g]);
+        delete Function.prototype.toJSON;
+        ownRoot + "|" + ownObj + "|" + ownArr + "|" + protoRoot + "|" + protoObj + "|" + protoArr;
+    "#;
+    let fm = lower_script(fn_to_json_src);
+    let fr = InterpreterCore::new(quickjs_config(500_000), "fn-tojson-r")
+        .execute(&fm)
+        .expect("Tier-R fn toJSON");
+    let fi = build_orchestrator(500_000)
+        .execute(&script_package(fn_to_json_src))
+        .expect("Tier-I fn toJSON");
+    let expected = "\"own-fn\"|{\"f\":\"own-fn\"}|[\"own-fn\"]|\"proto-fn\"|{\"g\":\"proto-fn\"}|[\"proto-fn\"]";
+    assert_eq!(fr.value, Value::Str(expected.into()));
+    assert_eq!(fi.execution_value, expected);
+}

@@ -1013,6 +1013,173 @@ mod lazy_seed_tests {
         );
     }
 
+    #[test]
+    fn wave5_fast_paths_preserve_pending_lazy_execution_seeds() {
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.max_registers = 32;
+        config.granted_capabilities = BTreeSet::from([
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+        ]);
+        let mut core = InterpreterCore::new(config, "lazy-seed-wave5-test");
+        let arr_id = core
+            .alloc_array_from_values(&[Value::Int(30), Value::Int(10), Value::Int(20)])
+            .expect("seed array allocation");
+        core.sync_estimated_memory_bytes().unwrap();
+
+        // 1. Primitive ASCII JSON.parse must not bump seed_epoch without
+        //    materializing pending lazy seeds.
+        let seed_prim = core
+            .capture_execution_seed()
+            .expect("capture lazy seed before JSON.parse primitive");
+        let parsed_prim = core
+            .try_json_parse_ascii_document("42", None)
+            .expect("primitive ASCII JSON.parse");
+        assert_eq!(parsed_prim, Some(Value::Int(42)));
+        assert!(seed_prim.is_lazy());
+        core.reset_execution_state_from_seed(&seed_prim)
+            .expect("lazy seed must survive primitive JSON.parse");
+
+        // 2. Container ASCII JSON.parse must materialize the lazy seed before
+        //    allocating and roll back cleanly on reset.
+        let obj_proto = core.ensure_builtin_prototype("Object").unwrap();
+        let arr_proto = core.ensure_builtin_prototype("Array").unwrap();
+        let seed_json = core
+            .capture_execution_seed()
+            .expect("capture lazy seed before JSON.parse container");
+        let parsed_container = core
+            .try_json_parse_ascii_document(r#"{"a":[1,2]}"#, Some((obj_proto, arr_proto)))
+            .expect("container ASCII JSON.parse");
+        assert!(matches!(parsed_container, Some(Value::Object(_))));
+        assert!(!seed_json.is_lazy());
+        core.reset_execution_state_from_seed(&seed_json)
+            .expect("container JSON.parse seed reset");
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+
+        let empty_mod = Ir3Module::new(ContentHash::compute(b"seed-fast-array"), "seed-fast-array");
+        // 3. ArrayPush fast path must materialize pending lazy seed before mutating heap.
+        core.write_reg(0, Value::Int(99)).unwrap();
+        let seed_push = core.capture_execution_seed().unwrap();
+        let push_ret = core
+            .dispatch_builtin_function(
+                &empty_mod,
+                &BuiltinFunction::new_kind(BuiltinFunctionKind::ArrayPush),
+                RegRange { start: 0, count: 1 },
+                Some(Value::Object(arr_id)),
+                None,
+            )
+            .expect("ArrayPush with lazy seed");
+        assert_eq!(push_ret, Value::Int(4));
+        assert!(!seed_push.is_lazy());
+        core.reset_execution_state_from_seed(&seed_push)
+            .expect("ArrayPush lazy seed reset");
+        assert_eq!(core.array_like_length(arr_id).unwrap(), 3);
+
+        // 4. ArrayPop with pending lazy seed must materialize cleanly and restore on reset.
+        let seed_pop = core.capture_execution_seed().unwrap();
+        let pop_ret = core
+            .dispatch_builtin_function(
+                &empty_mod,
+                &BuiltinFunction::new_kind(BuiltinFunctionKind::ArrayPop),
+                RegRange { start: 0, count: 0 },
+                Some(Value::Object(arr_id)),
+                None,
+            )
+            .expect("ArrayPop with lazy seed");
+        assert_eq!(pop_ret, Value::Int(20));
+        assert!(!seed_pop.is_lazy());
+        core.reset_execution_state_from_seed(&seed_pop)
+            .expect("ArrayPop lazy seed reset");
+        assert_eq!(core.array_like_length(arr_id).unwrap(), 3);
+
+        // 5. ArrayShift with pending lazy seed must materialize cleanly and restore on reset.
+        let seed_shift = core.capture_execution_seed().unwrap();
+        let shift_ret = core
+            .dispatch_builtin_function(
+                &empty_mod,
+                &BuiltinFunction::new_kind(BuiltinFunctionKind::ArrayShift),
+                RegRange { start: 0, count: 0 },
+                Some(Value::Object(arr_id)),
+                None,
+            )
+            .expect("ArrayShift with lazy seed");
+        assert_eq!(shift_ret, Value::Int(30));
+        assert!(!seed_shift.is_lazy());
+        core.reset_execution_state_from_seed(&seed_shift)
+            .expect("ArrayShift lazy seed reset");
+        assert_eq!(core.array_like_length(arr_id).unwrap(), 3);
+        assert_eq!(
+            core.heap
+                .get(arr_id.0 as usize)
+                .and_then(|o| o.properties.get_index(0)),
+            Some(&Value::Int(30))
+        );
+
+        // 6. Dense leaf Array.prototype.sort must materialize pending lazy seed
+        //    before in-place overwrite and restore unsorted order on reset.
+        let mut sort_mod =
+            Ir3Module::new(ContentHash::compute(b"seed-fast-sort"), "seed-fast-sort");
+        sort_mod.instructions = vec![
+            Ir3Instruction::Halt,
+            Ir3Instruction::Sub {
+                dst: 2,
+                lhs: 0,
+                rhs: 1,
+            },
+            Ir3Instruction::Return { value: 2 },
+        ];
+        sort_mod.function_table = vec![
+            crate::ir_contract::Ir3FunctionDesc {
+                entry: 0,
+                arity: 0,
+                frame_size: 4,
+                name: Some("main".to_string()),
+                is_generator: false,
+                rest_param_index: None,
+            },
+            crate::ir_contract::Ir3FunctionDesc {
+                entry: 1,
+                arity: 2,
+                frame_size: 4,
+                name: Some("cmp".to_string()),
+                is_generator: false,
+                rest_param_index: None,
+            },
+        ];
+        core.write_reg(0, Value::Function(1)).unwrap();
+        let seed_sort = core.capture_execution_seed().unwrap();
+        core.dispatch_builtin_function(
+            &sort_mod,
+            &BuiltinFunction::new_kind(BuiltinFunctionKind::ArraySort),
+            RegRange { start: 0, count: 1 },
+            Some(Value::Object(arr_id)),
+            None,
+        )
+        .expect("ArraySort dense leaf with lazy seed");
+        assert!(!seed_sort.is_lazy());
+        assert_eq!(
+            core.heap
+                .get(arr_id.0 as usize)
+                .and_then(|o| o.properties.get_index(0)),
+            Some(&Value::Int(10))
+        );
+        core.reset_execution_state_from_seed(&seed_sort)
+            .expect("ArraySort lazy seed reset");
+        assert_eq!(
+            core.heap
+                .get(arr_id.0 as usize)
+                .and_then(|o| o.properties.get_index(0)),
+            Some(&Value::Int(30))
+        );
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
     fn expected_capture_total(core: &InterpreterCore) -> u64 {
         core.estimated_memory_bytes()
             .saturating_add(InterpreterCore::pending_execution_seed_entry_bytes())

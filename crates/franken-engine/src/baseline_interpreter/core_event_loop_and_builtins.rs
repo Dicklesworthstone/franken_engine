@@ -2480,6 +2480,7 @@ impl InterpreterCore {
     /// invokes `cb` with no arguments at the next microtask checkpoint.
     /// Preserves any active execution-context IFC label so `queueMicrotask`
     /// cannot launder secrets across a microtask boundary.
+    #[cfg(test)]
     pub(super) fn queue_microtask_from_value(
         &mut self,
         callback: &Value,
@@ -12433,6 +12434,12 @@ impl InterpreterCore {
             .heap
             .get(regexp_id.0 as usize)
             .and_then(|object| object.properties.get("lastIndex").cloned());
+        if let Some(value @ (Value::Symbol(_) | Value::BigInt(_))) = stored.as_ref() {
+            return Err(InterpreterError::TypeError {
+                expected: "lastIndex convertible to a number".to_string(),
+                got: value.type_name().to_string(),
+            });
+        }
         let Some(value) = stored.filter(Value::is_object_like) else {
             return Ok(None);
         };

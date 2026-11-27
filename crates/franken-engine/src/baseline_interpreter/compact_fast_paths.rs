@@ -358,18 +358,21 @@ fn compile_fast_instruction(instruction: &Ir3Instruction) -> Option<FastOp> {
     }
 }
 
+/// Compiled Tier-I fast-path artifacts for an `Ir3Module`.
+pub(super) struct CompiledFastProgram {
+    pub(super) ops: Arc<[FastOp]>,
+    pub(super) scc_ids: Arc<[u32]>,
+    pub(super) quanta: Arc<[CompactLoopQuantum]>,
+    pub(super) fast_call_fns: Arc<[FastCallFnMeta]>,
+}
+
 /// Compile the `FastOp` side table, weighted Tarjan SCC + Kahn AARA loop
 /// quanta, and verified fast-call function metadata for `module`.
 pub(super) fn compile_fast_program(
     module: &Ir3Module,
     frame_widths_verified: bool,
     scope_inert_leaves: &[bool],
-) -> (
-    Arc<[FastOp]>,
-    Arc<[u32]>,
-    Arc<[CompactLoopQuantum]>,
-    Arc<[FastCallFnMeta]>,
-) {
+) -> CompiledFastProgram {
     let ops: Vec<FastOp> = module
         .instructions
         .iter()
@@ -378,7 +381,12 @@ pub(super) fn compile_fast_program(
     let (scc_ids, quanta) = compute_fast_tarjan_loop_quanta(&ops);
     let fast_call_fns =
         compute_fast_call_fn_meta(module, &ops, frame_widths_verified, scope_inert_leaves);
-    (ops.into(), scc_ids, quanta, fast_call_fns.into())
+    CompiledFastProgram {
+        ops: ops.into(),
+        scc_ids,
+        quanta,
+        fast_call_fns: fast_call_fns.into(),
+    }
 }
 
 fn compute_fast_call_fn_meta(
@@ -892,7 +900,7 @@ impl InterpreterCore {
                         key: key.clone(),
                         slot: prop_slot,
                     };
-                    *current_slot = IpIcSlot::PolyPropRead(Box::new(vec![existing, new_entry]));
+                    *current_slot = IpIcSlot::PolyPropRead(vec![existing, new_entry]);
                 }
             }
             IpIcSlot::PolyPropRead(entries) => {
@@ -939,16 +947,17 @@ impl InterpreterCore {
         if receiver_meta.key_slots.contains_key(key_str) {
             return None;
         }
-        let (is_array, receiver_proto, is_null_proto, has_own) = {
+        let (is_array, receiver_proto, is_null_proto, has_brand, has_own) = {
             let obj = self.heap.get(object_id.0 as usize)?;
             (
                 obj.is_array,
                 obj.prototype,
                 obj.is_null_prototype,
+                obj.brand().is_some(),
                 obj.properties.get(key_str).is_some(),
             )
         };
-        if is_null_proto || has_own {
+        if is_null_proto || has_own || (receiver_proto.is_none() && has_brand) {
             return None;
         }
         let prop_key = RuntimePropertyKey::String(key.clone());
@@ -975,11 +984,16 @@ impl InterpreterCore {
                 .get(proto_id.0 as usize)
                 .and_then(|o| o.properties.get(key_str))
                 .cloned();
-            let val = if let Some(v) = raw_own {
+            let (val, proto_slot) = if let Some(v) = raw_own {
                 if matches!(v, Value::Accessor { .. }) {
                     return None;
                 }
-                v
+                let (slot, _) = *self
+                    .shape_table
+                    .meta(proto_shape_id)?
+                    .key_slots
+                    .get(key_str)?;
+                (v, Some(slot))
             } else {
                 let skip_buffer = self.builtin_prototypes.get("Buffer") == Some(&proto_id)
                     && key_str != "constructor"
@@ -987,7 +1001,10 @@ impl InterpreterCore {
                 if skip_buffer {
                     return None;
                 }
-                self.canonical_prototype_virtual_property(proto_id, &prop_key)?
+                (
+                    self.canonical_prototype_virtual_property(proto_id, &prop_key)?,
+                    None,
+                )
             };
             let cacheable = match &val {
                 Value::BuiltinFunction(b) => b.bound_object.is_none(),
@@ -1003,6 +1020,7 @@ impl InterpreterCore {
                 receiver_proto,
                 proto_id: Some(proto_id),
                 proto_shape_id,
+                proto_slot,
                 key: key.clone(),
                 value: val.clone(),
                 witness: Some(witness),
@@ -1022,6 +1040,7 @@ impl InterpreterCore {
                 receiver_proto: None,
                 proto_id: None,
                 proto_shape_id: 0,
+                proto_slot: None,
                 key: key.clone(),
                 value: val.clone(),
                 witness: None,
@@ -1056,13 +1075,21 @@ impl InterpreterCore {
                 .get(proto_id.0 as usize)
                 .and_then(|o| o.properties.get(key_str))
                 .cloned();
-            let val = if let Some(v) = raw_own {
+            let (val, proto_slot) = if let Some(v) = raw_own {
                 if matches!(v, Value::Accessor { .. }) {
                     return None;
                 }
-                v
+                let (slot, _) = *self
+                    .shape_table
+                    .meta(proto_shape_id)?
+                    .key_slots
+                    .get(key_str)?;
+                (v, Some(slot))
             } else {
-                self.canonical_prototype_virtual_property(proto_id, &prop_key)?
+                (
+                    self.canonical_prototype_virtual_property(proto_id, &prop_key)?,
+                    None,
+                )
             };
             let cacheable = match &val {
                 Value::BuiltinFunction(b) => b.bound_object.is_none(),
@@ -1077,6 +1104,7 @@ impl InterpreterCore {
                 key: key.clone(),
                 proto_id: Some(proto_id),
                 proto_shape_id,
+                proto_slot,
                 value: val.clone(),
                 witness: Some(witness),
             };
@@ -1088,6 +1116,7 @@ impl InterpreterCore {
             key: key.clone(),
             proto_id: None,
             proto_shape_id: 0,
+            proto_slot: None,
             value: val.clone(),
             witness: None,
         };
@@ -2295,6 +2324,7 @@ impl InterpreterCore {
                                     receiver_proto,
                                     proto_id,
                                     proto_shape_id,
+                                    proto_slot,
                                     key,
                                     value,
                                     witness,
@@ -2303,6 +2333,8 @@ impl InterpreterCore {
                                         self.heap.value.get(oid.0 as usize).is_some_and(|obj| {
                                             !obj.is_null_prototype
                                                 && obj.prototype == *receiver_proto
+                                                && (receiver_proto.is_some()
+                                                    || obj.brand().is_none())
                                                 && match proto_id {
                                                     Some(pid) => {
                                                         self.heap
@@ -2326,7 +2358,26 @@ impl InterpreterCore {
                                                     }
                                                 }
                                         });
-                                    if proto_ok {
+                                    let resolved = if !proto_ok {
+                                        None
+                                    } else if let (Some(pid), Some(slot)) = (proto_id, proto_slot) {
+                                        self.heap
+                                            .value
+                                            .get(pid.0 as usize)
+                                            .and_then(|o| o.properties.get_ordinary_slot(*slot))
+                                            .and_then(|v| match v {
+                                                Value::BuiltinFunction(b) => {
+                                                    b.bound_object.is_none().then(|| v.clone())
+                                                }
+                                                Value::Closure(cid) => (!closure_meta
+                                                    .contains_key(cid))
+                                                .then(|| v.clone()),
+                                                other => copy_fast_value(other),
+                                            })
+                                    } else {
+                                        Some(value.clone())
+                                    };
+                                    if let Some(resolved_val) = resolved {
                                         if let Some(w) = witness {
                                             w.fold_into(
                                                 &mut self
@@ -2343,7 +2394,7 @@ impl InterpreterCore {
                                                 1,
                                             );
                                         }
-                                        Some(value.clone())
+                                        Some(resolved_val)
                                     } else {
                                         None
                                     }
@@ -2475,6 +2526,7 @@ impl InterpreterCore {
                                     key,
                                     proto_id,
                                     proto_shape_id,
+                                    proto_slot,
                                     value,
                                     witness,
                                 } if key == key_js => {
@@ -2486,7 +2538,27 @@ impl InterpreterCore {
                                         }
                                         None => !self.builtin_prototypes.contains_key("String"),
                                     };
-                                    if valid {
+                                    let resolved = if !valid {
+                                        None
+                                    } else if let (Some(pid), Some(slot)) = (proto_id, proto_slot) {
+                                        self.heap
+                                            .value
+                                            .get(pid.0 as usize)
+                                            .and_then(|o| o.properties.get_ordinary_slot(*slot))
+                                            .and_then(|v| match v {
+                                                Value::BuiltinFunction(b) => {
+                                                    b.bound_object.is_none().then(|| v.clone())
+                                                }
+                                                Value::Closure(cid) => (!self
+                                                    .closure_method_metadata
+                                                    .contains_key(cid))
+                                                .then(|| v.clone()),
+                                                other => copy_fast_value(other),
+                                            })
+                                    } else {
+                                        Some(value.clone())
+                                    };
+                                    if let Some(resolved_val) = resolved {
                                         if let Some(w) = witness {
                                             w.fold_into(
                                                 &mut self
@@ -2494,7 +2566,7 @@ impl InterpreterCore {
                                                     .deterministic_witness,
                                             );
                                         }
-                                        Some(value.clone())
+                                        Some(resolved_val)
                                     } else {
                                         None
                                     }

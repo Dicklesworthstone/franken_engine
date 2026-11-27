@@ -312,23 +312,21 @@ impl ShapeTable {
         is_builtin_prototype: bool,
     ) -> u32 {
         // Require Public-only property labels (sparse map empty) so IC reads
-        // never bypass stored IFC labels.
-        if !object.property_labels.exact_is_empty() {
+        // never bypass stored IFC labels, and no deleted canonical prototype
+        // virtual keys so deleting a prototype method never re-interns a
+        // pre-deletion shape.
+        if !object.property_labels.exact_is_empty() || !object.deleted_virtual_keys.is_empty() {
             return SHAPE_ID_UNVERIFIED;
         }
         let ordinary_entries = object.properties.ordinary_slot_entries();
         let mut slots = Vec::with_capacity(ordinary_entries.len());
         for (name, slot, value) in &ordinary_entries {
-            if *name == "__proto__" {
-                continue;
+            if *name == "__proto__" || matches!(value, Value::Accessor { .. }) {
+                return SHAPE_ID_UNVERIFIED;
             }
             let Ok(slot_u32) = u32::try_from(*slot) else {
                 return SHAPE_ID_UNVERIFIED;
             };
-            let is_accessor = matches!(value, Value::Accessor { .. });
-            if is_accessor {
-                continue;
-            }
             let writable = !object.is_frozen
                 && !(object.is_array && *name == "length")
                 && object
@@ -406,7 +404,7 @@ pub(super) enum IpIcSlot {
         witness: PropertyWitnessWords,
     },
     /// Up to 4-entry polymorphic own-property read cache.
-    PolyPropRead(Box<Vec<PolyPropEntry>>),
+    PolyPropRead(Vec<PolyPropEntry>),
     /// Monomorphic own writable property overwrite (`SetProperty`/`SetPropertySloppy`).
     PropWrite {
         shape_id: u32,
@@ -425,21 +423,27 @@ pub(super) enum IpIcSlot {
     /// Monomorphic depth-1 prototype method read (`GetProperty`) for plain
     /// objects/arrays/RegExps. When `proto_id` is `None`, represents the
     /// unmaterialized implicit `Array.prototype` fallback (witness folds
-    /// `(key, receiver_id, depth=1)`).
+    /// `(key, receiver_id, depth=1)`). When `proto_slot` is `Some(slot)`, the
+    /// property is an own ordinary slot on `proto_id` and hits read the live
+    /// slot value so shape-preserving in-place writes stay coherent.
     ProtoMethod {
         receiver_shape_id: u32,
         receiver_proto: Option<ObjectId>,
         proto_id: Option<ObjectId>,
         proto_shape_id: u32,
+        proto_slot: Option<usize>,
         key: JsString,
         value: Value,
         witness: Option<PropertyWitnessWords>,
     },
     /// Monomorphic `String.prototype` method read (`GetProperty` on `Value::Str`).
+    /// When `proto_slot` is `Some(slot)`, hits read the live ordinary slot on
+    /// `proto_id` so shape-preserving in-place writes stay coherent.
     StringProtoMethod {
         key: JsString,
         proto_id: Option<ObjectId>,
         proto_shape_id: u32,
+        proto_slot: Option<usize>,
         value: Value,
         witness: Option<PropertyWitnessWords>,
     },

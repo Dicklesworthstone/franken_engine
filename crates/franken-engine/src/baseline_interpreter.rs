@@ -9198,9 +9198,12 @@ impl Heap {
         if !slot.object.is_array
             || slot.object.is_frozen
             || !slot.object.extensible()
+            || slot.object.brand().is_some()
+            || slot.object.typed_array.is_some()
             || slot.object.cached_dense_length != Some(elem_index)
             || slot.object.properties.exact_len() != slot.object.properties.len()
             || !slot.object.property_labels.exact_is_empty()
+            || !slot.object.property_attributes.values().all(|a| a.writable)
             || slot.object.properties.get_index(elem_index).is_some()
         {
             return Err(value);
@@ -9256,9 +9259,12 @@ impl Heap {
         if !slot.object.is_array
             || slot.object.is_frozen
             || !slot.object.extensible()
+            || slot.object.brand().is_some()
+            || slot.object.typed_array.is_some()
             || slot.object.cached_dense_length != Some(elem_index)
             || slot.object.properties.exact_len() != slot.object.properties.len()
             || !slot.object.property_labels.exact_is_empty()
+            || !slot.object.property_attributes.values().all(|a| a.writable)
             || slot.object.properties.get_index(elem_index).is_some()
         {
             return Err(value);
@@ -15371,12 +15377,16 @@ impl CompactTier1Program {
             cells[idx].aara_block_run = run;
         }
         let (loop_scc_ids, loop_quanta) = Self::compute_tarjan_loop_quanta(&cells);
-        let (fast_ops, fast_loop_scc_ids, fast_loop_quanta, fast_call_fns) =
-            compact_fast_paths::compile_fast_program(
-                module,
-                verified_function_frame_clear_width.is_some(),
-                &verified_scope_inert_leaf_functions,
-            );
+        let compact_fast_paths::CompiledFastProgram {
+            ops: fast_ops,
+            scc_ids: fast_loop_scc_ids,
+            quanta: fast_loop_quanta,
+            fast_call_fns,
+        } = compact_fast_paths::compile_fast_program(
+            module,
+            verified_function_frame_clear_width.is_some(),
+            &verified_scope_inert_leaf_functions,
+        );
         let instructions: Arc<[CompactTier1Instruction]> = cells.into();
         let source_module_hash = source_hash.unwrap_or_else(|| module.content_hash());
         debug_assert_eq!(source_module_hash, module.content_hash());

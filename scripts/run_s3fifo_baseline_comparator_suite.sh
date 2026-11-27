@@ -246,19 +246,19 @@ verify_bundle() {
 
 run_mode() {
   local -a check_cmd=(
-    cargo check -p frankenengine-engine --lib --test module_cache_integration --bin franken_s3fifo_baseline_comparator # rch-cargo-allow: passed to run_step -> run_rch
+    cargo check -p frankenengine-engine --features governance-surfaces --lib --test module_cache_integration --bin franken_s3fifo_baseline_comparator # rch-cargo-allow: passed to run_step -> run_rch
   )
   local -a lib_test_cmd=(
-    cargo test -p frankenengine-engine --lib module_cache::tests:: -- --nocapture # rch-cargo-allow: passed to run_step -> run_rch
+    cargo test -p frankenengine-engine --features governance-surfaces --lib module_cache::tests:: -- --nocapture # rch-cargo-allow: passed to run_step -> run_rch
   )
   local -a integration_test_cmd=(
-    cargo test -p frankenengine-engine --test module_cache_integration -- --nocapture # rch-cargo-allow: passed to run_step -> run_rch
+    cargo test -p frankenengine-engine --features governance-surfaces --test module_cache_integration -- --nocapture # rch-cargo-allow: passed to run_step -> run_rch
   )
   local -a clippy_cmd=(
-    cargo clippy -p frankenengine-engine --lib --test module_cache_integration --bin franken_s3fifo_baseline_comparator -- -D warnings # rch-cargo-allow: passed to run_step -> run_rch
+    cargo clippy -p frankenengine-engine --features governance-surfaces --lib --test module_cache_integration --bin franken_s3fifo_baseline_comparator -- -D warnings # rch-cargo-allow: passed to run_step -> run_rch
   )
   local -a run_bin_cmd=(
-    cargo run -p frankenengine-engine --bin franken_s3fifo_baseline_comparator -- # rch-cargo-allow: passed to run_step -> run_rch
+    cargo run -p frankenengine-engine --features governance-surfaces --bin franken_s3fifo_baseline_comparator -- # rch-cargo-allow: passed to run_step -> run_rch
     --artifact-dir "${run_dir}"
     --trace-id "${trace_id}"
     --decision-id "${decision_id}"

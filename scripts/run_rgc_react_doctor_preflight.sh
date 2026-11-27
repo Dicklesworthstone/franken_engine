@@ -63,14 +63,18 @@ if [[ "$contract_policy_id" != "$policy_id" ]]; then
   exit 1
 fi
 
-if ! command -v rch >/dev/null 2>&1 \
-  && [[ "${GITHUB_ACTIONS:-}" != "true" && "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" != "1" ]]; then
-  echo "rch is required for RGC React doctor/preflight heavy commands" >&2
-  exit 2
+use_rch=true
+if ! command -v rch >/dev/null 2>&1; then
+  if [[ -n "${CI:-}" || "${GITHUB_ACTIONS:-}" == "true" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "rch is required for RGC React doctor/preflight heavy commands" >&2
+    exit 2
+  fi
 fi
 
 run_rch() {
-  if command -v rch >/dev/null 2>&1; then
+  if [[ "$use_rch" == true ]]; then
     timeout "${rch_timeout_seconds}" \
       rch exec --require-remote -- env \
       "RUSTUP_TOOLCHAIN=${toolchain}" \
@@ -169,19 +173,21 @@ run_step() {
     fi
   fi
 
-  if ! rch_reject_local_fallback "$log_path"; then
-    failed_command="${command_text} (rch-local-fallback-detected)"
-    return 1
-  fi
+  if [[ "$use_rch" == true ]]; then
+    if ! rch_reject_local_fallback "$log_path"; then
+      failed_command="${command_text} (rch-local-fallback-detected)"
+      return 1
+    fi
 
-  remote_exit_code="$(rch_remote_exit_code "$log_path" || true)"
-  if [[ -z "${remote_exit_code}" ]]; then
-    failed_command="${command_text} (missing-remote-exit-marker)"
-    return 1
-  fi
-  if [[ "${remote_exit_code}" != "${expected_remote_exit}" ]]; then
-    failed_command="${command_text} (expected-remote-exit=${expected_remote_exit}; remote-exit=${remote_exit_code})"
-    return 1
+    remote_exit_code="$(rch_remote_exit_code "$log_path" || true)"
+    if [[ -z "${remote_exit_code}" ]]; then
+      failed_command="${command_text} (missing-remote-exit-marker)"
+      return 1
+    fi
+    if [[ "${remote_exit_code}" != "${expected_remote_exit}" ]]; then
+      failed_command="${command_text} (expected-remote-exit=${expected_remote_exit}; remote-exit=${remote_exit_code})"
+      return 1
+    fi
   fi
 }
 
@@ -191,33 +197,33 @@ run_mode() {
       run_step \
         "cargo check -p frankenengine-engine --test rgc_react_doctor_preflight --test react_doctor_preflight_integration --test react_doctor_preflight_enrichment_integration" \
         0 \
-        cargo check -p frankenengine-engine --test rgc_react_doctor_preflight --test react_doctor_preflight_integration --test react_doctor_preflight_enrichment_integration # rch-cargo-allow: delegated to run_step -> run_rch
+        cargo check -p frankenengine-engine --features governance-surfaces --test rgc_react_doctor_preflight --test react_doctor_preflight_integration --test react_doctor_preflight_enrichment_integration # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     test)
       run_step \
         "cargo test -p frankenengine-engine --test rgc_react_doctor_preflight --test react_doctor_preflight_integration --test react_doctor_preflight_enrichment_integration" \
         0 \
-        cargo test -p frankenengine-engine --test rgc_react_doctor_preflight --test react_doctor_preflight_integration --test react_doctor_preflight_enrichment_integration # rch-cargo-allow: delegated to run_step -> run_rch
+        cargo test -p frankenengine-engine --features governance-surfaces --test rgc_react_doctor_preflight --test react_doctor_preflight_integration --test react_doctor_preflight_enrichment_integration # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     clippy)
       run_step \
         "cargo clippy -p frankenengine-engine --test rgc_react_doctor_preflight --test react_doctor_preflight_integration --test react_doctor_preflight_enrichment_integration -- -D warnings" \
         0 \
-        cargo clippy -p frankenengine-engine --test rgc_react_doctor_preflight --test react_doctor_preflight_integration --test react_doctor_preflight_enrichment_integration -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test rgc_react_doctor_preflight --test react_doctor_preflight_integration --test react_doctor_preflight_enrichment_integration -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     ci)
       run_step \
         "cargo check -p frankenengine-engine --test rgc_react_doctor_preflight --test react_doctor_preflight_integration --test react_doctor_preflight_enrichment_integration" \
         0 \
-        cargo check -p frankenengine-engine --test rgc_react_doctor_preflight --test react_doctor_preflight_integration --test react_doctor_preflight_enrichment_integration # rch-cargo-allow: delegated to run_step -> run_rch
+        cargo check -p frankenengine-engine --features governance-surfaces --test rgc_react_doctor_preflight --test react_doctor_preflight_integration --test react_doctor_preflight_enrichment_integration # rch-cargo-allow: delegated to run_step -> run_rch
       run_step \
         "cargo test -p frankenengine-engine --test rgc_react_doctor_preflight --test react_doctor_preflight_integration --test react_doctor_preflight_enrichment_integration" \
         0 \
-        cargo test -p frankenengine-engine --test rgc_react_doctor_preflight --test react_doctor_preflight_integration --test react_doctor_preflight_enrichment_integration # rch-cargo-allow: delegated to run_step -> run_rch
+        cargo test -p frankenengine-engine --features governance-surfaces --test rgc_react_doctor_preflight --test react_doctor_preflight_integration --test react_doctor_preflight_enrichment_integration # rch-cargo-allow: delegated to run_step -> run_rch
       run_step \
         "cargo clippy -p frankenengine-engine --test rgc_react_doctor_preflight --test react_doctor_preflight_integration --test react_doctor_preflight_enrichment_integration -- -D warnings" \
         0 \
-        cargo clippy -p frankenengine-engine --test rgc_react_doctor_preflight --test react_doctor_preflight_integration --test react_doctor_preflight_enrichment_integration -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test rgc_react_doctor_preflight --test react_doctor_preflight_integration --test react_doctor_preflight_enrichment_integration -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     *)
       echo "usage: $0 [check|test|clippy|ci]" >&2
@@ -241,7 +247,7 @@ EOF_TRACE
 
 emit_support_artifacts() {
   local emit_label="env RGC_REACT_DOCTOR_PREFLIGHT_SUPPORT_CONTRACT_PATH=${support_contract_path} RGC_REACT_DOCTOR_PREFLIGHT_SUPPORT_REPRO_INDEX_PATH=${support_repro_index_path} cargo test -p frankenengine-engine --test rgc_react_doctor_preflight rgc_912b_emit_support_artifacts_for_runner -- --exact --nocapture" # rch-cargo-allow: display label for run_step -> run_rch
-  local -a emit_cmd=(cargo test -p frankenengine-engine --test rgc_react_doctor_preflight rgc_912b_emit_support_artifacts_for_runner -- --exact --nocapture) # rch-cargo-allow: delegated to run_step -> run_rch
+  local -a emit_cmd=(cargo test -p frankenengine-engine --features governance-surfaces --test rgc_react_doctor_preflight rgc_912b_emit_support_artifacts_for_runner -- --exact --nocapture) # rch-cargo-allow: delegated to run_step -> run_rch
   run_step \
     "$emit_label" \
     0 \

@@ -8,7 +8,7 @@ source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
 artifact_root="${RGC_REACT_REPRO_TRIAGE_ARTIFACT_ROOT:-artifacts/rgc_react_repro_triage}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -62,18 +62,38 @@ if [[ "$contract_policy_id" != "$policy_id" ]]; then
   exit 1
 fi
 
+use_rch=true
 if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for RGC React repro triage heavy commands" >&2
-  exit 2
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "rch is required for RGC React repro triage heavy commands" >&2
+    exit 2
+  fi
 fi
 
 run_rch() {
-  timeout "${rch_timeout_seconds}" \
-    rch exec -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "CARGO_TERM_COLOR=never" \
-    "$@"
+  if [[ "$use_rch" == true ]]; then
+    timeout "${rch_timeout_seconds}" \
+      rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "CARGO_TERM_COLOR=never" \
+      "$@"
+  else
+    timeout "${rch_timeout_seconds}" \
+      env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "CARGO_TERM_COLOR=never" \
+      "$@"
+  fi
 }
 
 rch_strip_ansi() {
@@ -152,19 +172,21 @@ run_step() {
     fi
   fi
 
-  if ! rch_reject_local_fallback "$log_path"; then
-    failed_command="${command_text} (rch-local-fallback-detected)"
-    return 1
-  fi
+  if [[ "$use_rch" == true ]]; then
+    if ! rch_reject_local_fallback "$log_path"; then
+      failed_command="${command_text} (rch-local-fallback-detected)"
+      return 1
+    fi
 
-  remote_exit_code="$(rch_remote_exit_code "$log_path" || true)"
-  if [[ -z "${remote_exit_code}" ]]; then
-    failed_command="${command_text} (missing-remote-exit-marker)"
-    return 1
-  fi
-  if [[ "${remote_exit_code}" != "${expected_remote_exit}" ]]; then
-    failed_command="${command_text} (expected-remote-exit=${expected_remote_exit}; remote-exit=${remote_exit_code})"
-    return 1
+    remote_exit_code="$(rch_remote_exit_code "$log_path" || true)"
+    if [[ -z "${remote_exit_code}" ]]; then
+      failed_command="${command_text} (missing-remote-exit-marker)"
+      return 1
+    fi
+    if [[ "${remote_exit_code}" != "${expected_remote_exit}" ]]; then
+      failed_command="${command_text} (expected-remote-exit=${expected_remote_exit}; remote-exit=${remote_exit_code})"
+      return 1
+    fi
   fi
 }
 
@@ -172,35 +194,35 @@ run_mode() {
   case "$mode" in
     check)
       run_step \
-        "cargo check -p frankenengine-engine --test rgc_react_repro_triage --test minimized_repro_extraction_integration --test minimized_repro_extraction_enrichment_integration --test react_repro_triage_integration --test react_repro_triage_enrichment_integration" \
+        "cargo check -p frankenengine-engine --features governance-surfaces --test rgc_react_repro_triage --test minimized_repro_extraction_integration --test minimized_repro_extraction_enrichment_integration --test react_repro_triage_integration --test react_repro_triage_enrichment_integration" \
         0 \
-        cargo check -p frankenengine-engine --test rgc_react_repro_triage --test minimized_repro_extraction_integration --test minimized_repro_extraction_enrichment_integration --test react_repro_triage_integration --test react_repro_triage_enrichment_integration
+        cargo check -p frankenengine-engine --features governance-surfaces --test rgc_react_repro_triage --test minimized_repro_extraction_integration --test minimized_repro_extraction_enrichment_integration --test react_repro_triage_integration --test react_repro_triage_enrichment_integration # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     test)
       run_step \
-        "cargo test -p frankenengine-engine --test rgc_react_repro_triage --test minimized_repro_extraction_integration --test minimized_repro_extraction_enrichment_integration --test react_repro_triage_integration --test react_repro_triage_enrichment_integration" \
+        "cargo test -p frankenengine-engine --features governance-surfaces --test rgc_react_repro_triage --test minimized_repro_extraction_integration --test minimized_repro_extraction_enrichment_integration --test react_repro_triage_integration --test react_repro_triage_enrichment_integration" \
         0 \
-        cargo test -p frankenengine-engine --test rgc_react_repro_triage --test minimized_repro_extraction_integration --test minimized_repro_extraction_enrichment_integration --test react_repro_triage_integration --test react_repro_triage_enrichment_integration
+        cargo test -p frankenengine-engine --features governance-surfaces --test rgc_react_repro_triage --test minimized_repro_extraction_integration --test minimized_repro_extraction_enrichment_integration --test react_repro_triage_integration --test react_repro_triage_enrichment_integration # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     clippy)
       run_step \
-        "cargo clippy -p frankenengine-engine --test rgc_react_repro_triage --test minimized_repro_extraction_integration --test minimized_repro_extraction_enrichment_integration --test react_repro_triage_integration --test react_repro_triage_enrichment_integration -- -D warnings" \
+        "cargo clippy -p frankenengine-engine --features governance-surfaces --test rgc_react_repro_triage --test minimized_repro_extraction_integration --test minimized_repro_extraction_enrichment_integration --test react_repro_triage_integration --test react_repro_triage_enrichment_integration -- -D warnings" \
         0 \
-        cargo clippy -p frankenengine-engine --test rgc_react_repro_triage --test minimized_repro_extraction_integration --test minimized_repro_extraction_enrichment_integration --test react_repro_triage_integration --test react_repro_triage_enrichment_integration -- -D warnings
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test rgc_react_repro_triage --test minimized_repro_extraction_integration --test minimized_repro_extraction_enrichment_integration --test react_repro_triage_integration --test react_repro_triage_enrichment_integration -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     ci)
       run_step \
-        "cargo check -p frankenengine-engine --test rgc_react_repro_triage --test minimized_repro_extraction_integration --test minimized_repro_extraction_enrichment_integration --test react_repro_triage_integration --test react_repro_triage_enrichment_integration" \
+        "cargo check -p frankenengine-engine --features governance-surfaces --test rgc_react_repro_triage --test minimized_repro_extraction_integration --test minimized_repro_extraction_enrichment_integration --test react_repro_triage_integration --test react_repro_triage_enrichment_integration" \
         0 \
-        cargo check -p frankenengine-engine --test rgc_react_repro_triage --test minimized_repro_extraction_integration --test minimized_repro_extraction_enrichment_integration --test react_repro_triage_integration --test react_repro_triage_enrichment_integration
+        cargo check -p frankenengine-engine --features governance-surfaces --test rgc_react_repro_triage --test minimized_repro_extraction_integration --test minimized_repro_extraction_enrichment_integration --test react_repro_triage_integration --test react_repro_triage_enrichment_integration # rch-cargo-allow: delegated to run_step -> run_rch
       run_step \
-        "cargo test -p frankenengine-engine --test rgc_react_repro_triage --test minimized_repro_extraction_integration --test minimized_repro_extraction_enrichment_integration --test react_repro_triage_integration --test react_repro_triage_enrichment_integration" \
+        "cargo test -p frankenengine-engine --features governance-surfaces --test rgc_react_repro_triage --test minimized_repro_extraction_integration --test minimized_repro_extraction_enrichment_integration --test react_repro_triage_integration --test react_repro_triage_enrichment_integration" \
         0 \
-        cargo test -p frankenengine-engine --test rgc_react_repro_triage --test minimized_repro_extraction_integration --test minimized_repro_extraction_enrichment_integration --test react_repro_triage_integration --test react_repro_triage_enrichment_integration
+        cargo test -p frankenengine-engine --features governance-surfaces --test rgc_react_repro_triage --test minimized_repro_extraction_integration --test minimized_repro_extraction_enrichment_integration --test react_repro_triage_integration --test react_repro_triage_enrichment_integration # rch-cargo-allow: delegated to run_step -> run_rch
       run_step \
-        "cargo clippy -p frankenengine-engine --test rgc_react_repro_triage --test minimized_repro_extraction_integration --test minimized_repro_extraction_enrichment_integration --test react_repro_triage_integration --test react_repro_triage_enrichment_integration -- -D warnings" \
+        "cargo clippy -p frankenengine-engine --features governance-surfaces --test rgc_react_repro_triage --test minimized_repro_extraction_integration --test minimized_repro_extraction_enrichment_integration --test react_repro_triage_integration --test react_repro_triage_enrichment_integration -- -D warnings" \
         0 \
-        cargo clippy -p frankenengine-engine --test rgc_react_repro_triage --test minimized_repro_extraction_integration --test minimized_repro_extraction_enrichment_integration --test react_repro_triage_integration --test react_repro_triage_enrichment_integration -- -D warnings
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test rgc_react_repro_triage --test minimized_repro_extraction_integration --test minimized_repro_extraction_enrichment_integration --test react_repro_triage_integration --test react_repro_triage_enrichment_integration -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     *)
       echo "usage: $0 [check|test|clippy|ci]" >&2
@@ -223,11 +245,13 @@ EOF_TRACE
 }
 
 emit_catalog_artifact() {
+  local emit_label="env RGC_REACT_REPRO_TRIAGE_EMIT_ARTIFACT_PATH=${catalog_path} cargo test -p frankenengine-engine --features governance-surfaces --test rgc_react_repro_triage rgc_405c_emit_catalog_artifact_for_runner -- --exact --nocapture" # rch-cargo-allow: display label for run_step -> run_rch
+  local -a emit_cmd=(cargo test -p frankenengine-engine --features governance-surfaces --test rgc_react_repro_triage rgc_405c_emit_catalog_artifact_for_runner -- --exact --nocapture) # rch-cargo-allow: delegated to run_step -> run_rch
   run_step \
-    "env RGC_REACT_REPRO_TRIAGE_EMIT_ARTIFACT_PATH=${catalog_path} cargo test -p frankenengine-engine --test rgc_react_repro_triage rgc_405c_emit_catalog_artifact_for_runner -- --exact --nocapture" \
+    "$emit_label" \
     0 \
     env "RGC_REACT_REPRO_TRIAGE_EMIT_ARTIFACT_PATH=${catalog_path}" \
-    cargo test -p frankenengine-engine --test rgc_react_repro_triage rgc_405c_emit_catalog_artifact_for_runner -- --exact --nocapture
+    "${emit_cmd[@]}"
 }
 
 write_manifest() {

@@ -10,7 +10,7 @@ export LANG=C
 export LANGUAGE=C
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
 cargo_build_jobs="${CARGO_BUILD_JOBS:-1}"
 uid="$(id -u)"
 target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_supremacy_cell_matrix_uid${uid}}"
@@ -34,9 +34,14 @@ replay_command="${0} ${mode}"
 
 mkdir -p "$run_dir"
 
+use_rch=true
 if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for supremacy cell matrix heavy commands" >&2
-  exit 2
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "rch is required for supremacy cell matrix heavy commands" >&2
+    exit 2
+  fi
 fi
 
 if ! command -v jq >/dev/null 2>&1; then
@@ -45,16 +50,30 @@ if ! command -v jq >/dev/null 2>&1; then
 fi
 
 run_rch() {
-  rch exec -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
-    "$@"
+  if [[ "$use_rch" == true ]]; then
+    rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  else
+    env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  fi
 }
 
 rch_reject_local_fallback() {
   local log_path="$1"
-  if grep -Eiq 'falling back to local|fallback to local|local fallback' "$log_path"; then
+  if grep -Eiq 'Remote toolchain failure, falling back to local|falling back to local|fallback to local|local fallback|running locally|\[RCH\] local \(|Failed to query daemon:.*running locally|Dependency preflight blocked remote execution|RCH-E326' "$log_path"; then
     echo "rch reported local fallback; refusing local execution for heavy command" >&2
     return 1
   fi
@@ -76,7 +95,7 @@ run_step() {
     failed_command="$command_text"
     return 1
   fi
-  if ! rch_reject_local_fallback "$log_path"; then
+  if [[ "$use_rch" == true ]] && ! rch_reject_local_fallback "$log_path"; then
     rm -f "$log_path"
     failed_command="${command_text} (rch-local-fallback-detected)"
     return 1
@@ -88,23 +107,23 @@ run_mode() {
   case "$mode" in
     check)
       run_step "cargo check -p frankenengine-engine --test supremacy_cell_matrix" \
-        cargo check -p frankenengine-engine --test supremacy_cell_matrix || return 1
+        cargo check -p frankenengine-engine --features governance-surfaces --test supremacy_cell_matrix || return 1 # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     test)
       run_step "cargo test -p frankenengine-engine --test supremacy_cell_matrix" \
-        cargo test -p frankenengine-engine --test supremacy_cell_matrix || return 1
+        cargo test -p frankenengine-engine --features governance-surfaces --test supremacy_cell_matrix || return 1 # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     clippy)
       run_step "cargo clippy -p frankenengine-engine --test supremacy_cell_matrix -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test supremacy_cell_matrix -- -D warnings || return 1
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test supremacy_cell_matrix -- -D warnings || return 1 # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     ci)
       run_step "cargo check -p frankenengine-engine --test supremacy_cell_matrix" \
-        cargo check -p frankenengine-engine --test supremacy_cell_matrix || return 1
+        cargo check -p frankenengine-engine --features governance-surfaces --test supremacy_cell_matrix || return 1 # rch-cargo-allow: delegated to run_step -> run_rch
       run_step "cargo test -p frankenengine-engine --test supremacy_cell_matrix" \
-        cargo test -p frankenengine-engine --test supremacy_cell_matrix || return 1
+        cargo test -p frankenengine-engine --features governance-surfaces --test supremacy_cell_matrix || return 1 # rch-cargo-allow: delegated to run_step -> run_rch
       run_step "cargo clippy -p frankenengine-engine --test supremacy_cell_matrix -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test supremacy_cell_matrix -- -D warnings || return 1
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test supremacy_cell_matrix -- -D warnings || return 1 # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     *)
       echo "usage: $0 [check|test|clippy|ci]" >&2

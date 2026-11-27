@@ -10,7 +10,7 @@ parser_frontier_bootstrap_env
 mode="${1:-ci}"
 profile="${RGC_TAIL_LATENCY_CONTROL_PLANE_PROFILE:-synthetic-contention}"
 epoch="${RGC_TAIL_LATENCY_CONTROL_PLANE_EPOCH:-42}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
 cargo_build_jobs="${CARGO_BUILD_JOBS:-1}"
 artifact_root="${RGC_TAIL_LATENCY_CONTROL_PLANE_ARTIFACT_ROOT:-artifacts/rgc_tail_latency_control_plane}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
@@ -31,18 +31,38 @@ script_logs_dir="${run_dir}/script_logs"
 
 mkdir -p "${run_dir}" "${script_logs_dir}"
 
+use_rch=true
 if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for the RGC tail-latency control-plane runner" >&2
-  exit 2
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "rch is required for the RGC tail-latency control-plane runner" >&2
+    exit 2
+  fi
 fi
 
 run_rch() {
-  timeout "${rch_timeout_seconds}" \
-    rch exec -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
-    "$@"
+  if [[ "$use_rch" == true ]]; then
+    timeout "${rch_timeout_seconds}" \
+      rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  else
+    timeout "${rch_timeout_seconds}" \
+      env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  fi
 }
 
 rch_strip_ansi() {
@@ -134,19 +154,21 @@ run_step() {
     fi
   fi
 
-  if ! rch_reject_local_fallback "$log_path"; then
-    failed_command="${command_text} (rch-local-fallback-detected)"
-    return 1
-  fi
+  if [[ "$use_rch" == true ]]; then
+    if ! rch_reject_local_fallback "$log_path"; then
+      failed_command="${command_text} (rch-local-fallback-detected)"
+      return 1
+    fi
 
-  remote_exit_code="$(rch_remote_exit_code "$log_path" || true)"
-  if [[ -z "$remote_exit_code" ]]; then
-    failed_command="${command_text} (rch-exit=${status}; missing-remote-exit-marker)"
-    return 1
-  fi
-  if [[ "$remote_exit_code" != "0" ]]; then
-    failed_command="${command_text} (rch-exit=${status}; remote-exit=${remote_exit_code})"
-    return 1
+    remote_exit_code="$(rch_remote_exit_code "$log_path" || true)"
+    if [[ -z "$remote_exit_code" ]]; then
+      failed_command="${command_text} (rch-exit=${status}; missing-remote-exit-marker)"
+      return 1
+    fi
+    if [[ "$remote_exit_code" != "0" ]]; then
+      failed_command="${command_text} (rch-exit=${status}; remote-exit=${remote_exit_code})"
+      return 1
+    fi
   fi
 
   last_step_log_path="${log_path}"
@@ -175,6 +197,7 @@ extract_streamed_artifacts() {
     if [[ ! -s "${artifact_path}" ]]; then
       rm -f "${stripped_log}"
       failed_command="stream artifact bundle (missing ${required})"
+      echo "rgc tail-latency control plane failed: ${failed_command}" >&2
       return 1
     fi
   done
@@ -182,13 +205,16 @@ extract_streamed_artifacts() {
   rm -f "${stripped_log}"
 }
 
-run_step \
-  "cargo run -p frankenengine-engine --bin franken_tail_latency_control_plane -- --out-dir ${run_dir} --profile ${profile} --epoch ${epoch} && stream artifact bundle" \
-  cargo run -p frankenengine-engine --bin franken_tail_latency_control_plane -- \
-  --out-dir "${run_dir}" \
-  --profile "${profile}" \
-  --epoch "${epoch}" \
+declare -a run_cmd=(
+  cargo run -p frankenengine-engine --features governance-surfaces --bin franken_tail_latency_control_plane -- # rch-cargo-allow: delegated to run_step -> run_rch
+  --out-dir "${run_dir}"
+  --profile "${profile}"
+  --epoch "${epoch}"
   --emit-artifact-stream
+)
+run_step \
+  "cargo run -p frankenengine-engine --features governance-surfaces --bin franken_tail_latency_control_plane -- --out-dir ${run_dir} --profile ${profile} --epoch ${epoch} && stream artifact bundle" \
+  "${run_cmd[@]}"
 
 extract_streamed_artifacts || true
 
@@ -252,5 +278,9 @@ if [[ "${#validation_errors[@]}" -gt 0 ]]; then
 fi
 
 echo "rgc tail-latency control plane manifest: ${manifest_path}"
+echo "rgc tail-latency control plane events: ${events_path}"
 echo "rgc tail-latency control plane trace ids: ${trace_ids_path}"
 echo "rgc tail-latency control plane report: ${report_path}"
+echo "rgc tail-latency control plane summary: ${summary_path}"
+echo "rgc tail-latency control plane env: ${env_path}"
+echo "rgc tail-latency control plane step logs: ${step_logs_dir}"

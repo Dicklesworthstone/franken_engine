@@ -5,7 +5,7 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
 target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_rgc_shape_transition_lattice}"
 artifact_root="${RGC_SHAPE_TRANSITION_LATTICE_ARTIFACT_ROOT:-artifacts/rgc_shape_transition_lattice}"
 run_stamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -60,17 +60,35 @@ cleanup_registered_temp_paths() {
 
 trap cleanup_registered_temp_paths EXIT
 
+use_rch=true
 if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for shape transition lattice heavy commands" >&2
-  exit 2
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "rch is required for shape transition lattice heavy commands" >&2
+    exit 2
+  fi
 fi
 
 run_rch() {
-  RCH_EXEC_TIMEOUT_SECONDS="${rch_timeout_seconds}" \
-    rch exec -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "$@"
+  if [[ "$use_rch" == true ]]; then
+    RCH_EXEC_TIMEOUT_SECONDS="${rch_timeout_seconds}" \
+      rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  else
+    env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  fi
 }
 
 run_rch_strict_logged() {
@@ -141,7 +159,9 @@ run_step() {
   step_index=$((step_index + 1))
 
   echo "==> ${command_text}"
-  if ! run_rch_strict_logged "${log_path}" "$@"; then
+  if run_rch_strict_logged "${log_path}" "$@"; then
+    run_rc=0
+  else
     run_rc=$?
   fi
 
@@ -153,6 +173,7 @@ run_step() {
 
   if [[ "${run_rc}" -ne 0 ]]; then
     failed_command="${command_text} (exit=${run_rc})"
+    echo "shape transition lattice step failed: ${failed_command}" >&2
     return "${run_rc}"
   fi
 }
@@ -187,38 +208,38 @@ emit_run_artifact_paths() {
 case "${mode}" in
   check)
     run_step \
-      "cargo check -p frankenengine-engine --bin franken_shape_lattice_bundle --test shape_transition_lattice_cli" \
-      cargo check -p frankenengine-engine --bin franken_shape_lattice_bundle --test shape_transition_lattice_cli
+      "cargo check -p frankenengine-engine --features governance-surfaces --bin franken_shape_lattice_bundle --test shape_transition_lattice_cli" \
+      cargo check -p frankenengine-engine --features governance-surfaces --bin franken_shape_lattice_bundle --test shape_transition_lattice_cli # rch-cargo-allow: delegated to run_step -> run_rch
     ;;
   test)
     run_step \
-      "cargo test -p frankenengine-engine --test shape_transition_lattice_cli" \
-      cargo test -p frankenengine-engine --test shape_transition_lattice_cli
+      "cargo test -p frankenengine-engine --features governance-surfaces --test shape_transition_lattice_cli" \
+      cargo test -p frankenengine-engine --features governance-surfaces --test shape_transition_lattice_cli # rch-cargo-allow: delegated to run_step -> run_rch
     ;;
   clippy)
     run_step \
-      "cargo clippy -p frankenengine-engine --bin franken_shape_lattice_bundle --test shape_transition_lattice_cli -- -D warnings" \
-      cargo clippy -p frankenengine-engine --bin franken_shape_lattice_bundle --test shape_transition_lattice_cli -- -D warnings
+      "cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_shape_lattice_bundle --test shape_transition_lattice_cli -- -D warnings" \
+      cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_shape_lattice_bundle --test shape_transition_lattice_cli -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
     ;;
   run)
     run_step \
-      "cargo run -p frankenengine-engine --bin franken_shape_lattice_bundle -- --out-dir ${run_dir}" \
-      cargo run -p frankenengine-engine --bin franken_shape_lattice_bundle -- --out-dir "${run_dir}"
+      "cargo run -p frankenengine-engine --features governance-surfaces --bin franken_shape_lattice_bundle -- --out-dir ${run_dir}" \
+      cargo run -p frankenengine-engine --features governance-surfaces --bin franken_shape_lattice_bundle -- --out-dir "${run_dir}" # rch-cargo-allow: delegated to run_step -> run_rch
     emit_run_artifact_paths "${run_dir}"
     ;;
   ci)
     run_step \
-      "cargo check -p frankenengine-engine --bin franken_shape_lattice_bundle --test shape_transition_lattice_cli" \
-      cargo check -p frankenengine-engine --bin franken_shape_lattice_bundle --test shape_transition_lattice_cli
+      "cargo check -p frankenengine-engine --features governance-surfaces --bin franken_shape_lattice_bundle --test shape_transition_lattice_cli" \
+      cargo check -p frankenengine-engine --features governance-surfaces --bin franken_shape_lattice_bundle --test shape_transition_lattice_cli # rch-cargo-allow: delegated to run_step -> run_rch
     run_step \
-      "cargo test -p frankenengine-engine --test shape_transition_lattice_cli" \
-      cargo test -p frankenengine-engine --test shape_transition_lattice_cli
+      "cargo test -p frankenengine-engine --features governance-surfaces --test shape_transition_lattice_cli" \
+      cargo test -p frankenengine-engine --features governance-surfaces --test shape_transition_lattice_cli # rch-cargo-allow: delegated to run_step -> run_rch
     run_step \
-      "cargo clippy -p frankenengine-engine --bin franken_shape_lattice_bundle --test shape_transition_lattice_cli -- -D warnings" \
-      cargo clippy -p frankenengine-engine --bin franken_shape_lattice_bundle --test shape_transition_lattice_cli -- -D warnings
+      "cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_shape_lattice_bundle --test shape_transition_lattice_cli -- -D warnings" \
+      cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_shape_lattice_bundle --test shape_transition_lattice_cli -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
     run_step \
-      "cargo run -p frankenengine-engine --bin franken_shape_lattice_bundle -- --out-dir ${run_dir}" \
-      cargo run -p frankenengine-engine --bin franken_shape_lattice_bundle -- --out-dir "${run_dir}"
+      "cargo run -p frankenengine-engine --features governance-surfaces --bin franken_shape_lattice_bundle -- --out-dir ${run_dir}" \
+      cargo run -p frankenengine-engine --features governance-surfaces --bin franken_shape_lattice_bundle -- --out-dir "${run_dir}" # rch-cargo-allow: delegated to run_step -> run_rch
     emit_run_artifact_paths "${run_dir}"
     ;;
   *)

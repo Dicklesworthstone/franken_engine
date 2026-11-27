@@ -5,8 +5,8 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
-target_dir="${CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_parser_multi_engine_harness}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
+target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_parser_multi_engine_harness}"
 artifact_root="${PARSER_MULTI_ENGINE_HARNESS_ARTIFACT_ROOT:-artifacts/parser_multi_engine_harness}"
 fixture_catalog="${PARSER_MULTI_ENGINE_FIXTURE_CATALOG:-crates/franken-engine/tests/fixtures/parser_phase0_semantic_fixtures.json}"
 fixture_limit="${PARSER_MULTI_ENGINE_FIXTURE_LIMIT:-8}"
@@ -33,16 +33,43 @@ component="parser_multi_engine_harness"
 
 mkdir -p "$run_dir"
 
+use_rch=true
 if ! command -v rch >/dev/null 2>&1; then
-  echo "error: rch is required for parser multi-engine harness commands" >&2
-  exit 1
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "error: rch is required for parser multi-engine harness commands" >&2
+    exit 2
+  fi
 fi
 
 run_rch() {
-  if [[ "${PARSER_MULTI_ENGINE_RCH_VERBOSE:-0}" == "1" ]]; then
-    rch exec -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "$@"
+  if [[ "$use_rch" == true ]]; then
+    if [[ "${PARSER_MULTI_ENGINE_RCH_VERBOSE:-0}" == "1" ]]; then
+      rch exec --require-remote -- env \
+        "RUSTUP_TOOLCHAIN=${toolchain}" \
+        "CARGO_TARGET_DIR=${target_dir}" \
+        "CARGO_INCREMENTAL=0" \
+        "CARGO_PROFILE_DEV_DEBUG=0" \
+        "CARGO_PROFILE_TEST_DEBUG=0" \
+        "$@"
+    else
+      rch exec --require-remote -q -- env \
+        "RUSTUP_TOOLCHAIN=${toolchain}" \
+        "CARGO_TARGET_DIR=${target_dir}" \
+        "CARGO_INCREMENTAL=0" \
+        "CARGO_PROFILE_DEV_DEBUG=0" \
+        "CARGO_PROFILE_TEST_DEBUG=0" \
+        "$@"
+    fi
   else
-    rch exec -q -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "$@"
+    env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
   fi
 }
 
@@ -143,7 +170,7 @@ run_step() {
     failed_command="$command_text"
     return "$rc"
   fi
-  if ! rch_reject_local_fallback "$step_log_path"; then
+  if [[ "$use_rch" == true ]] && ! rch_reject_local_fallback "$step_log_path"; then
     failed_command="${command_text} (rch-local-fallback-detected)"
     return 86
   fi
@@ -153,15 +180,15 @@ run_report_step() {
   local report_stdout_path="${run_dir}/report.stdout"
   local report_stdout_clean_path="${run_dir}/report.stdout.clean"
   local -a command=(
-    cargo run -p frankenengine-engine --bin franken_parser_multi_engine_harness -- \
-      --fixture-catalog "$fixture_catalog" \
-      --fixture-limit "$fixture_limit" \
-      --seed "$seed" \
-      --trace-id "$trace_id" \
-      --decision-id "$decision_id" \
-      --policy-id "$policy_id" \
-      --locale C \
-      --timezone UTC \
+    cargo run -p frankenengine-engine --features governance-surfaces --bin franken_parser_multi_engine_harness -- # rch-cargo-allow: delegated to run_rch
+      --fixture-catalog "$fixture_catalog"
+      --fixture-limit "$fixture_limit"
+      --seed "$seed"
+      --trace-id "$trace_id"
+      --decision-id "$decision_id"
+      --policy-id "$policy_id"
+      --locale C
+      --timezone UTC
       --out "$report_path"
   )
 
@@ -186,16 +213,16 @@ run_report_step() {
 
   set +e
   run_rch "${command[@]}" 2>&1 | tee "$report_stdout_path"
-  local rc=$?
+  local rc="${PIPESTATUS[0]}"
   set -e
 
-  if ! rch_reject_local_fallback "$report_stdout_path"; then
+  if [[ "$use_rch" == true ]] && ! rch_reject_local_fallback "$report_stdout_path"; then
     failed_command="${command_text} (rch-local-fallback-detected)"
     return 86
   fi
 
   # Normalize ANSI/control sequences so JSON extraction works with colored rch output.
-  sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g' "$report_stdout_path" >"$report_stdout_clean_path"
+  sed -E $'s/\x1B\\[[0-9;]*[[:alpha:]]//g' "$report_stdout_path" >"$report_stdout_clean_path"
 
   if [[ ! -f "$report_path" && -s "$report_stdout_path" ]]; then
     if jq -e '.summary and .parser_telemetry and .schema_version' "$report_stdout_clean_path" >/dev/null 2>&1; then
@@ -292,33 +319,27 @@ run_report_step() {
 run_mode() {
   case "$mode" in
     check)
-      run_step "cargo check -p frankenengine-engine --bin franken_parser_multi_engine_harness --test parser_multi_engine_harness_integration" \
-        cargo check -p frankenengine-engine --bin franken_parser_multi_engine_harness --test parser_multi_engine_harness_integration \
-        || return $?
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --bin franken_parser_multi_engine_harness --test parser_multi_engine_harness_integration" \
+        cargo check -p frankenengine-engine --features governance-surfaces --bin franken_parser_multi_engine_harness --test parser_multi_engine_harness_integration || return $? # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     test)
-      run_step "cargo test -p frankenengine-engine --test parser_multi_engine_harness_integration" \
-        cargo test -p frankenengine-engine --test parser_multi_engine_harness_integration \
-        || return $?
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test parser_multi_engine_harness_integration" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test parser_multi_engine_harness_integration || return $? # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     clippy)
-      run_step "cargo clippy -p frankenengine-engine --bin franken_parser_multi_engine_harness --test parser_multi_engine_harness_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --bin franken_parser_multi_engine_harness --test parser_multi_engine_harness_integration -- -D warnings \
-        || return $?
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_parser_multi_engine_harness --test parser_multi_engine_harness_integration -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_parser_multi_engine_harness --test parser_multi_engine_harness_integration -- -D warnings || return $? # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     report)
       run_report_step || return $?
       ;;
     ci)
-      run_step "cargo check -p frankenengine-engine --bin franken_parser_multi_engine_harness --test parser_multi_engine_harness_integration" \
-        cargo check -p frankenengine-engine --bin franken_parser_multi_engine_harness --test parser_multi_engine_harness_integration \
-        || return $?
-      run_step "cargo test -p frankenengine-engine --test parser_multi_engine_harness_integration" \
-        cargo test -p frankenengine-engine --test parser_multi_engine_harness_integration \
-        || return $?
-      run_step "cargo clippy -p frankenengine-engine --bin franken_parser_multi_engine_harness --test parser_multi_engine_harness_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --bin franken_parser_multi_engine_harness --test parser_multi_engine_harness_integration -- -D warnings \
-        || return $?
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --bin franken_parser_multi_engine_harness --test parser_multi_engine_harness_integration" \
+        cargo check -p frankenengine-engine --features governance-surfaces --bin franken_parser_multi_engine_harness --test parser_multi_engine_harness_integration || return $? # rch-cargo-allow: delegated to run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test parser_multi_engine_harness_integration" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test parser_multi_engine_harness_integration || return $? # rch-cargo-allow: delegated to run_step -> run_rch
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_parser_multi_engine_harness --test parser_multi_engine_harness_integration -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_parser_multi_engine_harness --test parser_multi_engine_harness_integration -- -D warnings || return $? # rch-cargo-allow: delegated to run_step -> run_rch
       run_report_step || return $?
       ;;
     *)

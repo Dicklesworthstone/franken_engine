@@ -227,7 +227,7 @@ file_age_hours() {
   local now modified
 
   now="$(date -u +%s)"
-  modified="$(stat -c %Y "$path" 2>/dev/null || echo 0)"
+  modified="$(stat -c %Y "$path" 2>/dev/null || stat -f %m "$path" 2>/dev/null || echo 0)"
   if [[ "$modified" == "0" ]]; then
     printf '0\n'
     return

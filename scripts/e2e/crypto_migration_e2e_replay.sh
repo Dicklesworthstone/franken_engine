@@ -308,18 +308,18 @@ analyze_test() {
     # File sizes
     echo "Artifact Files:"
     if [[ -f "$events_file" ]]; then
-        echo "  events.jsonl: $(stat -c%s "$events_file" 2>/dev/null || echo "unknown") bytes"
+        echo "  events.jsonl: $(stat -c%s "$events_file" 2>/dev/null || stat -f%z "$events_file" 2>/dev/null || echo "unknown") bytes"
     fi
     if [[ -f "$manifest_file" ]]; then
-        echo "  run_manifest.json: $(stat -c%s "$manifest_file" 2>/dev/null || echo "unknown") bytes"
+        echo "  run_manifest.json: $(stat -c%s "$manifest_file" 2>/dev/null || stat -f%z "$manifest_file" 2>/dev/null || echo "unknown") bytes"
     fi
     local commands_file="$dir/commands.txt"
     if [[ -f "$commands_file" ]]; then
-        echo "  commands.txt: $(stat -c%s "$commands_file" 2>/dev/null || echo "unknown") bytes"
+        echo "  commands.txt: $(stat -c%s "$commands_file" 2>/dev/null || stat -f%z "$commands_file" 2>/dev/null || echo "unknown") bytes"
     fi
     local golden_file="$dir/golden_vectors.json"
     if [[ -f "$golden_file" ]]; then
-        echo "  golden_vectors.json: $(stat -c%s "$golden_file" 2>/dev/null || echo "unknown") bytes"
+        echo "  golden_vectors.json: $(stat -c%s "$golden_file" 2>/dev/null || stat -f%z "$golden_file" 2>/dev/null || echo "unknown") bytes"
     fi
 }
 

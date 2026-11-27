@@ -41,13 +41,44 @@ EOF
 require_tools() {
   local missing=0
   local tool
-  for tool in git jq rg sha256sum stat; do
+  for tool in git jq rg stat; do
     if ! command -v "$tool" >/dev/null 2>&1; then
       record_failure "missing tool: ${tool}"
       missing=1
     fi
   done
+  if ! command -v sha256sum >/dev/null 2>&1 \
+    && ! command -v shasum >/dev/null 2>&1 \
+    && ! command -v openssl >/dev/null 2>&1 \
+    && ! command -v python3 >/dev/null 2>&1; then
+    record_failure "missing hash tool: sha256sum, shasum, openssl, or python3"
+    missing=1
+  fi
   [[ "$missing" -eq 0 ]]
+}
+
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$1" | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+  fi
+}
+
+file_size_bytes() {
+  stat -c '%s' "$1" 2>/dev/null \
+    || stat -f '%z' "$1" 2>/dev/null \
+    || wc -c <"$1" | tr -d '[:space:]'
+}
+
+file_mtime_epoch() {
+  stat -c '%Y' "$1" 2>/dev/null \
+    || stat -f '%m' "$1" 2>/dev/null \
+    || python3 -c 'import os, sys; print(int(os.path.getmtime(sys.argv[1])))' "$1"
 }
 
 script_static_ok() {
@@ -69,6 +100,18 @@ init_repo() {
   git -C "$repo" commit -q -m "initial fixture"
 }
 
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$1" | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+  fi
+}
+
 fingerprint_repo() {
   local repo="$1"
   local output="$2"
@@ -76,9 +119,9 @@ fingerprint_repo() {
   : >"$output"
   while IFS= read -r path; do
     rel="${path#"$repo"/}"
-    sha="$(sha256sum "$path" | awk '{print $1}')"
-    size="$(stat -c '%s' "$path")"
-    mtime="$(stat -c '%Y' "$path")"
+    sha="$(sha256_file "$path")"
+    size="$(stat -c '%s' "$path" 2>/dev/null || stat -f '%z' "$path")"
+    mtime="$(stat -c '%Y' "$path" 2>/dev/null || stat -f '%m' "$path")"
     jq -nc \
       --arg path "$rel" \
       --arg sha256 "$sha" \

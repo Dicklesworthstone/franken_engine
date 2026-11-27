@@ -356,20 +356,29 @@ fn capstone_cli_file_beads_plan_is_deterministic() {
 
 #[test]
 fn capstone_cli_file_beads_dedups_against_a_persisted_ledger() {
-    // First, get the plan to learn the real cluster id the oracle produces.
-    let plan = run_frontier(&["--engine-core-oracle", "--file-beads"]);
+    // Use a deterministic serialized ConformanceReport rather than assuming the
+    // engine↔core seed oracle has residual defects (differential_oracle now
+    // asserts default_engine_core_corpus_has_no_residual_defects).
+    let dir = std::env::temp_dir().join(format!("e7capstone_ledger_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let report_path = dir.join("conformance_report.json");
+    let report_json = serde_json::to_string(&synthetic_conformance()).unwrap();
+    std::fs::write(&report_path, report_json).unwrap();
+    let report_arg = report_path.to_str().unwrap();
+
+    // First, get the plan to learn a real cluster id emitted by the CLI.
+    let plan = run_frontier(&["--report", report_arg, "--file-beads"]);
     assert!(plan.status.success());
     let v: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
     let proposals = v["proposals"].as_array().expect("proposals array");
     assert!(
-        !proposals.is_empty(),
-        "oracle seed corpus yields >=1 cluster"
+        proposals.len() >= 2,
+        "synthetic conformance report yields multiple failure clusters"
     );
+    let initial_count = proposals.len();
     let cid = proposals[0]["cluster_id"].as_str().unwrap().to_string();
 
     // Seed a ledger that already contains that cluster id.
-    let dir = std::env::temp_dir().join(format!("e7capstone_ledger_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
     let ledger_path = dir.join("ledger.json");
     let ledger_json = format!(
         r#"{{"schema_version":"franken-engine.coverage-frontier-filed-ledger.v1","records":{{"{cid}":{{"cluster_id":"{cid}","bead_id":"bd-seeded","construct":"runtime","note":"capstone seed"}}}}}}"#
@@ -377,23 +386,28 @@ fn capstone_cli_file_beads_dedups_against_a_persisted_ledger() {
     std::fs::write(&ledger_path, ledger_json).unwrap();
 
     let out = run_frontier(&[
-        "--engine-core-oracle",
+        "--report",
+        report_arg,
         "--file-beads",
         "--ledger",
         ledger_path.to_str().unwrap(),
     ]);
     assert!(out.status.success());
-    let proposal_count = json_field(&out.stdout, "/proposal_count");
-    let skipped_count = json_field(&out.stdout, "/skipped_count");
+    let out_v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let proposal_count = out_v["proposal_count"].as_u64().expect("proposal_count");
+    let skipped_count = out_v["skipped_count"].as_u64().expect("skipped_count");
     assert_eq!(
         proposal_count,
-        serde_json::json!(0),
-        "seeded cluster is not re-proposed"
+        (initial_count - 1) as u64,
+        "only the seeded cluster is dropped while unseeded clusters remain proposed"
     );
-    assert_eq!(
-        skipped_count,
-        serde_json::json!(1),
-        "seeded cluster is skipped"
+    assert_eq!(skipped_count, 1, "seeded cluster is skipped");
+    let remaining = out_v["proposals"].as_array().expect("remaining proposals");
+    assert!(
+        remaining
+            .iter()
+            .all(|proposal| proposal["cluster_id"].as_str() != Some(cid.as_str())),
+        "seeded cluster id must not appear in remaining proposals"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

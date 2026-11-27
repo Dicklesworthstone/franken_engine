@@ -38,7 +38,8 @@ command -v jq >/dev/null 2>&1 || { echo "jq is required" >&2; exit 2; }
 
 matrix_json="docs/claim_to_proof_matrix_v1.json"
 g10_doc="docs/operator-gates/FE_CLAIM_016_021_PROMOTION_DECISION.md"
-wasm_src="crates/franken-engine/src/wasm_runtime_lane.rs"
+wasm_root_src="crates/franken-engine/src/wasm_runtime_lane.rs"
+wasm_src="crates/franken-engine/src/wasm_runtime_lane/lane.rs"
 readme="README.md"
 
 artifact_root="${FE_FORMAL_WASM_HONESTY_ARTIFACT_ROOT:-artifacts/fe_formal_wasm_honesty}"
@@ -79,7 +80,7 @@ check() {
 
 append_event "gate.start" "info" "mode=${mode}"
 
-for f in "$matrix_json" "$wasm_src" "$readme"; do
+for f in "$matrix_json" "$wasm_root_src" "$wasm_src" "$readme"; do
   [[ -f "$f" ]] || { note "FAIL  missing required file: $f"; fail=1; }
 done
 
@@ -89,8 +90,9 @@ set +e
 # --- F.1: 016-021 stay HYPOTHESIS (zero-capability formal verification) ---
 for n in 016 017 018 019 020 021; do
   st="$(jq -r --arg id "FE-CLAIM-${n}" '.claims[] | select(.claim_id==$id) | .allowed_state' "$matrix_json" 2>/dev/null)"
-  [[ "$st" == "hypothesis" ]]
-  check $? "matrix: FE-CLAIM-${n} allowed_state == hypothesis (got '${st}')"
+  rc=1
+  if [[ "$st" == "hypothesis" ]]; then rc=0; fi
+  check "$rc" "matrix: FE-CLAIM-${n} allowed_state == hypothesis (got '${st}')"
 done
 if [[ -f "$g10_doc" ]]; then
   grep -qF "STAY_HYPOTHESIS" "$g10_doc"; check $? "G.10 decision doc: STAY_HYPOTHESIS"
@@ -107,11 +109,10 @@ grep -qF "the model runs as native Rust today" "$wasm_src"
 check $? "wasm doc: signal graph 'runs as native Rust today' (not executed as WebAssembly)"
 # No positive over-claim of a general WASM interpreter (the honest doc only ever
 # says it is NOT one; a bare positive assertion is drift).
-if grep -niE "is a general (web ?assembly|wasm) interpreter" "$wasm_src" \
+if grep -niE "is a general (web ?assembly|wasm) interpreter" "$wasm_root_src" "$wasm_src" \
    | grep -vniE "neither is a general|not a general" >/dev/null 2>&1; then
   over=1; else over=0; fi
-[[ "$over" -eq 0 ]]
-check $? "wasm doc: no bare 'is a general WebAssembly interpreter' over-claim"
+check "$over" "wasm doc: no bare 'is a general WebAssembly interpreter' over-claim"
 
 # --- F.2: README keeps WASM out-of-scope ---
 grep -qF "Out of scope for the JS lane" "$readme"
@@ -121,9 +122,20 @@ check $? "README: WASM 'not yet exposed via the JS module loader'"
 
 set -e
 
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  fi
+}
+
 verdict=$([[ "$fail" -eq 0 ]] && echo "pass" || echo "fail")
-report_sha="$(sha256sum "$report_path" | cut -d' ' -f1)"
-events_sha="$(sha256sum "$events_path" | cut -d' ' -f1)"
+report_sha="$(sha256_file "$report_path")"
+events_sha="$(sha256_file "$events_path")"
 git_rev="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
 
 jq -nc --arg schema_version "${schema_ns}.trace-ids.v1" --arg trace_id "${trace_id}" \

@@ -23,7 +23,7 @@ cd "${project_dir}"
 
 gate="${project_dir}/scripts/run_fe_formal_wasm_honesty.sh"
 matrix_json="docs/claim_to_proof_matrix_v1.json"
-wasm_src="crates/franken-engine/src/wasm_runtime_lane.rs"
+wasm_src="crates/franken-engine/src/wasm_runtime_lane/lane.rs"
 
 ts="$(date -u +%Y%m%dT%H%M%SZ)"
 out_dir="artifacts/fe_formal_wasm_honesty_smoke/${ts}"

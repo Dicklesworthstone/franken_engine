@@ -207,6 +207,18 @@ fn contains_unsafe_construct(text: &str) -> bool {
     })
 }
 
+/// True when `text` declares an unconditional `#![forbid(unsafe_code)]`
+/// crate-root attribute in live code (not inside comments, string literals, or
+/// raw strings).
+fn declares_unconditional_forbid(text: &str) -> bool {
+    let blanked = blank_span_prose(text);
+    blanked.lines().any(|line| {
+        code_only(line)
+            .trim_start()
+            .starts_with("#![forbid(unsafe_code)]")
+    })
+}
+
 /// True when `text` re-weakens the prohibition to a cfg-relaxed form. The
 /// relaxed attribute is a crate-root inner attribute, so only lines whose
 /// code content starts with `#![cfg_attr(` count; prose inside strings or
@@ -280,9 +292,13 @@ fn no_source_file_contains_unsafe_constructs() {
     );
 }
 
-/// Every workspace library, binary, and example crate root retains the
-/// unconditional prohibition (not merely the absence of the weakened form — the
-/// attribute must be present).
+/// Every workspace library, binary, example, benchmark, and non-engine
+/// integration test crate root retains the unconditional prohibition (not
+/// merely the absence of the weakened form — the attribute must be present).
+///
+/// `crates/franken-engine/tests/*.rs` is tracked separately for burn-down
+/// under `bd-rc-2026-11-11-epic-g2vrp.5` and will be folded in once all
+/// remaining integration tests in that crate carry `#![forbid(unsafe_code)]`.
 #[test]
 fn crate_roots_declare_unconditional_forbid() {
     let root = workspace_root();
@@ -317,6 +333,70 @@ fn crate_roots_declare_unconditional_forbid() {
                 let path = entry.path();
                 if path.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
                     roots.push(path);
+                } else if path.is_dir() {
+                    let subdir_main = path.join("main.rs");
+                    if subdir_main.exists() {
+                        roots.push(subdir_main);
+                    }
+                }
+            }
+        }
+        let crate_benches_dir = crate_path.join("benches");
+        if let Ok(entries) = std::fs::read_dir(&crate_benches_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+                    roots.push(path);
+                } else if path.is_dir() {
+                    let subdir_main = path.join("main.rs");
+                    if subdir_main.exists() {
+                        roots.push(subdir_main);
+                    }
+                }
+            }
+        }
+        if *crate_dir != "crates/franken-engine" {
+            let crate_tests_dir = crate_path.join("tests");
+            if let Ok(entries) = std::fs::read_dir(&crate_tests_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+                        roots.push(path);
+                    } else if path.is_dir() {
+                        let subdir_main = path.join("main.rs");
+                        if subdir_main.exists() {
+                            roots.push(subdir_main);
+                        }
+                    }
+                }
+            }
+            // Also resolve explicit `[[test]]` / `[[bin]]` / `[[bench]]` /
+            // `[[example]]` target `path = "..."` declarations in Cargo.toml
+            // (e.g., cross-crate test roots declared under `autotests = false`).
+            let manifest_path = crate_path.join("Cargo.toml");
+            if let Ok(manifest_text) = std::fs::read_to_string(&manifest_path) {
+                let mut in_target_table = false;
+                for raw_line in manifest_text.lines() {
+                    let line = raw_line.split('#').next().unwrap_or("").trim();
+                    if line.starts_with('[') {
+                        in_target_table =
+                            matches!(line, "[[test]]" | "[[bin]]" | "[[bench]]" | "[[example]]");
+                        continue;
+                    }
+                    if in_target_table
+                        && let Some(rest) = line.strip_prefix("path")
+                        && let Some(rhs) = rest.trim_start().strip_prefix('=')
+                    {
+                        let quoted = rhs.trim();
+                        if let Some(rel) =
+                            quoted.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                        {
+                            let target = crate_path.join(rel);
+                            if target.is_file() {
+                                roots.push(target);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -336,7 +416,7 @@ fn crate_roots_declare_unconditional_forbid() {
     let mut missing = Vec::new();
     for root_path in roots {
         let text = std::fs::read_to_string(&root_path).expect("read crate root");
-        if !text.contains("#![forbid(unsafe_code)]") {
+        if !declares_unconditional_forbid(&text) {
             missing.push(format!(
                 "{} (missing #![forbid(unsafe_code)])",
                 root_path.display()
@@ -351,7 +431,7 @@ fn crate_roots_declare_unconditional_forbid() {
     }
     assert!(
         missing.is_empty(),
-        "every library, binary, and example root must declare unconditional #![forbid(unsafe_code)], violations:\n  {}",
+        "every library, binary, example, benchmark, and non-engine integration test root must declare unconditional #![forbid(unsafe_code)], violations:\n  {}",
         missing.join("\n  ")
     );
 }
@@ -429,5 +509,26 @@ fn wrap() {
     assert!(
         contains_unsafe_construct(live_fixture),
         "live unsafe outside the raw string must still be flagged"
+    );
+}
+
+#[test]
+fn commented_or_string_forbid_does_not_satisfy_unconditional_forbid() {
+    let fake_roots: &[&str] = &[
+        "// #![forbid(unsafe_code)]\nfn main() {}",
+        "/* #![forbid(unsafe_code)] */\nfn main() {}",
+        "const S: &str = \"#![forbid(unsafe_code)]\";\nfn main() {}",
+        "const R: &str = r#\"#![forbid(unsafe_code)]\"#;\nfn main() {}",
+    ];
+    for sample in fake_roots {
+        assert!(
+            !declares_unconditional_forbid(sample),
+            "prose or commented forbid attribute must not satisfy crate-root check: {sample}"
+        );
+    }
+
+    assert!(
+        declares_unconditional_forbid("//! Doc\n#![forbid(unsafe_code)]\nfn main() {}"),
+        "real crate-root #![forbid(unsafe_code)] must satisfy crate-root check"
     );
 }

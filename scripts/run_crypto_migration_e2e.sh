@@ -126,6 +126,14 @@ run_rch_test() {
         "${command[@]}"
 }
 
+now_ms() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import time; print(time.monotonic_ns() // 1000000)'
+    else
+        printf '%s000\n' "$(date +%s)"
+    fi
+}
+
 # Run a test with timing and error handling
 run_test() {
     local test_name="$1"
@@ -135,7 +143,7 @@ run_test() {
     echo -n "Running $test_name... "
 
     local start_time
-    start_time=$(date +%s%3N)
+    start_time="$(now_ms)"
     local input_hash
     input_hash=$(echo -n "$input_data" | sha256sum | cut -d' ' -f1)
     local output_hash=""
@@ -147,15 +155,15 @@ run_test() {
         error="$output"
         output_hash="error"
         echo -e "${RED}FAIL${NC}"
-        ((TESTS_FAILED++))
+        TESTS_FAILED=$((TESTS_FAILED + 1))
     else
         output_hash=$(echo -n "$output" | sha256sum | cut -d' ' -f1)
         echo -e "${GREEN}PASS${NC}"
-        ((TESTS_PASSED++))
+        TESTS_PASSED=$((TESTS_PASSED + 1))
     fi
 
     local end_time
-    end_time=$(date +%s%3N)
+    end_time="$(now_ms)"
     local duration=$((end_time - start_time))
 
     log_test_result "$test_name" "$status" "$duration" "$input_hash" "$output_hash" "$error"

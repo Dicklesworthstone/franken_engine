@@ -191,11 +191,11 @@ async function* returningGenerator() {
 total_tests=5
 failed_tests=0
 
-if [[ "$test1_exit" -ne 0 ]]; then ((failed_tests++)); fi
-if [[ "$test2_exit" -ne 0 ]]; then ((failed_tests++)); fi
-if [[ "$test3_exit" -ne 0 ]]; then ((failed_tests++)); fi
-if [[ "$test4_exit" -ne 0 ]]; then ((failed_tests++)); fi
-if [[ "$test5_exit" -ne 0 ]]; then ((failed_tests++)); fi
+if [[ "$test1_exit" -ne 0 ]]; then failed_tests=$((failed_tests + 1)); fi
+if [[ "$test2_exit" -ne 0 ]]; then failed_tests=$((failed_tests + 1)); fi
+if [[ "$test3_exit" -ne 0 ]]; then failed_tests=$((failed_tests + 1)); fi
+if [[ "$test4_exit" -ne 0 ]]; then failed_tests=$((failed_tests + 1)); fi
+if [[ "$test5_exit" -ne 0 ]]; then failed_tests=$((failed_tests + 1)); fi
 
 passed_tests=$((total_tests - failed_tests))
 

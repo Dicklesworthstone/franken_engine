@@ -75,6 +75,14 @@ require_remote_result() {
     return 0
 }
 
+now_ms() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import time; print(time.monotonic_ns() // 1000000)'
+    else
+        printf '%s000\n' "$(date +%s)"
+    fi
+}
+
 # Test execution helper
 run_fleet_quarantine_test() {
     local test_name=$1
@@ -82,7 +90,7 @@ run_fleet_quarantine_test() {
     echo "Running fleet quarantine test: $test_name"
 
     local start_time
-    start_time=$(date +%s%3N)
+    start_time="$(now_ms)"
     local test_exit=0
 
     # Run cargo test for specific fleet quarantine test through rch.
@@ -94,11 +102,11 @@ run_fleet_quarantine_test() {
     extract_test_markers "$output_file"
 
     local end_time
-    end_time=$(date +%s%3N)
+    end_time="$(now_ms)"
     local duration=$((end_time - start_time))
 
     cat >> "$LOG" << EOF
-{"test":"$test_name","status":"$([ $test_exit -eq 0 ] && echo "pass" || echo "fail")","duration_ms":$duration,"timestamp":"$(date -Iseconds)"}
+{"test":"$test_name","status":"$([ $test_exit -eq 0 ] && echo "pass" || echo "fail")","duration_ms":$duration,"timestamp":"$(date -u +%Y-%m-%dT%H:%M:%SZ)"}
 EOF
 
     return $test_exit
@@ -111,41 +119,41 @@ EOF
 echo "=== Core Integration Tests ==="
 
 # Test 1: Fleet starts with all instances healthy
-run_fleet_quarantine_test "test_fleet_start_all_healthy"
-test1_exit=$?
+test1_exit=0
+run_fleet_quarantine_test "test_fleet_start_all_healthy" || test1_exit=$?
 
 # Test 2: Quarantine decision broadcasts to all instances
-run_fleet_quarantine_test "test_quarantine_broadcast"
-test2_exit=$?
+test2_exit=0
+run_fleet_quarantine_test "test_quarantine_broadcast" || test2_exit=$?
 
 # Test 3: Convergence time measurement
-run_fleet_quarantine_test "test_convergence_measured"
-test3_exit=$?
+test3_exit=0
+run_fleet_quarantine_test "test_convergence_measured" || test3_exit=$?
 
 # Test 4: TEE attestation integration
-run_fleet_quarantine_test "test_tee_attestation_required"
-test4_exit=$?
+test4_exit=0
+run_fleet_quarantine_test "test_tee_attestation_required" || test4_exit=$?
 
 # Test 5: Duplicate quarantine decisions ignored
-run_fleet_quarantine_test "test_duplicate_quarantine_ignored"
-test5_exit=$?
+test5_exit=0
+run_fleet_quarantine_test "test_duplicate_quarantine_ignored" || test5_exit=$?
 
 # Test 6: Partition mode resilience
-run_fleet_quarantine_test "test_minority_partition_tightens"
-test6_exit=$?
+test6_exit=0
+run_fleet_quarantine_test "test_minority_partition_tightens" || test6_exit=$?
 
 # Test 7: SLO compliance verification
-run_fleet_quarantine_test "test_convergence_slo_met"
-test7_exit=$?
+test7_exit=0
+run_fleet_quarantine_test "test_convergence_slo_met" || test7_exit=$?
 
 # Test 8: Evidence bundle completeness
-run_fleet_quarantine_test "test_evidence_bundle_complete"
-test8_exit=$?
+test8_exit=0
+run_fleet_quarantine_test "test_evidence_bundle_complete" || test8_exit=$?
 
 # Test 9: Statistical analysis with 100 events
 echo "Running statistical analysis test (100 quarantine events)..."
-run_fleet_quarantine_test "test_100_quarantine_events"
-test9_exit=$?
+test9_exit=0
+run_fleet_quarantine_test "test_100_quarantine_events" || test9_exit=$?
 
 # ==========================================================================
 # Full Fleet Simulation Test
@@ -164,7 +172,7 @@ fi
 extract_test_markers "$full_output_file"
 
 cat >> "$LOG" << EOF
-{"test":"full_fleet_simulation","status":"$([ $test10_exit -eq 0 ] && echo "pass" || echo "fail")","timestamp":"$(date -Iseconds)"}
+{"test":"full_fleet_simulation","status":"$([ $test10_exit -eq 0 ] && echo "pass" || echo "fail")","timestamp":"$(date -u +%Y-%m-%dT%H:%M:%SZ)"}
 EOF
 
 # ==========================================================================
@@ -175,16 +183,16 @@ EOF
 total_tests=10
 failed_tests=0
 
-if [ $test1_exit -ne 0 ]; then ((failed_tests++)); fi
-if [ $test2_exit -ne 0 ]; then ((failed_tests++)); fi
-if [ $test3_exit -ne 0 ]; then ((failed_tests++)); fi
-if [ $test4_exit -ne 0 ]; then ((failed_tests++)); fi
-if [ $test5_exit -ne 0 ]; then ((failed_tests++)); fi
-if [ $test6_exit -ne 0 ]; then ((failed_tests++)); fi
-if [ $test7_exit -ne 0 ]; then ((failed_tests++)); fi
-if [ $test8_exit -ne 0 ]; then ((failed_tests++)); fi
-if [ $test9_exit -ne 0 ]; then ((failed_tests++)); fi
-if [ $test10_exit -ne 0 ]; then ((failed_tests++)); fi
+if [ $test1_exit -ne 0 ]; then failed_tests=$((failed_tests + 1)); fi
+if [ $test2_exit -ne 0 ]; then failed_tests=$((failed_tests + 1)); fi
+if [ $test3_exit -ne 0 ]; then failed_tests=$((failed_tests + 1)); fi
+if [ $test4_exit -ne 0 ]; then failed_tests=$((failed_tests + 1)); fi
+if [ $test5_exit -ne 0 ]; then failed_tests=$((failed_tests + 1)); fi
+if [ $test6_exit -ne 0 ]; then failed_tests=$((failed_tests + 1)); fi
+if [ $test7_exit -ne 0 ]; then failed_tests=$((failed_tests + 1)); fi
+if [ $test8_exit -ne 0 ]; then failed_tests=$((failed_tests + 1)); fi
+if [ $test9_exit -ne 0 ]; then failed_tests=$((failed_tests + 1)); fi
+if [ $test10_exit -ne 0 ]; then failed_tests=$((failed_tests + 1)); fi
 
 passed_tests=$((total_tests - failed_tests))
 success_rate=$(echo "scale=2; $passed_tests * 100 / $total_tests" | bc -l)

@@ -140,16 +140,16 @@ echo "{\"test\":\"full_simulation\",\"exit\":$test10_exit,\"time\":\"$(date -Ise
 total_tests=10
 failed_tests=0
 
-if [ "$test1_exit" -ne 0 ]; then ((failed_tests++)); fi
-if [ "$test2_exit" -ne 0 ]; then ((failed_tests++)); fi
-if [ "$test3_exit" -ne 0 ]; then ((failed_tests++)); fi
-if [ "$test4_exit" -ne 0 ]; then ((failed_tests++)); fi
-if [ "$test5_exit" -ne 0 ]; then ((failed_tests++)); fi
-if [ "$test6_exit" -ne 0 ]; then ((failed_tests++)); fi
-if [ "$test7_exit" -ne 0 ]; then ((failed_tests++)); fi
-if [ "$test8_exit" -ne 0 ]; then ((failed_tests++)); fi
-if [ "$test9_exit" -ne 0 ]; then ((failed_tests++)); fi
-if [ "$test10_exit" -ne 0 ]; then ((failed_tests++)); fi
+if [ "$test1_exit" -ne 0 ]; then failed_tests=$((failed_tests + 1)); fi
+if [ "$test2_exit" -ne 0 ]; then failed_tests=$((failed_tests + 1)); fi
+if [ "$test3_exit" -ne 0 ]; then failed_tests=$((failed_tests + 1)); fi
+if [ "$test4_exit" -ne 0 ]; then failed_tests=$((failed_tests + 1)); fi
+if [ "$test5_exit" -ne 0 ]; then failed_tests=$((failed_tests + 1)); fi
+if [ "$test6_exit" -ne 0 ]; then failed_tests=$((failed_tests + 1)); fi
+if [ "$test7_exit" -ne 0 ]; then failed_tests=$((failed_tests + 1)); fi
+if [ "$test8_exit" -ne 0 ]; then failed_tests=$((failed_tests + 1)); fi
+if [ "$test9_exit" -ne 0 ]; then failed_tests=$((failed_tests + 1)); fi
+if [ "$test10_exit" -ne 0 ]; then failed_tests=$((failed_tests + 1)); fi
 
 passed_tests=$((total_tests - failed_tests))
 all_tests_passed=false

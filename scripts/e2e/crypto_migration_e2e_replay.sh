@@ -180,11 +180,11 @@ show_latest() {
 
             if [[ "$status" == "pass" ]]; then
                 echo -e "  ${GREEN}✓${NC} $test_name (${duration}ms)"
-                ((passed++))
+                passed=$((passed + 1))
             else
                 local error=$(echo "$line" | jq -r '.error // "unknown error"')
                 echo -e "  ${RED}✗${NC} $test_name (${duration}ms) - $error"
-                ((failed++))
+                failed=$((failed + 1))
             fi
         done < "$events_file"
 

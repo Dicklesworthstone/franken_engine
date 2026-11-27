@@ -1059,7 +1059,18 @@ unexpected_tier_source_entry="$(
   || fail_gate "tier_r.source_copy" 97 \
     "retained Tier-R source closure contains a non-regular entry: ${unexpected_tier_source_entry}"
 mapfile -t actual_tier_source_artifacts < <(
-  find "$tier_source_root" -type f -printf 'tier_r_source/%P\n' | LC_ALL=C sort
+  python3 - "$tier_source_root" <<'PY'
+import os, sys
+root = sys.argv[1]
+paths = []
+for dirpath, _dirnames, filenames in os.walk(root):
+    for name in filenames:
+        full = os.path.join(dirpath, name)
+        rel = os.path.relpath(full, root).replace(os.sep, "/")
+        paths.append(f"tier_r_source/{rel}")
+for p in sorted(paths, key=lambda s: s.encode("utf-8")):
+    print(p)
+PY
 )
 mapfile -t expected_tier_source_artifacts < <(
   printf '%s\n' "${tier_source_artifacts[@]}" | LC_ALL=C sort
@@ -1449,7 +1460,18 @@ unexpected_bundle_entry="$(
   || fail_gate "publication.regular_files" 103 \
     "bundle contains a symlink or non-regular entry: ${unexpected_bundle_entry}"
 mapfile -t actual_before_manifest < <(
-  find "$run_dir" -mindepth 1 -type f -printf '%P\n' | LC_ALL=C sort
+  python3 - "$run_dir" <<'PY'
+import os, sys
+root = sys.argv[1]
+paths = []
+for dirpath, _dirnames, filenames in os.walk(root):
+    for name in filenames:
+        full = os.path.join(dirpath, name)
+        rel = os.path.relpath(full, root).replace(os.sep, "/")
+        paths.append(rel)
+for p in sorted(paths, key=lambda s: s.encode("utf-8")):
+    print(p)
+PY
 )
 declare -a expected_before_manifest=()
 for artifact_path in "${required_files[@]}"; do

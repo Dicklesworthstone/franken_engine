@@ -33,7 +33,28 @@ artifact_dirs_by_mtime_desc() {
   local search_root="${1:-}"
   [[ -d "${search_root}" ]] || return 0
 
-  find "${search_root}" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' | sort -nr | cut -d' ' -f2-
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "${search_root}" <<'PY'
+import os, sys
+root = sys.argv[1]
+entries = []
+try:
+    with os.scandir(root) as it:
+        for entry in it:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    entries.append((entry.stat(follow_symlinks=False).st_mtime, entry.path))
+            except OSError:
+                continue
+except OSError:
+    sys.exit(0)
+entries.sort(key=lambda item: (-item[0], item[1]))
+for _mtime, path in entries:
+    print(path)
+PY
+  else
+    find "${search_root}" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' | sort -nr | cut -d' ' -f2-
+  fi
 }
 
 latest_artifact_dir() {

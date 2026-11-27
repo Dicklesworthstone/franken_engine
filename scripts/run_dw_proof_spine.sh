@@ -35,6 +35,15 @@ cd "$script_dir/.."
 source "$script_dir/dw/lib/dw_e2e_lib.sh"
 
 mode="${1:-ci}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${script_dir}/../rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
+if [[ "${DW_RUN_LOCAL:-0}" != "1" ]] && ! command -v rch >/dev/null 2>&1; then
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    DW_RUN_LOCAL=1
+  else
+    echo "error: rch is required for dw_proof_spine cargo runs (set DW_RUN_LOCAL=1 to opt in locally)" >&2
+    exit 2
+  fi
+fi
 dw_begin "dw_proof_spine" "$mode"
 
 dw_rustflags="$(dw_compose_linker_policy_rustflags "${RUSTFLAGS:--C linker=cc}")"
@@ -42,36 +51,44 @@ printf -v dw_rustflags_shell '%q' "$dw_rustflags"
 
 dw_cargo() {
   if [[ "${DW_RUN_LOCAL:-0}" == "1" ]]; then
-    env -u CARGO_ENCODED_RUSTFLAGS RCH_CARGO_WRAPPER_BYPASS=1 CARGO_INCREMENTAL=0 \
+    env -u CARGO_ENCODED_RUSTFLAGS RCH_CARGO_WRAPPER_BYPASS=1 \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
       ${DW_CARGO_TARGET_DIR:+CARGO_TARGET_DIR="$DW_CARGO_TARGET_DIR"} \
       RUSTFLAGS="$dw_rustflags" "$@"
   else
     env -u CARGO_ENCODED_RUSTFLAGS \
-      rch exec -- env -u CARGO_ENCODED_RUSTFLAGS \
-      CARGO_INCREMENTAL=0 RUSTFLAGS="$dw_rustflags" "$@"
+      rch exec --require-remote -- env -u CARGO_ENCODED_RUSTFLAGS \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+      RUSTFLAGS="$dw_rustflags" "$@"
   fi
 }
 
 dw_cargo_label() {
   if [[ "${DW_RUN_LOCAL:-0}" == "1" ]]; then
-    printf 'DW_RUN_LOCAL=1 env -u CARGO_ENCODED_RUSTFLAGS RCH_CARGO_WRAPPER_BYPASS=1 RUSTFLAGS=%s %s' "$dw_rustflags_shell" "$*"
+    printf 'DW_RUN_LOCAL=1 env -u CARGO_ENCODED_RUSTFLAGS RCH_CARGO_WRAPPER_BYPASS=1 RUSTUP_TOOLCHAIN=%s RUSTFLAGS=%s %s' "$toolchain" "$dw_rustflags_shell" "$*"
   else
-    printf 'env -u CARGO_ENCODED_RUSTFLAGS rch exec -- env -u CARGO_ENCODED_RUSTFLAGS CARGO_INCREMENTAL=0 RUSTFLAGS=%s %s' "$dw_rustflags_shell" "$*"
+    printf 'env -u CARGO_ENCODED_RUSTFLAGS rch exec --require-remote -- env -u CARGO_ENCODED_RUSTFLAGS RUSTUP_TOOLCHAIN=%s CARGO_INCREMENTAL=0 RUSTFLAGS=%s %s' "$toolchain" "$dw_rustflags_shell" "$*"
   fi
 }
 
 rch_lib_test() {
   local filter="$1"
-  dw_run_step "$(dw_cargo_label cargo test -p frankenengine-engine --lib "$filter")" \
+  local label
+  label="$(dw_cargo_label cargo test -p frankenengine-engine --features governance-surfaces --lib "$filter")" # rch-cargo-allow: label only
+  dw_run_step "$label" \
     dw_cargo_results dw_cargo \
-      cargo test -p frankenengine-engine --lib "$filter"
+      cargo test -p frankenengine-engine --features governance-surfaces --lib "$filter" # rch-cargo-allow: delegated to dw_cargo
 }
 
 rch_test() {
   local test_name="$1"
-  dw_run_step "$(dw_cargo_label cargo test -p frankenengine-engine --test "$test_name" -- --nocapture)" \
+  local label
+  label="$(dw_cargo_label cargo test -p frankenengine-engine --features governance-surfaces --test "$test_name" -- --nocapture)" # rch-cargo-allow: label only
+  dw_run_step "$label" \
     dw_cargo_results dw_cargo \
-      cargo test -p frankenengine-engine --test "$test_name" -- --nocapture
+      cargo test -p frankenengine-engine --features governance-surfaces --test "$test_name" -- --nocapture # rch-cargo-allow: delegated to dw_cargo
 }
 
 run_tests() {
@@ -126,11 +143,12 @@ run_live_e2e() {
     return 0
   fi
 
-  local bin
+  local bin build_label
   if ! bin="$(dw_locate_lean_producer)"; then
-    dw_run_step "$(dw_cargo_label cargo build -p frankenengine-engine --bin franken_lean_proof_producer)" \
+    build_label="$(dw_cargo_label cargo build -p frankenengine-engine --features governance-surfaces --bin franken_lean_proof_producer)" # rch-cargo-allow: label only
+    dw_run_step "$build_label" \
       dw_cargo \
-        cargo build -p frankenengine-engine --bin franken_lean_proof_producer
+        cargo build -p frankenengine-engine --features governance-surfaces --bin franken_lean_proof_producer # rch-cargo-allow: delegated to dw_cargo
     if ! bin="$(dw_locate_lean_producer)"; then
       dw_log_event "live_e2e" "skip" \
         '{"reason":"franken_lean_proof_producer binary not found after build; set DW_LEAN_PRODUCER_BIN"}'
@@ -178,9 +196,10 @@ run_live_e2e() {
 
 case "$mode" in
   check)
-    dw_run_step "$(dw_cargo_label cargo check -p frankenengine-engine --bin franken_lean_proof_producer --test proof_spine_claim_gate_integration --test lean_proof_producer_integration)" \
+    check_label="$(dw_cargo_label cargo check -p frankenengine-engine --features governance-surfaces --bin franken_lean_proof_producer --test proof_spine_claim_gate_integration --test lean_proof_producer_integration)" # rch-cargo-allow: label only
+    dw_run_step "$check_label" \
       dw_cargo \
-        cargo check -p frankenengine-engine --bin franken_lean_proof_producer --test proof_spine_claim_gate_integration --test lean_proof_producer_integration
+        cargo check -p frankenengine-engine --features governance-surfaces --bin franken_lean_proof_producer --test proof_spine_claim_gate_integration --test lean_proof_producer_integration # rch-cargo-allow: delegated to dw_cargo
     ;;
   test|ci)
     run_tests

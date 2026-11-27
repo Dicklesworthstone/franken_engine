@@ -5,8 +5,8 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
-target_dir="${CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_cross_repo_integration}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
+target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_cross_repo_integration}"
 artifact_root="${CROSS_REPO_INTEGRATION_ARTIFACT_ROOT:-artifacts/cross_repo_integration_suite}"
 asupersync_root="${ASUPERSYNC_ROOT:-/dp/asupersync}"
 
@@ -43,11 +43,26 @@ failure_code="FE-XREPO-INT-0001"
 mkdir -p "$run_dir"
 
 run_rch() {
-  if ! command -v rch >/dev/null 2>&1; then
+  if command -v rch >/dev/null 2>&1; then
+    RCH_FORCE_REMOTE=1 rch exec -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  elif [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  else
     echo "error: rch is required for this suite" >&2
     exit 3
   fi
-  rch exec -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "$@"
 }
 
 declare -a commands_run=()
@@ -107,45 +122,48 @@ run_host_step() {
 }
 
 run_check_mode() {
+  local -a check_cmd=(
+    cargo check -p frankenengine-engine --features governance-surfaces # rch-cargo-allow: delegated to run_step -> run_rch
+    --test cross_repo_integration_suite
+    --test cross_repo_contract_integration
+    --test cross_repo_contract_enrichment_integration
+    --test cross_repo_contract_edge_cases
+    --test asupersync_contract_matrix_integration
+    --test asupersync_contract_matrix_enrichment_integration
+    --test frankentui_adapter_integration
+    --test frankentui_adapter_enrichment_integration
+    --test storage_adapter_integration
+    --test storage_adapter_enrichment_integration
+    --test service_endpoint_template_integration
+    --test sibling_integration_benchmark_gate_integration
+    --test sqlmodel_rust_boundary
+  )
   run_step \
     "targeted_check" \
     "suite" \
-    "cargo check -p frankenengine-engine --test cross_repo_integration_suite --test cross_repo_contract_integration --test cross_repo_contract_enrichment_integration --test cross_repo_contract_edge_cases --test asupersync_contract_matrix_integration --test asupersync_contract_matrix_enrichment_integration --test frankentui_adapter_integration --test frankentui_adapter_enrichment_integration --test storage_adapter_integration --test storage_adapter_enrichment_integration --test service_endpoint_template_integration --test sibling_integration_benchmark_gate_integration --test sqlmodel_rust_boundary" \
-    cargo check -p frankenengine-engine \
-      --test cross_repo_integration_suite \
-      --test cross_repo_contract_integration \
-      --test cross_repo_contract_enrichment_integration \
-      --test cross_repo_contract_edge_cases \
-      --test asupersync_contract_matrix_integration \
-      --test asupersync_contract_matrix_enrichment_integration \
-      --test frankentui_adapter_integration \
-      --test frankentui_adapter_enrichment_integration \
-      --test storage_adapter_integration \
-      --test storage_adapter_enrichment_integration \
-      --test service_endpoint_template_integration \
-      --test sibling_integration_benchmark_gate_integration \
-      --test sqlmodel_rust_boundary
+    "cargo check -p frankenengine-engine --features governance-surfaces --test cross_repo_integration_suite --test cross_repo_contract_integration --test cross_repo_contract_enrichment_integration --test cross_repo_contract_edge_cases --test asupersync_contract_matrix_integration --test asupersync_contract_matrix_enrichment_integration --test frankentui_adapter_integration --test frankentui_adapter_enrichment_integration --test storage_adapter_integration --test storage_adapter_enrichment_integration --test service_endpoint_template_integration --test sibling_integration_benchmark_gate_integration --test sqlmodel_rust_boundary" \
+    "${check_cmd[@]}"
 }
 
 run_test_mode() {
   run_step "suite_contract" "suite" \
-    "cargo test -p frankenengine-engine --test cross_repo_integration_suite" \
-    cargo test -p frankenengine-engine --test cross_repo_integration_suite
+    "cargo test -p frankenengine-engine --features governance-surfaces --test cross_repo_integration_suite" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test cross_repo_integration_suite # rch-cargo-allow: delegated to run_step -> run_rch
   run_step "shared_contracts_primary" "shared_contracts" \
-    "cargo test -p frankenengine-engine --test cross_repo_contract_integration" \
-    cargo test -p frankenengine-engine --test cross_repo_contract_integration
+    "cargo test -p frankenengine-engine --features governance-surfaces --test cross_repo_contract_integration" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test cross_repo_contract_integration # rch-cargo-allow: delegated to run_step -> run_rch
   run_step "shared_contracts_enrichment" "shared_contracts" \
-    "cargo test -p frankenengine-engine --test cross_repo_contract_enrichment_integration" \
-    cargo test -p frankenengine-engine --test cross_repo_contract_enrichment_integration
+    "cargo test -p frankenengine-engine --features governance-surfaces --test cross_repo_contract_enrichment_integration" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test cross_repo_contract_enrichment_integration # rch-cargo-allow: delegated to run_step -> run_rch
   run_step "shared_contracts_edge_cases" "shared_contracts" \
-    "cargo test -p frankenengine-engine --test cross_repo_contract_edge_cases" \
-    cargo test -p frankenengine-engine --test cross_repo_contract_edge_cases
+    "cargo test -p frankenengine-engine --features governance-surfaces --test cross_repo_contract_edge_cases" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test cross_repo_contract_edge_cases # rch-cargo-allow: delegated to run_step -> run_rch
   run_step "asupersync_primary" "asupersync" \
-    "cargo test -p frankenengine-engine --test asupersync_contract_matrix_integration" \
-    cargo test -p frankenengine-engine --test asupersync_contract_matrix_integration
+    "cargo test -p frankenengine-engine --features governance-surfaces --test asupersync_contract_matrix_integration" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test asupersync_contract_matrix_integration # rch-cargo-allow: delegated to run_step -> run_rch
   run_step "asupersync_enrichment" "asupersync" \
-    "cargo test -p frankenengine-engine --test asupersync_contract_matrix_enrichment_integration" \
-    cargo test -p frankenengine-engine --test asupersync_contract_matrix_enrichment_integration
+    "cargo test -p frankenengine-engine --features governance-surfaces --test asupersync_contract_matrix_enrichment_integration" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test asupersync_contract_matrix_enrichment_integration # rch-cargo-allow: delegated to run_step -> run_rch
   run_host_step "asupersync_bundle" "asupersync" \
     "env CARGO_TARGET_DIR=${target_dir}_asupersync_matrix ./scripts/e2e/run_asupersync_contract_matrix.sh ${run_dir}/asupersync_contract_matrix ${asupersync_root}" \
     env "CARGO_TARGET_DIR=${target_dir}_asupersync_matrix" \
@@ -153,48 +171,51 @@ run_test_mode() {
       "${run_dir}/asupersync_contract_matrix" \
       "${asupersync_root}"
   run_step "frankentui_primary" "frankentui" \
-    "cargo test -p frankenengine-engine --test frankentui_adapter_integration" \
-    cargo test -p frankenengine-engine --test frankentui_adapter_integration
+    "cargo test -p frankenengine-engine --features governance-surfaces --test frankentui_adapter_integration" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test frankentui_adapter_integration # rch-cargo-allow: delegated to run_step -> run_rch
   run_step "frankentui_enrichment" "frankentui" \
-    "cargo test -p frankenengine-engine --test frankentui_adapter_enrichment_integration" \
-    cargo test -p frankenengine-engine --test frankentui_adapter_enrichment_integration
+    "cargo test -p frankenengine-engine --features governance-surfaces --test frankentui_adapter_enrichment_integration" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test frankentui_adapter_enrichment_integration # rch-cargo-allow: delegated to run_step -> run_rch
   run_step "frankensqlite_primary" "frankensqlite" \
-    "cargo test -p frankenengine-engine --test storage_adapter_integration" \
-    cargo test -p frankenengine-engine --test storage_adapter_integration
+    "cargo test -p frankenengine-engine --features governance-surfaces --test storage_adapter_integration" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test storage_adapter_integration # rch-cargo-allow: delegated to run_step -> run_rch
   run_step "frankensqlite_enrichment" "frankensqlite" \
-    "cargo test -p frankenengine-engine --test storage_adapter_enrichment_integration" \
-    cargo test -p frankenengine-engine --test storage_adapter_enrichment_integration
+    "cargo test -p frankenengine-engine --features governance-surfaces --test storage_adapter_enrichment_integration" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test storage_adapter_enrichment_integration # rch-cargo-allow: delegated to run_step -> run_rch
   run_step "fastapi_service_endpoints_adapted_fastapi_core" "fastapi_rust" \
-    "cargo test -p frankenengine-engine --test service_endpoint_template_integration" \
-    cargo test -p frankenengine-engine --test service_endpoint_template_integration
+    "cargo test -p frankenengine-engine --features governance-surfaces --test service_endpoint_template_integration" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test service_endpoint_template_integration # rch-cargo-allow: delegated to run_step -> run_rch
   run_step "sqlmodel_boundary" "sqlmodel_rust" \
-    "cargo test -p frankenengine-engine --test sqlmodel_rust_boundary" \
-    cargo test -p frankenengine-engine --test sqlmodel_rust_boundary
+    "cargo test -p frankenengine-engine --features governance-surfaces --test sqlmodel_rust_boundary" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test sqlmodel_rust_boundary # rch-cargo-allow: delegated to run_step -> run_rch
   run_step "sibling_benchmark_guard" "shared_contracts" \
-    "cargo test -p frankenengine-engine --test sibling_integration_benchmark_gate_integration" \
-    cargo test -p frankenengine-engine --test sibling_integration_benchmark_gate_integration
+    "cargo test -p frankenengine-engine --features governance-surfaces --test sibling_integration_benchmark_gate_integration" \
+    cargo test -p frankenengine-engine --features governance-surfaces --test sibling_integration_benchmark_gate_integration # rch-cargo-allow: delegated to run_step -> run_rch
 }
 
 run_clippy_mode() {
+  local -a clippy_cmd=(
+    cargo clippy -p frankenengine-engine --features governance-surfaces # rch-cargo-allow: delegated to run_step -> run_rch
+    --test cross_repo_integration_suite
+    --test cross_repo_contract_integration
+    --test cross_repo_contract_enrichment_integration
+    --test cross_repo_contract_edge_cases
+    --test asupersync_contract_matrix_integration
+    --test asupersync_contract_matrix_enrichment_integration
+    --test frankentui_adapter_integration
+    --test frankentui_adapter_enrichment_integration
+    --test storage_adapter_integration
+    --test storage_adapter_enrichment_integration
+    --test service_endpoint_template_integration
+    --test sibling_integration_benchmark_gate_integration
+    --test sqlmodel_rust_boundary
+    -- -D warnings
+  )
   run_step \
     "targeted_clippy" \
     "suite" \
-    "cargo clippy -p frankenengine-engine --test cross_repo_integration_suite --test cross_repo_contract_integration --test cross_repo_contract_enrichment_integration --test cross_repo_contract_edge_cases --test asupersync_contract_matrix_integration --test asupersync_contract_matrix_enrichment_integration --test frankentui_adapter_integration --test frankentui_adapter_enrichment_integration --test storage_adapter_integration --test storage_adapter_enrichment_integration --test service_endpoint_template_integration --test sibling_integration_benchmark_gate_integration --test sqlmodel_rust_boundary -- -D warnings" \
-    cargo clippy -p frankenengine-engine \
-      --test cross_repo_integration_suite \
-      --test cross_repo_contract_integration \
-      --test cross_repo_contract_enrichment_integration \
-      --test cross_repo_contract_edge_cases \
-      --test asupersync_contract_matrix_integration \
-      --test asupersync_contract_matrix_enrichment_integration \
-      --test frankentui_adapter_integration \
-      --test frankentui_adapter_enrichment_integration \
-      --test storage_adapter_integration \
-      --test storage_adapter_enrichment_integration \
-      --test service_endpoint_template_integration \
-      --test sibling_integration_benchmark_gate_integration \
-      --test sqlmodel_rust_boundary \
-      -- -D warnings
+    "cargo clippy -p frankenengine-engine --features governance-surfaces --test cross_repo_integration_suite --test cross_repo_contract_integration --test cross_repo_contract_enrichment_integration --test cross_repo_contract_edge_cases --test asupersync_contract_matrix_integration --test asupersync_contract_matrix_enrichment_integration --test frankentui_adapter_integration --test frankentui_adapter_enrichment_integration --test storage_adapter_integration --test storage_adapter_enrichment_integration --test service_endpoint_template_integration --test sibling_integration_benchmark_gate_integration --test sqlmodel_rust_boundary -- -D warnings" \
+    "${clippy_cmd[@]}"
 }
 
 run_mode() {

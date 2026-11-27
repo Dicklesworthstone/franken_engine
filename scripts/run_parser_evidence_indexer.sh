@@ -73,30 +73,30 @@ run_step() {
 
 run_test_lane() {
   local -a lib_cmd=(
-    cargo test -p frankenengine-engine --lib parser_evidence_indexer # rch-cargo-allow: passed to run_step -> run_rch
+    cargo test -p frankenengine-engine --features governance-surfaces --lib parser_evidence_indexer # rch-cargo-allow: passed to run_step -> run_rch
   )
   local -a int_cmd=(
-    cargo test -p frankenengine-engine --test parser_evidence_indexer # rch-cargo-allow: passed to run_step -> run_rch
+    cargo test -p frankenengine-engine --features governance-surfaces --test parser_evidence_indexer # rch-cargo-allow: passed to run_step -> run_rch
   )
   run_step \
-    "cargo test -p frankenengine-engine --lib parser_evidence_indexer" \
+    "cargo test -p frankenengine-engine --features governance-surfaces --lib parser_evidence_indexer" \
     "${lib_cmd[@]}" || return $?
   run_step \
-    "cargo test -p frankenengine-engine --test parser_evidence_indexer" \
+    "cargo test -p frankenengine-engine --features governance-surfaces --test parser_evidence_indexer" \
     "${int_cmd[@]}" || return $?
 }
 
 run_mode() {
   local -a check_cmd=(
-    cargo check -p frankenengine-engine --lib --test parser_evidence_indexer # rch-cargo-allow: passed to run_step -> run_rch
+    cargo check -p frankenengine-engine --features governance-surfaces --lib --test parser_evidence_indexer # rch-cargo-allow: passed to run_step -> run_rch
   )
   local -a clippy_cmd=(
-    cargo clippy -p frankenengine-engine --lib --test parser_evidence_indexer -- -D warnings # rch-cargo-allow: passed to run_step -> run_rch
+    cargo clippy -p frankenengine-engine --features governance-surfaces --lib --test parser_evidence_indexer -- -D warnings # rch-cargo-allow: passed to run_step -> run_rch
   )
   case "$mode" in
     check)
       run_step \
-        "cargo check -p frankenengine-engine --lib --test parser_evidence_indexer" \
+        "cargo check -p frankenengine-engine --features governance-surfaces --lib --test parser_evidence_indexer" \
         "${check_cmd[@]}" || return $?
       ;;
     test)
@@ -104,16 +104,16 @@ run_mode() {
       ;;
     clippy)
       run_step \
-        "cargo clippy -p frankenengine-engine --lib --test parser_evidence_indexer -- -D warnings" \
+        "cargo clippy -p frankenengine-engine --features governance-surfaces --lib --test parser_evidence_indexer -- -D warnings" \
         "${clippy_cmd[@]}" || return $?
       ;;
     ci)
       run_step \
-        "cargo check -p frankenengine-engine --lib --test parser_evidence_indexer" \
+        "cargo check -p frankenengine-engine --features governance-surfaces --lib --test parser_evidence_indexer" \
         "${check_cmd[@]}" || return $?
       run_test_lane || return $?
       run_step \
-        "cargo clippy -p frankenengine-engine --lib --test parser_evidence_indexer -- -D warnings" \
+        "cargo clippy -p frankenengine-engine --features governance-surfaces --lib --test parser_evidence_indexer -- -D warnings" \
         "${clippy_cmd[@]}" || return $?
       ;;
     *)

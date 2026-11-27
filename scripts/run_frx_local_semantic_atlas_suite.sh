@@ -5,7 +5,7 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
 target_dir="${CARGO_TARGET_DIR:-${root_dir}/target/rch/frx_local_semantic_atlas}"
 artifact_root="${FRX_LOCAL_SEMANTIC_ATLAS_ARTIFACT_ROOT:-artifacts/frx_local_semantic_atlas}"
 rch_timeout_seconds="${RCH_TIMEOUT_SECONDS:-1800}"
@@ -24,16 +24,37 @@ replay_command="${0} ${mode}"
 
 mkdir -p "$run_dir"
 
+use_rch=true
 if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for FRX local semantic atlas suite commands" >&2
-  exit 2
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "rch is required for FRX local semantic atlas suite commands" >&2
+    exit 2
+  fi
 fi
 
 run_rch() {
-  timeout "${rch_timeout_seconds}" \
-    env -u CARGO_ENCODED_RUSTFLAGS \
-    rch exec -q -- env -u CARGO_ENCODED_RUSTFLAGS \
-    "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "$@"
+  if [[ "$use_rch" == true ]]; then
+    timeout "${rch_timeout_seconds}" \
+      env -u CARGO_ENCODED_RUSTFLAGS \
+      rch exec --require-remote -q -- env -u CARGO_ENCODED_RUSTFLAGS \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  else
+    timeout "${rch_timeout_seconds}" \
+      env -u CARGO_ENCODED_RUSTFLAGS \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  fi
 }
 
 declare -a commands_run=()
@@ -55,32 +76,33 @@ run_step() {
 
 run_mode() {
   local mode_exit=0
+  local clippy_label="env -u CARGO_ENCODED_RUSTFLAGS RUSTC_WORKSPACE_WRAPPER=clippy-driver RUSTFLAGS='-Dwarnings -Clinker-features=-lld' cargo test -p frankenengine-engine --features governance-surfaces --test local_semantic_atlas_integration --no-run" # rch-cargo-allow: label only
+  local -a clippy_cmd=(
+    env -u CARGO_ENCODED_RUSTFLAGS RUSTC_WORKSPACE_WRAPPER=clippy-driver "RUSTFLAGS=-Dwarnings -Clinker-features=-lld"
+    cargo test -p frankenengine-engine --features governance-surfaces --test local_semantic_atlas_integration --no-run # rch-cargo-allow: delegated to run_step -> run_rch
+  )
   case "$mode" in
     check)
-      run_step "cargo check -p frankenengine-engine --test local_semantic_atlas_integration" \
-        cargo check -p frankenengine-engine --test local_semantic_atlas_integration || mode_exit=1
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test local_semantic_atlas_integration" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test local_semantic_atlas_integration || mode_exit=1 # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     test)
-      run_step "cargo test -p frankenengine-engine --lib local_semantic_atlas" \
-        cargo test -p frankenengine-engine --lib local_semantic_atlas || mode_exit=1
-      run_step "cargo test -p frankenengine-engine --test local_semantic_atlas_integration" \
-        cargo test -p frankenengine-engine --test local_semantic_atlas_integration || mode_exit=1
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --lib local_semantic_atlas" \
+        cargo test -p frankenengine-engine --features governance-surfaces --lib local_semantic_atlas || mode_exit=1 # rch-cargo-allow: delegated to run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test local_semantic_atlas_integration" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test local_semantic_atlas_integration || mode_exit=1 # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     clippy)
-      run_step "env -u CARGO_ENCODED_RUSTFLAGS RUSTC_WORKSPACE_WRAPPER=clippy-driver RUSTFLAGS='-Dwarnings -Clinker-features=-lld' cargo test -p frankenengine-engine --test local_semantic_atlas_integration --no-run" \
-        env -u CARGO_ENCODED_RUSTFLAGS RUSTC_WORKSPACE_WRAPPER=clippy-driver RUSTFLAGS='-Dwarnings -Clinker-features=-lld' \
-        cargo test -p frankenengine-engine --test local_semantic_atlas_integration --no-run || mode_exit=1
+      run_step "$clippy_label" "${clippy_cmd[@]}" || mode_exit=1
       ;;
     ci)
-      run_step "cargo check -p frankenengine-engine --test local_semantic_atlas_integration" \
-        cargo check -p frankenengine-engine --test local_semantic_atlas_integration || mode_exit=1
-      run_step "cargo test -p frankenengine-engine --lib local_semantic_atlas" \
-        cargo test -p frankenengine-engine --lib local_semantic_atlas || mode_exit=1
-      run_step "cargo test -p frankenengine-engine --test local_semantic_atlas_integration" \
-        cargo test -p frankenengine-engine --test local_semantic_atlas_integration || mode_exit=1
-      run_step "env -u CARGO_ENCODED_RUSTFLAGS RUSTC_WORKSPACE_WRAPPER=clippy-driver RUSTFLAGS='-Dwarnings -Clinker-features=-lld' cargo test -p frankenengine-engine --test local_semantic_atlas_integration --no-run" \
-        env -u CARGO_ENCODED_RUSTFLAGS RUSTC_WORKSPACE_WRAPPER=clippy-driver RUSTFLAGS='-Dwarnings -Clinker-features=-lld' \
-        cargo test -p frankenengine-engine --test local_semantic_atlas_integration --no-run || mode_exit=1
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test local_semantic_atlas_integration" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test local_semantic_atlas_integration || mode_exit=1 # rch-cargo-allow: delegated to run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --lib local_semantic_atlas" \
+        cargo test -p frankenengine-engine --features governance-surfaces --lib local_semantic_atlas || mode_exit=1 # rch-cargo-allow: delegated to run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test local_semantic_atlas_integration" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test local_semantic_atlas_integration || mode_exit=1 # rch-cargo-allow: delegated to run_step -> run_rch
+      run_step "$clippy_label" "${clippy_cmd[@]}" || mode_exit=1
       ;;
     *)
       echo "usage: $0 [check|test|clippy|ci]" >&2

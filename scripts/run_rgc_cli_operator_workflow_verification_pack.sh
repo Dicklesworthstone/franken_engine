@@ -155,24 +155,24 @@ run_step() {
 run_mode() {
   case "$mode" in
   check)
-    run_step "cargo check -p frankenengine-engine --bin runtime_diagnostics --test runtime_diagnostics_cli --test rgc_cli_operator_workflow_verification_pack" \
-      cargo check -p frankenengine-engine --bin runtime_diagnostics --test runtime_diagnostics_cli --test rgc_cli_operator_workflow_verification_pack # rch-cargo-allow: delegated to run_step -> run_rch
+    run_step "cargo check -p frankenengine-engine --features governance-surfaces --bin runtime_diagnostics --test runtime_diagnostics_cli --test rgc_cli_operator_workflow_verification_pack" \
+      cargo check -p frankenengine-engine --features governance-surfaces --bin runtime_diagnostics --test runtime_diagnostics_cli --test rgc_cli_operator_workflow_verification_pack # rch-cargo-allow: delegated to run_step -> run_rch
     ;;
   test)
-    run_step "cargo test -p frankenengine-engine --test runtime_diagnostics_cli --test rgc_cli_operator_workflow_verification_pack" \
-      cargo test -p frankenengine-engine --test runtime_diagnostics_cli --test rgc_cli_operator_workflow_verification_pack # rch-cargo-allow: delegated to run_step -> run_rch
+    run_step "cargo test -p frankenengine-engine --features governance-surfaces --test runtime_diagnostics_cli --test rgc_cli_operator_workflow_verification_pack" \
+      cargo test -p frankenengine-engine --features governance-surfaces --test runtime_diagnostics_cli --test rgc_cli_operator_workflow_verification_pack # rch-cargo-allow: delegated to run_step -> run_rch
     ;;
   clippy)
-    run_step "cargo clippy -p frankenengine-engine --bin runtime_diagnostics --test runtime_diagnostics_cli --test rgc_cli_operator_workflow_verification_pack -- -D warnings" \
-      cargo clippy -p frankenengine-engine --bin runtime_diagnostics --test runtime_diagnostics_cli --test rgc_cli_operator_workflow_verification_pack -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
+    run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --bin runtime_diagnostics --test runtime_diagnostics_cli --test rgc_cli_operator_workflow_verification_pack -- -D warnings" \
+      cargo clippy -p frankenengine-engine --features governance-surfaces --bin runtime_diagnostics --test runtime_diagnostics_cli --test rgc_cli_operator_workflow_verification_pack -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
     ;;
   ci)
-    run_step "cargo check -p frankenengine-engine --bin runtime_diagnostics --test runtime_diagnostics_cli --test rgc_cli_operator_workflow_verification_pack" \
-      cargo check -p frankenengine-engine --bin runtime_diagnostics --test runtime_diagnostics_cli --test rgc_cli_operator_workflow_verification_pack # rch-cargo-allow: delegated to run_step -> run_rch
-    run_step "cargo test -p frankenengine-engine --test runtime_diagnostics_cli --test rgc_cli_operator_workflow_verification_pack" \
-      cargo test -p frankenengine-engine --test runtime_diagnostics_cli --test rgc_cli_operator_workflow_verification_pack # rch-cargo-allow: delegated to run_step -> run_rch
-    run_step "cargo clippy -p frankenengine-engine --bin runtime_diagnostics --test runtime_diagnostics_cli --test rgc_cli_operator_workflow_verification_pack -- -D warnings" \
-      cargo clippy -p frankenengine-engine --bin runtime_diagnostics --test runtime_diagnostics_cli --test rgc_cli_operator_workflow_verification_pack -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
+    run_step "cargo check -p frankenengine-engine --features governance-surfaces --bin runtime_diagnostics --test runtime_diagnostics_cli --test rgc_cli_operator_workflow_verification_pack" \
+      cargo check -p frankenengine-engine --features governance-surfaces --bin runtime_diagnostics --test runtime_diagnostics_cli --test rgc_cli_operator_workflow_verification_pack # rch-cargo-allow: delegated to run_step -> run_rch
+    run_step "cargo test -p frankenengine-engine --features governance-surfaces --test runtime_diagnostics_cli --test rgc_cli_operator_workflow_verification_pack" \
+      cargo test -p frankenengine-engine --features governance-surfaces --test runtime_diagnostics_cli --test rgc_cli_operator_workflow_verification_pack # rch-cargo-allow: delegated to run_step -> run_rch
+    run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --bin runtime_diagnostics --test runtime_diagnostics_cli --test rgc_cli_operator_workflow_verification_pack -- -D warnings" \
+      cargo clippy -p frankenengine-engine --features governance-surfaces --bin runtime_diagnostics --test runtime_diagnostics_cli --test rgc_cli_operator_workflow_verification_pack -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
     ;;
   *)
     echo "usage: $0 [check|test|clippy|ci]" >&2

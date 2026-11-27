@@ -9,8 +9,8 @@ parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
 scenario="${PARSER_FRONTIER_HARNESS_SCENARIO:-full}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
-target_dir="${CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_parser_frontier_harness}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
+target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_parser_frontier_harness}"
 artifact_root="${PARSER_FRONTIER_HARNESS_ARTIFACT_ROOT:-artifacts/parser_frontier_harness}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
 cargo_build_jobs="${CARGO_BUILD_JOBS:-1}"
@@ -66,9 +66,14 @@ esac
 
 mkdir -p "${run_dir}" "${case_diagnostics_dir}" "${suite_summaries_dir}"
 
+use_rch=true
 if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for parser frontier harness heavy commands" >&2
-  exit 2
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "rch is required for parser frontier harness heavy commands" >&2
+    exit 2
+  fi
 fi
 
 if ! command -v jq >/dev/null 2>&1; then
@@ -77,12 +82,27 @@ if ! command -v jq >/dev/null 2>&1; then
 fi
 
 run_rch() {
-  timeout "${rch_timeout_seconds}" \
-    rch exec -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
-    "$@"
+  if [[ "$use_rch" == true ]]; then
+    timeout "${rch_timeout_seconds}" \
+      rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  else
+    timeout "${rch_timeout_seconds}" \
+      env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  fi
 }
 
 rch_reject_local_fallback() {
@@ -145,13 +165,18 @@ run_rch_step() {
   log_path="$(mktemp)"
 
   if ! run_rch "$@" > >(tee "${log_path}") 2>&1; then
-    if rg -q "${remote_success_marker}" "${log_path}"; then
+    if [[ "$use_rch" == true ]] && rg -q "${remote_success_marker}" "${log_path}"; then
       echo "==> recovered: remote execution succeeded; artifact retrieval timed out" | tee -a "${log_path}"
     else
       rm -f "${log_path}"
       failed_command="${command_text}"
       return 1
     fi
+  fi
+
+  if [[ "$use_rch" != true ]]; then
+    rm -f "${log_path}"
+    return 0
   fi
 
   if rg -q "${remote_failure_marker}" "${log_path}"; then
@@ -215,8 +240,8 @@ run_tagged_meta_suite() {
 
 run_parser_gap_inventory() {
   run_rch_step \
-    "cargo run -p frankenengine-engine --bin franken_parser_gap_inventory -- --out-dir ${gap_inventory_out_dir}" \
-    cargo run -p frankenengine-engine --bin franken_parser_gap_inventory -- --out-dir "${gap_inventory_out_dir}"
+    "cargo run -p frankenengine-engine --features governance-surfaces --bin franken_parser_gap_inventory -- --out-dir ${gap_inventory_out_dir}" \
+    cargo run -p frankenengine-engine --features governance-surfaces --bin franken_parser_gap_inventory -- --out-dir "${gap_inventory_out_dir}" # rch-cargo-allow: delegated to run_rch_step -> run_rch
 
   gap_manifest_path="${gap_inventory_out_dir}/run_manifest.json"
   gap_inventory_path="${gap_inventory_out_dir}/parser_gap_inventory.json"
@@ -228,29 +253,29 @@ run_contract_checks() {
   case "${mode}" in
     check)
       run_rch_step \
-        "cargo check -p frankenengine-engine --test parser_gap_inventory_cli --test parser_frontier_harness" \
-        cargo check -p frankenengine-engine --test parser_gap_inventory_cli --test parser_frontier_harness
+        "cargo check -p frankenengine-engine --features governance-surfaces --test parser_gap_inventory_cli --test parser_frontier_harness" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test parser_gap_inventory_cli --test parser_frontier_harness # rch-cargo-allow: delegated to run_rch_step -> run_rch
       ;;
     test)
       run_rch_step \
-        "cargo test -p frankenengine-engine --test parser_gap_inventory_cli --test parser_frontier_harness -- --nocapture" \
-        cargo test -p frankenengine-engine --test parser_gap_inventory_cli --test parser_frontier_harness -- --nocapture
+        "cargo test -p frankenengine-engine --features governance-surfaces --test parser_gap_inventory_cli --test parser_frontier_harness -- --nocapture" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test parser_gap_inventory_cli --test parser_frontier_harness -- --nocapture # rch-cargo-allow: delegated to run_rch_step -> run_rch
       ;;
     clippy)
       run_rch_step \
-        "cargo clippy -p frankenengine-engine --test parser_gap_inventory_cli --test parser_frontier_harness -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test parser_gap_inventory_cli --test parser_frontier_harness -- -D warnings
+        "cargo clippy -p frankenengine-engine --features governance-surfaces --test parser_gap_inventory_cli --test parser_frontier_harness -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test parser_gap_inventory_cli --test parser_frontier_harness -- -D warnings # rch-cargo-allow: delegated to run_rch_step -> run_rch
       ;;
     ci)
       run_rch_step \
-        "cargo check -p frankenengine-engine --test parser_gap_inventory_cli --test parser_frontier_harness" \
-        cargo check -p frankenengine-engine --test parser_gap_inventory_cli --test parser_frontier_harness
+        "cargo check -p frankenengine-engine --features governance-surfaces --test parser_gap_inventory_cli --test parser_frontier_harness" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test parser_gap_inventory_cli --test parser_frontier_harness # rch-cargo-allow: delegated to run_rch_step -> run_rch
       run_rch_step \
-        "cargo test -p frankenengine-engine --test parser_gap_inventory_cli --test parser_frontier_harness -- --nocapture" \
-        cargo test -p frankenengine-engine --test parser_gap_inventory_cli --test parser_frontier_harness -- --nocapture
+        "cargo test -p frankenengine-engine --features governance-surfaces --test parser_gap_inventory_cli --test parser_frontier_harness -- --nocapture" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test parser_gap_inventory_cli --test parser_frontier_harness -- --nocapture # rch-cargo-allow: delegated to run_rch_step -> run_rch
       run_rch_step \
-        "cargo clippy -p frankenengine-engine --test parser_gap_inventory_cli --test parser_frontier_harness -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test parser_gap_inventory_cli --test parser_frontier_harness -- -D warnings
+        "cargo clippy -p frankenengine-engine --features governance-surfaces --test parser_gap_inventory_cli --test parser_frontier_harness -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test parser_gap_inventory_cli --test parser_frontier_harness -- -D warnings # rch-cargo-allow: delegated to run_rch_step -> run_rch
       ;;
   esac
 }

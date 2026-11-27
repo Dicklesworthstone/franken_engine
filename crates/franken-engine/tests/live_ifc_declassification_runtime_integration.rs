@@ -12,10 +12,8 @@ use frankenengine_engine::declassification_pipeline::LossAssessment;
 use frankenengine_engine::hash_tiers::ContentHash;
 use frankenengine_engine::ifc_artifacts::{FlowCheckResult, Label};
 
-// Note: Using direct path inclusion to avoid doc comment issues
-mod live_ifc_declassification_example {
-    include!("../../../examples/live_ifc_declassification_example.rs");
-}
+#[path = "../../../examples/live_ifc_declassification_example.rs"]
+mod live_ifc_declassification_example;
 
 use live_ifc_declassification_example::*;
 

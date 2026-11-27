@@ -9,10 +9,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 
-// Note: Using direct path inclusion to avoid doc comment issues
-mod live_quarantine_propagation_example {
-    include!("../../../examples/live_quarantine_propagation_example.rs");
-}
+#[path = "../../../examples/live_quarantine_propagation_example.rs"]
+mod live_quarantine_propagation_example;
 
 use live_quarantine_propagation_example::*;
 

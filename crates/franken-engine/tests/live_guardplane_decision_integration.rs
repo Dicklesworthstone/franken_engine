@@ -7,8 +7,12 @@
 
 use std::path::PathBuf;
 
-// Use relative path to examples since it's outside the crate
-include!("../../../examples/live_guardplane_decision_example.rs");
+use frankenengine_engine::expected_loss_selector::ExpectedLossSelector;
+
+#[path = "../../../examples/live_guardplane_decision_example.rs"]
+mod live_guardplane_decision_example;
+
+use live_guardplane_decision_example::*;
 
 fn temp_output_dir(test_name: &str) -> PathBuf {
     // Relative path: `ProofArtifactPaths::standard` rejects absolute run

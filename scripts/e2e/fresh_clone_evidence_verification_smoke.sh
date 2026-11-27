@@ -61,16 +61,34 @@ append_event "smoke.start" "info" "timestamp=${timestamp}"
 bin="${FRANKEN_EVIDENCE_MANIFEST_BIN:-}"
 if [[ -z "$bin" ]]; then
   for cand in \
-    "target_icydeer/debug/franken_evidence_manifest" \
     "target/debug/franken_evidence_manifest" \
     "target/release/franken_evidence_manifest"; do
     if [[ -x "$cand" ]]; then bin="${root_dir}/${cand}"; break; fi
   done
 fi
 if [[ -z "${bin:-}" ]]; then
+  default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${root_dir}/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+  rustup_toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
+  rch_bin="${RCH_BIN:-rch}"
   echo "building franken_evidence_manifest ..." >&2
-  printf 'cargo build -p frankenengine-engine --bin franken_evidence_manifest\n' >>"$commands_path"
-  cargo build -p frankenengine-engine --bin franken_evidence_manifest >&2
+  if command -v "$rch_bin" >/dev/null 2>&1; then
+    printf '%s exec --require-remote -- env RUSTUP_TOOLCHAIN=%s CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo build -p frankenengine-engine --bin franken_evidence_manifest\n' "$rch_bin" "$rustup_toolchain" >>"$commands_path"
+    "$rch_bin" exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${rustup_toolchain}" \
+      "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
+      "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+      cargo build -p frankenengine-engine --bin franken_evidence_manifest >&2 # rch-cargo-allow: wrapped by "$rch_bin" exec --require-remote above
+  elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    printf 'env RUSTUP_TOOLCHAIN=%s CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo build -p frankenengine-engine --bin franken_evidence_manifest\n' "$rustup_toolchain" >>"$commands_path" # rch-cargo-allow: command log line for local CI / opt-in fallback
+    env \
+      "RUSTUP_TOOLCHAIN=${rustup_toolchain}" \
+      "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
+      "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+      cargo build -p frankenengine-engine --bin franken_evidence_manifest >&2 # rch-cargo-allow: local CI / explicit opt-in fallback
+  else
+    echo "error: rch is required to build franken_evidence_manifest outside CI (set FRANKEN_EVIDENCE_MANIFEST_BIN, FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1, or run under GITHUB_ACTIONS=true)" >&2
+    exit 2
+  fi
   bin="${root_dir}/target/debug/franken_evidence_manifest"
 fi
 append_event "smoke.bin" "ok" "bin=${bin}"

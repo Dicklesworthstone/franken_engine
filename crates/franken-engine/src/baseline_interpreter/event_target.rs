@@ -36,7 +36,7 @@ pub(super) const EVENT_TARGET_FAMILY: [&str; 6] = [
 /// (specifier, owner, name) of each method: the specifier names the
 /// `EventTargetMethod` builtin, the owner and name give its `name` and
 /// `length` (`builtin_function_lengths`).
-pub(super) const EVENT_TARGET_METHODS: [(&str, &str, &str); 15] = [
+pub(super) const EVENT_TARGET_METHODS: [(&str, &str, &str); 49] = [
     (
         "EventTarget.addEventListener",
         "EventTarget.prototype",
@@ -82,6 +82,121 @@ pub(super) const EVENT_TARGET_METHODS: [(&str, &str, &str); 15] = [
     // WHATWG File API static URL object-URL methods (bd-cskfd).
     ("URL.createObjectURL", "URL", "createObjectURL"),
     ("URL.revokeObjectURL", "URL", "revokeObjectURL"),
+    // ECMA-402 Intl lazy constructor accessors and prototype methods (bd-9vouw.142).
+    ("Intl.get:NumberFormat", "Intl", ""),
+    ("Intl.set:NumberFormat", "Intl", ""),
+    ("Intl.get:DateTimeFormat", "Intl", ""),
+    ("Intl.set:DateTimeFormat", "Intl", ""),
+    ("Intl.get:Collator", "Intl", ""),
+    ("Intl.set:Collator", "Intl", ""),
+    ("Intl.get:PluralRules", "Intl", ""),
+    ("Intl.set:PluralRules", "Intl", ""),
+    ("Intl.get:RelativeTimeFormat", "Intl", ""),
+    ("Intl.set:RelativeTimeFormat", "Intl", ""),
+    ("Intl.get:ListFormat", "Intl", ""),
+    ("Intl.set:ListFormat", "Intl", ""),
+    ("Intl.get:Segmenter", "Intl", ""),
+    ("Intl.set:Segmenter", "Intl", ""),
+    (
+        "Intl.NumberFormat.getFormat",
+        "Intl.NumberFormat.prototype",
+        "get format",
+    ),
+    (
+        "Intl.NumberFormat.boundFormat",
+        "Intl.NumberFormat.boundFormat",
+        "",
+    ),
+    (
+        "Intl.NumberFormat.resolvedOptions",
+        "Intl.NumberFormat.prototype",
+        "resolvedOptions",
+    ),
+    (
+        "Intl.DateTimeFormat.getFormat",
+        "Intl.DateTimeFormat.prototype",
+        "get format",
+    ),
+    (
+        "Intl.DateTimeFormat.boundFormat",
+        "Intl.DateTimeFormat.boundFormat",
+        "",
+    ),
+    (
+        "Intl.DateTimeFormat.formatToParts",
+        "Intl.DateTimeFormat.prototype",
+        "formatToParts",
+    ),
+    (
+        "Intl.DateTimeFormat.resolvedOptions",
+        "Intl.DateTimeFormat.prototype",
+        "resolvedOptions",
+    ),
+    (
+        "Intl.Collator.getCompare",
+        "Intl.Collator.prototype",
+        "get compare",
+    ),
+    (
+        "Intl.Collator.boundCompare",
+        "Intl.Collator.boundCompare",
+        "",
+    ),
+    (
+        "Intl.Collator.resolvedOptions",
+        "Intl.Collator.prototype",
+        "resolvedOptions",
+    ),
+    (
+        "Intl.PluralRules.select",
+        "Intl.PluralRules.prototype",
+        "select",
+    ),
+    (
+        "Intl.PluralRules.resolvedOptions",
+        "Intl.PluralRules.prototype",
+        "resolvedOptions",
+    ),
+    (
+        "Intl.RelativeTimeFormat.format",
+        "Intl.RelativeTimeFormat.prototype",
+        "format",
+    ),
+    (
+        "Intl.RelativeTimeFormat.formatToParts",
+        "Intl.RelativeTimeFormat.prototype",
+        "formatToParts",
+    ),
+    (
+        "Intl.RelativeTimeFormat.resolvedOptions",
+        "Intl.RelativeTimeFormat.prototype",
+        "resolvedOptions",
+    ),
+    (
+        "Intl.ListFormat.format",
+        "Intl.ListFormat.prototype",
+        "format",
+    ),
+    (
+        "Intl.ListFormat.formatToParts",
+        "Intl.ListFormat.prototype",
+        "formatToParts",
+    ),
+    (
+        "Intl.ListFormat.resolvedOptions",
+        "Intl.ListFormat.prototype",
+        "resolvedOptions",
+    ),
+    (
+        "Intl.Segmenter.segment",
+        "Intl.Segmenter.prototype",
+        "segment",
+    ),
+    (
+        "Intl.Segmenter.resolvedOptions",
+        "Intl.Segmenter.prototype",
+        "resolvedOptions",
+    ),
 ];
 
 // An engine-private HeapObject brand, never an option or a guest property.
@@ -473,6 +588,9 @@ impl InterpreterCore {
             "AbortSignal.any" => self.abort_signal_any(module, args, &call_label),
             "URL.createObjectURL" => self.url_create_object_url(args),
             "URL.revokeObjectURL" => self.url_revoke_object_url(Some(module), args),
+            spec if spec.starts_with("Intl.") => {
+                self.intl_prototype_or_accessor_method(module, builtin, spec, &receiver, args)
+            }
             other => Err(InterpreterError::TypeError {
                 expected: "an EventTarget family method".to_string(),
                 got: other.to_string(),

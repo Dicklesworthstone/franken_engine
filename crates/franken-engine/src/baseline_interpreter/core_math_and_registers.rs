@@ -9196,6 +9196,12 @@ impl InterpreterCore {
             {
                 self.native_net_function_prototype(&builtin.module_specifier)
             }
+            Value::BuiltinFunction(builtin)
+                if builtin.kind == BuiltinFunctionKind::IntlConstructor =>
+            {
+                let service = builtin.module_specifier.0.as_deref().unwrap_or_default();
+                self.ensure_intl_service_prototype(service)
+            }
             Value::BuiltinFunction(builtin) if builtin.kind.is_constructible() => {
                 self.ensure_builtin_prototype(builtin.display_name())
             }
@@ -11736,6 +11742,7 @@ impl InterpreterCore {
                 | BuiltinFunctionKind::FunctionPrototype
                 | BuiltinFunctionKind::EmitterOnceWrapper
                 | BuiltinFunctionKind::WebAssemblyConstructor
+                | BuiltinFunctionKind::IntlConstructor
                 // A callable proxy's properties are its proxy record's: every
                 // property operation reaches the traps (bd-9vouw.132).
                 | BuiltinFunctionKind::CallableProxy

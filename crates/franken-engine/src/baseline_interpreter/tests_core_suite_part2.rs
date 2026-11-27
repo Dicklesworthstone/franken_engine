@@ -7425,6 +7425,7 @@ fn date_value_provenance_survives_aliases_and_indirect_invocation() {
                     registers[30] = Value::Object(date);
                     registers[31] = Value::Object(empty);
                 });
+                core.sync_estimated_memory_bytes().unwrap();
                 core.set_register_label(7, Label::Secret).unwrap();
                 if setter_route < 2 {
                     core.set_register_label(22, Label::Secret).unwrap();
@@ -7531,6 +7532,7 @@ fn date_value_provenance_retains_coercion_callback_results() {
         registers[10] = Value::Object(argument);
         registers[11] = Value::Object(public_argument);
     });
+    core.sync_estimated_memory_bytes().unwrap();
     core.set_register_label(4, Label::Secret).unwrap();
     let mut module = test_module_with_pool(
         vec![
@@ -7657,7 +7659,19 @@ fn date_value_provenance_survives_conversion_formatting_and_copying() {
         else {
             panic!("Intl constructor must return an object");
         };
-        let format = core.prototype_chain_get(formatter, "format").unwrap();
+        let format = core
+            .proxy_aware_get_property(
+                Some(&empty_module),
+                formatter,
+                "format",
+                Value::Object(formatter),
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
         core.mutate_registers(|registers| {
             registers[0] = Value::Object(date);
             registers[1] = Value::Object(date);
@@ -7683,6 +7697,7 @@ fn date_value_provenance_survives_conversion_formatting_and_copying() {
                 Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::ArrayJoin));
             registers[18] = Value::Object(number_array);
         });
+        core.sync_estimated_memory_bytes().unwrap();
         core.set_register_label(4, Label::Secret).unwrap();
         let module = test_module(vec![
             Ir3Instruction::CallMethod {
@@ -7835,6 +7850,7 @@ fn date_value_provenance_labels_invalid_time_errors() {
             InterpreterCore::collection_prototype_method("Date", "toISOString").unwrap(),
         );
     });
+    core.sync_estimated_memory_bytes().unwrap();
     core.set_register_label(1, Label::Secret).unwrap();
     let module = test_module(vec![
         Ir3Instruction::CallMethod {

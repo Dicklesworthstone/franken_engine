@@ -134,6 +134,124 @@ weekday=Fri|literal=, |month=June|literal= |day=7|literal= at |hour=10|literal=:
         r#"function g(v) { try { const f = new Intl.NumberFormat('en', { useGrouping: v }); return f.format(1234567) + ':' + f.resolvedOptions().useGrouping; } catch (e) { return e.constructor.name; } } console.log([0, 1, '', 'true', 'false', 'always', 'auto', null, NaN, 'x'].map(g).join(' | '), (1234).toLocaleString('fullwide', { useGrouping: 0 }));"#,
         r#"1234567:false | RangeError | 1234567:false | 1,234,567:auto | 1,234,567:auto | 1,234,567:always | 1,234,567:auto | 1234567:false | 1234567:false | RangeError 1234"#,
     ),
+    (
+        // bd-9vouw.142: canonical prototypes, constructor descriptors,
+        // @@toStringTag, empty own keys on instances, and instanceof across
+        // all 7 shipped Intl service constructors (Node-pinned).
+        "intl_prototypes_and_instanceof_all_services_bd_9vouw_142",
+        r#"const names = ["NumberFormat", "DateTimeFormat", "Collator", "PluralRules", "RelativeTimeFormat", "ListFormat", "Segmenter"];
+const rows = names.map((n) => {
+  const C = Intl[n];
+  const P = C.prototype;
+  const inst = new C("en-US");
+  const pd = Object.getOwnPropertyDescriptor(C, "prototype");
+  const cd = Object.getOwnPropertyDescriptor(P, "constructor");
+  const td = Object.getOwnPropertyDescriptor(P, Symbol.toStringTag);
+  return [
+    n,
+    typeof P,
+    P.constructor === C,
+    Object.getPrototypeOf(P) === Object.prototype,
+    Object.getPrototypeOf(C) === Function.prototype,
+    Object.getPrototypeOf(inst) === P,
+    inst instanceof C,
+    Reflect.ownKeys(inst).length,
+    Object.prototype.toString.call(P),
+    Object.prototype.toString.call(inst),
+    pd.writable, pd.enumerable, pd.configurable,
+    cd.writable, cd.enumerable, cd.configurable,
+    td.value, td.writable, td.enumerable, td.configurable
+  ].join(":");
+});
+console.log(rows.join("\n"));"#,
+        r#"NumberFormat:object:true:true:true:true:true:0:[object Intl.NumberFormat]:[object Intl.NumberFormat]:false:false:false:true:false:true:Intl.NumberFormat:false:false:true
+DateTimeFormat:object:true:true:true:true:true:0:[object Intl.DateTimeFormat]:[object Intl.DateTimeFormat]:false:false:false:true:false:true:Intl.DateTimeFormat:false:false:true
+Collator:object:true:true:true:true:true:0:[object Intl.Collator]:[object Intl.Collator]:false:false:false:true:false:true:Intl.Collator:false:false:true
+PluralRules:object:true:true:true:true:true:0:[object Intl.PluralRules]:[object Intl.PluralRules]:false:false:false:true:false:true:Intl.PluralRules:false:false:true
+RelativeTimeFormat:object:true:true:true:true:true:0:[object Intl.RelativeTimeFormat]:[object Intl.RelativeTimeFormat]:false:false:false:true:false:true:Intl.RelativeTimeFormat:false:false:true
+ListFormat:object:true:true:true:true:true:0:[object Intl.ListFormat]:[object Intl.ListFormat]:false:false:false:true:false:true:Intl.ListFormat:false:false:true
+Segmenter:object:true:true:true:true:true:0:[object Intl.Segmenter]:[object Intl.Segmenter]:false:false:false:true:false:true:Intl.Segmenter:false:false:true"#,
+    ),
+    (
+        // bd-9vouw.142: prototype method descriptors, bound format/compare
+        // getters + identity + detached/call behavior, and prototype .call().
+        "intl_prototype_methods_and_bound_getters_bd_9vouw_142",
+        r#"const dtf = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", year: "numeric", month: "numeric", day: "numeric" });
+const nf = new Intl.NumberFormat("en-US");
+const col = new Intl.Collator("en-US");
+const pr = new Intl.PluralRules("en-US");
+const rtf = new Intl.RelativeTimeFormat("en");
+const lf = new Intl.ListFormat("en");
+const seg = new Intl.Segmenter("en");
+const dtfFmtDesc = Object.getOwnPropertyDescriptor(Intl.DateTimeFormat.prototype, "format");
+const nfFmtDesc = Object.getOwnPropertyDescriptor(Intl.NumberFormat.prototype, "format");
+const colCmpDesc = Object.getOwnPropertyDescriptor(Intl.Collator.prototype, "compare");
+const dtfPartsDesc = Object.getOwnPropertyDescriptor(Intl.DateTimeFormat.prototype, "formatToParts");
+console.log([
+  typeof Intl.DateTimeFormat.prototype.formatToParts,
+  dtfPartsDesc.writable, dtfPartsDesc.enumerable, dtfPartsDesc.configurable,
+  dtfPartsDesc.value.name, dtfPartsDesc.value.length,
+  typeof dtfFmtDesc.get, dtfFmtDesc.set === undefined, dtfFmtDesc.enumerable, dtfFmtDesc.configurable,
+  dtfFmtDesc.get.name, dtfFmtDesc.get.length,
+  nfFmtDesc.get.name, nfFmtDesc.get.length,
+  colCmpDesc.get.name, colCmpDesc.get.length,
+  dtf.format === dtf.format, nf.format === nf.format, col.compare === col.compare,
+  dtf.format.name, dtf.format.length, nf.format.name, nf.format.length, col.compare.name, col.compare.length,
+  dtf.format.call({}, new Date(0)),
+  nf.format.call({}, 1234.5),
+  col.compare.call({}, "a", "b") < 0,
+  Intl.DateTimeFormat.prototype.formatToParts.call(dtf, new Date(0)).map((p) => p.type + "=" + p.value).join("|"),
+  Intl.DateTimeFormat.prototype.resolvedOptions.call(dtf).timeZone,
+  Intl.NumberFormat.prototype.resolvedOptions.call(nf).locale,
+  Intl.PluralRules.prototype.select.call(pr, 1),
+  Intl.RelativeTimeFormat.prototype.format.call(rtf, -1, "day"),
+  Intl.ListFormat.prototype.format.call(lf, ["a", "b"]),
+  [...Intl.Segmenter.prototype.segment.call(seg, "ab")].map((s) => s.segment).join(",")
+].join(" | "));"#,
+        r#"function | true | false | true | formatToParts | 1 | function | true | false | true | get format | 0 | get format | 0 | get compare | 0 | true | true | true |  | 1 |  | 1 |  | 2 | 1/1/1970 | 1,234.5 | true | month=1|literal=/|day=1|literal=/|year=1970 | UTC | en-US | one | 1 day ago | a and b | a,b"#,
+    ),
+    (
+        // bd-9vouw.142: brand checks reject plain objects, prototype receivers,
+        // and cross-service receivers (e.g. NumberFormat method on DateTimeFormat).
+        "intl_prototype_brand_checks_bd_9vouw_142",
+        r#"const dtf = new Intl.DateTimeFormat("en-US", { timeZone: "UTC" });
+const nf = new Intl.NumberFormat("en-US");
+const attempt = (fn) => { try { fn(); return "ok"; } catch (e) { return e.constructor.name; } };
+console.log([
+  attempt(() => Intl.DateTimeFormat.prototype.formatToParts.call({}, 0)),
+  attempt(() => Intl.DateTimeFormat.prototype.resolvedOptions.call({})),
+  attempt(() => Intl.NumberFormat.prototype.resolvedOptions.call(dtf)),
+  attempt(() => Intl.DateTimeFormat.prototype.resolvedOptions.call(nf)),
+  attempt(() => Object.getOwnPropertyDescriptor(Intl.DateTimeFormat.prototype, "format").get.call({})),
+  attempt(() => Object.getOwnPropertyDescriptor(Intl.DateTimeFormat.prototype, "format").get.call(nf)),
+  attempt(() => Object.getOwnPropertyDescriptor(Intl.NumberFormat.prototype, "format").get.call(dtf)),
+  attempt(() => Object.getOwnPropertyDescriptor(Intl.Collator.prototype, "compare").get.call({})),
+  attempt(() => Intl.PluralRules.prototype.select.call({}, 1)),
+  attempt(() => Intl.RelativeTimeFormat.prototype.format.call({}, -1, "day")),
+  attempt(() => Intl.ListFormat.prototype.format.call({}, ["a"])),
+  attempt(() => Intl.Segmenter.prototype.segment.call({}, "a")),
+  attempt(() => Intl.DateTimeFormat.prototype.resolvedOptions()),
+].join(","));"#,
+        r#"TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError"#,
+    ),
+    (
+        // bd-9vouw.142: lazy Intl namespace setter isolation, Reflect.construct
+        // non-object newTarget.prototype fallback, and class subclassing.
+        "intl_lazy_namespace_reflect_and_subclass_bd_9vouw_142",
+        r#"const child = Object.create(Intl);
+child.DateTimeFormat = 99;
+console.log(child.DateTimeFormat, typeof Intl.DateTimeFormat, Intl.DateTimeFormat.prototype === Object.getPrototypeOf(new Intl.DateTimeFormat("en-US")));
+function Fake() {}
+Fake.prototype = 123;
+const reflected = Reflect.construct(Intl.DateTimeFormat, ["en-US", { timeZone: "UTC" }], Fake);
+console.log(Object.getPrototypeOf(reflected) === Intl.DateTimeFormat.prototype, reflected instanceof Intl.DateTimeFormat, reflected.format(0));
+class CustomDtf extends Intl.DateTimeFormat { tag() { return "custom:" + this.format(0); } }
+const sub = new CustomDtf("en-US", { timeZone: "UTC" });
+console.log(sub instanceof CustomDtf, sub instanceof Intl.DateTimeFormat, Object.getPrototypeOf(sub) === CustomDtf.prototype, sub.tag());"#,
+        r#"99 function true
+true true 1/1/1970
+true true true custom:1/1/1970"#,
+    ),
 ];
 
 #[test]

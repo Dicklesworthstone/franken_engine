@@ -19,9 +19,10 @@
 //! `generic`, which falls back to en-US as in Node); DateTimeFormat has
 //! formatToParts (the pieces `format` joins), NumberFormat does not; no
 //! formatRange, BigInt formatting, DisplayNames or Locale, and no
-//! supportedLocalesOf. Segmenter is UAX #29 (see `intl_segmenter`). The methods are own properties of each
-//! object, not prototype methods: `Intl.DateTimeFormat.prototype` is
-//! undefined and `instanceof Intl.NumberFormat` is false.
+//! supportedLocalesOf. Segmenter is UAX #29 (see `intl_segmenter`). Service
+//! constructors materialize lazily on `Intl` and expose canonical prototypes
+//! with bound `format`/`compare` getters and brand-checked prototype methods
+//! (`bd-9vouw.142`).
 
 use super::*;
 
@@ -76,39 +77,432 @@ const NUMBER_FORMAT_DEFAULTED_OPTIONS: [(&str, &str); 8] = [
     ("trailingZeroDisplay", "auto"),
 ];
 
+/// Prefix for per-service constructor property objects rooted in
+/// `builtin_prototypes` so constructor identity stays immutable even if guest
+/// code mutates `Intl.<Service>.prototype.constructor`.
+const INTL_CTOR_PROPS_KEY_PREFIX: &str = "\0franken-engine/intl-ctor-props/";
+
 impl InterpreterCore {
-    /// The `Intl` namespace object.
+    fn intl_event_target_builtin(specifier: &str, bound_object: Option<u32>) -> Value {
+        Value::BuiltinFunction(BuiltinFunction {
+            kind: BuiltinFunctionKind::EventTargetMethod,
+            module_specifier: BuiltinModuleSpecifier::from_nonempty(specifier),
+            iterator_handle: None,
+            bound_object,
+        })
+    }
+
+    /// The `Intl` namespace object (1 heap object at startup; each service
+    /// constructor and canonical prototype materializes lazily on first access,
+    /// matching `alloc_webassembly_shell` so startup heap budgets stay flat).
     pub(super) fn alloc_intl_object(&mut self) -> Result<ObjectId, InterpreterError> {
-        let mut members: Vec<(&str, Value)> = SERVICES
-            .iter()
-            .map(|service| {
-                (
-                    *service,
-                    Value::BuiltinFunction(BuiltinFunction {
-                        kind: BuiltinFunctionKind::IntlConstructor,
-                        module_specifier: BuiltinModuleSpecifier::from_nonempty(service),
-                        iterator_handle: None,
-                        bound_object: None,
-                    }),
-                )
-            })
-            .collect();
-        members.push((
+        let intl = self.alloc_object_with_properties(&[(
             "getCanonicalLocales",
             Value::BuiltinFunction(BuiltinFunction::new_kind(
                 BuiltinFunctionKind::IntlGetCanonicalLocales,
             )),
-        ));
-        let intl = self.alloc_object_with_properties(&members)?;
-        for (name, _) in &members {
-            self.set_own_property_attributes(
+        )])?;
+        self.set_own_property_attributes(
+            intl,
+            &RuntimePropertyKey::String(JsString::from("getCanonicalLocales")),
+            NON_ENUMERABLE_DATA_ATTRIBUTES,
+        )?;
+        for service in SERVICES {
+            let get_spec = format!("Intl.get:{service}");
+            let set_spec = format!("Intl.set:{service}");
+            let _ = self.define_own_property_from_descriptor(
                 intl,
-                &RuntimePropertyKey::String(JsString::from(*name)),
-                NON_ENUMERABLE_DATA_ATTRIBUTES,
+                RuntimePropertyKey::String(JsString::from(service)),
+                PropertyDescriptorFields {
+                    get: Some(Self::intl_event_target_builtin(&get_spec, None)),
+                    set: Some(Self::intl_event_target_builtin(&set_spec, None)),
+                    enumerable: Some(false),
+                    configurable: Some(true),
+                    ..PropertyDescriptorFields::default()
+                },
             )?;
         }
         self.intl_to_string_tag(intl, "Intl")?;
         Ok(intl)
+    }
+
+    fn intl_service_constructor_value(service: &str, props: ObjectId) -> Value {
+        Value::BuiltinFunction(BuiltinFunction {
+            kind: BuiltinFunctionKind::IntlConstructor,
+            module_specifier: BuiltinModuleSpecifier::from_nonempty(service),
+            iterator_handle: None,
+            bound_object: Some(props.0),
+        })
+    }
+
+    /// Materialize (or return the cached) canonical prototype and constructor
+    /// property object for an ECMA-402 `Intl` service (`bd-9vouw.142`).
+    fn materialize_intl_service(
+        &mut self,
+        service: &str,
+    ) -> Result<(ObjectId, ObjectId), InterpreterError> {
+        if !SERVICES.contains(&service) {
+            return Err(InterpreterError::TypeError {
+                expected: "an Intl service constructor".to_string(),
+                got: service.to_string(),
+            });
+        }
+        let proto_key = format!("Intl.{service}");
+        let props_key = format!("{INTL_CTOR_PROPS_KEY_PREFIX}{service}");
+        if let (Some(&proto), Some(&props)) = (
+            self.builtin_prototypes.get(&proto_key),
+            self.builtin_prototypes.get(&props_key),
+        ) {
+            return Ok((proto, props));
+        }
+
+        let object_proto = self.ensure_builtin_prototype("Object")?;
+        let function_proto = self.ensure_builtin_prototype("Function")?;
+        let proto = self.alloc_object_with_prototype(Some(object_proto))?;
+        self.intl_to_string_tag(proto, &proto_key)?;
+
+        let props = self.alloc_object_with_prototype(Some(function_proto))?;
+        self.set_object_property(props, "length".to_string(), Value::Int(0))?;
+        self.set_object_property(props, "name".to_string(), Value::str(service))?;
+        self.set_object_property(props, "prototype".to_string(), Value::Object(proto))?;
+        self.mark_builtin_members_non_enumerable(props)?;
+        self.mark_materialized_constructor_name_and_length(props)?;
+        self.set_own_property_attributes(
+            props,
+            &RuntimePropertyKey::String(JsString::from("prototype")),
+            PropertyAttributes {
+                writable: false,
+                enumerable: false,
+                configurable: false,
+            },
+        )?;
+
+        let ctor = Self::intl_service_constructor_value(service, props);
+        self.set_object_property(proto, "constructor".to_string(), ctor)?;
+        self.set_own_property_attributes(
+            proto,
+            &RuntimePropertyKey::String(JsString::from("constructor")),
+            NON_ENUMERABLE_DATA_ATTRIBUTES,
+        )?;
+
+        match service {
+            "NumberFormat" => {
+                let _ = self.define_own_property_from_descriptor(
+                    proto,
+                    RuntimePropertyKey::String(JsString::from("format")),
+                    PropertyDescriptorFields {
+                        get: Some(Self::intl_event_target_builtin(
+                            "Intl.NumberFormat.getFormat",
+                            None,
+                        )),
+                        enumerable: Some(false),
+                        configurable: Some(true),
+                        ..PropertyDescriptorFields::default()
+                    },
+                )?;
+                self.install_intl_prototype_methods(proto, service, &["resolvedOptions"])?;
+            }
+            "DateTimeFormat" => {
+                let _ = self.define_own_property_from_descriptor(
+                    proto,
+                    RuntimePropertyKey::String(JsString::from("format")),
+                    PropertyDescriptorFields {
+                        get: Some(Self::intl_event_target_builtin(
+                            "Intl.DateTimeFormat.getFormat",
+                            None,
+                        )),
+                        enumerable: Some(false),
+                        configurable: Some(true),
+                        ..PropertyDescriptorFields::default()
+                    },
+                )?;
+                self.install_intl_prototype_methods(
+                    proto,
+                    service,
+                    &["formatToParts", "resolvedOptions"],
+                )?;
+            }
+            "Collator" => {
+                let _ = self.define_own_property_from_descriptor(
+                    proto,
+                    RuntimePropertyKey::String(JsString::from("compare")),
+                    PropertyDescriptorFields {
+                        get: Some(Self::intl_event_target_builtin(
+                            "Intl.Collator.getCompare",
+                            None,
+                        )),
+                        enumerable: Some(false),
+                        configurable: Some(true),
+                        ..PropertyDescriptorFields::default()
+                    },
+                )?;
+                self.install_intl_prototype_methods(proto, service, &["resolvedOptions"])?;
+            }
+            "PluralRules" => {
+                self.install_intl_prototype_methods(
+                    proto,
+                    service,
+                    &["select", "resolvedOptions"],
+                )?;
+            }
+            "RelativeTimeFormat" | "ListFormat" => {
+                self.install_intl_prototype_methods(
+                    proto,
+                    service,
+                    &["format", "formatToParts", "resolvedOptions"],
+                )?;
+            }
+            "Segmenter" => {
+                self.install_intl_prototype_methods(
+                    proto,
+                    service,
+                    &["segment", "resolvedOptions"],
+                )?;
+            }
+            _ => unreachable!("service validated against SERVICES"),
+        }
+
+        // Register only after all allocations succeed so memory refusals stay atomic.
+        self.mutate_builtin_prototypes(|bp| {
+            bp.insert(proto_key, proto);
+            bp.insert(props_key, props);
+        });
+        Ok((proto, props))
+    }
+
+    fn install_intl_prototype_methods(
+        &mut self,
+        proto: ObjectId,
+        service: &str,
+        methods: &[&str],
+    ) -> Result<(), InterpreterError> {
+        for &method in methods {
+            let specifier = format!("Intl.{service}.{method}");
+            let value = Self::intl_event_target_builtin(&specifier, None);
+            self.set_object_property(proto, method.to_string(), value)?;
+            self.set_own_property_attributes(
+                proto,
+                &RuntimePropertyKey::String(JsString::from(method)),
+                NON_ENUMERABLE_DATA_ATTRIBUTES,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn ensure_intl_service_prototype(
+        &mut self,
+        service: &str,
+    ) -> Result<ObjectId, InterpreterError> {
+        let (proto, _) = self.materialize_intl_service(service)?;
+        Ok(proto)
+    }
+
+    fn ensure_intl_service_constructor(
+        &mut self,
+        service: &str,
+    ) -> Result<Value, InterpreterError> {
+        let (_, props) = self.materialize_intl_service(service)?;
+        Ok(Self::intl_service_constructor_value(service, props))
+    }
+
+    fn intl_checked_resolved_id(
+        &self,
+        object_id: ObjectId,
+        service: &str,
+    ) -> Result<ObjectId, InterpreterError> {
+        let expected_brand = format!("Intl.{service}");
+        self.heap
+            .get(object_id.0 as usize)
+            .filter(|object| object.brand() == Some(expected_brand.as_str()))
+            .and_then(HeapObject::intl_resolved_id)
+            .ok_or_else(|| InterpreterError::TypeError {
+                expected: format!("an Intl.{service} object"),
+                got: "an object without matching Intl state".to_string(),
+            })
+    }
+
+    fn intl_receiver_object_id(
+        &self,
+        receiver: &Value,
+        service: &str,
+    ) -> Result<(ObjectId, ObjectId), InterpreterError> {
+        let Value::Object(object_id) = receiver else {
+            return Err(InterpreterError::TypeError {
+                expected: format!("an Intl.{service} object"),
+                got: receiver.type_name().to_string(),
+            });
+        };
+        let resolved = self.intl_checked_resolved_id(*object_id, service)?;
+        Ok((*object_id, resolved))
+    }
+
+    fn intl_owner_with_lazy_accessor(
+        &self,
+        start: ObjectId,
+        key: &RuntimePropertyKey,
+        spec: &str,
+    ) -> Option<ObjectId> {
+        let mut current = Some(start);
+        for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
+            let id = current?;
+            let object = self.heap.get(id.0 as usize)?;
+            if let Some(Value::Accessor { get, set }) = object.own_runtime_property_value(key) {
+                let matches_get = get.as_deref().is_some_and(|v| {
+                    matches!(v, Value::BuiltinFunction(b)
+                        if b.kind == BuiltinFunctionKind::EventTargetMethod
+                            && b.module_specifier.0.as_deref() == Some(spec))
+                });
+                let matches_set = set.as_deref().is_some_and(|v| {
+                    matches!(v, Value::BuiltinFunction(b)
+                        if b.kind == BuiltinFunctionKind::EventTargetMethod
+                            && b.module_specifier.0.as_deref() == Some(spec))
+                });
+                if matches_get || matches_set {
+                    return Some(id);
+                }
+                return None;
+            }
+            if object.contains_own_runtime_property(key) {
+                return None;
+            }
+            current = object.prototype;
+        }
+        None
+    }
+
+    /// Dispatch for ECMA-402 `Intl` lazy constructor accessors, bound
+    /// `format`/`compare` getters and formatters, and prototype methods
+    /// (`bd-9vouw.142`).
+    pub(super) fn intl_prototype_or_accessor_method(
+        &mut self,
+        module: &Ir3Module,
+        builtin: &BuiltinFunction,
+        spec: &str,
+        receiver: &Value,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        if let Some(service) = spec.strip_prefix("Intl.get:") {
+            let ctor = self.ensure_intl_service_constructor(service)?;
+            let key = RuntimePropertyKey::String(JsString::from(service));
+            if let Value::Object(recv_id) = receiver
+                && let Some(owner_id) = self.intl_owner_with_lazy_accessor(*recv_id, &key, spec)
+            {
+                let _ = self.define_own_property_from_descriptor(
+                    owner_id,
+                    key,
+                    PropertyDescriptorFields {
+                        value: Some(ctor.clone()),
+                        writable: Some(true),
+                        enumerable: Some(false),
+                        configurable: Some(true),
+                        ..PropertyDescriptorFields::default()
+                    },
+                )?;
+            }
+            return Ok(ctor);
+        }
+        if let Some(service) = spec.strip_prefix("Intl.set:") {
+            let value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+            let mut label = self.join_arg_range_label(args)?;
+            if let Some(exec_ctx) = self.active_execution_context_label() {
+                label = label.join(exec_ctx);
+            }
+            if let Value::Object(target_id) = receiver {
+                let key = RuntimePropertyKey::String(JsString::from(service));
+                let is_owner =
+                    self.intl_owner_with_lazy_accessor(*target_id, &key, spec) == Some(*target_id);
+                let _ = self.define_own_property_from_descriptor(
+                    *target_id,
+                    key,
+                    PropertyDescriptorFields {
+                        value: Some(value),
+                        writable: Some(true),
+                        enumerable: Some(!is_owner),
+                        configurable: Some(true),
+                        ..PropertyDescriptorFields::default()
+                    },
+                )?;
+                if label != Label::Public {
+                    self.join_object_mutation_label(*target_id, &label)?;
+                }
+            }
+            return Ok(Value::Undefined);
+        }
+
+        let Some(rest) = spec.strip_prefix("Intl.") else {
+            return Err(InterpreterError::TypeError {
+                expected: "an Intl prototype method".to_string(),
+                got: spec.to_string(),
+            });
+        };
+        let Some((service, method)) = rest.split_once('.') else {
+            return Err(InterpreterError::TypeError {
+                expected: "an Intl prototype method".to_string(),
+                got: spec.to_string(),
+            });
+        };
+
+        match (service, method) {
+            ("NumberFormat", "getFormat")
+            | ("DateTimeFormat", "getFormat")
+            | ("Collator", "getCompare") => {
+                let (object_id, resolved) = self.intl_receiver_object_id(receiver, service)?;
+                let mut observed = self
+                    .take_pending_hostcall_result_label()
+                    .unwrap_or(Label::Public);
+                if let Some(exec_ctx) = self.active_execution_context_label() {
+                    observed = observed.join(exec_ctx);
+                }
+                if let Some(obj_label) = self.object_mutation_labels.get(&object_id) {
+                    observed = observed.join(obj_label);
+                }
+                if let Some(resolved_label) = self.object_mutation_labels.get(&resolved) {
+                    observed = observed.join(resolved_label);
+                }
+                if observed != Label::Public {
+                    self.replace_pending_hostcall_result_label(Some(observed))?;
+                }
+                let bound_spec = if service == "Collator" {
+                    "Intl.Collator.boundCompare"
+                } else if service == "NumberFormat" {
+                    "Intl.NumberFormat.boundFormat"
+                } else {
+                    "Intl.DateTimeFormat.boundFormat"
+                };
+                Ok(Self::intl_event_target_builtin(
+                    bound_spec,
+                    Some(object_id.0),
+                ))
+            }
+            ("NumberFormat", "boundFormat")
+            | ("DateTimeFormat", "boundFormat")
+            | ("Collator", "boundCompare") => {
+                let Some(object_id) = builtin.bound_object.map(ObjectId) else {
+                    return Err(InterpreterError::TypeError {
+                        expected: format!("a bound Intl.{service} formatter"),
+                        got: "missing bound receiver".to_string(),
+                    });
+                };
+                let resolved = self.intl_checked_resolved_id(object_id, service)?;
+                let target_method = if method == "boundCompare" {
+                    "compare"
+                } else {
+                    "format"
+                };
+                self.intl_method_on_receiver(
+                    module,
+                    service,
+                    target_method,
+                    object_id,
+                    resolved,
+                    args,
+                )
+            }
+            _ => {
+                let (object_id, resolved) = self.intl_receiver_object_id(receiver, service)?;
+                self.intl_method_on_receiver(module, service, method, object_id, resolved, args)
+            }
+        }
     }
 
     fn intl_to_string_tag(&mut self, object: ObjectId, tag: &str) -> Result<(), InterpreterError> {
@@ -184,30 +578,10 @@ impl InterpreterCore {
             observed = observed.join(&pending);
         }
         let resolved_id = self.alloc_object_with_properties(&resolved)?;
-        let object = self.alloc_object_with_prototype(None)?;
+        let prototype = self.ensure_intl_service_prototype(service)?;
+        let object = self.alloc_object_with_prototype(Some(prototype))?;
         self.set_object_brand(object, &format!("Intl.{service}"))?;
         self.set_host_slots(object, HostObjectSlots::IntlResolved(resolved_id))?;
-        let methods: &[&str] = match service {
-            "NumberFormat" => &["format", "resolvedOptions"],
-            "DateTimeFormat" => &["format", "formatToParts", "resolvedOptions"],
-            "Collator" => &["compare", "resolvedOptions"],
-            "RelativeTimeFormat" | "ListFormat" => &["format", "formatToParts", "resolvedOptions"],
-            "Segmenter" => &["segment", "resolvedOptions"],
-            _ => &["select", "resolvedOptions"],
-        };
-        for method in methods {
-            let bound = Value::BuiltinFunction(BuiltinFunction {
-                kind: BuiltinFunctionKind::IntlMethod,
-                module_specifier: BuiltinModuleSpecifier::from_nonempty(&format!(
-                    "{service}.{method}"
-                )),
-                iterator_handle: None,
-                bound_object: Some(object.0),
-            });
-            self.set_object_property(object, (*method).to_string(), bound)?;
-        }
-        self.hide_internal_slots(object, methods)?;
-        self.intl_to_string_tag(object, &format!("Intl.{service}"))?;
         if observed != Label::Public {
             self.taint_intl_object_properties(resolved_id, &observed)?;
             self.join_object_mutation_label(object, &observed)?;
@@ -234,16 +608,25 @@ impl InterpreterCore {
         if service == "Segments" {
             return self.intl_segments_method(module, builtin, method, args);
         }
-        let bound_id = builtin.bound_object.map(ObjectId);
-        let resolved = bound_id
-            .and_then(|object| self.heap.get(object.0 as usize))
-            .and_then(HeapObject::intl_resolved_id);
-        let Some(resolved) = resolved else {
+        let Some(bound_id) = builtin.bound_object.map(ObjectId) else {
             return Err(InterpreterError::TypeError {
                 expected: format!("an Intl.{service} object"),
                 got: "an object without Intl state".to_string(),
             });
         };
+        let resolved = self.intl_checked_resolved_id(bound_id, service)?;
+        self.intl_method_on_receiver(module, service, method, bound_id, resolved, args)
+    }
+
+    fn intl_method_on_receiver(
+        &mut self,
+        module: &Ir3Module,
+        service: &str,
+        method: &str,
+        bound_id: ObjectId,
+        resolved: ObjectId,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
         let mut observed = self
             .take_pending_hostcall_result_label()
             .unwrap_or(Label::Public)
@@ -251,9 +634,7 @@ impl InterpreterCore {
         if let Some(exec_ctx) = self.active_execution_context_label() {
             observed = observed.join(exec_ctx);
         }
-        if let Some(bound_id) = bound_id
-            && let Some(bound_label) = self.object_mutation_labels.get(&bound_id)
-        {
+        if let Some(bound_label) = self.object_mutation_labels.get(&bound_id) {
             observed = observed.join(bound_label);
         }
         if let Some(resolved_label) = self.object_mutation_labels.get(&resolved) {
@@ -3747,3 +4128,159 @@ const LIST_PATTERNS: &[(&str, &str, &str, [&str; 4])] = &[
     ("ko", "unit", "short", [" ", " ", " ", " "]),
     ("ko", "unit", "narrow", [" ", " ", " ", " "]),
 ];
+
+#[cfg(test)]
+mod intl_prototype_tests {
+    use super::*;
+
+    fn test_config() -> InterpreterConfig {
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config
+            .granted_capabilities
+            .insert(RuntimeCapability::Builtin);
+        config
+            .granted_capabilities
+            .insert(RuntimeCapability::HeapAllocate);
+        config
+    }
+
+    #[test]
+    fn intl_prototypes_survive_gc_and_propagate_ifc_labels_bd_9vouw_142() {
+        let mut core = InterpreterCore::new(test_config(), "intl-proto-gc-ifc");
+        core.inject_runtime_globals().expect("inject globals");
+        let empty_module = Ir3Module::new(
+            ContentHash::compute(b"intl-proto-gc-ifc"),
+            "intl-proto-gc-ifc.js",
+        );
+
+        // Materialize DateTimeFormat constructor + prototype and verify GC rooting.
+        let ctor = core
+            .ensure_intl_service_constructor("DateTimeFormat")
+            .expect("materialize DateTimeFormat");
+        let proto = core
+            .ensure_intl_service_prototype("DateTimeFormat")
+            .expect("materialize DateTimeFormat.prototype");
+        core.gc_safe_point();
+        assert!(
+            core.heap.get(proto.0 as usize).is_some(),
+            "Intl.DateTimeFormat.prototype must remain GC-rooted"
+        );
+        let props = InterpreterCore::builtin_function_property_object(match &ctor {
+            Value::BuiltinFunction(b) => b,
+            other => panic!("expected BuiltinFunction, got {other:?}"),
+        })
+        .expect("IntlConstructor must expose property object");
+        assert!(
+            core.heap.get(props.0 as usize).is_some(),
+            "Intl.DateTimeFormat constructor props must remain GC-rooted"
+        );
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes(),
+            "Intl service materialization must preserve exact memory accounting"
+        );
+
+        // Construct a Secret-tainted DateTimeFormat and verify both `get format`
+        // and `Intl.DateTimeFormat.prototype.formatToParts.call(...)` propagate Secret.
+        core.mutate_registers(|regs| {
+            regs[0] = Value::str("en-US");
+            regs[1] = Value::Undefined;
+        });
+        core.sync_estimated_memory_bytes()
+            .expect("sync fixture registers");
+        core.set_register_label(0, Label::Secret)
+            .expect("taint locale");
+        let dtf = core
+            .construct_intl_service(
+                &empty_module,
+                "DateTimeFormat",
+                RegRange { start: 0, count: 1 },
+            )
+            .expect("construct secret DateTimeFormat");
+        let Value::Object(dtf_id) = dtf else {
+            panic!("expected DateTimeFormat object, got {dtf:?}");
+        };
+        let _ = core.take_pending_hostcall_result_label();
+
+        // Reading `dtf.format` through the prototype getter must observe Secret.
+        let bound_format = core
+            .proxy_aware_get_property(
+                Some(&empty_module),
+                dtf_id,
+                "format",
+                Value::Object(dtf_id),
+                0,
+            )
+            .expect("read dtf.format");
+        assert_eq!(
+            core.take_pending_hostcall_result_label(),
+            Some(Label::Secret),
+            "reading secret dtf.format must propagate Secret label"
+        );
+
+        // Calling bound_format with a Public timestamp must still propagate Secret.
+        core.mutate_registers(|regs| {
+            regs[2] = Value::Int(0);
+        });
+        core.set_register_label(2, Label::Public)
+            .expect("public arg");
+        let Value::BuiltinFunction(bound_builtin) = bound_format else {
+            panic!("expected bound formatter builtin, got {bound_format:?}");
+        };
+        let formatted = core
+            .event_target_method(
+                &empty_module,
+                &bound_builtin,
+                RegRange { start: 2, count: 1 },
+                None,
+            )
+            .expect("call bound format");
+        assert_eq!(formatted, Value::str("1/1/1970"));
+        assert_eq!(
+            core.take_pending_hostcall_result_label(),
+            Some(Label::Secret),
+            "calling bound formatter of secret DateTimeFormat must propagate Secret label"
+        );
+
+        // Calling Intl.DateTimeFormat.prototype.formatToParts with receiver = secret dtf
+        // must propagate Secret onto both the pending result label and returned array.
+        let format_to_parts = core
+            .proxy_aware_get_property(
+                Some(&empty_module),
+                proto,
+                "formatToParts",
+                Value::Object(proto),
+                0,
+            )
+            .expect("read Intl.DateTimeFormat.prototype.formatToParts");
+        let Value::BuiltinFunction(parts_builtin) = format_to_parts else {
+            panic!("expected formatToParts builtin, got {format_to_parts:?}");
+        };
+        let parts = core
+            .event_target_method(
+                &empty_module,
+                &parts_builtin,
+                RegRange { start: 2, count: 1 },
+                Some(Value::Object(dtf_id)),
+            )
+            .expect("call formatToParts on secret receiver");
+        assert_eq!(
+            core.take_pending_hostcall_result_label(),
+            Some(Label::Secret),
+            "formatToParts.call(secretDtf, 0) must propagate Secret label"
+        );
+        let Value::Object(parts_id) = parts else {
+            panic!("expected array object, got {parts:?}");
+        };
+        assert_eq!(
+            core.object_mutation_labels.get(&parts_id),
+            Some(&Label::Secret),
+            "returned parts array must inherit Secret mutation label"
+        );
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes(),
+            "Intl prototype getter and method dispatch must preserve exact memory accounting"
+        );
+    }
+}

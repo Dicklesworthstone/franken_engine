@@ -8,8 +8,8 @@ source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
-target_dir="${CARGO_TARGET_DIR:-/data/projects/franken_engine/target_rch_rgc_exception_diagnostics_semantics}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
+target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_rgc_exception_diagnostics_semantics}"
 artifact_root="${RGC_EXCEPTION_DIAGNOSTICS_SEMANTICS_ARTIFACT_ROOT:-artifacts/rgc_exception_diagnostics_semantics}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -52,21 +52,40 @@ if ! jq -e '.' "$vectors_json" >/dev/null 2>&1; then
   exit 1
 fi
 
+use_rch=true
 if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for RGC exception diagnostics semantics heavy commands" >&2
-  exit 2
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "rch is required for RGC exception diagnostics semantics heavy commands" >&2
+    exit 2
+  fi
 fi
 
 run_rch() {
-  timeout "${rch_timeout_seconds}" \
-    rch exec -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "$@"
+  if [[ "$use_rch" == true ]]; then
+    timeout "${rch_timeout_seconds}" \
+      rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  else
+    timeout "${rch_timeout_seconds}" \
+      env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  fi
 }
 
 rch_strip_ansi() {
-  sed -E $'s/\x1B\[[0-9;]*[[:alpha:]]//g' "$1"
+  sed -E $'s/\x1B\\[[0-9;]*[[:alpha:]]//g' "$1"
 }
 
 rch_remote_exit_code() {
@@ -145,6 +164,10 @@ run_step() {
     fi
   fi
 
+  if [[ "$use_rch" != true ]]; then
+    return 0
+  fi
+
   if ! rch_reject_local_fallback "$log_path"; then
     failed_command="${command_text} (rch-local-fallback-detected)"
     return 1
@@ -205,30 +228,38 @@ collect_diagnostic_trace_from_latest_step_log() {
 }
 
 run_mode() {
+  local -a check_cmd=(
+    cargo check -p frankenengine-engine --test eval_pipeline_integration --test rgc_exception_diagnostics_semantics # rch-cargo-allow: passed to run_step -> run_rch
+  )
+  local -a test_cmd=(
+    env "RGC_305_DIAGNOSTIC_TRACE_OUT=${diagnostic_trace_path}"
+    cargo test -p frankenengine-engine --test eval_pipeline_integration --test rgc_exception_diagnostics_semantics -- --nocapture # rch-cargo-allow: passed to run_step -> run_rch
+  )
+  local -a clippy_cmd=(
+    cargo clippy -p frankenengine-engine --test eval_pipeline_integration --test rgc_exception_diagnostics_semantics -- -D warnings # rch-cargo-allow: passed to run_step -> run_rch
+  )
   case "$mode" in
   check)
     run_step "cargo check -p frankenengine-engine --test eval_pipeline_integration --test rgc_exception_diagnostics_semantics" \
-      cargo check -p frankenengine-engine --test eval_pipeline_integration --test rgc_exception_diagnostics_semantics || return $?
+      "${check_cmd[@]}" || return $?
     ;;
   test)
     run_step "cargo test -p frankenengine-engine --test eval_pipeline_integration --test rgc_exception_diagnostics_semantics -- --nocapture" \
-      env RGC_305_DIAGNOSTIC_TRACE_OUT="${diagnostic_trace_path}" \
-      cargo test -p frankenengine-engine --test eval_pipeline_integration --test rgc_exception_diagnostics_semantics -- --nocapture || return $?
+      "${test_cmd[@]}" || return $?
     collect_diagnostic_trace_from_latest_step_log || return $?
     ;;
   clippy)
     run_step "cargo clippy -p frankenengine-engine --test eval_pipeline_integration --test rgc_exception_diagnostics_semantics -- -D warnings" \
-      cargo clippy -p frankenengine-engine --test eval_pipeline_integration --test rgc_exception_diagnostics_semantics -- -D warnings || return $?
+      "${clippy_cmd[@]}" || return $?
     ;;
   ci)
     run_step "cargo check -p frankenengine-engine --test eval_pipeline_integration --test rgc_exception_diagnostics_semantics" \
-      cargo check -p frankenengine-engine --test eval_pipeline_integration --test rgc_exception_diagnostics_semantics || return $?
+      "${check_cmd[@]}" || return $?
     run_step "cargo test -p frankenengine-engine --test eval_pipeline_integration --test rgc_exception_diagnostics_semantics -- --nocapture" \
-      env RGC_305_DIAGNOSTIC_TRACE_OUT="${diagnostic_trace_path}" \
-      cargo test -p frankenengine-engine --test eval_pipeline_integration --test rgc_exception_diagnostics_semantics -- --nocapture || return $?
+      "${test_cmd[@]}" || return $?
     collect_diagnostic_trace_from_latest_step_log || return $?
     run_step "cargo clippy -p frankenengine-engine --test eval_pipeline_integration --test rgc_exception_diagnostics_semantics -- -D warnings" \
-      cargo clippy -p frankenengine-engine --test eval_pipeline_integration --test rgc_exception_diagnostics_semantics -- -D warnings || return $?
+      "${clippy_cmd[@]}" || return $?
     ;;
   *)
     echo "usage: $0 [check|test|clippy|ci]" >&2

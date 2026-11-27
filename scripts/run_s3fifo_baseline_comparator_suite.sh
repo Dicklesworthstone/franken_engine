@@ -8,10 +8,10 @@ source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
 artifact_root="${S3FIFO_BASELINE_COMPARATOR_ARTIFACT_ROOT:-artifacts/s3fifo_baseline_comparator}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
-target_dir="${CARGO_TARGET_DIR:-/data/projects/franken_engine/target_rch_s3fifo_baseline_comparator}"
+target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_s3fifo_baseline_comparator}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-1800}"
 rch_build_timeout_sec="${RCH_BUILD_TIMEOUT_SEC:-${RCH_BUILD_TIMEOUT_SECONDS:-${rch_timeout_seconds}}}"
 cargo_build_jobs="${CARGO_BUILD_JOBS:-2}"
@@ -46,25 +46,45 @@ if ! command -v jq >/dev/null 2>&1; then
   exit 2
 fi
 
+use_rch=true
 if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for S3-FIFO baseline comparator heavy commands" >&2
-  exit 2
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "rch is required for S3-FIFO baseline comparator heavy commands" >&2
+    exit 2
+  fi
 fi
 
 run_rch() {
-  RCH_BUILD_TIMEOUT_SEC="${rch_build_timeout_sec}" \
-    RCH_BUILD_TIMEOUT_SECONDS="${rch_build_timeout_sec}" \
+  if [[ "$use_rch" == true ]]; then
+    RCH_BUILD_TIMEOUT_SEC="${rch_build_timeout_sec}" \
+      RCH_BUILD_TIMEOUT_SECONDS="${rch_build_timeout_sec}" \
+      timeout --kill-after=30 "${rch_timeout_seconds}" \
+      rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  else
     timeout --kill-after=30 "${rch_timeout_seconds}" \
-    rch exec -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
-    "$@"
+      env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  fi
 }
 
 rch_strip_ansi() {
   local input="$1"
-  sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g' "$input"
+  sed -E $'s/\x1B\\[[0-9;]*[[:alpha:]]//g' "$input"
 }
 
 rch_reject_local_fallback() {
@@ -157,6 +177,10 @@ run_step() {
     fi
   fi
 
+  if [[ "$use_rch" != true ]]; then
+    return 0
+  fi
+
   if ! rch_reject_local_fallback "$log_path"; then
     failed_command="${command_text} (rch-local-fallback-detected)"
     failed_step_log_path="$log_path"
@@ -221,55 +245,61 @@ verify_bundle() {
 }
 
 run_mode() {
+  local -a check_cmd=(
+    cargo check -p frankenengine-engine --lib --test module_cache_integration --bin franken_s3fifo_baseline_comparator # rch-cargo-allow: passed to run_step -> run_rch
+  )
+  local -a lib_test_cmd=(
+    cargo test -p frankenengine-engine --lib module_cache::tests:: -- --nocapture # rch-cargo-allow: passed to run_step -> run_rch
+  )
+  local -a integration_test_cmd=(
+    cargo test -p frankenengine-engine --test module_cache_integration -- --nocapture # rch-cargo-allow: passed to run_step -> run_rch
+  )
+  local -a clippy_cmd=(
+    cargo clippy -p frankenengine-engine --lib --test module_cache_integration --bin franken_s3fifo_baseline_comparator -- -D warnings # rch-cargo-allow: passed to run_step -> run_rch
+  )
+  local -a run_bin_cmd=(
+    cargo run -p frankenengine-engine --bin franken_s3fifo_baseline_comparator -- # rch-cargo-allow: passed to run_step -> run_rch
+    --artifact-dir "${run_dir}"
+    --trace-id "${trace_id}"
+    --decision-id "${decision_id}"
+    --policy-id "${policy_id}"
+    --run-id "${run_id}"
+    --generated-at-utc "${generated_at_utc}"
+    --source-commit "${source_commit}"
+    --toolchain "${toolchain}"
+    --summary
+  )
   case "$mode" in
     check)
       run_step "cargo check -p frankenengine-engine --lib --test module_cache_integration --bin franken_s3fifo_baseline_comparator" \
-        cargo check -p frankenengine-engine --lib --test module_cache_integration --bin franken_s3fifo_baseline_comparator
+        "${check_cmd[@]}"
       ;;
     test)
       run_step "cargo test -p frankenengine-engine --lib module_cache::tests:: -- --nocapture" \
-        cargo test -p frankenengine-engine --lib module_cache::tests:: -- --nocapture
+        "${lib_test_cmd[@]}"
       run_step "cargo test -p frankenengine-engine --test module_cache_integration -- --nocapture" \
-        cargo test -p frankenengine-engine --test module_cache_integration -- --nocapture
+        "${integration_test_cmd[@]}"
       ;;
     clippy)
       run_step "cargo clippy -p frankenengine-engine --lib --test module_cache_integration --bin franken_s3fifo_baseline_comparator -- -D warnings" \
-        cargo clippy -p frankenengine-engine --lib --test module_cache_integration --bin franken_s3fifo_baseline_comparator -- -D warnings
+        "${clippy_cmd[@]}"
       ;;
     run)
       run_step "cargo run -p frankenengine-engine --bin franken_s3fifo_baseline_comparator -- --artifact-dir ${run_dir} --trace-id ${trace_id} --decision-id ${decision_id} --policy-id ${policy_id} --run-id ${run_id} --generated-at-utc ${generated_at_utc} --source-commit ${source_commit} --toolchain ${toolchain} --summary" \
-        cargo run -p frankenengine-engine --bin franken_s3fifo_baseline_comparator -- \
-          --artifact-dir "${run_dir}" \
-          --trace-id "${trace_id}" \
-          --decision-id "${decision_id}" \
-          --policy-id "${policy_id}" \
-          --run-id "${run_id}" \
-          --generated-at-utc "${generated_at_utc}" \
-          --source-commit "${source_commit}" \
-          --toolchain "${toolchain}" \
-          --summary
+        "${run_bin_cmd[@]}"
       verify_bundle
       ;;
     ci)
       run_step "cargo check -p frankenengine-engine --lib --test module_cache_integration --bin franken_s3fifo_baseline_comparator" \
-        cargo check -p frankenengine-engine --lib --test module_cache_integration --bin franken_s3fifo_baseline_comparator
+        "${check_cmd[@]}"
       run_step "cargo test -p frankenengine-engine --lib module_cache::tests:: -- --nocapture" \
-        cargo test -p frankenengine-engine --lib module_cache::tests:: -- --nocapture
+        "${lib_test_cmd[@]}"
       run_step "cargo test -p frankenengine-engine --test module_cache_integration -- --nocapture" \
-        cargo test -p frankenengine-engine --test module_cache_integration -- --nocapture
+        "${integration_test_cmd[@]}"
       run_step "cargo clippy -p frankenengine-engine --lib --test module_cache_integration --bin franken_s3fifo_baseline_comparator -- -D warnings" \
-        cargo clippy -p frankenengine-engine --lib --test module_cache_integration --bin franken_s3fifo_baseline_comparator -- -D warnings
+        "${clippy_cmd[@]}"
       run_step "cargo run -p frankenengine-engine --bin franken_s3fifo_baseline_comparator -- --artifact-dir ${run_dir} --trace-id ${trace_id} --decision-id ${decision_id} --policy-id ${policy_id} --run-id ${run_id} --generated-at-utc ${generated_at_utc} --source-commit ${source_commit} --toolchain ${toolchain} --summary" \
-        cargo run -p frankenengine-engine --bin franken_s3fifo_baseline_comparator -- \
-          --artifact-dir "${run_dir}" \
-          --trace-id "${trace_id}" \
-          --decision-id "${decision_id}" \
-          --policy-id "${policy_id}" \
-          --run-id "${run_id}" \
-          --generated-at-utc "${generated_at_utc}" \
-          --source-commit "${source_commit}" \
-          --toolchain "${toolchain}" \
-          --summary
+        "${run_bin_cmd[@]}"
       verify_bundle
       ;;
     *)

@@ -8,8 +8,8 @@ source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
-target_dir="${CARGO_TARGET_DIR:-/data/projects/franken_engine/target_rch_rgc_json_stringify_compound_traversal}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
+target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_rgc_json_stringify_compound_traversal}"
 artifact_root_input="${RGC_JSON_STRINGIFY_COMPOUND_TRAVERSAL_ARTIFACT_ROOT:-artifacts/rgc_json_stringify_compound_traversal}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -28,19 +28,40 @@ inline_artifact_end="__RGC_JSON_STRINGIFY_ARTIFACT_END__:"
 
 mkdir -p "${run_dir}"
 
+use_rch=true
 if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for JSON.stringify compound traversal heavy commands" >&2
-  exit 2
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "rch is required for JSON.stringify compound traversal heavy commands" >&2
+    exit 2
+  fi
 fi
 
 run_rch() {
-  timeout "${rch_timeout_seconds}" \
-    rch exec -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "RGC_JSON_STRINGIFY_COMPOUND_TRAVERSAL_ARTIFACT_DIR=${run_dir}" \
-    "RGC_JSON_STRINGIFY_COMPOUND_TRAVERSAL_INLINE_ARTIFACTS=1" \
-    "$@"
+  if [[ "$use_rch" == true ]]; then
+    timeout "${rch_timeout_seconds}" \
+      rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "RGC_JSON_STRINGIFY_COMPOUND_TRAVERSAL_ARTIFACT_DIR=${run_dir}" \
+      "RGC_JSON_STRINGIFY_COMPOUND_TRAVERSAL_INLINE_ARTIFACTS=1" \
+      "$@"
+  else
+    timeout "${rch_timeout_seconds}" \
+      env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "RGC_JSON_STRINGIFY_COMPOUND_TRAVERSAL_ARTIFACT_DIR=${run_dir}" \
+      "RGC_JSON_STRINGIFY_COMPOUND_TRAVERSAL_INLINE_ARTIFACTS=1" \
+      "$@"
+  fi
 }
 
 rch_strip_ansi() {
@@ -87,6 +108,15 @@ run_step() {
   set -e
 
   cat "${log_path}"
+
+  if [[ "$use_rch" != true ]]; then
+    rm -f "${log_path}"
+    if [[ "${status}" -ne 0 ]]; then
+      echo "cargo command failed: ${command_text} (exit=${status})" >&2
+      return 1
+    fi
+    return 0
+  fi
 
   if ! rch_reject_local_fallback "${log_path}"; then
     rm -f "${log_path}"
@@ -161,19 +191,31 @@ extract_inline_artifacts_to_run_dir() {
 run_test_step_with_artifacts() {
   local command_text="$1"
   local log_path status remote_exit_code
+  local -a test_cmd=(
+    cargo test -p frankenengine-engine --test stdlib_integration # rch-cargo-allow: passed to run_rch
+    json_stringify_compound_traversal_scenario_emits_artifact_bundle -- --exact --nocapture
+  )
 
   echo "==> ${command_text}"
   log_path="$(mktemp)"
 
   set +e
-  run_rch \
-    cargo test -p frankenengine-engine --test stdlib_integration \
-    json_stringify_compound_traversal_scenario_emits_artifact_bundle -- --exact --nocapture \
-    >"${log_path}" 2>&1
+  run_rch "${test_cmd[@]}" >"${log_path}" 2>&1
   status=$?
   set -e
 
   print_log_without_inline_artifacts "${log_path}"
+
+  if [[ "$use_rch" != true ]]; then
+    if [[ "${status}" -ne 0 ]]; then
+      rm -f "${log_path}"
+      echo "cargo command failed: ${command_text} (exit=${status})" >&2
+      return 1
+    fi
+    extract_inline_artifacts_to_run_dir "${log_path}"
+    rm -f "${log_path}"
+    return 0
+  fi
 
   if ! rch_reject_local_fallback "${log_path}"; then
     rm -f "${log_path}"
@@ -207,34 +249,40 @@ run_test_step_with_artifacts() {
 }
 
 run_mode() {
+  local -a check_cmd=(
+    cargo check -p frankenengine-engine --test stdlib_integration # rch-cargo-allow: passed to run_step -> run_rch
+  )
+  local -a clippy_cmd=(
+    cargo clippy -p frankenengine-engine --test stdlib_integration -- -D warnings # rch-cargo-allow: passed to run_step -> run_rch
+  )
   case "${mode}" in
     check)
       run_step \
         "cargo check -p frankenengine-engine --test stdlib_integration" \
-        cargo check -p frankenengine-engine --test stdlib_integration
+        "${check_cmd[@]}"
       ;;
     test)
       run_test_step_with_artifacts \
-        "cargo test -p frankenengine-engine --test stdlib_integration json_stringify_compound_traversal_scenario_emits_artifact_bundle -- --exact --nocapture" \
+        "cargo test -p frankenengine-engine --test stdlib_integration json_stringify_compound_traversal_scenario_emits_artifact_bundle -- --exact --nocapture"
       ;;
     clippy)
       run_step \
         "cargo clippy -p frankenengine-engine --test stdlib_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test stdlib_integration -- -D warnings
+        "${clippy_cmd[@]}"
       ;;
     replay)
       run_test_step_with_artifacts \
-        "cargo test -p frankenengine-engine --test stdlib_integration json_stringify_compound_traversal_scenario_emits_artifact_bundle -- --exact --nocapture" \
+        "cargo test -p frankenengine-engine --test stdlib_integration json_stringify_compound_traversal_scenario_emits_artifact_bundle -- --exact --nocapture"
       ;;
     ci)
       run_step \
         "cargo check -p frankenengine-engine --test stdlib_integration" \
-        cargo check -p frankenengine-engine --test stdlib_integration
+        "${check_cmd[@]}"
       run_test_step_with_artifacts \
-        "cargo test -p frankenengine-engine --test stdlib_integration json_stringify_compound_traversal_scenario_emits_artifact_bundle -- --exact --nocapture" \
+        "cargo test -p frankenengine-engine --test stdlib_integration json_stringify_compound_traversal_scenario_emits_artifact_bundle -- --exact --nocapture"
       run_step \
         "cargo clippy -p frankenengine-engine --test stdlib_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test stdlib_integration -- -D warnings
+        "${clippy_cmd[@]}"
       ;;
     *)
       echo "usage: $0 [check|test|clippy|replay|ci]" >&2

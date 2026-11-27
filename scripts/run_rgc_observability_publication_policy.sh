@@ -8,8 +8,8 @@ source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
-target_dir="${CARGO_TARGET_DIR:-/data/projects/franken_engine/target_rch_rgc_observability_publication_policy}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
+target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_rgc_observability_publication_policy}"
 artifact_root="${RGC_OBSERVABILITY_PUBLICATION_POLICY_ARTIFACT_ROOT:-artifacts/rgc_observability_publication_policy}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -43,9 +43,14 @@ fi
 
 mkdir -p "$run_dir" "$step_logs_dir"
 
+use_rch=true
 if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for RGC observability publication policy heavy commands" >&2
-  exit 2
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "rch is required for RGC observability publication policy heavy commands" >&2
+    exit 2
+  fi
 fi
 
 join_command() {
@@ -65,8 +70,18 @@ join_command() {
 run_rch_command() {
   # Keep the cargo command direct so rch classifies and offloads it instead of
   # treating a shell wrapper as an unclassified local command.
-  timeout "${rch_timeout_seconds}" \
-    rch exec -q -- env RUSTUP_TOOLCHAIN="${toolchain}" CARGO_TARGET_DIR="${target_dir}" "$@"
+  if [[ "$use_rch" == true ]]; then
+    RCH_FORCE_REMOTE=1 \
+      CARGO_INCREMENTAL=0 \
+      CARGO_PROFILE_DEV_DEBUG=0 \
+      CARGO_PROFILE_TEST_DEBUG=0 \
+      timeout "${rch_timeout_seconds}" \
+      rch exec -q -- env RUSTUP_TOOLCHAIN="${toolchain}" CARGO_TARGET_DIR="${target_dir}" "$@"
+  else
+    timeout "${rch_timeout_seconds}" \
+      env RUSTUP_TOOLCHAIN="${toolchain}" CARGO_TARGET_DIR="${target_dir}" \
+      CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 "$@"
+  fi
 }
 
 rch_reject_local_fallback() {
@@ -107,6 +122,10 @@ run_step() {
     fi
   fi
 
+  if [[ "$use_rch" != true ]]; then
+    return 0
+  fi
+
   if ! rch_reject_local_fallback "$log_path"; then
     failed_command="${command_text} (rch-local-fallback-detected)"
     return 1
@@ -115,7 +134,7 @@ run_step() {
 
 run_mode() {
   local -a bundle_cmd=(
-    cargo run
+    cargo run # rch-cargo-allow: passed to run_step -> run_rch_command
     --manifest-path "${root_dir}/Cargo.toml"
     -p frankenengine-engine
     --bin franken_observability_publication_bundle
@@ -123,20 +142,20 @@ run_mode() {
     --out-dir "${run_dir_abs}"
   )
   local -a check_cmd=(
-    cargo check
+    cargo check # rch-cargo-allow: passed to run_step -> run_rch_command
     --manifest-path "${root_dir}/Cargo.toml"
     -p frankenengine-engine
     --bin franken_observability_publication_bundle
     --test observability_publication_bundle_integration
   )
   local -a test_cmd=(
-    cargo test
+    cargo test # rch-cargo-allow: passed to run_step -> run_rch_command
     --manifest-path "${root_dir}/Cargo.toml"
     -p frankenengine-engine
     --test observability_publication_bundle_integration
   )
   local -a clippy_cmd=(
-    cargo clippy
+    cargo clippy # rch-cargo-allow: passed to run_step -> run_rch_command
     --manifest-path "${root_dir}/Cargo.toml"
     -p frankenengine-engine
     --bin franken_observability_publication_bundle

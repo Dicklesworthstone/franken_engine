@@ -8,8 +8,8 @@ source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
-target_dir="${CARGO_TARGET_DIR:-/data/projects/franken_engine/target_rch_rgc_execution_profile_contract}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
+target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_rgc_execution_profile_contract}"
 artifact_root="${RGC_EXECUTION_PROFILE_CONTRACT_ARTIFACT_ROOT:-artifacts/rgc_execution_profile_contract_audit}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -47,9 +47,14 @@ if ! jq -e '.' "$contract_json" >/dev/null 2>&1; then
   exit 1
 fi
 
+use_rch=true
 if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for the execution-profile contract audit" >&2
-  exit 2
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "rch is required for the execution-profile contract audit" >&2
+    exit 2
+  fi
 fi
 
 declare -a commands_run=()
@@ -59,7 +64,6 @@ declare -a missing_migration_fragments=()
 declare -a missing_source_checks=()
 failed_command=""
 step_log_index=0
-last_step_log_path=""
 run_status="failed"
 exit_code=1
 
@@ -73,11 +77,25 @@ json_array_from_args() {
 }
 
 run_rch() {
-  timeout "${rch_timeout_seconds}" \
-    rch exec -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "$@"
+  if [[ "$use_rch" == true ]]; then
+    timeout "${rch_timeout_seconds}" \
+      rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  else
+    timeout "${rch_timeout_seconds}" \
+      env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  fi
 }
 
 rch_strip_ansi() {
@@ -126,7 +144,6 @@ run_step() {
   commands_run+=("${command_text}")
   log_path="${step_logs_dir}/step_$(printf '%03d' "${step_log_index}").log"
   step_log_index=$((step_log_index + 1))
-  last_step_log_path="$log_path"
 
   echo "==> ${command_text}"
 
@@ -142,7 +159,7 @@ run_step() {
       return 1
     fi
 
-    if rch_recovered_success "$log_path"; then
+    if [[ "$use_rch" == true ]] && rch_recovered_success "$log_path"; then
       echo "==> recovered: remote execution succeeded; artifact retrieval timed out" | tee -a "$log_path"
     else
       remote_exit_code="$(rch_remote_exit_code "$log_path" || true)"
@@ -153,6 +170,10 @@ run_step() {
       fi
       return 1
     fi
+  fi
+
+  if [[ "$use_rch" != true ]]; then
+    return 0
   fi
 
   if ! rch_reject_local_fallback "$log_path"; then
@@ -359,38 +380,47 @@ finalize_artifacts() {
 trap finalize_artifacts EXIT
 
 run_check_mode() {
+  local -a cmd=(
+    cargo test -p frankenengine-engine --no-run --lib # rch-cargo-allow: passed to run_step -> run_rch
+    --bin frankenctl
+    --test baseline_interpreter_edge_cases
+    --test eval_pipeline_integration
+    --test runtime_decision_core_integration
+    --test runtime_decision_theory_enrichment_integration
+    --test frankenctl_cli
+  )
   run_step \
     "cargo test -p frankenengine-engine --no-run --lib --bin frankenctl --test baseline_interpreter_edge_cases --test eval_pipeline_integration --test runtime_decision_core_integration --test runtime_decision_theory_enrichment_integration --test frankenctl_cli" \
-    cargo test -p frankenengine-engine --no-run --lib \
-      --bin frankenctl \
-      --test baseline_interpreter_edge_cases \
-      --test eval_pipeline_integration \
-      --test runtime_decision_core_integration \
-      --test runtime_decision_theory_enrichment_integration \
-      --test frankenctl_cli
+    "${cmd[@]}"
 }
 
 run_test_mode() {
+  local -a cmd=(
+    cargo test -p frankenengine-engine --lib # rch-cargo-allow: passed to run_step -> run_rch
+    --test baseline_interpreter_edge_cases
+    --test eval_pipeline_integration
+    --test runtime_decision_core_integration
+    --test runtime_decision_theory_enrichment_integration
+    --test frankenctl_cli
+  )
   run_step \
     "cargo test -p frankenengine-engine --lib --test baseline_interpreter_edge_cases --test eval_pipeline_integration --test runtime_decision_core_integration --test runtime_decision_theory_enrichment_integration --test frankenctl_cli" \
-    cargo test -p frankenengine-engine --lib \
-      --test baseline_interpreter_edge_cases \
-      --test eval_pipeline_integration \
-      --test runtime_decision_core_integration \
-      --test runtime_decision_theory_enrichment_integration \
-      --test frankenctl_cli
+    "${cmd[@]}"
 }
 
 run_clippy_mode() {
+  local -a cmd=(
+    cargo clippy -p frankenengine-engine --lib # rch-cargo-allow: passed to run_step -> run_rch
+    --bin frankenctl
+    --test baseline_interpreter_edge_cases
+    --test eval_pipeline_integration
+    --test runtime_decision_core_integration
+    --test runtime_decision_theory_enrichment_integration
+    --test frankenctl_cli -- -D warnings
+  )
   run_step \
     "cargo clippy -p frankenengine-engine --lib --bin frankenctl --test baseline_interpreter_edge_cases --test eval_pipeline_integration --test runtime_decision_core_integration --test runtime_decision_theory_enrichment_integration --test frankenctl_cli -- -D warnings" \
-    cargo clippy -p frankenengine-engine --lib \
-      --bin frankenctl \
-      --test baseline_interpreter_edge_cases \
-      --test eval_pipeline_integration \
-      --test runtime_decision_core_integration \
-      --test runtime_decision_theory_enrichment_integration \
-      --test frankenctl_cli -- -D warnings
+    "${cmd[@]}"
 }
 
 main() {

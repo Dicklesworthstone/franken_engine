@@ -8,8 +8,8 @@ source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
-target_dir="${CARGO_TARGET_DIR:-/data/projects/franken_engine/target_rch_rgc_hindsight_boundary_capture}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
+target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_rgc_hindsight_boundary_capture}"
 artifact_root="${RGC_HINDSIGHT_BOUNDARY_CAPTURE_ARTIFACT_ROOT:-artifacts/rgc_hindsight_boundary_capture}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -50,9 +50,14 @@ if ! command -v jq >/dev/null 2>&1; then
   exit 2
 fi
 
+use_rch=true
 if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for hindsight boundary capture heavy commands" >&2
-  exit 2
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "rch is required for hindsight boundary capture heavy commands" >&2
+    exit 2
+  fi
 fi
 
 declare -a commands_run=()
@@ -61,11 +66,25 @@ step_log_index=0
 run_status="failed"
 
 run_rch() {
-  timeout "${rch_timeout_seconds}" \
-    rch exec -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "$@"
+  if [[ "$use_rch" == true ]]; then
+    timeout "${rch_timeout_seconds}" \
+      rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  else
+    timeout "${rch_timeout_seconds}" \
+      env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  fi
 }
 
 rch_strip_ansi() {
@@ -116,6 +135,7 @@ run_step() {
   if [[ "${status}" -ne 0 ]]; then
     if [[ "${status}" -eq 124 ]]; then
       failed_command="${command_text} (timeout-${rch_timeout_seconds}s)"
+      echo "failed command: ${failed_command}" >&2
       return 1
     fi
     remote_exit_code="$(rch_remote_exit_code "$log_path" || true)"
@@ -124,48 +144,64 @@ run_step() {
     else
       failed_command="${command_text} (rch-exit=${status}; missing-remote-exit-marker)"
     fi
+    echo "failed command: ${failed_command}" >&2
     return 1
+  fi
+
+  if [[ "$use_rch" != true ]]; then
+    return 0
   fi
 
   if ! rch_reject_local_fallback "$log_path"; then
     failed_command="${command_text} (rch-local-fallback-detected)"
+    echo "failed command: ${failed_command}" >&2
     return 1
   fi
 
   remote_exit_code="$(rch_remote_exit_code "$log_path" || true)"
   if [[ -z "$remote_exit_code" || "$remote_exit_code" != "0" ]]; then
     failed_command="${command_text} (missing-or-nonzero-remote-exit)"
+    echo "failed command: ${failed_command}" >&2
     return 1
   fi
 }
 
 run_mode_steps() {
+  local -a check_cmd=(
+    cargo check -p frankenengine-engine --test rgc_hindsight_boundary_capture # rch-cargo-allow: passed to run_step -> run_rch
+  )
+  local -a test_cmd=(
+    cargo test -p frankenengine-engine --test rgc_hindsight_boundary_capture # rch-cargo-allow: passed to run_step -> run_rch
+  )
+  local -a clippy_cmd=(
+    cargo clippy -p frankenengine-engine --test rgc_hindsight_boundary_capture --no-deps -- -D warnings # rch-cargo-allow: passed to run_step -> run_rch
+  )
   case "$mode" in
     check)
       run_step \
         "cargo check -p frankenengine-engine --test rgc_hindsight_boundary_capture" \
-        cargo check -p frankenengine-engine --test rgc_hindsight_boundary_capture
+        "${check_cmd[@]}"
       ;;
     test)
       run_step \
         "cargo test -p frankenengine-engine --test rgc_hindsight_boundary_capture" \
-        cargo test -p frankenengine-engine --test rgc_hindsight_boundary_capture
+        "${test_cmd[@]}"
       ;;
     clippy)
       run_step \
         "cargo clippy -p frankenengine-engine --test rgc_hindsight_boundary_capture --no-deps -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test rgc_hindsight_boundary_capture --no-deps -- -D warnings
+        "${clippy_cmd[@]}"
       ;;
     ci)
       run_step \
         "cargo check -p frankenengine-engine --test rgc_hindsight_boundary_capture" \
-        cargo check -p frankenengine-engine --test rgc_hindsight_boundary_capture
+        "${check_cmd[@]}"
       run_step \
         "cargo test -p frankenengine-engine --test rgc_hindsight_boundary_capture" \
-        cargo test -p frankenengine-engine --test rgc_hindsight_boundary_capture
+        "${test_cmd[@]}"
       run_step \
         "cargo clippy -p frankenengine-engine --test rgc_hindsight_boundary_capture --no-deps -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test rgc_hindsight_boundary_capture --no-deps -- -D warnings
+        "${clippy_cmd[@]}"
       ;;
     *)
       echo "unsupported mode: ${mode} (expected check|test|clippy|ci)" >&2

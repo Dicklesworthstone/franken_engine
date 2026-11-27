@@ -5,14 +5,16 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 readonly capability_count=13
-readonly root_readme="$root_dir/README.md"
-readonly examples_readme="$root_dir/examples/README.md"
+readonly root_readme="${IMPOSSIBLE_DEMO_INDEX_ROOT_README:-$root_dir/README.md}"
+readonly examples_readme="${IMPOSSIBLE_DEMO_INDEX_EXAMPLES_README:-$root_dir/examples/README.md}"
 
 declare -a failures=()
 declare -A root_demo_by_capability=()
 declare -A root_command_by_capability=()
+declare -A root_raw_command_by_capability=()
 declare -A examples_demo_by_capability=()
 declare -A examples_command_by_capability=()
+declare -A examples_raw_command_by_capability=()
 
 record_failure() {
   failures+=("$1")
@@ -49,6 +51,48 @@ looks_like_stale_placeholder() {
     [[ "$value" == *"todo"* ]] ||
     [[ "$value" == "-" ]] ||
     [[ "$value" == "--" ]]
+}
+
+raw_command_is_fixture() {
+  local value
+  value="$(trim "$1")"
+  value="${value,,}"
+
+  [[ "$value" == *"fixture"* ]]
+}
+
+extract_live_companion_command() {
+  local raw="$1"
+  local after_first="${raw#*\`}"
+  if [[ "$after_first" == "$raw" ]]; then
+    return 0
+  fi
+  after_first="${after_first#*\`}"
+  local lower="${after_first,,}"
+  if [[ "$lower" != *"live"* ]]; then
+    return 0
+  fi
+  if [[ "$after_first" == *\`* ]]; then
+    local rest="${after_first#*\`}"
+    if [[ "$rest" == *\`* ]]; then
+      trim "${rest%%\`*}"
+    fi
+  fi
+}
+
+script_executes_engine_binary() {
+  local script_path="$1"
+  [[ -f "$script_path" ]] || return 1
+
+  awk '
+    /^[[:space:]]*#/ { next }
+    /^[[:space:]]*$/ { next }
+    /^[[:space:]]*(echo|printf)[[:space:]]/ { next }
+    /(^|[^[:alnum:]_-])cargo[[:space:]]+(run|test|build)($|[^[:alnum:]_-])/ { found = 1 }
+    /(^|[^[:alnum:]_-])frankenctl($|[^[:alnum:]_-])/ { found = 1 }
+    /(^|[^[:alnum:]_-])run_live_[[:alnum:]_]+\.sh($|[^[:alnum:]_-])/ { found = 1 }
+    END { exit(found ? 0 : 1) }
+  ' "$script_path"
 }
 
 extract_capability_rows() {
@@ -90,10 +134,13 @@ load_table() {
   local markdown_file="$2"
   local demo_map_name="$3"
   local command_map_name="$4"
+  local raw_command_map_name="$5"
   # shellcheck disable=SC2178
   local -n demo_map="$demo_map_name"
   # shellcheck disable=SC2178
   local -n command_map="$command_map_name"
+  # shellcheck disable=SC2178
+  local -n raw_command_map="$raw_command_map_name"
   local count=0
 
   if [[ ! -f "$markdown_file" ]]; then
@@ -133,6 +180,7 @@ load_table() {
 
     demo_map["$number"]="$(first_inline_code_or_trimmed "$raw_demo")"
     command_map["$number"]="$(first_inline_code_or_trimmed "$raw_command")"
+    raw_command_map["$number"]="$raw_command"
   done < <(extract_capability_rows "$markdown_file")
 
   if ((count != capability_count)); then
@@ -144,10 +192,13 @@ validate_document_set() {
   local label="$1"
   local demo_map_name="$2"
   local command_map_name="$3"
+  local raw_command_map_name="$4"
   # shellcheck disable=SC2178
   local -n demo_map="$demo_map_name"
   # shellcheck disable=SC2178
   local -n command_map="$command_map_name"
+  # shellcheck disable=SC2178
+  local -n raw_command_map="$raw_command_map_name"
 
   for number in $(seq 1 "$capability_count"); do
     if [[ -z "${demo_map[$number]+set}" ]]; then
@@ -157,6 +208,7 @@ validate_document_set() {
 
     local demo="${demo_map[$number]}"
     local command="${command_map[$number]}"
+    local raw_command="${raw_command_map[$number]}"
 
     if [[ -z "$demo" ]]; then
       record_failure "$label capability $number has an empty demo directory"
@@ -184,8 +236,48 @@ validate_document_set() {
     local command_path="$root_dir/${command#./}"
     if [[ ! -f "$command_path" ]]; then
       record_failure "$label capability $number command file is missing: $command"
+      continue
     elif [[ "$command" == *.sh && ! -x "$command_path" ]]; then
       record_failure "$label capability $number shell command is not executable: $command"
+    fi
+
+    local is_fixture=0
+    if raw_command_is_fixture "$raw_command"; then
+      is_fixture=1
+    fi
+
+    local executes_engine=0
+    if script_executes_engine_binary "$command_path"; then
+      executes_engine=1
+    fi
+
+    if ((is_fixture == 0 && executes_engine == 0)); then
+      record_failure "$label capability $number is labeled live (no fixture annotation), but $command does not execute frankenctl or an engine binary"
+    elif ((is_fixture == 1 && executes_engine == 1)); then
+      record_failure "$label capability $number is marked as a fixture, but $command executes frankenctl or an engine binary"
+    fi
+
+    if ((is_fixture == 1)); then
+      local live_cmd
+      live_cmd="$(extract_live_companion_command "$raw_command")"
+      if [[ -n "$live_cmd" ]]; then
+        if [[ "$live_cmd" == ./* ]]; then
+          local live_path="$root_dir/${live_cmd#./}"
+          if [[ ! -f "$live_path" ]]; then
+            record_failure "$label capability $number live companion file is missing: $live_cmd"
+          elif [[ "$live_cmd" == *.sh && ! -x "$live_path" ]]; then
+            record_failure "$label capability $number live companion script is not executable: $live_cmd"
+          elif ! script_executes_engine_binary "$live_path"; then
+            record_failure "$label capability $number live companion '$live_cmd' does not execute frankenctl or an engine binary"
+          fi
+        elif [[ "$live_cmd" == cargo\ * ]]; then
+          if ! [[ "$live_cmd" =~ ^cargo[[:space:]]+(run|test)[[:space:]].*-p[[:space:]]+frankenengine- ]]; then
+            record_failure "$label capability $number live companion cargo command does not target a frankenengine-* crate: $live_cmd"
+          fi
+        else
+          record_failure "$label capability $number has unrecognized live companion command: $live_cmd"
+        fi
+      fi
     fi
   done
 }
@@ -204,14 +296,26 @@ validate_cross_document_consistency() {
     if [[ "${root_command_by_capability[$number]}" != "${examples_command_by_capability[$number]}" ]]; then
       record_failure "capability $number command mismatch: README.md has '${root_command_by_capability[$number]}', examples/README.md has '${examples_command_by_capability[$number]}'"
     fi
+
+    local root_is_fixture=0
+    local examples_is_fixture=0
+    if raw_command_is_fixture "${root_raw_command_by_capability[$number]}"; then
+      root_is_fixture=1
+    fi
+    if raw_command_is_fixture "${examples_raw_command_by_capability[$number]}"; then
+      examples_is_fixture=1
+    fi
+    if ((root_is_fixture != examples_is_fixture)); then
+      record_failure "capability $number fixture annotation mismatch between README.md and examples/README.md"
+    fi
   done
 }
 
-load_table "README.md" "$root_readme" root_demo_by_capability root_command_by_capability
-load_table "examples/README.md" "$examples_readme" examples_demo_by_capability examples_command_by_capability
+load_table "README.md" "$root_readme" root_demo_by_capability root_command_by_capability root_raw_command_by_capability
+load_table "examples/README.md" "$examples_readme" examples_demo_by_capability examples_command_by_capability examples_raw_command_by_capability
 
-validate_document_set "README.md" root_demo_by_capability root_command_by_capability
-validate_document_set "examples/README.md" examples_demo_by_capability examples_command_by_capability
+validate_document_set "README.md" root_demo_by_capability root_command_by_capability root_raw_command_by_capability
+validate_document_set "examples/README.md" examples_demo_by_capability examples_command_by_capability examples_raw_command_by_capability
 validate_cross_document_consistency
 
 if ((${#failures[@]} > 0)); then

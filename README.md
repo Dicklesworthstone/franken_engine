@@ -51,9 +51,9 @@ Three qualifiers recur throughout this document. They carry binding meaning unde
 
 The gate fails when the actual wording state of a README sentence is stronger than the matrix's `allowed_state` for that claim, and emits exact `downgrade_text` for any violation. Forbidden absolute-superiority terms (`guarantees`, `unbreakable`, `always`, `proves`, `category-defining`, `>=Nx faster`) require backing artifacts.
 
-### Recent Wins (Wave 4 — May 2026)
+### Historical Milestone Log (Wave 4 — May 2026)
 
-Most recent promotions and proof-bundle landings from the May 2026 cycle (see [`CHANGELOG.md`](./CHANGELOG.md) Wave 4 for the full list):
+Archived milestone summary from the May 2026 Wave 4 cycle — superseded by the `v0.2.0` release (2026-10-04) and held `v0.3.0` candidate (see [`CHANGELOG.md`](./CHANGELOG.md) for current entries):
 
 - **README hypothesis-claim promotion campaign** (IDEA-WIZARD-XIII, `bd-ly6hp`) shipped its six-child series wiring live proof bundles for every previously-hypothesised README claim, plus a no-mock acceptance drill (`bd-ly6hp.6`) that rejects fixtures.
 - **Live quarantine-mesh proof wrapper** (`bd-ly6hp.3`) ships, narrowing the gap to OBSERVED on the fleet-immune SLO.
@@ -90,7 +90,7 @@ cargo build --release -p frankenengine-engine --bin frankenctl
 ./target/release/frankenctl version
 ```
 
-Then run the end-to-end smoke that exercises `compile` → `verify` → `run`:
+Then run the end-to-end smoke that exercises `compile` → `verify` → `run` → `replay` on a minimal `const answer = 40 + 2;` program (proving the CLI pipeline shape, not general JS language coverage):
 
 ```bash
 FRANKENCTL_BIN=./target/release/frankenctl ./scripts/e2e/readme_cli_workflow_smoke.sh
@@ -145,7 +145,7 @@ The table below mirrors [`docs/CLAIM_TO_PROOF_MATRIX_V1.md`](./docs/CLAIM_TO_PRO
 | Information-flow control with signed declassification receipts | OBSERVED | Live IFC example in `examples/live_ifc_declassification_example.rs` (`bd-dpfvh`). |
 | Red-team compromise-rate comparison | TARGETED | The exact v2 path executes ten contract-declared scenarios under pinned FrankenEngine, Node, and Bun binaries, requires 100 receipt-bound stability/replay repetitions per pair, and applies a one-scenario zero-cell guard in the sole Rust verdict gate; no current non-fixture v2 campaign plus passing verdict is preserved and linked. |
 | Signal-to-action latency for containment | TARGETED | Operational target at or below 250ms median under declared workload conditions; measured-latency artifacts pending (no production measurement committed). |
-| Cross-runtime Node/Bun denominator throughput | TARGETED | A historical dirty-worktree bundle records unweighted admitted-case ratios of `0.000920x` Node and `0.000791x` Bun under asymmetric lifecycles; its lock reproduces correctness, not timing, so it is not the weighted denominator contract. |
+| Cross-runtime Node/Bun denominator throughput | TARGETED | A historical June 2026 dirty-worktree bundle (expired under its own 90-day freshness rule on 2026-09-20) records unweighted admitted-case ratios of `0.000920x` Node and `0.000791x` Bun under asymmetric lifecycles; its lock reproduces correctness, not timing, so it is not the weighted denominator contract. |
 | Proof-carrying compilation, formal policy semantics, theorem-backed compiler (`FE-CLAIM-016`–`FE-CLAIM-021`) | HYPOTHESIS | STAY_HYPOTHESIS per the G.10 reality-check (`docs/operator-gates/FE_CLAIM_016_021_PROMOTION_DECISION.md`). The policy and optimization lanes now contain real Z3 and bounded fail-closed verification machinery, but the live promotion gate finds zero of six qualifying proof bundles. The default Lean build omits capability-algebra targets that fail when checked directly, the translation-witness helper is not yet driven by a non-fixture product producer, and no current end-to-end theorem-backed-compiler bundle closes 018–021. `scripts/run_fe_claim_016_021_promotion_gate.sh ci` fails closed on any observed over-claim; promotion remains deferred to `bd-cixqu.7.17`. |
 | Invoked artifact-publication enforcement ("No artifact, no claim.") | OBSERVED | When invoked, `scripts/run_claim_to_proof_matrix_gate.sh` refuses an OBSERVED row whose artifact lacks a `repro.lock` partner. Continuous CI enforcement and re-execution of every evidence producer are not established. |
 | At-least-three production features impossible by default in Node/Bun | TARGETED | The catalog validates three named bundle shapes and hashes, but its third entry depends on FE-CLAIM-011, whose exact v2 producer and verdict gate ship but still lack a current non-fixture campaign plus passing linked Rust verdict; two independently observed features do not satisfy the three-feature floor. |
@@ -1849,10 +1849,10 @@ The thirteen "impossible-by-default" capabilities from [`docs/plans/PLAN_TO_CREA
 | 5 | Proof-carrying adaptive optimization | `15_proof_carrying_optimization` | `./examples/15_proof_carrying_optimization/verify.sh` *(fixture: runs no engine code)* |
 | 6 | Capability-typed rejection boundary | `06_capability_typed` | `./examples/06_capability_typed/verify.sh` |
 | 7 | Deterministic resource-exhaustion semantics | `13_resource_budget_demo` | `./examples/13_resource_budget_demo/verify.sh` |
-| 8 | Revocation-first execution gates | `14_revocation_first_gate` | `./examples/14_revocation_first_gate/verify.sh` *(fixture: runs no engine code; live: `cargo test -p frankenengine-engine --test live_revocation_first_gate_example`)* |
+| 8 | Revocation-first execution gates | `14_revocation_first_gate` | `./examples/14_revocation_first_gate/verify.sh` *(fixture: runs no engine code; live: `./scripts/run_live_revocation_first_gate_example.sh`)* |
 | 9 | Distributed anti-entropy trust reconciliation | `09_anti_entropy_trust_reconciliation` | `./examples/09_anti_entropy_trust_reconciliation/verify.sh` *(fixture: runs no engine code)* |
 | 10 | Red/blue coevolution | `19_red_blue_coevolution` | `./examples/19_red_blue_coevolution/verify.sh` *(fixture: runs no engine code)* |
-| 11 | Self-replacement lineage | `16_self_replacement_lineage` | `./examples/16_self_replacement_lineage/verify.sh` *(fixture: runs no engine code; live: `cargo run -p frankenengine-engine --example self_replacement_lineage_replay`)* |
+| 11 | Self-replacement lineage | `16_self_replacement_lineage` | `./examples/16_self_replacement_lineage/verify.sh` *(fixture: runs no engine code; live: `cargo run -p frankenengine-engine --no-default-features --features governance-surfaces --example self_replacement_lineage_replay`)* |
 | 12 | Information-flow confinement | `17_information_flow_confinement` | `./examples/17_information_flow_confinement/verify.sh` *(fixture: runs no engine code; live: `./examples/22_live_ifc_declassification/verify.sh`)* |
 | 13 | Security-proof-guided specialization | `18_proof_guided_specialization` | `./examples/18_proof_guided_specialization/verify.sh` *(fixture: runs no engine code)* |
 
@@ -2182,7 +2182,7 @@ The certified optimizer was paused for a substantial window during the `franken-
 
 ### Demo
 
-`examples/15_proof_carrying_optimization` is a fixture shape check: its `verify.sh` validates the JSON shape of checked-in before/after/proof fixtures (whose hashes are placeholders) and runs no engine code. It does not exercise the optimization path.
+`examples/15_proof_carrying_optimization` is a fixture shape check: its `verify.sh` validates the JSON shape and static synthetic hashes/signatures of checked-in before/after/proof fixtures and runs no engine code. It does not exercise the optimization path.
 
 ---
 
@@ -2462,13 +2462,13 @@ Operational target is at or below 250ms median from high-risk threshold crossing
 
 ### 9. How do I install `frankenctl`?
 
-As of `v0.1.0` the project ships a checksum-verified `curl | bash` installer and prebuilt `frankenctl` binaries for **Linux x86_64** and **macOS Apple Silicon** via [GitHub Releases](https://github.com/Dicklesworthstone/franken_engine/releases):
+As of `v0.2.0` (2026-10-04, superseding `v0.1.0`) the project ships checksum-verified installers (`install.sh` / `install.ps1`) and prebuilt `frankenctl` binaries for **Linux x86_64**, **macOS Apple Silicon**, and **Windows x86_64** via [GitHub Releases](https://github.com/Dicklesworthstone/franken_engine/releases):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/franken_engine/main/install.sh | bash
 ```
 
-On platforms without a prebuilt asset the bash installer falls back to a source build. You can build directly in Standalone Mode with `cargo build --release --no-default-features -p frankenengine-engine --bin frankenctl`; it uses workspace and registry sources and needs no `/dp` checkout. Add `--all-features` for the registry-backed Full Integration Mode. See *Installation* above. The release workflow builds the self-contained standalone binary for Linux x86_64 and macOS Apple Silicon.
+On platforms without a prebuilt asset the bash installer falls back to a source build. You can build directly in Standalone Mode with `cargo build --release --no-default-features -p frankenengine-engine --bin frankenctl`; it uses workspace and registry sources and needs no `/dp` checkout. Add `--all-features` for the registry-backed Full Integration Mode. See *Installation* above. The release workflow builds the self-contained standalone binary for Linux x86_64, macOS Apple Silicon, and Windows x86_64.
 
 ### 10. How do I add a new claim to the README?
 
@@ -2739,7 +2739,7 @@ A bundle directory carries `manifest.json` (sha256-indexed artifacts + `bundle_i
 
 **Reproducing a result.** `repro.lock` pins the *semantic verdict* over canonical structured values and exception classes — not wall-clock timing (so `allow_wall_clock=true`). Re-run the recorded command and confirm `frankenctl oracle report` reports the same verdict.
 
-**Node/Bun denominator (`FE-CLAIM-010`, TARGETED).** The cross-runtime throughput goal is **TARGETED**, not observed. The preserved June 2026 bundle records a dirty-worktree, unweighted geometric mean of `0.000920x` Node over 16 admitted cases and `0.000791x` Bun over 13; it links a 31-case manifest but contains 28 results, uses asymmetric compile/execute lifecycles, and its `repro.lock` reproduces the correctness verdict rather than timings. It is a non-normative historical baseline, not the plan's weighted denominator contract. The oracle will not fabricate a denominator: a single-lane run reports `insufficient_data` (exit `4`), and the matrix gate rejects simulated (`hot_paths_simulation`) or mock (`MockCertificate`) evidence.
+**Node/Bun denominator (`FE-CLAIM-010`, TARGETED).** The cross-runtime throughput goal is **TARGETED**, not observed. The preserved June 2026 bundle (expired under its own 90-day freshness rule on 2026-09-20) records a dirty-worktree, unweighted geometric mean of `0.000920x` Node over 16 admitted cases and `0.000791x` Bun over 13; it links a 31-case manifest but contains 28 results, uses asymmetric compile/execute lifecycles, and its `repro.lock` reproduces the correctness verdict rather than timings. It is a non-normative historical baseline, not the plan's weighted denominator contract. The oracle will not fabricate a denominator: a single-lane run reports `insufficient_data` (exit `4`), and the matrix gate rejects simulated (`hot_paths_simulation`) or mock (`MockCertificate`) evidence.
 
 The capstone gate is `./scripts/run_dw_differential_oracle.sh ci` (replay: `./scripts/e2e/dw_differential_oracle_replay.sh bundle`); a runnable demo is [`examples/23_differential_oracle/demo.sh`](./examples/23_differential_oracle/demo.sh).
 

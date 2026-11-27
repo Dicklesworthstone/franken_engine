@@ -1,18 +1,18 @@
 # FrankenEngine Performance Baseline
 
-**Last Updated:** 2026-11-12
+**Last Updated:** 2026-11-27
 **Baseline Version:** FrankenEngine baseline interpreter (not JIT-optimized)  
-**Artifact Location:** `artifacts/performance_baselines/2026-04-16_12-41-04/`
+**Historical April 2026 Snapshot Path (not checked into repository):** `artifacts/performance_baselines/2026-04-16_12-41-04/` (unarchived; superseded by the checked-in `tests/artifacts/perf/` records below)
 
 ## Executive Summary
 
 FrankenEngine is a **security-first baseline interpreter** designed for deterministic execution, containment, and replay capabilities. Raw performance is intentionally traded for security guarantees, deterministic behavior, and governance features.
 
-**Key Point:** FrankenEngine is currently 10-100x slower than V8/JavaScriptCore JIT engines for compute-intensive workloads. This is expected and acceptable given the security/determinism trade-offs.
+**Key Point:** Cross-runtime throughput against Node/Bun (`FE-CLAIM-010`) remains **TARGETED**, not observed. The April 2026 micro/macro tables below are unarchived historical interpreter estimates (their `2026-04-16_12-41-04` directory is not committed). Later same-invocation steady-state JS loop comparisons (September 2026) measured FrankenEngine roughly **410x–4,400x slower than Node**, and the preserved June 2026 dirty-worktree E2 bundle (`0.000920x` Node / `0.000791x` Bun, unweighted) expired under its own 90-day freshness rule on 2026-09-20. Only the checked-in H1–H7 / ALIEN-2 internal benchmark deltas under `tests/artifacts/perf/` below are backed by committed artifacts.
 
-## Measured Performance Baselines
+## Historical April 2026 Estimates (Unarchived)
 
-All numbers below are measured on Linux x64 with Node.js v24.3.0, using 100% reproducible benchmark artifacts.
+The micro/macro rows below were recorded on Linux x64 in April 2026; their raw artifact directory (`artifacts/performance_baselines/2026-04-16_12-41-04/`) is not checked into this repository, so treat them as historical context only rather than reproducible current claims.
 
 ### Micro-Benchmark Results
 
@@ -50,10 +50,9 @@ All numbers below are measured on Linux x64 with Node.js v24.3.0, using 100% rep
 
 ### Comparison Context
 
-**FrankenEngine vs V8/JavaScriptCore:**
-- **Arithmetic:** ~10-50x slower (expected for interpreter vs JIT)
-- **Object operations:** ~10-100x slower (safety overhead)
-- **JSON processing:** ~10-50x slower (deterministic parsing)
+**FrankenEngine vs V8/JavaScriptCore (historical vs. live comparative state):**
+- **Historical April 2026 estimate (unarchived):** ~10–100x slower (not backed by a committed artifact directory).
+- **Comparative Node/Bun measurements (`FE-CLAIM-010`, TARGETED):** June 2026 dirty-worktree E2 bundle (`0.000920x` Node / `0.000791x` Bun, expired 2026-09-20) and September 2026 steady-state JS loop comparisons (~410x–4,400x slower than Node). Internal Criterion/smoke wins in the H1–H7 / ALIEN-2 sections below are maintenance self-speedups, not cross-runtime denominator wins.
 
 **Why This Performance Profile Exists:**
 - **Security first:** Every operation goes through containment checks
@@ -987,4 +986,4 @@ We prioritize:
 
 For workloads where these priorities align with your needs, FrankenEngine provides unique value. For workloads where raw performance is the primary concern, V8/JavaScriptCore remain better choices until our JIT tier ships.
 
-**No artifact, no claim.** All performance statements in this document are backed by reproducible benchmark artifacts committed to this repository.
+**No artifact, no claim.** Only the checked-in `tests/artifacts/perf/` records and their statistical/honest-gate bundles below represent reproducible internal performance evidence; cross-runtime Node/Bun throughput (`FE-CLAIM-010`) remains **TARGETED**, and the unarchived April 2026 table above is historical context only.

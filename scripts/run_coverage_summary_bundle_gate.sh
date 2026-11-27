@@ -29,7 +29,17 @@ require_tool() { command -v "$1" >/dev/null 2>&1 || { log "missing required tool
 
 require_tool jq
 require_tool python3
-require_tool sha256sum
+
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  fi
+}
 
 validate_bundle() {
   local d="$1"
@@ -56,7 +66,7 @@ validate_bundle() {
   local pair key file sha_actual sha_manifest
   for pair in "coverage:coverage_summary.json" "env:env.json" "lock:repro.lock"; do
     key="${pair%%:*}"; file="${pair##*:}"
-    sha_actual="sha256:$(sha256sum "$d/$file" | cut -d' ' -f1)"
+    sha_actual="sha256:$(sha256_file "$d/$file")"
     sha_manifest="$(jq -r ".artifacts.${key}.sha256" "$d/manifest.json")"
     [[ "$sha_actual" == "$sha_manifest" ]] \
       || fail "FE-REPRO-0004" "digest mismatch for $file (manifest=$sha_manifest actual=$sha_actual)"

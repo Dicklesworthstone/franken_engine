@@ -24,7 +24,7 @@ log_event() {
     local status="$2"
     local details="${3:-}"
     local timestamp_iso
-    timestamp_iso="$(date -Iseconds)"
+    timestamp_iso="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     printf '{"timestamp":"%s","event":"%s","status":"%s","details":"%s"}\n' \
         "${timestamp_iso}" "${event}" "${status}" "${details}" \
         >> "${ARTIFACT_DIR}/events.jsonl"
@@ -32,7 +32,7 @@ log_event() {
 
 log_command() {
     local cmd="$1"
-    printf '%s: %s\n' "$(date -Iseconds)" "${cmd}" >> "${ARTIFACT_DIR}/commands.txt"
+    printf '%s: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${cmd}" >> "${ARTIFACT_DIR}/commands.txt"
 }
 
 validate_receipt_structure() {
@@ -126,7 +126,7 @@ main() {
     mkdir -p "${ARTIFACT_DIR}" "${STEP_LOGS_DIR}"
     {
         echo "# Commands executed during signed decision receipt smoke test"
-        echo "# Started at: $(date -Iseconds)"
+        echo "# Started at: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
         echo ""
     } > "${ARTIFACT_DIR}/commands.txt"
 

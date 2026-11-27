@@ -95,14 +95,14 @@ emit_event() {
     local event_type="$1"
     local event_data="$2"
     local timestamp
-    timestamp=$(date -u --iso-8601=seconds)
+    timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
     echo "{\"timestamp\":\"${timestamp}\",\"event\":\"${event_type}\",\"data\":${event_data}}" >> "${ARTIFACTS_DIR}/events.jsonl"
 }
 
 emit_command() {
     {
-        echo "# Step ${STEP_COUNTER}: $(date -u --iso-8601=seconds)"
+        echo "# Step ${STEP_COUNTER}: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
         echo "# Working directory: $(pwd)"
         echo "# Environment: CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-} RUSTFLAGS=${RUSTFLAGS:-}"
         echo "$*"
@@ -118,7 +118,7 @@ run_step() {
     local start_time
     step_index=$(printf '%03d' "${STEP_COUNTER}")
     step_log="${STEP_LOGS_DIR}/step_${step_index}_${step_name}.log"
-    start_time=$(date -u --iso-8601=seconds)
+    start_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
     {
         echo "=== Step ${STEP_COUNTER}: ${step_name} ==="
@@ -145,7 +145,7 @@ run_step() {
     local end_time
     wall_end=$(date +%s)
     wall_time=$((wall_end - wall_start))
-    end_time=$(date -u --iso-8601=seconds)
+    end_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
     {
         echo ""
@@ -177,7 +177,7 @@ setup_artifacts() {
 
     # Initialize files
     echo "# RGC Lockstep Oracle Pipeline Command Log" > "${ARTIFACTS_DIR}/commands.txt"
-    echo "# Generated: $(date -u --iso-8601=seconds)" >> "${ARTIFACTS_DIR}/commands.txt"
+    echo "# Generated: $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "${ARTIFACTS_DIR}/commands.txt"
     echo "" >> "${ARTIFACTS_DIR}/commands.txt"
 
     touch "${ARTIFACTS_DIR}/events.jsonl"
@@ -336,7 +336,7 @@ analyze_divergences() {
 
     local evidence_atoms_file="${DIVERGENCE_REPORTS_DIR}/evidence_atoms.jsonl"
     local generated_at
-    generated_at=$(date -u --iso-8601=seconds)
+    generated_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
     echo "Generating evidence atoms for ${DIVERGENT_CASES} observed divergences..." | ts '%Y-%m-%dT%H:%M:%S%z '
 
@@ -356,10 +356,21 @@ analyze_divergences() {
     emit_event "analysis_complete" "{\"evidence_atoms_generated\":${evidence_count}}"
 }
 
+sha256_file() {
+    local path="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "${path}" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "${path}" | awk '{print $1}'
+    else
+        python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "${path}"
+    fi
+}
+
 generate_manifest() {
     local manifest_file="${ARTIFACTS_DIR}/run_manifest.json"
     local timestamp
-    timestamp=$(date -u --iso-8601=seconds)
+    timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
     echo "Generating artifact manifest..." | ts '%Y-%m-%dT%H:%M:%S%z '
 
@@ -385,7 +396,7 @@ EOF
         local rel_path
         local content_hash
         rel_path="${file#"${ARTIFACTS_DIR}"/}"
-        content_hash=$(sha256sum "${file}" | cut -d' ' -f1)
+        content_hash="$(sha256_file "${file}")"
 
         if [[ "${first}" == "true" ]]; then
             first=false
@@ -410,7 +421,7 @@ generate_summary() {
     local node_trace_count
     local bun_trace_count
     local franken_trace_count
-    end_time=$(date -u --iso-8601=seconds)
+    end_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     node_trace_count=$(find "${WORKLOAD_TRACES_DIR}/node_traces" -type f -name '*.trace.json' | wc -l | tr -d ' ')
     bun_trace_count=$(find "${WORKLOAD_TRACES_DIR}/bun_traces" -type f -name '*.trace.json' | wc -l | tr -d ' ')
     franken_trace_count=$(find "${WORKLOAD_TRACES_DIR}/franken_traces" -type f -name '*.trace.json' | wc -l | tr -d ' ')

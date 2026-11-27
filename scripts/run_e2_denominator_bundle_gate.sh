@@ -60,7 +60,17 @@ require_tool() {
 }
 require_tool jq
 require_tool python3
-require_tool sha256sum
+
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  fi
+}
 
 log() { echo "$*" | tee -a "$step_log_path"; }
 
@@ -161,7 +171,7 @@ validate_bundle() {
   local f sha_actual sha_manifest
   for pair in "env:env.json" "lock:repro.lock" "results:denominator.json"; do
     local key="${pair%%:*}" file="${pair#*:}"
-    sha_actual="sha256:$(sha256sum "$d/$file" | cut -d' ' -f1)"
+    sha_actual="sha256:$(sha256_file "$d/$file")"
     sha_manifest="$(jq -r ".artifacts.${key}.sha256" "$d/manifest.json")"
     [[ "$sha_actual" == "$sha_manifest" ]] \
       || fail "FE-REPRO-0004" "digest mismatch for $file (manifest=$sha_manifest actual=$sha_actual)"
@@ -194,11 +204,15 @@ validate_bundle() {
 
   discovered_status="$(jq -r '.bundle_status' "$d/denominator.json")"
 
-  # Freshness window: reject stale denominators (FE-REPRO-0007).
+  # Freshness window: reject stale or future-dated denominators (FE-REPRO-0007).
+  # Use python3 time.time_ns() instead of GNU-only `date -u +%s%N` for BSD/macOS portability.
   local gen_ns now_ns age_days
   gen_ns="$(jq -r '.generated_unix_ns // 0' "$d/denominator.json")"
-  now_ns="$(date -u +%s%N)"
+  now_ns="$(python3 -c 'import time; print(time.time_ns())')"
   if [[ "$gen_ns" =~ ^[0-9]+$ && "$gen_ns" -gt 0 ]]; then
+    if [[ "$gen_ns" -gt "$now_ns" ]]; then
+      fail "FE-REPRO-0007" "denominator timestamp is in the future (generated_unix_ns=${gen_ns} > now_ns=${now_ns})"
+    fi
     age_days=$(( (now_ns - gen_ns) / 86400000000000 ))
     log "denominator age: ${age_days} day(s) (window: ${max_age_days})"
     if [[ "$age_days" -gt "$max_age_days" ]]; then

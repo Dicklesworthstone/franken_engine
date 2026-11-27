@@ -58,8 +58,10 @@ export LC_ALL=C
 export LANG=C
 export LANGUAGE=C
 
-readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly SCRIPT_DIR
+PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+readonly PROJECT_DIR
 cd "${PROJECT_DIR}"
 
 mode="${1:-ci}"
@@ -67,7 +69,8 @@ explicit_output_dir="${2:-}"
 
 readonly GATE_NAME="rgc_production_feature_catalog"
 readonly ARTIFACT_ROOT="${RGC_PRODUCTION_FEATURE_CATALOG_ARTIFACT_ROOT:-artifacts/${GATE_NAME}}"
-readonly TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+readonly TIMESTAMP
 readonly REPLAY_PIN="${RGC_PRODUCTION_FEATURE_CATALOG_REPLAY_RUN_DIR:-}"
 
 if [[ -n "${explicit_output_dir}" ]]; then
@@ -169,13 +172,24 @@ validate_subbundle_manifest() {
   echo "ok"
 }
 
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "${path}" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "${path}" | awk '{print $1}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "${path}"
+  fi
+}
+
 # Build sub-bundle JSON entry for the unified catalog.
 build_subbundle_entry() {
   local feature_id="$1"
   local bundle_dir="$2"
   local manifest_path="${bundle_dir}/feature_catalog_manifest.json"
   local manifest_hash
-  manifest_hash="sha256:$(sha256sum "${manifest_path}" | cut -d' ' -f1)"
+  manifest_hash="sha256:$(sha256_file "${manifest_path}")"
   jq -nc \
     --arg feature_id "${feature_id}" \
     --arg bundle_dir "${bundle_dir}" \
@@ -212,7 +226,7 @@ for feature_id in "${FEATURE_IDS[@]}"; do
   fi
 
   local_manifest_path="${local_bundle_dir}/feature_catalog_manifest.json"
-  local_validation="$(validate_subbundle_manifest "${local_manifest_path}")"
+  local_validation="$(validate_subbundle_manifest "${local_manifest_path}" || true)"
   if [[ "${local_validation}" != "ok" ]]; then
     malformed=$((malformed + 1))
     emit_event "subbundle_validation" "${feature_id}" "fail" "${local_validation} at ${local_manifest_path}"

@@ -311,7 +311,8 @@ run_selftest() {
   record_pass "missing required validation-plan fields fail closed"
 
   real_artifact_dir="${tmp_root}/real-high-core"
-  real_now_epoch="$(date -u -d '2026-02-22T07:24:00Z' +%s)"
+  # 2026-02-22T07:24:00Z in Unix epoch seconds (BSD/macOS + GNU portable)
+  real_now_epoch=1771745040
   expect_fail_closed "$fixture_dir" "$real_artifact_dir" \
     --stress-suite-manifest-json "${root_dir}/artifacts/stress_concurrency/20260222T072317Z/suite_run_manifest.json" \
     --tail-latency-report-json "${root_dir}/artifacts/rgc_tail_latency_control_plane/20260319T183341Z/latency_control_plane_report.json" \

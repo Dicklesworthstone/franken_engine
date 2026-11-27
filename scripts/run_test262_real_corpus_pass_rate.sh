@@ -53,7 +53,7 @@ log() { printf '[t262-real] %s\n' "$*"; }
 refuse() { printf '[t262-real] ERROR: %s\n' "$*" >&2; exit 2; }
 
 command -v python3 >/dev/null 2>&1 || refuse "python3 required"
-[[ -x "$RUNNER_BIN" ]] || refuse "runner binary not found/executable: $RUNNER_BIN (build: cargo build --release -p frankenengine-engine --bin franken_test262_runner)"
+[[ -x "$RUNNER_BIN" ]] || refuse "runner binary not found/executable: $RUNNER_BIN (build: rch exec -- cargo build --release -p frankenengine-engine --bin franken_test262_runner)" # rch-cargo-allow: help text hint
 [[ -d "$SUITE_PATH/test" ]] || refuse "no tc39/test262 checkout at $SUITE_PATH (expected a 'test/' directory)"
 
 # Resolve a tree at the pinned commit (the same pin the harness enforces). A

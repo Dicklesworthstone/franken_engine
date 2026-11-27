@@ -13,8 +13,51 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROOFS_DIR="$PROJECT_ROOT/proofs/lean4"
 LOG_DIR="$PROJECT_ROOT/target/statement_validation_logs"
-TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+TIMESTAMP=$(date -u +%Y%m%d_%H%M%S)
 LOG_FILE="$LOG_DIR/statement_validation_$TIMESTAMP.log"
+RCH_BIN="${RCH_BIN:-rch}"
+RCH_TIMEOUT_SECONDS="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
+CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
+CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PROJECT_ROOT/target_rch_statement_validation_${TIMESTAMP}_$$}"
+TOOLCHAIN="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^channel[[:space:]]*=/{print $2; exit}' "$PROJECT_ROOT/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
+
+run_cargo() {
+    local step_log status=0
+    step_log="$(mktemp "${LOG_DIR}/step.XXXXXX.log")"
+    if command -v "$RCH_BIN" >/dev/null 2>&1; then
+        set +e
+        timeout "$RCH_TIMEOUT_SECONDS" \
+            "$RCH_BIN" exec --require-remote -- env \
+            "RUSTUP_TOOLCHAIN=${TOOLCHAIN}" \
+            "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" \
+            "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" \
+            "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}" \
+            "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+            "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+            "$@" 2>&1 | tee "$step_log" | tee -a "$LOG_FILE"
+        status="${PIPESTATUS[0]}"
+        set -e
+        if [[ "$status" -eq 125 ]] || grep -Eiq 'Remote toolchain failure, falling back to local|falling back to local|fallback to local|local fallback|running locally|\[RCH\] local \(|RCH-E326' "$step_log"; then
+            warn "rch local fallback or remote refusal detected"
+            return 1
+        fi
+        return "$status"
+    elif [[ "${GITHUB_ACTIONS:-}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+        env \
+            "RUSTUP_TOOLCHAIN=${TOOLCHAIN}" \
+            "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" \
+            "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" \
+            "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}" \
+            "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+            "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+            "$@" 2>&1 | tee -a "$LOG_FILE" # rch-cargo-allow: local CI / explicit opt-in fallback
+        return "${PIPESTATUS[0]}"
+    else
+        echo -e "${RED}ERROR: rch is required for statement validation heavy commands (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 or GITHUB_ACTIONS=true for local execution)${NC}" >&2
+        exit 2
+    fi
+}
 
 # Colors for output
 RED='\033[0;31m'
@@ -72,6 +115,13 @@ check_dependencies() {
         error "Statement translation validation integration tests not found"
     fi
 
+    # Check for Cargo execution path (rch required outside CI/explicit local opt-in)
+    if ! command -v "$RCH_BIN" >/dev/null 2>&1 \
+        && [[ "${GITHUB_ACTIONS:-}" != "true" && "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" != "1" ]]; then
+        echo -e "${RED}ERROR: rch is required for statement validation heavy commands (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 or GITHUB_ACTIONS=true for local execution)${NC}" >&2
+        exit 2
+    fi
+
     # Check if Lean 4 is available for formal verification
     if ! command -v lean &> /dev/null; then
         warn "Lean 4 not found. Formal verification will use alternative methods."
@@ -95,11 +145,11 @@ generate_statement_test_cases() {
     info "Running statement validation test case generation..."
 
     # Use the Rust module to generate test cases
-    cargo run --bin statement_test_generator 2>/dev/null || {
+    run_cargo cargo run -p frankenengine-engine --bin statement_test_generator 2>/dev/null || { # rch-cargo-allow: wrapped by run_cargo
         info "Statement test generator binary not found, using integration tests..."
 
         # Run the integration tests which include test case generation
-        if cargo test --test statement_translation_validation_integration 2>&1 | tee -a "$LOG_FILE"; then
+        if run_cargo cargo test -p frankenengine-engine --test statement_translation_validation_integration; then # rch-cargo-allow: wrapped by run_cargo
             success "Statement test cases validated via integration tests"
         else
             error "Statement test case validation failed"
@@ -116,25 +166,25 @@ validate_statement_translation() {
     info "Running statement translation validation tests..."
 
     # Run comprehensive statement validation
-    if cargo test --test statement_translation_validation_integration statement_validation_context_basic_operations 2>&1 | tee -a "$LOG_FILE"; then
+    if run_cargo cargo test -p frankenengine-engine --test statement_translation_validation_integration statement_validation_context_basic_operations; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Basic statement validation operations passed"
     else
         error "Basic statement validation operations failed"
     fi
 
-    if cargo test --test statement_translation_validation_integration phi_node_lemma_generation 2>&1 | tee -a "$LOG_FILE"; then
+    if run_cargo cargo test -p frankenengine-engine --test statement_translation_validation_integration phi_node_lemma_generation; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Phi node lemma generation passed"
     else
         error "Phi node lemma generation failed"
     fi
 
-    if cargo test --test statement_translation_validation_integration control_flow_preservation 2>&1 | tee -a "$LOG_FILE"; then
+    if run_cargo cargo test -p frankenengine-engine --test statement_translation_validation_integration control_flow_preservation; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Control flow preservation lemmas passed"
     else
         error "Control flow preservation lemmas failed"
     fi
 
-    if cargo test --test statement_translation_validation_integration complex_control_flow_validation 2>&1 | tee -a "$LOG_FILE"; then
+    if run_cargo cargo test -p frankenengine-engine --test statement_translation_validation_integration complex_control_flow_validation; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Complex control flow validation passed"
     else
         error "Complex control flow validation failed"
@@ -181,21 +231,21 @@ run_control_flow_proofs() {
     cd "$PROJECT_ROOT"
 
     # Test phi node determinism
-    if cargo test --test statement_translation_validation_integration phi_node_determinism_validation 2>&1 | tee -a "$LOG_FILE"; then
+    if run_cargo cargo test -p frankenengine-engine --test statement_translation_validation_integration phi_node_determinism_validation; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Phi node determinism validation passed"
     else
         error "Phi node determinism validation failed"
     fi
 
     # Test semantic equivalence
-    if cargo test --test statement_translation_validation_integration semantic_equivalence_proof_obligations 2>&1 | tee -a "$LOG_FILE"; then
+    if run_cargo cargo test -p frankenengine-engine --test statement_translation_validation_integration semantic_equivalence_proof_obligations; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Semantic equivalence proof obligations passed"
     else
         error "Semantic equivalence proof obligations failed"
     fi
 
     # Test variable lifetime preservation
-    if cargo test --test statement_translation_validation_integration variable_lifetime_preservation 2>&1 | tee -a "$LOG_FILE"; then
+    if run_cargo cargo test -p frankenengine-engine --test statement_translation_validation_integration variable_lifetime_preservation; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Variable lifetime preservation passed"
     else
         error "Variable lifetime preservation failed"

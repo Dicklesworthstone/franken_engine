@@ -14,8 +14,51 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROOFS_DIR="$PROJECT_ROOT/proofs/lean4"
 LOG_DIR="$PROJECT_ROOT/target/full_ir_validation_logs"
-TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+TIMESTAMP=$(date -u +%Y%m%d_%H%M%S)
 LOG_FILE="$LOG_DIR/full_ir_validation_$TIMESTAMP.log"
+RCH_BIN="${RCH_BIN:-rch}"
+RCH_TIMEOUT_SECONDS="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
+CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
+CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PROJECT_ROOT/target_rch_full_ir_validation_${TIMESTAMP}_$$}"
+TOOLCHAIN="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^channel[[:space:]]*=/{print $2; exit}' "$PROJECT_ROOT/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
+
+run_cargo() {
+    local step_log status=0
+    step_log="$(mktemp "${LOG_DIR}/step.XXXXXX.log")"
+    if command -v "$RCH_BIN" >/dev/null 2>&1; then
+        set +e
+        timeout "$RCH_TIMEOUT_SECONDS" \
+            "$RCH_BIN" exec --require-remote -- env \
+            "RUSTUP_TOOLCHAIN=${TOOLCHAIN}" \
+            "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" \
+            "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" \
+            "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}" \
+            "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+            "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+            "$@" 2>&1 | tee "$step_log" | tee -a "$LOG_FILE"
+        status="${PIPESTATUS[0]}"
+        set -e
+        if [[ "$status" -eq 125 ]] || grep -Eiq 'Remote toolchain failure, falling back to local|falling back to local|fallback to local|local fallback|running locally|\[RCH\] local \(|RCH-E326' "$step_log"; then
+            warn "rch local fallback or remote refusal detected"
+            return 1
+        fi
+        return "$status"
+    elif [[ "${GITHUB_ACTIONS:-}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+        env \
+            "RUSTUP_TOOLCHAIN=${TOOLCHAIN}" \
+            "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" \
+            "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" \
+            "CARGO_INCREMENTAL=${CARGO_INCREMENTAL}" \
+            "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+            "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+            "$@" 2>&1 | tee -a "$LOG_FILE" # rch-cargo-allow: local CI / explicit opt-in fallback
+        return "${PIPESTATUS[0]}"
+    else
+        echo -e "${RED}ERROR: rch is required for full IR validation heavy commands (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 or GITHUB_ACTIONS=true for local execution)${NC}" >&2
+        exit 2
+    fi
+}
 
 # Colors for output
 RED='\033[0;31m'
@@ -73,6 +116,13 @@ check_dependencies() {
         error "Full IR translation validation integration tests not found"
     fi
 
+    # Check for Cargo execution path (rch required outside CI/explicit local opt-in)
+    if ! command -v "$RCH_BIN" >/dev/null 2>&1 \
+        && [[ "${GITHUB_ACTIONS:-}" != "true" && "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" != "1" ]]; then
+        echo -e "${RED}ERROR: rch is required for full IR validation heavy commands (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 or GITHUB_ACTIONS=true for local execution)${NC}" >&2
+        exit 2
+    fi
+
     # Check if Lean 4 is available for formal verification
     if ! command -v lean &> /dev/null; then
         warn "Lean 4 not found. Formal verification will use alternative methods."
@@ -96,11 +146,11 @@ generate_full_ir_test_cases() {
     info "Running full IR validation test case generation..."
 
     # Use the Rust module to generate test cases
-    cargo run --bin full_ir_test_generator 2>/dev/null || {
+    run_cargo cargo run -p frankenengine-engine --bin full_ir_test_generator 2>/dev/null || { # rch-cargo-allow: wrapped by run_cargo
         info "Full IR test generator binary not found, using integration tests..."
 
         # Run the integration tests which include test case generation
-        if cargo test --test full_ir_translation_validator_integration 2>&1 | tee -a "$LOG_FILE"; then
+        if run_cargo cargo test -p frankenengine-engine --test full_ir_translation_validator_integration; then # rch-cargo-allow: wrapped by run_cargo
             success "Full IR test cases validated via integration tests"
         else
             error "Full IR test case validation failed"
@@ -117,28 +167,28 @@ validate_ir_pipeline_transformations() {
     info "Running IR pipeline transformation validation tests..."
 
     # Test basic context operations
-    if cargo test --test full_ir_translation_validator_integration full_ir_validation_context_creation 2>&1 | tee -a "$LOG_FILE"; then
+    if run_cargo cargo test -p frankenengine-engine --test full_ir_translation_validator_integration full_ir_validation_context_creation; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Full IR validation context operations passed"
     else
         error "Full IR validation context operations failed"
     fi
 
     # Test IR level pipeline construction
-    if cargo test --test full_ir_translation_validator_integration ir_level_pipeline_construction 2>&1 | tee -a "$LOG_FILE"; then
+    if run_cargo cargo test -p frankenengine-engine --test full_ir_translation_validator_integration ir_level_pipeline_construction; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ IR level pipeline construction passed"
     else
         error "IR level pipeline construction failed"
     fi
 
     # Test transformation validation
-    if cargo test --test full_ir_translation_validator_integration ir_transformation_validation 2>&1 | tee -a "$LOG_FILE"; then
+    if run_cargo cargo test -p frankenengine-engine --test full_ir_translation_validator_integration ir_transformation_validation; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ IR transformation validation passed"
     else
         error "IR transformation validation failed"
     fi
 
     # Test global invariant generation
-    if cargo test --test full_ir_translation_validator_integration global_invariant_generation 2>&1 | tee -a "$LOG_FILE"; then
+    if run_cargo cargo test -p frankenengine-engine --test full_ir_translation_validator_integration global_invariant_generation; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Global invariant generation passed"
     else
         error "Global invariant generation failed"
@@ -154,21 +204,21 @@ validate_coverage_metrics() {
     cd "$PROJECT_ROOT"
 
     # Test validation coverage metrics
-    if cargo test --test full_ir_translation_validator_integration validation_coverage_metrics 2>&1 | tee -a "$LOG_FILE"; then
+    if run_cargo cargo test -p frankenengine-engine --test full_ir_translation_validator_integration validation_coverage_metrics; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Validation coverage metrics passed"
     else
         error "Validation coverage metrics failed"
     fi
 
     # Test semantic equivalence proofs
-    if cargo test --test full_ir_translation_validator_integration semantic_equivalence_proof_generation 2>&1 | tee -a "$LOG_FILE"; then
+    if run_cargo cargo test -p frankenengine-engine --test full_ir_translation_validator_integration semantic_equivalence_proof_generation; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Semantic equivalence proof generation passed"
     else
         error "Semantic equivalence proof generation failed"
     fi
 
     # Test end-to-end validation workflow
-    if cargo test --test full_ir_translation_validator_integration end_to_end_validation_workflow 2>&1 | tee -a "$LOG_FILE"; then
+    if run_cargo cargo test -p frankenengine-engine --test full_ir_translation_validator_integration end_to_end_validation_workflow; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ End-to-end validation workflow passed"
     else
         error "End-to-end validation workflow failed"
@@ -184,21 +234,21 @@ run_semantic_equivalence_proofs() {
     cd "$PROJECT_ROOT"
 
     # Test complex control flow validation
-    if cargo test --test full_ir_translation_validator_integration complex_control_flow_validation 2>&1 | tee -a "$LOG_FILE"; then
+    if run_cargo cargo test -p frankenengine-engine --test full_ir_translation_validator_integration complex_control_flow_validation; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Complex control flow validation passed"
     else
         error "Complex control flow validation failed"
     fi
 
     # Test integration with G.4/G.5 infrastructure
-    if cargo test --test full_ir_translation_validator_integration integration_with_previous_validation 2>&1 | tee -a "$LOG_FILE"; then
+    if run_cargo cargo test -p frankenengine-engine --test full_ir_translation_validator_integration integration_with_previous_validation; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ G.4/G.5 integration validation passed"
     else
         error "G.4/G.5 integration validation failed"
     fi
 
     # Test validation result reporting
-    if cargo test --test full_ir_translation_validator_integration validation_result_comprehensive_reporting 2>&1 | tee -a "$LOG_FILE"; then
+    if run_cargo cargo test -p frankenengine-engine --test full_ir_translation_validator_integration validation_result_comprehensive_reporting; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Validation result reporting passed"
     else
         error "Validation result reporting failed"
@@ -239,14 +289,14 @@ run_performance_tests() {
     cd "$PROJECT_ROOT"
 
     # Test performance with large IR pipelines
-    if cargo test --test full_ir_translation_validator_integration large_ir_pipeline_performance 2>&1 | tee -a "$LOG_FILE"; then
+    if run_cargo cargo test -p frankenengine-engine --test full_ir_translation_validator_integration large_ir_pipeline_performance; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Large IR pipeline performance test passed"
     else
         error "Large IR pipeline performance test failed"
     fi
 
     # Test concurrent validation stability
-    if cargo test --test full_ir_translation_validator_integration concurrent_validation_stability 2>&1 | tee -a "$LOG_FILE"; then
+    if run_cargo cargo test -p frankenengine-engine --test full_ir_translation_validator_integration concurrent_validation_stability; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Concurrent validation stability test passed"
     else
         error "Concurrent validation stability test failed"

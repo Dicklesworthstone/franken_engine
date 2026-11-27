@@ -18,11 +18,24 @@ STEP_LOGS_DIR="$ARTIFACTS_DIR/step_logs"
 # Create artifact directories
 mkdir -p "$STEP_LOGS_DIR"
 
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 "$1" | awk '{print $NF}'
+    else
+        python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+    fi
+}
+
 # Logging function with timestamps
 log_step() {
     local step_num="$1"
     local description="$2"
-    local log_file="$STEP_LOGS_DIR/step_$(printf "%03d" "$step_num").log"
+    local log_file
+    log_file="$STEP_LOGS_DIR/step_$(printf "%03d" "$step_num").log"
 
     echo "$(date -u +%Y-%m-%dT%H:%M:%S%z) [STEP $step_num] $description" | tee "$log_file"
     return "${PIPESTATUS[0]}"
@@ -70,8 +83,8 @@ CURRENT_HASHES="$ARTIFACTS_DIR/current_fixture_hashes.txt"
 
 find "$FIXTURES_BASE" -type f \( -name "*.json" -o -name "*.js" -o -name "*.md" -o -name "*.tar.gz" \) -print0 | \
     while IFS= read -r -d '' file; do
-        rel_path="${file#$FIXTURES_BASE/}"
-        hash=$(sha256sum "$file" | cut -d' ' -f1)
+        rel_path="${file#"$FIXTURES_BASE/"}"
+        hash="$(sha256_file "$file")"
         echo "$hash  $rel_path"
     done | sort > "$CURRENT_HASHES"
 
@@ -97,8 +110,8 @@ for dir in "${REQUIRED_DIRS[@]}"; do
             # Generate hashes for files in this directory
             find "$FIXTURES_BASE/$dir" -type f \( -name "*.json" -o -name "*.js" -o -name "*.md" -o -name "*.tar.gz" \) -print0 | \
                 while IFS= read -r -d '' file; do
-                    rel_path="${file#$FIXTURES_BASE/$dir/}"
-                    hash=$(sha256sum "$file" | cut -d' ' -f1)
+                    rel_path="${file#"$FIXTURES_BASE/$dir/"}"
+                    hash="$(sha256_file "$file")"
                     echo "    \"$rel_path\": \"$hash\","
                 done | sed '$ s/,$//'
 
@@ -193,8 +206,8 @@ RUN_MANIFEST="$ARTIFACTS_DIR/run_manifest.json"
 
     find "$ARTIFACTS_DIR" -type f -print0 | \
         while IFS= read -r -d '' file; do
-            rel_path="${file#$ARTIFACTS_DIR/}"
-            hash=$(sha256sum "$file" | cut -d' ' -f1)
+            rel_path="${file#"$ARTIFACTS_DIR/"}"
+            hash="$(sha256_file "$file")"
             echo "    \"$rel_path\": \"$hash\","
         done | sed '$ s/,$//'
 

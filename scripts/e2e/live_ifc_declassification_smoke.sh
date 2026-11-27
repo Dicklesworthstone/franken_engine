@@ -13,10 +13,15 @@ cd "$root_dir"
 bead_id="bd-dpfvh"
 component="live_ifc_declassification_example"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
-output_dir="artifacts/live_ifc_declassification_example/${timestamp}"
+output_dir="${LIVE_IFC_SMOKE_OUTPUT_DIR:-artifacts/live_ifc_declassification_example/${timestamp}}"
+default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${root_dir}/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+rustup_toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
+rch_bin="${RCH_BIN:-rch}"
 target_dir="${CARGO_TARGET_DIR:-${root_dir}/target/smoke_ifc}"
 cargo_build_jobs="${CARGO_BUILD_JOBS:-1}"
 cargo_incremental="${CARGO_INCREMENTAL:-0}"
+cargo_profile_dev_debug="${CARGO_PROFILE_DEV_DEBUG:-0}"
+cargo_profile_test_debug="${CARGO_PROFILE_TEST_DEBUG:-0}"
 rustc_wrapper="${RUSTC_WRAPPER:-}"
 
 echo "🚀 Live IFC Declassification Example Smoke Test"
@@ -28,20 +33,50 @@ echo "🔄 Converting static IFC example to live runtime proof..."
 
 mkdir -p "$output_dir"
 
-if ! command -v rch >/dev/null 2>&1; then
-    echo "❌ rch is required for live IFC smoke Cargo execution"
+use_rch=0
+if command -v "$rch_bin" >/dev/null 2>&1; then
+    use_rch=1
+elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=0
+else
+    echo "❌ rch is required for live IFC smoke Cargo execution" >&2
     exit 2
 fi
 
 run_cargo_step() {
     local log_path="$1"
     shift
-    timeout "${IFC_SMOKE_CARGO_TIMEOUT_SECS:-1800}" rch exec -- env \
-        "RUSTC_WRAPPER=${rustc_wrapper}" \
-        "CARGO_TARGET_DIR=${target_dir}" \
-        "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
-        "CARGO_INCREMENTAL=${cargo_incremental}" \
-        cargo "$@" > "$log_path" 2>&1
+    local status=0
+    set +e
+    if [[ "$use_rch" -eq 1 ]]; then
+        timeout "${IFC_SMOKE_CARGO_TIMEOUT_SECS:-1800}" "$rch_bin" exec --require-remote -- env \
+            "RUSTUP_TOOLCHAIN=${rustup_toolchain}" \
+            "RUSTC_WRAPPER=${rustc_wrapper}" \
+            "CARGO_TARGET_DIR=${target_dir}" \
+            "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+            "CARGO_INCREMENTAL=${cargo_incremental}" \
+            "CARGO_PROFILE_DEV_DEBUG=${cargo_profile_dev_debug}" \
+            "CARGO_PROFILE_TEST_DEBUG=${cargo_profile_test_debug}" \
+            cargo "$@" > "$log_path" 2>&1
+        status=$?
+    else
+        timeout "${IFC_SMOKE_CARGO_TIMEOUT_SECS:-1800}" env \
+            "RUSTUP_TOOLCHAIN=${rustup_toolchain}" \
+            "RUSTC_WRAPPER=${rustc_wrapper}" \
+            "CARGO_TARGET_DIR=${target_dir}" \
+            "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+            "CARGO_INCREMENTAL=${cargo_incremental}" \
+            "CARGO_PROFILE_DEV_DEBUG=${cargo_profile_dev_debug}" \
+            "CARGO_PROFILE_TEST_DEBUG=${cargo_profile_test_debug}" \
+            cargo "$@" > "$log_path" 2>&1 # rch-cargo-allow: local CI / explicit opt-in fallback
+        status=$?
+    fi
+    set -e
+    if [[ "$use_rch" -eq 1 ]] && grep -Eiq 'falling back to local|local fallback|running locally|\[RCH\] local \(|Dependency preflight blocked remote execution|RCH-E326' "$log_path"; then
+        echo "❌ rch reported local fallback; refusing local execution (see $log_path)" >&2
+        return 125
+    fi
+    return "$status"
 }
 
 # Check that the live example implementation exists

@@ -481,11 +481,19 @@ write_bundle() {
 case "$mode" in
   ci)
     write_bundle "${run_dir}/pass" "pass" "false"
+    if ! jq -e '.status == "pass" and .failure_count == 0' "${run_dir}/pass/report.json" >/dev/null; then
+      echo "Error: replay coverage metric pass bundle failed validation or dropped below 100% coverage" >&2
+      exit 1
+    fi
     write_bundle "${run_dir}/fail_closed" "fail_closed" "true"
     jq -e '.status == "fail" and .failure_count == 1' "${run_dir}/fail_closed/report.json" >/dev/null
     ;;
   pass)
     write_bundle "$run_dir" "pass" "false"
+    if ! jq -e '.status == "pass" and .failure_count == 0' "${run_dir}/report.json" >/dev/null; then
+      echo "Error: replay coverage metric pass bundle failed validation or dropped below 100% coverage" >&2
+      exit 1
+    fi
     ;;
   fail_closed)
     write_bundle "$run_dir" "fail_closed" "true"

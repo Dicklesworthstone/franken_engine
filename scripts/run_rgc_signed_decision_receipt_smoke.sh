@@ -11,10 +11,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 RCH_BIN="${RCH_BIN:-rch}"
+default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${PROJECT_ROOT}/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
-CARGO_TARGET_DIR="${SIGNED_RECEIPT_SMOKE_CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_signed_receipt_smoke_$(date +%s)_$$}"
+CARGO_TARGET_DIR="${SIGNED_RECEIPT_SMOKE_CARGO_TARGET_DIR:-${PROJECT_ROOT}/target_rch_signed_receipt_smoke_$(date +%s)_$$}"
 TIMESTAMP="$(date +%s)"
-ARTIFACT_DIR="${PROJECT_ROOT}/artifacts/signed_decision_receipt/${TIMESTAMP}"
+ARTIFACT_DIR="${SIGNED_RECEIPT_SMOKE_ARTIFACT_DIR:-${PROJECT_ROOT}/artifacts/signed_decision_receipt/${TIMESTAMP}}"
 STEP_LOGS_DIR="${ARTIFACT_DIR}/step_logs"
 
 log_event() {
@@ -66,7 +68,12 @@ run_rch_cargo() {
     local stderr_file="$2"
     shift 2
 
-    if ! command -v "${RCH_BIN}" >/dev/null 2>&1; then
+    local use_rch=0
+    if command -v "${RCH_BIN}" >/dev/null 2>&1; then
+        use_rch=1
+    elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+        use_rch=0
+    else
         echo "Required rch binary not found: ${RCH_BIN}" >&2
         return 2
     fi
@@ -74,17 +81,30 @@ run_rch_cargo() {
     set +e
     (
         cd "${PROJECT_ROOT}"
-        CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}" \
-        CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}" \
-        CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}" \
-        CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS}" \
-        CARGO_TARGET_DIR="${CARGO_TARGET_DIR}" \
-        "${RCH_BIN}" exec --require-remote -- "$@"
+        if [[ "${use_rch}" -eq 1 ]]; then
+            "${RCH_BIN}" exec --require-remote -- env \
+                "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" \
+                "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
+                "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+                "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+                "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" \
+                "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" \
+                "$@"
+        else
+            env \
+                "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" \
+                "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
+                "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+                "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+                "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" \
+                "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" \
+                "$@" # rch-cargo-allow: local CI / explicit opt-in fallback
+        fi
     ) >"${stdout_file}" 2>"${stderr_file}"
     local status=$?
     set -e
 
-    if grep -Eiq 'falling back to local|local fallback|running locally|\[RCH\] local \(|Dependency preflight blocked remote execution|RCH-E326' "${stdout_file}" "${stderr_file}"; then
+    if [[ "${use_rch}" -eq 1 ]] && grep -Eiq 'falling back to local|local fallback|running locally|\[RCH\] local \(|Dependency preflight blocked remote execution|RCH-E326' "${stdout_file}" "${stderr_file}"; then
         cat "${stderr_file}" >&2
         echo "rch reported local fallback; refusing local execution" >&2
         return 125
@@ -120,17 +140,19 @@ main() {
     local gen_stdout="${STEP_LOGS_DIR}/01_generate.stdout.json"
     local gen_stderr="${STEP_LOGS_DIR}/01_generate.stderr.log"
     local gen_cmd=(
-        cargo run --quiet -p frankenengine-engine
+        cargo run --quiet -p frankenengine-engine # rch-cargo-allow: executed via run_rch_cargo (rch exec unless GITHUB_ACTIONS=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1)
         --example live_signed_decision_receipt_example
         --no-default-features --
         --out-dir "${relative_artifact_dir}"
     )
     log_command "01_generate: ${gen_cmd[*]}"
     log_event "01_generate" "started" "Generate and self-verify Ed25519 signed receipt"
-    if ! run_rch_cargo "${gen_stdout}" "${gen_stderr}" "${gen_cmd[@]}"; then
-        log_event "01_generate" "failure" "example run failed"
-        cat "${gen_stderr}" >&2
-        exit 1
+    local gen_status=0
+    run_rch_cargo "${gen_stdout}" "${gen_stderr}" "${gen_cmd[@]}" || gen_status=$?
+    if [[ "${gen_status}" -ne 0 ]]; then
+        log_event "01_generate" "failure" "example run failed (rc=${gen_status})"
+        [[ -f "${gen_stderr}" ]] && cat "${gen_stderr}" >&2
+        exit "${gen_status}"
     fi
     if ! grep -q "VERIFIED_ON_DISK:.*tamper_rejected=true" "${gen_stderr}"; then
         log_event "01_generate" "failure" "missing VERIFIED_ON_DISK tamper-rejection receipt"
@@ -160,17 +182,19 @@ main() {
     local test_stdout="${STEP_LOGS_DIR}/03_ed25519_tests.stdout.log"
     local test_stderr="${STEP_LOGS_DIR}/03_ed25519_tests.stderr.log"
     local test_cmd=(
-        cargo test -p frankenengine-engine
+        cargo test -p frankenengine-engine # rch-cargo-allow: executed via run_rch_cargo (rch exec unless GITHUB_ACTIONS=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1)
         --example live_signed_decision_receipt_example
         --no-default-features
     )
     log_command "03_ed25519_tests: ${test_cmd[*]}"
     log_event "03_ed25519_tests" "started" "Run Ed25519 round-trip and tamper-rejection tests"
-    if ! run_rch_cargo "${test_stdout}" "${test_stderr}" "${test_cmd[@]}"; then
-        log_event "03_ed25519_tests" "failure" "Ed25519 example tests failed"
-        cat "${test_stdout}" >&2
-        cat "${test_stderr}" >&2
-        exit 1
+    local test_status=0
+    run_rch_cargo "${test_stdout}" "${test_stderr}" "${test_cmd[@]}" || test_status=$?
+    if [[ "${test_status}" -ne 0 ]]; then
+        log_event "03_ed25519_tests" "failure" "Ed25519 example tests failed (rc=${test_status})"
+        [[ -f "${test_stdout}" ]] && cat "${test_stdout}" >&2
+        [[ -f "${test_stderr}" ]] && cat "${test_stderr}" >&2
+        exit "${test_status}"
     fi
     log_event "03_ed25519_tests" "success" "Ed25519 round-trip and tamper tests passed"
 

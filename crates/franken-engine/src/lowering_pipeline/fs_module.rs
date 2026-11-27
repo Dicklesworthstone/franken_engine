@@ -106,33 +106,38 @@ const SEARCH: Search = Search {
     expression: |expression| require_member(expression).is_some(),
 };
 
-fn is_global_object_receiver(expression: &Expression) -> bool {
-    match expression {
-        Expression::Identifier(name) => {
-            matches!(name.as_str(), "globalThis" | "global" | "self" | "window")
-        }
-        Expression::This | Expression::SloppyThis => true,
-        Expression::Member {
-            object,
-            property,
-            computed,
-            ..
-        }
-        | Expression::OptionalMember {
-            object,
-            property,
-            computed,
-            ..
-        } => {
-            is_global_object_receiver(object)
-                && if *computed {
+fn is_global_object_receiver(mut expression: &Expression) -> bool {
+    loop {
+        match expression {
+            Expression::Identifier(name) => {
+                return matches!(name.as_str(), "globalThis" | "global" | "self" | "window");
+            }
+            Expression::This | Expression::SloppyThis => return true,
+            Expression::Member {
+                object,
+                property,
+                computed,
+                ..
+            }
+            | Expression::OptionalMember {
+                object,
+                property,
+                computed,
+                ..
+            } => {
+                let is_global_prop = if *computed {
                     super::super::well_formed_string_literal(property)
                 } else {
                     super::super::well_formed_static_name(property)
                 }
-                .is_some_and(|prop| matches!(prop, "globalThis" | "global" | "self" | "window"))
+                .is_some_and(|prop| matches!(prop, "globalThis" | "global" | "self" | "window"));
+                if !is_global_prop {
+                    return false;
+                }
+                expression = object.as_ref();
+            }
+            _ => return false,
         }
-        _ => false,
     }
 }
 

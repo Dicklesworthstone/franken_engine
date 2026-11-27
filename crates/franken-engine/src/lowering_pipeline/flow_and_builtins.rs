@@ -453,26 +453,45 @@ pub(super) fn expr_contains_matching_member<F: Fn(&Expression) -> bool>(
     is_target: &F,
 ) -> bool {
     match expr {
-        Expression::Member {
-            object, property, ..
-        }
-        | Expression::OptionalMember {
-            object, property, ..
-        } => {
-            is_target(expr)
-                || expr_contains_matching_member(object, is_target)
-                || expr_contains_matching_member(property, is_target)
-        }
-        Expression::Call {
-            callee, arguments, ..
-        }
-        | Expression::OptionalCall {
-            callee, arguments, ..
-        } => {
-            expr_contains_matching_member(callee, is_target)
-                || arguments
-                    .iter()
-                    .any(|a| expr_contains_matching_member(a, is_target))
+        Expression::Member { .. }
+        | Expression::OptionalMember { .. }
+        | Expression::Call { .. }
+        | Expression::OptionalCall { .. } => {
+            let mut side_nodes: Vec<&Expression> = Vec::new();
+            let mut current = expr;
+            loop {
+                match current {
+                    Expression::Member {
+                        object, property, ..
+                    }
+                    | Expression::OptionalMember {
+                        object, property, ..
+                    } => {
+                        if is_target(current) {
+                            return true;
+                        }
+                        side_nodes.push(property.as_ref());
+                        current = object.as_ref();
+                    }
+                    Expression::Call {
+                        callee, arguments, ..
+                    }
+                    | Expression::OptionalCall {
+                        callee, arguments, ..
+                    } => {
+                        for arg in arguments.iter().rev() {
+                            side_nodes.push(arg);
+                        }
+                        current = callee.as_ref();
+                    }
+                    _ => break,
+                }
+            }
+            expr_contains_matching_member(current, is_target)
+                || side_nodes
+                    .into_iter()
+                    .rev()
+                    .any(|node| expr_contains_matching_member(node, is_target))
         }
         Expression::New { callee, arguments } => {
             expr_contains_matching_member(callee, is_target)
@@ -1540,40 +1559,48 @@ pub(super) fn crypto_object_expression_surface(
     expression: &Expression,
     binding_lookup: &BTreeMap<String, BindingId>,
 ) -> Option<LoweringOnlyModuleAliasSurface> {
-    if let Some(surface) = crypto_object_factory_surface(expression, binding_lookup) {
-        return Some(surface);
-    }
-    if let Expression::Identifier(alias) = expression {
-        return crypto_object_alias_surface(alias, binding_lookup);
-    }
-    let Expression::Call {
-        callee, arguments, ..
-    } = expression
-    else {
-        return None;
+    let mut methods: Vec<&str> = Vec::new();
+    let mut current = expression;
+    let mut surface = loop {
+        if let Some(surface) = crypto_object_factory_surface(current, binding_lookup) {
+            break surface;
+        }
+        if let Expression::Identifier(alias) = current {
+            break crypto_object_alias_surface(alias, binding_lookup)?;
+        }
+        let Expression::Call {
+            callee, arguments, ..
+        } = current
+        else {
+            return None;
+        };
+        if arguments
+            .iter()
+            .any(|argument| matches!(argument, Expression::SpreadElement(_)))
+        {
+            return None;
+        }
+        let Expression::Member {
+            object,
+            property,
+            computed: false,
+            ..
+        } = callee.as_ref()
+        else {
+            return None;
+        };
+        let method = well_formed_static_name(property)?;
+        methods.push(method);
+        current = object.as_ref();
     };
-    if arguments
-        .iter()
-        .any(|argument| matches!(argument, Expression::SpreadElement(_)))
-    {
-        return None;
+    for method in methods.into_iter().rev() {
+        surface = match (surface, method) {
+            (LoweringOnlyModuleAliasSurface::CryptoHashObject, "update" | "copy") => surface,
+            (LoweringOnlyModuleAliasSurface::CryptoHmacObject, "update") => surface,
+            _ => return None,
+        };
     }
-    let Expression::Member {
-        object,
-        property,
-        computed: false,
-        ..
-    } = callee.as_ref()
-    else {
-        return None;
-    };
-    let surface = crypto_object_expression_surface(object, binding_lookup)?;
-    let method = well_formed_static_name(property)?;
-    match (surface, method) {
-        (LoweringOnlyModuleAliasSurface::CryptoHashObject, "update" | "copy") => Some(surface),
-        (LoweringOnlyModuleAliasSurface::CryptoHmacObject, "update") => Some(surface),
-        _ => None,
-    }
+    Some(surface)
 }
 
 pub(super) fn crypto_object_builtin_call_capability(
@@ -1701,46 +1728,57 @@ pub(super) fn crypto_object_alias_identity_chain_rejected_use(
     alias: &str,
     surface: LoweringOnlyModuleAliasSurface,
 ) -> Option<bool> {
-    if matches!(expr, Expression::Identifier(name) if name == alias) {
-        return Some(false);
-    }
-    let Expression::Call {
-        callee, arguments, ..
-    } = expr
-    else {
-        return None;
-    };
-    if arguments
-        .iter()
-        .any(|argument| matches!(argument, Expression::SpreadElement(_)))
-    {
-        return None;
-    }
-    let Expression::Member {
-        object,
-        property,
-        computed: false,
-        ..
-    } = callee.as_ref()
-    else {
-        return None;
-    };
-    let receiver_rejected =
-        crypto_object_alias_identity_chain_rejected_use(object, alias, surface)?;
-    let method = well_formed_static_name(property)?;
-    let returns_authenticated_identity = match surface {
-        LoweringOnlyModuleAliasSurface::CryptoHashObject => {
-            matches!(method, "update" | "copy")
+    let mut steps: Vec<(&str, &[Expression])> = Vec::new();
+    let mut current = expr;
+    loop {
+        if matches!(current, Expression::Identifier(name) if name == alias) {
+            break;
         }
-        LoweringOnlyModuleAliasSurface::CryptoHmacObject => method == "update",
-        _ => false,
-    };
-    returns_authenticated_identity.then(|| {
-        receiver_rejected
-            || arguments
-                .iter()
-                .any(|argument| module_alias_expr_has_rejected_use(argument, alias, surface))
-    })
+        let Expression::Call {
+            callee, arguments, ..
+        } = current
+        else {
+            return None;
+        };
+        if arguments
+            .iter()
+            .any(|argument| matches!(argument, Expression::SpreadElement(_)))
+        {
+            return None;
+        }
+        let Expression::Member {
+            object,
+            property,
+            computed: false,
+            ..
+        } = callee.as_ref()
+        else {
+            return None;
+        };
+        let method = well_formed_static_name(property)?;
+        let returns_authenticated_identity = match surface {
+            LoweringOnlyModuleAliasSurface::CryptoHashObject => {
+                matches!(method, "update" | "copy")
+            }
+            LoweringOnlyModuleAliasSurface::CryptoHmacObject => method == "update",
+            _ => false,
+        };
+        if !returns_authenticated_identity {
+            return None;
+        }
+        steps.push((method, arguments.as_slice()));
+        current = object.as_ref();
+    }
+    let mut rejected = false;
+    for (_, arguments) in steps.into_iter().rev() {
+        if rejected {
+            break;
+        }
+        rejected = arguments
+            .iter()
+            .any(|argument| module_alias_expr_has_rejected_use(argument, alias, surface));
+    }
+    Some(rejected)
 }
 
 pub(super) fn crypto_object_alias_closed_result_call_rejected_use(
@@ -1796,40 +1834,43 @@ pub(super) fn is_crypto_hash_copy_transfer_initializer(
     expr: &Expression,
     source_alias: &str,
 ) -> bool {
-    let Expression::Call {
-        callee, arguments, ..
-    } = expr
-    else {
-        return false;
-    };
-    if arguments
-        .iter()
-        .any(|argument| matches!(argument, Expression::SpreadElement(_)))
-        || arguments.iter().any(|argument| {
-            module_alias_expr_has_rejected_use(
-                argument,
-                source_alias,
-                LoweringOnlyModuleAliasSurface::CryptoHashObject,
-            )
-        })
-    {
-        return false;
-    }
-    let Expression::Member {
-        object,
-        property,
-        computed: false,
-        ..
-    } = callee.as_ref()
-    else {
-        return false;
-    };
-    match well_formed_static_name(property) {
-        Some("copy") => {
-            matches!(object.as_ref(), Expression::Identifier(name) if name == source_alias)
+    let mut current = expr;
+    loop {
+        let Expression::Call {
+            callee, arguments, ..
+        } = current
+        else {
+            return false;
+        };
+        if arguments
+            .iter()
+            .any(|argument| matches!(argument, Expression::SpreadElement(_)))
+            || arguments.iter().any(|argument| {
+                module_alias_expr_has_rejected_use(
+                    argument,
+                    source_alias,
+                    LoweringOnlyModuleAliasSurface::CryptoHashObject,
+                )
+            })
+        {
+            return false;
         }
-        Some("update") => is_crypto_hash_copy_transfer_initializer(object, source_alias),
-        _ => false,
+        let Expression::Member {
+            object,
+            property,
+            computed: false,
+            ..
+        } = callee.as_ref()
+        else {
+            return false;
+        };
+        match well_formed_static_name(property) {
+            Some("copy") => {
+                return matches!(object.as_ref(), Expression::Identifier(name) if name == source_alias);
+            }
+            Some("update") => current = object.as_ref(),
+            _ => return false,
+        }
     }
 }
 
@@ -2668,22 +2709,52 @@ pub(super) fn timers_scan_expr_deep<F: Fn(&Expression) -> bool>(
             .body
             .iter()
             .any(|stmt| timers_scan_statement_deep(stmt, base)),
-        Expression::Call {
-            callee, arguments, ..
+        Expression::Call { .. }
+        | Expression::OptionalCall { .. }
+        | Expression::Member { .. }
+        | Expression::OptionalMember { .. } => {
+            let mut side_nodes: Vec<&Expression> = Vec::new();
+            let mut current = expr;
+            let mut first = true;
+            loop {
+                if !first && base(current) {
+                    return true;
+                }
+                first = false;
+                match current {
+                    Expression::Call {
+                        callee, arguments, ..
+                    }
+                    | Expression::OptionalCall {
+                        callee, arguments, ..
+                    } => {
+                        for arg in arguments.iter().rev() {
+                            side_nodes.push(arg);
+                        }
+                        current = callee.as_ref();
+                    }
+                    Expression::Member {
+                        object, property, ..
+                    }
+                    | Expression::OptionalMember {
+                        object, property, ..
+                    } => {
+                        side_nodes.push(property.as_ref());
+                        current = object.as_ref();
+                    }
+                    _ => break,
+                }
+            }
+            timers_scan_expr_deep(current, base)
+                || side_nodes
+                    .into_iter()
+                    .rev()
+                    .any(|node| timers_scan_expr_deep(node, base))
         }
-        | Expression::OptionalCall {
-            callee, arguments, ..
-        }
-        | Expression::New { callee, arguments } => {
+        Expression::New { callee, arguments } => {
             timers_scan_expr_deep(callee, base)
                 || arguments.iter().any(|a| timers_scan_expr_deep(a, base))
         }
-        Expression::Member {
-            object, property, ..
-        }
-        | Expression::OptionalMember {
-            object, property, ..
-        } => timers_scan_expr_deep(object, base) || timers_scan_expr_deep(property, base),
         Expression::Binary { left, right, .. } => {
             let mut right_nodes: Vec<&Expression> = vec![right.as_ref()];
             let mut current = left.as_ref();
@@ -3476,26 +3547,53 @@ pub(super) fn module_alias_expr_contains_unshadowed_usage(
                     module_alias_statement_contains_unshadowed_usage(statement, alias, surface)
                 }))
         }
-        Expression::Call {
-            callee, arguments, ..
+        Expression::Call { .. }
+        | Expression::OptionalCall { .. }
+        | Expression::Member { .. }
+        | Expression::OptionalMember { .. } => {
+            let mut side_nodes: Vec<&Expression> = Vec::new();
+            let mut current = expr;
+            let mut first = true;
+            loop {
+                if !first && is_module_alias_usage(current, alias, surface) {
+                    return true;
+                }
+                first = false;
+                match current {
+                    Expression::Call {
+                        callee, arguments, ..
+                    }
+                    | Expression::OptionalCall {
+                        callee, arguments, ..
+                    } => {
+                        for arg in arguments.iter().rev() {
+                            side_nodes.push(arg);
+                        }
+                        current = callee.as_ref();
+                    }
+                    Expression::Member {
+                        object, property, ..
+                    }
+                    | Expression::OptionalMember {
+                        object, property, ..
+                    } => {
+                        side_nodes.push(property.as_ref());
+                        current = object.as_ref();
+                    }
+                    _ => break,
+                }
+            }
+            module_alias_expr_contains_unshadowed_usage(current, alias, surface)
+                || side_nodes
+                    .into_iter()
+                    .rev()
+                    .any(|node| module_alias_expr_contains_unshadowed_usage(node, alias, surface))
         }
-        | Expression::OptionalCall {
-            callee, arguments, ..
-        }
-        | Expression::New { callee, arguments } => {
+        Expression::New { callee, arguments } => {
             module_alias_expr_contains_unshadowed_usage(callee, alias, surface)
                 || arguments.iter().any(|argument| {
                     module_alias_expr_contains_unshadowed_usage(argument, alias, surface)
                 })
-        }
-        Expression::Member {
-            object, property, ..
-        }
-        | Expression::OptionalMember {
-            object, property, ..
-        } => {
-            module_alias_expr_contains_unshadowed_usage(object, alias, surface)
-                || module_alias_expr_contains_unshadowed_usage(property, alias, surface)
         }
         Expression::Binary { left, right, .. } => {
             let mut right_nodes: Vec<&Expression> = vec![right.as_ref()];
@@ -3983,32 +4081,89 @@ pub(super) fn module_alias_expr_has_rejected_use(
                     module_alias_statement_has_rejected_use(statement, alias, surface)
                 }))
         }
-        Expression::Call {
-            callee, arguments, ..
+        Expression::Call { .. }
+        | Expression::OptionalCall { .. }
+        | Expression::Member { .. }
+        | Expression::OptionalMember { .. } => {
+            let mut side_nodes: Vec<&Expression> = Vec::new();
+            let mut current = expr;
+            let mut first = true;
+            loop {
+                if !first {
+                    let may_match_special_arm = match current {
+                        Expression::Call { callee, .. } => {
+                            matches!(callee.as_ref(), Expression::Identifier(_))
+                                || matches!(
+                                    callee.as_ref(),
+                                    Expression::Member { object, property, .. }
+                                        if matches!(object.as_ref(), Expression::Identifier(_))
+                                            || matches!(
+                                                object.as_ref(),
+                                                Expression::Member { object: inner, .. }
+                                                    if matches!(inner.as_ref(), Expression::Identifier(_))
+                                            )
+                                            || (surface.is_crypto_object()
+                                                && well_formed_static_name(property) == Some("digest"))
+                                )
+                        }
+                        Expression::Member { object, .. } => {
+                            matches!(object.as_ref(), Expression::Identifier(_))
+                                || matches!(
+                                    object.as_ref(),
+                                    Expression::Member { object: inner, .. }
+                                        if matches!(inner.as_ref(), Expression::Identifier(_))
+                                )
+                        }
+                        _ => false,
+                    };
+                    if may_match_special_arm {
+                        break;
+                    }
+                }
+                first = false;
+                match current {
+                    Expression::Call {
+                        callee, arguments, ..
+                    }
+                    | Expression::OptionalCall {
+                        callee, arguments, ..
+                    } => {
+                        for arg in arguments.iter().rev() {
+                            side_nodes.push(arg);
+                        }
+                        current = callee.as_ref();
+                    }
+                    Expression::Member {
+                        object,
+                        property,
+                        computed,
+                        ..
+                    }
+                    | Expression::OptionalMember {
+                        object,
+                        property,
+                        computed,
+                        ..
+                    } => {
+                        if *computed {
+                            side_nodes.push(property.as_ref());
+                        }
+                        current = object.as_ref();
+                    }
+                    _ => break,
+                }
+            }
+            module_alias_expr_has_rejected_use(current, alias, surface)
+                || side_nodes
+                    .into_iter()
+                    .rev()
+                    .any(|node| module_alias_expr_has_rejected_use(node, alias, surface))
         }
-        | Expression::OptionalCall {
-            callee, arguments, ..
-        }
-        | Expression::New { callee, arguments } => {
+        Expression::New { callee, arguments } => {
             module_alias_expr_has_rejected_use(callee, alias, surface)
                 || arguments
                     .iter()
                     .any(|argument| module_alias_expr_has_rejected_use(argument, alias, surface))
-        }
-        Expression::Member {
-            object,
-            property,
-            computed,
-            ..
-        }
-        | Expression::OptionalMember {
-            object,
-            property,
-            computed,
-            ..
-        } => {
-            module_alias_expr_has_rejected_use(object, alias, surface)
-                || (*computed && module_alias_expr_has_rejected_use(property, alias, surface))
         }
         Expression::Binary { left, right, .. } => {
             let mut right_nodes: Vec<&Expression> = vec![right.as_ref()];

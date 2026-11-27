@@ -10249,334 +10249,402 @@ fn reject_non_assignable_update_target(
 // Postfix: call, member access
 // ---------------------------------------------------------------------------
 
-/// Try to parse postfix operations (call, member access) on a primary expression.
+/// Top-level delimiter pairs and member-dot positions collected in one O(N)
+/// forward scan for iterative postfix chain parsing (bd-9vouw.261).
+struct PostfixBoundaries {
+    paren_pairs: Vec<(usize, usize)>,
+    bracket_pairs: Vec<(usize, usize)>,
+    template_pairs: Vec<(usize, usize)>,
+    dots: Vec<usize>,
+    optional_positions: Vec<usize>,
+}
+
+fn scan_postfix_boundaries(expr: &str) -> PostfixBoundaries {
+    let bytes = expr.as_bytes();
+    let mut paren_pairs = Vec::new();
+    let mut bracket_pairs = Vec::new();
+    let mut template_pairs = Vec::new();
+    let mut dots = Vec::new();
+    let mut optional_positions = Vec::new();
+
+    let mut depth_paren: i64 = 0;
+    let mut depth_bracket: i64 = 0;
+    let mut depth_brace: i64 = 0;
+    let mut open_paren: Option<usize> = None;
+    let mut open_bracket: Option<usize> = None;
+    let mut open_template: Option<usize> = None;
+    let mut quotes = QuoteState::default();
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if quotes.active() {
+            quotes.advance(b);
+            if !quotes.active()
+                && let Some(start) = open_template.take()
+            {
+                template_pairs.push((start, i));
+            }
+            continue;
+        }
+        if b == b'/' && quotes.open_regex_at(expr, i) {
+            continue;
+        }
+        let at_top = depth_paren == 0 && depth_bracket == 0 && depth_brace == 0;
+        match b {
+            b'\'' | b'"' => {
+                quotes.open(b);
+            }
+            b'`' => {
+                if at_top {
+                    open_template = Some(i);
+                }
+                quotes.open(b);
+            }
+            b'(' => {
+                if at_top {
+                    open_paren = Some(i);
+                }
+                depth_paren += 1;
+            }
+            b')' => {
+                depth_paren -= 1;
+                if depth_paren == 0
+                    && depth_bracket == 0
+                    && depth_brace == 0
+                    && let Some(start) = open_paren.take()
+                {
+                    paren_pairs.push((start, i));
+                }
+            }
+            b'[' => {
+                if at_top {
+                    open_bracket = Some(i);
+                }
+                depth_bracket += 1;
+            }
+            b']' => {
+                depth_bracket -= 1;
+                if depth_paren == 0
+                    && depth_bracket == 0
+                    && depth_brace == 0
+                    && let Some(start) = open_bracket.take()
+                {
+                    bracket_pairs.push((start, i));
+                }
+            }
+            b'{' => {
+                depth_brace += 1;
+            }
+            b'}' => {
+                depth_brace -= 1;
+            }
+            b'.' if at_top => {
+                // Make sure this isn't a numeric dot (e.g., "3.14").
+                let before_digit = i > 0 && bytes[i - 1].is_ascii_digit();
+                let after_digit = i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit();
+                if !(before_digit && after_digit) {
+                    dots.push(i);
+                }
+            }
+            b'?' if at_top
+                && bytes.get(i + 1) == Some(&b'.')
+                && !bytes.get(i + 2).is_some_and(u8::is_ascii_digit) =>
+            {
+                optional_positions.push(i);
+            }
+            _ => {}
+        }
+    }
+
+    PostfixBoundaries {
+        paren_pairs,
+        bracket_pairs,
+        template_pairs,
+        dots,
+        optional_positions,
+    }
+}
+
+/// Try to parse postfix operations (call, member access, tagged templates) on a
+/// primary expression. Flat postfix chains are peeled in O(N) time and folded
+/// left-to-right at a single recursion level (`recursion_depth + 1`) so
+/// thousands of chained `.add(...)` / `.prop` / `[i]` / `?.` links do not
+/// exhaust the nesting budget, while genuine nesting inside arguments,
+/// computed keys, or parenthesized subexpressions still enforces
+/// `max_recursion_depth` (bd-9vouw.261).
 fn try_parse_postfix(
     expr: &str,
     span: &SourceSpan,
     context: &mut ParseExecutionContext<'_>,
     recursion_depth: u64,
 ) -> Option<ParseResult<Expression>> {
-    // Look for the last top-level `.` or `(` or `[` to split callee/object from access.
-    // For `a.b.c(d)`, we need to find the right split point.
+    enum PeeledLink<'a> {
+        TaggedTemplate {
+            template_src: &'a str,
+        },
+        Call {
+            args_src: &'a str,
+            optional: bool,
+        },
+        ComputedMember {
+            prop_src: &'a str,
+            optional: bool,
+        },
+        PrivateMember {
+            name: String,
+            optional: bool,
+        },
+        DotMember {
+            property_src: &'a str,
+            optional: bool,
+        },
+    }
 
-    // Strategy: find if the expression ends with `)` or `]`, suggesting call/member.
-    let bytes = expr.as_bytes();
-    if bytes.is_empty() {
+    enum PostfixBase {
+        Normal,
+        NewTarget,
+        ImportMeta,
+        SuperCall,
+        ImportCall,
+        SuperProperty,
+    }
+
+    let expr = expr.trim();
+    if expr.is_empty() {
         return None;
     }
 
-    // Tagged template (scaffold form): `tag`...`` or `obj.tag`...``.
-    // The current AST does not have a dedicated tagged-template variant, so
-    // preserve deterministic structure as a call with one template argument.
-    if bytes[bytes.len() - 1] == b'`'
-        && let Some(template_start) = find_top_level_template_start(expr)
-        && template_start > 0
-    {
-        let callee_src = expr[..template_start].trim();
-        let template_src = expr[template_start..].trim();
-        if !callee_src.is_empty() && template_src.starts_with('`') && template_src.ends_with('`') {
-            // An optional chain cannot be a template's tag (ES2020 12.3.1.1:
-            // `a?.b`x``); a parenthesized one can (bd-9vouw.448).
-            if has_top_level_optional_chain(callee_src) {
-                return Some(Err(invalid_syntax_error(
-                    "an optional chain cannot tag a template",
-                    span,
-                    context,
-                )));
-            }
-            let callee = match parse_expression(callee_src, span, context, recursion_depth + 1) {
-                Ok(e) => e,
-                Err(e) => return Some(Err(e)),
-            };
-            let template = match parse_template_literal(
-                template_src,
-                span,
-                context,
-                recursion_depth + 1,
-                true,
-            ) {
-                Ok(e) => e,
-                Err(e) => return Some(Err(e)),
-            };
-            // ES2020 §12.2.9: a tagged template `tag`q0${e0}q1…`` invokes
-            // `tag(stringsArray, e0, e1, …)` where `stringsArray` holds the
-            // COOKED quasis (bd-1lrbw). The previous desugar passed the whole
-            // template literal as a single argument, so the tag saw the
-            // concatenated string instead of the strings array and substitutions
-            // (→ `t`hello`` yielded undefined). `parse_template_literal` keeps
-            // quasis raw, so cook each via `cook_template_quasi`; a quasi with
-            // a `NotEscapeSequence` cooks to undefined (ES2018 template
-            // literal revision).
-            let Expression::TemplateLiteral {
-                quasis,
-                expressions,
-            } = template
-            else {
-                return Some(Err(unsupported_expression_syntax_error(
-                    "tagged template did not parse to a template literal",
-                    span,
-                    context,
-                )));
-            };
-            let cooked_strings: Vec<Option<Expression>> = quasis
-                .iter()
-                .map(|quasi| {
-                    Some(
-                        cook_template_quasi(quasi)
-                            .map_or(Expression::UndefinedLiteral, Expression::StringLiteral),
-                    )
-                })
-                .collect();
-            // `.raw` array (bd-vl55w): parse_template_literal keeps quasis raw
-            // (escapes included literally), so use them as-is for `.raw`.
-            let raw_strings: Vec<Option<Expression>> = quasis
-                .iter()
-                .map(|quasi| Some(Expression::StringLiteral(quasi.clone().into())))
-                .collect();
-            // ES2020 12.2.9.3 GetTemplateObject: the strings array (its `raw`
-            // sibling a frozen non-enumerable property) is created once per
-            // call site and realm, frozen, and every evaluation of the site
-            // passes that same object, so a tag can key a cache on it (lit,
-            // styled-components, graphql-tag). The runtime intrinsic keeps one
-            // per (module, site); the site is this parse's ordinal of tagged
-            // templates (bd-9vouw.343).
-            context.template_sites = context.template_sites.saturating_add(1);
-            let strings_with_raw = Expression::Call {
-                callee: Box::new(Expression::Identifier(
-                    TEMPLATE_OBJECT_INTRINSIC.to_string(),
-                )),
-                arguments: vec![
-                    Expression::StringLiteral(context.template_sites.to_string().into()),
-                    Expression::ArrayLiteral(cooked_strings),
-                    Expression::ArrayLiteral(raw_strings),
-                ],
-                span: None,
-            };
-            let mut arguments = Vec::with_capacity(expressions.len() + 1);
-            arguments.push(strings_with_raw);
-            arguments.extend(expressions);
-            return Some(Ok(Expression::Call {
-                callee: Box::new(callee),
-                arguments,
-                span: Some(*span),
-            }));
-        }
-    }
+    let mut bounds = scan_postfix_boundaries(expr);
+    let mut links: Vec<PeeledLink<'_>> = Vec::new();
+    let mut base_kind = PostfixBase::Normal;
+    let mut end = expr.len();
 
-    // Call expression: ends with `)`
-    if bytes[bytes.len() - 1] == b')'
-        && let Some(open_paren) = find_matching_open_paren(expr)
-        && open_paren > 0
-    {
-        let callee_src = expr[..open_paren].trim();
-        let args_src = &expr[open_paren + 1..expr.len() - 1]; // between ( and )
-        let (callee_src, optional) = if let Some(stripped) = callee_src.strip_suffix("?.") {
-            (stripped.trim(), true)
-        } else {
-            (callee_src, false)
-        };
-        if callee_src.is_empty() {
-            return Some(Err(optional_chaining_syntax_error(
-                "optional chaining call is missing a callee",
-                span,
-                context,
-            )));
+    loop {
+        let cur = expr[..end].trim_end();
+        let cur_len = cur.len();
+        if cur_len == 0 {
+            break;
         }
-        let arguments =
-            match parse_comma_separated_exprs(args_src, span, context, recursion_depth + 1) {
-                Ok(a) => a,
-                Err(e) => return Some(Err(e)),
+        let cur_bytes = cur.as_bytes();
+        let last_byte = cur_bytes[cur_len - 1];
+
+        while bounds
+            .template_pairs
+            .last()
+            .is_some_and(|&(_, close)| close >= cur_len)
+        {
+            bounds.template_pairs.pop();
+        }
+        while bounds
+            .paren_pairs
+            .last()
+            .is_some_and(|&(_, close)| close >= cur_len)
+        {
+            bounds.paren_pairs.pop();
+        }
+        while bounds
+            .bracket_pairs
+            .last()
+            .is_some_and(|&(_, close)| close >= cur_len)
+        {
+            bounds.bracket_pairs.pop();
+        }
+        while bounds.dots.last().is_some_and(|&dot| dot >= cur_len) {
+            bounds.dots.pop();
+        }
+
+        // Tagged template: `tag`...`` or `obj.tag`...``.
+        if last_byte == b'`'
+            && let Some(&(template_start, close)) = bounds.template_pairs.last()
+            && close + 1 == cur_len
+            && template_start > 0
+        {
+            let callee_src = cur[..template_start].trim();
+            let template_src = cur[template_start..].trim();
+            if !callee_src.is_empty()
+                && template_src.starts_with('`')
+                && template_src.ends_with('`')
+            {
+                // An optional chain cannot be a template's tag (ES2020 12.3.1.1:
+                // `a?.b`x``); a parenthesized one can (bd-9vouw.448).
+                if bounds
+                    .optional_positions
+                    .first()
+                    .is_some_and(|&pos| pos < template_start)
+                {
+                    return Some(Err(invalid_syntax_error(
+                        "an optional chain cannot tag a template",
+                        span,
+                        context,
+                    )));
+                }
+                bounds.template_pairs.pop();
+                links.push(PeeledLink::TaggedTemplate { template_src });
+                end = callee_src.len();
+                continue;
+            }
+        }
+
+        // Call expression: ends with `)`.
+        if last_byte == b')'
+            && let Some(&(open_paren, close)) = bounds.paren_pairs.last()
+            && close + 1 == cur_len
+            && open_paren > 0
+        {
+            let raw_callee = cur[..open_paren].trim();
+            let args_src = &cur[open_paren + 1..cur_len - 1];
+            let (callee_src, optional) = if let Some(stripped) = raw_callee.strip_suffix("?.") {
+                (stripped.trim(), true)
+            } else {
+                (raw_callee, false)
             };
-        let callee = if callee_src == "super" && !optional {
-            if context.super_call == SuperCallContext::Forbidden {
-                return Some(Err(invalid_syntax_error(
-                    "'super' keyword unexpected here: super() is only valid in a derived class constructor",
+            if callee_src.is_empty() {
+                return Some(Err(optional_chaining_syntax_error(
+                    "optional chaining call is missing a callee",
                     span,
                     context,
                 )));
             }
-            Expression::Super
-        } else if callee_src == "import" {
-            // ImportCall (ES2020 12.3.10): exactly one specifier; Node v22
-            // also accepts an options argument. No spread, no optional call.
-            if optional
-                || arguments.is_empty()
-                || arguments.len() > 2
-                || arguments
-                    .iter()
-                    .any(|argument| matches!(argument, Expression::SpreadElement(_)))
+            bounds.paren_pairs.pop();
+            links.push(PeeledLink::Call { args_src, optional });
+            end = callee_src.len();
+            if callee_src == "super" && !optional {
+                base_kind = PostfixBase::SuperCall;
+                break;
+            }
+            if callee_src == "import" {
+                base_kind = PostfixBase::ImportCall;
+                break;
+            }
+            continue;
+        }
+
+        // Computed member: ends with `]`.
+        if last_byte == b']'
+            && let Some(&(open_bracket, close)) = bounds.bracket_pairs.last()
+            && close + 1 == cur_len
+            && open_bracket > 0
+        {
+            let raw_object = cur[..open_bracket].trim();
+            let prop_src = &cur[open_bracket + 1..cur_len - 1];
+            let (object_src, optional) = if let Some(stripped) = raw_object.strip_suffix("?.") {
+                (stripped.trim(), true)
+            } else {
+                (raw_object, false)
+            };
+            if object_src.is_empty() {
+                return Some(Err(optional_chaining_syntax_error(
+                    "optional chaining member access is missing an object",
+                    span,
+                    context,
+                )));
+            }
+            bounds.bracket_pairs.pop();
+            links.push(PeeledLink::ComputedMember { prop_src, optional });
+            end = object_src.len();
+            if object_src == "super" {
+                base_kind = PostfixBase::SuperProperty;
+                break;
+            }
+            continue;
+        }
+
+        // Dot member access: `a.b`, `a?.b`, `a.#b`, `new.target`, `import.meta`.
+        if let Some(&dot_pos) = bounds.dots.last() {
+            let raw_object = cur[..dot_pos].trim();
+            let property_src = cur[dot_pos + 1..].trim();
+            let (object_src, optional) = if let Some(stripped) = raw_object.strip_suffix('?') {
+                (stripped.trim(), true)
+            } else {
+                (raw_object, false)
+            };
+            // ES2022 `o.#x` / `o?.#x`: a private member is a computed member whose
+            // key is the class's private name, held by the hidden binding `#x`.
+            let private_name = whole_private_name(property_src);
+            // `o.# x`: a private name has no whitespace after its `#`.
+            if private_name.is_none() && property_src.starts_with('#') {
+                return Some(Err(invalid_syntax_error(
+                    "invalid private name after `.`",
+                    span,
+                    context,
+                )));
+            }
+            // A property name spelled with escapes must decode to an
+            // IdentifierName: an escaped `#` does not make a private name
+            // (bd-9vouw.397).
+            if private_name.is_none()
+                && property_src.contains('\\')
+                && decode_identifier_escapes(property_src).is_some()
+                && !is_identifier(property_src)
             {
                 return Some(Err(invalid_syntax_error(
-                    "import() takes one specifier and an optional options argument",
+                    "invalid escaped property name after `.`",
                     span,
                     context,
                 )));
             }
-            Expression::Identifier("import".to_string())
-        } else {
-            match parse_expression(callee_src, span, context, recursion_depth + 1) {
-                Ok(e) => e,
-                Err(e) => return Some(Err(e)),
-            }
-        };
-        return Some(Ok(if optional {
-            Expression::OptionalCall {
-                callee: Box::new(callee),
-                arguments,
-                span: Some(*span),
-            }
-        } else {
-            Expression::Call {
-                callee: Box::new(callee),
-                arguments,
-                span: Some(*span),
-            }
-        }));
-    }
-
-    // Computed member: ends with `]`
-    if bytes[bytes.len() - 1] == b']'
-        && let Some(open_bracket) = find_matching_open_bracket(expr)
-        && open_bracket > 0
-    {
-        let object_src = expr[..open_bracket].trim();
-        let prop_src = &expr[open_bracket + 1..expr.len() - 1];
-        let (object_src, optional) = if let Some(stripped) = object_src.strip_suffix("?.") {
-            (stripped.trim(), true)
-        } else {
-            (object_src, false)
-        };
-        if object_src.is_empty() {
-            return Some(Err(optional_chaining_syntax_error(
-                "optional chaining member access is missing an object",
-                span,
-                context,
-            )));
-        }
-        if object_src == "super" && !context.super_property_allowed {
-            return Some(Err(invalid_syntax_error(
-                "'super' keyword unexpected here",
-                span,
-                context,
-            )));
-        }
-        let object = if object_src == "super" {
-            Expression::Super
-        } else {
-            match parse_expression(object_src, span, context, recursion_depth + 1) {
-                Ok(e) => parenthesized_chain_boundary(object_src, e),
-                Err(e) => return Some(Err(e)),
-            }
-        };
-        let property = match parse_expression_allowing_sequence(
-            prop_src.trim(),
-            span,
-            context,
-            recursion_depth + 1,
-        ) {
-            Ok(e) => e,
-            Err(e) => return Some(Err(e)),
-        };
-        return Some(Ok(if optional {
-            Expression::OptionalMember {
-                object: Box::new(object),
-                property: Box::new(property),
-                computed: true,
-                span: Some(*span),
-            }
-        } else {
-            Expression::Member {
-                object: Box::new(object),
-                property: Box::new(property),
-                computed: true,
-                span: Some(*span),
-            }
-        }));
-    }
-
-    // Dot member access: a.b
-    if let Some(dot_pos) = find_last_top_level_dot(expr) {
-        let object_src = expr[..dot_pos].trim();
-        let property_src = expr[dot_pos + 1..].trim();
-        let (object_src, optional) = if let Some(stripped) = object_src.strip_suffix('?') {
-            (stripped.trim(), true)
-        } else {
-            (object_src, false)
-        };
-        // ES2022 `o.#x` / `o?.#x`: a private member is a computed member whose
-        // key is the class's private name, held by the hidden binding `#x`.
-        let private_name = whole_private_name(property_src);
-        // `o.# x`: a private name has no whitespace after its `#`.
-        if private_name.is_none() && property_src.starts_with('#') {
-            return Some(Err(invalid_syntax_error(
-                "invalid private name after `.`",
-                span,
-                context,
-            )));
-        }
-        // A property name spelled with escapes must decode to an
-        // IdentifierName: an escaped `#` does not make a private name
-        // (bd-9vouw.397).
-        if private_name.is_none()
-            && property_src.contains('\\')
-            && decode_identifier_escapes(property_src).is_some()
-            && !is_identifier(property_src)
-        {
-            return Some(Err(invalid_syntax_error(
-                "invalid escaped property name after `.`",
-                span,
-                context,
-            )));
-        }
-        if optional && !is_identifier(property_src) && private_name.is_none() {
-            return Some(Err(invalid_syntax_error(
-                "optional chaining property access requires an identifier after `?.`",
-                span,
-                context,
-            )));
-        }
-        if let Some(name) = private_name
-            && !object_src.is_empty()
-        {
-            if object_src == "super" {
+            if optional && !is_identifier(property_src) && private_name.is_none() {
                 return Some(Err(invalid_syntax_error(
-                    "super has no private members (`super.#x`)",
+                    "optional chaining property access requires an identifier after `?.`",
                     span,
                     context,
                 )));
             }
-            let object = match parse_expression(object_src, span, context, recursion_depth + 1) {
-                Ok(e) => parenthesized_chain_boundary(object_src, e),
-                Err(e) => return Some(Err(e)),
-            };
-            if let Err(error) = record_private_name_reference(&name, span, context) {
-                return Some(Err(error));
+            if let Some(name) = private_name
+                && !object_src.is_empty()
+            {
+                if object_src == "super" {
+                    return Some(Err(invalid_syntax_error(
+                        "super has no private members (`super.#x`)",
+                        span,
+                        context,
+                    )));
+                }
+                bounds.dots.pop();
+                links.push(PeeledLink::PrivateMember { name, optional });
+                end = object_src.len();
+                continue;
             }
-            let property = Box::new(Expression::Identifier(name));
-            return Some(Ok(if optional {
-                Expression::OptionalMember {
-                    object: Box::new(object),
-                    property,
-                    computed: true,
-                    span: Some(*span),
+            if object_src == "new" && property_src == "target" && !optional {
+                base_kind = PostfixBase::NewTarget;
+                break;
+            }
+            if object_src == "import" && property_src == "meta" && !optional {
+                base_kind = PostfixBase::ImportMeta;
+                break;
+            }
+            if !object_src.is_empty() && is_identifier(property_src) {
+                bounds.dots.pop();
+                links.push(PeeledLink::DotMember {
+                    property_src,
+                    optional,
+                });
+                end = object_src.len();
+                if object_src == "super" {
+                    base_kind = PostfixBase::SuperProperty;
+                    break;
                 }
-            } else {
-                Expression::Member {
-                    object: Box::new(object),
-                    property,
-                    computed: true,
-                    span: Some(*span),
-                }
-            }));
+                continue;
+            }
         }
-        if object_src == "super" && !context.super_property_allowed {
-            return Some(Err(invalid_syntax_error(
-                "'super' keyword unexpected here",
+
+        break;
+    }
+
+    if links.is_empty() && matches!(base_kind, PostfixBase::Normal) {
+        if !bounds.optional_positions.is_empty() {
+            return Some(Err(optional_chaining_syntax_error(
+                "unsupported optional chaining form",
                 span,
                 context,
             )));
         }
-        if object_src == "new" && property_src == "target" {
+        return None;
+    }
+
+    let operand_depth = recursion_depth.saturating_add(1);
+    let base_src = expr[..end].trim();
+    let mut current = match base_kind {
+        PostfixBase::NewTarget => {
             // A script's own code and its arrows are in no function, where
             // `new.target` is an early SyntaxError (ES2020 15.1.1); it
             // parsed and ran (bd-9vouw.448). Function bodies, parameters,
@@ -10588,9 +10656,9 @@ fn try_parse_postfix(
                     context,
                 )));
             }
-            return Some(Ok(Expression::NewTarget));
+            Expression::NewTarget
         }
-        if object_src == "import" && property_src == "meta" {
+        PostfixBase::ImportMeta => {
             if !context.module_goal {
                 return Some(Err(invalid_syntax_error(
                     "`import.meta` is only valid in a module",
@@ -10598,48 +10666,228 @@ fn try_parse_postfix(
                     context,
                 )));
             }
-            return Some(Ok(Expression::ImportMeta));
+            Expression::ImportMeta
         }
-        if !object_src.is_empty() && is_identifier(property_src) {
-            let object = if object_src == "super" {
-                Expression::Super
-            } else {
-                match parse_expression(object_src, span, context, recursion_depth + 1) {
-                    Ok(e) => parenthesized_chain_boundary(object_src, e),
+        PostfixBase::SuperCall => {
+            if context.super_call == SuperCallContext::Forbidden {
+                return Some(Err(invalid_syntax_error(
+                    "'super' keyword unexpected here: super() is only valid in a derived class constructor",
+                    span,
+                    context,
+                )));
+            }
+            Expression::Super
+        }
+        PostfixBase::ImportCall => Expression::Identifier("import".to_string()),
+        PostfixBase::SuperProperty => {
+            if !context.super_property_allowed {
+                return Some(Err(invalid_syntax_error(
+                    "'super' keyword unexpected here",
+                    span,
+                    context,
+                )));
+            }
+            Expression::Super
+        }
+        PostfixBase::Normal => match parse_expression(base_src, span, context, operand_depth) {
+            Ok(e) => e,
+            Err(e) => return Some(Err(e)),
+        },
+    };
+
+    let mut is_first_link = true;
+    for link in links.into_iter().rev() {
+        let first_link = is_first_link;
+        is_first_link = false;
+        match link {
+            PeeledLink::TaggedTemplate { template_src } => {
+                let template = match parse_template_literal(
+                    template_src,
+                    span,
+                    context,
+                    operand_depth,
+                    true,
+                ) {
+                    Ok(e) => e,
                     Err(e) => return Some(Err(e)),
-                }
-            };
-            return Some(Ok(if optional {
-                Expression::OptionalMember {
-                    object: Box::new(object),
-                    property: Box::new(Expression::Identifier(canonicalize_identifier(
-                        property_src,
-                    ))),
-                    computed: false,
+                };
+                // ES2020 §12.2.9: a tagged template `tag`q0${e0}q1…`` invokes
+                // `tag(stringsArray, e0, e1, …)` where `stringsArray` holds the
+                // COOKED quasis (bd-1lrbw). `parse_template_literal` keeps
+                // quasis raw, so cook each via `cook_template_quasi`; a quasi with
+                // a `NotEscapeSequence` cooks to undefined (ES2018 template
+                // literal revision).
+                let Expression::TemplateLiteral {
+                    quasis,
+                    expressions,
+                } = template
+                else {
+                    return Some(Err(unsupported_expression_syntax_error(
+                        "tagged template did not parse to a template literal",
+                        span,
+                        context,
+                    )));
+                };
+                let cooked_strings: Vec<Option<Expression>> = quasis
+                    .iter()
+                    .map(|quasi| {
+                        Some(
+                            cook_template_quasi(quasi)
+                                .map_or(Expression::UndefinedLiteral, Expression::StringLiteral),
+                        )
+                    })
+                    .collect();
+                // `.raw` array (bd-vl55w): parse_template_literal keeps quasis raw
+                // (escapes included literally), so use them as-is for `.raw`.
+                let raw_strings: Vec<Option<Expression>> = quasis
+                    .iter()
+                    .map(|quasi| Some(Expression::StringLiteral(quasi.clone().into())))
+                    .collect();
+                // ES2020 12.2.9.3 GetTemplateObject: the strings array (its `raw`
+                // sibling a frozen non-enumerable property) is created once per
+                // call site and realm, frozen, and every evaluation of the site
+                // passes that same object (bd-9vouw.343).
+                context.template_sites = context.template_sites.saturating_add(1);
+                let strings_with_raw = Expression::Call {
+                    callee: Box::new(Expression::Identifier(
+                        TEMPLATE_OBJECT_INTRINSIC.to_string(),
+                    )),
+                    arguments: vec![
+                        Expression::StringLiteral(context.template_sites.to_string().into()),
+                        Expression::ArrayLiteral(cooked_strings),
+                        Expression::ArrayLiteral(raw_strings),
+                    ],
+                    span: None,
+                };
+                let mut arguments = Vec::with_capacity(expressions.len() + 1);
+                arguments.push(strings_with_raw);
+                arguments.extend(expressions);
+                current = Expression::Call {
+                    callee: Box::new(current),
+                    arguments,
                     span: Some(*span),
+                };
+            }
+            PeeledLink::Call { args_src, optional } => {
+                let arguments =
+                    match parse_comma_separated_exprs(args_src, span, context, operand_depth) {
+                        Ok(a) => a,
+                        Err(e) => return Some(Err(e)),
+                    };
+                if first_link && matches!(base_kind, PostfixBase::ImportCall) {
+                    // ImportCall (ES2020 12.3.10): exactly one specifier; Node v22
+                    // also accepts an options argument. No spread, no optional call.
+                    if optional
+                        || arguments.is_empty()
+                        || arguments.len() > 2
+                        || arguments
+                            .iter()
+                            .any(|argument| matches!(argument, Expression::SpreadElement(_)))
+                    {
+                        return Some(Err(invalid_syntax_error(
+                            "import() takes one specifier and an optional options argument",
+                            span,
+                            context,
+                        )));
+                    }
                 }
-            } else {
-                Expression::Member {
-                    object: Box::new(object),
-                    property: Box::new(Expression::Identifier(canonicalize_identifier(
-                        property_src,
-                    ))),
-                    computed: false,
-                    span: Some(*span),
+                current = if optional {
+                    Expression::OptionalCall {
+                        callee: Box::new(current),
+                        arguments,
+                        span: Some(*span),
+                    }
+                } else {
+                    Expression::Call {
+                        callee: Box::new(current),
+                        arguments,
+                        span: Some(*span),
+                    }
+                };
+            }
+            PeeledLink::ComputedMember { prop_src, optional } => {
+                if first_link && matches!(base_kind, PostfixBase::Normal) {
+                    current = parenthesized_chain_boundary(base_src, current);
                 }
-            }));
+                let property = match parse_expression_allowing_sequence(
+                    prop_src.trim(),
+                    span,
+                    context,
+                    operand_depth,
+                ) {
+                    Ok(e) => e,
+                    Err(e) => return Some(Err(e)),
+                };
+                current = if optional {
+                    Expression::OptionalMember {
+                        object: Box::new(current),
+                        property: Box::new(property),
+                        computed: true,
+                        span: Some(*span),
+                    }
+                } else {
+                    Expression::Member {
+                        object: Box::new(current),
+                        property: Box::new(property),
+                        computed: true,
+                        span: Some(*span),
+                    }
+                };
+            }
+            PeeledLink::PrivateMember { name, optional } => {
+                if first_link && matches!(base_kind, PostfixBase::Normal) {
+                    current = parenthesized_chain_boundary(base_src, current);
+                }
+                if let Err(error) = record_private_name_reference(&name, span, context) {
+                    return Some(Err(error));
+                }
+                let property = Box::new(Expression::Identifier(name));
+                current = if optional {
+                    Expression::OptionalMember {
+                        object: Box::new(current),
+                        property,
+                        computed: true,
+                        span: Some(*span),
+                    }
+                } else {
+                    Expression::Member {
+                        object: Box::new(current),
+                        property,
+                        computed: true,
+                        span: Some(*span),
+                    }
+                };
+            }
+            PeeledLink::DotMember {
+                property_src,
+                optional,
+            } => {
+                if first_link && matches!(base_kind, PostfixBase::Normal) {
+                    current = parenthesized_chain_boundary(base_src, current);
+                }
+                let property = Box::new(Expression::Identifier(canonicalize_identifier(
+                    property_src,
+                )));
+                current = if optional {
+                    Expression::OptionalMember {
+                        object: Box::new(current),
+                        property,
+                        computed: false,
+                        span: Some(*span),
+                    }
+                } else {
+                    Expression::Member {
+                        object: Box::new(current),
+                        property,
+                        computed: false,
+                        span: Some(*span),
+                    }
+                };
+            }
         }
     }
 
-    if find_last_top_level_optional_chain(expr).is_some() {
-        return Some(Err(optional_chaining_syntax_error(
-            "unsupported optional chaining form",
-            span,
-            context,
-        )));
-    }
-
-    None
+    Some(Ok(current))
 }
 
 /// ES2020 12.3.9: parentheses end an optional chain, so in `(a?.b).c` a
@@ -10870,168 +11118,6 @@ fn find_matching_open_paren(s: &str) -> Option<usize> {
         }
     }
     None
-}
-
-/// Find the position of the opening `[` that matches the final `]`.
-fn find_matching_open_bracket(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    // Walking right-to-left cannot recover template nesting, so string and
-    // template extents come from a forward pass (bd-9vouw.41).
-    let quoted = quoted_byte_mask(s);
-    let mut depth: i64 = 0;
-    let mut i = bytes.len();
-    while i > 0 {
-        i -= 1;
-        if quoted[i] {
-            continue;
-        }
-        match bytes[i] {
-            b']' => depth += 1,
-            b'[' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Find the last top-level `.` (not inside delimiters, quotes, or numeric literals).
-fn find_last_top_level_dot(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut depth_paren: i64 = 0;
-    let mut depth_bracket: i64 = 0;
-    let mut depth_brace: i64 = 0;
-    let mut quotes = QuoteState::default();
-    let mut last_dot: Option<usize> = None;
-
-    for (i, &b) in bytes.iter().enumerate() {
-        if quotes.active() {
-            quotes.advance(b);
-            continue;
-        }
-        // `/a.b/.test(x)`: only the `.` after the literal is a member access.
-        if b == b'/' && quotes.open_regex_at(s, i) {
-            continue;
-        }
-        match b {
-            b'\'' | b'"' | b'`' => {
-                quotes.open(b);
-                continue;
-            }
-            b'(' => {
-                depth_paren += 1;
-                continue;
-            }
-            b')' => {
-                depth_paren -= 1;
-                continue;
-            }
-            b'[' => {
-                depth_bracket += 1;
-                continue;
-            }
-            b']' => {
-                depth_bracket -= 1;
-                continue;
-            }
-            b'{' => {
-                depth_brace += 1;
-                continue;
-            }
-            b'}' => {
-                depth_brace -= 1;
-                continue;
-            }
-            _ => {}
-        }
-        if depth_paren == 0 && depth_bracket == 0 && depth_brace == 0 && b == b'.' {
-            // Make sure this isn't a numeric dot (e.g., "3.14").
-            let before_digit = i > 0 && bytes[i - 1].is_ascii_digit();
-            let after_digit = i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit();
-            if !(before_digit && after_digit) {
-                last_dot = Some(i);
-            }
-        }
-    }
-    last_dot
-}
-
-fn find_last_top_level_optional_chain(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut depth_paren: i64 = 0;
-    let mut depth_bracket: i64 = 0;
-    let mut depth_brace: i64 = 0;
-    let mut quotes = QuoteState::default();
-    let mut last_optional: Option<usize> = None;
-    let mut i = 0usize;
-
-    while i + 1 < bytes.len() {
-        let b = bytes[i];
-        if quotes.active() {
-            quotes.advance(b);
-            i += 1;
-            continue;
-        }
-        if b == b'/' && quotes.open_regex_at(s, i) {
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' | b'"' | b'`' => {
-                quotes.open(b);
-                i += 1;
-                continue;
-            }
-            b'(' => {
-                depth_paren += 1;
-                i += 1;
-                continue;
-            }
-            b')' => {
-                depth_paren -= 1;
-                i += 1;
-                continue;
-            }
-            b'[' => {
-                depth_bracket += 1;
-                i += 1;
-                continue;
-            }
-            b']' => {
-                depth_bracket -= 1;
-                i += 1;
-                continue;
-            }
-            b'{' => {
-                depth_brace += 1;
-                i += 1;
-                continue;
-            }
-            b'}' => {
-                depth_brace -= 1;
-                i += 1;
-                continue;
-            }
-            _ => {}
-        }
-        if depth_paren == 0
-            && depth_bracket == 0
-            && depth_brace == 0
-            && b == b'?'
-            && bytes[i + 1] == b'.'
-        {
-            last_optional = Some(i);
-            i += 2;
-            continue;
-        }
-        i += 1;
-    }
-
-    last_optional
 }
 
 // ---------------------------------------------------------------------------
@@ -15123,38 +15209,6 @@ fn has_top_level_semicolon(text: &str) -> bool {
     false
 }
 
-/// Whether `text` has an optional chain `?.` outside every bracket and
-/// literal: `a?.b`, `a?.[0]`, but not `(a?.b)` or `c?.5:d`.
-fn has_top_level_optional_chain(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut depth: i64 = 0;
-    let mut quotes = QuoteState::default();
-    for (i, &b) in bytes.iter().enumerate() {
-        if quotes.active() {
-            quotes.advance(b);
-            continue;
-        }
-        if b == b'/' && quotes.open_regex_at(text, i) {
-            continue;
-        }
-        match b {
-            b'\'' | b'"' | b'`' => {
-                quotes.open(b);
-            }
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth -= 1,
-            b'?' if depth == 0
-                && bytes.get(i + 1) == Some(&b'.')
-                && !bytes.get(i + 2).is_some_and(u8::is_ascii_digit) =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
 fn parse_for_statement(
     statement: &str,
     goal: ParseGoal,
@@ -17633,34 +17687,59 @@ fn field_initializer_forbidden(expression: &Expression) -> Option<&'static str> 
     fn in_expression(expr: &Expression) -> Option<&'static str> {
         match expr {
             Expression::Identifier(name) if name == "arguments" => Some("arguments"),
-            Expression::Call {
-                callee, arguments, ..
-            } => {
-                if matches!(callee.as_ref(), Expression::Super) {
-                    Some("super()")
-                } else {
-                    in_expression(callee).or_else(|| arguments.iter().find_map(in_expression))
-                }
-            }
-            Expression::OptionalCall {
-                callee, arguments, ..
-            }
-            | Expression::New { callee, arguments } => {
+            Expression::New { callee, arguments } => {
                 in_expression(callee).or_else(|| arguments.iter().find_map(in_expression))
             }
-            Expression::Member {
-                object,
-                property,
-                computed,
-                ..
+            Expression::Call { .. }
+            | Expression::OptionalCall { .. }
+            | Expression::Member { .. }
+            | Expression::OptionalMember { .. } => {
+                let mut side_nodes: Vec<&Expression> = Vec::new();
+                let mut current = expr;
+                loop {
+                    match current {
+                        Expression::Call {
+                            callee, arguments, ..
+                        } => {
+                            if matches!(callee.as_ref(), Expression::Super) {
+                                return Some("super()");
+                            }
+                            for arg in arguments.iter().rev() {
+                                side_nodes.push(arg);
+                            }
+                            current = callee.as_ref();
+                        }
+                        Expression::OptionalCall {
+                            callee, arguments, ..
+                        } => {
+                            for arg in arguments.iter().rev() {
+                                side_nodes.push(arg);
+                            }
+                            current = callee.as_ref();
+                        }
+                        Expression::Member {
+                            object,
+                            property,
+                            computed,
+                            ..
+                        }
+                        | Expression::OptionalMember {
+                            object,
+                            property,
+                            computed,
+                            ..
+                        } => {
+                            if *computed {
+                                side_nodes.push(property.as_ref());
+                            }
+                            current = object.as_ref();
+                        }
+                        _ => break,
+                    }
+                }
+                in_expression(current)
+                    .or_else(|| side_nodes.into_iter().rev().find_map(in_expression))
             }
-            | Expression::OptionalMember {
-                object,
-                property,
-                computed,
-                ..
-            } => in_expression(object)
-                .or_else(|| computed.then(|| in_expression(property)).flatten()),
             Expression::Await(inner) | Expression::SpreadElement(inner) => in_expression(inner),
             Expression::Yield { argument, .. } => argument.as_deref().and_then(in_expression),
             Expression::Binary { .. } => {

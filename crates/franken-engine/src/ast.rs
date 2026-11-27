@@ -445,30 +445,54 @@ fn expression_has_top_level_await(expression: &Expression) -> bool {
                 || expression_has_top_level_await(consequent)
                 || expression_has_top_level_await(alternate)
         }
-        Expression::Call {
-            callee, arguments, ..
-        }
-        | Expression::OptionalCall {
-            callee, arguments, ..
-        }
-        | Expression::New { callee, arguments } => {
+        Expression::New { callee, arguments } => {
             expression_has_top_level_await(callee)
                 || arguments.iter().any(expression_has_top_level_await)
         }
-        Expression::Member {
-            object,
-            property,
-            computed,
-            ..
-        }
-        | Expression::OptionalMember {
-            object,
-            property,
-            computed,
-            ..
-        } => {
-            expression_has_top_level_await(object)
-                || (*computed && expression_has_top_level_await(property))
+        Expression::Call { .. }
+        | Expression::OptionalCall { .. }
+        | Expression::Member { .. }
+        | Expression::OptionalMember { .. } => {
+            let mut side_nodes: Vec<&Expression> = Vec::new();
+            let mut current = expression;
+            loop {
+                match current {
+                    Expression::Call {
+                        callee, arguments, ..
+                    }
+                    | Expression::OptionalCall {
+                        callee, arguments, ..
+                    } => {
+                        for arg in arguments.iter().rev() {
+                            side_nodes.push(arg);
+                        }
+                        current = callee.as_ref();
+                    }
+                    Expression::Member {
+                        object,
+                        property,
+                        computed,
+                        ..
+                    }
+                    | Expression::OptionalMember {
+                        object,
+                        property,
+                        computed,
+                        ..
+                    } => {
+                        if *computed {
+                            side_nodes.push(property.as_ref());
+                        }
+                        current = object.as_ref();
+                    }
+                    _ => break,
+                }
+            }
+            expression_has_top_level_await(current)
+                || side_nodes
+                    .into_iter()
+                    .rev()
+                    .any(expression_has_top_level_await)
         }
         Expression::ArrayLiteral(elements) => elements
             .iter()
@@ -2360,52 +2384,117 @@ impl Expression {
                 ("consequent", consequent.canonical_value()),
                 ("alternate", alternate.canonical_value()),
             ]),
-            Self::Call {
-                callee, arguments, ..
-            } => CanonicalValue::map_from_entries([
-                ("kind", CanonicalValue::str("call")),
-                ("callee", callee.canonical_value()),
-                (
-                    "arguments",
-                    CanonicalValue::Array(
-                        arguments.iter().map(Expression::canonical_value).collect(),
-                    ),
-                ),
-            ]),
-            Self::Member {
-                object,
-                property,
-                computed,
-                ..
-            } => CanonicalValue::map_from_entries([
-                ("kind", CanonicalValue::str("member")),
-                ("object", object.canonical_value()),
-                ("property", property.canonical_value()),
-                ("computed", CanonicalValue::Bool(*computed)),
-            ]),
-            Self::OptionalCall {
-                callee, arguments, ..
-            } => CanonicalValue::map_from_entries([
-                ("kind", CanonicalValue::str("optional_call")),
-                ("callee", callee.canonical_value()),
-                (
-                    "arguments",
-                    CanonicalValue::Array(
-                        arguments.iter().map(Expression::canonical_value).collect(),
-                    ),
-                ),
-            ]),
-            Self::OptionalMember {
-                object,
-                property,
-                computed,
-                ..
-            } => CanonicalValue::map_from_entries([
-                ("kind", CanonicalValue::str("optional_member")),
-                ("object", object.canonical_value()),
-                ("property", property.canonical_value()),
-                ("computed", CanonicalValue::Bool(*computed)),
-            ]),
+            Self::Call { .. }
+            | Self::Member { .. }
+            | Self::OptionalCall { .. }
+            | Self::OptionalMember { .. } => {
+                enum PostfixStep<'a> {
+                    Call {
+                        optional: bool,
+                        arguments: &'a [Expression],
+                    },
+                    Member {
+                        optional: bool,
+                        property: &'a Expression,
+                        computed: bool,
+                    },
+                }
+
+                let mut steps: Vec<PostfixStep<'_>> = Vec::new();
+                let mut current = self;
+                loop {
+                    match current {
+                        Self::Call {
+                            callee, arguments, ..
+                        } => {
+                            steps.push(PostfixStep::Call {
+                                optional: false,
+                                arguments: arguments.as_slice(),
+                            });
+                            current = callee.as_ref();
+                        }
+                        Self::OptionalCall {
+                            callee, arguments, ..
+                        } => {
+                            steps.push(PostfixStep::Call {
+                                optional: true,
+                                arguments: arguments.as_slice(),
+                            });
+                            current = callee.as_ref();
+                        }
+                        Self::Member {
+                            object,
+                            property,
+                            computed,
+                            ..
+                        } => {
+                            steps.push(PostfixStep::Member {
+                                optional: false,
+                                property: property.as_ref(),
+                                computed: *computed,
+                            });
+                            current = object.as_ref();
+                        }
+                        Self::OptionalMember {
+                            object,
+                            property,
+                            computed,
+                            ..
+                        } => {
+                            steps.push(PostfixStep::Member {
+                                optional: true,
+                                property: property.as_ref(),
+                                computed: *computed,
+                            });
+                            current = object.as_ref();
+                        }
+                        _ => break,
+                    }
+                }
+                let mut value = current.canonical_value();
+                for step in steps.into_iter().rev() {
+                    value = match step {
+                        PostfixStep::Call {
+                            optional,
+                            arguments,
+                        } => CanonicalValue::map_from_entries([
+                            (
+                                "kind",
+                                CanonicalValue::str(if optional {
+                                    "optional_call"
+                                } else {
+                                    "call"
+                                }),
+                            ),
+                            ("callee", value),
+                            (
+                                "arguments",
+                                CanonicalValue::Array(
+                                    arguments.iter().map(Expression::canonical_value).collect(),
+                                ),
+                            ),
+                        ]),
+                        PostfixStep::Member {
+                            optional,
+                            property,
+                            computed,
+                        } => CanonicalValue::map_from_entries([
+                            (
+                                "kind",
+                                CanonicalValue::str(if optional {
+                                    "optional_member"
+                                } else {
+                                    "member"
+                                }),
+                            ),
+                            ("object", value),
+                            ("property", property.canonical_value()),
+                            ("computed", CanonicalValue::Bool(computed)),
+                        ]),
+                    };
+                }
+                value
+            }
             Self::This => CanonicalValue::map_from_entries([
                 ("kind", CanonicalValue::str("this")),
                 ("value", CanonicalValue::Null),

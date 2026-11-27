@@ -1192,14 +1192,18 @@ impl Rewriter<'_> {
     }
 
     /// The free root of a member chain `n.a.b` (computed members included).
-    fn member_chain_root(&self, expression: &Expression) -> Option<String> {
-        match expression {
-            Expression::Member { object, .. } => match object.as_ref() {
-                Expression::Identifier(name) if self.is_free(name) => Some(name.clone()),
-                Expression::Member { .. } => self.member_chain_root(object),
-                _ => None,
-            },
-            _ => None,
+    fn member_chain_root(&self, mut expression: &Expression) -> Option<String> {
+        loop {
+            match expression {
+                Expression::Member { object, .. } => match object.as_ref() {
+                    Expression::Identifier(name) if self.is_free(name) => {
+                        return Some(name.clone());
+                    }
+                    Expression::Member { .. } => expression = object.as_ref(),
+                    _ => return None,
+                },
+                _ => return None,
+            }
         }
     }
 
@@ -1253,8 +1257,8 @@ impl Rewriter<'_> {
     }
 
     /// Rewrites the computed properties of a member chain, leaving its root.
-    fn rewrite_member_chain_properties(&mut self, expression: &mut Expression) -> Outcome {
-        if let Expression::Member {
+    fn rewrite_member_chain_properties(&mut self, mut expression: &mut Expression) -> Outcome {
+        while let Expression::Member {
             object,
             property,
             computed,
@@ -1265,7 +1269,9 @@ impl Rewriter<'_> {
                 self.expression(property)?;
             }
             if matches!(object.as_ref(), Expression::Member { .. }) {
-                self.rewrite_member_chain_properties(object)?;
+                expression = object.as_mut();
+            } else {
+                break;
             }
         }
         Ok(())

@@ -1776,33 +1776,41 @@ fn walk_expression(state: &mut AnalyzerState, expr: &Expression, span: &SourceSp
             walk_expression(state, consequent, span);
             walk_expression(state, alternate, span);
         }
-        Expression::Call {
-            callee, arguments, ..
-        } => {
-            walk_expression(state, callee, span);
-            for arg in arguments {
-                walk_expression(state, arg, span);
+        Expression::Call { .. }
+        | Expression::Member { .. }
+        | Expression::OptionalCall { .. }
+        | Expression::OptionalMember { .. } => {
+            let mut side_nodes: Vec<&Expression> = Vec::new();
+            let mut current = expr;
+            loop {
+                match current {
+                    Expression::Call {
+                        callee, arguments, ..
+                    }
+                    | Expression::OptionalCall {
+                        callee, arguments, ..
+                    } => {
+                        for arg in arguments.iter().rev() {
+                            side_nodes.push(arg);
+                        }
+                        current = callee.as_ref();
+                    }
+                    Expression::Member {
+                        object, property, ..
+                    }
+                    | Expression::OptionalMember {
+                        object, property, ..
+                    } => {
+                        side_nodes.push(property.as_ref());
+                        current = object.as_ref();
+                    }
+                    _ => break,
+                }
             }
-        }
-        Expression::Member {
-            object, property, ..
-        } => {
-            walk_expression(state, object, span);
-            walk_expression(state, property, span);
-        }
-        Expression::OptionalCall {
-            callee, arguments, ..
-        } => {
-            walk_expression(state, callee, span);
-            for arg in arguments {
-                walk_expression(state, arg, span);
+            walk_expression(state, current, span);
+            for node in side_nodes.into_iter().rev() {
+                walk_expression(state, node, span);
             }
-        }
-        Expression::OptionalMember {
-            object, property, ..
-        } => {
-            walk_expression(state, object, span);
-            walk_expression(state, property, span);
         }
         Expression::ArrayLiteral(elements) => {
             for elem in elements.iter().flatten() {
@@ -2032,38 +2040,60 @@ fn initializer_self_reference(expr: &Expression, targets: &BTreeSet<&str>) -> Op
         } => initializer_self_reference(test, targets)
             .or_else(|| initializer_self_reference(consequent, targets))
             .or_else(|| initializer_self_reference(alternate, targets)),
-        Expression::Call {
-            callee, arguments, ..
-        }
-        | Expression::OptionalCall {
-            callee, arguments, ..
-        }
-        | Expression::New { callee, arguments } => initializer_self_reference(callee, targets)
+        Expression::New { callee, arguments } => initializer_self_reference(callee, targets)
             .or_else(|| {
                 arguments
                     .iter()
                     .find_map(|a| initializer_self_reference(a, targets))
             }),
-        Expression::Member {
-            object,
-            property,
-            computed,
-            ..
-        }
-        | Expression::OptionalMember {
-            object,
-            property,
-            computed,
-            ..
-        } => initializer_self_reference(object, targets).or_else(|| {
-            // Only a computed member (`obj[x]`) references the variable `x`;
-            // a static member (`obj.x`) names a property, not a binding.
-            if *computed {
-                initializer_self_reference(property, targets)
-            } else {
-                None
+        Expression::Call { .. }
+        | Expression::OptionalCall { .. }
+        | Expression::Member { .. }
+        | Expression::OptionalMember { .. } => {
+            let mut side_nodes: Vec<&Expression> = Vec::new();
+            let mut current = expr;
+            loop {
+                match current {
+                    Expression::Call {
+                        callee, arguments, ..
+                    }
+                    | Expression::OptionalCall {
+                        callee, arguments, ..
+                    } => {
+                        for arg in arguments.iter().rev() {
+                            side_nodes.push(arg);
+                        }
+                        current = callee.as_ref();
+                    }
+                    Expression::Member {
+                        object,
+                        property,
+                        computed,
+                        ..
+                    }
+                    | Expression::OptionalMember {
+                        object,
+                        property,
+                        computed,
+                        ..
+                    } => {
+                        // Only a computed member (`obj[x]`) references the variable `x`;
+                        // a static member (`obj.x`) names a property, not a binding.
+                        if *computed {
+                            side_nodes.push(property.as_ref());
+                        }
+                        current = object.as_ref();
+                    }
+                    _ => break,
+                }
             }
-        }),
+            initializer_self_reference(current, targets).or_else(|| {
+                side_nodes
+                    .into_iter()
+                    .rev()
+                    .find_map(|node| initializer_self_reference(node, targets))
+            })
+        }
         Expression::ArrayLiteral(elements) => elements
             .iter()
             .flatten()
@@ -2122,33 +2152,41 @@ fn collect_identifier_refs(expr: &Expression, out: &mut Vec<String>) {
             collect_identifier_refs(consequent, out);
             collect_identifier_refs(alternate, out);
         }
-        Expression::Call {
-            callee, arguments, ..
-        } => {
-            collect_identifier_refs(callee, out);
-            for arg in arguments {
-                collect_identifier_refs(arg, out);
+        Expression::Call { .. }
+        | Expression::Member { .. }
+        | Expression::OptionalCall { .. }
+        | Expression::OptionalMember { .. } => {
+            let mut side_nodes: Vec<&Expression> = Vec::new();
+            let mut current = expr;
+            loop {
+                match current {
+                    Expression::Call {
+                        callee, arguments, ..
+                    }
+                    | Expression::OptionalCall {
+                        callee, arguments, ..
+                    } => {
+                        for arg in arguments.iter().rev() {
+                            side_nodes.push(arg);
+                        }
+                        current = callee.as_ref();
+                    }
+                    Expression::Member {
+                        object, property, ..
+                    }
+                    | Expression::OptionalMember {
+                        object, property, ..
+                    } => {
+                        side_nodes.push(property.as_ref());
+                        current = object.as_ref();
+                    }
+                    _ => break,
+                }
             }
-        }
-        Expression::Member {
-            object, property, ..
-        } => {
-            collect_identifier_refs(object, out);
-            collect_identifier_refs(property, out);
-        }
-        Expression::OptionalCall {
-            callee, arguments, ..
-        } => {
-            collect_identifier_refs(callee, out);
-            for arg in arguments {
-                collect_identifier_refs(arg, out);
+            collect_identifier_refs(current, out);
+            for node in side_nodes.into_iter().rev() {
+                collect_identifier_refs(node, out);
             }
-        }
-        Expression::OptionalMember {
-            object, property, ..
-        } => {
-            collect_identifier_refs(object, out);
-            collect_identifier_refs(property, out);
         }
         Expression::Await(inner) => {
             collect_identifier_refs(inner, out);

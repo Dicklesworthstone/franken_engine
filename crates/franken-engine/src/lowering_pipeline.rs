@@ -396,29 +396,61 @@ fn collect_lexical_typed_hostcalls(
 
         fn visit_expression(&mut self, expr: &Expression) {
             match expr {
-                Expression::Call {
-                    callee, arguments, ..
-                } => {
-                    if self.shadow_depth == 0
-                        && matches!(callee.as_ref(), Expression::Identifier(name) if name == "hostcall")
-                        && let Some(cap) = self.capabilities.get(self.cursor)
-                    {
-                        self.cursor += 1;
-                        self.by_callee_ptr
-                            .insert(std::ptr::from_ref(callee.as_ref()) as usize, cap.clone());
-                    }
+                Expression::New { callee, arguments } => {
                     self.visit_expression(callee);
                     for arg in arguments {
                         self.visit_expression(arg);
                     }
                 }
-                Expression::OptionalCall {
-                    callee, arguments, ..
-                }
-                | Expression::New { callee, arguments } => {
-                    self.visit_expression(callee);
-                    for arg in arguments {
-                        self.visit_expression(arg);
+                Expression::Call { .. }
+                | Expression::OptionalCall { .. }
+                | Expression::Member { .. }
+                | Expression::OptionalMember { .. } => {
+                    let mut side_nodes: Vec<&Expression> = Vec::new();
+                    let mut current = expr;
+                    loop {
+                        match current {
+                            Expression::Call {
+                                callee, arguments, ..
+                            } => {
+                                if self.shadow_depth == 0
+                                    && matches!(callee.as_ref(), Expression::Identifier(name) if name == "hostcall")
+                                    && let Some(cap) = self.capabilities.get(self.cursor)
+                                {
+                                    self.cursor += 1;
+                                    self.by_callee_ptr.insert(
+                                        std::ptr::from_ref(callee.as_ref()) as usize,
+                                        cap.clone(),
+                                    );
+                                }
+                                for arg in arguments.iter().rev() {
+                                    side_nodes.push(arg);
+                                }
+                                current = callee.as_ref();
+                            }
+                            Expression::OptionalCall {
+                                callee, arguments, ..
+                            } => {
+                                for arg in arguments.iter().rev() {
+                                    side_nodes.push(arg);
+                                }
+                                current = callee.as_ref();
+                            }
+                            Expression::Member {
+                                object, property, ..
+                            }
+                            | Expression::OptionalMember {
+                                object, property, ..
+                            } => {
+                                side_nodes.push(property.as_ref());
+                                current = object.as_ref();
+                            }
+                            _ => break,
+                        }
+                    }
+                    self.visit_expression(current);
+                    for node in side_nodes.into_iter().rev() {
+                        self.visit_expression(node);
                     }
                 }
                 Expression::Await(inner)
@@ -455,15 +487,6 @@ fn collect_lexical_typed_hostcalls(
                     self.visit_expression(test);
                     self.visit_expression(consequent);
                     self.visit_expression(alternate);
-                }
-                Expression::Member {
-                    object, property, ..
-                }
-                | Expression::OptionalMember {
-                    object, property, ..
-                } => {
-                    self.visit_expression(object);
-                    self.visit_expression(property);
                 }
                 Expression::ArrayLiteral(elems) => {
                     for elem in elems.iter().flatten() {
@@ -1288,26 +1311,23 @@ fn ir0_has_bounded_import(ir0: &Ir0Module) -> bool {
 }
 
 /// Whether any code of the unit, at any depth, is an ImportCall
-/// (`import(specifier)`).
+/// (`import(specifier)`). Uses the iterative zero-clone `Search` worklist so
+/// deep expression chains do not clone the AST or exhaust stack (bd-9vouw.261).
 fn ir0_has_import_call(ir0: &Ir0Module) -> bool {
-    struct ImportCalls(bool);
-
-    impl with_statement::Walk for ImportCalls {
-        fn expression(&mut self, expression: &mut Expression) -> with_statement::Outcome {
-            if let Expression::Call { callee, .. } = expression
-                && matches!(callee.as_ref(), Expression::Identifier(name) if name == "import")
-            {
-                self.0 = true;
-            }
-            with_statement::walk_expression(self, expression)
-        }
-    }
-
-    let mut calls = ImportCalls(false);
-    let mut body = ir0.tree.body.clone();
-    // The walk visits every statement kind and never fails.
-    let _ = with_statement::Walk::statements(&mut calls, &mut body);
-    calls.0
+    const IMPORT_CALL: with_statement::Search = with_statement::Search {
+        statement: |_| false,
+        expression: |expression| {
+            matches!(
+                expression,
+                Expression::Call { callee, .. }
+                    if matches!(callee.as_ref(), Expression::Identifier(name) if name == "import")
+            )
+        },
+    };
+    ir0.tree
+        .body
+        .iter()
+        .any(|statement| IMPORT_CALL.in_statement(statement))
 }
 
 /// Whether the unit statically imports or re-exports a module the bounded
@@ -4298,26 +4318,47 @@ impl<'a> MentionedNames<'a> {
                 self.expression(consequent);
                 self.expression(alternate);
             }
-            Expression::Call {
-                callee, arguments, ..
-            }
-            | Expression::OptionalCall {
-                callee, arguments, ..
-            }
-            | Expression::New { callee, arguments } => {
+            Expression::New { callee, arguments } => {
                 self.expression(callee);
                 for argument in arguments {
                     self.expression(argument);
                 }
             }
-            Expression::Member {
-                object, property, ..
-            }
-            | Expression::OptionalMember {
-                object, property, ..
-            } => {
-                self.expression(object);
-                self.expression(property);
+            Expression::Call { .. }
+            | Expression::OptionalCall { .. }
+            | Expression::Member { .. }
+            | Expression::OptionalMember { .. } => {
+                let mut side_nodes: Vec<&Expression> = Vec::new();
+                let mut current = expression;
+                loop {
+                    match current {
+                        Expression::Call {
+                            callee, arguments, ..
+                        }
+                        | Expression::OptionalCall {
+                            callee, arguments, ..
+                        } => {
+                            for argument in arguments.iter().rev() {
+                                side_nodes.push(argument);
+                            }
+                            current = callee.as_ref();
+                        }
+                        Expression::Member {
+                            object, property, ..
+                        }
+                        | Expression::OptionalMember {
+                            object, property, ..
+                        } => {
+                            side_nodes.push(property.as_ref());
+                            current = object.as_ref();
+                        }
+                        _ => break,
+                    }
+                }
+                self.expression(current);
+                for node in side_nodes.into_iter().rev() {
+                    self.expression(node);
+                }
             }
             Expression::ArrayLiteral(elements) => {
                 for element in elements.iter().flatten() {
@@ -16796,35 +16837,40 @@ fn static_member_property_name(property: &Expression, computed: bool) -> Option<
 }
 
 fn expr_is_global_object_ref(
-    expr: &Expression,
+    mut expr: &Expression,
     binding_lookup: &BTreeMap<String, BindingId>,
 ) -> bool {
-    match expr {
-        Expression::Identifier(name) => {
-            if matches!(name.as_str(), "globalThis" | "global")
-                && !has_source_lexical_binding(binding_lookup, name)
-            {
-                return true;
+    loop {
+        match expr {
+            Expression::Identifier(name) => {
+                if matches!(name.as_str(), "globalThis" | "global")
+                    && !has_source_lexical_binding(binding_lookup, name)
+                {
+                    return true;
+                }
+                return binding_lookup.contains_key(&global_object_alias_sentinel(name));
             }
-            binding_lookup.contains_key(&global_object_alias_sentinel(name))
-        }
-        Expression::Member {
-            object,
-            property,
-            computed,
-            ..
-        }
-        | Expression::OptionalMember {
-            object,
-            property,
-            computed,
-            ..
-        } => {
-            expr_is_global_object_ref(object, binding_lookup)
-                && static_member_property_name(property, *computed)
+            Expression::Member {
+                object,
+                property,
+                computed,
+                ..
+            }
+            | Expression::OptionalMember {
+                object,
+                property,
+                computed,
+                ..
+            } => {
+                if !static_member_property_name(property, *computed)
                     .is_some_and(|prop| matches!(prop.as_str(), "globalThis" | "global"))
+                {
+                    return false;
+                }
+                expr = object.as_ref();
+            }
+            _ => return false,
         }
-        _ => false,
     }
 }
 
@@ -17525,18 +17571,27 @@ fn try_lower_optional_chain_to_ir1(
     )?;
     let skip_label = alloc_label(label_counter);
     let end_label = alloc_label(label_counter);
+    let mut opt_value_binding: Option<BindingId> = None;
+    let mut opt_receiver_binding: Option<BindingId> = None;
     let mut receiver = None;
     for (index, link) in chain.iter().copied().enumerate() {
         if link.optional() {
-            let value = alloc_internal_binding(
-                bindings,
-                binding_lookup,
-                binding_index,
-                root_scope_id,
-                "opt_chain_value",
-            )?;
+            let value = match opt_value_binding {
+                Some(id) => id,
+                None => {
+                    let id = alloc_internal_binding(
+                        bindings,
+                        binding_lookup,
+                        binding_index,
+                        root_scope_id,
+                        "opt_chain_value",
+                    )?;
+                    opt_value_binding = Some(id);
+                    id
+                }
+            };
             ops.push(Ir1Op::StoreBinding { binding_id: value });
-            ops.push(Ir1Op::Pop);
+            ops.push(Ir1Op::Discard);
             ops.push(Ir1Op::LoadBinding { binding_id: value });
             ops.push(Ir1Op::JumpIfNullish {
                 label_id: skip_label,
@@ -17562,13 +17617,20 @@ fn try_lower_optional_chain_to_ir1(
                     binding_lookup,
                 )?;
                 if matches!(chain.get(index + 1), Some(OptionalChainLink::Call { .. })) {
-                    let receiver_binding = alloc_internal_binding(
-                        bindings,
-                        binding_lookup,
-                        binding_index,
-                        root_scope_id,
-                        "opt_chain_receiver",
-                    )?;
+                    let receiver_binding = match opt_receiver_binding {
+                        Some(id) => id,
+                        None => {
+                            let id = alloc_internal_binding(
+                                bindings,
+                                binding_lookup,
+                                binding_index,
+                                root_scope_id,
+                                "opt_chain_receiver",
+                            )?;
+                            opt_receiver_binding = Some(id);
+                            id
+                        }
+                    };
                     ops.push(Ir1Op::StoreBinding {
                         binding_id: receiver_binding,
                     });
@@ -17677,6 +17739,444 @@ fn try_lower_optional_chain_to_ir1(
     Ok(true)
 }
 
+struct PostfixChainLowerCtx<'a> {
+    ops: &'a mut Vec<Ir1Op>,
+    bindings: &'a mut Vec<ResolvedBinding>,
+    binding_lookup: &'a mut BTreeMap<String, BindingId>,
+    binding_index: &'a mut BindingId,
+    root_scope_id: ScopeId,
+    label_counter: &'a mut u32,
+    span_table: &'a mut Vec<Ir1OpSpanEntry>,
+}
+
+/// Iteratively lower long plain member/call chains (`o.add(0,0).add(1,1)...`,
+/// `o.a.b.c...`, `f()()()...`) in O(1) Rust stack depth and O(1) receiver
+/// binding width (bd-9vouw.261). Short chains (<= 4 links) and the innermost
+/// prefix (<= 3 links, never splitting a `Member` from its immediately
+/// following `Call`) delegate to `lower_expression_to_ir1` so every root
+/// builtin/facade/super/require/import special case runs unchanged.
+#[inline(never)]
+fn try_lower_postfix_chain_to_ir1(
+    expression: &Expression,
+    ctx: &mut PostfixChainLowerCtx<'_>,
+) -> Result<bool, LoweringPipelineError> {
+    let PostfixChainLowerCtx {
+        ops,
+        bindings,
+        binding_lookup,
+        binding_index,
+        root_scope_id,
+        label_counter,
+        span_table,
+    } = ctx;
+    let root_scope_id = *root_scope_id;
+    enum PlainPostfixLink<'a> {
+        Member {
+            expr: &'a Expression,
+            object: &'a Expression,
+            property: &'a Expression,
+            computed: bool,
+            span: Option<crate::ast::SourceSpan>,
+        },
+        Call {
+            expr: &'a Expression,
+            arguments: &'a [Expression],
+            span: Option<crate::ast::SourceSpan>,
+        },
+    }
+
+    impl<'a> PlainPostfixLink<'a> {
+        fn expr(&self) -> &'a Expression {
+            match self {
+                Self::Member { expr, .. } | Self::Call { expr, .. } => expr,
+            }
+        }
+    }
+
+    let mut links = Vec::new();
+    let mut node = expression;
+    loop {
+        match node {
+            Expression::Member {
+                object,
+                property,
+                computed,
+                span,
+            } => {
+                links.push(PlainPostfixLink::Member {
+                    expr: node,
+                    object,
+                    property,
+                    computed: *computed,
+                    span: *span,
+                });
+                node = object.as_ref();
+            }
+            Expression::Call {
+                callee,
+                arguments,
+                span,
+            } => {
+                if sequence_iife_operands(node).is_some() {
+                    break;
+                }
+                links.push(PlainPostfixLink::Call {
+                    expr: node,
+                    arguments: arguments.as_slice(),
+                    span: *span,
+                });
+                node = callee.as_ref();
+            }
+            _ => break,
+        }
+    }
+    if links.len() <= 4 {
+        return Ok(false);
+    }
+    links.reverse();
+
+    let mut split = 3usize;
+    if matches!(links[split], PlainPostfixLink::Call { .. })
+        && matches!(links[split - 1], PlainPostfixLink::Member { .. })
+    {
+        split -= 1;
+    }
+
+    let prefix_expr = links[split - 1].expr();
+    lower_expression_to_ir1(
+        prefix_expr,
+        ops,
+        bindings,
+        binding_lookup,
+        binding_index,
+        root_scope_id,
+        label_counter,
+        span_table,
+    )?;
+
+    let mut crypto_surface = crypto_object_expression_surface(prefix_expr, binding_lookup);
+    let mut is_prefix_buffer_object =
+        buffer_object_expression_is_authenticated(prefix_expr, binding_lookup);
+    let mut chain_receiver: Option<BindingId> = None;
+    let mut i = split;
+    while i < links.len() {
+        match (&links[i], links.get(i + 1)) {
+            (
+                PlainPostfixLink::Member {
+                    expr: callee_expr,
+                    object,
+                    property,
+                    computed,
+                    span: member_span,
+                },
+                Some(PlainPostfixLink::Call {
+                    arguments,
+                    span: call_span,
+                    ..
+                }),
+            ) => {
+                let call_op_start = ops.len();
+                let auth_hostcall = if is_prefix_buffer_object {
+                    is_prefix_buffer_object = false;
+                    crypto_surface = None;
+                    (!stages_argument_array(arguments))
+                        .then(|| {
+                            buffer_object_builtin_call_capability(
+                                callee_expr,
+                                arguments,
+                                binding_lookup,
+                            )
+                        })
+                        .flatten()
+                } else if let Some(surface) = crypto_surface
+                    && !*computed
+                    && !stages_argument_array(arguments)
+                    && let Some(method) = well_formed_static_name(property)
+                    && let Some(capability) = crypto_object_method_capability(method)
+                    && match surface {
+                        LoweringOnlyModuleAliasSurface::CryptoHashObject => {
+                            matches!(method, "update" | "digest" | "copy")
+                        }
+                        LoweringOnlyModuleAliasSurface::CryptoHmacObject => {
+                            matches!(method, "update" | "digest")
+                        }
+                        LoweringOnlyModuleAliasSurface::CryptoCipherObject => {
+                            matches!(method, "update" | "final" | "getAuthTag" | "setAuthTag")
+                        }
+                        _ => false,
+                    }
+                {
+                    crypto_surface = match (surface, method) {
+                        (LoweringOnlyModuleAliasSurface::CryptoHashObject, "update" | "copy") => {
+                            Some(surface)
+                        }
+                        (LoweringOnlyModuleAliasSurface::CryptoHmacObject, "update") => {
+                            Some(surface)
+                        }
+                        _ => None,
+                    };
+                    Some(capability)
+                } else {
+                    crypto_surface = None;
+                    None
+                };
+                if let Some(capability) = auth_hostcall {
+                    let arg_count = arguments.len().checked_add(1).ok_or(
+                        LoweringPipelineError::TooManyArguments {
+                            count: arguments.len(),
+                            max: (u32::MAX as usize).saturating_sub(1),
+                        },
+                    )?;
+                    if arg_count > u32::MAX as usize {
+                        return Err(LoweringPipelineError::TooManyArguments {
+                            count: arg_count,
+                            max: u32::MAX as usize,
+                        });
+                    }
+                    for argument in *arguments {
+                        lower_expression_to_ir1(
+                            argument,
+                            ops,
+                            bindings,
+                            binding_lookup,
+                            binding_index,
+                            root_scope_id,
+                            label_counter,
+                            span_table,
+                        )?;
+                    }
+                    ops.push(Ir1Op::HostCall {
+                        capability: capability.to_string(),
+                        arg_count: arg_count as u32,
+                    });
+                } else {
+                    check_member_ambient_authority_violation(
+                        object,
+                        property,
+                        *computed,
+                        true,
+                        *member_span,
+                        root_scope_id,
+                        binding_lookup,
+                    )?;
+                    let receiver_binding = match chain_receiver {
+                        Some(id) => id,
+                        None => {
+                            let id = alloc_internal_binding(
+                                bindings,
+                                binding_lookup,
+                                binding_index,
+                                root_scope_id,
+                                "method_receiver",
+                            )?;
+                            chain_receiver = Some(id);
+                            id
+                        }
+                    };
+                    if stages_argument_array(arguments) {
+                        ops.push(Ir1Op::StoreBinding {
+                            binding_id: receiver_binding,
+                        });
+                        ops.push(Ir1Op::Discard);
+                        ops.push(Ir1Op::LoadBinding {
+                            binding_id: receiver_binding,
+                        });
+                        let key = lower_member_property_key_to_ir1(
+                            property,
+                            *computed,
+                            ops,
+                            bindings,
+                            binding_lookup,
+                            binding_index,
+                            root_scope_id,
+                            label_counter,
+                            span_table,
+                        )?;
+                        ops.push(Ir1Op::GetProperty { key });
+                        ops.push(Ir1Op::LoadBinding {
+                            binding_id: receiver_binding,
+                        });
+                        let args_array =
+                            Expression::ArrayLiteral(arguments.iter().cloned().map(Some).collect());
+                        lower_expression_to_ir1(
+                            &args_array,
+                            ops,
+                            bindings,
+                            binding_lookup,
+                            binding_index,
+                            root_scope_id,
+                            label_counter,
+                            span_table,
+                        )?;
+                        ops.push(Ir1Op::HostCall {
+                            capability: "builtin:ReflectApply".to_string(),
+                            arg_count: 3,
+                        });
+                    } else {
+                        let arg_count = u32::try_from(arguments.len()).map_err(|_| {
+                            LoweringPipelineError::TooManyArguments {
+                                count: arguments.len(),
+                                max: u32::MAX as usize,
+                            }
+                        })?;
+                        ops.push(Ir1Op::StoreBinding {
+                            binding_id: receiver_binding,
+                        });
+                        let key = lower_member_property_key_to_ir1(
+                            property,
+                            *computed,
+                            ops,
+                            bindings,
+                            binding_lookup,
+                            binding_index,
+                            root_scope_id,
+                            label_counter,
+                            span_table,
+                        )?;
+                        ops.push(Ir1Op::GetProperty { key });
+                        ops.push(Ir1Op::LoadBinding {
+                            binding_id: receiver_binding,
+                        });
+                        for argument in *arguments {
+                            lower_expression_to_ir1(
+                                argument,
+                                ops,
+                                bindings,
+                                binding_lookup,
+                                binding_index,
+                                root_scope_id,
+                                label_counter,
+                                span_table,
+                            )?;
+                        }
+                        ops.push(Ir1Op::CallMethod { arg_count });
+                    }
+                }
+                if let Some(span) = *call_span
+                    && ops.len() > call_op_start
+                {
+                    span_table.push(Ir1OpSpanEntry {
+                        op_start: call_op_start,
+                        op_end: ops.len(),
+                        span,
+                    });
+                }
+                i += 2;
+            }
+            (
+                PlainPostfixLink::Member {
+                    object,
+                    property,
+                    computed,
+                    span: member_span,
+                    ..
+                },
+                _,
+            ) => {
+                is_prefix_buffer_object = false;
+                crypto_surface = None;
+                let member_op_start = ops.len();
+                check_member_ambient_authority_violation(
+                    object,
+                    property,
+                    *computed,
+                    false,
+                    *member_span,
+                    root_scope_id,
+                    binding_lookup,
+                )?;
+                let key = lower_member_property_key_to_ir1(
+                    property,
+                    *computed,
+                    ops,
+                    bindings,
+                    binding_lookup,
+                    binding_index,
+                    root_scope_id,
+                    label_counter,
+                    span_table,
+                )?;
+                ops.push(Ir1Op::GetProperty { key });
+                if let Some(span) = *member_span
+                    && ops.len() > member_op_start
+                {
+                    span_table.push(Ir1OpSpanEntry {
+                        op_start: member_op_start,
+                        op_end: ops.len(),
+                        span,
+                    });
+                }
+                i += 1;
+            }
+            (
+                PlainPostfixLink::Call {
+                    arguments,
+                    span: call_span,
+                    ..
+                },
+                _,
+            ) => {
+                is_prefix_buffer_object = false;
+                crypto_surface = None;
+                let call_op_start = ops.len();
+                if stages_argument_array(arguments) {
+                    ops.push(Ir1Op::LoadLiteral {
+                        value: Ir1Literal::Undefined,
+                    });
+                    let args_array =
+                        Expression::ArrayLiteral(arguments.iter().cloned().map(Some).collect());
+                    lower_expression_to_ir1(
+                        &args_array,
+                        ops,
+                        bindings,
+                        binding_lookup,
+                        binding_index,
+                        root_scope_id,
+                        label_counter,
+                        span_table,
+                    )?;
+                    ops.push(Ir1Op::HostCall {
+                        capability: "builtin:ReflectApply".to_string(),
+                        arg_count: 3,
+                    });
+                } else {
+                    let arg_count = u32::try_from(arguments.len()).map_err(|_| {
+                        LoweringPipelineError::TooManyArguments {
+                            count: arguments.len(),
+                            max: u32::MAX as usize,
+                        }
+                    })?;
+                    for argument in *arguments {
+                        lower_expression_to_ir1(
+                            argument,
+                            ops,
+                            bindings,
+                            binding_lookup,
+                            binding_index,
+                            root_scope_id,
+                            label_counter,
+                            span_table,
+                        )?;
+                    }
+                    ops.push(Ir1Op::Call { arg_count });
+                }
+                if let Some(span) = *call_span
+                    && ops.len() > call_op_start
+                {
+                    span_table.push(Ir1OpSpanEntry {
+                        op_start: call_op_start,
+                        op_end: ops.len(),
+                        span,
+                    });
+                }
+                i += 1;
+            }
+        }
+    }
+
+    Ok(true)
+}
+
 /// Span-recording wrapper around [`lower_expression_to_ir1_inner`]
 /// (bd-fqlfw.1.5).
 ///
@@ -17768,6 +18268,18 @@ fn lower_expression_to_ir1(
                 root_scope_id,
                 label_counter,
                 span_table,
+            )?
+            || try_lower_postfix_chain_to_ir1(
+                expression,
+                &mut PostfixChainLowerCtx {
+                    ops,
+                    bindings,
+                    binding_lookup,
+                    binding_index,
+                    root_scope_id,
+                    label_counter,
+                    span_table,
+                },
             )?;
     if !lowered_by_stack_bounded_helper {
         lower_expression_to_ir1_inner(
@@ -24838,32 +25350,51 @@ fn expr_contains_matching_call<F: Fn(&Expression) -> bool>(
     is_target: &F,
 ) -> bool {
     match expr {
-        Expression::Call {
-            callee, arguments, ..
-        }
-        | Expression::OptionalCall {
-            callee, arguments, ..
-        } => {
-            is_target(callee)
-                || expr_contains_matching_call(callee, is_target)
-                || arguments
-                    .iter()
-                    .any(|a| expr_contains_matching_call(a, is_target))
-        }
         Expression::New { callee, arguments } => {
             expr_contains_matching_call(callee, is_target)
                 || arguments
                     .iter()
                     .any(|a| expr_contains_matching_call(a, is_target))
         }
-        Expression::Member {
-            object, property, ..
-        }
-        | Expression::OptionalMember {
-            object, property, ..
-        } => {
-            expr_contains_matching_call(object, is_target)
-                || expr_contains_matching_call(property, is_target)
+        Expression::Call { .. }
+        | Expression::OptionalCall { .. }
+        | Expression::Member { .. }
+        | Expression::OptionalMember { .. } => {
+            let mut side_nodes: Vec<&Expression> = Vec::new();
+            let mut current = expr;
+            loop {
+                match current {
+                    Expression::Call {
+                        callee, arguments, ..
+                    }
+                    | Expression::OptionalCall {
+                        callee, arguments, ..
+                    } => {
+                        if is_target(callee) {
+                            return true;
+                        }
+                        for arg in arguments.iter().rev() {
+                            side_nodes.push(arg);
+                        }
+                        current = callee.as_ref();
+                    }
+                    Expression::Member {
+                        object, property, ..
+                    }
+                    | Expression::OptionalMember {
+                        object, property, ..
+                    } => {
+                        side_nodes.push(property.as_ref());
+                        current = object.as_ref();
+                    }
+                    _ => break,
+                }
+            }
+            expr_contains_matching_call(current, is_target)
+                || side_nodes
+                    .into_iter()
+                    .rev()
+                    .any(|node| expr_contains_matching_call(node, is_target))
         }
         Expression::Binary { left, right, .. } => {
             let mut right_nodes: Vec<&Expression> = vec![right.as_ref()];

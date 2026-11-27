@@ -20,22 +20,44 @@
 
 set -euo pipefail
 
-# Logging discipline per bd-cixqu.45
+# Logging discipline per bd-cixqu.45 (portable fallback when moreutils `ts` is absent)
 if ! command -v ts >/dev/null 2>&1; then
-    echo "ERROR: ts command required for timestamp logging (apt-get install moreutils)" >&2
-    exit 1
+    ts() {
+        local fmt="${1:-%Y-%m-%dT%H:%M:%S+0000 }"
+        local line stamp
+        while IFS= read -r line; do
+            stamp="$(date -u "+${fmt}" 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)"
+            printf '%s%s\n' "${stamp}" "${line}"
+        done
+    }
 fi
 
+sha256_file() {
+    local target="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "${target}" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "${target}" | awk '{print $1}'
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 "${target}" | awk '{print $NF}'
+    else
+        python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "${target}"
+    fi
+}
+
 # Configuration
-readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly PROJECT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly SCRIPT_DIR
+PROJECT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+readonly PROJECT_DIR
 readonly GATE_SCRIPT="${PROJECT_DIR}/scripts/run_rgc_lockstep_oracle_pipeline.sh"
 readonly ARTIFACTS_BASE="${RGC_LOCKSTEP_ORACLE_ARTIFACTS_DIR:-${PROJECT_DIR}/artifacts}"
 readonly LOCKSTEP_ORACLE_ARTIFACTS_DIR="${ARTIFACTS_BASE}/lockstep_oracle"
 
 # Replay configuration
 readonly REPLAY_RUN_DIR="${RGC_LOCKSTEP_ORACLE_PIPELINE_REPLAY_RUN_DIR:-}"
-readonly TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+readonly TIMESTAMP
 readonly REPLAY_ARTIFACTS_DIR="${ARTIFACTS_BASE}/lockstep_oracle_replay/${TIMESTAMP}"
 
 find_latest_complete_bundle() {
@@ -55,7 +77,8 @@ find_latest_complete_bundle() {
             continue
         fi
 
-        local run_timestamp=$(basename "${run_dir}")
+        local run_timestamp
+        run_timestamp="$(basename "${run_dir}")"
 
         # Validate bundle completeness
         if validate_bundle_completeness "${run_dir}"; then
@@ -138,11 +161,15 @@ verify_bundle_integrity() {
 
     echo "Verifying bundle integrity using manifest..." | ts '%Y-%m-%dT%H:%M:%S%z '
 
-    # Verify all files listed in manifest exist and have correct hashes
+    # Verify all files listed in manifest exist and have correct hashes.
+    # Use process substitution instead of a pipeline so verification_failed
+    # mutates the parent shell rather than a discarded subshell.
     local verification_failed=false
+    local file_path expected_hash full_path actual_hash
 
-    jq -r '.file_manifest | to_entries[] | "\(.key) \(.value)"' "${manifest_file}" | while read -r file_path expected_hash; do
-        local full_path="${bundle_dir}/${file_path}"
+    while read -r file_path expected_hash; do
+        [[ -z "${file_path}" ]] && continue
+        full_path="${bundle_dir}/${file_path}"
 
         if [[ ! -f "${full_path}" ]]; then
             echo "ERROR: Manifest file missing: ${full_path}" | ts '%Y-%m-%dT%H:%M:%S%z '
@@ -150,12 +177,12 @@ verify_bundle_integrity() {
             continue
         fi
 
-        local actual_hash="sha256:$(sha256sum "${full_path}" | cut -d' ' -f1)"
+        actual_hash="sha256:$(sha256_file "${full_path}")"
         if [[ "${actual_hash}" != "${expected_hash}" ]]; then
             echo "ERROR: Hash mismatch for ${file_path}: expected ${expected_hash}, got ${actual_hash}" | ts '%Y-%m-%dT%H:%M:%S%z '
             verification_failed=true
         fi
-    done
+    done < <(jq -r '.file_manifest | to_entries[] | "\(.key) \(.value)"' "${manifest_file}")
 
     if [[ "${verification_failed}" == "true" ]]; then
         echo "ERROR: Bundle integrity verification failed" | ts '%Y-%m-%dT%H:%M:%S%z '
@@ -185,13 +212,13 @@ setup_replay_environment() {
 
 run_replay() {
     local original_bundle="$1"
-    local replay_run_dir="${REPLAY_ARTIFACTS_DIR}/replay_run"
 
     echo "Executing lockstep oracle pipeline replay..." | ts '%Y-%m-%dT%H:%M:%S%z '
 
     # Extract workload configuration from original run
     local original_manifest="${original_bundle}/run_manifest.json"
-    local original_workloads_count=$(jq -r '.summary.total_workloads' "${original_manifest}")
+    local original_workloads_count
+    original_workloads_count="$(jq -r '.summary.total_workloads' "${original_manifest}")"
 
     echo "Original run had ${original_workloads_count} workloads" | ts '%Y-%m-%dT%H:%M:%S%z '
 
@@ -228,12 +255,13 @@ compare_runs() {
     local original_manifest="${original_bundle}/run_manifest.json"
     local replay_manifest="${replay_bundle}/run_manifest.json"
 
-    local original_summary=$(jq '.summary' "${original_manifest}")
-    local replay_summary=$(jq '.summary' "${replay_manifest}")
+    local original_summary replay_summary
+    original_summary="$(jq '.summary' "${original_manifest}")"
+    replay_summary="$(jq '.summary' "${replay_manifest}")"
 
     cat > "${comparison_report}" <<EOF
 {
-  "comparison_timestamp": "$(date -u --iso-8601=seconds)",
+  "comparison_timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "original_bundle": "${original_bundle}",
   "replay_bundle": "${replay_bundle}",
   "summary_comparison": {
@@ -247,16 +275,18 @@ EOF
     # Compare key metrics
     local differences=false
 
-    local orig_workloads=$(jq -r '.summary.total_workloads' "${original_manifest}")
-    local replay_workloads=$(jq -r '.summary.total_workloads' "${replay_manifest}")
+    local orig_workloads replay_workloads
+    orig_workloads="$(jq -r '.summary.total_workloads' "${original_manifest}")"
+    replay_workloads="$(jq -r '.summary.total_workloads' "${replay_manifest}")"
 
     if [[ "${orig_workloads}" != "${replay_workloads}" ]]; then
         echo "DIFFERENCE: Workload count mismatch - original: ${orig_workloads}, replay: ${replay_workloads}" | ts '%Y-%m-%dT%H:%M:%S%z '
         differences=true
     fi
 
-    local orig_comparisons=$(jq -r '.summary.total_comparisons' "${original_manifest}")
-    local replay_comparisons=$(jq -r '.summary.total_comparisons' "${replay_manifest}")
+    local orig_comparisons replay_comparisons
+    orig_comparisons="$(jq -r '.summary.total_comparisons' "${original_manifest}")"
+    replay_comparisons="$(jq -r '.summary.total_comparisons' "${replay_manifest}")"
 
     if [[ "${orig_comparisons}" != "${replay_comparisons}" ]]; then
         echo "DIFFERENCE: Comparison count mismatch - original: ${orig_comparisons}, replay: ${replay_comparisons}" | ts '%Y-%m-%dT%H:%M:%S%z '
@@ -285,7 +315,8 @@ generate_replay_summary() {
     local comparison_result="$3"
     local summary_file="${REPLAY_ARTIFACTS_DIR}/replay_summary.txt"
 
-    local end_time=$(date -u --iso-8601=seconds)
+    local end_time
+    end_time="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
     cat > "${summary_file}" <<EOF
 RGC Lockstep Oracle Pipeline Replay Summary

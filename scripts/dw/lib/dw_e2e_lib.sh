@@ -43,7 +43,19 @@ DW_START_NS=0
 DW_LINKER_POLICY_RUSTFLAG="-Clinker-features=-lld"
 
 # ---- helpers ----------------------------------------------------------------
-dw__now_ns()  { date -u +%s%N; }
+dw__now_ns() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import time; print(time.time_ns())'
+    return
+  fi
+  local raw
+  raw="$(date -u +%s%N 2>/dev/null || true)"
+  if [[ "$raw" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$raw"
+  else
+    printf '%s000000000\n' "$(date -u +%s)"
+  fi
+}
 dw__now_iso() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
 # Match only rustc's actual linker-policy flag forms. Substring matching is
@@ -89,7 +101,19 @@ dw_compose_linker_policy_rustflags() {
 
 # sha256 of a file (empty string yields the well-known empty-input digest)
 dw_sha256() {
-  if [[ -f "$1" ]]; then sha256sum "$1" | awk '{print $1}'; else printf '%s' "" | sha256sum | awk '{print $1}'; fi
+  if [[ ! -f "$1" ]]; then
+    printf 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n'
+    return
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$1" | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+  fi
 }
 
 # JSON-escape a string (handles backslash, quote, newline, tab, CR)
@@ -200,7 +224,7 @@ dw__worktree_dirty() {
 dw_write_manifest() {
   local exit_code="$1"
   local manifest="$DW_RUN_DIR/run_manifest.json"
-  local outcome cmds_hash events_hash idx comma
+  local outcome cmds_hash events_hash
   [[ "$exit_code" -eq 0 ]] && outcome="pass" || outcome="fail"
   [[ "$DW_DEGRADED" -eq 1 ]] && outcome="degraded"
   cmds_hash="$(dw_sha256 "$DW_COMMANDS")"

@@ -182,22 +182,22 @@ run_step() {
 run_mode() {
   case "$mode" in
     fmt)
-      run_step "fmt-check" cargo fmt --check
+      run_step "fmt-check" cargo fmt --check # rch-cargo-allow: executed via run_step (rch exec)
       ;;
     test)
-      run_step "focused-typed-tests" cargo test -p frankenengine-engine --lib typed_persistence_models -- --nocapture
+      run_step "focused-typed-tests" cargo test -p frankenengine-engine --lib typed_persistence_models -- --nocapture # rch-cargo-allow: executed via run_step (rch exec)
       ;;
     check)
-      run_step "engine-lib-check" cargo check -p frankenengine-engine --lib
+      run_step "engine-lib-check" cargo check -p frankenengine-engine --lib # rch-cargo-allow: executed via run_step (rch exec)
       ;;
     clippy)
-      run_step "engine-lib-clippy" cargo clippy -p frankenengine-engine --lib -- -D warnings
+      run_step "engine-lib-clippy" cargo clippy -p frankenengine-engine --lib -- -D warnings # rch-cargo-allow: executed via run_step (rch exec)
       ;;
     ci)
-      run_step "fmt-check" cargo fmt --check
-      run_step "focused-typed-tests" cargo test -p frankenengine-engine --lib typed_persistence_models -- --nocapture
-      run_step "engine-lib-check" cargo check -p frankenengine-engine --lib
-      run_step "engine-lib-clippy" cargo clippy -p frankenengine-engine --lib -- -D warnings
+      run_step "fmt-check" cargo fmt --check # rch-cargo-allow: executed via run_step (rch exec)
+      run_step "focused-typed-tests" cargo test -p frankenengine-engine --lib typed_persistence_models -- --nocapture # rch-cargo-allow: executed via run_step (rch exec)
+      run_step "engine-lib-check" cargo check -p frankenengine-engine --lib # rch-cargo-allow: executed via run_step (rch exec)
+      run_step "engine-lib-clippy" cargo clippy -p frankenengine-engine --lib -- -D warnings # rch-cargo-allow: executed via run_step (rch exec)
       ;;
     *)
       echo "usage: $0 [fmt|test|check|clippy|ci]" >&2

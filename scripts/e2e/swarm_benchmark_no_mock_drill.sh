@@ -48,11 +48,19 @@ Exit codes:
 EOF
 }
 
+iso_utc_ms() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'from datetime import datetime, timezone; print(datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z")'
+  else
+    date -u +%Y-%m-%dT%H:%M:%S.000Z
+  fi
+}
+
 log_event() {
   local event_type="$1"
   local message="$2"
   local timestamp
-  timestamp="$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"
+  timestamp="$(iso_utc_ms)"
   echo "{\"timestamp\":\"$timestamp\",\"event_type\":\"$event_type\",\"message\":\"$message\",\"bead_id\":\"$bead_id\"}" >> "$run_dir/events.jsonl"
 }
 
@@ -219,7 +227,7 @@ selftest_mode() {
   echo "Running swarm benchmark no-mock drill selftest..."
 
   mkdir -p "$run_dir"
-  echo "{\"command\":\"./scripts/e2e/swarm_benchmark_no_mock_drill.sh\",\"args\":[\"selftest\"],\"timestamp\":\"$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)\"}" > "$run_dir/commands.txt"
+  echo "{\"command\":\"./scripts/e2e/swarm_benchmark_no_mock_drill.sh\",\"args\":[\"selftest\"],\"timestamp\":\"$(iso_utc_ms)\"}" > "$run_dir/commands.txt"
 
   # Initialize events log
   echo > "$run_dir/events.jsonl"
@@ -231,7 +239,7 @@ selftest_mode() {
   run_case_blocked_frankenengine_measurement
 
   # Generate selftest report
-  echo "{\"drill_mode\":\"selftest\",\"cases_validated\":2,\"status\":\"pass\",\"bead_id\":\"$bead_id\",\"timestamp\":\"$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)\"}" > "$run_dir/swarm_benchmark_no_mock_drill_report.json"
+  echo "{\"drill_mode\":\"selftest\",\"cases_validated\":2,\"status\":\"pass\",\"bead_id\":\"$bead_id\",\"timestamp\":\"$(iso_utc_ms)\"}" > "$run_dir/swarm_benchmark_no_mock_drill_report.json"
 
   echo "Selftest passed: drill validation completed"
   exit 0
@@ -241,7 +249,7 @@ ci_mode() {
   echo "Running swarm benchmark no-mock drill (CI mode)..."
 
   mkdir -p "$run_dir"
-  echo "{\"command\":\"./scripts/e2e/swarm_benchmark_no_mock_drill.sh\",\"args\":[\"ci\"],\"timestamp\":\"$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)\"}" > "$run_dir/commands.txt"
+  echo "{\"command\":\"./scripts/e2e/swarm_benchmark_no_mock_drill.sh\",\"args\":[\"ci\"],\"timestamp\":\"$(iso_utc_ms)\"}" > "$run_dir/commands.txt"
 
   # Initialize events log
   echo > "$run_dir/events.jsonl"
@@ -258,7 +266,7 @@ ci_mode() {
   run_case_stale_baseline_evidence
 
   # Generate final report
-  echo "{\"drill_mode\":\"ci\",\"cases_completed\":5,\"status\":\"pass\",\"bead_id\":\"$bead_id\",\"source_revision\":\"$source_revision\",\"run_dir\":\"$run_dir\",\"timestamp\":\"$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)\"}" > "$run_dir/swarm_benchmark_no_mock_drill_report.json"
+  echo "{\"drill_mode\":\"ci\",\"cases_completed\":5,\"status\":\"pass\",\"bead_id\":\"$bead_id\",\"source_revision\":\"$source_revision\",\"run_dir\":\"$run_dir\",\"timestamp\":\"$(iso_utc_ms)\"}" > "$run_dir/swarm_benchmark_no_mock_drill_report.json"
 
   log_event "drill_complete" "All drill cases completed successfully"
 

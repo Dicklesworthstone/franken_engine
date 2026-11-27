@@ -148,7 +148,8 @@ tool_lock_source="tools/execution-truth-ledger/Cargo.lock"
 contract_source="docs/verification_coverage_contract_v1.json"
 markdown_source="docs/VERIFICATION_COVERAGE_CONTRACT_V1.md"
 root_lock_source="Cargo.lock"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${root_dir}/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
 rch_bin="${VERIFICATION_COVERAGE_CONTRACT_RCH_BIN:-rch}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-1800}"
 runtime_timeout_seconds="${VCC_RUNTIME_TIMEOUT_SECONDS:-300}"
@@ -181,7 +182,35 @@ declare -a recorded_commands=()
 admitted_worker=""
 
 sha256_file() {
-  sha256sum "$1" | awk '{print $1}'
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$1" | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+  fi
+}
+
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  fi
+}
+
+now_ns() {
+  python3 -c 'import time; print(time.time_ns())'
+}
+
+file_bytes() {
+  wc -c <"$1" | tr -d '[:space:]'
 }
 
 shell_join() {
@@ -198,8 +227,14 @@ record_command() {
 }
 
 redact_text() {
-  sed -E \
-    's/(authorization:|bearer[[:space:]]+|api_key=|apikey=|password=|secret=|token=|private_key=|--token[[:space:]]+|--password[[:space:]]+|--secret[[:space:]]+|--api-key[[:space:]]+)[^[:space:],;]+/\1<redacted>/Ig'
+  python3 -c '
+import re, sys
+pat = re.compile(
+    r"(authorization:|bearer[ \t]+|api_key=|apikey=|password=|secret=|token=|private_key=|--token[ \t]+|--password[ \t]+|--secret[ \t]+|--api-key[ \t]+)[^ \t\r\n,;]+",
+    re.IGNORECASE,
+)
+sys.stdout.write(pat.sub(r"\1<redacted>", sys.stdin.read()))
+'
 }
 
 append_phase() {
@@ -299,8 +334,8 @@ on_exit() {
 trap on_exit EXIT
 
 preflight_tools=(
-  awk cargo cmp cp date diff find git grep jq mkdir python3 rustc sed sha256sum
-  sort stat timeout uname
+  awk cargo cmp cp date diff find git grep jq mkdir python3 rustc sed
+  sort timeout uname wc
 )
 for required_tool in "${preflight_tools[@]}"; do
   command -v "$required_tool" >/dev/null 2>&1 || {
@@ -443,7 +478,7 @@ run_rch_admission_phase() {
   local selection_reason
   command_text="$(rch_diagnose_command_text "$cargo_target_dir" "$@")"
   record_command "$command_text"
-  started_ns="$(date +%s%N)"
+  started_ns="$(now_ns)"
   set +e
   env -u CARGO_ENCODED_RUSTFLAGS -u RCH_MOCK_SSH -u RCH_TEST_MODE \
     RCH_REQUIRE_REMOTE=1 \
@@ -457,7 +492,7 @@ run_rch_admission_phase() {
     >"${run_dir}/${report_name}" 2>"${run_dir}/${stderr_name}"
   status="$?"
   set -e
-  ended_ns="$(date +%s%N)"
+  ended_ns="$(now_ns)"
   duration_ms=$(((ended_ns - started_ns) / 1000000))
   if [[ "$status" -ne 0 ]]; then
     append_phase "$phase" "fail" "$status" "$duration_ms" \
@@ -501,13 +536,13 @@ run_rch_phase() {
   local status=0
   command_text="$(rch_command_text "$cargo_target_dir" "$@")"
   record_command "$command_text"
-  started_ns="$(date +%s%N)"
+  started_ns="$(now_ns)"
   set +e
   run_rch "$cargo_target_dir" "$@" \
     >"${run_dir}/${stdout_name}" 2>"${run_dir}/${stderr_name}"
   status="$?"
   set -e
-  ended_ns="$(date +%s%N)"
+  ended_ns="$(now_ns)"
   duration_ms=$(((ended_ns - started_ns) / 1000000))
   if ! reject_rch_fallback_log "${run_dir}/${stdout_name}" \
     || ! reject_rch_fallback_log "${run_dir}/${stderr_name}"; then
@@ -538,7 +573,7 @@ build_stderr="build.stderr.log"
 build_diagnose="build.rch_diagnose.json"
 build_diagnose_stderr="build.rch_diagnose.stderr.log"
 build_argv=(
-  cargo build --locked --release --manifest-path "$tool_manifest"
+  cargo build --locked --release --manifest-path "$tool_manifest" # rch-cargo-allow: executed via run_rch_phase (rch exec)
   --features tier-r-probe
   --bin franken_verification_coverage_contract
   --bin franken_provisional_tier_r_probe
@@ -554,7 +589,7 @@ else
     "$build_diagnose" "$build_diagnose_stderr"
 fi
 build_worker="$admitted_worker"
-build_worker_sha="$(printf '%s' "$build_worker" | sha256sum | awk '{print $1}')"
+build_worker_sha="$(printf '%s' "$build_worker" | sha256_stdin)"
 if run_rch_phase "tool.build" "$build_stdout" "$build_stderr" \
   "$build_target_dir" "${build_argv[@]}"; then
   :
@@ -575,8 +610,8 @@ built_validator_sha="$(sha256_file "$built_validator_bin")"
 built_probe_sha="$(sha256_file "$built_probe_bin")"
 validator_bin="${run_dir}/verification_coverage_contract_validator"
 probe_bin="${run_dir}/tier_r_probe_executable"
-cp --no-clobber "$built_validator_bin" "$validator_bin"
-cp --no-clobber "$built_probe_bin" "$probe_bin"
+cp -n "$built_validator_bin" "$validator_bin"
+cp -n "$built_probe_bin" "$probe_bin"
 [[ -f "$validator_bin" && -x "$validator_bin" && ! -L "$validator_bin" \
   && "$(sha256_file "$validator_bin")" == "$built_validator_sha" ]] \
   || fail_gate "tool.artifact_retrieval" 88 \
@@ -595,7 +630,7 @@ tests_stderr="tests.stderr.log"
 tests_diagnose="tests.rch_diagnose.json"
 tests_diagnose_stderr="tests.rch_diagnose.stderr.log"
 tests_argv=(
-  cargo test --locked --manifest-path "$tool_manifest"
+  cargo test --locked --manifest-path "$tool_manifest" # rch-cargo-allow: executed via run_rch_phase (rch exec)
   --features tier-r-probe
   --test verification_coverage_contract_integration
   --
@@ -642,9 +677,9 @@ created_at_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 canonical_contract_before="$(sha256_file "$contract_source")"
 canonical_markdown_before="$(sha256_file "$markdown_source")"
 
-cp --no-clobber "$contract_source" "${run_dir}/contract.json"
-cp --no-clobber "$root_lock_source" "${run_dir}/root.Cargo.lock"
-cp --no-clobber "$tool_lock_source" "${run_dir}/tool.Cargo.lock"
+cp -n "$contract_source" "${run_dir}/contract.json"
+cp -n "$root_lock_source" "${run_dir}/root.Cargo.lock"
+cp -n "$tool_lock_source" "${run_dir}/tool.Cargo.lock"
 : >"${run_dir}/guest.stdout.log"
 : >"${run_dir}/guest.stderr.log"
 
@@ -660,13 +695,13 @@ run_local_capture() {
   local status=0
   command_text="$(shell_join timeout "$runtime_timeout_seconds" "$@")"
   record_command "$command_text"
-  started_ns="$(date +%s%N)"
+  started_ns="$(now_ns)"
   set +e
   timeout "$runtime_timeout_seconds" "$@" \
     >"${run_dir}/${stdout_name}" 2>"${run_dir}/${stderr_name}"
   status="$?"
   set -e
-  ended_ns="$(date +%s%N)"
+  ended_ns="$(now_ns)"
   duration_ms=$(((ended_ns - started_ns) / 1000000))
   if [[ "$status" -ne 0 ]]; then
     append_phase "$phase" "fail" "$status" "$duration_ms" \
@@ -990,14 +1025,14 @@ while IFS= read -r -d '' source_path \
     || fail_gate "tier_r.source_copy" 97 \
       "refusing to replace retained Tier-R source: ${destination_relative}"
   mkdir -p "${destination_absolute%/*}"
-  if ! cp --no-clobber -- "$source_absolute" "$destination_absolute"; then
+  if ! cp -n -- "$source_absolute" "$destination_absolute"; then
     fail_gate "tier_r.source_copy" 97 \
       "could not retain manifested Tier-R source: ${source_path}"
   fi
   [[ -f "$destination_absolute" && ! -L "$destination_absolute" ]] \
     || fail_gate "tier_r.source_copy" 97 \
       "retained Tier-R source is not a regular non-symlink file: ${destination_relative}"
-  actual_bytes="$(stat -c %s "$destination_absolute")"
+  actual_bytes="$(file_bytes "$destination_absolute")"
   actual_sha="$(sha256_file "$destination_absolute")"
   if [[ "$actual_bytes" != "$expected_bytes" || "$actual_sha" != "$expected_sha" ]]; then
     fail_gate "tier_r.source_copy" 97 \
@@ -1433,7 +1468,7 @@ for artifact_path in "${actual_before_manifest[@]}"; do
   [[ -f "$absolute_artifact" && ! -L "$absolute_artifact" ]] \
     || fail_gate "publication.regular_files" 103 \
       "bundle member is not a regular non-symlink file: ${artifact_path}"
-  artifact_bytes="$(stat -c %s "$absolute_artifact")"
+  artifact_bytes="$(file_bytes "$absolute_artifact")"
   if (( artifact_bytes > 64 * 1024 * 1024 )); then
     fail_gate "publication.bounds" 104 \
       "bundle member exceeds 64 MiB: ${artifact_path}"

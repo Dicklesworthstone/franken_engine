@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,
@@ -43,11 +44,18 @@ fn historical_schema_v2_root_span(mut tree: SyntaxTree) -> SyntaxTree {
 #[test]
 fn parser_goal_and_statement_hierarchy_are_emitted_deterministically() {
     let parser = CanonicalEs2020Parser;
-    let tree = parser
+    // Top-level `await` is valid only in Module goal (ES2022); Script goal
+    // rejects it as an early AwaitOutsideAsync error.
+    let script_err = parser
         .parse("alpha;\n42;\n'hello';\nawait beta;\n", ParseGoal::Script)
-        .expect("script parse should succeed");
+        .expect_err("top-level await in script goal must fail with AwaitOutsideAsync");
+    assert_eq!(script_err.code, ParseErrorCode::AwaitOutsideAsync);
 
-    assert_eq!(tree.goal, ParseGoal::Script);
+    let tree = parser
+        .parse("alpha;\n42;\n'hello';\nawait beta;\n", ParseGoal::Module)
+        .expect("module parse should succeed");
+
+    assert_eq!(tree.goal, ParseGoal::Module);
     assert_eq!(tree.body.len(), 4);
     assert!(matches!(
         &tree.body[0],
@@ -446,10 +454,10 @@ fn canonical_parse_event_ir_provenance_ids_are_stable_for_identical_inputs() {
     let parser = CanonicalEs2020Parser;
     let source = "await work";
     let left_tree = parser
-        .parse(source, ParseGoal::Script)
+        .parse(source, ParseGoal::Module)
         .expect("left parse should succeed");
     let right_tree = parser
-        .parse(source, ParseGoal::Script)
+        .parse(source, ParseGoal::Module)
         .expect("right parse should succeed");
     let left_ir =
         ParseEventIr::from_syntax_tree(&left_tree, "<inline>", ParserMode::ScalarReference);
@@ -537,8 +545,8 @@ fn canonical_parse_event_to_ast_node_id_witnesses_are_stable() {
     let parser = CanonicalEs2020Parser;
     let source = "await work";
     let options = ParserOptions::default();
-    let (left_result, left_ir) = parser.parse_with_event_ir(source, ParseGoal::Script, &options);
-    let (right_result, right_ir) = parser.parse_with_event_ir(source, ParseGoal::Script, &options);
+    let (left_result, left_ir) = parser.parse_with_event_ir(source, ParseGoal::Module, &options);
+    let (right_result, right_ir) = parser.parse_with_event_ir(source, ParseGoal::Module, &options);
     assert!(left_result.is_ok());
     assert!(right_result.is_ok());
 
@@ -1302,7 +1310,8 @@ fn parser_rejects_optional_chain_assignment_target() {
         err.message,
         "optional chaining cannot be used as an assignment target"
     );
-    assert_eq!(err.span, Some(single_line_source_span(source)));
+    // Error span pinpoints the offending optional-chain LHS (`config?.theme`).
+    assert_eq!(err.span, Some(SourceSpan::new(0, 13, 1, 1, 1, 14)));
 }
 
 #[test]
@@ -1332,7 +1341,8 @@ fn parser_rejects_invalid_optional_chain_property_form() {
         err.message,
         "optional chaining property access requires an identifier after `?.`"
     );
-    assert_eq!(err.span, Some(single_line_source_span(source)));
+    // Error span pinpoints the offending optional-chain expression (`config?.123`).
+    assert_eq!(err.span, Some(SourceSpan::new(14, 25, 1, 15, 1, 26)));
 }
 
 // ---------------------------------------------------------------------------
@@ -1646,7 +1656,8 @@ fn parser_tagged_meta_frontier_rejects_bare_super_expression() {
         .expect_err("bare super expression should fail");
     assert_eq!(err.code, ParseErrorCode::InvalidSyntax);
     assert_eq!(err.message, "'super' keyword unexpected here");
-    assert_eq!(err.span, Some(single_line_source_span(source)));
+    // Error span pinpoints the offending `super` keyword (`13..18`).
+    assert_eq!(err.span, Some(SourceSpan::new(13, 18, 1, 14, 1, 19)));
 }
 
 #[test]

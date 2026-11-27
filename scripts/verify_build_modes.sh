@@ -38,7 +38,7 @@ test_result() {
 
     if [ "$exit_code" -eq 0 ]; then
         echo -e "${GREEN}✓${NC} $test_name"
-        ((success_count++))
+        success_count=$((success_count + 1))
     else
         echo -e "${RED}✗${NC} $test_name"
     fi

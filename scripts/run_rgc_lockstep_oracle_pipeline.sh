@@ -161,7 +161,7 @@ run_step() {
         exit ${exit_code}
     fi
 
-    ((STEP_COUNTER++))
+    STEP_COUNTER=$((STEP_COUNTER + 1))
 }
 
 setup_artifacts() {
@@ -186,7 +186,24 @@ setup_artifacts() {
 }
 
 build_lockstep_oracle() {
-    run_step "build" cargo build --package frankenengine-engine --bin runtime-lockstep-orchestrator --bin frankenctl --release
+    local default_toolchain rustup_toolchain rch_bin
+    default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${PROJECT_DIR}/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+    rustup_toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
+    rch_bin="${RCH_BIN:-rch}"
+    if command -v "${rch_bin}" >/dev/null 2>&1; then
+        run_step "build" "${rch_bin}" exec --require-remote -- env \
+            "RUSTUP_TOOLCHAIN=${rustup_toolchain}" \
+            "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
+            cargo build --package frankenengine-engine --bin runtime-lockstep-orchestrator --bin frankenctl --release # rch-cargo-allow: wrapped by "${rch_bin}" exec --require-remote above
+    elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+        run_step "build" env \
+            "RUSTUP_TOOLCHAIN=${rustup_toolchain}" \
+            "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
+            cargo build --package frankenengine-engine --bin runtime-lockstep-orchestrator --bin frankenctl --release # rch-cargo-allow: local CI / explicit opt-in fallback
+    else
+        echo "ERROR: rch is required for build_lockstep_oracle outside CI (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 or run under GITHUB_ACTIONS=true)" >&2
+        exit 2
+    fi
 }
 
 generate_workload_traces() {

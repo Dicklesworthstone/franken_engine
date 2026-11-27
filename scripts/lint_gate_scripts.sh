@@ -27,7 +27,10 @@ echo "Search directory: $SEARCH_DIR"
 echo
 
 # Find all gate scripts
-gate_scripts=($(find "$SEARCH_DIR" -name "run_*.sh" -type f 2>/dev/null || true))
+gate_scripts=()
+while IFS= read -r script; do
+    gate_scripts+=("$script")
+done < <(find "$SEARCH_DIR" -name "run_*.sh" -type f 2>/dev/null | sort || true)
 
 if [[ ${#gate_scripts[@]} -eq 0 ]]; then
     echo -e "${YELLOW}No gate scripts found in $SEARCH_DIR${NC}"
@@ -47,11 +50,11 @@ for script in "${gate_scripts[@]}"; do
     # Check if script has set -euo pipefail in first 10 lines
     if head -n 10 "$script" | grep -q "^set -euo pipefail" 2>/dev/null; then
         echo -e "${GREEN}✓${NC} $script_name"
-        ((passed++))
+        passed=$((passed + 1))
     else
         echo -e "${RED}✗${NC} $script_name (missing 'set -euo pipefail')"
         issues+=("$script_name: missing 'set -euo pipefail'")
-        ((failed++))
+        failed=$((failed + 1))
     fi
 done
 

@@ -126,41 +126,44 @@ audit_gate_run() {
     # A.1: step_logs directory exists
     if [[ -d "$run_dir/step_logs" ]]; then
         success "✓ step_logs directory present"
-        ((passed++))
+        passed=$((passed + 1))
     else
         warn "✗ step_logs directory missing"
         audit_results+=("MISSING: step_logs directory")
-        ((failed++))
+        failed=$((failed + 1))
     fi
 
     # A.2: commands.txt exists
     if [[ -f "$run_dir/commands.txt" ]]; then
         success "✓ commands.txt present"
-        ((passed++))
+        passed=$((passed + 1))
     else
         warn "✗ commands.txt missing"
         audit_results+=("MISSING: commands.txt")
-        ((failed++))
+        failed=$((failed + 1))
     fi
 
     # A.3: run_manifest.json exists
     if [[ -f "$run_dir/run_manifest.json" ]]; then
         success "✓ run_manifest.json present"
-        ((passed++))
+        passed=$((passed + 1))
     else
         warn "✗ run_manifest.json missing"
         audit_results+=("MISSING: run_manifest.json")
-        ((failed++))
+        failed=$((failed + 1))
     fi
 
     # Check B: Step logs discipline
     if [[ -d "$run_dir/step_logs" ]]; then
         info "Checking step logs discipline..."
 
-        local step_files=($(find "$run_dir/step_logs" -name "step_*.log" 2>/dev/null || true))
+        local step_files=()
+        while IFS= read -r step_file; do
+            step_files+=("$step_file")
+        done < <(find "$run_dir/step_logs" -name "step_*.log" 2>/dev/null | sort || true)
         if [[ ${#step_files[@]} -gt 0 ]]; then
             success "✓ Found ${#step_files[@]} step log files"
-            ((passed++))
+            passed=$((passed + 1))
 
             # Check timestamp format in step logs
             local has_timestamps=false
@@ -173,16 +176,16 @@ audit_gate_run() {
 
             if $has_timestamps; then
                 success "✓ ISO-8601 timestamps found in step logs"
-                ((passed++))
+                passed=$((passed + 1))
             else
                 warn "✗ ISO-8601 timestamps not found in step logs"
                 audit_results+=("MISSING: ISO-8601 timestamps in step logs")
-                ((failed++))
+                failed=$((failed + 1))
             fi
         else
             warn "✗ No step log files found"
             audit_results+=("MISSING: step log files")
-            ((failed++))
+            failed=$((failed + 1))
         fi
     fi
 
@@ -206,11 +209,11 @@ except Exception as e:
     sys.exit(1)
 " 2>/dev/null; then
             success "✓ Manifest JSON is valid"
-            ((passed++))
+            passed=$((passed + 1))
         else
             warn "✗ Manifest JSON is invalid or malformed"
             audit_results+=("INVALID: run_manifest.json structure")
-            ((failed++))
+            failed=$((failed + 1))
         fi
     fi
 
@@ -219,22 +222,23 @@ except Exception as e:
 
     if [[ -f "$run_dir/summary.txt" ]]; then
         success "✓ summary.txt present"
-        ((passed++))
+        passed=$((passed + 1))
 
         # Check summary content (should be 5-10 lines, plain English)
-        local line_count=$(wc -l < "$run_dir/summary.txt")
+        local line_count
+        line_count=$(wc -l < "$run_dir/summary.txt")
         if [[ $line_count -ge 5 && $line_count -le 15 ]]; then
             success "✓ summary.txt has appropriate length ($line_count lines)"
-            ((passed++))
+            passed=$((passed + 1))
         else
             warn "✗ summary.txt length unusual ($line_count lines, expected 5-15)"
             audit_results+=("WARNING: summary.txt length $line_count lines")
-            ((failed++))
+            failed=$((failed + 1))
         fi
     else
         warn "✗ summary.txt missing"
         audit_results+=("MISSING: summary.txt")
-        ((failed++))
+        failed=$((failed + 1))
     fi
 
     # Generate audit summary
@@ -246,7 +250,11 @@ except Exception as e:
 
     # Store results
     echo "$passed $failed $success_rate" > "$LOG_DIR/audit_results_$(basename "$run_dir").txt"
-    printf '%s\n' "${audit_results[@]}" > "$LOG_DIR/audit_issues_$(basename "$run_dir").txt"
+    if [[ ${#audit_results[@]} -gt 0 ]]; then
+        printf '%s\n' "${audit_results[@]}" > "$LOG_DIR/audit_issues_$(basename "$run_dir").txt"
+    else
+        : > "$LOG_DIR/audit_issues_$(basename "$run_dir").txt"
+    fi
 
     if [[ $failed -eq 0 ]]; then
         return 0

@@ -17,6 +17,8 @@
 //! also cover source-eval authority admission (bd-9vouw.166); they do not grant
 //! filesystem, network, environment, or process authority.
 
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::{
     HybridRouter, JsEngine, QuickJsInspiredNativeEngine, V8InspiredNativeEngine,
 };

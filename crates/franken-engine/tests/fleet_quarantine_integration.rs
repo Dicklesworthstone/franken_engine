@@ -5,6 +5,7 @@
 //!
 //! Bead: bd-6a61n.5.5
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

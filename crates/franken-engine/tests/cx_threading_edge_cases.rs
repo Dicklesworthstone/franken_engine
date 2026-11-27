@@ -5,6 +5,7 @@
 //! dispatch, budget accounting, event tracking, audit log), receipt types,
 //! run_full_lifecycle helper, and cross-cutting integration scenarios.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

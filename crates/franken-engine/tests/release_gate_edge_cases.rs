@@ -6,6 +6,7 @@
 //! validation, timeout handling, exception policy enforcement,
 //! failure_report behaviour, determinism, and content-addressable digests.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

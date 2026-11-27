@@ -5,6 +5,7 @@
 //! full gate runs, selective gates, determinism, idempotency, events,
 //! and structured report serde.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

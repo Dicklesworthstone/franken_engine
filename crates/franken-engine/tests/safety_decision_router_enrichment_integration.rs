@@ -7,6 +7,7 @@
 //! evidence accumulation, summary_by_action correctness, deterministic
 //! replay with observations, serde field stability, and error formatting.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

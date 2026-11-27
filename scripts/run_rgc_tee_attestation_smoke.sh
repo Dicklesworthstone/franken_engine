@@ -14,10 +14,14 @@ set -euo pipefail
 #   1: Test failed (hardware available but quote generation failed)
 #   2: Invalid usage or environment setup error
 
-readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-readonly SMOKE_TEST_TIMEOUT=30
-readonly TEE_TEST_OUTPUT_FILE="/tmp/rgc_tee_attestation_smoke_$$.json"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly SCRIPT_DIR
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+readonly PROJECT_ROOT
+TOOLCHAIN="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${PROJECT_ROOT}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${PROJECT_ROOT}/target_rch_rgc_tee_attestation_smoke}"
+SMOKE_TEST_TIMEOUT="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
+TEE_TEST_OUTPUT_FILE="/tmp/rgc_tee_attestation_smoke_$$.json"
 
 # Colors for output
 readonly RED='\033[0;31m'
@@ -124,16 +128,31 @@ detect_tee_capability() {
 
 run_tee_smoke_test() {
     local test_type="$1"
+    local use_rch=true
+    local -a test_cmd=(
+        cargo test -p frankenengine-engine --features governance-surfaces --test tee_attestation_integration -- --test-threads=1 # rch-cargo-allow: delegated to rch exec or CI/opt-in fallback below
+    )
+
+    if ! command -v rch >/dev/null 2>&1; then
+        if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+            use_rch=false
+        else
+            log_error "rch is required for TEE attestation smoke Cargo execution"
+            exit 2
+        fi
+    fi
 
     log_info "Running TEE attestation smoke test (mode: ${test_type})"
 
-    cd "${PROJECT_ROOT}/crates/franken-engine"
+    cd "${PROJECT_ROOT}"
 
     # Set environment for test type
+    local -a tee_env=()
     case "${test_type}" in
         "tee_available")
             export FRANKEN_TEE_ENABLED=true
             unset FRANKEN_TEE_ERROR FRANKEN_TEE_QUOTE_FAIL
+            tee_env=(FRANKEN_TEE_ENABLED=true)
             ;;
         "safe_mode")
             unset FRANKEN_TEE_ENABLED FRANKEN_TEE_ERROR
@@ -141,30 +160,55 @@ run_tee_smoke_test() {
         "tee_error")
             unset FRANKEN_TEE_ENABLED
             export FRANKEN_TEE_ERROR="Simulated hardware error for testing"
+            tee_env=("FRANKEN_TEE_ERROR=${FRANKEN_TEE_ERROR}")
             ;;
     esac
 
     # Run the smoke test with timeout
-    local test_cmd="cargo test --test tee_attestation_integration -- --test-threads=1"
+    local -a exec_cmd=()
+    if [[ "${use_rch}" == true ]]; then
+        exec_cmd=(
+            rch exec --require-remote -- env
+            "RUSTUP_TOOLCHAIN=${TOOLCHAIN}"
+            "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}"
+            "CARGO_INCREMENTAL=0"
+            "CARGO_PROFILE_DEV_DEBUG=0"
+            "CARGO_PROFILE_TEST_DEBUG=0"
+            "${tee_env[@]}"
+            "${test_cmd[@]}"
+        )
+    else
+        exec_cmd=(
+            env
+            "RUSTUP_TOOLCHAIN=${TOOLCHAIN}"
+            "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}"
+            "CARGO_INCREMENTAL=0"
+            "CARGO_PROFILE_DEV_DEBUG=0"
+            "CARGO_PROFILE_TEST_DEBUG=0"
+            "${tee_env[@]}"
+            "${test_cmd[@]}"
+        )
+    fi
 
-    if timeout "${SMOKE_TEST_TIMEOUT}" ${test_cmd} 2>&1 | tee "${TEE_TEST_OUTPUT_FILE}"; then
+    if timeout "${SMOKE_TEST_TIMEOUT}" "${exec_cmd[@]}" 2>&1 | tee "${TEE_TEST_OUTPUT_FILE}"; then
         log_success "TEE attestation smoke test completed successfully"
         return 0
     else
-        local exit_code=$?
+        local exit_code="${PIPESTATUS[0]}"
         if [[ $exit_code -eq 124 ]]; then
             log_error "TEE smoke test timed out after ${SMOKE_TEST_TIMEOUT} seconds"
         else
             log_error "TEE smoke test failed with exit code ${exit_code}"
         fi
-        return $exit_code
+        return "$exit_code"
     fi
 }
 
 generate_smoke_test_report() {
     local test_result="$1"
     local test_type="$2"
-    local timestamp="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+    local timestamp
+    timestamp="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 
     cat > "${TEE_TEST_OUTPUT_FILE}.report.json" << EOF
 {
@@ -189,9 +233,6 @@ EOF
 main() {
     local force_tee=false
     local force_safe_mode=false
-    local verbose=false
-    local timeout="${SMOKE_TEST_TIMEOUT}"
-    local output_file="${TEE_TEST_OUTPUT_FILE}"
 
     # Parse command line arguments
     while [[ $# -gt 0 ]]; do
@@ -201,16 +242,14 @@ main() {
                 exit 0
                 ;;
             -v|--verbose)
-                verbose=true
                 export VERBOSE=true
                 shift
                 ;;
             --timeout)
-                timeout="$2"
+                SMOKE_TEST_TIMEOUT="$2"
                 shift 2
                 ;;
             --output)
-                output_file="$2"
                 TEE_TEST_OUTPUT_FILE="$2"
                 shift 2
                 ;;
@@ -232,7 +271,7 @@ main() {
 
     log_info "Starting TEE attestation smoke test"
     log_info "Project root: ${PROJECT_ROOT}"
-    log_info "Test timeout: ${timeout} seconds"
+    log_info "Test timeout: ${SMOKE_TEST_TIMEOUT} seconds"
 
     # Determine test mode
     local test_result="unknown"
@@ -303,7 +342,9 @@ main() {
     # Determine exit code
     case "${test_result}" in
         "passed"|"skipped")
-            log_success "TEE attestation smoke test completed: ${test_result^^}"
+            local upper_result
+            upper_result="$(printf '%s' "${test_result}" | tr '[:lower:]' '[:upper:]')"
+            log_success "TEE attestation smoke test completed: ${upper_result}"
             exit 0
             ;;
         "failed")

@@ -146,11 +146,11 @@ generate_full_ir_test_cases() {
     info "Running full IR validation test case generation..."
 
     # Use the Rust module to generate test cases
-    run_cargo cargo run -p frankenengine-engine --bin full_ir_test_generator 2>/dev/null || { # rch-cargo-allow: wrapped by run_cargo
+    run_cargo cargo run -p frankenengine-engine --features governance-surfaces --bin full_ir_test_generator 2>/dev/null || { # rch-cargo-allow: wrapped by run_cargo
         info "Full IR test generator binary not found, using integration tests..."
 
         # Run the integration tests which include test case generation
-        if run_cargo cargo test -p frankenengine-engine --test full_ir_translation_validator_integration; then # rch-cargo-allow: wrapped by run_cargo
+        if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test full_ir_translation_validator_integration; then # rch-cargo-allow: wrapped by run_cargo
             success "Full IR test cases validated via integration tests"
         else
             error "Full IR test case validation failed"
@@ -167,28 +167,28 @@ validate_ir_pipeline_transformations() {
     info "Running IR pipeline transformation validation tests..."
 
     # Test basic context operations
-    if run_cargo cargo test -p frankenengine-engine --test full_ir_translation_validator_integration full_ir_validation_context_creation; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test full_ir_translation_validator_integration full_ir_validation_context_creation; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Full IR validation context operations passed"
     else
         error "Full IR validation context operations failed"
     fi
 
     # Test IR level pipeline construction
-    if run_cargo cargo test -p frankenengine-engine --test full_ir_translation_validator_integration ir_level_pipeline_construction; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test full_ir_translation_validator_integration ir_level_pipeline_construction; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ IR level pipeline construction passed"
     else
         error "IR level pipeline construction failed"
     fi
 
     # Test transformation validation
-    if run_cargo cargo test -p frankenengine-engine --test full_ir_translation_validator_integration ir_transformation_validation; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test full_ir_translation_validator_integration ir_transformation_validation; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ IR transformation validation passed"
     else
         error "IR transformation validation failed"
     fi
 
     # Test global invariant generation
-    if run_cargo cargo test -p frankenengine-engine --test full_ir_translation_validator_integration global_invariant_generation; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test full_ir_translation_validator_integration global_invariant_generation; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Global invariant generation passed"
     else
         error "Global invariant generation failed"
@@ -204,21 +204,21 @@ validate_coverage_metrics() {
     cd "$PROJECT_ROOT"
 
     # Test validation coverage metrics
-    if run_cargo cargo test -p frankenengine-engine --test full_ir_translation_validator_integration validation_coverage_metrics; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test full_ir_translation_validator_integration validation_coverage_metrics; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Validation coverage metrics passed"
     else
         error "Validation coverage metrics failed"
     fi
 
     # Test semantic equivalence proofs
-    if run_cargo cargo test -p frankenengine-engine --test full_ir_translation_validator_integration semantic_equivalence_proof_generation; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test full_ir_translation_validator_integration semantic_equivalence_proof_generation; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Semantic equivalence proof generation passed"
     else
         error "Semantic equivalence proof generation failed"
     fi
 
     # Test end-to-end validation workflow
-    if run_cargo cargo test -p frankenengine-engine --test full_ir_translation_validator_integration end_to_end_validation_workflow; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test full_ir_translation_validator_integration end_to_end_validation_workflow; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ End-to-end validation workflow passed"
     else
         error "End-to-end validation workflow failed"
@@ -234,21 +234,21 @@ run_semantic_equivalence_proofs() {
     cd "$PROJECT_ROOT"
 
     # Test complex control flow validation
-    if run_cargo cargo test -p frankenengine-engine --test full_ir_translation_validator_integration complex_control_flow_validation; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test full_ir_translation_validator_integration complex_control_flow_validation; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Complex control flow validation passed"
     else
         error "Complex control flow validation failed"
     fi
 
     # Test integration with G.4/G.5 infrastructure
-    if run_cargo cargo test -p frankenengine-engine --test full_ir_translation_validator_integration integration_with_previous_validation; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test full_ir_translation_validator_integration integration_with_previous_validation; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ G.4/G.5 integration validation passed"
     else
         error "G.4/G.5 integration validation failed"
     fi
 
     # Test validation result reporting
-    if run_cargo cargo test -p frankenengine-engine --test full_ir_translation_validator_integration validation_result_comprehensive_reporting; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test full_ir_translation_validator_integration validation_result_comprehensive_reporting; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Validation result reporting passed"
     else
         error "Validation result reporting failed"
@@ -289,14 +289,14 @@ run_performance_tests() {
     cd "$PROJECT_ROOT"
 
     # Test performance with large IR pipelines
-    if run_cargo cargo test -p frankenengine-engine --test full_ir_translation_validator_integration large_ir_pipeline_performance; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test full_ir_translation_validator_integration large_ir_pipeline_performance; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Large IR pipeline performance test passed"
     else
         error "Large IR pipeline performance test failed"
     fi
 
     # Test concurrent validation stability
-    if run_cargo cargo test -p frankenengine-engine --test full_ir_translation_validator_integration concurrent_validation_stability; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test full_ir_translation_validator_integration concurrent_validation_stability; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Concurrent validation stability test passed"
     else
         error "Concurrent validation stability test failed"

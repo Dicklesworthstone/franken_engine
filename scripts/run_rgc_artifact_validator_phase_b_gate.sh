@@ -450,38 +450,38 @@ run_mode() {
   local selected_mode="${1:-$mode}"
   case "$selected_mode" in
     check)
-      run_step "cargo check -p frankenengine-engine --bin rgc_artifact_validator --lib --test rgc_test_harness_integration" \
-        cargo check -p frankenengine-engine --bin rgc_artifact_validator --lib --test rgc_test_harness_integration || return $? # rch-cargo-allow: delegated to run_step -> run_rch_strict_logged
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --bin rgc_artifact_validator --lib --test rgc_test_harness_integration" \
+        cargo check -p frankenengine-engine --features governance-surfaces --bin rgc_artifact_validator --lib --test rgc_test_harness_integration || return $? # rch-cargo-allow: delegated to run_step -> run_rch_strict_logged
       ;;
     test)
-      run_step "cargo test -p frankenengine-engine --lib rgc_test_harness::tests::artifact_bundle_validator_accepts_valid_multi_lane_bundle" \
-        cargo test -p frankenengine-engine --lib rgc_test_harness::tests::artifact_bundle_validator_accepts_valid_multi_lane_bundle || return $? # rch-cargo-allow: delegated to run_step -> run_rch_strict_logged
-      run_step "cargo test -p frankenengine-engine --lib rgc_test_harness::tests::artifact_bundle_validator_detects_cross_lane_drift_even_when_triads_self_consistent" \
-        cargo test -p frankenengine-engine --lib rgc_test_harness::tests::artifact_bundle_validator_detects_cross_lane_drift_even_when_triads_self_consistent || return $? # rch-cargo-allow: delegated to run_step -> run_rch_strict_logged
-      run_step "cargo test -p frankenengine-engine --test rgc_test_harness_integration -- --exact rgc_bundle_validator_detects_cross_lane_drift_even_when_lane_triads_pass" \
-        cargo test -p frankenengine-engine --test rgc_test_harness_integration -- --exact rgc_bundle_validator_detects_cross_lane_drift_even_when_lane_triads_pass || return $? # rch-cargo-allow: delegated to run_step -> run_rch_strict_logged
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --lib rgc_test_harness::tests::artifact_bundle_validator_accepts_valid_multi_lane_bundle" \
+        cargo test -p frankenengine-engine --features governance-surfaces --lib rgc_test_harness::tests::artifact_bundle_validator_accepts_valid_multi_lane_bundle || return $? # rch-cargo-allow: delegated to run_step -> run_rch_strict_logged
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --lib rgc_test_harness::tests::artifact_bundle_validator_detects_cross_lane_drift_even_when_triads_self_consistent" \
+        cargo test -p frankenengine-engine --features governance-surfaces --lib rgc_test_harness::tests::artifact_bundle_validator_detects_cross_lane_drift_even_when_triads_self_consistent || return $? # rch-cargo-allow: delegated to run_step -> run_rch_strict_logged
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test rgc_test_harness_integration -- --exact rgc_bundle_validator_detects_cross_lane_drift_even_when_lane_triads_pass" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test rgc_test_harness_integration -- --exact rgc_bundle_validator_detects_cross_lane_drift_even_when_lane_triads_pass || return $? # rch-cargo-allow: delegated to run_step -> run_rch_strict_logged
 
       prepare_sample_bundles
 
-      run_step "cargo run -p frankenengine-engine --bin rgc_artifact_validator -- --bundle-dir ${valid_bundle_dir} --required-lanes runtime,security,e2e --out ${valid_report_path} --pretty" \
-        cargo run -p frankenengine-engine --bin rgc_artifact_validator -- --bundle-dir "${valid_bundle_dir}" --required-lanes runtime,security,e2e --out "${valid_report_path}" --pretty || return $? # rch-cargo-allow: delegated to run_step -> run_rch_strict_logged
+      run_step "cargo run -p frankenengine-engine --features governance-surfaces --bin rgc_artifact_validator -- --bundle-dir ${valid_bundle_dir} --required-lanes runtime,security,e2e --out ${valid_report_path} --pretty" \
+        cargo run -p frankenengine-engine --features governance-surfaces --bin rgc_artifact_validator -- --bundle-dir "${valid_bundle_dir}" --required-lanes runtime,security,e2e --out "${valid_report_path}" --pretty || return $? # rch-cargo-allow: delegated to run_step -> run_rch_strict_logged
       materialize_report_from_step_log_if_needed "${valid_report_path}" "${last_step_log_path}" \
         || return $?
 
       run_step_expect_exit \
-        "cargo run -p frankenengine-engine --bin rgc_artifact_validator -- --bundle-dir ${invalid_bundle_dir} --required-lanes runtime,security --out ${invalid_report_path} --pretty (expect exit 2)" \
+        "cargo run -p frankenengine-engine --features governance-surfaces --bin rgc_artifact_validator -- --bundle-dir ${invalid_bundle_dir} --required-lanes runtime,security --out ${invalid_report_path} --pretty (expect exit 2)" \
         2 \
-        cargo run -p frankenengine-engine --bin rgc_artifact_validator -- --bundle-dir "${invalid_bundle_dir}" --required-lanes runtime,security --out "${invalid_report_path}" --pretty || return $? # rch-cargo-allow: delegated to run_step_expect_exit -> run_rch_strict_logged
+        cargo run -p frankenengine-engine --features governance-surfaces --bin rgc_artifact_validator -- --bundle-dir "${invalid_bundle_dir}" --required-lanes runtime,security --out "${invalid_report_path}" --pretty || return $? # rch-cargo-allow: delegated to run_step_expect_exit -> run_rch_strict_logged
       materialize_report_from_step_log_if_needed "${invalid_report_path}" "${last_step_log_path}" \
         || return $?
 
       validate_reports_locally || return $?
       ;;
     clippy)
-      run_step "cargo clippy -p frankenengine-engine --bin rgc_artifact_validator -- -D warnings" \
-        cargo clippy -p frankenengine-engine --bin rgc_artifact_validator -- -D warnings || return $? # rch-cargo-allow: delegated to run_step -> run_rch_strict_logged
-      run_step "cargo clippy -p frankenengine-engine --test rgc_test_harness_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test rgc_test_harness_integration -- -D warnings || return $? # rch-cargo-allow: delegated to run_step -> run_rch_strict_logged
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --bin rgc_artifact_validator -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --bin rgc_artifact_validator -- -D warnings || return $? # rch-cargo-allow: delegated to run_step -> run_rch_strict_logged
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test rgc_test_harness_integration -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test rgc_test_harness_integration -- -D warnings || return $? # rch-cargo-allow: delegated to run_step -> run_rch_strict_logged
       ;;
     ci)
       run_mode check || return $?

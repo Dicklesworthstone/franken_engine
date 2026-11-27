@@ -180,11 +180,11 @@ generate_optimization_test_cases() {
     info "Running optimization test case generation..."
 
     # Use the Rust module to generate test cases
-    run_cargo cargo run -p frankenengine-engine --bin optimization_test_generator 2>/dev/null || { # rch-cargo-allow: wrapped by run_cargo
+    run_cargo cargo run -p frankenengine-engine --features governance-surfaces --bin optimization_test_generator 2>/dev/null || { # rch-cargo-allow: wrapped by run_cargo
         info "Optimization test generator binary not found, using integration tests..."
 
         # Run the integration tests which include test case generation
-        if run_cargo cargo test -p frankenengine-engine --test optimization_proof_carriers_integration; then # rch-cargo-allow: wrapped by run_cargo
+        if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test optimization_proof_carriers_integration; then # rch-cargo-allow: wrapped by run_cargo
             success "Optimization test cases validated via integration tests"
         else
             error "Optimization test case validation failed"
@@ -201,35 +201,35 @@ validate_optimization_proof_carriers() {
     info "Running optimization proof carrier validation tests..."
 
     # Test basic carrier creation and setup
-    if run_cargo cargo test -p frankenengine-engine --test optimization_proof_carriers_integration optimization_proof_carrier_creation_and_setup; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test optimization_proof_carriers_integration optimization_proof_carrier_creation_and_setup; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Optimization proof carrier creation and setup passed"
     else
         error "Optimization proof carrier creation and setup failed"
     fi
 
     # Test dead code elimination
-    if run_cargo cargo test -p frankenengine-engine --test optimization_proof_carriers_integration dead_code_elimination_optimization_pass; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test optimization_proof_carriers_integration dead_code_elimination_optimization_pass; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Dead code elimination optimization pass passed"
     else
         error "Dead code elimination optimization pass failed"
     fi
 
     # Test constant folding and propagation
-    if run_cargo cargo test -p frankenengine-engine --test optimization_proof_carriers_integration constant_folding_and_propagation_optimization; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test optimization_proof_carriers_integration constant_folding_and_propagation_optimization; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Constant folding and propagation optimization passed"
     else
         error "Constant folding and propagation optimization failed"
     fi
 
     # Test loop optimization
-    if run_cargo cargo test -p frankenengine-engine --test optimization_proof_carriers_integration loop_optimization_unrolling_and_hoisting; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test optimization_proof_carriers_integration loop_optimization_unrolling_and_hoisting; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Loop optimization (unrolling and hoisting) passed"
     else
         error "Loop optimization (unrolling and hoisting) failed"
     fi
 
     # Test function inlining
-    if run_cargo cargo test -p frankenengine-engine --test optimization_proof_carriers_integration function_inlining_optimization; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test optimization_proof_carriers_integration function_inlining_optimization; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Function inlining optimization passed"
     else
         error "Function inlining optimization failed"
@@ -245,21 +245,21 @@ validate_optimization_workflows() {
     cd "$PROJECT_ROOT"
 
     # Test comprehensive optimization verification workflow
-    if run_cargo cargo test -p frankenengine-engine --test optimization_proof_carriers_integration comprehensive_optimization_verification_workflow; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test optimization_proof_carriers_integration comprehensive_optimization_verification_workflow; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Comprehensive optimization verification workflow passed"
     else
         error "Comprehensive optimization verification workflow failed"
     fi
 
     # Test optimization test case generation and execution
-    if run_cargo cargo test -p frankenengine-engine --test optimization_proof_carriers_integration optimization_test_case_generation_and_execution; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test optimization_proof_carriers_integration optimization_test_case_generation_and_execution; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Optimization test case generation and execution passed"
     else
         error "Optimization test case generation and execution failed"
     fi
 
     # Test performance impact calculations
-    if run_cargo cargo test -p frankenengine-engine --test optimization_proof_carriers_integration performance_impact_calculations_and_metrics; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test optimization_proof_carriers_integration performance_impact_calculations_and_metrics; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Performance impact calculations and metrics passed"
     else
         error "Performance impact calculations and metrics failed"
@@ -275,14 +275,14 @@ validate_proof_certificates() {
     cd "$PROJECT_ROOT"
 
     # Test proof certificate generation and validation
-    if run_cargo cargo test -p frankenengine-engine --test optimization_proof_carriers_integration proof_certificate_generation_and_validation; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test optimization_proof_carriers_integration proof_certificate_generation_and_validation; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Proof certificate generation and validation passed"
     else
         error "Proof certificate generation and validation failed"
     fi
 
     # Test verification artifact export
-    if run_cargo cargo test -p frankenengine-engine --test optimization_proof_carriers_integration verification_artifact_export; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test optimization_proof_carriers_integration verification_artifact_export; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Verification artifact export passed"
     else
         error "Verification artifact export failed"
@@ -298,7 +298,7 @@ run_g4_g7_integration_tests() {
     cd "$PROJECT_ROOT"
 
     # Test integration with previous validation infrastructure
-    if run_cargo cargo test -p frankenengine-engine --test optimization_proof_carriers_integration integration_with_previous_validation_infrastructure; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test optimization_proof_carriers_integration integration_with_previous_validation_infrastructure; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Integration with G.4-G.7 validation infrastructure passed"
     else
         error "Integration with G.4-G.7 validation infrastructure failed"
@@ -314,7 +314,7 @@ run_error_handling_tests() {
     cd "$PROJECT_ROOT"
 
     # Test optimization verification error handling
-    if run_cargo cargo test -p frankenengine-engine --test optimization_proof_carriers_integration optimization_verification_error_handling; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test optimization_proof_carriers_integration optimization_verification_error_handling; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Optimization verification error handling passed"
     else
         error "Optimization verification error handling failed"

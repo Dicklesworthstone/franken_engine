@@ -302,34 +302,34 @@ run_mode() {
   local selected_mode="${1:-$mode}"
   case "$selected_mode" in
     check)
-      run_step "cargo check -p frankenengine-engine --bin rgc_artifact_validator --lib --test rgc_test_harness_integration" \
-        cargo check -p frankenengine-engine --bin rgc_artifact_validator --lib --test rgc_test_harness_integration || return $? # rch-cargo-allow: delegated to run_step -> run_rch
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --bin rgc_artifact_validator --lib --test rgc_test_harness_integration" \
+        cargo check -p frankenengine-engine --features governance-surfaces --bin rgc_artifact_validator --lib --test rgc_test_harness_integration || return $? # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     test)
-      run_step "cargo test -p frankenengine-engine --lib rgc_test_harness::tests::artifact_validator_accepts_valid_harness_triad" \
-        cargo test -p frankenengine-engine --lib rgc_test_harness::tests::artifact_validator_accepts_valid_harness_triad || return $? # rch-cargo-allow: delegated to run_step -> run_rch
-      run_step "cargo test -p frankenengine-engine --lib rgc_test_harness::tests::artifact_validator_reports_missing_and_malformed_artifacts" \
-        cargo test -p frankenengine-engine --lib rgc_test_harness::tests::artifact_validator_reports_missing_and_malformed_artifacts || return $? # rch-cargo-allow: delegated to run_step -> run_rch
-      run_step "cargo test -p frankenengine-engine --test rgc_test_harness_integration -- --exact rgc_baseline_registry_selection_and_validator_cover_representative_lanes" \
-        cargo test -p frankenengine-engine --test rgc_test_harness_integration -- --exact rgc_baseline_registry_selection_and_validator_cover_representative_lanes || return $? # rch-cargo-allow: delegated to run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --lib rgc_test_harness::tests::artifact_validator_accepts_valid_harness_triad" \
+        cargo test -p frankenengine-engine --features governance-surfaces --lib rgc_test_harness::tests::artifact_validator_accepts_valid_harness_triad || return $? # rch-cargo-allow: delegated to run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --lib rgc_test_harness::tests::artifact_validator_reports_missing_and_malformed_artifacts" \
+        cargo test -p frankenengine-engine --features governance-surfaces --lib rgc_test_harness::tests::artifact_validator_reports_missing_and_malformed_artifacts || return $? # rch-cargo-allow: delegated to run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test rgc_test_harness_integration -- --exact rgc_baseline_registry_selection_and_validator_cover_representative_lanes" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test rgc_test_harness_integration -- --exact rgc_baseline_registry_selection_and_validator_cover_representative_lanes || return $? # rch-cargo-allow: delegated to run_step -> run_rch
 
       prepare_sample_triads
 
-      run_step "cargo run -p frankenengine-engine --bin rgc_artifact_validator -- --run-dir ${sample_valid_dir} --out ${valid_report_path} --pretty" \
-        cargo run -p frankenengine-engine --bin rgc_artifact_validator -- --run-dir "${sample_valid_dir}" --out "${valid_report_path}" --pretty || return $? # rch-cargo-allow: delegated to run_step -> run_rch
+      run_step "cargo run -p frankenengine-engine --features governance-surfaces --bin rgc_artifact_validator -- --run-dir ${sample_valid_dir} --out ${valid_report_path} --pretty" \
+        cargo run -p frankenengine-engine --features governance-surfaces --bin rgc_artifact_validator -- --run-dir "${sample_valid_dir}" --out "${valid_report_path}" --pretty || return $? # rch-cargo-allow: delegated to run_step -> run_rch
 
       run_step_expect_exit \
-        "cargo run -p frankenengine-engine --bin rgc_artifact_validator -- --run-dir ${sample_invalid_dir} --out ${invalid_report_path} --pretty (expect exit 2)" \
+        "cargo run -p frankenengine-engine --features governance-surfaces --bin rgc_artifact_validator -- --run-dir ${sample_invalid_dir} --out ${invalid_report_path} --pretty (expect exit 2)" \
         2 \
-        cargo run -p frankenengine-engine --bin rgc_artifact_validator -- --run-dir "${sample_invalid_dir}" --out "${invalid_report_path}" --pretty || return $? # rch-cargo-allow: delegated to run_step_expect_exit -> run_rch
+        cargo run -p frankenengine-engine --features governance-surfaces --bin rgc_artifact_validator -- --run-dir "${sample_invalid_dir}" --out "${invalid_report_path}" --pretty || return $? # rch-cargo-allow: delegated to run_step_expect_exit -> run_rch
 
       validate_reports_locally || return $?
       ;;
     clippy)
-      run_step "cargo clippy -p frankenengine-engine --bin rgc_artifact_validator -- -D warnings" \
-        cargo clippy -p frankenengine-engine --bin rgc_artifact_validator -- -D warnings || return $? # rch-cargo-allow: delegated to run_step -> run_rch
-      run_step "cargo clippy -p frankenengine-engine --test rgc_test_harness_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test rgc_test_harness_integration -- -D warnings || return $? # rch-cargo-allow: delegated to run_step -> run_rch
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --bin rgc_artifact_validator -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --bin rgc_artifact_validator -- -D warnings || return $? # rch-cargo-allow: delegated to run_step -> run_rch
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test rgc_test_harness_integration -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test rgc_test_harness_integration -- -D warnings || return $? # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     ci)
       run_mode check || return $?

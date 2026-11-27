@@ -145,11 +145,11 @@ generate_statement_test_cases() {
     info "Running statement validation test case generation..."
 
     # Use the Rust module to generate test cases
-    run_cargo cargo run -p frankenengine-engine --bin statement_test_generator 2>/dev/null || { # rch-cargo-allow: wrapped by run_cargo
+    run_cargo cargo run -p frankenengine-engine --features governance-surfaces --bin statement_test_generator 2>/dev/null || { # rch-cargo-allow: wrapped by run_cargo
         info "Statement test generator binary not found, using integration tests..."
 
         # Run the integration tests which include test case generation
-        if run_cargo cargo test -p frankenengine-engine --test statement_translation_validation_integration; then # rch-cargo-allow: wrapped by run_cargo
+        if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test statement_translation_validation_integration; then # rch-cargo-allow: wrapped by run_cargo
             success "Statement test cases validated via integration tests"
         else
             error "Statement test case validation failed"
@@ -166,25 +166,25 @@ validate_statement_translation() {
     info "Running statement translation validation tests..."
 
     # Run comprehensive statement validation
-    if run_cargo cargo test -p frankenengine-engine --test statement_translation_validation_integration statement_validation_context_basic_operations; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test statement_translation_validation_integration statement_validation_context_basic_operations; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Basic statement validation operations passed"
     else
         error "Basic statement validation operations failed"
     fi
 
-    if run_cargo cargo test -p frankenengine-engine --test statement_translation_validation_integration phi_node_lemma_generation; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test statement_translation_validation_integration phi_node_lemma_generation; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Phi node lemma generation passed"
     else
         error "Phi node lemma generation failed"
     fi
 
-    if run_cargo cargo test -p frankenengine-engine --test statement_translation_validation_integration control_flow_preservation; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test statement_translation_validation_integration control_flow_preservation; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Control flow preservation lemmas passed"
     else
         error "Control flow preservation lemmas failed"
     fi
 
-    if run_cargo cargo test -p frankenengine-engine --test statement_translation_validation_integration complex_control_flow_validation; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test statement_translation_validation_integration complex_control_flow_validation; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Complex control flow validation passed"
     else
         error "Complex control flow validation failed"
@@ -231,21 +231,21 @@ run_control_flow_proofs() {
     cd "$PROJECT_ROOT"
 
     # Test phi node determinism
-    if run_cargo cargo test -p frankenengine-engine --test statement_translation_validation_integration phi_node_determinism_validation; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test statement_translation_validation_integration phi_node_determinism_validation; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Phi node determinism validation passed"
     else
         error "Phi node determinism validation failed"
     fi
 
     # Test semantic equivalence
-    if run_cargo cargo test -p frankenengine-engine --test statement_translation_validation_integration semantic_equivalence_proof_obligations; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test statement_translation_validation_integration semantic_equivalence_proof_obligations; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Semantic equivalence proof obligations passed"
     else
         error "Semantic equivalence proof obligations failed"
     fi
 
     # Test variable lifetime preservation
-    if run_cargo cargo test -p frankenengine-engine --test statement_translation_validation_integration variable_lifetime_preservation; then # rch-cargo-allow: wrapped by run_cargo
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test statement_translation_validation_integration variable_lifetime_preservation; then # rch-cargo-allow: wrapped by run_cargo
         info "✓ Variable lifetime preservation passed"
     else
         error "Variable lifetime preservation failed"

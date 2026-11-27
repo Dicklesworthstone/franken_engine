@@ -19,6 +19,16 @@ trace_id="${TYPED_PERSISTENCE_TRACE_ID:-trace-typed-persistence-${run_id}}"
 decision_id="${TYPED_PERSISTENCE_DECISION_ID:-decision-typed-persistence-${run_id}}"
 policy_id="${TYPED_PERSISTENCE_POLICY_ID:-policy-sqlmodel-typed-boundaries-v1}"
 required_linker_rustflag="-Clinker-features=-lld"
+default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${root_dir}/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+rustup_toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
+
+now_ms() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import time; print(int(time.time() * 1000))'
+  else
+    printf '%s000\n' "$(date +%s)"
+  fi
+}
 
 linker_policy_is_effective() {
   local rustflags_value="${1-}"
@@ -133,10 +143,13 @@ run_step() {
   local log_path="${step_logs_dir}/${step_id}.log"
   local -a command=(
     env -u CARGO_ENCODED_RUSTFLAGS
-    rch exec -- env -u CARGO_ENCODED_RUSTFLAGS
+    rch exec --require-remote -- env -u CARGO_ENCODED_RUSTFLAGS
+    "RUSTUP_TOOLCHAIN=${rustup_toolchain}"
     "RUSTC_WRAPPER=${RUSTC_WRAPPER:-}"
     "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-1}"
     "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}"
+    "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}"
+    "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}"
     "CARGO_TARGET_DIR=${target_dir}"
     "RUSTFLAGS=${rustflags}"
     "$@"
@@ -151,14 +164,14 @@ run_step() {
   printf '%s\n' "$command_text" >>"$commands_path"
   json_event "${step_id}.started" "running" "" "$step_id" "$command_text" "$log_path" 0
 
-  started_ms="$(date -u +%s%3N)"
+  started_ms="$(now_ms)"
   if "${command[@]}" >"$log_path" 2>&1; then
-    ended_ms="$(date -u +%s%3N)"
+    ended_ms="$(now_ms)"
     duration_ms="$((ended_ms - started_ms))"
     json_event "${step_id}.completed" "pass" "" "$step_id" "$command_text" "$log_path" "$duration_ms"
   else
     local exit_code="$?"
-    ended_ms="$(date -u +%s%3N)"
+    ended_ms="$(now_ms)"
     duration_ms="$((ended_ms - started_ms))"
     failed_command="$command_text"
     json_event "${step_id}.completed" "fail" "FE-TYPED-PERSISTENCE-E2E-${exit_code}" "$step_id" "$command_text" "$log_path" "$duration_ms"

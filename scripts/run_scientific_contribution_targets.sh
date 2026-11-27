@@ -37,7 +37,10 @@ copied_external_replication_catalog_doc_path="${run_dir}/EXTERNAL_REPLICATION_CA
 copied_open_tool_adoption_catalog_json_path="${run_dir}/open_tool_adoption_catalog_v1.json"
 copied_open_tool_adoption_catalog_doc_path="${run_dir}/OPEN_TOOL_ADOPTION_CATALOG_V1.md"
 issues_snapshot_path="${run_dir}/issue_snapshot.json"
-target_dir="${root_dir}/target_rch_scientific_contribution_targets_verify"
+target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_scientific_contribution_targets_verify}"
+default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${root_dir}/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
+rch_bin="${RCH_BIN:-rch}"
 
 trace_id="trace-rgc-scientific-contribution-targets-${timestamp}"
 decision_id="decision-rgc-scientific-contribution-targets-${timestamp}"
@@ -627,12 +630,21 @@ run_remote_gate() {
   local event="$1"
   shift
 
-  require_command rch
-  run_logged_command "$event" \
-    timeout 5400 \
-    rch exec -- \
-    env RUSTUP_TOOLCHAIN=nightly CARGO_TARGET_DIR="$target_dir" CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 \
-    "$@"
+  if command -v "$rch_bin" >/dev/null 2>&1; then
+    run_logged_command "$event" \
+      timeout 5400 \
+      "$rch_bin" exec --require-remote -- \
+      env "RUSTUP_TOOLCHAIN=$toolchain" "CARGO_TARGET_DIR=$target_dir" "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-1}" "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+      "$@"
+  elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    run_logged_command "$event" \
+      timeout 5400 \
+      env "RUSTUP_TOOLCHAIN=$toolchain" "CARGO_TARGET_DIR=$target_dir" "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-1}" "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+      "$@" # rch-cargo-allow: local CI / explicit opt-in fallback
+  else
+    echo "missing required command: $rch_bin (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 or run under GITHUB_ACTIONS=true for local execution)" >&2
+    exit 2
+  fi
 }
 
 write_manifest() {

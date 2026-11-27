@@ -334,9 +334,33 @@ write_manifests() {
 
 latest_bundle_dir() {
   local parent="$1"
-  find "$parent" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' \
-    | sort -n \
-    | awk 'END {print $2}'
+  [[ -d "$parent" ]] || return 0
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$parent" <<'PY'
+import os, sys
+root = sys.argv[1]
+best = None
+try:
+    with os.scandir(root) as it:
+        for entry in it:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    key = (entry.stat(follow_symlinks=False).st_mtime, entry.path)
+                    if best is None or key > best:
+                        best = key
+            except OSError:
+                continue
+except OSError:
+    sys.exit(0)
+if best is not None:
+    print(best[1])
+PY
+  else
+    find "$parent" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' \
+      | sort -n \
+      | tail -n 1 \
+      | cut -d' ' -f2-
+  fi
 }
 
 run_replay() {

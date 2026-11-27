@@ -177,9 +177,10 @@ main() {
 
     case_dir="$CASES_DIR/green_no_mock_gate"
     mkdir -p "$case_dir"
-    mapfile -t green_inputs < <(copy_fixture_inputs "$case_dir")
-    proof_doc="${green_inputs[0]}"
-    drill="${green_inputs[1]}"
+    {
+        IFS= read -r proof_doc
+        IFS= read -r drill
+    } < <(copy_fixture_inputs "$case_dir")
     mark_no_mock_gate_green "$proof_doc"
     if ! run_validator_case "green_no_mock_gate" "failure" "no_mock_drill is still documented as green" "$proof_doc" "$drill"; then
         failures=$((failures + 1))
@@ -187,9 +188,10 @@ main() {
 
     case_dir="$CASES_DIR/missing_synthetic_exit_guard"
     mkdir -p "$case_dir"
-    mapfile -t missing_guard_inputs < <(copy_fixture_inputs "$case_dir")
-    proof_doc="${missing_guard_inputs[0]}"
-    drill="${missing_guard_inputs[1]}"
+    {
+        IFS= read -r proof_doc
+        IFS= read -r drill
+    } < <(copy_fixture_inputs "$case_dir")
     remove_synthetic_exit_guard "$drill"
     if ! run_validator_case "missing_synthetic_exit_guard" "failure" "Lifecycle drill no longer has a synthetic-evidence exit guard" "$proof_doc" "$drill"; then
         failures=$((failures + 1))
@@ -197,9 +199,10 @@ main() {
 
     case_dir="$CASES_DIR/bare_shadow_helper_cargo"
     mkdir -p "$case_dir"
-    mapfile -t bare_cargo_inputs < <(copy_fixture_inputs "$case_dir")
-    proof_doc="${bare_cargo_inputs[0]}"
-    drill="${bare_cargo_inputs[1]}"
+    {
+        IFS= read -r proof_doc
+        IFS= read -r drill
+    } < <(copy_fixture_inputs "$case_dir")
     append_bare_shadow_cargo_invocation "$drill"
     if ! run_validator_case "bare_shadow_helper_cargo" "failure" "Synthetic lifecycle drill still invokes shadow helper binaries via bare cargo" "$proof_doc" "$drill"; then
         failures=$((failures + 1))

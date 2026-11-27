@@ -92,13 +92,16 @@ for doc in "$README" "$RUNBOOK" "$EXAMPLE_README"; do
 done
 
 echo "== E. coverage views: the six documented views match the CoverageView enum =="
-mapfile -t VIEWS < <(grep -oE 'CoverageView::[A-Za-z]+ => "[a-z-]+"' "$SUMMARY_SRC" | sed -E 's/.*=> "//; s/"$//')
+VIEWS=()
+while IFS= read -r view; do
+  [[ -n "$view" ]] && VIEWS+=("$view")
+done < <(grep -oE 'CoverageView::[A-Za-z]+ => "[a-z-]+"' "$SUMMARY_SRC" | sed -E 's/.*=> "//; s/"$//')
 if [[ ${#VIEWS[@]} -ne 6 ]]; then
   err "expected 6 CoverageView variants, found ${#VIEWS[@]} in $SUMMARY_SRC"
 else
   note "CoverageView exposes 6 views: ${VIEWS[*]}"
 fi
-for view in "${VIEWS[@]}"; do
+for view in "${VIEWS[@]+"${VIEWS[@]}"}"; do
   for doc in "$README" "$RUNBOOK"; do
     if grep -qF "$view" "$doc"; then note "view '$view' documented in $(basename "$doc")"; else err "view '$view' missing from $(basename "$doc")"; fi
   done

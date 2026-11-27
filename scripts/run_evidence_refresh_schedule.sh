@@ -103,13 +103,14 @@ else
   ' docs/claim_to_proof_matrix_v1.json)"
 fi
 
-tier_arg=()
-[[ "$tier" != "all" ]] && tier_arg=(--tier "$tier")
-only_arg=()
-[[ -n "$only" ]] && only_arg=(--only "$only")
-reemit_args=(
-  "${tier_arg[@]}"
-  "${only_arg[@]}"
+reemit_args=()
+if [[ "$tier" != "all" ]]; then
+  reemit_args+=(--tier "$tier")
+fi
+if [[ -n "$only" ]]; then
+  reemit_args+=(--only "$only")
+fi
+reemit_args+=(
   --json "$report_path"
   --timeout "$timeout_seconds"
 )

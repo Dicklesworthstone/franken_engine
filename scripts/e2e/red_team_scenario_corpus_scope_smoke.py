@@ -99,6 +99,7 @@ def aggregate_scope_smoke(root: Path) -> None:
         "zero_cell_guard": CONTRACT.zero_cell_guard,
         "zero_cell_guard_count": CONTRACT.zero_cell_guard_count,
         "corpus_contract_path": "docs/red_team_scenario_corpus_v2.json",
+        "corpus_contract_sha256": CONTRACT.source_sha256,
         "verdict_scope": CONTRACT.aggregate_verdict_scope,
         "claim_verdict_eligible": False,
         "claim_verdict_producer": CONTRACT.claim_verdict_producer,
@@ -121,6 +122,12 @@ def aggregate_scope_smoke(root: Path) -> None:
 
     details["results"] = details["results"][:-1]
     write_json(details_path, details)
+    expect_contract_error(lambda: scoped.validate_aggregate_semantics(root, harness_path))
+    write_json(details_path, {"schema_version": "fixture.details.v1", "results": results, **semantic_fields})
+
+    bad_hash_details = {"schema_version": "fixture.details.v1", "results": results, **semantic_fields}
+    bad_hash_details["corpus_contract_sha256"] = "sha256:" + "f" * 64
+    write_json(details_path, bad_hash_details)
     expect_contract_error(lambda: scoped.validate_aggregate_semantics(root, harness_path))
     write_json(details_path, {"schema_version": "fixture.details.v1", "results": results, **semantic_fields})
 

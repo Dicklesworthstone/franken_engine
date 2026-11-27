@@ -137,6 +137,7 @@ run_mode() {
     cargo run # rch-cargo-allow: passed to run_step -> run_rch_command
     --manifest-path "${root_dir}/Cargo.toml"
     -p frankenengine-engine
+    --features governance-surfaces
     --bin franken_observability_publication_bundle
     --
     --out-dir "${run_dir_abs}"
@@ -145,6 +146,7 @@ run_mode() {
     cargo check # rch-cargo-allow: passed to run_step -> run_rch_command
     --manifest-path "${root_dir}/Cargo.toml"
     -p frankenengine-engine
+    --features governance-surfaces
     --bin franken_observability_publication_bundle
     --test observability_publication_bundle_integration
   )
@@ -152,12 +154,14 @@ run_mode() {
     cargo test # rch-cargo-allow: passed to run_step -> run_rch_command
     --manifest-path "${root_dir}/Cargo.toml"
     -p frankenengine-engine
+    --features governance-surfaces
     --test observability_publication_bundle_integration
   )
   local -a clippy_cmd=(
     cargo clippy # rch-cargo-allow: passed to run_step -> run_rch_command
     --manifest-path "${root_dir}/Cargo.toml"
     -p frankenengine-engine
+    --features governance-surfaces
     --bin franken_observability_publication_bundle
     --test observability_publication_bundle_integration
     --

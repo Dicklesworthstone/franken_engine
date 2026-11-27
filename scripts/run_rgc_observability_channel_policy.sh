@@ -129,33 +129,33 @@ run_step() {
 
 run_mode() {
   local -a check_cmd=(
-    cargo check -p frankenengine-engine --test rgc_observability_channel_policy --test observability_channel_model --test observability_channel_model_integration # rch-cargo-allow: passed to run_step -> run_rch
+    cargo check -p frankenengine-engine --features governance-surfaces --test rgc_observability_channel_policy --test observability_channel_model --test observability_channel_model_integration # rch-cargo-allow: passed to run_step -> run_rch
   )
   local -a test_cmd=(
-    cargo test -p frankenengine-engine --test rgc_observability_channel_policy --test observability_channel_model --test observability_channel_model_integration # rch-cargo-allow: passed to run_step -> run_rch
+    cargo test -p frankenengine-engine --features governance-surfaces --test rgc_observability_channel_policy --test observability_channel_model --test observability_channel_model_integration # rch-cargo-allow: passed to run_step -> run_rch
   )
   local -a clippy_cmd=(
-    cargo clippy -p frankenengine-engine --test rgc_observability_channel_policy --test observability_channel_model --test observability_channel_model_integration -- -D warnings # rch-cargo-allow: passed to run_step -> run_rch
+    cargo clippy -p frankenengine-engine --features governance-surfaces --test rgc_observability_channel_policy --test observability_channel_model --test observability_channel_model_integration -- -D warnings # rch-cargo-allow: passed to run_step -> run_rch
   )
   case "$mode" in
     check)
-      run_step "cargo check -p frankenengine-engine --test rgc_observability_channel_policy --test observability_channel_model --test observability_channel_model_integration" \
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test rgc_observability_channel_policy --test observability_channel_model --test observability_channel_model_integration" \
         "${check_cmd[@]}"
       ;;
     test)
-      run_step "cargo test -p frankenengine-engine --test rgc_observability_channel_policy --test observability_channel_model --test observability_channel_model_integration" \
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test rgc_observability_channel_policy --test observability_channel_model --test observability_channel_model_integration" \
         "${test_cmd[@]}"
       ;;
     clippy)
-      run_step "cargo clippy -p frankenengine-engine --test rgc_observability_channel_policy --test observability_channel_model --test observability_channel_model_integration -- -D warnings" \
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test rgc_observability_channel_policy --test observability_channel_model --test observability_channel_model_integration -- -D warnings" \
         "${clippy_cmd[@]}"
       ;;
     ci)
-      run_step "cargo check -p frankenengine-engine --test rgc_observability_channel_policy --test observability_channel_model --test observability_channel_model_integration" \
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test rgc_observability_channel_policy --test observability_channel_model --test observability_channel_model_integration" \
         "${check_cmd[@]}"
-      run_step "cargo test -p frankenengine-engine --test rgc_observability_channel_policy --test observability_channel_model --test observability_channel_model_integration" \
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test rgc_observability_channel_policy --test observability_channel_model --test observability_channel_model_integration" \
         "${test_cmd[@]}"
-      run_step "cargo clippy -p frankenengine-engine --test rgc_observability_channel_policy --test observability_channel_model --test observability_channel_model_integration -- -D warnings" \
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test rgc_observability_channel_policy --test observability_channel_model --test observability_channel_model_integration -- -D warnings" \
         "${clippy_cmd[@]}"
       ;;
     *)

@@ -13,8 +13,8 @@ if [[ $# -gt 0 ]]; then
 fi
 extra_runner_args=("$@")
 
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
-target_dir="${CARGO_TARGET_DIR:-/var/tmp/rch_target_franken_engine_security_conformance}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
+target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_security_conformance}"
 artifact_root="${SECURITY_CONFORMANCE_ARTIFACT_ROOT:-artifacts/security_conformance_runner}"
 labels_root="${SECURITY_CONFORMANCE_LABELS_ROOT:-crates/franken-engine/tests/security_conformance}"
 observations_jsonl="${SECURITY_CONFORMANCE_OBSERVATIONS_JSONL:-}"
@@ -53,9 +53,12 @@ fi
 
 run_rch() {
   timeout "${rch_timeout_seconds}" \
-    rch exec -- env \
+    rch exec --require-remote -- env \
     "RUSTUP_TOOLCHAIN=${toolchain}" \
     "CARGO_TARGET_DIR=${target_dir}" \
+    "CARGO_INCREMENTAL=0" \
+    "CARGO_PROFILE_DEV_DEBUG=0" \
+    "CARGO_PROFILE_TEST_DEBUG=0" \
     "$@"
 }
 
@@ -412,32 +415,53 @@ run_mode() {
     check)
       # Use test compilation without execution so rch applies the longer
       # cargo-test timeout envelope instead of the shorter cargo-check cap.
-      run_step "cargo test -p frankenengine-engine --bin franken_security_conformance_runner --test security_conformance_integration --no-run" \
-        cargo test -p frankenengine-engine --bin franken_security_conformance_runner --test security_conformance_integration --no-run
-      run_step "cargo test -p frankenengine-engine --bin franken_security_conformance_runner --test security_conformance_runner_cli --no-run" \
-        cargo test -p frankenengine-engine --bin franken_security_conformance_runner --test security_conformance_runner_cli --no-run
+      local -a check_int_cmd=(
+        cargo test -p frankenengine-engine --features governance-surfaces --bin franken_security_conformance_runner --test security_conformance_integration --no-run # rch-cargo-allow: passed to run_step -> run_rch
+      )
+      local -a check_cli_cmd=(
+        cargo test -p frankenengine-engine --features governance-surfaces --bin franken_security_conformance_runner --test security_conformance_runner_cli --no-run # rch-cargo-allow: passed to run_step -> run_rch
+      )
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --bin franken_security_conformance_runner --test security_conformance_integration --no-run" \
+        "${check_int_cmd[@]}"
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --bin franken_security_conformance_runner --test security_conformance_runner_cli --no-run" \
+        "${check_cli_cmd[@]}"
       ;;
     test)
-      run_step "cargo test -p frankenengine-engine --bin franken_security_conformance_runner --test security_conformance_integration" \
-        cargo test -p frankenengine-engine --bin franken_security_conformance_runner --test security_conformance_integration
-      run_step "cargo test -p frankenengine-engine --bin franken_security_conformance_runner --test security_conformance_runner_cli" \
-        cargo test -p frankenengine-engine --bin franken_security_conformance_runner --test security_conformance_runner_cli
+      local -a test_int_cmd=(
+        cargo test -p frankenengine-engine --features governance-surfaces --bin franken_security_conformance_runner --test security_conformance_integration # rch-cargo-allow: passed to run_step -> run_rch
+      )
+      local -a test_cli_cmd=(
+        cargo test -p frankenengine-engine --features governance-surfaces --bin franken_security_conformance_runner --test security_conformance_runner_cli # rch-cargo-allow: passed to run_step -> run_rch
+      )
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --bin franken_security_conformance_runner --test security_conformance_integration" \
+        "${test_int_cmd[@]}"
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --bin franken_security_conformance_runner --test security_conformance_runner_cli" \
+        "${test_cli_cmd[@]}"
       ;;
     clippy)
-      run_step "cargo clippy -p frankenengine-engine --bin franken_security_conformance_runner --test security_conformance_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --bin franken_security_conformance_runner --test security_conformance_integration -- -D warnings
-      run_step "cargo clippy -p frankenengine-engine --bin franken_security_conformance_runner --test security_conformance_runner_cli -- -D warnings" \
-        cargo clippy -p frankenengine-engine --bin franken_security_conformance_runner --test security_conformance_runner_cli -- -D warnings
+      local -a clippy_int_cmd=(
+        cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_security_conformance_runner --test security_conformance_integration -- -D warnings # rch-cargo-allow: passed to run_step -> run_rch
+      )
+      local -a clippy_cli_cmd=(
+        cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_security_conformance_runner --test security_conformance_runner_cli -- -D warnings # rch-cargo-allow: passed to run_step -> run_rch
+      )
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_security_conformance_runner --test security_conformance_integration -- -D warnings" \
+        "${clippy_int_cmd[@]}"
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --bin franken_security_conformance_runner --test security_conformance_runner_cli -- -D warnings" \
+        "${clippy_cli_cmd[@]}"
       ;;
     run)
       mkdir -p "$runner_output_root"
       : >"$runner_stdout_path"
       build_runner_args
-      runner_command="cargo run -p frankenengine-engine --bin franken_security_conformance_runner -- $(render_runner_args)"
+      runner_command="cargo run -p frankenengine-engine --features governance-surfaces --bin franken_security_conformance_runner -- $(render_runner_args)"
+      local -a run_bin_cmd=(
+        cargo run -p frankenengine-engine --features governance-surfaces --bin franken_security_conformance_runner -- "${runner_args[@]}" # rch-cargo-allow: passed to run_step_core -> run_rch
+      )
       run_status=0
       evidence_resolution_status=0
       run_step_core "$runner_command" 0 "$runner_stdout_path" \
-        cargo run -p frankenengine-engine --bin franken_security_conformance_runner -- "${runner_args[@]}" || run_status=$?
+        "${run_bin_cmd[@]}" || run_status=$?
       # Defensively re-check remote exit from captured log so timeout exits are
       # reported deterministically even if earlier step parsing misses it.
       runner_remote_exit_code="$(rch_remote_exit_code "$runner_stdout_path" || true)"

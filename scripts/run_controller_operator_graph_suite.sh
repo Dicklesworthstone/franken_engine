@@ -220,11 +220,11 @@ fetch_remote_artifacts_via_scp() {
 
 run_artifact_test() {
   local command_text
-  command_text="env CONTROLLER_OPERATOR_GRAPH_ARTIFACT_DIR=${run_dir} cargo test -p frankenengine-engine --test controller_composition_matrix_integration ${artifact_test_filter} -- --nocapture" # rch-cargo-allow: display label for run_step/run_rch
+  command_text="env CONTROLLER_OPERATOR_GRAPH_ARTIFACT_DIR=${run_dir} cargo test -p frankenengine-engine --features governance-surfaces --test controller_composition_matrix_integration ${artifact_test_filter} -- --nocapture" # rch-cargo-allow: display label for run_step/run_rch
   local -a artifact_cmd=(
     env
     "CONTROLLER_OPERATOR_GRAPH_ARTIFACT_DIR=${run_dir}"
-    cargo test -p frankenengine-engine --test controller_composition_matrix_integration "${artifact_test_filter}" -- --nocapture # rch-cargo-allow: passed to run_step -> run_rch
+    cargo test -p frankenengine-engine --features governance-surfaces --test controller_composition_matrix_integration "${artifact_test_filter}" -- --nocapture # rch-cargo-allow: passed to run_step -> run_rch
   )
 
   run_step "$command_text" "${artifact_cmd[@]}"
@@ -237,15 +237,15 @@ run_artifact_test() {
 
 run_mode() {
   local -a check_cmd=(
-    cargo check -p frankenengine-engine --test controller_composition_matrix_integration # rch-cargo-allow: passed to run_step -> run_rch
+    cargo check -p frankenengine-engine --features governance-surfaces --test controller_composition_matrix_integration # rch-cargo-allow: passed to run_step -> run_rch
   )
   local -a clippy_cmd=(
-    cargo clippy -p frankenengine-engine --test controller_composition_matrix_integration -- -D warnings # rch-cargo-allow: passed to run_step -> run_rch
+    cargo clippy -p frankenengine-engine --features governance-surfaces --test controller_composition_matrix_integration -- -D warnings # rch-cargo-allow: passed to run_step -> run_rch
   )
   case "$mode" in
     check)
       run_step \
-        "cargo check -p frankenengine-engine --test controller_composition_matrix_integration" \
+        "cargo check -p frankenengine-engine --features governance-surfaces --test controller_composition_matrix_integration" \
         "${check_cmd[@]}"
       ;;
     test)
@@ -253,16 +253,16 @@ run_mode() {
       ;;
     clippy)
       run_step \
-        "cargo clippy -p frankenengine-engine --test controller_composition_matrix_integration -- -D warnings" \
+        "cargo clippy -p frankenengine-engine --features governance-surfaces --test controller_composition_matrix_integration -- -D warnings" \
         "${clippy_cmd[@]}"
       ;;
     ci)
       run_step \
-        "cargo check -p frankenengine-engine --test controller_composition_matrix_integration" \
+        "cargo check -p frankenengine-engine --features governance-surfaces --test controller_composition_matrix_integration" \
         "${check_cmd[@]}"
       run_artifact_test
       run_step \
-        "cargo clippy -p frankenengine-engine --test controller_composition_matrix_integration -- -D warnings" \
+        "cargo clippy -p frankenengine-engine --features governance-surfaces --test controller_composition_matrix_integration -- -D warnings" \
         "${clippy_cmd[@]}"
       ;;
     *)

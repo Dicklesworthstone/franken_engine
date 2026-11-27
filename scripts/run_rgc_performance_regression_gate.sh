@@ -282,24 +282,24 @@ run_step() {
 run_mode() {
   case "$mode" in
   check)
-    run_step "cargo check -p frankenengine-engine --test rgc_performance_regression_gate" \
-      cargo check -p frankenengine-engine --test rgc_performance_regression_gate # rch-cargo-allow: delegated to run_step -> run_rch
+    run_step "cargo check -p frankenengine-engine --features governance-surfaces --test rgc_performance_regression_gate" \
+      cargo check -p frankenengine-engine --features governance-surfaces --test rgc_performance_regression_gate # rch-cargo-allow: delegated to run_step -> run_rch
     ;;
   test)
-    run_step "cargo test -p frankenengine-engine --test rgc_performance_regression_gate" \
-      cargo test -p frankenengine-engine --test rgc_performance_regression_gate # rch-cargo-allow: delegated to run_step -> run_rch
+    run_step "cargo test -p frankenengine-engine --features governance-surfaces --test rgc_performance_regression_gate" \
+      cargo test -p frankenengine-engine --features governance-surfaces --test rgc_performance_regression_gate # rch-cargo-allow: delegated to run_step -> run_rch
     ;;
   clippy)
-    run_step "cargo clippy -p frankenengine-engine --test rgc_performance_regression_gate -- -D warnings" \
-      cargo clippy -p frankenengine-engine --test rgc_performance_regression_gate -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
+    run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test rgc_performance_regression_gate -- -D warnings" \
+      cargo clippy -p frankenengine-engine --features governance-surfaces --test rgc_performance_regression_gate -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
     ;;
   ci)
-    run_step "cargo check -p frankenengine-engine --test rgc_performance_regression_gate" \
-      cargo check -p frankenengine-engine --test rgc_performance_regression_gate # rch-cargo-allow: delegated to run_step -> run_rch
-    run_step "cargo test -p frankenengine-engine --test rgc_performance_regression_gate" \
-      cargo test -p frankenengine-engine --test rgc_performance_regression_gate # rch-cargo-allow: delegated to run_step -> run_rch
-    run_step "cargo clippy -p frankenengine-engine --test rgc_performance_regression_gate -- -D warnings" \
-      cargo clippy -p frankenengine-engine --test rgc_performance_regression_gate -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
+    run_step "cargo check -p frankenengine-engine --features governance-surfaces --test rgc_performance_regression_gate" \
+      cargo check -p frankenengine-engine --features governance-surfaces --test rgc_performance_regression_gate # rch-cargo-allow: delegated to run_step -> run_rch
+    run_step "cargo test -p frankenengine-engine --features governance-surfaces --test rgc_performance_regression_gate" \
+      cargo test -p frankenengine-engine --features governance-surfaces --test rgc_performance_regression_gate # rch-cargo-allow: delegated to run_step -> run_rch
+    run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test rgc_performance_regression_gate -- -D warnings" \
+      cargo clippy -p frankenengine-engine --features governance-surfaces --test rgc_performance_regression_gate -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
     ;;
   *)
     echo "usage: $0 [check|test|clippy|ci]" >&2

@@ -8,11 +8,11 @@ source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
 artifact_root="${RGC_TS_MODULE_RESOLUTION_PARITY_ARTIFACT_ROOT:-artifacts/rgc_ts_module_resolution_parity}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
-default_target_dir="/tmp/rch_target_franken_engine_rgc_ts_module_resolution_parity_${timestamp}_$$"
+default_target_dir="${root_dir}/target_rch_rgc_ts_module_resolution_parity"
 target_dir="${CARGO_TARGET_DIR:-${default_target_dir}}"
 run_dir="${artifact_root}/${timestamp}"
 manifest_path="${run_dir}/run_manifest.json"
@@ -28,22 +28,41 @@ replay_command="./scripts/e2e/rgc_ts_module_resolution_parity_replay.sh ${mode}"
 
 mkdir -p "$run_dir"
 
+use_rch=true
 if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for RGC TS module resolution parity heavy commands" >&2
-  exit 2
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "rch is required for RGC TS module resolution parity heavy commands" >&2
+    exit 2
+  fi
 fi
 
 run_rch() {
-  timeout "${rch_timeout_seconds}" \
-    rch exec -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "$@"
+  if [[ "$use_rch" == true ]]; then
+    timeout "${rch_timeout_seconds}" \
+      rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  else
+    timeout "${rch_timeout_seconds}" \
+      env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  fi
 }
 
 rch_strip_ansi() {
   local input="$1"
-  sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g' "$input"
+  sed -E $'s/\x1B\\[[0-9;]*[[:alpha:]]//g' "$input"
 }
 
 rch_remote_exit_code() {
@@ -95,6 +114,11 @@ run_step() {
     fi
   fi
 
+  if [[ "$use_rch" != true ]]; then
+    rm -f "$log_path"
+    return 0
+  fi
+
   if ! rch_reject_local_fallback "$log_path"; then
     rm -f "$log_path"
     failed_command="${command_text} (rch-local-fallback-detected)"
@@ -117,28 +141,34 @@ run_step() {
 }
 
 run_mode() {
+  local -a check_cmd=(
+    cargo check -p frankenengine-engine --features governance-surfaces --test ts_module_resolution_parity # rch-cargo-allow: passed to run_step -> run_rch
+  )
+  local -a test_cmd=(
+    cargo test -p frankenengine-engine --features governance-surfaces --test ts_module_resolution_parity # rch-cargo-allow: passed to run_step -> run_rch
+  )
   local -a clippy_cmd=(
-    cargo clippy -p frankenengine-engine --test ts_module_resolution_parity --no-deps -- -D warnings
+    cargo clippy -p frankenengine-engine --features governance-surfaces --test ts_module_resolution_parity --no-deps -- -D warnings # rch-cargo-allow: passed to run_step -> run_rch
   )
   case "$mode" in
     check)
-      run_step "cargo check -p frankenengine-engine --test ts_module_resolution_parity" \
-        cargo check -p frankenengine-engine --test ts_module_resolution_parity
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test ts_module_resolution_parity" \
+        "${check_cmd[@]}"
       ;;
     test)
-      run_step "cargo test -p frankenengine-engine --test ts_module_resolution_parity" \
-        cargo test -p frankenengine-engine --test ts_module_resolution_parity
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test ts_module_resolution_parity" \
+        "${test_cmd[@]}"
       ;;
     clippy)
-      run_step "cargo clippy -p frankenengine-engine --test ts_module_resolution_parity --no-deps -- -D warnings" \
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test ts_module_resolution_parity --no-deps -- -D warnings" \
         "${clippy_cmd[@]}"
       ;;
     ci)
-      run_step "cargo check -p frankenengine-engine --test ts_module_resolution_parity" \
-        cargo check -p frankenengine-engine --test ts_module_resolution_parity
-      run_step "cargo test -p frankenengine-engine --test ts_module_resolution_parity" \
-        cargo test -p frankenengine-engine --test ts_module_resolution_parity
-      run_step "cargo clippy -p frankenengine-engine --test ts_module_resolution_parity --no-deps -- -D warnings" \
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test ts_module_resolution_parity" \
+        "${check_cmd[@]}"
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test ts_module_resolution_parity" \
+        "${test_cmd[@]}"
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test ts_module_resolution_parity --no-deps -- -D warnings" \
         "${clippy_cmd[@]}"
       ;;
     *)

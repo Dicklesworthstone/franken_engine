@@ -381,7 +381,7 @@ trap finalize_artifacts EXIT
 
 run_check_mode() {
   local -a cmd=(
-    cargo test -p frankenengine-engine --no-run --lib # rch-cargo-allow: passed to run_step -> run_rch
+    cargo test -p frankenengine-engine --features governance-surfaces --no-run --lib # rch-cargo-allow: passed to run_step -> run_rch
     --bin frankenctl
     --test baseline_interpreter_edge_cases
     --test eval_pipeline_integration
@@ -390,13 +390,13 @@ run_check_mode() {
     --test frankenctl_cli
   )
   run_step \
-    "cargo test -p frankenengine-engine --no-run --lib --bin frankenctl --test baseline_interpreter_edge_cases --test eval_pipeline_integration --test runtime_decision_core_integration --test runtime_decision_theory_enrichment_integration --test frankenctl_cli" \
+    "cargo test -p frankenengine-engine --features governance-surfaces --no-run --lib --bin frankenctl --test baseline_interpreter_edge_cases --test eval_pipeline_integration --test runtime_decision_core_integration --test runtime_decision_theory_enrichment_integration --test frankenctl_cli" \
     "${cmd[@]}"
 }
 
 run_test_mode() {
   local -a cmd=(
-    cargo test -p frankenengine-engine --lib # rch-cargo-allow: passed to run_step -> run_rch
+    cargo test -p frankenengine-engine --features governance-surfaces --lib # rch-cargo-allow: passed to run_step -> run_rch
     --test baseline_interpreter_edge_cases
     --test eval_pipeline_integration
     --test runtime_decision_core_integration
@@ -404,13 +404,13 @@ run_test_mode() {
     --test frankenctl_cli
   )
   run_step \
-    "cargo test -p frankenengine-engine --lib --test baseline_interpreter_edge_cases --test eval_pipeline_integration --test runtime_decision_core_integration --test runtime_decision_theory_enrichment_integration --test frankenctl_cli" \
+    "cargo test -p frankenengine-engine --features governance-surfaces --lib --test baseline_interpreter_edge_cases --test eval_pipeline_integration --test runtime_decision_core_integration --test runtime_decision_theory_enrichment_integration --test frankenctl_cli" \
     "${cmd[@]}"
 }
 
 run_clippy_mode() {
   local -a cmd=(
-    cargo clippy -p frankenengine-engine --lib # rch-cargo-allow: passed to run_step -> run_rch
+    cargo clippy -p frankenengine-engine --features governance-surfaces --lib # rch-cargo-allow: passed to run_step -> run_rch
     --bin frankenctl
     --test baseline_interpreter_edge_cases
     --test eval_pipeline_integration
@@ -419,7 +419,7 @@ run_clippy_mode() {
     --test frankenctl_cli -- -D warnings
   )
   run_step \
-    "cargo clippy -p frankenengine-engine --lib --bin frankenctl --test baseline_interpreter_edge_cases --test eval_pipeline_integration --test runtime_decision_core_integration --test runtime_decision_theory_enrichment_integration --test frankenctl_cli -- -D warnings" \
+    "cargo clippy -p frankenengine-engine --features governance-surfaces --lib --bin frankenctl --test baseline_interpreter_edge_cases --test eval_pipeline_integration --test runtime_decision_core_integration --test runtime_decision_theory_enrichment_integration --test frankenctl_cli -- -D warnings" \
     "${cmd[@]}"
 }
 

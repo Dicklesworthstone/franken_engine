@@ -131,13 +131,13 @@ run_step() {
 
 run_mode() {
   local -a check_engine_cmd=(
-    cargo check -p frankenengine-engine --lib --test privacy_preserving_fleet_learning_integration # rch-cargo-allow: passed to run_step -> run_rch
+    cargo check -p frankenengine-engine --features governance-surfaces --lib --test privacy_preserving_fleet_learning_integration # rch-cargo-allow: passed to run_step -> run_rch
   )
   local -a check_dp_cmd=(
     cargo check -p dp # rch-cargo-allow: passed to run_step -> run_rch
   )
   local -a test_integration_cmd=(
-    cargo test -p frankenengine-engine --test privacy_preserving_fleet_learning_integration # rch-cargo-allow: passed to run_step -> run_rch
+    cargo test -p frankenengine-engine --features governance-surfaces --test privacy_preserving_fleet_learning_integration # rch-cargo-allow: passed to run_step -> run_rch
   )
   local -a test_fed_cmd=(
     cargo test -p frankenengine-engine --lib federated_posterior_aggregation::tests:: # rch-cargo-allow: passed to run_step -> run_rch
@@ -152,20 +152,20 @@ run_mode() {
     cargo test -p dp --test secure_aggregation_integration # rch-cargo-allow: passed to run_step -> run_rch
   )
   local -a clippy_engine_cmd=(
-    cargo clippy -p frankenengine-engine --test privacy_preserving_fleet_learning_integration -- -D warnings # rch-cargo-allow: passed to run_step -> run_rch
+    cargo clippy -p frankenengine-engine --features governance-surfaces --test privacy_preserving_fleet_learning_integration -- -D warnings # rch-cargo-allow: passed to run_step -> run_rch
   )
   local -a clippy_dp_cmd=(
     cargo clippy -p dp -- -D warnings # rch-cargo-allow: passed to run_step -> run_rch
   )
   case "$mode" in
     check)
-      run_step "cargo check -p frankenengine-engine --lib --test privacy_preserving_fleet_learning_integration" \
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --lib --test privacy_preserving_fleet_learning_integration" \
         "${check_engine_cmd[@]}"
       run_step "cargo check -p dp" \
         "${check_dp_cmd[@]}"
       ;;
     test)
-      run_step "cargo test -p frankenengine-engine --test privacy_preserving_fleet_learning_integration" \
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test privacy_preserving_fleet_learning_integration" \
         "${test_integration_cmd[@]}"
       run_step "cargo test -p frankenengine-engine --lib federated_posterior_aggregation::tests::" \
         "${test_fed_cmd[@]}"
@@ -177,17 +177,17 @@ run_mode() {
         "${test_dp_int_cmd[@]}"
       ;;
     clippy)
-      run_step "cargo clippy -p frankenengine-engine --test privacy_preserving_fleet_learning_integration -- -D warnings" \
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test privacy_preserving_fleet_learning_integration -- -D warnings" \
         "${clippy_engine_cmd[@]}"
       run_step "cargo clippy -p dp -- -D warnings" \
         "${clippy_dp_cmd[@]}"
       ;;
     ci)
-      run_step "cargo check -p frankenengine-engine --lib --test privacy_preserving_fleet_learning_integration" \
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --lib --test privacy_preserving_fleet_learning_integration" \
         "${check_engine_cmd[@]}"
       run_step "cargo check -p dp" \
         "${check_dp_cmd[@]}"
-      run_step "cargo test -p frankenengine-engine --test privacy_preserving_fleet_learning_integration" \
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test privacy_preserving_fleet_learning_integration" \
         "${test_integration_cmd[@]}"
       run_step "cargo test -p frankenengine-engine --lib federated_posterior_aggregation::tests::" \
         "${test_fed_cmd[@]}"
@@ -197,7 +197,7 @@ run_mode() {
         "${test_dp_lib_cmd[@]}"
       run_step "cargo test -p dp --test secure_aggregation_integration" \
         "${test_dp_int_cmd[@]}"
-      run_step "cargo clippy -p frankenengine-engine --test privacy_preserving_fleet_learning_integration -- -D warnings" \
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test privacy_preserving_fleet_learning_integration -- -D warnings" \
         "${clippy_engine_cmd[@]}"
       run_step "cargo clippy -p dp -- -D warnings" \
         "${clippy_dp_cmd[@]}"

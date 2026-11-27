@@ -247,19 +247,19 @@ verify_bundle() {
 
 run_mode() {
   local -a check_cmd=(
-    cargo check -p frankenengine-engine --lib --test evidence_ledger_integration --bin franken_evidence_ledger_stitching # rch-cargo-allow: passed to run_step -> run_rch
+    cargo check -p frankenengine-engine --features governance-surfaces --lib --test evidence_ledger_integration --bin franken_evidence_ledger_stitching # rch-cargo-allow: passed to run_step -> run_rch
   )
   local -a lib_test_cmd=(
     cargo test -p frankenengine-engine --lib evidence_ledger::tests:: -- --nocapture # rch-cargo-allow: passed to run_step -> run_rch
   )
   local -a integration_test_cmd=(
-    cargo test -p frankenengine-engine --test evidence_ledger_integration -- --nocapture # rch-cargo-allow: passed to run_step -> run_rch
+    cargo test -p frankenengine-engine --features governance-surfaces --test evidence_ledger_integration -- --nocapture # rch-cargo-allow: passed to run_step -> run_rch
   )
   local -a clippy_cmd=(
-    cargo clippy -p frankenengine-engine --lib --test evidence_ledger_integration --bin franken_evidence_ledger_stitching -- -D warnings # rch-cargo-allow: passed to run_step -> run_rch
+    cargo clippy -p frankenengine-engine --features governance-surfaces --lib --test evidence_ledger_integration --bin franken_evidence_ledger_stitching -- -D warnings # rch-cargo-allow: passed to run_step -> run_rch
   )
   local -a run_bin_cmd=(
-    cargo run -p frankenengine-engine --bin franken_evidence_ledger_stitching -- # rch-cargo-allow: passed to run_step -> run_rch
+    cargo run -p frankenengine-engine --features governance-surfaces --bin franken_evidence_ledger_stitching -- # rch-cargo-allow: passed to run_step -> run_rch
     --artifact-dir "${run_dir}"
     --trace-id "${trace_id}"
     --decision-id "${decision_id}"
@@ -272,34 +272,34 @@ run_mode() {
   )
   case "$mode" in
     check)
-      run_step "cargo check -p frankenengine-engine --lib --test evidence_ledger_integration --bin franken_evidence_ledger_stitching" \
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --lib --test evidence_ledger_integration --bin franken_evidence_ledger_stitching" \
         "${check_cmd[@]}"
       ;;
     test)
       run_step "cargo test -p frankenengine-engine --lib evidence_ledger::tests:: -- --nocapture" \
         "${lib_test_cmd[@]}"
-      run_step "cargo test -p frankenengine-engine --test evidence_ledger_integration -- --nocapture" \
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test evidence_ledger_integration -- --nocapture" \
         "${integration_test_cmd[@]}"
       ;;
     clippy)
-      run_step "cargo clippy -p frankenengine-engine --lib --test evidence_ledger_integration --bin franken_evidence_ledger_stitching -- -D warnings" \
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --lib --test evidence_ledger_integration --bin franken_evidence_ledger_stitching -- -D warnings" \
         "${clippy_cmd[@]}"
       ;;
     run)
-      run_step "cargo run -p frankenengine-engine --bin franken_evidence_ledger_stitching -- --artifact-dir ${run_dir} --trace-id ${trace_id} --decision-id ${decision_id} --policy-id ${policy_id} --run-id ${run_id} --generated-at-utc ${generated_at_utc} --source-commit ${source_commit} --toolchain ${toolchain} --summary" \
+      run_step "cargo run -p frankenengine-engine --features governance-surfaces --bin franken_evidence_ledger_stitching -- --artifact-dir ${run_dir} --trace-id ${trace_id} --decision-id ${decision_id} --policy-id ${policy_id} --run-id ${run_id} --generated-at-utc ${generated_at_utc} --source-commit ${source_commit} --toolchain ${toolchain} --summary" \
         "${run_bin_cmd[@]}"
       verify_bundle
       ;;
     ci)
-      run_step "cargo check -p frankenengine-engine --lib --test evidence_ledger_integration --bin franken_evidence_ledger_stitching" \
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --lib --test evidence_ledger_integration --bin franken_evidence_ledger_stitching" \
         "${check_cmd[@]}"
       run_step "cargo test -p frankenengine-engine --lib evidence_ledger::tests:: -- --nocapture" \
         "${lib_test_cmd[@]}"
-      run_step "cargo test -p frankenengine-engine --test evidence_ledger_integration -- --nocapture" \
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test evidence_ledger_integration -- --nocapture" \
         "${integration_test_cmd[@]}"
-      run_step "cargo clippy -p frankenengine-engine --lib --test evidence_ledger_integration --bin franken_evidence_ledger_stitching -- -D warnings" \
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --lib --test evidence_ledger_integration --bin franken_evidence_ledger_stitching -- -D warnings" \
         "${clippy_cmd[@]}"
-      run_step "cargo run -p frankenengine-engine --bin franken_evidence_ledger_stitching -- --artifact-dir ${run_dir} --trace-id ${trace_id} --decision-id ${decision_id} --policy-id ${policy_id} --run-id ${run_id} --generated-at-utc ${generated_at_utc} --source-commit ${source_commit} --toolchain ${toolchain} --summary" \
+      run_step "cargo run -p frankenengine-engine --features governance-surfaces --bin franken_evidence_ledger_stitching -- --artifact-dir ${run_dir} --trace-id ${trace_id} --decision-id ${decision_id} --policy-id ${policy_id} --run-id ${run_id} --generated-at-utc ${generated_at_utc} --source-commit ${source_commit} --toolchain ${toolchain} --summary" \
         "${run_bin_cmd[@]}"
       verify_bundle
       ;;

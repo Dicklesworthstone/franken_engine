@@ -8,12 +8,12 @@ source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
 rch_build_timeout_sec="${RCH_BUILD_TIMEOUT_SEC:-${RCH_BUILD_TIMEOUT_SECONDS:-1800}}"
 artifact_root="${AMBIENT_MOCK_GUARD_ARTIFACT_ROOT:-artifacts/ambient_mock_guard}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
-target_dir="${CARGO_TARGET_DIR:-/var/tmp/rch_target_franken_engine_ambient_mock_guard}"
+target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_ambient_mock_guard}"
 cargo_build_jobs="${CARGO_BUILD_JOBS:-2}"
 if [[ "${artifact_root}" = /* ]]; then
   run_dir="${artifact_root}/${timestamp}"
@@ -24,9 +24,14 @@ rch_step_logs_dir="${run_dir}/rch_step_logs"
 
 mkdir -p "$run_dir" "$rch_step_logs_dir"
 
+use_rch=true
 if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for ambient mock guard heavy commands" >&2
-  exit 2
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "rch is required for ambient mock guard heavy commands" >&2
+    exit 2
+  fi
 fi
 
 if ! command -v timeout >/dev/null 2>&1; then
@@ -35,18 +40,33 @@ if ! command -v timeout >/dev/null 2>&1; then
 fi
 
 run_rch() {
-  RCH_BUILD_TIMEOUT_SEC="${rch_build_timeout_sec}" \
-    RCH_BUILD_TIMEOUT_SECONDS="${rch_build_timeout_sec}" \
+  if [[ "$use_rch" == true ]]; then
+    RCH_BUILD_TIMEOUT_SEC="${rch_build_timeout_sec}" \
+      RCH_BUILD_TIMEOUT_SECONDS="${rch_build_timeout_sec}" \
+      timeout --kill-after=30 "${rch_timeout_seconds}" \
+      rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  else
     timeout --kill-after=30 "${rch_timeout_seconds}" \
-    rch exec -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
-    "$@"
+      env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  fi
 }
 
 rch_strip_ansi() {
-  sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g' "$1"
+  sed -E $'s/\x1B\\[[0-9;]*[[:alpha:]]//g' "$1"
 }
 
 rch_remote_exit_code() {
@@ -166,7 +186,8 @@ run_step() {
   done
   shift
 
-  local log_path="${rch_step_logs_dir}/step_$(printf '%03d' "${step_index}").log"
+  local log_path
+  log_path="${rch_step_logs_dir}/step_$(printf '%03d' "${step_index}").log"
   step_index=$((step_index + 1))
   commands_run+=("${command_text}")
 
@@ -181,6 +202,14 @@ run_step() {
   if [[ "$status" -eq 124 ]]; then
     echo "rch command timed out after ${rch_timeout_seconds}s" >&2
     return 1
+  fi
+
+  if [[ "$use_rch" != true ]]; then
+    if ! remote_code_allowed "$status" "${allowed_codes[@]}"; then
+      echo "unexpected exit code ${status} for: ${command_text}" >&2
+      return 1
+    fi
+    return 0
   fi
 
   if ! rch_reject_local_fallback "$log_path"; then
@@ -214,17 +243,25 @@ run_step() {
   capture_selected_worker "$log_path"
 }
 
+test_cmd=(
+  cargo test -p frankenengine-engine --features governance-surfaces --test ambient_mock_guard # rch-cargo-allow: passed to run_step -> run_rch
+)
 run_step \
-  "cargo test -p frankenengine-engine --test ambient_mock_guard" \
+  "cargo test -p frankenengine-engine --features governance-surfaces --test ambient_mock_guard" \
   0 -- \
-  cargo test -p frankenengine-engine --test ambient_mock_guard
+  "${test_cmd[@]}"
 
+bin_cmd=(
+  cargo run -p frankenengine-engine --features governance-surfaces --bin franken_ambient_mock_guard -- --out-dir "${run_dir}" # rch-cargo-allow: passed to run_step -> run_rch
+)
 run_step \
-  "cargo run -p frankenengine-engine --bin franken_ambient_mock_guard -- --out-dir ${run_dir}" \
+  "cargo run -p frankenengine-engine --features governance-surfaces --bin franken_ambient_mock_guard -- --out-dir ${run_dir}" \
   0 2 -- \
-  cargo run -p frankenengine-engine --bin franken_ambient_mock_guard -- --out-dir "${run_dir}"
+  "${bin_cmd[@]}"
 
-sync_remote_run_dir
+if [[ "$use_rch" == true ]]; then
+  sync_remote_run_dir
+fi
 
 for artifact in \
   ambient_mock_guard_report.json \

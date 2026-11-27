@@ -473,27 +473,27 @@ run_mode() {
 
   case "$mode" in
   check)
-    run_step "cargo check -p frankenengine-engine --test franken_node_handoff_bundle" \
-      cargo check -p frankenengine-engine --test franken_node_handoff_bundle || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
+    run_step "cargo check -p frankenengine-engine --features governance-surfaces --test franken_node_handoff_bundle" \
+      cargo check -p frankenengine-engine --features governance-surfaces --test franken_node_handoff_bundle || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
     ;;
   test)
-    run_step "cargo test -p frankenengine-engine --test franken_node_handoff_bundle" \
-      cargo test -p frankenengine-engine --test franken_node_handoff_bundle || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
+    run_step "cargo test -p frankenengine-engine --features governance-surfaces --test franken_node_handoff_bundle" \
+      cargo test -p frankenengine-engine --features governance-surfaces --test franken_node_handoff_bundle || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
     ;;
   clippy)
-    run_step "cargo clippy -p frankenengine-engine --test franken_node_handoff_bundle -- -D warnings" \
-      cargo clippy -p frankenengine-engine --test franken_node_handoff_bundle -- -D warnings || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
+    run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test franken_node_handoff_bundle -- -D warnings" \
+      cargo clippy -p frankenengine-engine --features governance-surfaces --test franken_node_handoff_bundle -- -D warnings || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
     ;;
   ci)
-    run_step "cargo check -p frankenengine-engine --test franken_node_handoff_bundle" \
-      cargo check -p frankenengine-engine --test franken_node_handoff_bundle || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
+    run_step "cargo check -p frankenengine-engine --features governance-surfaces --test franken_node_handoff_bundle" \
+      cargo check -p frankenengine-engine --features governance-surfaces --test franken_node_handoff_bundle || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
     if [[ "$mode_exit" -eq 0 ]]; then
-      run_step "cargo test -p frankenengine-engine --test franken_node_handoff_bundle" \
-        cargo test -p frankenengine-engine --test franken_node_handoff_bundle || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test franken_node_handoff_bundle" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test franken_node_handoff_bundle || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
     fi
     if [[ "$mode_exit" -eq 0 ]]; then
-      run_step "cargo clippy -p frankenengine-engine --test franken_node_handoff_bundle -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test franken_node_handoff_bundle -- -D warnings || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test franken_node_handoff_bundle -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test franken_node_handoff_bundle -- -D warnings || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
     fi
     ;;
   *)

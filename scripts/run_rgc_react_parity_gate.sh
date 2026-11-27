@@ -8,7 +8,7 @@ source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
 cargo_build_jobs="${CARGO_BUILD_JOBS:-1}"
 artifact_root="${RGC_REACT_PARITY_GATE_ARTIFACT_ROOT:-artifacts/rgc_react_parity_gate}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
@@ -54,18 +54,38 @@ if ! jq -e '.' "$contract_json" >/dev/null 2>&1; then
   exit 1
 fi
 
+use_rch=true
 if ! command -v rch >/dev/null 2>&1; then
-  echo "rch is required for RGC React parity gate heavy commands" >&2
-  exit 2
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=false
+  else
+    echo "rch is required for RGC React parity gate heavy commands" >&2
+    exit 2
+  fi
 fi
 
 run_rch() {
-  timeout "${rch_timeout_seconds}" \
-    rch exec -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
-    "$@"
+  if [[ "$use_rch" == true ]]; then
+    timeout "${rch_timeout_seconds}" \
+      rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  else
+    timeout "${rch_timeout_seconds}" \
+      env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  fi
 }
 
 rch_strip_ansi() {
@@ -148,6 +168,10 @@ run_step() {
     fi
   fi
 
+  if [[ "$use_rch" != true ]]; then
+    return 0
+  fi
+
   if ! rch_reject_local_fallback "$log_path"; then
     failed_command="${command_text} (rch-local-fallback-detected)"
     return 1
@@ -200,37 +224,46 @@ validate_contract_inputs() {
 }
 
 run_mode() {
+  local -a check_cmd=(
+    cargo check -p frankenengine-engine --features governance-surfaces --test react_compile_verification_integration --test react_ssr_verification_integration --test react_mismatch_catalog_integration --test rgc_react_parity_gate # rch-cargo-allow: passed to run_step -> run_rch
+  )
+  local -a test_cmd=(
+    cargo test -p frankenengine-engine --features governance-surfaces --test react_compile_verification_integration --test react_ssr_verification_integration --test react_mismatch_catalog_integration --test rgc_react_parity_gate # rch-cargo-allow: passed to run_step -> run_rch
+  )
+  local -a clippy_cmd=(
+    cargo clippy -p frankenengine-engine --features governance-surfaces --test react_compile_verification_integration --test react_ssr_verification_integration --test react_mismatch_catalog_integration --test rgc_react_parity_gate -- -D warnings # rch-cargo-allow: passed to run_step -> run_rch
+  )
   case "$mode" in
     check)
       run_step \
-        "cargo check -p frankenengine-engine --test react_compile_verification_integration --test react_ssr_verification_integration --test react_mismatch_catalog_integration --test rgc_react_parity_gate" \
-        cargo check -p frankenengine-engine --test react_compile_verification_integration --test react_ssr_verification_integration --test react_mismatch_catalog_integration --test rgc_react_parity_gate \
+        "cargo check -p frankenengine-engine --features governance-surfaces --test react_compile_verification_integration --test react_ssr_verification_integration --test react_mismatch_catalog_integration --test rgc_react_parity_gate" \
+        "${check_cmd[@]}" \
         || return 1
       ;;
     test)
       run_step \
-        "cargo test -p frankenengine-engine --test react_compile_verification_integration --test react_ssr_verification_integration --test react_mismatch_catalog_integration --test rgc_react_parity_gate" \
-        cargo test -p frankenengine-engine --test react_compile_verification_integration --test react_ssr_verification_integration --test react_mismatch_catalog_integration --test rgc_react_parity_gate \
+        "cargo test -p frankenengine-engine --features governance-surfaces --test react_compile_verification_integration --test react_ssr_verification_integration --test react_mismatch_catalog_integration --test rgc_react_parity_gate" \
+        "${test_cmd[@]}" \
         || return 1
       ;;
     clippy)
       run_step \
-        "cargo clippy -p frankenengine-engine --test react_compile_verification_integration --test react_ssr_verification_integration --test react_mismatch_catalog_integration --test rgc_react_parity_gate -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test react_compile_verification_integration --test react_ssr_verification_integration --test react_mismatch_catalog_integration --test rgc_react_parity_gate -- -D warnings \
+        "cargo clippy -p frankenengine-engine --features governance-surfaces --test react_compile_verification_integration --test react_ssr_verification_integration --test react_mismatch_catalog_integration --test rgc_react_parity_gate -- -D warnings" \
+        "${clippy_cmd[@]}" \
         || return 1
       ;;
     ci)
       run_step \
-        "cargo check -p frankenengine-engine --test react_compile_verification_integration --test react_ssr_verification_integration --test react_mismatch_catalog_integration --test rgc_react_parity_gate" \
-        cargo check -p frankenengine-engine --test react_compile_verification_integration --test react_ssr_verification_integration --test react_mismatch_catalog_integration --test rgc_react_parity_gate \
+        "cargo check -p frankenengine-engine --features governance-surfaces --test react_compile_verification_integration --test react_ssr_verification_integration --test react_mismatch_catalog_integration --test rgc_react_parity_gate" \
+        "${check_cmd[@]}" \
         || return 1
       run_step \
-        "cargo test -p frankenengine-engine --test react_compile_verification_integration --test react_ssr_verification_integration --test react_mismatch_catalog_integration --test rgc_react_parity_gate" \
-        cargo test -p frankenengine-engine --test react_compile_verification_integration --test react_ssr_verification_integration --test react_mismatch_catalog_integration --test rgc_react_parity_gate \
+        "cargo test -p frankenengine-engine --features governance-surfaces --test react_compile_verification_integration --test react_ssr_verification_integration --test react_mismatch_catalog_integration --test rgc_react_parity_gate" \
+        "${test_cmd[@]}" \
         || return 1
       run_step \
-        "cargo clippy -p frankenengine-engine --test react_compile_verification_integration --test react_ssr_verification_integration --test react_mismatch_catalog_integration --test rgc_react_parity_gate -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test react_compile_verification_integration --test react_ssr_verification_integration --test react_mismatch_catalog_integration --test rgc_react_parity_gate -- -D warnings \
+        "cargo clippy -p frankenengine-engine --features governance-surfaces --test react_compile_verification_integration --test react_ssr_verification_integration --test react_mismatch_catalog_integration --test rgc_react_parity_gate -- -D warnings" \
+        "${clippy_cmd[@]}" \
         || return 1
       ;;
     *)

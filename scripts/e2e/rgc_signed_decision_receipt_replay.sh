@@ -30,8 +30,10 @@ export LC_ALL=C
 export LANG=C
 export LANGUAGE=C
 
-readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly PROJECT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly SCRIPT_DIR
+PROJECT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+readonly PROJECT_DIR
 cd "${PROJECT_DIR}"
 
 mode="${1:-ci}"
@@ -40,7 +42,8 @@ readonly GATE_NAME="rgc_signed_decision_receipt"
 readonly GATE_SCRIPT="${PROJECT_DIR}/scripts/run_${GATE_NAME}.sh"
 readonly MANIFEST_SCHEMA="franken-engine.rgc-signed-decision-receipt-gate.manifest.v1"
 readonly ARTIFACT_ROOT="${RGC_SIGNED_DECISION_RECEIPT_ARTIFACT_ROOT:-artifacts/signed_decision_receipt}"
-readonly REPLAY_TS="$(date -u +%Y%m%dT%H%M%SZ)"
+REPLAY_TS="$(date -u +%Y%m%dT%H%M%SZ)"
+readonly REPLAY_TS
 readonly REPLAY_DIR="${ARTIFACT_ROOT}_replay/${REPLAY_TS}"
 mkdir -p "${REPLAY_DIR}"
 

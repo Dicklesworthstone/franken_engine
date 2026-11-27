@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Real array methods through ordinary property lookup in both core profiles.
 
 use std::collections::BTreeSet;

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Regression tests for bd-fqlfw.2.11.4 — function-body completion-convention.
 //!
 //! FUNCTION-LEVEL TWIN of bd-fqlfw.2.11.1. franken-core's function-body

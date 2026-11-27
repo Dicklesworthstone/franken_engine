@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Source timers retain callable values and arguments through the event loop.
 
 use std::collections::BTreeSet;

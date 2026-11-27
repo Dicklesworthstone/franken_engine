@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Property tests for baseline interpreter execution seed consistency.
 //!
 //! Validates that lazy-seed implementation and eager baseline implementation

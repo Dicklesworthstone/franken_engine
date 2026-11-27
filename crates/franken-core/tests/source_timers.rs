@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Source timer calls reach the deterministic event loop while respecting
 //! lexical bindings and the microtask checkpoint between timer callbacks.
 

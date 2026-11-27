@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! bd-qmy52 (core mirror): `require('querystring')` and `require('os')` as
 //! pure-compute builtins.
 //!

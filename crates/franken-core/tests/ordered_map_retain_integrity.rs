@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Retain preserves mixed-key chronology and rebuilds named-key deletion indices.
 use frankenengine_core::js_string::JsString;
 use frankenengine_core::object_model::{

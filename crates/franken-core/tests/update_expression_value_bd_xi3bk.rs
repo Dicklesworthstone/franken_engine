@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Regression tests for bd-xi3bk — franken-core postfix/prefix `++`/`--` value
 //! semantics when the result is consumed.
 //!

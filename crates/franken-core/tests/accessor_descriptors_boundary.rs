@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Boundary tests for accessor descriptor support in franken-core.
 //!
 //! This test suite verifies that accessor descriptors (get/set) work correctly

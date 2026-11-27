@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Shared for-await grammar, labels and AST-only protocol operations.
 
 use frankenengine_core::ast::{Expression, Statement};

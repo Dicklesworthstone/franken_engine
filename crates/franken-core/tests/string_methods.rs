@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Native string methods exercised through parse -> lowering -> both profiles.
 
 use std::collections::BTreeSet;

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Regression tests for bd-es2ra — for-of iterator init/step must accept
 //! every object-like carrier, not only `Value::Object`, while primitives
 //! still reject with TypeError.

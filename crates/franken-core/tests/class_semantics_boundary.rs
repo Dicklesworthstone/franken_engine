@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Class semantics boundary tests for franken-core object model.
 //!
 //! Tests the ES2020 object model class semantics implementation through the public API.

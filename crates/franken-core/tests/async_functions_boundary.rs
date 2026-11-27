@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Boundary tests for async function support in franken-core.
 //!
 //! This test suite verifies that async functions, async closures, and related

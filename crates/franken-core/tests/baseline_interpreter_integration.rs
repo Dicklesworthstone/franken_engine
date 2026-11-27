@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 // Regression test for bd-ldm0f: Decision receipt extension_id propagation
 // Tests that extension_id is correctly propagated through the DecisionReceipt pipeline
 

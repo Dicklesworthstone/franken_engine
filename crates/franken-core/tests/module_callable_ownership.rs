@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Execute imported functions through the public core API. Entry programs use
 //! unrelated function tables or no local functions, exercising both retained
 //! and borrowed caller programs across module boundaries.

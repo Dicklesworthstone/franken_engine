@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Source async functions retain their execution kind, suspend at every await,
 //! and resume with their registers, lexical cells and abrupt completions intact.
 

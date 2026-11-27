@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Regression tests for bd-fqlfw.2.11.1 — IR3 register-allocation clobber.
 //!
 //! Before the fix, the IR2→IR3 lowering started binding/temporary register

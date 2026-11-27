@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Executable async-generator source retains its kind, serializes requests,
 //! and preserves activation ownership and abrupt completions across Promise jobs.
 

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Immutable global value names must resolve as identifiers before folding.
 //! Exercise the public parser/lowering/runtime path in both core profiles.
 

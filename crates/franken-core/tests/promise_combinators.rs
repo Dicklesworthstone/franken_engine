@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Source-level Promise combinators share the ordinary resolution and reaction
 //! machinery, including thenable adoption and observable microtask ordering.
 

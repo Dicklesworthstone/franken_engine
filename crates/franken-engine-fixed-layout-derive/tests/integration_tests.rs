@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use franken_engine_deterministic_derive::Deterministic;
 use franken_engine_deterministic_trait::{FixedLayout, FixedLayoutError};
 use franken_engine_fixed_layout_derive::FixedLayout;

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! bd-tu0c3 (core mirror): `require('path')` as a pure-compute builtin.
 //!
 //! Mirror of the franken-engine path-module lowering interception: a

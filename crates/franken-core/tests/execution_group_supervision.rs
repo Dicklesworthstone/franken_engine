@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Completion-driven supervision executes real native workers. Channels hold
 //! selected workers in a host hook; no timing guess substitutes for readiness.
 

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Member-target logical assignment (`o.k ||= v`, `o[k] &&= v`, `o[k] ??= v`)
 //! evaluates to the current property value when it short-circuits and to the
 //! assigned RHS otherwise. The lowering left one stack value per path and the

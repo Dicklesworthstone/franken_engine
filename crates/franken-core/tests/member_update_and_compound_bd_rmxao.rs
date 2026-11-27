@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Regression tests for bd-rmxao — franken-core member-target value semantics.
 //!
 //! Two related gaps surfaced while closing bd-xi3bk (which fixed *identifier*-

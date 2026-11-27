@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! bd-2vzgi — franken-core lone-surrogate string parity with the engine's
 //! JsString model (bd-neika), pinned end-to-end through real source
 //! execution: parse → IR0 → IR3 → QuickJsLane.

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Callable call/apply use the normal invocation, ownership and budget paths.
 
 use std::collections::BTreeSet;

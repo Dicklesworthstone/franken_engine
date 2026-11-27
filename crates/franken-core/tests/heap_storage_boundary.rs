@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Boundary tests for franken-core heap-backed own-property storage.
 
 use frankenengine_core::object_model::{

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Number semantics through the public parser -> lowering -> execution path.
 //! Expected values use ECMAScript binary64 semantics, not agreement between
 //! the two profiles (which previously shared the same wrapping-i64 defect).

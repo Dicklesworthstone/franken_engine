@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Regression tests for bd-my5ar — engine<->core completion-value divergence
 //! on a loop-accumulate function, surfaced by the bd-fqlfw.2.3.1 internal
 //! differential oracle.

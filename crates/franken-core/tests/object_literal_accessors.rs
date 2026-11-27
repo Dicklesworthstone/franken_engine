@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Real source-to-runtime accessor coverage for both native core profiles.
 
 use std::collections::BTreeSet;

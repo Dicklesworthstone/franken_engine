@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 #[test]
 fn trybuild() {
     let t = trybuild::TestCases::new();

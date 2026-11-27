@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Executable source and IR Promise jobs, including closure state, exceptions,
 //! pending chains, and both core interpreter profiles.
 

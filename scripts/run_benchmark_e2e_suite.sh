@@ -5,10 +5,10 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
 # Use a per-process workspace target dir by default to avoid remote /tmp
 # exhaustion and cross-agent cargo lock contention on shared targets.
-default_target_dir="/data/projects/franken_engine/target_rch_benchmark_e2e_suite_${$}"
+default_target_dir="${root_dir}/target_rch_benchmark_e2e_suite_${$}"
 target_dir="${CARGO_TARGET_DIR:-${default_target_dir}}"
 artifact_root="${BENCHMARK_E2E_ARTIFACT_ROOT:-artifacts/benchmark_e2e_suite}"
 component="${BENCHMARK_E2E_COMPONENT:-benchmark_e2e_suite}"
@@ -34,13 +34,30 @@ suite_commands_path="${run_dir}/suite_commands.txt"
 
 mkdir -p "$run_dir"
 
-if ! command -v rch >/dev/null 2>&1; then
+if ! command -v rch >/dev/null 2>&1 \
+  && [[ "${GITHUB_ACTIONS:-}" != "true" && "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" != "1" ]]; then
   echo "error: rch is required for benchmark e2e suite commands" >&2
   exit 1
 fi
 
 run_rch() {
-  rch exec -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "$@"
+  if command -v rch >/dev/null 2>&1; then
+    rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
+      "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+      "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+      "$@"
+  else
+    env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
+      "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+      "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+      "$@" # rch-cargo-allow: local CI / explicit opt-in fallback
+  fi
 }
 
 benchmark_artifacts_complete() {
@@ -137,8 +154,8 @@ run_rch_strict_logged() {
   local line
 
   kill_fallback_processes() {
-    local attempt
-    for attempt in 1 2 3 4 5; do
+    local _attempt
+    for _attempt in 1 2 3 4 5; do
       pkill -f "CARGO_TARGET_DIR=${target_dir}" 2>/dev/null || true
       pkill -f "${target_dir}" 2>/dev/null || true
       sleep 0.2
@@ -174,8 +191,25 @@ run_rch_strict_logged() {
   reader_pid=$!
 
   if [[ "$step_timeout_seconds" -gt 0 ]]; then
-    timeout --signal=TERM --kill-after=30s "${step_timeout_seconds}" \
-      rch exec -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "$@" >"$fifo_path" 2>&1 &
+    if command -v rch >/dev/null 2>&1; then
+      timeout --signal=TERM --kill-after=30s "${step_timeout_seconds}" \
+        rch exec --require-remote -- env \
+        "RUSTUP_TOOLCHAIN=${toolchain}" \
+        "CARGO_TARGET_DIR=${target_dir}" \
+        "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
+        "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+        "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+        "$@" >"$fifo_path" 2>&1 &
+    else
+      timeout --signal=TERM --kill-after=30s "${step_timeout_seconds}" \
+        env \
+        "RUSTUP_TOOLCHAIN=${toolchain}" \
+        "CARGO_TARGET_DIR=${target_dir}" \
+        "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
+        "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+        "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+        "$@" >"$fifo_path" 2>&1 & # rch-cargo-allow: local CI / explicit opt-in fallback
+    fi
   else
     run_rch "$@" >"$fifo_path" 2>&1 &
   fi
@@ -203,7 +237,8 @@ run_step() {
   shift
   local command_text="$1"
   shift
-  local step_log_path="${run_dir}/step_$(printf '%03d' "$step_log_index").log"
+  local step_log_path
+  step_log_path="${run_dir}/step_$(printf '%03d' "$step_log_index").log"
   step_log_index=$((step_log_index + 1))
   commands_run+=("$command_text")
   echo "==> $command_text"
@@ -234,11 +269,12 @@ run_step() {
 }
 
 run_report_bridge() {
-  run_step "$report_timeout_seconds" "FRANKEN_BENCH_E2E_OUTPUT_DIR=${run_dir} cargo test -p frankenengine-engine --test benchmark_e2e_integration benchmark_e2e_script_emits_artifacts_to_env_dir -- --exact --nocapture (+ artifact bridge)" \
+  local bridge_label="FRANKEN_BENCH_E2E_OUTPUT_DIR=${run_dir} cargo test -p frankenengine-engine --test benchmark_e2e_integration benchmark_e2e_script_emits_artifacts_to_env_dir -- --exact --nocapture (+ artifact bridge)" # rch-cargo-allow: display label for run_step -> run_rch
+  local -a bridge_cmd=(cargo test -p frankenengine-engine --test benchmark_e2e_integration benchmark_e2e_script_emits_artifacts_to_env_dir -- --exact --nocapture) # rch-cargo-allow: delegated to run_step -> run_rch
+  run_step "$report_timeout_seconds" "$bridge_label" \
     env FRANKEN_BENCH_E2E_OUTPUT_DIR="${run_dir}" \
     FRANKEN_BENCH_E2E_ARTIFACT_BRIDGE=1 \
-    cargo test -p frankenengine-engine --test benchmark_e2e_integration \
-    benchmark_e2e_script_emits_artifacts_to_env_dir -- --exact --nocapture || return 1
+    "${bridge_cmd[@]}" || return 1
 
   decode_benchmark_artifacts_from_logs || true
   benchmark_artifacts_complete
@@ -257,13 +293,14 @@ ensure_benchmark_artifacts_complete() {
 
 run_check() {
   run_step "$check_timeout_seconds" "cargo check -p frankenengine-engine --test benchmark_e2e --test benchmark_e2e_integration" \
-    cargo check -p frankenengine-engine --test benchmark_e2e --test benchmark_e2e_integration
+    cargo check -p frankenengine-engine --test benchmark_e2e --test benchmark_e2e_integration # rch-cargo-allow: delegated to run_step -> run_rch
 }
 
 run_test() {
-  run_step "$test_timeout_seconds" "FRANKEN_BENCH_E2E_OUTPUT_DIR=${run_dir} cargo test -p frankenengine-engine --test benchmark_e2e --test benchmark_e2e_integration" \
+  local test_label="FRANKEN_BENCH_E2E_OUTPUT_DIR=${run_dir} cargo test -p frankenengine-engine --test benchmark_e2e --test benchmark_e2e_integration" # rch-cargo-allow: display label for run_step -> run_rch
+  run_step "$test_timeout_seconds" "$test_label" \
     env FRANKEN_BENCH_E2E_OUTPUT_DIR="${run_dir}" \
-    cargo test -p frankenengine-engine --test benchmark_e2e --test benchmark_e2e_integration
+    cargo test -p frankenengine-engine --test benchmark_e2e --test benchmark_e2e_integration # rch-cargo-allow: delegated to run_step -> run_rch
   if ! ensure_benchmark_artifacts_complete; then
     echo "error: benchmark artifact contract missing after test mode" >&2
     failed_command="test_artifact_validation"
@@ -273,7 +310,7 @@ run_test() {
 
 run_clippy() {
   run_step "$clippy_timeout_seconds" "cargo clippy -p frankenengine-engine --test benchmark_e2e --test benchmark_e2e_integration -- -D warnings" \
-    cargo clippy -p frankenengine-engine --test benchmark_e2e --test benchmark_e2e_integration -- -D warnings
+    cargo clippy -p frankenengine-engine --test benchmark_e2e --test benchmark_e2e_integration -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
 }
 
 run_report() {

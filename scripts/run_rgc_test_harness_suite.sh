@@ -8,13 +8,13 @@ source "${root_dir}/scripts/e2e/parser_deterministic_env.sh"
 parser_frontier_bootstrap_env
 
 mode="${1:-ci}"
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
 artifact_root="${RGC_TEST_HARNESS_ARTIFACT_ROOT:-artifacts/rgc_test_harness}"
 rch_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
 # Use a stable gate target dir by default so rch workers can reuse incremental
 # artifacts across runs instead of recompiling from a cold directory each time.
-default_target_dir="/data/projects/franken_engine/target_rch_rgc_test_harness"
+default_target_dir="${root_dir}/target_rch_rgc_test_harness"
 target_dir="${CARGO_TARGET_DIR:-${default_target_dir}}"
 run_dir="${artifact_root}/${timestamp}"
 manifest_path="${run_dir}/run_manifest.json"
@@ -30,17 +30,32 @@ replay_command="./scripts/e2e/rgc_test_harness_replay.sh ${mode}"
 
 mkdir -p "$run_dir"
 
-if ! command -v rch >/dev/null 2>&1; then
+if ! command -v rch >/dev/null 2>&1 \
+  && [[ "${GITHUB_ACTIONS:-}" != "true" && "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" != "1" ]]; then
   echo "rch is required for RGC test harness heavy commands" >&2
   exit 2
 fi
 
 run_rch() {
-  timeout "${rch_timeout_seconds}" \
-    rch exec -- env \
-    "RUSTUP_TOOLCHAIN=${toolchain}" \
-    "CARGO_TARGET_DIR=${target_dir}" \
-    "$@"
+  if command -v rch >/dev/null 2>&1; then
+    timeout "${rch_timeout_seconds}" \
+      rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
+      "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+      "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+      "$@"
+  else
+    timeout "${rch_timeout_seconds}" \
+      env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
+      "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+      "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
+      "$@" # rch-cargo-allow: local CI / explicit opt-in fallback
+  fi
 }
 
 rch_remote_exit_code() {
@@ -112,27 +127,27 @@ run_mode() {
   case "$mode" in
     check)
       run_step "cargo check -p frankenengine-engine --lib --test rgc_test_harness_integration" \
-        cargo check -p frankenengine-engine --lib --test rgc_test_harness_integration
+        cargo check -p frankenengine-engine --lib --test rgc_test_harness_integration # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     test)
       run_step "cargo test -p frankenengine-engine --test rgc_test_harness_integration" \
-        cargo test -p frankenengine-engine --test rgc_test_harness_integration
+        cargo test -p frankenengine-engine --test rgc_test_harness_integration # rch-cargo-allow: delegated to run_step -> run_rch
       run_step "cargo test -p frankenengine-engine --lib rgc_test_harness::tests::" \
-        cargo test -p frankenengine-engine --lib rgc_test_harness::tests::
+        cargo test -p frankenengine-engine --lib rgc_test_harness::tests:: # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     clippy)
       run_step "cargo clippy -p frankenengine-engine --test rgc_test_harness_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test rgc_test_harness_integration -- -D warnings
+        cargo clippy -p frankenengine-engine --test rgc_test_harness_integration -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     ci)
       run_step "cargo check -p frankenengine-engine --lib --test rgc_test_harness_integration" \
-        cargo check -p frankenengine-engine --lib --test rgc_test_harness_integration
+        cargo check -p frankenengine-engine --lib --test rgc_test_harness_integration # rch-cargo-allow: delegated to run_step -> run_rch
       run_step "cargo test -p frankenengine-engine --test rgc_test_harness_integration" \
-        cargo test -p frankenengine-engine --test rgc_test_harness_integration
+        cargo test -p frankenengine-engine --test rgc_test_harness_integration # rch-cargo-allow: delegated to run_step -> run_rch
       run_step "cargo test -p frankenengine-engine --lib rgc_test_harness::tests::" \
-        cargo test -p frankenengine-engine --lib rgc_test_harness::tests::
+        cargo test -p frankenengine-engine --lib rgc_test_harness::tests:: # rch-cargo-allow: delegated to run_step -> run_rch
       run_step "cargo clippy -p frankenengine-engine --test rgc_test_harness_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test rgc_test_harness_integration -- -D warnings
+        cargo clippy -p frankenengine-engine --test rgc_test_harness_integration -- -D warnings # rch-cargo-allow: delegated to run_step -> run_rch
       ;;
     *)
       echo "usage: $0 [check|test|clippy|ci]" >&2

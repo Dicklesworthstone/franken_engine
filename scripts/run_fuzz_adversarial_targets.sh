@@ -7,7 +7,7 @@ cd "$root_dir"
 mode="${1:-ci}"
 default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${root_dir}/rust-toolchain.toml" 2>/dev/null | head -n 1)"
 toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
-target_dir="${CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_fuzz_adversarial}"
+target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_fuzz_adversarial}"
 fuzz_time_seconds="${FUZZ_TIME_SECONDS:-60}"
 rss_limit_mb="${FUZZ_RSS_LIMIT_MB:-2048}"
 artifact_root="${FUZZ_ADVERSARIAL_ARTIFACT_ROOT:-artifacts/fuzz_adversarial}"
@@ -30,9 +30,21 @@ fi
 
 run_rch() {
   if [[ "$use_local_ci_runner" == true ]]; then
-    env "RUSTUP_TOOLCHAIN=$toolchain" "CARGO_TARGET_DIR=$target_dir" "$@"
+    env \
+      "RUSTUP_TOOLCHAIN=$toolchain" \
+      "CARGO_TARGET_DIR=$target_dir" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
   else
-    rch exec -- env "RUSTUP_TOOLCHAIN=$toolchain" "CARGO_TARGET_DIR=$target_dir" "$@"
+    rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=$toolchain" \
+      "CARGO_TARGET_DIR=$target_dir" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
   fi
 }
 
@@ -103,22 +115,22 @@ run_fuzz_targets() {
 run_mode() {
   case "$mode" in
     check)
-      run_step "cargo check -p frankenengine-engine --test fuzz_adversarial" \
-        cargo check -p frankenengine-engine --test fuzz_adversarial # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test fuzz_adversarial" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test fuzz_adversarial # rch-cargo-allow: executed via run_step -> run_rch
       build_targets
       ;;
     test)
-      run_step "cargo test -p frankenengine-engine --test fuzz_adversarial" \
-        cargo test -p frankenengine-engine --test fuzz_adversarial # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test fuzz_adversarial" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test fuzz_adversarial # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     fuzz)
       run_fuzz_targets
       ;;
     ci)
-      run_step "cargo check -p frankenengine-engine --test fuzz_adversarial" \
-        cargo check -p frankenengine-engine --test fuzz_adversarial # rch-cargo-allow: executed via run_step -> run_rch
-      run_step "cargo test -p frankenengine-engine --test fuzz_adversarial" \
-        cargo test -p frankenengine-engine --test fuzz_adversarial # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test fuzz_adversarial" \
+        cargo check -p frankenengine-engine --features governance-surfaces --test fuzz_adversarial # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test fuzz_adversarial" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test fuzz_adversarial # rch-cargo-allow: executed via run_step -> run_rch
       build_targets
       run_fuzz_targets
       ;;

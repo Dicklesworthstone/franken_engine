@@ -504,27 +504,27 @@ run_mode() {
 
   case "$mode" in
   check)
-    run_step "cargo check -p frankenengine-engine --lib --test docs_accuracy_gate_integration" \
-      cargo check -p frankenengine-engine --lib --test docs_accuracy_gate_integration || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
+    run_step "cargo check -p frankenengine-engine --features governance-surfaces --lib --test docs_accuracy_gate_integration" \
+      cargo check -p frankenengine-engine --features governance-surfaces --lib --test docs_accuracy_gate_integration || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
     ;;
   test)
-    run_step "cargo test -p frankenengine-engine --test docs_accuracy_gate_integration" \
-      cargo test -p frankenengine-engine --test docs_accuracy_gate_integration || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
+    run_step "cargo test -p frankenengine-engine --features governance-surfaces --test docs_accuracy_gate_integration" \
+      cargo test -p frankenengine-engine --features governance-surfaces --test docs_accuracy_gate_integration || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
     ;;
   clippy)
-    run_step "cargo clippy -p frankenengine-engine --lib --test docs_accuracy_gate_integration -- -D warnings" \
-      cargo clippy -p frankenengine-engine --lib --test docs_accuracy_gate_integration -- -D warnings || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
+    run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --lib --test docs_accuracy_gate_integration -- -D warnings" \
+      cargo clippy -p frankenengine-engine --features governance-surfaces --lib --test docs_accuracy_gate_integration -- -D warnings || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
     ;;
   ci)
-    run_step "cargo check -p frankenengine-engine --lib --test docs_accuracy_gate_integration" \
-      cargo check -p frankenengine-engine --lib --test docs_accuracy_gate_integration || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
+    run_step "cargo check -p frankenengine-engine --features governance-surfaces --lib --test docs_accuracy_gate_integration" \
+      cargo check -p frankenengine-engine --features governance-surfaces --lib --test docs_accuracy_gate_integration || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
     if [[ "$mode_exit" -eq 0 ]]; then
-      run_step "cargo test -p frankenengine-engine --test docs_accuracy_gate_integration" \
-        cargo test -p frankenengine-engine --test docs_accuracy_gate_integration || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test docs_accuracy_gate_integration" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test docs_accuracy_gate_integration || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
     fi
     if [[ "$mode_exit" -eq 0 ]]; then
-      run_step "cargo clippy -p frankenengine-engine --lib --test docs_accuracy_gate_integration -- -D warnings" \
-        cargo clippy -p frankenengine-engine --lib --test docs_accuracy_gate_integration -- -D warnings || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --lib --test docs_accuracy_gate_integration -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --lib --test docs_accuracy_gate_integration -- -D warnings || mode_exit=$? # rch-cargo-allow: delegated to run_step -> run_rch
     fi
     ;;
   *)

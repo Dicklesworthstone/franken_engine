@@ -11,7 +11,7 @@ rch_exec_timeout_seconds="${RCH_EXEC_TIMEOUT_SECONDS:-900}"
 rch_build_timeout_sec="${RCH_BUILD_TIMEOUT_SEC:-${RCH_BUILD_TIMEOUT_SECONDS:-300}}"
 artifact_root="${ARBITRARY_JS_TS_WORKLOAD_CORPUS_ARTIFACT_ROOT:-artifacts/rgc_arbitrary_js_ts_workload_corpus}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
-target_dir="${CARGO_TARGET_DIR:-/var/tmp/rch_target_franken_engine_arbitrary_js_ts_workload_corpus}"
+target_dir="${CARGO_TARGET_DIR:-${root_dir}/target_rch_arbitrary_js_ts_workload_corpus}"
 cargo_build_jobs="${CARGO_BUILD_JOBS:-2}"
 run_dir="${artifact_root}/${timestamp}"
 manifest_path="${run_dir}/run_manifest.json"
@@ -25,7 +25,7 @@ mkdir -p "$run_dir" "$step_logs_dir"
 
 use_local_ci_runner=false
 if ! command -v rch >/dev/null 2>&1; then
-  if [[ "${GITHUB_ACTIONS:-false}" == "true" ]]; then
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
     use_local_ci_runner=true
   else
     echo "rch is required for arbitrary JS/TS workload corpus heavy commands" >&2
@@ -46,6 +46,9 @@ run_rch() {
       "RUSTUP_TOOLCHAIN=${toolchain}" \
       "CARGO_TARGET_DIR=${target_dir}" \
       "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
       "$@" || rc=$?
     printf 'Remote command finished: exit=%s\n' "$rc"
     return "$rc"
@@ -53,15 +56,18 @@ run_rch() {
   RCH_BUILD_TIMEOUT_SEC="${rch_build_timeout_sec}" \
     RCH_BUILD_TIMEOUT_SECONDS="${rch_build_timeout_sec}" \
     timeout --kill-after=30 "${rch_exec_timeout_seconds}" \
-    rch exec -- env \
+    rch exec --require-remote -- env \
     "RUSTUP_TOOLCHAIN=${toolchain}" \
     "CARGO_TARGET_DIR=${target_dir}" \
     "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+    "CARGO_INCREMENTAL=0" \
+    "CARGO_PROFILE_DEV_DEBUG=0" \
+    "CARGO_PROFILE_TEST_DEBUG=0" \
     "$@"
 }
 
 rch_strip_ansi() {
-  sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g' "$1"
+  sed -E $'s/\x1B\\[[0-9;]*[[:alpha:]]//g' "$1"
 }
 
 rch_reject_local_fallback() {
@@ -114,7 +120,7 @@ kill_descendants() {
     fi
     kill_descendants "$child_pid"
     kill "$child_pid" 2>/dev/null || true
-  done < <(ps -o pid= --ppid "$parent_pid" 2>/dev/null || true)
+  done < <(pgrep -P "$parent_pid" 2>/dev/null || ps -o pid= --ppid "$parent_pid" 2>/dev/null || true)
 }
 
 declare -a commands_run=()
@@ -253,8 +259,8 @@ run_mode() {
         cargo test -p frankenengine-engine --test arbitrary_js_ts_workload_corpus # rch-cargo-allow: executed via run_step -> run_rch
       run_step "cargo clippy -p frankenengine-engine --test arbitrary_js_ts_workload_corpus -- -D warnings" \
         cargo clippy -p frankenengine-engine --test arbitrary_js_ts_workload_corpus -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
-      run_step "cargo run -p frankenengine-engine --bin franken_workload_corpus_gate -- --out-dir ${run_dir}/gate_artifacts" \
-        cargo run -p frankenengine-engine --bin franken_workload_corpus_gate -- --out-dir "${run_dir}/gate_artifacts" # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo run -p frankenengine-engine --features governance-surfaces --bin franken_workload_corpus_gate -- --out-dir ${run_dir}/gate_artifacts" \
+        cargo run -p frankenengine-engine --features governance-surfaces --bin franken_workload_corpus_gate -- --out-dir "${run_dir}/gate_artifacts" # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     *)
       echo "usage: $0 [check|test|clippy|ci]" >&2

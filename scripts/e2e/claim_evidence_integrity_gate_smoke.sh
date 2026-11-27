@@ -67,11 +67,22 @@ if jq -e . "${run_dir}/events.jsonl" >/dev/null 2>&1; then pass "events.jsonl va
 grep -q '"event":"gate.start"' "${run_dir}/events.jsonl" && pass "events has gate.start" || fail "events missing gate.start"
 grep -q '"event":"gate.end"' "${run_dir}/events.jsonl" && pass "events has gate.end" || fail "events missing gate.end"
 
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  fi
+}
+
 # ---------------------------------------------------------------------------
 # 2. Content hashes match the bytes on disk
 # ---------------------------------------------------------------------------
 recorded="$(jq -r '.content_hashes."audit_report.txt"' "${run_dir}/run_manifest.json")"
-actual="$(sha256sum "${run_dir}/audit_report.txt" | cut -d' ' -f1)"
+actual="$(sha256_file "${run_dir}/audit_report.txt")"
 [[ "${recorded}" == "${actual}" ]] && pass "audit_report content hash matches" || fail "audit_report hash mismatch (manifest=${recorded} actual=${actual})"
 
 # ---------------------------------------------------------------------------

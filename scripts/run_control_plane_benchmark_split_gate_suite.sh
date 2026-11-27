@@ -31,7 +31,7 @@ policy_id="policy-cp-benchmark-split-v1"
 component="control_plane_benchmark_split_gate_suite"
 scenario_id="bd-3nr.1.5.2"
 replay_command="./scripts/e2e/control_plane_benchmark_split_gate_replay.sh ${mode}"
-report_command="cargo run -p frankenengine-engine --bin franken_control_plane_benchmark_split_report -- --out-dir ${run_dir}"
+report_command="cargo run -p frankenengine-engine --features governance-surfaces --bin franken_control_plane_benchmark_split_report -- --out-dir ${run_dir}"
 
 mkdir -p "$run_dir" "$step_logs_dir"
 
@@ -49,13 +49,25 @@ run_rch() {
   if [[ "$use_local_ci_runner" == true ]]; then
     local rc=0
     timeout "${rch_timeout_seconds}" \
-      env "RUSTUP_TOOLCHAIN=$toolchain" "CARGO_TARGET_DIR=$target_dir" "$@" || rc=$?
+      env \
+      "RUSTUP_TOOLCHAIN=$toolchain" \
+      "CARGO_TARGET_DIR=$target_dir" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@" || rc=$?
     printf 'Remote command finished: exit=%s\n' "$rc"
     return "$rc"
   fi
   RCH_EXEC_TIMEOUT_SECONDS="${rch_timeout_seconds}" \
   timeout "${rch_timeout_seconds}" \
-    rch exec -- env "RUSTUP_TOOLCHAIN=$toolchain" "CARGO_TARGET_DIR=$target_dir" "$@"
+    rch exec --require-remote -- env \
+    "RUSTUP_TOOLCHAIN=$toolchain" \
+    "CARGO_TARGET_DIR=$target_dir" \
+    "CARGO_INCREMENTAL=0" \
+    "CARGO_PROFILE_DEV_DEBUG=0" \
+    "CARGO_PROFILE_TEST_DEBUG=0" \
+    "$@"
 }
 
 rch_reject_local_fallback() {
@@ -131,33 +143,33 @@ run_mode() {
   case "$mode" in
     bundle)
       run_step "${report_command}" \
-        cargo run -p frankenengine-engine --bin franken_control_plane_benchmark_split_report -- --out-dir "${run_dir}" # rch-cargo-allow: executed via run_step -> run_rch
+        cargo run -p frankenengine-engine --features governance-surfaces --bin franken_control_plane_benchmark_split_report -- --out-dir "${run_dir}" # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     check)
       run_step "${report_command}" \
-        cargo run -p frankenengine-engine --bin franken_control_plane_benchmark_split_report -- --out-dir "${run_dir}" # rch-cargo-allow: executed via run_step -> run_rch
+        cargo run -p frankenengine-engine --features governance-surfaces --bin franken_control_plane_benchmark_split_report -- --out-dir "${run_dir}" # rch-cargo-allow: executed via run_step -> run_rch
       run_step "cargo check -p frankenengine-engine --lib" \
         cargo check -p frankenengine-engine --lib # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     test)
       run_step "${report_command}" \
-        cargo run -p frankenengine-engine --bin franken_control_plane_benchmark_split_report -- --out-dir "${run_dir}" # rch-cargo-allow: executed via run_step -> run_rch
-      run_step "cargo test -p frankenengine-engine --test control_plane_benchmark_split_gate" \
-        cargo test -p frankenengine-engine --test control_plane_benchmark_split_gate # rch-cargo-allow: executed via run_step -> run_rch
+        cargo run -p frankenengine-engine --features governance-surfaces --bin franken_control_plane_benchmark_split_report -- --out-dir "${run_dir}" # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test control_plane_benchmark_split_gate" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test control_plane_benchmark_split_gate # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     clippy)
       run_step "${report_command}" \
-        cargo run -p frankenengine-engine --bin franken_control_plane_benchmark_split_report -- --out-dir "${run_dir}" # rch-cargo-allow: executed via run_step -> run_rch
-      run_step "cargo clippy -p frankenengine-engine --test control_plane_benchmark_split_gate -- -D warnings" \
-        cargo clippy -p frankenengine-engine --test control_plane_benchmark_split_gate -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
+        cargo run -p frankenengine-engine --features governance-surfaces --bin franken_control_plane_benchmark_split_report -- --out-dir "${run_dir}" # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test control_plane_benchmark_split_gate -- -D warnings" \
+        cargo clippy -p frankenengine-engine --features governance-surfaces --test control_plane_benchmark_split_gate -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     ci)
       run_step "${report_command}" \
-        cargo run -p frankenengine-engine --bin franken_control_plane_benchmark_split_report -- --out-dir "${run_dir}" # rch-cargo-allow: executed via run_step -> run_rch
+        cargo run -p frankenengine-engine --features governance-surfaces --bin franken_control_plane_benchmark_split_report -- --out-dir "${run_dir}" # rch-cargo-allow: executed via run_step -> run_rch
       run_step "cargo check -p frankenengine-engine --lib" \
         cargo check -p frankenengine-engine --lib # rch-cargo-allow: executed via run_step -> run_rch
-      run_step "cargo test -p frankenengine-engine --test control_plane_benchmark_split_gate" \
-        cargo test -p frankenengine-engine --test control_plane_benchmark_split_gate # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test control_plane_benchmark_split_gate" \
+        cargo test -p frankenengine-engine --features governance-surfaces --test control_plane_benchmark_split_gate # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     *)
       echo "usage: $0 [bundle|check|test|clippy|ci]" >&2

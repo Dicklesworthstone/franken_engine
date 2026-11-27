@@ -120,9 +120,17 @@ toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
 
 run_rch_cargo() {
   if command -v rch >/dev/null 2>&1 && [[ "${GITHUB_ACTIONS:-false}" != "true" ]]; then
-    rch exec -- env "RUSTUP_TOOLCHAIN=${toolchain}" "$@"
+    rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "$@"
   elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
-    env "RUSTUP_TOOLCHAIN=${toolchain}" "$@"
+    env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "$@"
   else
     echo "rch is required to build franken_evidence_manifest outside GitHub Actions (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 to opt in locally)" >&2
     return 2
@@ -132,11 +140,11 @@ run_rch_cargo() {
 if [[ -z "${bin:-}" ]]; then
   echo "building franken_evidence_manifest ..." >&2
   if command -v rch >/dev/null 2>&1 && [[ "${GITHUB_ACTIONS:-false}" != "true" ]]; then
-    printf 'rch exec -- env RUSTUP_TOOLCHAIN=%q cargo build -p frankenengine-engine --bin franken_evidence_manifest\n' "$toolchain" >>"$commands_path"
+    printf 'rch exec --require-remote -- env RUSTUP_TOOLCHAIN=%q CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo build -p frankenengine-engine --features governance-surfaces --bin franken_evidence_manifest\n' "$toolchain" >>"$commands_path"
   else
-    printf 'env RUSTUP_TOOLCHAIN=%q cargo build -p frankenengine-engine --bin franken_evidence_manifest\n' "$toolchain" >>"$commands_path"
+    printf 'env RUSTUP_TOOLCHAIN=%q CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo build -p frankenengine-engine --features governance-surfaces --bin franken_evidence_manifest\n' "$toolchain" >>"$commands_path"
   fi
-  run_rch_cargo cargo build -p frankenengine-engine --bin franken_evidence_manifest >>"$preflight_log" 2>&1
+  run_rch_cargo cargo build -p frankenengine-engine --features governance-surfaces --bin franken_evidence_manifest >>"$preflight_log" 2>&1 # rch-cargo-allow: delegated to run_rch_cargo
   bin="target/debug/franken_evidence_manifest"
 fi
 printf 'located audit binary: %s\n' "$bin" >>"$preflight_log"

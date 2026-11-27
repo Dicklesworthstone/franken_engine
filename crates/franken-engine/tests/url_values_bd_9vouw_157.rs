@@ -14,7 +14,9 @@
 //!
 //! No-claim: `URL(...)` without `new` constructs instead of throwing a
 //! TypeError; URL.prototype has no accessors of its own (instances answer
-//! href, host, ...); URL.createObjectURL and revokeObjectURL are not covered.
+//! href, host, ...). `URL.createObjectURL`, `URL.revokeObjectURL`, and
+//! `buffer.resolveObjectURL` share a deterministic per-interpreter Blob
+//! registry (bd-cskfd).
 //! bd-9vouw.168: URL arguments and setters now perform observable USVString
 //! conversion, including user hooks, exact order and abrupt completions.
 
@@ -518,6 +520,227 @@ fn url_conversions_retain_secret_observations_across_hooks_setters_and_catch() {
                 let execution = core.execute(&module).expect("URL label execution");
                 assert_eq!(&execution.value, expected, "{source}");
                 assert_eq!(execution.completion_label, Label::Secret, "{source}");
+                assert_eq!(
+                    core.estimated_memory_bytes(),
+                    core.recompute_estimated_memory_bytes()
+                );
+            }
+        }
+    }
+}
+
+/// bd-cskfd: URL.createObjectURL / URL.revokeObjectURL / buffer.resolveObjectURL
+/// parity with Node (surface descriptors, deterministic RFC 4122 v4 UUID shape,
+/// cloned Blob resolution, Blob subclassing, URL & toString() coercion, and
+/// exact Node error classes/codes across QuickJS/V8 lanes and GC stress).
+#[test]
+fn url_object_urls_match_node_across_script_and_commonjs_bd_cskfd() {
+    let source = r#"
+const { Blob, resolveObjectURL } = require('buffer');
+const dCreate = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
+const dRevoke = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL');
+const own = Object.getOwnPropertyNames(URL).sort().join(',');
+const b = new Blob(['hello'], { type: 'TEXT/Plain' });
+b.tag = 'orig';
+const u1 = URL.createObjectURL(b);
+const u2 = URL.createObjectURL(b);
+const uuidOk = /^blob:nodedata:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(u1);
+const r1 = resolveObjectURL(u1);
+const r2 = resolveObjectURL(new URL(u1));
+URL.revokeObjectURL(u1);
+const afterRevoke1 = resolveObjectURL(u1);
+const stillLive2 = resolveObjectURL({ toString() { return u2; } });
+URL.revokeObjectURL({ toString() { return u2; } });
+const afterRevoke2 = resolveObjectURL(u2);
+URL.revokeObjectURL(u1);
+URL.revokeObjectURL('not-a-url');
+URL.revokeObjectURL(123);
+URL.revokeObjectURL(undefined);
+URL.revokeObjectURL(null);
+const badResolve = [
+  resolveObjectURL(),
+  resolveObjectURL(undefined),
+  resolveObjectURL(null),
+  resolveObjectURL(123),
+  resolveObjectURL('blob:nodedata:missing'),
+].map(String).join(',');
+class SubBlob extends Blob {
+  constructor(parts, name, opts) { super(parts, opts); this.name = name; }
+}
+const sb = new SubBlob(['sub'], 'a.txt', { type: 'text/x' });
+const usb = URL.createObjectURL(sb);
+const rsb = resolveObjectURL(usb);
+URL.revokeObjectURL(usb);
+const errs = [];
+for (const bad of [undefined, null, {}, 'hi', 42, new Uint8Array([1])]) {
+  try { URL.createObjectURL(bad); errs.push('no-throw'); }
+  catch (e) { errs.push((e instanceof TypeError) + ':' + e.code + ':' + e.message.startsWith('The "obj" argument must be an instance of Blob. Received ')); }
+}
+try { URL.revokeObjectURL(); errs.push('no-throw'); }
+catch (e) { errs.push((e instanceof TypeError) + ':' + e.code); }
+try { URL.revokeObjectURL(Symbol('x')); errs.push('no-throw'); }
+catch (e) { errs.push((e instanceof TypeError) + ':' + String(e.code)); }
+try { resolveObjectURL(Symbol('x')); errs.push('no-throw'); }
+catch (e) { errs.push((e instanceof TypeError) + ':' + String(e.code)); }
+Promise.all([r1.text(), r2.text(), stillLive2.text(), rsb.text()]).then((texts) => {
+  console.log([
+    typeof URL.createObjectURL,
+    typeof URL.revokeObjectURL,
+    typeof resolveObjectURL,
+    URL.createObjectURL.name,
+    URL.revokeObjectURL.name,
+    resolveObjectURL.name,
+    URL.createObjectURL.length,
+    URL.revokeObjectURL.length,
+    resolveObjectURL.length,
+    dCreate.writable && dCreate.enumerable && dCreate.configurable,
+    dRevoke.writable && dRevoke.enumerable && dRevoke.configurable,
+    own,
+    u1.length,
+    u1 !== u2,
+    uuidOk,
+    r1 instanceof Blob,
+    r1 !== b,
+    r1 !== r2,
+    r1.size,
+    r1.type,
+    String(r1.tag),
+    String(afterRevoke1),
+    String(afterRevoke2),
+    badResolve,
+    rsb instanceof Blob,
+    rsb instanceof SubBlob,
+    rsb.size,
+    rsb.type,
+    String(rsb.name),
+    texts.join('/'),
+    errs.join('|'),
+  ].join(' '));
+});
+"#;
+    let expected = "function function function createObjectURL revokeObjectURL resolveObjectURL 1 1 1 true true canParse,createObjectURL,length,name,parse,prototype,revokeObjectURL 50 true true true true true 5 text/plain undefined undefined undefined undefined,undefined,undefined,undefined,undefined true false 3 text/x undefined hello/hello/hello/sub true:ERR_INVALID_ARG_TYPE:true|true:ERR_INVALID_ARG_TYPE:true|true:ERR_INVALID_ARG_TYPE:true|true:ERR_INVALID_ARG_TYPE:true|true:ERR_INVALID_ARG_TYPE:true|true:ERR_INVALID_ARG_TYPE:true|true:ERR_MISSING_ARGS|true:undefined|true:undefined";
+    for config in [
+        InterpreterConfig::quickjs_defaults(),
+        InterpreterConfig::v8_defaults(),
+    ] {
+        for stress in [None, Some(257)] {
+            assert_eq!(
+                native_result_with_commonjs(source, config.clone(), stress, true),
+                Ok(Value::str(expected)),
+                "GC={stress:?}"
+            );
+        }
+    }
+    let outcome = HybridRouter::default()
+        .eval(source)
+        .expect("script goal eval succeeds");
+    assert_eq!(
+        outcome
+            .console_output
+            .iter()
+            .map(|entry| entry.message.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        expected
+    );
+
+    // CommonJS `require('url').URL` shares the exact same constructor and
+    // object-URL registry as global `URL` and `require('buffer').resolveObjectURL`.
+    let cjs_source = r#"
+const { URL: ModURL } = require('url');
+const { Blob, resolveObjectURL } = require('buffer');
+const blob = new Blob(['shared-cjs'], { type: 'text/plain' });
+const handle = ModURL.createObjectURL(blob);
+const resolved = resolveObjectURL(handle);
+URL.revokeObjectURL(handle);
+resolved.text().then((text) => {
+  console.log([ModURL === URL, text, String(resolveObjectURL(handle))].join('|'));
+});
+"#;
+    for config in [
+        InterpreterConfig::quickjs_defaults(),
+        InterpreterConfig::v8_defaults(),
+    ] {
+        assert_eq!(
+            native_result_with_commonjs(cjs_source, config, Some(257), true),
+            Ok(Value::str("true|shared-cjs|undefined"))
+        );
+    }
+}
+
+/// bd-cskfd adversarial IFC: registering a Secret Blob must taint both the
+/// returned object URL AND any later `buffer.resolveObjectURL(...)` result
+/// even if the caller passes a public literal guessing the deterministic URL.
+/// Unrelated public object URLs in the same isolate stay Public.
+#[test]
+fn url_object_urls_preserve_ifc_labels_against_guessed_url_laundering_bd_cskfd() {
+    let cases: [(&str, Label, &[Option<u64>]); 4] = [
+        (
+            "const secret = 'label-marker'; const b = new Blob([secret]); URL.createObjectURL(b);",
+            Label::Secret,
+            &[None, Some(1)],
+        ),
+        (
+            "const { resolveObjectURL } = require('buffer'); const secret = 'label-marker'; \
+             const b = new Blob([secret]); URL.createObjectURL(b); \
+             const guessed = 'blob:nodedata:00000000-0000-4000-8000-000000000001'; \
+             resolveObjectURL(guessed).size;",
+            Label::Secret,
+            &[None, Some(257)],
+        ),
+        (
+            "const secret = 'label-marker'; let caught = ''; \
+             try { URL.createObjectURL(secret); } catch (e) { caught = e.code; } caught;",
+            Label::Secret,
+            &[None, Some(1)],
+        ),
+        (
+            "const { resolveObjectURL } = require('buffer'); const secret = 'label-marker'; \
+             const pub = new Blob(['open']); const uPub = URL.createObjectURL(pub); \
+             const sec = new Blob([secret]); URL.createObjectURL(sec); \
+             resolveObjectURL(uPub).size;",
+            Label::Public,
+            &[None, Some(257)],
+        ),
+    ];
+    for config in [
+        InterpreterConfig::quickjs_defaults(),
+        InterpreterConfig::v8_defaults(),
+    ] {
+        let config = configure_native(config);
+        for (source, expected_label, stresses) in &cases {
+            let input_register = config.max_registers - 1;
+            let mut module = lower_source(source);
+            let pool_index = module
+                .constant_pool
+                .iter()
+                .position(|text| text == "label-marker")
+                .expect("one labelled input") as u32;
+            let mut replacements = 0;
+            for instruction in &mut module.instructions {
+                if let Ir3Instruction::LoadStr {
+                    dst,
+                    pool_index: index,
+                } = instruction
+                    && *index == pool_index
+                {
+                    *instruction = Ir3Instruction::Move {
+                        dst: *dst,
+                        src: input_register,
+                    };
+                    replacements += 1;
+                }
+            }
+            assert_eq!(replacements, 1);
+            for &stress in *stresses {
+                let mut core = InterpreterCore::new(config.clone(), "object-url-ifc");
+                core.seed_register(input_register, Value::str("top-secret-payload"))
+                    .unwrap();
+                core.set_register_label(input_register, Label::Secret)
+                    .unwrap();
+                core.set_gc_stress_interval(stress);
+                let execution = core.execute(&module).expect("object URL IFC execution");
+                assert_eq!(execution.completion_label, *expected_label, "{source}");
                 assert_eq!(
                     core.estimated_memory_bytes(),
                     core.recompute_estimated_memory_bytes()

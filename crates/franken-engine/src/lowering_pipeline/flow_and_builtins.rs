@@ -10555,7 +10555,8 @@ pub(super) fn hostcall_exception_is_operand_derived(
         | "builtin:OsSetPriority"
         | "builtin:Url"
         | "builtin:UrlFileUrlToPath"
-        | "builtin:UrlParse" => inputs
+        | "builtin:UrlParse"
+        | "builtin:UrlResolveObjectUrl" => inputs
             .iter()
             .all(|value| value.shape == FlowValueShape::Primitive),
         "builtin:UrlFormat" => inputs.iter().all(|value| value.shape.is_closed()),

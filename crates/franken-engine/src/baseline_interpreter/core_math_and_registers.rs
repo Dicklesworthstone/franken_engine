@@ -12638,7 +12638,12 @@ impl InterpreterCore {
         if matches!(value, Value::Undefined) {
             return Ok(None);
         }
-        let attributes = if key == "stackTraceLimit" {
+        let attributes = if key == "stackTraceLimit"
+            || (name == "URL"
+                && matches!(
+                    key,
+                    "canParse" | "parse" | "createObjectURL" | "revokeObjectURL"
+                )) {
             PropertyAttributes {
                 writable: true,
                 enumerable: true,
@@ -12765,6 +12770,20 @@ impl InterpreterCore {
                 iterator_handle: None,
                 bound_object: None,
             }),
+            "createObjectURL" | "revokeObjectURL" if name == "URL" => {
+                Value::BuiltinFunction(BuiltinFunction {
+                    kind: BuiltinFunctionKind::EventTargetMethod,
+                    module_specifier: BuiltinModuleSpecifier::from_nonempty(
+                        if key == "createObjectURL" {
+                            "URL.createObjectURL"
+                        } else {
+                            "URL.revokeObjectURL"
+                        },
+                    ),
+                    iterator_handle: None,
+                    bound_object: None,
+                })
+            }
             "asUintN" if name == "BigInt" => Value::BuiltinFunction(BuiltinFunction::new_kind(
                 BuiltinFunctionKind::BigIntAsUintN,
             )),

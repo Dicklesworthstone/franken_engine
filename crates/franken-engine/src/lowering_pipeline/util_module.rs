@@ -186,6 +186,7 @@ pub(super) fn intrinsic_capability(name: &str) -> Option<&'static str> {
         "%NativeBufferPlatform" => Some("builtin:OsPlatform"),
         "%NativeBufferConstructor" => Some("builtin:NativeBufferConstructor"),
         "%NativeBlobConstructor" => Some("builtin:NativeBlobConstructor"),
+        "%BufferResolveObjectUrl" => Some("builtin:UrlResolveObjectUrl"),
         "%NativeStreamModule" => Some("builtin:NativeStreamModule"),
         "%NativeWebStreamsModule" => Some("builtin:NativeWebStreamsModule"),
         _ => fs_module::intrinsic_capability(name)
@@ -237,8 +238,13 @@ const BUFFER_SOURCE: &str = concat!(
 const NATIVE_BUFFER_BINDINGS_SOURCE: &str = "(function (Buffer, Blob, File) { \
     return __franken_native_buffer_source; \
     })(__franken_native_buffer_constructor(), __franken_native_blob_constructor(), undefined)";
-const BUFFER_PLACEHOLDERS: [(&str, &str); 1] =
-    [("__franken_buffer_web_streams", WEB_STREAMS_BINDING)];
+const BUFFER_PLACEHOLDERS: [(&str, &str); 2] = [
+    ("__franken_buffer_web_streams", WEB_STREAMS_BINDING),
+    (
+        "__franken_buffer_resolve_object_url",
+        "%BufferResolveObjectUrl",
+    ),
+];
 // The factory reads no guest globals and returns the realm's cached module.
 // Its methods are native callable values, not wrappers with separate identities.
 const QUERYSTRING_SOURCE: &str = "__franken_querystring_module()";
@@ -2501,6 +2507,7 @@ mod tests {
                 "globalThis".to_string(),
                 "arguments".to_string(),
                 "%NativeBufferPlatform".to_string(),
+                "%BufferResolveObjectUrl".to_string(),
                 WEB_STREAMS_BINDING.to_string(),
             ])
         );

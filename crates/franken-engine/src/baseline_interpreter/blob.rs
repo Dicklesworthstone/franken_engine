@@ -15,6 +15,16 @@ use super::*;
 /// specifier is one of them.
 pub(super) const BLOB_METHODS: [&str; 4] = ["slice", "text", "arrayBuffer", "bytes"];
 
+/// Private per-interpreter Blob object-URL registry stored in
+/// `builtin_prototypes` so it participates in GC root tracing, snapshot
+/// save/restore, and incremental memory accounting without exposing a
+/// guest-reachable object (bd-cskfd).
+const OBJECT_URL_REGISTRY_KEY: &str = "\0franken-engine/object-url-registry";
+/// Monotonic counter key inside the private registry; leading NUL ensures it
+/// can never collide with any `"blob:nodedata:..."` entry key.
+const OBJECT_URL_NEXT_ID_KEY: &str = "\0next";
+const OBJECT_URL_PREFIX: &str = "blob:nodedata:";
+
 /// A blob's bytes and its type (already lowercased, File API 4.1 step 3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobData {
@@ -510,6 +520,225 @@ impl InterpreterCore {
             }),
         }
     }
+
+    fn object_url_registry_if_present(&self) -> Option<ObjectId> {
+        self.builtin_prototypes
+            .get(OBJECT_URL_REGISTRY_KEY)
+            .copied()
+    }
+
+    fn ensure_object_url_registry(&mut self) -> Result<ObjectId, InterpreterError> {
+        if let Some(id) = self.object_url_registry_if_present() {
+            return Ok(id);
+        }
+        let object = self.alloc_object_with_prototype(None)?;
+        self.mutate_builtin_prototypes(|prototypes| {
+            prototypes.insert(OBJECT_URL_REGISTRY_KEY.to_string(), object);
+        });
+        Ok(object)
+    }
+
+    fn format_deterministic_object_url(counter: u64) -> String {
+        let hi = (counter >> 48) as u16;
+        let lo = counter & 0x0000_ffff_ffff_ffff;
+        format!("{OBJECT_URL_PREFIX}00000000-{hi:04x}-4000-8000-{lo:012x}")
+    }
+
+    /// Node `URL.createObjectURL(blob)` (bd-cskfd): validates a genuine native
+    /// `Blob` (or subclass such as `File`), mints a deterministic UUID-shaped
+    /// `blob:nodedata:<uuid>` handle without ambient randomness, and roots the
+    /// `Blob` in the per-interpreter registry until revoked.
+    pub(super) fn url_create_object_url(
+        &mut self,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        let input_value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        let mut input_label = self
+            .join_arg_range_label(args)?
+            .join(&self.url_argument_state_label(&[Some(&input_value)]));
+        if let Value::Object(id) = input_value {
+            if let Some(mutation_label) = self.object_mutation_labels.get(&id) {
+                input_label = input_label.join(mutation_label);
+            }
+            if let Some(storage_label) = self.binary_storage_label_ref(id) {
+                input_label = input_label.join(storage_label);
+            }
+        }
+        self.url_conversion_scope(input_label, |core| {
+            let Value::Object(blob_id) = input_value else {
+                let received = core.node_received_description(&input_value);
+                return Err(core.throw_legacy_url_type_error(
+                    "ERR_INVALID_ARG_TYPE",
+                    format!(
+                        "The \"obj\" argument must be an instance of Blob. Received {received}"
+                    ),
+                ));
+            };
+            if core.blob_data(&Value::Object(blob_id)).is_none() {
+                let received = core.node_received_description(&Value::Object(blob_id));
+                return Err(core.throw_legacy_url_type_error(
+                    "ERR_INVALID_ARG_TYPE",
+                    format!(
+                        "The \"obj\" argument must be an instance of Blob. Received {received}"
+                    ),
+                ));
+            }
+            let entry_label = core.json_parse_context_label()?;
+            let counter = core
+                .object_url_registry_if_present()
+                .and_then(|registry| core.heap.get(registry.0 as usize))
+                .and_then(|object| object.properties.get(OBJECT_URL_NEXT_ID_KEY))
+                .and_then(|value| match value {
+                    Value::Int(next) => u64::try_from(*next).ok(),
+                    _ => None,
+                })
+                .unwrap_or(1);
+            let next_counter = counter
+                .checked_add(1)
+                .and_then(|value| i64::try_from(value).ok())
+                .ok_or_else(|| InterpreterError::RangeError {
+                    message: "object URL counter exhausted".to_string(),
+                })?;
+            let url = Self::format_deterministic_object_url(counter);
+            core.check_string_limit(url.len())?;
+            let projected_bytes =
+                Self::estimate_property_entry_bytes(&url, &Value::Object(blob_id))
+                    .saturating_add(Self::estimate_property_entry_bytes(
+                        OBJECT_URL_NEXT_ID_KEY,
+                        &Value::Int(next_counter),
+                    ))
+                    .saturating_add(Self::estimate_label_bytes(&entry_label))
+                    .saturating_add(Self::estimate_string_bytes(&url))
+                    .saturating_add(if core.object_url_registry_if_present().is_none() {
+                        Self::estimate_heap_object_bytes(&HeapObject::new())
+                    } else {
+                        0
+                    });
+            core.check_temporary_memory_budget(projected_bytes)?;
+
+            let registry = core.ensure_object_url_registry()?;
+            let url_key = RuntimePropertyKey::String(JsString::from(url.as_str()));
+            let counter_key = RuntimePropertyKey::String(JsString::from(OBJECT_URL_NEXT_ID_KEY));
+            core.set_object_runtime_property(registry, url_key.clone(), Value::Object(blob_id))?;
+            if let Err(error) =
+                core.set_own_runtime_property_label(registry, &url_key, &entry_label)
+            {
+                let _ = core.remove_object_property(registry, &url);
+                return Err(error);
+            }
+            if let Err(error) =
+                core.set_object_runtime_property(registry, counter_key, Value::Int(next_counter))
+            {
+                let _ = core.remove_object_property(registry, &url);
+                return Err(error);
+            }
+            Ok(Value::str(url))
+        })
+    }
+
+    /// Node `URL.revokeObjectURL(url)` (bd-cskfd): requires at least one
+    /// argument (`ERR_MISSING_ARGS` when omitted), coerces via Web IDL
+    /// `ToString`, and removes any registered entry so the `Blob` is unrooted
+    /// and its registry charge is released. Unknown/non-matching URLs are a
+    /// no-op.
+    pub(super) fn url_revoke_object_url(
+        &mut self,
+        module: Option<&Ir3Module>,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        let input_value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        let input_label = self
+            .join_arg_range_label(args)?
+            .join(&self.url_argument_state_label(&[Some(&input_value)]));
+        self.url_conversion_scope(input_label, |core| {
+            if args.count == 0 {
+                return Err(core.throw_legacy_url_type_error(
+                    "ERR_MISSING_ARGS",
+                    "The \"url\" argument must be specified".to_string(),
+                ));
+            }
+            let url = core.url_input_to_string(module, input_value)?;
+            if url.starts_with(OBJECT_URL_PREFIX)
+                && let Some(registry) = core.object_url_registry_if_present()
+            {
+                core.remove_object_property(registry, &url)?;
+            }
+            Ok(Value::Undefined)
+        })
+    }
+
+    /// Node `buffer.resolveObjectURL(id)` (bd-cskfd): returns a fresh `Blob`
+    /// with the registered payload and MIME type, preserving all IFC labels
+    /// from both the lookup argument and the registered `Blob` (preventing
+    /// taint laundering even through guessed deterministic URLs), or
+    /// `undefined` if unregistered/revoked.
+    pub(super) fn buffer_resolve_object_url(
+        &mut self,
+        module: Option<&Ir3Module>,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        let input_value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        let input_label = self
+            .join_arg_range_label(args)?
+            .join(&self.url_argument_state_label(&[Some(&input_value)]));
+        self.url_conversion_scope(input_label, |core| {
+            if args.count == 0 || matches!(input_value, Value::Undefined) {
+                return Ok(Value::Undefined);
+            }
+            let url = core.url_input_to_string(module, input_value)?;
+            if !url.starts_with(OBJECT_URL_PREFIX) {
+                return Ok(Value::Undefined);
+            }
+            let Some(registry) = core.object_url_registry_if_present() else {
+                return Ok(Value::Undefined);
+            };
+            let Some(Value::Object(blob_id)) = core
+                .heap
+                .get(registry.0 as usize)
+                .and_then(|object| object.properties.get(&url))
+                .cloned()
+            else {
+                return Ok(Value::Undefined);
+            };
+            let url_key = RuntimePropertyKey::String(JsString::from(url.as_str()));
+            let mut blob_label = core.runtime_property_label(registry, &url_key);
+            if let Some(mutation_label) = core.object_mutation_labels.get(&blob_id) {
+                blob_label = blob_label.join(mutation_label);
+            }
+            if let Some(storage_label) = core.binary_storage_label_ref(blob_id) {
+                blob_label = blob_label.join(storage_label);
+            }
+            core.json_observe_label(blob_label)?;
+
+            let Some((byte_len, type_bytes)) =
+                core.blob_data(&Value::Object(blob_id)).map(|data| {
+                    (
+                        data.bytes.len(),
+                        Self::estimate_string_bytes(&data.content_type),
+                    )
+                })
+            else {
+                return Ok(Value::Undefined);
+            };
+            let projected_resolved_bytes = Self::estimate_heap_object_bytes(&HeapObject::new())
+                .saturating_add(std::mem::size_of::<BlobData>() as u64)
+                .saturating_add(type_bytes)
+                .saturating_add(u64::try_from(byte_len).unwrap_or(u64::MAX));
+            core.check_temporary_memory_budget(projected_resolved_bytes)?;
+            let (bytes, content_type) = {
+                let data = core
+                    .blob_data(&Value::Object(blob_id))
+                    .expect("registered blob verified above");
+                (data.bytes.clone(), data.content_type.clone())
+            };
+            let resolved = core.alloc_blob(bytes, content_type)?;
+            let label = core.json_parse_context_label()?;
+            if label != Label::Public {
+                core.join_object_mutation_label(resolved, &label)?;
+            }
+            Ok(Value::Object(resolved))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -818,5 +1047,106 @@ mod tests {
                 assert_eq!(core.json_parse_temporary_bytes, 0);
             }
         }
+    }
+
+    #[test]
+    fn object_url_registry_roots_blob_until_revoked_and_reclaims_cleanly_bd_cskfd() {
+        let mut core = core();
+        let blob = core
+            .alloc_blob(vec![0xab; 4096], "application/octet-stream".to_string())
+            .unwrap();
+        core.seed_register(0, Value::Object(blob)).unwrap();
+        let url_value = core
+            .url_create_object_url(RegRange { start: 0, count: 1 })
+            .unwrap();
+        let Value::Str(url) = url_value.clone() else {
+            panic!("expected object URL string, got {url_value:?}");
+        };
+        assert_eq!(
+            url.as_str(),
+            Some("blob:nodedata:00000000-0000-4000-8000-000000000001")
+        );
+        // Drop the guest register reference: the registry must keep the Blob alive across GC.
+        core.seed_register(0, Value::Undefined).unwrap();
+        core.gc_safe_point();
+        assert!(
+            core.blob_data(&Value::Object(blob)).is_some(),
+            "registered Blob must remain GC-rooted until revoked"
+        );
+        // Resolve produces a distinct Blob with identical payload.
+        core.seed_register(0, Value::Str(url.clone())).unwrap();
+        let resolved = core
+            .buffer_resolve_object_url(None, RegRange { start: 0, count: 1 })
+            .unwrap();
+        let Value::Object(resolved_id) = resolved else {
+            panic!("expected resolved Blob, got {resolved:?}");
+        };
+        assert_ne!(resolved_id, blob);
+        assert_eq!(core.blob_data(&resolved).unwrap().bytes, vec![0xab; 4096]);
+        assert_eq!(
+            core.blob_data(&resolved).unwrap().content_type,
+            "application/octet-stream"
+        );
+        // Revoke unroots the Blob and releases registry entry memory.
+        core.seed_register(0, Value::Str(url.clone())).unwrap();
+        let revoked = core
+            .url_revoke_object_url(None, RegRange { start: 0, count: 1 })
+            .unwrap();
+        assert_eq!(revoked, Value::Undefined);
+        core.seed_register(0, Value::Str(url)).unwrap();
+        assert_eq!(
+            core.buffer_resolve_object_url(None, RegRange { start: 0, count: 1 })
+                .unwrap(),
+            Value::Undefined
+        );
+        core.seed_register(0, Value::Undefined).unwrap();
+        let before_gc = core.estimated_memory_bytes();
+        core.gc_safe_point();
+        assert!(
+            core.estimated_memory_bytes() < before_gc,
+            "revoked Blob and temporary resolved Blob must be reclaimed by GC"
+        );
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
+    fn object_url_budget_refusal_leaves_zero_accounting_drift_bd_cskfd() {
+        let mut core = core();
+        let blob = core
+            .alloc_blob(vec![7; 512], "text/plain".to_string())
+            .unwrap();
+        core.seed_register(0, Value::Object(blob)).unwrap();
+        let baseline = core.estimated_memory_bytes();
+        core.config.max_total_memory_bytes = baseline + 16;
+        assert!(matches!(
+            core.url_create_object_url(RegRange { start: 0, count: 1 }),
+            Err(InterpreterError::MemoryBudgetExceeded { .. })
+        ));
+        assert!(core.object_url_registry_if_present().is_none());
+        assert_eq!(core.estimated_memory_bytes(), baseline);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+
+        // Allow registration, then refuse cloning on resolveObjectURL under a tight cap.
+        core.config.max_total_memory_bytes = baseline + 1024 * 64;
+        let url = core
+            .url_create_object_url(RegRange { start: 0, count: 1 })
+            .unwrap();
+        core.seed_register(0, url).unwrap();
+        let after_create = core.estimated_memory_bytes();
+        core.config.max_total_memory_bytes = after_create + 128;
+        assert!(matches!(
+            core.buffer_resolve_object_url(None, RegRange { start: 0, count: 1 }),
+            Err(InterpreterError::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
     }
 }

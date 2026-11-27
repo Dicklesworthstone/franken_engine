@@ -36,7 +36,7 @@ pub(super) const EVENT_TARGET_FAMILY: [&str; 6] = [
 /// (specifier, owner, name) of each method: the specifier names the
 /// `EventTargetMethod` builtin, the owner and name give its `name` and
 /// `length` (`builtin_function_lengths`).
-pub(super) const EVENT_TARGET_METHODS: [(&str, &str, &str); 13] = [
+pub(super) const EVENT_TARGET_METHODS: [(&str, &str, &str); 15] = [
     (
         "EventTarget.addEventListener",
         "EventTarget.prototype",
@@ -79,6 +79,9 @@ pub(super) const EVENT_TARGET_METHODS: [(&str, &str, &str); 13] = [
     ("AbortSignal.any", "AbortSignal", "any"),
     // The timer callback of AbortSignal.timeout, bound to its signal.
     ("AbortSignal.timeoutFire", "AbortSignal", ""),
+    // WHATWG File API static URL object-URL methods (bd-cskfd).
+    ("URL.createObjectURL", "URL", "createObjectURL"),
+    ("URL.revokeObjectURL", "URL", "revokeObjectURL"),
 ];
 
 // An engine-private HeapObject brand, never an option or a guest property.
@@ -468,6 +471,8 @@ impl InterpreterCore {
                 Ok(Value::Undefined)
             }
             "AbortSignal.any" => self.abort_signal_any(module, args, &call_label),
+            "URL.createObjectURL" => self.url_create_object_url(args),
+            "URL.revokeObjectURL" => self.url_revoke_object_url(Some(module), args),
             other => Err(InterpreterError::TypeError {
                 expected: "an EventTarget family method".to_string(),
                 got: other.to_string(),

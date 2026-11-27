@@ -216,8 +216,11 @@
     for (; index < length; index++) if (bytes[index] > 0x7f) return false;
     return true;
   }
-  function resolveObjectURL() {
-    return undefined;
+  function resolveObjectURL(id) {
+    if (arguments.length === 0) {
+      return undefined;
+    }
+    return __franken_buffer_resolve_object_url(id);
   }
   var constants = {};
   Object.defineProperty(constants, 'MAX_LENGTH', { value: MAX_LENGTH, enumerable: true });

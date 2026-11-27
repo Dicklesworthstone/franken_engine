@@ -2111,7 +2111,7 @@ impl InterpreterCore {
     /// Web IDL USVString: observable ToString, then replace lone UTF-16
     /// surrogates with U+FFFD. Even a branded URL must use its live hooks;
     /// reading its internal href directly skips an overridden stringifier.
-    fn url_input_to_string(
+    pub(super) fn url_input_to_string(
         &mut self,
         module: Option<&Ir3Module>,
         value: Value,
@@ -2126,7 +2126,7 @@ impl InterpreterCore {
     /// URL conversion hooks may reenter the VM. Preserve every observation
     /// across later hooks and attach it to either the result or the original
     /// abrupt completion before the callback context is restored.
-    fn url_conversion_scope<T>(
+    pub(super) fn url_conversion_scope<T>(
         &mut self,
         input_label: Label,
         operation: impl FnOnce(&mut Self) -> Result<T, InterpreterError>,
@@ -9840,6 +9840,7 @@ impl InterpreterCore {
             "builtin:UrlFileUrlToPath" => self.legacy_url_file_url_to_path(args),
             "builtin:UrlFormat" => self.legacy_url_format(args),
             "builtin:UrlParse" => self.legacy_url_parse(args),
+            "builtin:UrlResolveObjectUrl" => self.buffer_resolve_object_url(module, args),
             "builtin:ClusterFacade" => {
                 if args.count != 0 {
                     return Err(InterpreterError::TypeError {

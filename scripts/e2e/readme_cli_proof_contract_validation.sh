@@ -9,13 +9,40 @@ source "${root_dir}/scripts/lib/proof_artifact_contract.sh"
 
 # Test configuration
 test_id="readme-cli-proof-contract-validation-$(date -u +%Y%m%dT%H%M%SZ)"
-test_artifact_root="${root_dir}/artifacts/readme_cli_proof_contract_validation"
+test_artifact_root="${README_CLI_PROOF_CONTRACT_ARTIFACT_ROOT:-${root_dir}/artifacts/readme_cli_proof_contract_validation}"
 test_run_dir="${test_artifact_root}/${test_id}"
 validation_log="${test_run_dir}/validation.log"
 rch_log_dir="${test_run_dir}/rch_logs"
+default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${root_dir}/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+rustup_toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
+rch_bin="${RCH_BIN:-rch}"
+cargo_build_jobs="${CARGO_BUILD_JOBS:-1}"
+cargo_incremental="${CARGO_INCREMENTAL:-0}"
+cargo_profile_dev_debug="${CARGO_PROFILE_DEV_DEBUG:-0}"
+cargo_profile_test_debug="${CARGO_PROFILE_TEST_DEBUG:-0}"
 
-# Set up focused test environment
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_readme_cli_proof_contract_validation_${test_id}}"
+use_rch=0
+if command -v "$rch_bin" >/dev/null 2>&1; then
+    use_rch=1
+elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_rch=0
+else
+    echo "❌ rch is required for README CLI proof-contract Cargo validation" >&2
+    exit 2
+fi
+
+now_ms() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import time; print(time.monotonic_ns() // 1000000)'
+    else
+        printf '%s000\n' "$(date +%s)"
+    fi
+}
+
+suite_start_ms="$(now_ms)"
+
+# Set up focused test environment (repo-local gitignored target dir by default)
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${root_dir}/target_rch_readme_cli_proof_contract}"
 export README_CLI_WORKFLOW_ARTIFACT_ROOT="${test_run_dir}/cli_workflow"
 export README_CLI_WORKFLOW_RUN_ID="proof-contract-test"
 
@@ -25,15 +52,10 @@ mkdir -p "${CARGO_TARGET_DIR}"
 
 exec > >(tee "${validation_log}") 2>&1
 
-if ! command -v rch >/dev/null 2>&1; then
-    echo "❌ rch is required for README CLI proof-contract Cargo validation"
-    exit 2
-fi
-
 rch_reject_local_fallback() {
     local log_path="$1"
-    if grep -Eiq 'Remote toolchain failure, falling back to local|falling back to local|fallback to local|local fallback|running locally|\[RCH\] local \(' "$log_path"; then
-        echo "❌ rch reported local fallback; refusing local Cargo execution"
+    if grep -Eiq 'Remote toolchain failure, falling back to local|falling back to local|fallback to local|local fallback|running locally|\[RCH\] local \(|Dependency preflight blocked remote execution|RCH-E326' "$log_path"; then
+        echo "❌ rch reported local fallback; refusing local Cargo execution" >&2
         return 1
     fi
 }
@@ -43,12 +65,33 @@ run_rch_cargo_step() {
     local log_path="${rch_log_dir}/${step_name}.log"
     shift
 
-    echo "==> rch exec -- env CARGO_TARGET_DIR=${CARGO_TARGET_DIR} $*"
-    if ! RCH_VISIBILITY="${RCH_VISIBILITY:-summary}" \
-        rch exec -- env "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" "$@" 2>&1 | tee "$log_path"; then
-        return 1
+    if [[ "$use_rch" -eq 1 ]]; then
+        echo "==> ${rch_bin} exec --require-remote -- env RUSTUP_TOOLCHAIN=${rustup_toolchain} CARGO_TARGET_DIR=${CARGO_TARGET_DIR} CARGO_BUILD_JOBS=${cargo_build_jobs} CARGO_INCREMENTAL=${cargo_incremental} CARGO_PROFILE_DEV_DEBUG=${cargo_profile_dev_debug} CARGO_PROFILE_TEST_DEBUG=${cargo_profile_test_debug} $*"
+        if ! RCH_VISIBILITY="${RCH_VISIBILITY:-summary}" \
+            "$rch_bin" exec --require-remote -- env \
+                "RUSTUP_TOOLCHAIN=${rustup_toolchain}" \
+                "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" \
+                "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+                "CARGO_INCREMENTAL=${cargo_incremental}" \
+                "CARGO_PROFILE_DEV_DEBUG=${cargo_profile_dev_debug}" \
+                "CARGO_PROFILE_TEST_DEBUG=${cargo_profile_test_debug}" \
+                "$@" 2>&1 | tee "$log_path"; then
+            return 1
+        fi
+        rch_reject_local_fallback "$log_path"
+    else
+        echo "==> env RUSTUP_TOOLCHAIN=${rustup_toolchain} CARGO_TARGET_DIR=${CARGO_TARGET_DIR} CARGO_BUILD_JOBS=${cargo_build_jobs} CARGO_INCREMENTAL=${cargo_incremental} CARGO_PROFILE_DEV_DEBUG=${cargo_profile_dev_debug} CARGO_PROFILE_TEST_DEBUG=${cargo_profile_test_debug} $*"
+        if ! env \
+            "RUSTUP_TOOLCHAIN=${rustup_toolchain}" \
+            "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" \
+            "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
+            "CARGO_INCREMENTAL=${cargo_incremental}" \
+            "CARGO_PROFILE_DEV_DEBUG=${cargo_profile_dev_debug}" \
+            "CARGO_PROFILE_TEST_DEBUG=${cargo_profile_test_debug}" \
+            "$@" 2>&1 | tee "$log_path"; then
+            return 1
+        fi
     fi
-    rch_reject_local_fallback "$log_path"
 }
 
 echo "README CLI Proof Contract Validation"
@@ -60,22 +103,22 @@ echo ""
 
 # Step 1: Build frankenctl binary for focused testing
 echo "Step 1: Building frankenctl binary..."
-start_time=$(date +%s%3N)
+start_time="$(now_ms)"
 
 cd "${root_dir}"
-if ! run_rch_cargo_step "build-frankenctl" cargo build -p frankenengine-engine --bin frankenctl; then
-    echo "❌ Failed to build frankenctl binary"
+if ! run_rch_cargo_step "build-frankenctl" cargo build -p frankenengine-engine --no-default-features --bin frankenctl; then
+    echo "❌ Failed to build frankenctl binary" >&2
     exit 1
 fi
 
-build_duration=$(($(date +%s%3N) - start_time))
+build_duration=$(($(now_ms) - start_time))
 echo "✓ Built frankenctl binary (${build_duration}ms)"
 
 # Set frankenctl binary path for README CLI smoke
 export FRANKENCTL_BIN="${CARGO_TARGET_DIR}/debug/frankenctl"
 
 if [[ ! -x "$FRANKENCTL_BIN" ]]; then
-    echo "❌ frankenctl binary not executable: $FRANKENCTL_BIN"
+    echo "❌ frankenctl binary not executable: $FRANKENCTL_BIN" >&2
     exit 1
 fi
 
@@ -84,7 +127,7 @@ echo ""
 
 # Step 2: Run README CLI workflow smoke test
 echo "Step 2: Running README CLI workflow smoke test..."
-start_time=$(date +%s%3N)
+start_time="$(now_ms)"
 
 cli_smoke_script="${root_dir}/scripts/e2e/readme_cli_workflow_smoke.sh"
 if [[ ! -x "$cli_smoke_script" ]]; then
@@ -98,7 +141,7 @@ if ! "${cli_smoke_script}" 2>&1; then
     exit 1
 fi
 
-smoke_duration=$(($(date +%s%3N) - start_time))
+smoke_duration=$(($(now_ms) - start_time))
 echo "✓ README CLI smoke test completed (${smoke_duration}ms)"
 
 # Determine the actual run directory
@@ -194,7 +237,7 @@ fi
 # Check each event line has valid schema
 line_num=0
 while IFS= read -r line; do
-    ((line_num++))
+    line_num=$((line_num + 1))
     if [[ -z "$line" ]]; then
         continue
     fi
@@ -244,8 +287,8 @@ fi
 echo "✓ Report schema: $report_schema"
 
 # Check report has required fields
-if ! jq -e '.gate_name and .status and .failure_count' "$report_path" >/dev/null; then
-    echo "❌ Missing required report fields"
+if ! jq -e 'has("gate_name") and has("status") and has("failure_count") and (.gate_name | type == "string" and length > 0) and (.status | type == "string" and length > 0) and (.failure_count | type == "number")' "$report_path" >/dev/null; then
+    echo "❌ Missing required report fields" >&2
     exit 1
 fi
 echo "✓ Report contains required fields"
@@ -286,22 +329,22 @@ echo "✓ Human report contains rerun guidance"
 
 echo ""
 
-# Step 5: Test with unit tests
-echo "Step 5: Running unit tests for proof contract integration..."
-test_start_time=$(date +%s%3N)
+# Step 5: Test with integration tests
+echo "Step 5: Running integration tests for proof contract..."
+test_start_time="$(now_ms)"
 
-if ! run_rch_cargo_step "proof-contract-unit" cargo test readme_cli_proof_contract_integration --lib; then
-    echo "❌ Unit tests failed for proof contract integration"
+if ! run_rch_cargo_step "proof-contract-integration" cargo test -p frankenengine-engine --no-default-features --test readme_cli_proof_contract_integration; then
+    echo "❌ Integration tests failed for proof contract" >&2
     exit 1
 fi
 
-test_duration=$(($(date +%s%3N) - test_start_time))
-echo "✓ Unit tests passed (${test_duration}ms)"
+test_duration=$(($(now_ms) - test_start_time))
+echo "✓ Integration tests passed (${test_duration}ms)"
 
 echo ""
 
 # Generate validation summary
-total_duration=$(($(date +%s%3N) - $(date -d "$(echo "$test_id" | sed 's/.*-\([0-9T]*Z\)$/\1/' | tr 'T' ' ' | sed 's/Z$//')" +%s%3N) ))
+total_duration=$(($(now_ms) - suite_start_ms))
 
 cat > "${test_run_dir}/validation_summary.json" <<EOF
 {

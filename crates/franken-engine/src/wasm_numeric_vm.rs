@@ -502,6 +502,10 @@ impl WasmNumericVm {
         self.state.table_export_index(name)
     }
 
+    pub fn global_export_index(&self, name: &str) -> Option<u32> {
+        self.state.global_export_index(name)
+    }
+
     pub fn export_names(&self) -> impl Iterator<Item = &str> {
         self.exports.keys().map(String::as_str)
     }

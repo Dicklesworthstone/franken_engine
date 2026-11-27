@@ -365,6 +365,7 @@ impl InstanceTables {
         max_state_entries: usize,
     ) -> Result<u32, WasmNumericVmError> {
         let maximum = self.maximum(table_index)?;
+        let total_slots = self.total_slots();
         let table = self
             .tables
             .get_mut(table_index as usize)
@@ -377,12 +378,22 @@ impl InstanceTables {
                 actual: u64::from(old_len) + u64::from(delta),
                 max: u64::from(maximum),
             })?;
-        let effective_max = u64::from(maximum).min(max_state_entries as u64);
-        if u64::from(new_len) > effective_max {
+        if u64::from(new_len) > u64::from(maximum) {
             return Err(WasmStateError::LimitExceeded {
                 resource: format!("table {table_index} elements"),
                 actual: u64::from(new_len),
-                max: effective_max,
+                max: u64::from(maximum),
+            }
+            .into());
+        }
+        if total_slots
+            .checked_add(delta as usize)
+            .is_none_or(|total| total > max_state_entries)
+        {
+            return Err(WasmStateError::LimitExceeded {
+                resource: "table elements".to_string(),
+                actual: (total_slots as u64).saturating_add(u64::from(delta)),
+                max: max_state_entries as u64,
             }
             .into());
         }

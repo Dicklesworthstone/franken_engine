@@ -767,3 +767,227 @@ fn webassembly_table_standalone_and_instance_backed_dispatch_and_ifc() {
         "WebAssembly.Table.get must preserve Secret IFC taint"
     );
 }
+
+/// Build a Wasm module exporting:
+/// - `(global (mut i32) (i32.const 7))` exported twice as `"g1"` and `"g2"`
+/// - two tables `(table 2 7 funcref)` exported as `"t1"` and `"t2"` (for multi-table cap test)
+fn wasm_dual_global_and_multi_table_bytes() -> Vec<u8> {
+    let mut bytes = b"\0asm\x01\0\0\0".to_vec();
+    // Section 4 (Table): 2 funcref tables, each min=2, max=7
+    push_section(&mut bytes, 4, &[2, 0x70, 1, 2, 7, 0x70, 1, 2, 7]);
+    // Section 6 (Global): 1 mutable i32 global initialized to 7
+    push_section(&mut bytes, 6, &[1, 0x7f, 1, 0x41, 7, 0x0b]);
+    // Section 7 (Export): "g1"->global 0, "g2"->global 0, "t1"->table 0, "t2"->table 1
+    let mut exports = vec![4];
+    for (name, kind, idx) in [("g1", 3u8, 0u8), ("g2", 3, 0), ("t1", 1, 0), ("t2", 1, 1)] {
+        exports.push(name.len() as u8);
+        exports.extend_from_slice(name.as_bytes());
+        exports.push(kind);
+        exports.push(idx);
+    }
+    push_section(&mut bytes, 7, &exports);
+    bytes
+}
+
+#[test]
+fn webassembly_table_explicit_undefined_dual_global_alias_and_multi_table_cap() {
+    use frankenengine_engine::wasm_runtime_lane::numeric::{
+        WasmNumericLimits, WasmNumericVm, WasmNumericVmError, WasmStateError,
+    };
+    use std::sync::Arc;
+
+    let tbl_bytes = wasm_table_indirect_dispatch_js_array();
+    let dual_bytes_raw = wasm_dual_global_and_multi_table_bytes();
+    let dual_bytes_js = format!(
+        "[{}]",
+        dual_bytes_raw
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+
+    let js = format!(
+        r#"
+        // 1. Constructor treats explicit `undefined` as omitted (null for funcref),
+        //    whereas Table.prototype.set(i, undefined) and .grow(d, undefined) MUST
+        //    throw TypeError on funcref/anyfunc (matching WebAssembly JS API §5.3 & V8).
+        const ctorUndef = new WebAssembly.Table({{ element: "anyfunc", initial: 1, maximum: 4 }}, undefined);
+        const ctorUndefIsNull = ctorUndef.get(0) === null;
+        ctorUndef.set(0); // omitted 2nd arg -> null
+        const setOmittedIsNull = ctorUndef.get(0) === null;
+        let setUndefThrows = false;
+        try {{ ctorUndef.set(0, undefined); }} catch (e) {{ setUndefThrows = e instanceof TypeError; }}
+        const growOmittedOld = ctorUndef.grow(1); // omitted 2nd arg -> fills with null
+        const growOmittedIsNull = ctorUndef.get(1) === null;
+        let growUndefThrows = false;
+        try {{ ctorUndef.grow(1, undefined); }} catch (e) {{ growUndefThrows = e instanceof TypeError; }}
+
+        // externref accepts both omitted and explicit undefined.
+        const ext = new WebAssembly.Table({{ element: "externref", initial: 1, maximum: 4 }});
+        ext.set(0, "x");
+        ext.set(0, undefined);
+        const extSetUndef = ext.get(0) === undefined;
+        ext.grow(1, undefined);
+        const extGrowUndef = ext.get(1) === undefined;
+
+        // Instance-backed funcref table: same omitted vs explicit undefined rules.
+        const mod = new WebAssembly.Module(new Uint8Array({tbl_bytes}));
+        const inst = new WebAssembly.Instance(mod);
+        inst.exports.tbl.set(0); // omitted -> null
+        const instSetOmittedNull = inst.exports.tbl.get(0) === null;
+        let instSetUndefThrows = false;
+        try {{ inst.exports.tbl.set(0, undefined); }} catch (e) {{ instSetUndefThrows = e instanceof TypeError; }}
+        inst.exports.tbl.grow(1); // omitted -> null
+        const instGrowOmittedNull = inst.exports.tbl.get(2) === null;
+        let instGrowUndefThrows = false;
+        try {{ inst.exports.tbl.grow(1, undefined); }} catch (e) {{ instGrowUndefThrows = e instanceof TypeError; }}
+
+        // 2. Dual global export aliasing: two export names for global 0 share identity.
+        const gMod = new WebAssembly.Module(new Uint8Array({dual_bytes_js}));
+        const gInst = new WebAssembly.Instance(gMod);
+        const globalAliasSame = gInst.exports.g1 === gInst.exports.g2;
+        gInst.exports.g1.value = 99;
+        const globalAliasSynced = gInst.exports.g2.value === 99;
+
+        [
+            ctorUndefIsNull, setOmittedIsNull, setUndefThrows,
+            growOmittedOld, growOmittedIsNull, growUndefThrows,
+            extSetUndef, extGrowUndef,
+            instSetOmittedNull, instSetUndefThrows,
+            instGrowOmittedNull, instGrowUndefThrows,
+            globalAliasSame, globalAliasSynced
+        ].join(",");
+        "#
+    );
+    let result = eval_js(&js).expect("explicit-undefined and dual-global checks should succeed");
+    assert_eq!(
+        result,
+        Value::str("true,true,true,1,true,true,true,true,true,true,true,true,true,true")
+    );
+
+    // 3. InstanceTables::grow enforces instance-wide total_slots() + delta <= max_state_entries
+    //    across multiple tables (t1 has 2 + t2 has 2 = 4; growing t1 by 3 hits 7 == max_state_entries;
+    //    growing t1 by 1 more would leave t1 at 6 <= 7 individually, yet push total_slots to 8 > 7).
+    let mut limits = WasmNumericLimits::default();
+    limits.max_state_entries = 7;
+    let vm = Arc::new(WasmNumericVm::parse(&dual_bytes_raw, limits).expect("parse multi-table"));
+    let (inst_res, _) = vm.instantiate_owned_with_budget(10_000);
+    let mut owned = inst_res.expect("instantiate multi-table with 4 total slots");
+    assert_eq!(
+        owned
+            .grow_table_export("t1", 3, None)
+            .expect("growing t1 by 3 reaches 7 total slots == max_state_entries"),
+        2
+    );
+    let grow_err = owned
+        .grow_table_export("t1", 1, None)
+        .expect_err("growing t1 by 1 would reach 8 total slots > max_state_entries=7");
+    assert!(
+        matches!(
+            grow_err,
+            WasmNumericVmError::State(WasmStateError::LimitExceeded {
+                actual: 8,
+                max: 7,
+                ..
+            })
+        ),
+        "expected instance-wide LimitExceeded(actual=8, max=7), got {grow_err:?}"
+    );
+}
+
+#[test]
+fn webassembly_ifc_preserves_taint_across_funcref_table_and_descriptor_getters() {
+    use frankenengine_engine::ir_contract::Ir3Instruction;
+
+    fn run_with_secret_placeholder(
+        js: &str,
+        placeholder: &str,
+        secret_val: Value,
+    ) -> (Value, Label) {
+        let parser = CanonicalEs2020Parser;
+        let tree = parser
+            .parse_with_options(js, ParseGoal::Script, &ParserOptions::default())
+            .expect("parse");
+        let ir0 = frankenengine_engine::ir_contract::Ir0Module::from_syntax_tree(
+            tree,
+            "wasm_ifc_audit.js",
+        );
+        let ctx = LoweringContext::new("trace-wasm-ifc-audit", "dec-ifc-audit", "pol-ifc-audit");
+        let mut module = lower_ir0_to_ir3(&ir0, &ctx).expect("lower").ir3;
+        let mut patched = 0usize;
+        for instruction in &mut module.instructions {
+            if let Ir3Instruction::LoadStr { dst, pool_index } = *instruction
+                && module.constant_pool[pool_index as usize].as_str() == Some(placeholder)
+            {
+                *instruction = Ir3Instruction::Move { dst, src: 255 };
+                patched += 1;
+            }
+        }
+        assert_eq!(patched, 1, "expected exactly 1 secret placeholder patch");
+        let mut core = InterpreterCore::new(wasm_test_config(), "wasm-ifc-audit");
+        core.seed_register(255, secret_val).unwrap();
+        core.set_register_label(255, Label::Secret).unwrap();
+        let exec = core.execute(&module).expect("execution should succeed");
+        (exec.value, exec.completion_label)
+    }
+
+    // A. Funcref extracted BEFORE an instance becomes Secret (so the JS register
+    //    holding `fnRef` is still Public), then stored into a Public standalone
+    //    WebAssembly.Table AFTER the instance becomes Secret, MUST still taint
+    //    that table via `wasm_observe_input_label` inspecting `WebAssemblyExportCall`.
+    let tbl_bytes = wasm_table_indirect_dispatch_js_array();
+    let funcref_js = format!(
+        r#"
+        const mod = new WebAssembly.Module(new Uint8Array({tbl_bytes}));
+        const inst = new WebAssembly.Instance(mod);
+        const fnRef = inst.exports.mul2; // Public register at extraction time
+        const s = "__secret_num__";
+        // Taint `inst` after extracting `fnRef`.
+        inst.exports.mul2(s);
+        const publicTable = new WebAssembly.Table({{ element: "anyfunc", initial: 1 }});
+        publicTable.set(0, fnRef);
+        publicTable.length;
+        "#
+    );
+    let (val_a, label_a) =
+        run_with_secret_placeholder(&funcref_js, "__secret_num__", Value::Int(7));
+    assert_eq!(val_a, Value::Int(1));
+    assert_eq!(
+        label_a,
+        Label::Secret,
+        "storing a funcref from a Secret Wasm instance into a Public Table must propagate Secret"
+    );
+
+    // B. Secret returned by a descriptor getter (`{ get initial() { return secret; } }`)
+    //    must taint the constructed WebAssembly.Memory.
+    let mem_getter_js = r#"
+        const s = "__secret_pages__";
+        const mem = new WebAssembly.Memory({ get initial() { return s; } });
+        mem.buffer.byteLength;
+    "#;
+    let (val_b, label_b) =
+        run_with_secret_placeholder(mem_getter_js, "__secret_pages__", Value::Int(1));
+    assert_eq!(val_b, Value::Int(65_536));
+    assert_eq!(
+        label_b,
+        Label::Secret,
+        "WebAssembly.Memory descriptor getter returning Secret must taint Memory"
+    );
+
+    // C. Secret returned by `valueOf()` during `Global.prototype.setValue` must taint Global.
+    let global_setter_js = r#"
+        const s = "__secret_global__";
+        const g = new WebAssembly.Global({ value: "i32", mutable: true }, 0);
+        g.value = { valueOf() { return s; } };
+        g.value;
+    "#;
+    let (val_c, label_c) =
+        run_with_secret_placeholder(global_setter_js, "__secret_global__", Value::Int(42));
+    assert_eq!(val_c, Value::Int(42));
+    assert_eq!(
+        label_c,
+        Label::Secret,
+        "WebAssembly.Global setter coercing Secret via valueOf must taint Global"
+    );
+}

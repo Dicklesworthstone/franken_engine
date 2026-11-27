@@ -206,6 +206,15 @@ impl WasmRuntimeState {
         self.globals.clear();
     }
 
+    pub(super) fn gc_root_values(&self) -> impl Iterator<Item = &Value> {
+        self.tables
+            .values()
+            .flat_map(|record| match &record.backing {
+                WasmTableBacking::Standalone { entries, .. } => entries.as_slice().iter(),
+                WasmTableBacking::InstanceBacked { .. } => [].iter(),
+            })
+    }
+
     pub(super) fn estimated_memory_bytes(&self) -> u64 {
         let module_bytes = self.modules.values().fold(0u64, |acc, record| {
             acc.saturating_add(record.source_byte_len as u64)
@@ -286,25 +295,11 @@ impl WasmRuntimeState {
         }
         for (&table_id, record) in &self.tables {
             roots.push(table_id);
-            match &record.backing {
-                WasmTableBacking::Standalone { entries, .. } => {
-                    for entry in entries {
-                        match entry {
-                            Value::Object(obj_id) => roots.push(*obj_id),
-                            Value::BuiltinFunction(bf) => {
-                                if let Some(bound) = bf.bound_object {
-                                    roots.push(ObjectId(bound));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                WasmTableBacking::InstanceBacked {
-                    instance_object, ..
-                } => {
-                    roots.push(*instance_object);
-                }
+            if let WasmTableBacking::InstanceBacked {
+                instance_object, ..
+            } = &record.backing
+            {
+                roots.push(*instance_object);
             }
         }
         for (&global_id, record) in &self.globals {
@@ -1087,6 +1082,17 @@ impl InterpreterCore {
                     label = label.join(storage_label);
                 }
             }
+        } else if let Value::BuiltinFunction(bf) = value
+            && bf.kind == BuiltinFunctionKind::WebAssemblyExportCall
+            && let Some(bound) = bf.bound_object
+        {
+            let inst_id = ObjectId(bound);
+            if let Some(inst) = self.wasm_runtime.instances.get(&inst_id) {
+                label = label.join(&inst.label);
+            }
+            if let Some(mutation_label) = self.object_mutation_labels.get(&inst_id) {
+                label = label.join(mutation_label);
+            }
         }
         label
     }
@@ -1345,178 +1351,204 @@ impl InterpreterCore {
 
         let mut memory_export: Option<(String, ObjectId)> = None;
         let mut table_exports_by_index: BTreeMap<u32, ObjectId> = BTreeMap::new();
+        let mut global_exports_by_index: BTreeMap<u32, ObjectId> = BTreeMap::new();
         let mut table_objects = Vec::new();
         let mut global_objects = Vec::new();
         let descriptors = vm.export_descriptors();
 
-        for desc in &descriptors {
-            let export_val = match desc.kind {
-                "function" => {
-                    if let Some(func_index) = vm.export_function_index(&desc.name) {
-                        Value::BuiltinFunction(BuiltinFunction::wasm_export_call_by_index(
-                            func_index,
-                            instance_obj,
-                        ))
-                    } else {
-                        Value::BuiltinFunction(BuiltinFunction::wasm_export_call(
-                            &desc.name,
-                            instance_obj,
-                        ))
+        let setup_result: Result<(), InterpreterError> = (|| {
+            for desc in &descriptors {
+                let export_val = match desc.kind {
+                    "function" => {
+                        if let Some(func_index) = vm.export_function_index(&desc.name) {
+                            Value::BuiltinFunction(BuiltinFunction::wasm_export_call_by_index(
+                                func_index,
+                                instance_obj,
+                            ))
+                        } else {
+                            Value::BuiltinFunction(BuiltinFunction::wasm_export_call(
+                                &desc.name,
+                                instance_obj,
+                            ))
+                        }
                     }
-                }
-                "memory" => {
-                    if let Some((_, existing_mem_obj)) = &memory_export {
-                        Value::Object(*existing_mem_obj)
-                    } else {
-                        let mem_bytes =
-                            owned_instance.memory_export(&desc.name).unwrap_or_default();
-                        let buf_obj = self.alloc_array_buffer_object(mem_bytes.len())?;
-                        if !mem_bytes.is_empty() {
-                            self.with_array_buffer_bytes_mut(buf_obj, |backing| {
-                                backing[..mem_bytes.len()].copy_from_slice(mem_bytes);
-                            })?;
-                        }
-                        if label != Label::Public {
-                            self.join_object_mutation_label(buf_obj, &label)?;
-                            self.join_binary_storage_label(buf_obj, &label)?;
-                        }
-                        let mem_proto = self
-                            .wasm_runtime
-                            .prototypes
-                            .memory
-                            .unwrap_or(self.ensure_builtin_prototype("Object")?);
-                        let mem_obj = self.alloc_object_with_prototype(Some(mem_proto))?;
-                        let prev_bytes = self.wasm_runtime_memory_bytes();
-                        self.wasm_runtime.memories.insert(
-                            mem_obj,
-                            WasmMemoryRecord {
-                                backing: WasmMemoryBacking::InstanceBacked {
-                                    instance_object: instance_obj,
-                                    export_name: desc.name.clone(),
-                                    buffer_object: buf_obj,
+                    "memory" => {
+                        if let Some((_, existing_mem_obj)) = &memory_export {
+                            Value::Object(*existing_mem_obj)
+                        } else {
+                            let mem_bytes =
+                                owned_instance.memory_export(&desc.name).unwrap_or_default();
+                            let buf_obj = self.alloc_array_buffer_object(mem_bytes.len())?;
+                            if !mem_bytes.is_empty() {
+                                self.with_array_buffer_bytes_mut(buf_obj, |backing| {
+                                    backing[..mem_bytes.len()].copy_from_slice(mem_bytes);
+                                })?;
+                            }
+                            if label != Label::Public {
+                                self.join_object_mutation_label(buf_obj, &label)?;
+                                self.join_binary_storage_label(buf_obj, &label)?;
+                            }
+                            let mem_proto = self
+                                .wasm_runtime
+                                .prototypes
+                                .memory
+                                .unwrap_or(self.ensure_builtin_prototype("Object")?);
+                            let mem_obj = self.alloc_object_with_prototype(Some(mem_proto))?;
+                            let prev_bytes = self.wasm_runtime_memory_bytes();
+                            self.wasm_runtime.memories.insert(
+                                mem_obj,
+                                WasmMemoryRecord {
+                                    backing: WasmMemoryBacking::InstanceBacked {
+                                        instance_object: instance_obj,
+                                        export_name: desc.name.clone(),
+                                        buffer_object: buf_obj,
+                                    },
+                                    label: label.clone(),
                                 },
-                                label: label.clone(),
-                            },
-                        );
-                        let next_bytes = self.wasm_runtime_memory_bytes();
-                        if let Err(error) =
-                            self.apply_memory_component_delta(prev_bytes, next_bytes)
-                        {
-                            self.wasm_runtime.memories.remove(&mem_obj);
-                            return Err(error);
+                            );
+                            let next_bytes = self.wasm_runtime_memory_bytes();
+                            if let Err(error) =
+                                self.apply_memory_component_delta(prev_bytes, next_bytes)
+                            {
+                                self.wasm_runtime.memories.remove(&mem_obj);
+                                return Err(error);
+                            }
+                            memory_export = Some((desc.name.clone(), mem_obj));
+                            if label != Label::Public {
+                                self.join_object_mutation_label(mem_obj, &label)?;
+                            }
+                            Value::Object(mem_obj)
                         }
-                        if label != Label::Public {
-                            self.join_object_mutation_label(mem_obj, &label)?;
-                        }
-                        memory_export = Some((desc.name.clone(), mem_obj));
-                        Value::Object(mem_obj)
                     }
-                }
-                "table" => {
-                    if let Some(tbl_idx) = vm.table_export_index(&desc.name)
-                        && let Some(&existing_tbl_obj) = table_exports_by_index.get(&tbl_idx)
-                    {
-                        Value::Object(existing_tbl_obj)
-                    } else {
-                        let table_proto = self
-                            .wasm_runtime
-                            .prototypes
-                            .table
-                            .unwrap_or(self.ensure_builtin_prototype("Object")?);
-                        let table_obj = self.alloc_object_with_prototype(Some(table_proto))?;
-                        let prev_bytes = self.wasm_runtime_memory_bytes();
-                        self.wasm_runtime.tables.insert(
-                            table_obj,
-                            WasmTableRecord {
-                                backing: WasmTableBacking::InstanceBacked {
-                                    instance_object: instance_obj,
-                                    export_name: desc.name.clone(),
+                    "table" => {
+                        if let Some(tbl_idx) = vm.table_export_index(&desc.name)
+                            && let Some(&existing_tbl_obj) = table_exports_by_index.get(&tbl_idx)
+                        {
+                            Value::Object(existing_tbl_obj)
+                        } else {
+                            let table_proto = self
+                                .wasm_runtime
+                                .prototypes
+                                .table
+                                .unwrap_or(self.ensure_builtin_prototype("Object")?);
+                            let table_obj = self.alloc_object_with_prototype(Some(table_proto))?;
+                            let prev_bytes = self.wasm_runtime_memory_bytes();
+                            self.wasm_runtime.tables.insert(
+                                table_obj,
+                                WasmTableRecord {
+                                    backing: WasmTableBacking::InstanceBacked {
+                                        instance_object: instance_obj,
+                                        export_name: desc.name.clone(),
+                                    },
+                                    label: label.clone(),
                                 },
-                                label: label.clone(),
-                            },
-                        );
-                        let next_bytes = self.wasm_runtime_memory_bytes();
-                        if let Err(error) =
-                            self.apply_memory_component_delta(prev_bytes, next_bytes)
+                            );
+                            let next_bytes = self.wasm_runtime_memory_bytes();
+                            if let Err(error) =
+                                self.apply_memory_component_delta(prev_bytes, next_bytes)
+                            {
+                                self.wasm_runtime.tables.remove(&table_obj);
+                                return Err(error);
+                            }
+                            if let Some(tbl_idx) = vm.table_export_index(&desc.name) {
+                                table_exports_by_index.insert(tbl_idx, table_obj);
+                            }
+                            table_objects.push(table_obj);
+                            if label != Label::Public {
+                                self.join_object_mutation_label(table_obj, &label)?;
+                            }
+                            Value::Object(table_obj)
+                        }
+                    }
+                    "global" => {
+                        if let Some(global_idx) = vm.global_export_index(&desc.name)
+                            && let Some(&existing_global_obj) =
+                                global_exports_by_index.get(&global_idx)
                         {
-                            self.wasm_runtime.tables.remove(&table_obj);
-                            return Err(error);
+                            Value::Object(existing_global_obj)
+                        } else {
+                            let global_proto = self
+                                .wasm_runtime
+                                .prototypes
+                                .global
+                                .unwrap_or(self.ensure_builtin_prototype("Object")?);
+                            let global_obj =
+                                self.alloc_object_with_prototype(Some(global_proto))?;
+                            let prev_bytes = self.wasm_runtime_memory_bytes();
+                            self.wasm_runtime.globals.insert(
+                                global_obj,
+                                WasmGlobalRecord {
+                                    backing: WasmGlobalBacking::InstanceBacked {
+                                        instance_object: instance_obj,
+                                        export_name: desc.name.clone(),
+                                    },
+                                    label: label.clone(),
+                                },
+                            );
+                            let next_bytes = self.wasm_runtime_memory_bytes();
+                            if let Err(error) =
+                                self.apply_memory_component_delta(prev_bytes, next_bytes)
+                            {
+                                self.wasm_runtime.globals.remove(&global_obj);
+                                return Err(error);
+                            }
+                            if let Some(global_idx) = vm.global_export_index(&desc.name) {
+                                global_exports_by_index.insert(global_idx, global_obj);
+                            }
+                            global_objects.push(global_obj);
+                            if label != Label::Public {
+                                self.join_object_mutation_label(global_obj, &label)?;
+                            }
+                            Value::Object(global_obj)
                         }
-                        if label != Label::Public {
-                            self.join_object_mutation_label(table_obj, &label)?;
-                        }
-                        if let Some(tbl_idx) = vm.table_export_index(&desc.name) {
-                            table_exports_by_index.insert(tbl_idx, table_obj);
-                        }
-                        table_objects.push(table_obj);
-                        Value::Object(table_obj)
                     }
+                    _ => continue,
+                };
+                self.set_object_property(exports_obj, desc.name.clone(), export_val)?;
+                self.set_own_property_attributes(
+                    exports_obj,
+                    &RuntimePropertyKey::String(JsString::from(desc.name.as_str())),
+                    PropertyAttributes {
+                        writable: false,
+                        enumerable: true,
+                        configurable: false,
+                    },
+                )?;
+            }
+
+            // Per WebAssembly JS API §4.3, `instance.exports` is a frozen null-prototype object.
+            self.mutate_heap(|heap| {
+                if let Some(obj) = heap.get_mut(exports_obj.0 as usize) {
+                    obj.is_non_extensible = true;
+                    obj.is_frozen = true;
                 }
-                "global" => {
-                    let global_proto = self
-                        .wasm_runtime
-                        .prototypes
-                        .global
-                        .unwrap_or(self.ensure_builtin_prototype("Object")?);
-                    let global_obj = self.alloc_object_with_prototype(Some(global_proto))?;
-                    let prev_bytes = self.wasm_runtime_memory_bytes();
-                    self.wasm_runtime.globals.insert(
-                        global_obj,
-                        WasmGlobalRecord {
-                            backing: WasmGlobalBacking::InstanceBacked {
-                                instance_object: instance_obj,
-                                export_name: desc.name.clone(),
-                            },
-                            label: label.clone(),
-                        },
-                    );
-                    let next_bytes = self.wasm_runtime_memory_bytes();
-                    if let Err(error) = self.apply_memory_component_delta(prev_bytes, next_bytes) {
-                        self.wasm_runtime.globals.remove(&global_obj);
-                        return Err(error);
-                    }
-                    if label != Label::Public {
-                        self.join_object_mutation_label(global_obj, &label)?;
-                    }
-                    global_objects.push(global_obj);
-                    Value::Object(global_obj)
-                }
-                _ => continue,
-            };
-            self.set_object_property(exports_obj, desc.name.clone(), export_val)?;
+            });
+
+            self.set_object_property(
+                instance_obj,
+                "exports".to_string(),
+                Value::Object(exports_obj),
+            )?;
             self.set_own_property_attributes(
-                exports_obj,
-                &RuntimePropertyKey::String(JsString::from(desc.name.as_str())),
+                instance_obj,
+                &RuntimePropertyKey::String(JsString::from("exports")),
                 PropertyAttributes {
                     writable: false,
                     enumerable: true,
-                    configurable: false,
+                    configurable: true,
                 },
             )?;
+            Ok(())
+        })();
+
+        if let Err(error) = setup_result {
+            self.rollback_partial_wasm_instance_exports(
+                memory_export,
+                &table_objects,
+                &global_objects,
+            );
+            return Err(error);
         }
-
-        // Per WebAssembly JS API §4.3, `instance.exports` is a frozen null-prototype object.
-        self.mutate_heap(|heap| {
-            if let Some(obj) = heap.get_mut(exports_obj.0 as usize) {
-                obj.is_non_extensible = true;
-                obj.is_frozen = true;
-            }
-        });
-
-        self.set_object_property(
-            instance_obj,
-            "exports".to_string(),
-            Value::Object(exports_obj),
-        )?;
-        self.set_own_property_attributes(
-            instance_obj,
-            &RuntimePropertyKey::String(JsString::from("exports")),
-            PropertyAttributes {
-                writable: false,
-                enumerable: true,
-                configurable: true,
-            },
-        )?;
 
         let prev_bytes = self.wasm_runtime_memory_bytes();
         self.wasm_runtime.instances.insert(
@@ -1534,21 +1566,11 @@ impl InterpreterCore {
         let next_bytes = self.wasm_runtime_memory_bytes();
         if let Err(error) = self.apply_memory_component_delta(prev_bytes, next_bytes) {
             self.wasm_runtime.instances.remove(&instance_obj);
-            if let Some((_, mem_obj)) = memory_export {
-                let prev_m = self.wasm_runtime_memory_bytes();
-                self.wasm_runtime.memories.remove(&mem_obj);
-                let _ = self.apply_memory_component_delta(prev_m, self.wasm_runtime_memory_bytes());
-            }
-            for t_obj in table_objects {
-                let prev_t = self.wasm_runtime_memory_bytes();
-                self.wasm_runtime.tables.remove(&t_obj);
-                let _ = self.apply_memory_component_delta(prev_t, self.wasm_runtime_memory_bytes());
-            }
-            for g_obj in global_objects {
-                let prev_g = self.wasm_runtime_memory_bytes();
-                self.wasm_runtime.globals.remove(&g_obj);
-                let _ = self.apply_memory_component_delta(prev_g, self.wasm_runtime_memory_bytes());
-            }
+            self.rollback_partial_wasm_instance_exports(
+                memory_export,
+                &table_objects,
+                &global_objects,
+            );
             return Err(error);
         }
 
@@ -1557,6 +1579,26 @@ impl InterpreterCore {
             self.join_object_mutation_label(exports_obj, &label)?;
         }
         Ok((instance_obj, label))
+    }
+
+    fn rollback_partial_wasm_instance_exports(
+        &mut self,
+        memory_export: Option<(String, ObjectId)>,
+        table_objects: &[ObjectId],
+        global_objects: &[ObjectId],
+    ) {
+        let prev = self.wasm_runtime_memory_bytes();
+        if let Some((_, mem_obj)) = memory_export {
+            self.wasm_runtime.memories.remove(&mem_obj);
+        }
+        for t_obj in table_objects {
+            self.wasm_runtime.tables.remove(t_obj);
+        }
+        for g_obj in global_objects {
+            self.wasm_runtime.globals.remove(g_obj);
+        }
+        let next = self.wasm_runtime_memory_bytes();
+        let _ = self.apply_memory_component_delta(prev, next);
     }
 
     fn sync_instance_memory_js_to_wasm(
@@ -1999,7 +2041,13 @@ impl InterpreterCore {
             .ok_or_else(|| InterpreterError::RangeError {
                 message: "WebAssembly.Memory byte size overflow".to_string(),
             })?;
-        let label = arg_label.join(&self.wasm_observe_input_label(&desc));
+        let mut label = arg_label
+            .join(&self.wasm_observe_input_label(&desc))
+            .join(&self.wasm_observe_input_label(&initial_val))
+            .join(&self.wasm_observe_input_label(&max_val));
+        if let Some(coercion_label) = &self.pending_hostcall_result_label {
+            label = label.join(coercion_label);
+        }
         let buf_obj = self.alloc_array_buffer_object(byte_len)?;
         let mem_obj = self.alloc_object_with_prototype(Some(prototype))?;
         let prev_bytes = self.wasm_runtime_memory_bytes();
@@ -2098,6 +2146,7 @@ impl InterpreterCore {
             &desc,
             &RuntimePropertyKey::String(JsString::from("element")),
         )?;
+        let elem_label = self.wasm_observe_input_label(&elem_val);
         let elem_str = self
             .conversion_to_string(Some(module), elem_val)?
             .as_utf8_projection()
@@ -2168,9 +2217,16 @@ impl InterpreterCore {
 
         let mut label = arg_label
             .join(&self.wasm_observe_input_label(&desc))
+            .join(&elem_label)
+            .join(&self.wasm_observe_input_label(&initial_val))
+            .join(&self.wasm_observe_input_label(&max_val))
             .join(&self.wasm_observe_input_label(&init_arg));
         if let Some(coercion_label) = &self.pending_hostcall_result_label {
             label = label.join(coercion_label);
+        }
+        let entries_bytes = (initial as u64).saturating_mul(16);
+        if entries_bytes > 0 {
+            self.check_temporary_memory_budget(entries_bytes)?;
         }
         let table_obj = self.alloc_object_with_prototype(Some(prototype))?;
         let entries = vec![init_entry; initial as usize];
@@ -2217,6 +2273,7 @@ impl InterpreterCore {
             &desc,
             &RuntimePropertyKey::String(JsString::from("value")),
         )?;
+        let type_label = self.wasm_observe_input_label(&type_val);
         let type_str = self
             .conversion_to_string(Some(module), type_val)?
             .as_utf8_projection()
@@ -2245,9 +2302,14 @@ impl InterpreterCore {
             self.js_value_to_wasm(module, &init_arg, value_type)?
         };
 
-        let label = arg_label
+        let mut label = arg_label
             .join(&self.wasm_observe_input_label(&desc))
+            .join(&type_label)
+            .join(&self.wasm_observe_input_label(&mutable_val))
             .join(&self.wasm_observe_input_label(&init_arg));
+        if let Some(coercion_label) = &self.pending_hostcall_result_label {
+            label = label.join(coercion_label);
+        }
         let global_obj = self.alloc_object_with_prototype(Some(prototype))?;
         let prev_bytes = self.wasm_runtime_memory_bytes();
         self.wasm_runtime.globals.insert(
@@ -2537,6 +2599,9 @@ impl InterpreterCore {
                         if let Some(inst) = self.wasm_runtime.instances.get(&instance_object) {
                             out_label = out_label.join(&inst.label);
                         }
+                        if let Some(inst_mut) = self.object_mutation_labels.get(&instance_object) {
+                            out_label = out_label.join(inst_mut);
+                        }
                         // Return the live ArrayBuffer directly when attached so JS
                         // mutations made since the last Wasm call are NEVER clobbered;
                         // only re-materialize from Wasm if externally detached.
@@ -2603,7 +2668,11 @@ impl InterpreterCore {
                 };
                 let mut out_label = label
                     .join(&rec_label)
-                    .join(&self.wasm_observe_input_label(&receiver));
+                    .join(&self.wasm_observe_input_label(&receiver))
+                    .join(&self.wasm_observe_input_label(&delta_val));
+                if let Some(coercion_label) = &self.pending_hostcall_result_label {
+                    out_label = out_label.join(coercion_label);
+                }
                 let old_pages = match backing {
                     WasmMemoryBacking::Standalone {
                         current_pages,
@@ -2676,6 +2745,9 @@ impl InterpreterCore {
                         if let Some(inst) = self.wasm_runtime.instances.get(&instance_object) {
                             out_label = out_label.join(&inst.label);
                         }
+                        if let Some(inst_mut) = self.object_mutation_labels.get(&instance_object) {
+                            out_label = out_label.join(inst_mut);
+                        }
                         let (cur_pages, max_pages) = self
                             .wasm_runtime
                             .instances
@@ -2713,7 +2785,6 @@ impl InterpreterCore {
                                 .ok_or(InterpreterError::ObjectNotFound {
                                     id: instance_object.0,
                                 })?;
-                            rec.label = rec.label.join(&out_label);
                             rec.instance.grow_memory_export(&export_name, delta)
                         };
                         let next_bytes = self.wasm_runtime_memory_bytes();
@@ -2734,6 +2805,9 @@ impl InterpreterCore {
                                 ));
                             }
                         };
+                        if let Some(rec) = self.wasm_runtime.instances.get_mut(&instance_object) {
+                            rec.label = rec.label.join(&out_label);
+                        }
                         // Per WebAssembly JS API §5.2, `Memory.prototype.grow` MUST
                         // detach the old ArrayBuffer even when `delta == 0`.
                         let _ = self.sync_instance_memory_wasm_to_js(
@@ -2763,34 +2837,36 @@ impl InterpreterCore {
                         });
                     }
                 };
-                let (backing, rec_label) = {
+                let mut out_label = label.join(&self.wasm_observe_input_label(&receiver));
+                let len = {
                     let rec = self
                         .wasm_runtime
                         .tables
                         .get(&table_obj)
                         .ok_or(InterpreterError::ObjectNotFound { id: table_obj.0 })?;
-                    (rec.backing.clone(), rec.label.clone())
-                };
-                let mut out_label = label
-                    .join(&rec_label)
-                    .join(&self.wasm_observe_input_label(&receiver));
-                let len = match backing {
-                    WasmTableBacking::Standalone { entries, .. } => entries.len() as u32,
-                    WasmTableBacking::InstanceBacked {
-                        instance_object,
-                        export_name,
-                    } => {
-                        let inst = self.wasm_runtime.instances.get(&instance_object).ok_or(
-                            InterpreterError::ObjectNotFound {
-                                id: instance_object.0,
-                            },
-                        )?;
-                        out_label = out_label.join(&inst.label);
-                        inst.instance
-                            .table_export_len(&export_name)
-                            .ok_or_else(|| InterpreterError::InternalError {
-                                details: format!("missing wasm table export '{export_name}'"),
+                    out_label = out_label.join(&rec.label);
+                    match &rec.backing {
+                        WasmTableBacking::Standalone { entries, .. } => entries.len() as u32,
+                        WasmTableBacking::InstanceBacked {
+                            instance_object,
+                            export_name,
+                        } => {
+                            let inst = self.wasm_runtime.instances.get(instance_object).ok_or(
+                                InterpreterError::ObjectNotFound {
+                                    id: instance_object.0,
+                                },
+                            )?;
+                            out_label = out_label.join(&inst.label);
+                            if let Some(inst_mut) = self.object_mutation_labels.get(instance_object)
+                            {
+                                out_label = out_label.join(inst_mut);
+                            }
+                            inst.instance.table_export_len(export_name).ok_or_else(|| {
+                                InterpreterError::InternalError {
+                                    details: format!("missing wasm table export '{export_name}'"),
+                                }
                             })?
+                        }
                     }
                 };
                 if out_label != Label::Public {
@@ -2818,60 +2894,75 @@ impl InterpreterCore {
                 if let Some(coercion_label) = &self.pending_hostcall_result_label {
                     out_label = out_label.join(coercion_label);
                 }
-                let (backing, rec_label) = {
+                enum TableGetOutcome {
+                    Value(Value),
+                    WasmError(WasmNumericVmError),
+                }
+                let outcome = {
                     let rec = self
                         .wasm_runtime
                         .tables
                         .get(&table_obj)
                         .ok_or(InterpreterError::ObjectNotFound { id: table_obj.0 })?;
-                    (rec.backing.clone(), rec.label.clone())
-                };
-                out_label = out_label.join(&rec_label);
-                let result = match backing {
-                    WasmTableBacking::Standalone { entries, .. } => entries
-                        .get(index as usize)
-                        .cloned()
-                        .ok_or_else(|| InterpreterError::RangeError {
-                            message: format!(
-                                "WebAssembly.Table.get index {index} out of bounds (length {})",
-                                entries.len()
-                            ),
-                        })?,
-                    WasmTableBacking::InstanceBacked {
-                        instance_object,
-                        export_name,
-                    } => {
-                        let inst = self.wasm_runtime.instances.get(&instance_object).ok_or(
-                            InterpreterError::ObjectNotFound {
-                                id: instance_object.0,
-                            },
-                        )?;
-                        out_label = out_label.join(&inst.label);
-                        match inst.instance.table_export_get(&export_name, index) {
-                            Ok(Some(func_idx)) => {
-                                Value::BuiltinFunction(BuiltinFunction::wasm_export_call_by_index(
-                                    func_idx,
-                                    instance_object,
-                                ))
-                            }
-                            Ok(None) => Value::Null,
-                            Err(WasmNumericVmError::State(
-                                WasmStateError::TableElementOutOfBounds { .. },
-                            )) => {
-                                return Err(InterpreterError::RangeError {
+                    out_label = out_label.join(&rec.label);
+                    match &rec.backing {
+                        WasmTableBacking::Standalone { entries, .. } => {
+                            let val = entries.get(index as usize).cloned().ok_or_else(|| {
+                                InterpreterError::RangeError {
                                     message: format!(
-                                        "WebAssembly.Table.get index {index} out of bounds"
+                                        "WebAssembly.Table.get index {index} out of bounds (length {})",
+                                        entries.len()
                                     ),
-                                });
+                                }
+                            })?;
+                            TableGetOutcome::Value(val)
+                        }
+                        WasmTableBacking::InstanceBacked {
+                            instance_object,
+                            export_name,
+                        } => {
+                            let inst = self.wasm_runtime.instances.get(instance_object).ok_or(
+                                InterpreterError::ObjectNotFound {
+                                    id: instance_object.0,
+                                },
+                            )?;
+                            out_label = out_label.join(&inst.label);
+                            if let Some(inst_mut) = self.object_mutation_labels.get(instance_object)
+                            {
+                                out_label = out_label.join(inst_mut);
                             }
-                            Err(error) => {
-                                return Err(self.throw_wasm_error(
-                                    classify_wasm_error(&error),
-                                    error.to_string(),
-                                    out_label,
-                                ));
+                            match inst.instance.table_export_get(export_name, index) {
+                                Ok(Some(func_idx)) => {
+                                    TableGetOutcome::Value(Value::BuiltinFunction(
+                                        BuiltinFunction::wasm_export_call_by_index(
+                                            func_idx,
+                                            *instance_object,
+                                        ),
+                                    ))
+                                }
+                                Ok(None) => TableGetOutcome::Value(Value::Null),
+                                Err(WasmNumericVmError::State(
+                                    WasmStateError::TableElementOutOfBounds { .. },
+                                )) => {
+                                    return Err(InterpreterError::RangeError {
+                                        message: format!(
+                                            "WebAssembly.Table.get index {index} out of bounds"
+                                        ),
+                                    });
+                                }
+                                Err(error) => TableGetOutcome::WasmError(error),
                             }
                         }
+                    }
+                };
+                let result = match outcome {
+                    TableGetOutcome::Value(val) => val,
+                    TableGetOutcome::WasmError(error) => {
+                        return Err(self.throw_wasm_error(
+                            classify_wasm_error(&error),
+                            error.to_string(),
+                            out_label,
+                        ));
                     }
                 };
                 if out_label != Label::Public {
@@ -2893,40 +2984,68 @@ impl InterpreterCore {
                 let index_val = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
                 let index =
                     self.wasm_to_enforce_range_u32(module, &index_val, "WebAssembly.Table.set")?;
-                let raw_val = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
+                let raw_arg = self.builtin_arg(args, 1)?;
                 let mut write_label = label
                     .join(&self.wasm_observe_input_label(&receiver))
-                    .join(&self.wasm_observe_input_label(&index_val))
-                    .join(&self.wasm_observe_input_label(&raw_val));
+                    .join(&self.wasm_observe_input_label(&index_val));
+                if let Some(raw_val) = &raw_arg {
+                    write_label = write_label.join(&self.wasm_observe_input_label(raw_val));
+                }
                 if let Some(coercion_label) = &self.pending_hostcall_result_label {
                     write_label = write_label.join(coercion_label);
                 }
-                let backing = self
-                    .wasm_runtime
-                    .tables
-                    .get(&table_obj)
-                    .ok_or(InterpreterError::ObjectNotFound { id: table_obj.0 })?
-                    .backing
-                    .clone();
-                match backing {
-                    WasmTableBacking::Standalone {
+                enum TableSetTarget {
+                    Standalone {
+                        element_is_externref: bool,
+                    },
+                    InstanceBacked {
+                        instance_object: ObjectId,
+                        export_name: String,
+                    },
+                }
+                let target = {
+                    let rec = self
+                        .wasm_runtime
+                        .tables
+                        .get(&table_obj)
+                        .ok_or(InterpreterError::ObjectNotFound { id: table_obj.0 })?;
+                    match &rec.backing {
+                        WasmTableBacking::Standalone {
+                            element_is_externref,
+                            ..
+                        } => TableSetTarget::Standalone {
+                            element_is_externref: *element_is_externref,
+                        },
+                        WasmTableBacking::InstanceBacked {
+                            instance_object,
+                            export_name,
+                        } => TableSetTarget::InstanceBacked {
+                            instance_object: *instance_object,
+                            export_name: export_name.clone(),
+                        },
+                    }
+                };
+                match target {
+                    TableSetTarget::Standalone {
                         element_is_externref,
-                        ..
                     } => {
-                        let stored = if matches!(raw_val, Value::Undefined) {
-                            if element_is_externref {
-                                Value::Undefined
-                            } else {
-                                Value::Null
+                        let stored = match raw_arg {
+                            None => {
+                                if element_is_externref {
+                                    Value::Undefined
+                                } else {
+                                    Value::Null
+                                }
                             }
-                        } else {
-                            if !element_is_externref {
-                                Self::validate_wasm_table_funcref_value(
-                                    &raw_val,
-                                    "WebAssembly.Table.set",
-                                )?;
+                            Some(raw_val) => {
+                                if !element_is_externref {
+                                    Self::validate_wasm_table_funcref_value(
+                                        &raw_val,
+                                        "WebAssembly.Table.set",
+                                    )?;
+                                }
+                                raw_val
                             }
-                            raw_val
                         };
                         let rec = self
                             .wasm_runtime
@@ -2946,18 +3065,17 @@ impl InterpreterCore {
                         }
                         rec.label = rec.label.join(&write_label);
                     }
-                    WasmTableBacking::InstanceBacked {
+                    TableSetTarget::InstanceBacked {
                         instance_object,
                         export_name,
                     } => {
-                        let fn_idx = if matches!(raw_val, Value::Undefined) {
-                            None
-                        } else {
-                            self.resolve_instance_table_funcref(
+                        let fn_idx = match raw_arg {
+                            None => None,
+                            Some(raw_val) => self.resolve_instance_table_funcref(
                                 instance_object,
                                 &raw_val,
                                 "WebAssembly.Table.set",
-                            )?
+                            )?,
                         };
                         let inst = self
                             .wasm_runtime
@@ -3014,45 +3132,78 @@ impl InterpreterCore {
                 let delta_val = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
                 let delta =
                     self.wasm_to_enforce_range_u32(module, &delta_val, "WebAssembly.Table.grow")?;
-                let init_arg = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
+                let init_arg = self.builtin_arg(args, 1)?;
                 let mut out_label = label
                     .join(&self.wasm_observe_input_label(&receiver))
-                    .join(&self.wasm_observe_input_label(&delta_val))
-                    .join(&self.wasm_observe_input_label(&init_arg));
+                    .join(&self.wasm_observe_input_label(&delta_val));
+                if let Some(val) = &init_arg {
+                    out_label = out_label.join(&self.wasm_observe_input_label(val));
+                }
                 if let Some(coercion_label) = &self.pending_hostcall_result_label {
                     out_label = out_label.join(coercion_label);
                 }
-                let (backing, rec_label) = {
+                enum TableGrowTarget {
+                    Standalone {
+                        element_is_externref: bool,
+                        max_len: u32,
+                        cur_len: u32,
+                    },
+                    InstanceBacked {
+                        instance_object: ObjectId,
+                        export_name: String,
+                    },
+                }
+                let (target, rec_label) = {
                     let rec = self
                         .wasm_runtime
                         .tables
                         .get(&table_obj)
                         .ok_or(InterpreterError::ObjectNotFound { id: table_obj.0 })?;
-                    (rec.backing.clone(), rec.label.clone())
+                    let target = match &rec.backing {
+                        WasmTableBacking::Standalone {
+                            element_is_externref,
+                            max_len,
+                            entries,
+                        } => TableGrowTarget::Standalone {
+                            element_is_externref: *element_is_externref,
+                            max_len: *max_len,
+                            cur_len: entries.len() as u32,
+                        },
+                        WasmTableBacking::InstanceBacked {
+                            instance_object,
+                            export_name,
+                        } => TableGrowTarget::InstanceBacked {
+                            instance_object: *instance_object,
+                            export_name: export_name.clone(),
+                        },
+                    };
+                    (target, rec.label.clone())
                 };
                 out_label = out_label.join(&rec_label);
-                let old_len = match backing {
-                    WasmTableBacking::Standalone {
+                let old_len = match target {
+                    TableGrowTarget::Standalone {
                         element_is_externref,
                         max_len,
-                        entries,
+                        cur_len,
                     } => {
-                        let init_entry = if matches!(init_arg, Value::Undefined) {
-                            if element_is_externref {
-                                Value::Undefined
-                            } else {
-                                Value::Null
+                        let init_entry = match init_arg {
+                            None => {
+                                if element_is_externref {
+                                    Value::Undefined
+                                } else {
+                                    Value::Null
+                                }
                             }
-                        } else {
-                            if !element_is_externref {
-                                Self::validate_wasm_table_funcref_value(
-                                    &init_arg,
-                                    "WebAssembly.Table.grow",
-                                )?;
+                            Some(val) => {
+                                if !element_is_externref {
+                                    Self::validate_wasm_table_funcref_value(
+                                        &val,
+                                        "WebAssembly.Table.grow",
+                                    )?;
+                                }
+                                val
                             }
-                            init_arg
                         };
-                        let cur_len = entries.len() as u32;
                         let new_len = cur_len.checked_add(delta).ok_or_else(|| {
                             InterpreterError::RangeError {
                                 message: "WebAssembly.Table.grow overflow".to_string(),
@@ -3065,12 +3216,15 @@ impl InterpreterCore {
                                 ),
                             });
                         }
+                        let growth_bytes = (delta as u64).saturating_mul(16);
+                        if growth_bytes > 0 {
+                            self.check_temporary_memory_budget(growth_bytes)?;
+                        }
                         let prev_bytes = self.wasm_runtime_memory_bytes();
-                        if let Some(rec) = self.wasm_runtime.tables.get_mut(&table_obj) {
-                            if let WasmTableBacking::Standalone { entries, .. } = &mut rec.backing {
-                                entries.resize(new_len as usize, init_entry);
-                            }
-                            rec.label = rec.label.join(&out_label);
+                        if let Some(rec) = self.wasm_runtime.tables.get_mut(&table_obj)
+                            && let WasmTableBacking::Standalone { entries, .. } = &mut rec.backing
+                        {
+                            entries.resize(new_len as usize, init_entry);
                         }
                         let next_bytes = self.wasm_runtime_memory_bytes();
                         if let Err(error) =
@@ -3084,23 +3238,28 @@ impl InterpreterCore {
                             }
                             return Err(error);
                         }
+                        if let Some(rec) = self.wasm_runtime.tables.get_mut(&table_obj) {
+                            rec.label = rec.label.join(&out_label);
+                        }
                         cur_len
                     }
-                    WasmTableBacking::InstanceBacked {
+                    TableGrowTarget::InstanceBacked {
                         instance_object,
                         export_name,
                     } => {
-                        let init_fn = if matches!(init_arg, Value::Undefined) {
-                            None
-                        } else {
-                            self.resolve_instance_table_funcref(
+                        let init_fn = match init_arg {
+                            None => None,
+                            Some(val) => self.resolve_instance_table_funcref(
                                 instance_object,
-                                &init_arg,
+                                &val,
                                 "WebAssembly.Table.grow",
-                            )?
+                            )?,
                         };
                         if let Some(inst) = self.wasm_runtime.instances.get(&instance_object) {
                             out_label = out_label.join(&inst.label);
+                        }
+                        if let Some(inst_mut) = self.object_mutation_labels.get(&instance_object) {
+                            out_label = out_label.join(inst_mut);
                         }
                         let (cur_len, max_len) = self
                             .wasm_runtime
@@ -3134,7 +3293,6 @@ impl InterpreterCore {
                                 .ok_or(InterpreterError::ObjectNotFound {
                                     id: instance_object.0,
                                 })?;
-                            inst.label = inst.label.join(&out_label);
                             inst.instance
                                 .grow_table_export(&export_name, delta, init_fn)
                         };
@@ -3158,6 +3316,9 @@ impl InterpreterCore {
                                 ));
                             }
                         };
+                        if let Some(inst) = self.wasm_runtime.instances.get_mut(&instance_object) {
+                            inst.label = inst.label.join(&out_label);
+                        }
                         if let Some(rec) = self.wasm_runtime.tables.get_mut(&table_obj) {
                             rec.label = rec.label.join(&out_label);
                         }
@@ -3207,6 +3368,9 @@ impl InterpreterCore {
                             },
                         )?;
                         out_label = out_label.join(&inst.label);
+                        if let Some(inst_mut) = self.object_mutation_labels.get(&instance_object) {
+                            out_label = out_label.join(inst_mut);
+                        }
                         inst.instance
                             .global_export(&export_name)
                             .map(|(v, _)| v.clone())
@@ -3232,7 +3396,7 @@ impl InterpreterCore {
                     }
                 };
                 let next_js = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-                let write_label = label
+                let mut write_label = label
                     .join(&self.wasm_observe_input_label(&receiver))
                     .join(&self.wasm_observe_input_label(&next_js));
                 let (value_type, mutable, backing) = {
@@ -3271,6 +3435,9 @@ impl InterpreterCore {
                     });
                 }
                 let converted = self.js_value_to_wasm(module, &next_js, value_type)?;
+                if let Some(coercion_label) = &self.pending_hostcall_result_label {
+                    write_label = write_label.join(coercion_label);
+                }
                 match backing {
                     WasmGlobalBacking::Standalone { .. } => {
                         if let Some(rec) = self.wasm_runtime.globals.get_mut(&global_obj) {
@@ -3284,17 +3451,20 @@ impl InterpreterCore {
                         instance_object,
                         export_name,
                     } => {
+                        let set_result = self
+                            .wasm_runtime
+                            .instances
+                            .get_mut(&instance_object)
+                            .map(|inst| inst.instance.set_global_export(&export_name, converted));
+                        if let Some(Err(error)) = set_result {
+                            return Err(self.throw_wasm_error(
+                                classify_wasm_error(&error),
+                                error.to_string(),
+                                write_label.clone(),
+                            ));
+                        }
                         if let Some(inst) = self.wasm_runtime.instances.get_mut(&instance_object) {
                             inst.label = inst.label.join(&write_label);
-                            inst.instance
-                                .set_global_export(&export_name, converted)
-                                .map_err(|error| {
-                                    self.throw_wasm_error(
-                                        classify_wasm_error(&error),
-                                        error.to_string(),
-                                        write_label.clone(),
-                                    )
-                                })?;
                         }
                         if let Some(rec) = self.wasm_runtime.globals.get_mut(&global_obj) {
                             rec.label = rec.label.join(&write_label);

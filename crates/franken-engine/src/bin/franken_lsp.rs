@@ -41,7 +41,6 @@ fn run() -> Result<(), String> {
 struct DocumentState {
     version: Option<i64>,
     language_id: Option<String>,
-    parse_goal: ParseGoal,
     report: AuthorityFootprintReport,
 }
 
@@ -135,7 +134,6 @@ impl LspServer {
             DocumentState {
                 version,
                 language_id: language_id.map(str::to_string),
-                parse_goal,
                 report,
             },
         );
@@ -150,7 +148,10 @@ impl LspServer {
             return Vec::new();
         };
         let Some(text) = message
-            .pointer("/params/contentChanges/0/text")
+            .pointer("/params/contentChanges")
+            .and_then(Value::as_array)
+            .and_then(|changes| changes.last())
+            .and_then(|change| change.get("text"))
             .and_then(Value::as_str)
         else {
             return Vec::new();
@@ -163,13 +164,8 @@ impl LspServer {
             .documents
             .get(uri)
             .and_then(|document| document.language_id.clone());
-        let parse_goal = self
-            .documents
-            .get(uri)
-            .map(|document| document.parse_goal)
-            .unwrap_or_else(|| {
-                parse_goal_for_document(uri, language_id.as_deref(), text, self.default_parse_goal)
-            });
+        let parse_goal =
+            parse_goal_for_document(uri, language_id.as_deref(), text, self.default_parse_goal);
         let react_language = react_language_for_document(uri, language_id.as_deref());
         let report =
             analyze_authority_footprint_with_react_language(text, uri, parse_goal, react_language);
@@ -178,7 +174,6 @@ impl LspServer {
             DocumentState {
                 version,
                 language_id,
-                parse_goal,
                 report,
             },
         );
@@ -309,7 +304,12 @@ fn parse_goal_for_document(
     text: &str,
     fallback: ParseGoal,
 ) -> ParseGoal {
-    if uri.ends_with(".mjs") || react_language_for_document(uri, language_id).is_some() {
+    let clean_uri = uri.split(['?', '#']).next().unwrap_or(uri);
+    let lower_uri = clean_uri.to_ascii_lowercase();
+    if lower_uri.ends_with(".mjs")
+        || lower_uri.ends_with(".mts")
+        || react_language_for_document(uri, language_id).is_some()
+    {
         return ParseGoal::Module;
     }
     let trimmed = text.trim_start();

@@ -310,6 +310,59 @@ fn lsp_analyzes_jsx_tsx_components_and_reports_jsx_compile_errors() {
             .is_empty()
     );
 
+    // 5. Empty .js document opened as Script then updated via batched didChange
+    // containing an ES module export must recompute parse_goal and apply the
+    // final contentChanges entry (regression for stale parse_goal + [0] index).
+    let dynamic_uri = "file:///tmp/DynamicModule.js";
+    write_lsp_message(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": dynamic_uri,
+                    "languageId": "javascript",
+                    "version": 1,
+                    "text": ""
+                }
+            }
+        }),
+    );
+    let _empty_open = recv_matching(&messages, |message| {
+        message["method"] == "textDocument/publishDiagnostics"
+            && message["params"]["uri"] == dynamic_uri
+            && message["params"]["version"] == 1
+    });
+    write_lsp_message(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": {
+                    "uri": dynamic_uri,
+                    "version": 2
+                },
+                "contentChanges": [
+                    { "text": "const benign = 1;\n" },
+                    { "text": "export const leakedEnv = process.env;\n" }
+                ]
+            }
+        }),
+    );
+    let dynamic_publish = recv_matching(&messages, |message| {
+        message["method"] == "textDocument/publishDiagnostics"
+            && message["params"]["uri"] == dynamic_uri
+            && message["params"]["version"] == 2
+    });
+    let dynamic_diags = dynamic_publish["params"]["diagnostics"]
+        .as_array()
+        .expect("diagnostics array");
+    assert_eq!(dynamic_diags.len(), 1, "{dynamic_publish}");
+    assert_eq!(dynamic_diags[0]["code"], "FE-CAP-0001");
+    assert_eq!(dynamic_diags[0]["data"]["implied_capability"], "EnvRead");
+
     shutdown(&mut child, &mut stdin, &messages);
 }
 

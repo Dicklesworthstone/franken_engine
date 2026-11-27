@@ -477,13 +477,17 @@ impl SourceMapLookup {
                     });
                 }
             }
+            segments.sort_by_key(|seg| seg.generated_column);
             lines.push(segments);
         }
         Some(Self { lines })
     }
 
     fn remap_point(&self, line_1: u64, column_1: u64) -> Option<(u64, u64)> {
-        let gen_line = line_1.saturating_sub(1) as usize;
+        if line_1 == 0 {
+            return None;
+        }
+        let gen_line = (line_1 - 1) as usize;
         let gen_col = column_1.saturating_sub(1);
         let segments = self.lines.get(gen_line)?;
         let idx = segments.partition_point(|seg| seg.generated_column <= gen_col);

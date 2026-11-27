@@ -2488,6 +2488,9 @@ impl InterpreterCore {
         for object in wasm_runtime.gc_root_objects() {
             m.object(object);
         }
+        for value in wasm_runtime.gc_root_values() {
+            m.value(value);
+        }
         for task in pending_timer_tasks.values() {
             match &task.kind {
                 PendingTimerTaskKind::Callback { callback, args, .. } => {

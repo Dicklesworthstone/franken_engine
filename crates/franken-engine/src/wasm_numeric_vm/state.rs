@@ -392,6 +392,13 @@ impl ModuleState {
         }
     }
 
+    pub(super) fn global_export_index(&self, name: &str) -> Option<u32> {
+        match self.exports.get(name) {
+            Some(&(3, index)) => Some(index),
+            _ => None,
+        }
+    }
+
     pub(super) fn non_function_exports(&self) -> impl Iterator<Item = (&str, u8, u32)> {
         self.exports
             .iter()

@@ -2083,7 +2083,7 @@ fn scan_type_alias_gap(gap: &str) -> (bool, Option<usize>) {
                     i += 1;
                 }
                 if i < bytes.len() && bytes[i] == b'\n' {
-                    trailing_comment_nl = Some(i);
+                    trailing_comment_nl.get_or_insert(i);
                     i += 1;
                 }
             }
@@ -2098,7 +2098,7 @@ fn scan_type_alias_gap(gap: &str) -> (bool, Option<usize>) {
                 }
                 i = (i + 2).min(bytes.len());
                 if had_nl {
-                    trailing_comment_nl = Some(i);
+                    trailing_comment_nl.get_or_insert(i);
                 }
             }
             b'\'' | b'"' | b'`' => {
@@ -2152,6 +2152,7 @@ fn type_alias_continues_before(
                     | "is"
                     | "asserts"
                     | "in"
+                    | "new"
             )
         }
         _ => false,
@@ -2862,9 +2863,31 @@ fn normalize_definite_assignment_assertions(source: &str) -> String {
     })
 }
 
+fn preceded_by_member_dot(source: &str, index: usize) -> bool {
+    let before = source[..index].trim_end();
+    let Some(before_dot) = before.strip_suffix('.') else {
+        return false;
+    };
+    // Distinguish a numeric literal like `1. as const` / `1_000. as const` from
+    // property access like `obj.as`, `obj1.as`, `_1.as`, `1.0.as`, `1..as`,
+    // `1e5.as`, `obj?.as`, or `arr[0].as`.
+    let trimmed = before_dot.trim_end_matches(|ch: char| ch.is_ascii_digit() || ch == '_');
+    let suffix = &before_dot[trimmed.len()..];
+    if suffix.starts_with(|ch: char| ch.is_ascii_digit()) {
+        let prev = trimmed.chars().next_back();
+        // Digits preceded by an identifier char (`obj1.`, `1e5.`, `0x10.`) or a
+        // decimal point (`1.0.`) cannot start a trailing-dot integer literal.
+        return prev.is_some_and(|ch| is_identifier_char(ch) || ch == '.');
+    }
+    true
+}
+
 fn strip_const_assertions(source: &str) -> String {
     rewrite_outside_strings_and_comments(source, |source, index, output| {
-        if !starts_with_keyword(source, index, "as") || is_statement_start(source, index) {
+        if !starts_with_keyword(source, index, "as")
+            || is_statement_start(source, index)
+            || preceded_by_member_dot(source, index)
+        {
             return None;
         }
 
@@ -2874,8 +2897,44 @@ fn strip_const_assertions(source: &str) -> String {
             return None;
         }
 
+        let const_end = const_start + "const".len();
+        if source[whitespace_start..const_start].contains(['\n', '\r'])
+            && let Some(after_const) = next_code_token_index(source, const_end)
+            && after_const > const_end
+        {
+            let next_starts_binding = source[after_const..]
+                .chars()
+                .next()
+                .is_some_and(|ch| matches!(ch, '_' | '$' | '{' | '[') || ch.is_ascii_alphabetic());
+            let is_postfix_op = starts_with_keyword(source, after_const, "satisfies")
+                || starts_with_keyword(source, after_const, "as")
+                || starts_with_keyword(source, after_const, "in")
+                || starts_with_keyword(source, after_const, "instanceof");
+            let is_next_stmt_kw = source[const_end..after_const].contains(['\n', '\r'])
+                && [
+                    "const",
+                    "let",
+                    "var",
+                    "function",
+                    "class",
+                    "return",
+                    "if",
+                    "for",
+                    "while",
+                    "export",
+                    "import",
+                    "type",
+                    "interface",
+                ]
+                .iter()
+                .any(|kw| starts_with_keyword(source, after_const, kw));
+            if next_starts_binding && !is_postfix_op && !is_next_stmt_kw {
+                return None;
+            }
+        }
+
         trim_trailing_inline_whitespace(output);
-        Some(const_start + "const".len())
+        Some(const_end)
     })
 }
 
@@ -2965,7 +3024,7 @@ fn class_header_precedes_implements(source: &str, index: usize) -> bool {
             {
                 angle_depth = angle_depth.saturating_sub(1);
             }
-            ';' | '{' | '}' if paren_depth == 0 && bracket_depth == 0 && angle_depth == 0 => {
+            ';' | '{' | '}' | ',' if paren_depth == 0 && bracket_depth == 0 && angle_depth == 0 => {
                 in_class_header = false;
                 angle_depth = 0;
             }
@@ -2976,9 +3035,11 @@ fn class_header_precedes_implements(source: &str, index: usize) -> bool {
                 && starts_with_keyword(prefix, pos, "class") =>
             {
                 let after_class = pos + "class".len();
-                let is_property_key = next_code_token_index(prefix, after_class)
-                    .is_some_and(|next_idx| prefix[next_idx..].starts_with(':'));
-                if !is_property_key {
+                let is_non_header_class =
+                    next_code_token_index(prefix, after_class).is_some_and(|next_idx| {
+                        prefix[next_idx..].starts_with([':', ',', '}', ')', ']', ';'])
+                    });
+                if !is_non_header_class {
                     in_class_header = true;
                     angle_depth = 0;
                 }
@@ -5089,8 +5150,11 @@ abstract class Base { }"#;
             "  | \"a\" // first variant\n",
             "  | \"b\" // second variant\n",
             "type Mapper<T> = <U>(x: T) => U\n",
+            "type Ctor = new\n",
+            "  () => unknown\n",
             "declare interface AmbientEnv { KEY: string; }\n",
-            "export declare type AmbientId = string\n",
+            "export declare type AmbientId = string // id alias\n",
+            "// runtime comment preserved\n",
             "const live = 42;\n",
         );
         let stripped = strip_type_space_declarations(ts);
@@ -5098,13 +5162,14 @@ abstract class Base { }"#;
             !stripped.contains("Simple")
                 && !stripped.contains("Mode")
                 && !stripped.contains("Mapper")
+                && !stripped.contains("Ctor")
                 && !stripped.contains("AmbientEnv")
                 && !stripped.contains("AmbientId"),
             "all type-space declarations must be stripped: {stripped:?}"
         );
         assert!(
-            stripped.contains("const live = 42;"),
-            "subsequent runtime statement must survive semicolonless type aliases: {stripped:?}"
+            stripped.contains("// runtime comment preserved\nconst live = 42;"),
+            "subsequent runtime statement and its comment must survive semicolonless type aliases: {stripped:?}"
         );
 
         // Plain JS identifiers across newlines or without `=` / `{` must NOT be erased or dedented.
@@ -5117,12 +5182,49 @@ abstract class Base { }"#;
 
     #[test]
     fn const_assertion_abstract_and_implements_respect_newlines_and_comments() {
-        // Standalone `as\nconst x = 2` is ASI + const declaration, NOT `as const`.
+        // Standalone `as\nconst x = 2`, member `obj.as\nconst y = 2`, and `let x = as\nconst { y } = o`
+        // are ASI + const declarations, NOT `as const`.
         let as_asi = "let as = 1;\nas\nconst x = 2;\n";
         assert_eq!(strip_const_assertions(as_asi), as_asi);
+        let as_member_asi = "const x = obj.as\nconst y = 2;\n";
+        assert_eq!(strip_const_assertions(as_member_asi), as_member_asi);
+        let as_ident_digit_member = "const x = obj1.as\nconst y = 2;\n";
+        assert_eq!(
+            strip_const_assertions(as_ident_digit_member),
+            as_ident_digit_member
+        );
+        let as_float_member = "const x = 1.0.as\nconst y = 2;\n";
+        assert_eq!(strip_const_assertions(as_float_member), as_float_member);
+        let as_double_dot_member = "const x = 1..as\nconst y = 2;\n";
+        assert_eq!(
+            strip_const_assertions(as_double_dot_member),
+            as_double_dot_member
+        );
+        let as_exp_member = "const x = 1e5.as\nconst y = 2;\n";
+        assert_eq!(strip_const_assertions(as_exp_member), as_exp_member);
+        let as_expr_asi = "let x = as\nconst { y } = o;\n";
+        assert_eq!(strip_const_assertions(as_expr_asi), as_expr_asi);
+        let as_comment_const = "let x = as\nconst /* c */ y = 2;\n";
+        assert_eq!(strip_const_assertions(as_comment_const), as_comment_const);
+        assert_eq!(
+            strip_const_assertions("const n = 1. as const;"),
+            "const n = 1.;"
+        );
+        assert_eq!(
+            strip_const_assertions("const n = 1_000. as const;"),
+            "const n = 1_000.;"
+        );
         assert_eq!(
             strip_const_assertions("const arr = [1, 2] as const;"),
             "const arr = [1, 2];"
+        );
+        assert_eq!(
+            strip_const_assertions("const arr = [1, 2] as const satisfies readonly number[];"),
+            "const arr = [1, 2] satisfies readonly number[];"
+        );
+        assert_eq!(
+            strip_const_assertions("const arr = [1, 2] as\nconst satisfies readonly number[];"),
+            "const arr = [1, 2] satisfies readonly number[];"
         );
 
         // `abstract\nclass` is ASI + class declaration (TS `[no LineTerminator here]`).
@@ -5153,9 +5255,12 @@ abstract class Base { }"#;
             "generic constraint braces must not break class header detection: {stripped_generic:?}"
         );
 
-        // Object property `{ class: implements }` and member `obj.class` are NOT class headers.
+        // Object properties `{ class: implements }`, `{ class, implements }` and member `obj.class`
+        // are NOT class headers.
         let obj_prop = "const obj = { class: implements }; function f() {}";
         assert_eq!(strip_implements_clauses(obj_prop), obj_prop);
+        let obj_shorthand = "const obj = { class, implements }; function f() {}";
+        assert_eq!(strip_implements_clauses(obj_shorthand), obj_shorthand);
         let member_access = "const x = obj.class\nconst implements = 1; function f() {}";
         assert_eq!(strip_implements_clauses(member_access), member_access);
     }

@@ -141,7 +141,7 @@ OUTCOME="pass"
 [[ "${fail}" == "0" ]] || OUTCOME="fail"
 
 LANES_JSON=""
-for i in "${!LANE_NAMES[@]}"; do
+for ((i = 0; i < ${#LANE_NAMES[@]}; i++)); do
   sep=","
   [[ "${i}" -eq 0 ]] && sep=""
   LANES_JSON="${LANES_JSON}${sep}{\"lane\":\"${LANE_NAMES[$i]}\",\"status\":\"${LANE_STATUS[$i]}\"}"
@@ -166,7 +166,7 @@ JSON
   echo
   echo "| lane | status |"
   echo "| --- | --- |"
-  for i in "${!LANE_NAMES[@]}"; do
+  for ((i = 0; i < ${#LANE_NAMES[@]}; i++)); do
     echo "| ${LANE_NAMES[$i]} | ${LANE_STATUS[$i]} |"
   done
 } >"${BUNDLE_DIR}/summary.md"

@@ -304,7 +304,7 @@ run_exec_command_with_keepalive() {
     timeout "$timeout_seconds" bash -c "$command_text" >"$log_path" 2>&1
     return "$?"
   fi
-  for i in "${!payload[@]}"; do
+  for ((i = 0; i < ${#payload[@]}; i++)); do
     if [[ "${payload[$i]}" == "cargo" ]]; then
       cargo_index="$i"
       break

@@ -624,7 +624,11 @@ write_manifest() {
     dirty_worktree=true
   fi
 
-  printf '%s\n' "${commands_run[@]}" >"$commands_path"
+  if (( ${#commands_run[@]} > 0 )); then
+    printf '%s\n' "${commands_run[@]}" >"$commands_path"
+  else
+    : >"$commands_path"
+  fi
 
   if [[ ! -s "${events_path}" ]]; then
     append_event "workflow_completed" "gate" "${outcome}" "${workflow_trace_id}" "${workflow_decision_id}" "${workflow_policy_id}" "${error_code_json}" "null"
@@ -658,7 +662,7 @@ write_manifest() {
     parser_frontier_emit_manifest_environment_fields "    "
     echo '  },'
     echo '  "commands": ['
-    for idx in "${!commands_run[@]}"; do
+    for ((idx = 0; idx < ${#commands_run[@]}; idx++)); do
       comma=","
       if [[ "${idx}" == "$(( ${#commands_run[@]} - 1 ))" ]]; then
         comma=""

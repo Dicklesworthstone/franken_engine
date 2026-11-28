@@ -15939,9 +15939,11 @@ impl InterpreterCore {
                 let this_val = self.read_reg(args.start)?;
                 // ES2020 21.2.5.13 step 3: ToString(S), a missing argument
                 // being undefined ("undefined"), runs an object argument's
-                // conversion methods (bd-9vouw.213).
+                // conversion methods (bd-9vouw.213). Preserve exact UTF-16
+                // code units (including lone surrogates) without copying into
+                // a lossy UTF-8 String (bd-ufeaw).
                 if self.regexp_source_flags_from_value(&this_val).is_some() {
-                    let input = Value::str(self.builtin_arg_text(module, args, 1)?);
+                    let input = Value::Str(self.builtin_arg_js_text(module, args, 1)?);
                     return self.regexp_test_value(&this_val, &input);
                 }
                 if args.count < 2 {

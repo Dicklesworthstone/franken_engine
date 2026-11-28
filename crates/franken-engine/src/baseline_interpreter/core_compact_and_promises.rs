@@ -3700,7 +3700,7 @@ impl InterpreterCore {
         let regex = self.compile_regexp_pattern(source, flags)?;
         let prepared =
             self.prepare_regexp_input(subject, flags.contains('u') || flags.contains('v'))?;
-        let input = prepared.text();
+        let input = prepared.as_bytes();
         let mut pieces = Vec::new();
         if input.is_empty() {
             if !regex.is_match("")? {
@@ -3713,7 +3713,8 @@ impl InterpreterCore {
         // @@split runs its own sticky splitter: the caller's flag is moot.
         let matches = self.regexp_all_captures(
             &regex,
-            input,
+            subject,
+            &prepared,
             CaptureRetention::AllGroups,
             &mut budget,
             false,
@@ -3739,21 +3740,24 @@ impl InterpreterCore {
                 .saturating_add(spans.len().saturating_mul(std::mem::size_of::<Value>()));
             self.regexp_charge_retained(&mut budget, piece_bytes)?;
             pieces.push(Value::Str(
-                self.decode_regexp_text(&prepared, &input[last..start])?,
+                self.decode_regexp_span(subject, &prepared, last, start)?,
             ));
             for group in &spans[1..] {
                 pieces.push(match group {
                     Some((from, to)) => {
-                        Value::Str(self.decode_regexp_text(&prepared, &input[*from..*to])?)
+                        Value::Str(self.decode_regexp_span(subject, &prepared, *from, *to)?)
                     }
                     None => Value::Undefined,
                 });
             }
             last = end;
         }
-        pieces.push(Value::Str(
-            self.decode_regexp_text(&prepared, &input[last..])?,
-        ));
+        pieces.push(Value::Str(self.decode_regexp_span(
+            subject,
+            &prepared,
+            last,
+            input.len(),
+        )?));
         Ok(pieces)
     }
 
@@ -4562,7 +4566,7 @@ impl InterpreterCore {
                 .size_limit(REGEXP_CACHE_MAX_PROGRAM_BYTES)
                 .dfa_size_limit(REGEXP_CACHE_MAX_DFA_BYTES)
                 .build()
-                .map(CompiledRegExp::Automaton),
+                .map(|regex| CompiledRegExp::automaton(regex, pattern, flags)),
         };
         let regex = match built {
             Ok(CompiledRegExp::Backtracking(regexp))
@@ -4674,7 +4678,7 @@ impl InterpreterCore {
             return Ok(regexp);
         }
         if let Ok(regex) = builder.build() {
-            return Ok(CompiledRegExp::Automaton(regex));
+            return Ok(CompiledRegExp::automaton(regex, pattern, flags));
         }
         BacktrackRegExp::new(pattern, flags)
             .map(|regexp| CompiledRegExp::Backtracking(Rc::new(regexp)))
@@ -4713,15 +4717,17 @@ impl InterpreterCore {
     pub(super) fn regexp_all_captures(
         &self,
         regex: &CompiledRegExp,
-        input: &str,
+        subject: &JsString,
+        input: &RegExpInput<'_>,
         retention: CaptureRetention,
         budget: &mut RetentionBudget,
         sticky: bool,
     ) -> Result<Vec<Captures>, InterpreterError> {
         let mut all = regex
-            .all_captures(input, retention, budget)
+            .all_captures_input(subject, input, retention, budget)
             .map_err(|error| self.regexp_global_match_error(error))?;
         if sticky {
+            let bytes = input.as_bytes();
             let mut expected = 0usize;
             let contiguous = all
                 .iter()
@@ -4730,7 +4736,7 @@ impl InterpreterCore {
                         // The exec loop's AdvanceStringIndex past an empty
                         // match, as all_captures steps.
                         expected = if from == to {
-                            to + input[to..].chars().next().map_or(1, char::len_utf8)
+                            regexp_input::next_code_point_byte_offset(bytes, to)
                         } else {
                             to
                         };
@@ -4790,7 +4796,7 @@ impl InterpreterCore {
             self.prepare_regexp_input(&subject, flags.contains('u') || flags.contains('v'))?;
         // bd-9vouw.113: a successful test records the legacy statics, so it
         // needs the capture spans, not only a yes/no.
-        let found = regex.captures_at(prepared.text(), 0, false)?;
+        let found = regex.captures_at_input(&subject, &prepared, 0, false)?;
         let matched = found.as_ref().is_some_and(|spans| spans[0].is_some());
         if let Some(spans) = &found {
             self.record_legacy_regexp_input_match(&subject, &prepared, spans);
@@ -4836,7 +4842,6 @@ impl InterpreterCore {
             let regex = self.compile_regexp_pattern(&source, &flags)?;
             let prepared =
                 self.prepare_regexp_input(subject, flags.contains('u') || flags.contains('v'))?;
-            let input = prepared.text();
             let result_id = self.alloc_array_with_prototype(None)?;
             let mut count = 0usize;
             let mut budget = self.regexp_retention_budget();
@@ -4845,7 +4850,8 @@ impl InterpreterCore {
             let sticky = flags.contains('y');
             let matches = self.regexp_all_captures(
                 &regex,
-                input,
+                subject,
+                &prepared,
                 if sticky {
                     CaptureRetention::AllGroups
                 } else {
@@ -4864,7 +4870,7 @@ impl InterpreterCore {
                 self.set_object_property(
                     result_id,
                     count.to_string(),
-                    Value::Str(self.decode_regexp_text(&prepared, &input[from..to])?),
+                    Value::Str(self.decode_regexp_span(subject, &prepared, from, to)?),
                 )?;
                 if observed != Label::Public {
                     let key = RuntimePropertyKey::String(JsString::from(count.to_string()));
@@ -5170,7 +5176,7 @@ impl InterpreterCore {
             self.prepare_regexp_input(subject, flags.contains('u') || flags.contains('v'))?;
         // ES2020 21.2.5.9 @@search: RegExpExec with lastIndex 0, so a sticky
         // pattern matches only at the start (bd-9vouw.315).
-        let found = regex.captures_at(prepared.text(), 0, flags.contains('y'))?;
+        let found = regex.captures_at_input(subject, &prepared, 0, flags.contains('y'))?;
         if let Some(spans) = &found {
             self.record_legacy_regexp_input_match(subject, &prepared, spans);
         }
@@ -5231,8 +5237,8 @@ impl InterpreterCore {
             .as_ref()
             .is_some_and(|(_, flags)| flags.contains('u') || flags.contains('v'));
         let prepared = self.prepare_regexp_input(subject, full_unicode)?;
-        let input = prepared.text();
-        let mut matches: Vec<(usize, usize, Vec<Option<String>>)> = Vec::new();
+        let input = prepared.as_bytes();
+        let mut matches: Vec<(usize, usize, Vec<Option<Vec<u8>>>)> = Vec::new();
         let mut group_names: Vec<Option<String>> = Vec::new();
         // Every match is held natively until the output is built, so the
         // match list is charged to the guest's memory headroom
@@ -5255,7 +5261,7 @@ impl InterpreterCore {
         };
         let template = self.prepare_regexp_input(&template_value, full_unicode)?;
         let mut budget = self.regexp_retention_budget();
-        let match_entry_bytes = std::mem::size_of::<(usize, usize, Vec<Option<String>>)>();
+        let match_entry_bytes = std::mem::size_of::<(usize, usize, Vec<Option<Vec<u8>>>)>();
         if let Some((source, flags)) = regexp {
             let regex = self.compile_regexp_pattern(&source, &flags)?;
             group_names = regex.group_names().into_iter().skip(1).collect();
@@ -5274,7 +5280,8 @@ impl InterpreterCore {
                 }
                 self.regexp_all_captures(
                     &regex,
-                    input,
+                    subject,
+                    &prepared,
                     CaptureRetention::AllGroups,
                     &mut budget,
                     flags.contains('y'),
@@ -5282,11 +5289,14 @@ impl InterpreterCore {
             } else if flags.contains('y')
                 && let Some(regexp_id) = regexp_id
             {
-                self.sticky_regexp_captures(regexp_id, &regex, &prepared)?
+                self.sticky_regexp_captures(regexp_id, &regex, subject, &prepared)?
                     .into_iter()
                     .collect()
             } else {
-                regex.captures_at(input, 0, false)?.into_iter().collect()
+                regex
+                    .captures_at_input(subject, &prepared, 0, false)?
+                    .into_iter()
+                    .collect()
             };
             if let Some(spans) = found.last() {
                 self.record_legacy_regexp_input_match(subject, &prepared, spans);
@@ -5304,13 +5314,13 @@ impl InterpreterCore {
                     .saturating_add(
                         spans
                             .len()
-                            .saturating_mul(std::mem::size_of::<Option<String>>()),
+                            .saturating_mul(std::mem::size_of::<Option<Vec<u8>>>()),
                     )
                     .saturating_add(match_entry_bytes);
                 self.regexp_charge_retained(&mut budget, group_bytes)?;
                 let groups = spans[1..]
                     .iter()
-                    .map(|group| group.map(|(from, to)| input[from..to].to_string()))
+                    .map(|group| group.map(|(from, to)| input[from..to].to_vec()))
                     .collect();
                 matches.push((start, end, groups));
             }
@@ -5321,20 +5331,21 @@ impl InterpreterCore {
             };
             let needle = self.prepare_regexp_input(&needle_value, full_unicode)?;
             self.regexp_charge_retained(&mut budget, needle.retained_bytes() as usize)?;
+            let text_input = prepared.text();
             let needle = needle.text();
             if !all {
-                if let Some(index) = input.find(needle) {
+                if let Some(index) = text_input.find(needle) {
                     matches.push((index, index + needle.len(), Vec::new()));
                 }
             } else if needle.is_empty() {
-                for (index, _) in input.char_indices() {
+                for (index, _) in text_input.char_indices() {
                     self.regexp_charge_retained(&mut budget, match_entry_bytes)?;
                     matches.push((index, index, Vec::new()));
                 }
-                matches.push((input.len(), input.len(), Vec::new()));
+                matches.push((text_input.len(), text_input.len(), Vec::new()));
             } else {
                 let mut position = 0;
-                while let Some(offset) = input[position..].find(needle) {
+                while let Some(offset) = text_input[position..].find(needle) {
                     self.regexp_charge_retained(&mut budget, match_entry_bytes)?;
                     let start = position + offset;
                     matches.push((start, start + needle.len(), Vec::new()));
@@ -5347,11 +5358,13 @@ impl InterpreterCore {
         // Names are identifiers, not matcher units. The replacement template
         // uses the encoded carrier too, so compare it with encoded names
         // while keeping the original names on a callback's groups object.
-        let substitution_names: Vec<Option<String>> = group_names
+        let substitution_names: Vec<Option<Vec<u8>>> = group_names
             .iter()
             .map(|name| {
                 name.as_ref().map(|name| {
-                    RegExpInput::encode(&JsString::from(name.as_str()), full_unicode).into_owned()
+                    RegExpInput::encode(&JsString::from(name.as_str()), full_unicode)
+                        .into_owned()
+                        .into_bytes()
                 })
             })
             .collect();
@@ -5362,19 +5375,21 @@ impl InterpreterCore {
         let mut position_cursor = (0usize, 0usize);
         let subject_value = callable.then(|| Value::Str(subject.clone()));
         for (start, end, groups) in matches {
-            self.append_regexp_output(&mut output, &input[last..start])?;
+            self.append_regexp_output_bytes(&mut output, &input[last..start])?;
             let matched = &input[start..end];
             if let Some(subject_value) = &subject_value {
                 let mut arguments = Vec::with_capacity(groups.len() + 3);
-                arguments.push(Value::Str(self.decode_regexp_text(&prepared, matched)?));
+                arguments.push(Value::Str(
+                    self.decode_regexp_span(subject, &prepared, start, end)?,
+                ));
                 for group in &groups {
                     arguments.push(match group {
-                        Some(text) => Value::Str(self.decode_regexp_text(&prepared, text)?),
+                        Some(bytes) => Value::Str(self.decode_regexp_bytes(&prepared, bytes)?),
                         None => Value::Undefined,
                     });
                 }
                 let (cursor_byte, cursor_units) = position_cursor;
-                let offset = cursor_units + prepared.unit_length(&input[cursor_byte..start]);
+                let offset = cursor_units + prepared.unit_length_bytes(&input[cursor_byte..start]);
                 position_cursor = (start, offset);
                 arguments.push(Value::Int(i64::try_from(offset).unwrap_or(i64::MAX)));
                 arguments.push(subject_value.clone());
@@ -5421,7 +5436,7 @@ impl InterpreterCore {
                     label = label.join(&coercion_label);
                 }
                 let replacement = self.prepare_regexp_input(&text, full_unicode)?;
-                self.append_regexp_output(&mut output, replacement.text())?;
+                self.append_regexp_output_bytes(&mut output, replacement.as_bytes())?;
             } else {
                 // A template can expand far beyond its own length (`$'`
                 // repeated). Append directly with decoded-length admission
@@ -5433,14 +5448,14 @@ impl InterpreterCore {
                     end,
                     &groups,
                     &substitution_names,
-                    template.text(),
+                    template.as_bytes(),
                     &mut output,
                 )?;
             }
             last = end;
         }
-        self.append_regexp_output(&mut output, &input[last..])?;
-        let result = self.decode_regexp_text(&prepared, output.text())?;
+        self.append_regexp_output_bytes(&mut output, &input[last..])?;
+        let result = self.decode_regexp_bytes(&prepared, output.as_bytes())?;
         self.replace_pending_hostcall_result_label(Some(label))?;
         Ok(Value::Str(result))
     }
@@ -5456,17 +5471,16 @@ impl InterpreterCore {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn get_substitution(
         &self,
-        matched: &str,
-        input: &str,
+        matched: &[u8],
+        input: &[u8],
         start: usize,
         end: usize,
-        groups: &[Option<String>],
-        names: &[Option<String>],
-        template: &str,
+        groups: &[Option<Vec<u8>>],
+        names: &[Option<Vec<u8>>],
+        template: &[u8],
         output: &mut RegExpOutput,
     ) -> Result<(), InterpreterError> {
         let has_named_groups = names.iter().any(Option::is_some);
-        let bytes = template.as_bytes();
         let group = |index: usize| {
             (1..=groups.len())
                 .contains(&index)
@@ -5474,25 +5488,30 @@ impl InterpreterCore {
         };
         let mut index = 0usize;
         while index < template.len() {
-            if bytes[index] == b'$' && index + 1 < template.len() {
-                let next = bytes[index + 1];
+            if template[index] == b'$' && index + 1 < template.len() {
+                let next = template[index + 1];
                 let expansion = match next {
-                    b'$' => Some(("$", 2)),
-                    b'<' if has_named_groups => template[index + 2..].find('>').map(|close| {
-                        let name = &template[index + 2..index + 2 + close];
-                        let text = names
-                            .iter()
-                            .position(|candidate| candidate.as_deref() == Some(name))
-                            .and_then(|position| groups.get(position).and_then(Option::as_deref))
-                            .unwrap_or_default();
-                        (text, close + 3)
-                    }),
+                    b'$' => Some((b"$".as_slice(), 2)),
+                    b'<' if has_named_groups => template[index + 2..]
+                        .iter()
+                        .position(|&byte| byte == b'>')
+                        .map(|close| {
+                            let name = &template[index + 2..index + 2 + close];
+                            let text = names
+                                .iter()
+                                .position(|candidate| candidate.as_deref() == Some(name))
+                                .and_then(|position| {
+                                    groups.get(position).and_then(Option::as_deref)
+                                })
+                                .unwrap_or_default();
+                            (text, close + 3)
+                        }),
                     b'&' => Some((matched, 2)),
                     b'`' => Some((&input[..start], 2)),
                     b'\'' => Some((&input[end..], 2)),
                     b'0'..=b'9' => {
                         let first = usize::from(next - b'0');
-                        let two_digit = bytes
+                        let two_digit = template
                             .get(index + 2)
                             .filter(|digit| digit.is_ascii_digit())
                             .and_then(|digit| group(first * 10 + usize::from(*digit - b'0')));
@@ -5504,14 +5523,15 @@ impl InterpreterCore {
                     _ => None,
                 };
                 if let Some((text, width)) = expansion {
-                    self.append_regexp_output(output, text)?;
+                    self.append_regexp_output_bytes(output, text)?;
                     index += width;
                     continue;
                 }
             }
-            let ch = template[index..].chars().next().unwrap_or('\u{fffd}');
-            self.append_regexp_output(output, &template[index..index + ch.len_utf8()])?;
-            index += ch.len_utf8().max(1);
+            let width =
+                regexp_input::wtf8_char_byte_len(template[index]).min(template.len() - index);
+            self.append_regexp_output_bytes(output, &template[index..index + width])?;
+            index += width.max(1);
         }
         Ok(())
     }

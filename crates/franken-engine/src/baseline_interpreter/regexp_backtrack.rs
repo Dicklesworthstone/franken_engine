@@ -42,7 +42,8 @@ use std::sync::OnceLock;
 use regex::Regex;
 
 use super::InterpreterError;
-use super::regexp_input::encode_code_unit;
+use super::JsString;
+use super::regexp_input::{RegExpInput, encode_code_unit, next_code_point_byte_offset};
 
 mod execution;
 use execution::Run;
@@ -1897,17 +1898,64 @@ impl Compiler {
 
 /// A compiled RegExp: the `regex` crate's automaton for patterns it can
 /// express (rewritten by `regexp_syntax`), this module's matcher otherwise.
+/// Compiled `regex` automaton with an on-demand WTF-8 byte matcher for
+/// Unicode (`u`/`v`) subjects that contain unpaired UTF-16 surrogates
+/// (bd-ufeaw). Well-formed subjects pay zero extra compile or memory cost.
+#[derive(Clone)]
+pub(super) struct AutomatonRegExp {
+    utf8: Regex,
+    pattern: String,
+    flags: String,
+    wtf8: Rc<std::cell::OnceCell<Option<regex::bytes::Regex>>>,
+}
+
+impl AutomatonRegExp {
+    pub(super) fn new(utf8: Regex, pattern: String, flags: String) -> Self {
+        Self {
+            utf8,
+            pattern,
+            flags,
+            wtf8: Rc::new(std::cell::OnceCell::new()),
+        }
+    }
+
+    fn wtf8_regex(&self) -> Option<&regex::bytes::Regex> {
+        self.wtf8
+            .get_or_init(|| {
+                let translated =
+                    super::regexp_syntax::js_pattern_to_rust_wtf8(&self.pattern, &self.flags);
+                let mut builder = regex::bytes::RegexBuilder::new(&translated);
+                builder
+                    .case_insensitive(self.flags.contains('i'))
+                    .multi_line(self.flags.contains('m'))
+                    .dot_matches_new_line(self.flags.contains('s'))
+                    .unicode(true);
+                builder.build().ok()
+            })
+            .as_ref()
+    }
+}
+
 #[derive(Clone)]
 pub(super) enum CompiledRegExp {
-    Automaton(Regex),
+    Automaton(AutomatonRegExp),
     Backtracking(Rc<BacktrackRegExp>),
 }
 
 impl CompiledRegExp {
+    pub(super) fn automaton(utf8: Regex, pattern: &str, flags: &str) -> Self {
+        Self::Automaton(AutomatonRegExp::new(
+            utf8,
+            pattern.to_string(),
+            flags.to_string(),
+        ))
+    }
+
     /// Group names by group number; group 0 (the whole match) has none.
     pub(super) fn group_names(&self) -> Vec<Option<String>> {
         match self {
-            Self::Automaton(regex) => regex
+            Self::Automaton(automaton) => automaton
+                .utf8
                 .capture_names()
                 .map(|name| name.map(str::to_string))
                 .collect(),
@@ -1917,7 +1965,7 @@ impl CompiledRegExp {
 
     pub(super) fn is_match(&self, text: &str) -> Result<bool, InterpreterError> {
         match self {
-            Self::Automaton(regex) => Ok(regex.is_match(text)),
+            Self::Automaton(automaton) => Ok(automaton.utf8.is_match(text)),
             Self::Backtracking(regexp) => regexp.is_match(text).map_err(budget_error),
         }
     }
@@ -1933,8 +1981,8 @@ impl CompiledRegExp {
         sticky: bool,
     ) -> Result<Option<Option<(usize, usize)>>, InterpreterError> {
         match self {
-            Self::Automaton(regex) if regex.captures_len() == 1 => {
-                let Some(matched) = regex.find_at(text, start) else {
+            Self::Automaton(automaton) if automaton.utf8.captures_len() == 1 => {
+                let Some(matched) = automaton.utf8.find_at(text, start) else {
                     return Ok(Some(None));
                 };
                 if sticky && matched.start() != start {
@@ -1955,7 +2003,8 @@ impl CompiledRegExp {
         sticky: bool,
     ) -> Result<Option<Captures>, InterpreterError> {
         match self {
-            Self::Automaton(regex) => {
+            Self::Automaton(automaton) => {
+                let regex = &automaton.utf8;
                 if regex.captures_len() == 1 {
                     let Some(matched) = regex.find_at(text, start) else {
                         return Ok(None);
@@ -1984,6 +2033,48 @@ impl CompiledRegExp {
                     .map_err(budget_error)
             }
         }
+    }
+
+    /// Match over a prepared [`RegExpInput`], using the WTF-8 byte automaton
+    /// when `input` carries Unicode lone surrogates (bd-ufeaw).
+    pub(super) fn captures_at_input(
+        &self,
+        subject: &JsString,
+        input: &RegExpInput<'_>,
+        start: usize,
+        sticky: bool,
+    ) -> Result<Option<Captures>, InterpreterError> {
+        if let Some(text) = input.utf8_text() {
+            return self.captures_at(text, start, sticky);
+        }
+        if let Self::Automaton(automaton) = self
+            && let Some(regex) = automaton.wtf8_regex()
+        {
+            let bytes = input.as_bytes();
+            if regex.captures_len() == 1 {
+                let Some(matched) = regex.find_at(bytes, start) else {
+                    return Ok(None);
+                };
+                if sticky && matched.start() != start {
+                    return Ok(None);
+                }
+                return Ok(Some(vec![Some((matched.start(), matched.end()))]));
+            }
+            let Some(captures) = regex.captures_at(bytes, start) else {
+                return Ok(None);
+            };
+            let spans: Captures = captures
+                .iter()
+                .map(|group| group.map(|group| (group.start(), group.end())))
+                .collect();
+            if sticky && spans[0].is_some_and(|(from, _)| from != start) {
+                return Ok(None);
+            }
+            return Ok(Some(spans));
+        }
+        // Exact byte-offset fallback: `as_utf8_projection()` has the same
+        // 3-byte width for each unpaired surrogate as WTF-8.
+        self.captures_at(subject.as_utf8_projection(), start, sticky)
     }
 
     /// The matches of a global exec loop over `text` (ES2020 21.2.5.8 and
@@ -2017,7 +2108,8 @@ impl CompiledRegExp {
             Ok::<(), GlobalMatchError>(())
         };
         match self {
-            Self::Automaton(regex) if regex.captures_len() == 1 => {
+            Self::Automaton(automaton) if automaton.utf8.captures_len() == 1 => {
+                let regex = &automaton.utf8;
                 let mut at = 0;
                 while at <= text.len() {
                     let Some(matched) = regex.find_at(text, at) else {
@@ -2032,7 +2124,8 @@ impl CompiledRegExp {
                     keep(&mut all, vec![Some((from, to))])?;
                 }
             }
-            Self::Automaton(regex) => {
+            Self::Automaton(automaton) => {
+                let regex = &automaton.utf8;
                 let mut at = 0;
                 while at <= text.len() {
                     let Some(captures) = regex.captures_at(text, at) else {
@@ -2076,6 +2169,75 @@ impl CompiledRegExp {
             }
         }
         Ok(all)
+    }
+
+    /// Global capture loop over a prepared [`RegExpInput`], using the WTF-8
+    /// byte automaton when `input` carries Unicode lone surrogates (bd-ufeaw).
+    pub(super) fn all_captures_input(
+        &self,
+        subject: &JsString,
+        input: &RegExpInput<'_>,
+        retention: CaptureRetention,
+        budget: &mut RetentionBudget,
+    ) -> Result<Vec<Captures>, GlobalMatchError> {
+        if let Some(text) = input.utf8_text() {
+            return self.all_captures(text, retention, budget);
+        }
+        if let Self::Automaton(automaton) = self
+            && let Some(regex) = automaton.wtf8_regex()
+        {
+            let bytes = input.as_bytes();
+            let mut all: Vec<Captures> = Vec::new();
+            let mut keep = |all: &mut Vec<Captures>, spans: Captures| {
+                if retention == CaptureRetention::WholeMatchExceptLast
+                    && let Some(previous) = all.last_mut()
+                    && previous.len() > 1
+                {
+                    budget.release(RetentionBudget::captures_bytes(previous.len()));
+                    *previous = vec![previous[0]];
+                    budget.charge(RetentionBudget::captures_bytes(1))?;
+                }
+                budget.charge(RetentionBudget::captures_bytes(spans.len()))?;
+                all.push(spans);
+                Ok::<(), GlobalMatchError>(())
+            };
+            let mut at = 0usize;
+            if regex.captures_len() == 1 {
+                while at <= bytes.len() {
+                    let Some(matched) = regex.find_at(bytes, at) else {
+                        break;
+                    };
+                    let (from, to) = (matched.start(), matched.end());
+                    at = if from == to {
+                        next_code_point_byte_offset(bytes, to)
+                    } else {
+                        to
+                    };
+                    keep(&mut all, vec![Some((from, to))])?;
+                }
+            } else {
+                while at <= bytes.len() {
+                    let Some(captures) = regex.captures_at(bytes, at) else {
+                        break;
+                    };
+                    let spans: Captures = captures
+                        .iter()
+                        .map(|group| group.map(|group| (group.start(), group.end())))
+                        .collect();
+                    let Some((from, to)) = spans[0] else {
+                        break;
+                    };
+                    at = if from == to {
+                        next_code_point_byte_offset(bytes, to)
+                    } else {
+                        to
+                    };
+                    keep(&mut all, spans)?;
+                }
+            }
+            return Ok(all);
+        }
+        self.all_captures(subject.as_utf8_projection(), retention, budget)
     }
 }
 
@@ -2506,7 +2668,7 @@ mod tests {
     /// (Node: `'abc'.match(/b*/g)` is `["", "b", "", ""]`).
     #[test]
     fn global_iteration_is_the_same_on_both_engines() {
-        let automaton = CompiledRegExp::Automaton(regex::Regex::new("b*").unwrap());
+        let automaton = CompiledRegExp::automaton(regex::Regex::new("b*").unwrap(), "b*", "");
         let backtracking =
             CompiledRegExp::Backtracking(std::rc::Rc::new(BacktrackRegExp::new("b*", "").unwrap()));
         for engine in [automaton, backtracking] {
@@ -2600,7 +2762,8 @@ mod tests {
         let backtracking = CompiledRegExp::Backtracking(std::rc::Rc::new(
             BacktrackRegExp::new(&format!("(?=){pattern}"), "").unwrap(),
         ));
-        let automaton = CompiledRegExp::Automaton(regex::Regex::new(&pattern).unwrap());
+        let automaton =
+            CompiledRegExp::automaton(regex::Regex::new(&pattern).unwrap(), &pattern, "");
         for engine in [automaton, backtracking] {
             let limit = 1024 * 1024;
             let mut budget = RetentionBudget::new(limit);

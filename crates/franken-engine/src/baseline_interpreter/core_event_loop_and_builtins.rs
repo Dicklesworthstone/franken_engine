@@ -11492,7 +11492,9 @@ impl InterpreterCore {
         full_unicode: bool,
     ) -> Result<Option<(Value, usize)>, InterpreterError> {
         let input = self.prepare_regexp_input(subject, full_unicode)?;
-        let Some(spans) = regex.captures_at(input.text(), input.byte_index(start), sticky)? else {
+        let Some(spans) =
+            regex.captures_at_input(subject, &input, input.byte_index(start), sticky)?
+        else {
             return Ok(None);
         };
         let Some((whole_start, whole_end)) = spans[0] else {
@@ -11504,7 +11506,7 @@ impl InterpreterCore {
             .map(|span| {
                 Ok(match span {
                     Some((from, to)) => {
-                        Value::Str(self.decode_regexp_text(&input, &input.text()[*from..*to])?)
+                        Value::Str(self.decode_regexp_span(subject, &input, *from, *to)?)
                     }
                     None => Value::Undefined,
                 })
@@ -12540,13 +12542,14 @@ impl InterpreterCore {
         &mut self,
         regexp_id: ObjectId,
         regex: &CompiledRegExp,
+        subject: &JsString,
         input: &RegExpInput<'_>,
     ) -> Result<Option<Captures>, InterpreterError> {
         let start = self.regexp_last_index_start(regexp_id);
-        let found = if start > input.unit_index(input.text().len()) {
+        let found = if start > input.unit_index(input.byte_len()) {
             None
         } else {
-            regex.captures_at(input.text(), input.byte_index(start), true)?
+            regex.captures_at_input(subject, input, input.byte_index(start), true)?
         };
         let next = found
             .as_ref()

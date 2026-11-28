@@ -763,10 +763,39 @@ impl JsString {
             }
             return Self::joined(head, tail, shape);
         }
+        // Boundary healing can occur only when the left operand ends with an
+        // unpaired high surrogate and the right begins with an unpaired low
+        // surrogate. A well-formed operand can never start with an unpaired
+        // low surrogate or end with an unpaired high surrogate, so checking
+        // the exact backing directly is O(1) and avoids scanning and re-decoding
+        // the entire accumulated string on every non-healing append (bd-ufeaw).
+        let boundary_heals = matches!(
+            (&self.shape, &other.shape),
+            (Shape::Exact(left), Shape::Exact(right))
+                if left.last().copied().is_some_and(is_high_surrogate)
+                    && right.first().copied().is_some_and(is_low_surrogate)
+        );
         let mut units: Vec<u16> = Vec::with_capacity(self.utf16_len() + other.utf16_len());
-        units.extend(self.encode_utf16());
-        units.extend(other.encode_utf16());
-        Self::from_code_units(&units)
+        match &self.shape {
+            Shape::Exact(left) => units.extend_from_slice(left),
+            Shape::WellFormed { .. } => units.extend(self.encode_utf16()),
+        }
+        match &other.shape {
+            Shape::Exact(right) => units.extend_from_slice(right),
+            Shape::WellFormed { .. } => units.extend(other.encode_utf16()),
+        }
+        if boundary_heals {
+            return Self::from_code_units(&units);
+        }
+        let left_utf8 = self.as_utf8_projection();
+        let right_utf8 = other.as_utf8_projection();
+        let mut utf8 = String::with_capacity(left_utf8.len() + right_utf8.len());
+        utf8.push_str(left_utf8);
+        utf8.push_str(right_utf8);
+        Self {
+            utf8: Text::Flat(Arc::from(utf8)),
+            shape: Shape::Exact(Arc::from(units)),
+        }
     }
 
     /// The same string, its concatenation node replaced by the joined bytes
@@ -2515,6 +2544,42 @@ mod tests {
         // A trailing high surrogate still heals against a leading low one.
         let healed = lone.concat(&JsString::from_code_units(&[LOW]));
         assert_same_string(&healed, &format!("{long}{}\u{1f600}", "b".repeat(2_000)));
+    }
+
+    #[test]
+    fn concat_exact_non_healing_matches_from_code_units_canonical_invariant_bd_ufeaw() {
+        let cases: &[(&[u16], &[u16])] = &[
+            // Exact + well-formed (ASCII, BMP, astral)
+            (&[0xD800, 0x0061], &[0x0062, 0x00E9, 0xD83D, 0xDE00]),
+            // Well-formed + exact
+            (&[0x0061, 0xD83D, 0xDE00], &[0xDC00, 0x0062]),
+            // Exact ending with high + well-formed starting with astral pair (must NOT heal)
+            (&[0xD800], &[0xD83D, 0xDE00]),
+            // Exact + exact non-healing boundaries
+            (&[0xD800], &[0xD801]),
+            (&[0xDC00], &[0xDC01]),
+            (&[0xDC00], &[0xD800]),
+            (&[0xD800, 0x0078], &[0xDC00]),
+            // Exact + exact healing boundaries (must still heal and re-normalize)
+            (&[0xD83D], &[0xDE00]),
+            (&[0xD800, 0xD83D], &[0xDE00, 0x0061]),
+            (&[0x0061, 0xD83D], &[0xDE00, 0xDFFF]),
+        ];
+        for &(left_units, right_units) in cases {
+            let left = JsString::from_code_units(left_units);
+            let right = JsString::from_code_units(right_units);
+            let actual = left.concat(&right);
+            let mut combined = Vec::with_capacity(left_units.len() + right_units.len());
+            combined.extend_from_slice(left_units);
+            combined.extend_from_slice(right_units);
+            let expected = JsString::from_code_units(&combined);
+            assert_eq!(actual, expected);
+            assert_eq!(actual.is_well_formed(), expected.is_well_formed());
+            assert_eq!(actual.as_utf8_projection(), expected.as_utf8_projection());
+            assert_eq!(actual.code_units_vec(), expected.code_units_vec());
+            assert_eq!(actual.utf16_len(), expected.utf16_len());
+            assert_eq!(actual.len(), expected.len());
+        }
     }
 
     #[test]

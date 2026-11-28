@@ -282,3 +282,154 @@ for (let i = 0; i < 3; i++) {
         "false,false|false,true,true,false,false,true,true,false,false,true,true,false"
     );
 }
+
+/// bd-ufeaw: Unicode (`u`/`v`) RegExp property escapes, literals, ranges, and
+/// match/exec/replace/split/search preserve unpaired UTF-16 surrogates instead
+/// of aliasing them to `U+FFFD`. Verdicts pinned against live Node v26.3.0.
+#[test]
+fn unicode_mode_lone_surrogates_and_property_escapes_match_node_bd_ufeaw() {
+    let props_source = r#"
+const high = String.fromCharCode(0xD800);
+const low = String.fromCharCode(0xDFFF);
+const pair = String.fromCodePoint(0x10000);
+const fffd = "\uFFFD";
+const pua = String.fromCodePoint(0xF0000);
+const mixed = "a" + high + "x" + low + pair + fffd + pua + "b";
+[
+  /^\p{Cs}$/u.test(high),
+  /^\p{Cs}$/u.test(low),
+  /^\p{Cs}$/u.test(pair),
+  /^\p{Cs}$/u.test(fffd),
+  /^\p{Cs}$/u.test(pua),
+  /^\P{Cs}$/u.test(high),
+  /^\P{Cs}$/u.test(fffd),
+  /^\p{Assigned}$/u.test(high),
+  /^\P{Assigned}$/u.test(high),
+  /^\p{C}$/u.test(high),
+  /^\p{Other}$/u.test(low),
+  /^\p{Script=Unknown}$/u.test(high),
+  /^\p{Script=Unknown}$/u.test(fffd),
+  /^\p{Script=Common}$/u.test(high),
+  /^\p{Script=Common}$/u.test(fffd),
+  /^\P{Script=Common}$/u.test(high),
+  /^\P{Script=Common}$/u.test(fffd),
+  /^\P{Script=Lao}+$/u.test(mixed),
+  /^\p{So}$/u.test(high),
+  /^\p{So}$/u.test(fffd),
+  /^\P{So}$/u.test(high),
+  /^\p{Gr_Base}$/u.test(high),
+  /^\P{Gr_Base}$/u.test(high),
+  /^\u{D800}$/u.test(high),
+  /^\u{D800}$/u.test(pair),
+  /^\uD800$/u.test(high),
+  /^\u{FFFD}$/u.test(high),
+  /^[\uD800-\uDFFF]$/u.test(high),
+  /^[\uD800-\uDFFF]$/u.test(pair),
+  /^[^\uD800-\uDFFF]$/u.test(high),
+  /^[\p{Cs}]$/v.test(high),
+  /^[\P{Script=Common}]$/v.test(high),
+  /^[\p{Any}--\p{Cs}]$/v.test(high),
+  /^[\p{Any}--\p{Cs}]$/v.test(fffd),
+  /^[\p{C}&&\p{Script=Unknown}]$/v.test(high),
+].join(",");
+"#;
+    assert_eq!(
+        eval(props_source),
+        "true,true,false,false,false,false,true,true,false,true,true,true,false,false,true,true,false,true,false,true,true,false,true,true,false,true,false,true,false,false,true,true,false,true,true"
+    );
+
+    let ops_source = r#"
+const high = String.fromCharCode(0xD800);
+const low = String.fromCharCode(0xDFFF);
+const pair = String.fromCodePoint(0x10000);
+const fffd = "\uFFFD";
+const pua = String.fromCodePoint(0xF0000);
+const mixed = "a" + high + "x" + low + pair + fffd + pua + "b";
+const hits = mixed.match(/\p{Cs}/gu);
+const ex = /^[\s\S]+$/u.exec(mixed);
+const rep = mixed.replace(/\p{Cs}/gu, (ch, idx) => "[" + idx + ":" + ch.charCodeAt(0).toString(16) + "]");
+const repTpl = ("<" + high + ">").replace(/(\p{Cs})/u, "($1)");
+const sp = ("x" + high + "y" + low + "z").split(/\p{Cs}/u);
+[
+  hits.length,
+  hits[0].charCodeAt(0).toString(16),
+  hits[1].charCodeAt(0).toString(16),
+  ex[0] === mixed,
+  ex[0].charCodeAt(1).toString(16),
+  ex[0].charCodeAt(3).toString(16),
+  mixed.search(/\p{Cs}/u),
+  mixed.search(/\u{FFFD}/u),
+  rep.includes("[1:d800]") && rep.includes("[3:dfff]"),
+  repTpl.charCodeAt(2).toString(16),
+  sp.join("|"),
+].join(" ");
+"#;
+    assert_eq!(
+        eval(ops_source),
+        "2 d800 dfff true d800 dfff 1 6 true d800 x|y|z"
+    );
+}
+
+/// bd-ufeaw: running Unicode property-escape and full-string regexes over a
+/// 2,162,688-UTF-16-unit string containing unpaired surrogates (matching the
+/// size and representation of Test262 `property-escapes/generated` subjects)
+/// must complete cleanly under the default 64 MiB heap-byte budget.
+#[test]
+fn long_lone_surrogate_string_unicode_regexp_fits_default_memory_budget_bd_ufeaw() {
+    use frankenengine_engine::ast::ParseGoal;
+    use frankenengine_engine::baseline_interpreter::{InterpreterConfig, InterpreterCore, Value};
+    use frankenengine_engine::capability::RuntimeCapability;
+    use frankenengine_engine::ir_contract::Ir0Module;
+    use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+    use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions};
+
+    let concise_source = r#"
+const surrChunk = [];
+for (let cp = 0xD800; cp <= 0xDBFF; cp++) surrChunk.push(cp);
+surrChunk.push(0x21);
+for (let cp = 0xDC00; cp <= 0xDFFF; cp++) surrChunk.push(cp);
+const astralChunk = [];
+for (let cp = 0x1F600; cp < 0x1F600 + 2048; cp++) astralChunk.push(cp);
+const surrBlock = String.fromCodePoint.apply(null, surrChunk);
+const astralBlock = String.fromCodePoint.apply(null, astralChunk);
+const subject = (surrBlock + astralBlock).repeat(352).slice(0, 2162688);
+const t1 = /^[\s\S]+$/u.test(subject);
+const t2 = /^\P{Script=Lao}+$/u.test(subject);
+const highOnly = surrBlock.slice(0, 1024);
+const lowOnly = surrBlock.slice(1025);
+const t3 = /^\P{Script=Common}+$/u.test(highOnly) && /^\p{Cs}+$/u.test(highOnly);
+const t4 = /^\P{Script=Common}+$/u.test(lowOnly) && /^\p{Cs}+$/u.test(lowOnly);
+const t5 = /^\P{Script=Common}+$/u.test(surrBlock);
+const ex = /^[\s\S]+$/u.exec(subject);
+[subject.length, t1, t2, t3, t4, t5, ex !== null && ex[0] === subject && ex[0].charCodeAt(0) === 0xD800].join(",");
+"#;
+
+    let tree = CanonicalEs2020Parser
+        .parse_with_options(concise_source, ParseGoal::Script, &ParserOptions::default())
+        .expect("bd-ufeaw test source parses");
+    let module = lower_ir0_to_ir3(
+        &Ir0Module::from_syntax_tree(tree, "bd_ufeaw_surrogate_accounting.js"),
+        &LoweringContext::new("bd-ufeaw", "decision", "policy"),
+    )
+    .expect("bd-ufeaw test source lowers")
+    .ir3;
+
+    let mut config = InterpreterConfig::quickjs_defaults();
+    // Preserve the exact default 64 MiB heap-byte budget (67_108_864 bytes).
+    assert_eq!(config.max_total_memory_bytes, 64 * 1024 * 1024);
+    config.instruction_budget = 2_000_000_000;
+    config.granted_capabilities = [
+        RuntimeCapability::VmDispatch,
+        RuntimeCapability::HeapAllocate,
+        RuntimeCapability::Builtin,
+    ]
+    .into_iter()
+    .collect();
+    let result = InterpreterCore::new(config, "bd-ufeaw-default-budget")
+        .execute(&module)
+        .expect("2,162,688-unit lone-surrogate Unicode regex must fit default 64 MiB budget");
+    assert_eq!(
+        result.value,
+        Value::str("2162688,true,true,true,true,false,true")
+    );
+}

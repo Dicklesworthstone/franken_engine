@@ -50,14 +50,29 @@ const LOW_SURROGATES: (u32, u32) = (0xDC00, 0xDFFF);
 /// Rewrite a JavaScript pattern with `flags` into `regex` syntax. Patterns
 /// with nothing to rewrite are returned as they are.
 pub(super) fn js_pattern_to_rust<'a>(pattern: &'a str, flags: &str) -> Cow<'a, str> {
+    js_pattern_to_rust_with_mode(pattern, flags, false)
+}
+
+/// Rewrite a Unicode (`u`/`v`) JavaScript pattern into `regex::bytes` syntax
+/// over WTF-8 bytes so unpaired UTF-16 surrogates (`0xD800..=0xDFFF`, encoded
+/// as `0xED 0xA0..=0xBF 0x80..=0xBF`) match with exact ECMAScript code-point
+/// and Unicode property semantics instead of the lossy `U+FFFD` projection
+/// (bd-ufeaw).
+pub(super) fn js_pattern_to_rust_wtf8<'a>(pattern: &'a str, flags: &str) -> Cow<'a, str> {
+    js_pattern_to_rust_with_mode(pattern, flags, true)
+}
+
+fn js_pattern_to_rust_with_mode<'a>(pattern: &'a str, flags: &str, wtf8: bool) -> Cow<'a, str> {
     let dot_all = flags.contains('s');
     let unicode = flags.contains('u') || flags.contains('v');
     // A 4-byte UTF-8 sequence is a supplementary character, which without
     // `u` is a surrogate pair whose low half a quantifier binds to
-    // (bd-9vouw.156): `/^😀?$/` has nothing else to rewrite.
+    // (bd-9vouw.156): `/^😀?$/` has nothing else to rewrite. In WTF-8 mode,
+    // `.` must also be rewritten even when `dot_all` is set so lone surrogates
+    // match alongside valid UTF-8 scalars.
     if !pattern.bytes().any(|byte| {
         matches!(byte, b'\\' | b'[' | b'{')
-            || (byte == b'.' && !dot_all)
+            || (byte == b'.' && (!dot_all || wtf8))
             || (byte >= 0xF0 && !unicode)
     }) {
         return Cow::Borrowed(pattern);
@@ -74,17 +89,198 @@ pub(super) fn js_pattern_to_rust<'a>(pattern: &'a str, flags: &str) -> Cow<'a, s
         unicode_sets: flags.contains('v'),
         dot_all,
         named_groups,
+        wtf8: wtf8 && unicode,
     };
     translator.pattern();
     Cow::Owned(translator.out)
+}
+
+/// Sorted, merged inclusive ranges of UTF-16 surrogate code points
+/// (`0xD800..=0xDFFF`) matched by a `u`/`v` character class or escape in
+/// WTF-8 byte mode.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SurrogateSet {
+    ranges: Vec<(u16, u16)>,
+}
+
+impl SurrogateSet {
+    const MIN: u16 = 0xD800;
+    const MAX: u16 = 0xDFFF;
+
+    fn empty() -> Self {
+        Self { ranges: Vec::new() }
+    }
+
+    fn all() -> Self {
+        Self {
+            ranges: vec![(Self::MIN, Self::MAX)],
+        }
+    }
+
+    fn single(code_point: u32) -> Self {
+        let mut set = Self::empty();
+        set.insert_range(code_point, code_point);
+        set
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    fn insert_range(&mut self, first: u32, last: u32) {
+        let start = first.max(u32::from(Self::MIN));
+        let end = last.min(u32::from(Self::MAX));
+        if start > end {
+            return;
+        }
+        self.ranges.push((start as u16, end as u16));
+        self.normalize();
+    }
+
+    fn normalize(&mut self) {
+        if self.ranges.len() <= 1 {
+            return;
+        }
+        self.ranges.sort_unstable();
+        let mut merged: Vec<(u16, u16)> = Vec::with_capacity(self.ranges.len());
+        for (start, end) in self.ranges.drain(..) {
+            if let Some(last) = merged.last_mut()
+                && start <= last.1.saturating_add(1)
+            {
+                last.1 = last.1.max(end);
+                continue;
+            }
+            merged.push((start, end));
+        }
+        self.ranges = merged;
+    }
+
+    fn union(&self, other: &Self) -> Self {
+        let mut out = Self {
+            ranges: Vec::with_capacity(self.ranges.len() + other.ranges.len()),
+        };
+        out.ranges.extend_from_slice(&self.ranges);
+        out.ranges.extend_from_slice(&other.ranges);
+        out.normalize();
+        out
+    }
+
+    fn complement(&self) -> Self {
+        let mut out = Vec::new();
+        let mut cursor = u32::from(Self::MIN);
+        for &(start, end) in &self.ranges {
+            let start = u32::from(start);
+            let end = u32::from(end);
+            if cursor < start {
+                out.push((cursor as u16, (start - 1) as u16));
+            }
+            cursor = end + 1;
+        }
+        if cursor <= u32::from(Self::MAX) {
+            out.push((cursor as u16, Self::MAX));
+        }
+        Self { ranges: out }
+    }
+
+    fn intersect(&self, other: &Self) -> Self {
+        let mut out = Vec::new();
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < self.ranges.len() && j < other.ranges.len() {
+            let (a0, a1) = self.ranges[i];
+            let (b0, b1) = other.ranges[j];
+            let lo = a0.max(b0);
+            let hi = a1.min(b1);
+            if lo <= hi {
+                out.push((lo, hi));
+            }
+            if a1 < b1 {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        Self { ranges: out }
+    }
+
+    fn subtract(&self, other: &Self) -> Self {
+        self.intersect(&other.complement())
+    }
+
+    /// Render this surrogate set as a single grouped `regex::bytes` atom over
+    /// 3-byte WTF-8 sequences (`0xED 0xA0..=0xBF 0x80..=0xBF`), immune to
+    /// outer `i` and `u` flags.
+    fn to_wtf8_regex(&self) -> Option<String> {
+        if self.ranges.is_empty() {
+            return None;
+        }
+        let mut branches = Vec::new();
+        for &(lo, hi) in &self.ranges {
+            let b1_lo = 0x80u8 | (((lo >> 6) & 0x3F) as u8);
+            let b2_lo = 0x80u8 | ((lo & 0x3F) as u8);
+            let b1_hi = 0x80u8 | (((hi >> 6) & 0x3F) as u8);
+            let b2_hi = 0x80u8 | ((hi & 0x3F) as u8);
+            if b1_lo == b1_hi {
+                branches.push(format!(
+                    r"\xED\x{b1_lo:02X}{}",
+                    wtf8_byte_range(b2_lo, b2_hi)
+                ));
+                continue;
+            }
+            let mut mid_lo = b1_lo;
+            if b2_lo > 0x80 {
+                branches.push(format!(
+                    r"\xED\x{b1_lo:02X}{}",
+                    wtf8_byte_range(b2_lo, 0xBF)
+                ));
+                mid_lo += 1;
+            }
+            let mut mid_hi = b1_hi;
+            let mut tail = None;
+            if b2_hi < 0xBF {
+                tail = Some(format!(
+                    r"\xED\x{b1_hi:02X}{}",
+                    wtf8_byte_range(0x80, b2_hi)
+                ));
+                mid_hi -= 1;
+            }
+            if mid_lo <= mid_hi {
+                branches.push(format!(
+                    r"\xED{}[\x80-\xBF]",
+                    wtf8_byte_range(mid_lo, mid_hi)
+                ));
+            }
+            if let Some(tail) = tail {
+                branches.push(tail);
+            }
+        }
+        Some(format!("(?-iu:{})", branches.join("|")))
+    }
+}
+
+fn wtf8_byte_range(lo: u8, hi: u8) -> String {
+    if lo == hi {
+        format!(r"\x{lo:02X}")
+    } else {
+        format!(r"[\x{lo:02X}-\x{hi:02X}]")
+    }
+}
+
+fn combine_scalar_and_surrogates(scalar: Option<&str>, surrogates: &SurrogateSet) -> String {
+    match (scalar, surrogates.to_wtf8_regex()) {
+        (Some(scalar), Some(surr)) => format!("(?:{scalar}|{surr})"),
+        (Some(scalar), None) => scalar.to_string(),
+        (None, Some(surr)) => surr,
+        (None, None) => NEVER.to_string(),
+    }
 }
 
 /// One element of a character class.
 enum ClassAtom {
     /// A code unit (without `u`) or code point (with `u`).
     Char(u32),
-    /// A predefined set, already rendered as class-body text.
-    Set(String),
+    /// A predefined set, already rendered as scalar class-body text, paired
+    /// with the surrogates it matches in WTF-8 mode.
+    Set(String, SurrogateSet),
     /// An unescaped `-`, which may form a range.
     Dash,
 }
@@ -97,6 +293,7 @@ struct Translator {
     unicode_sets: bool,
     dot_all: bool,
     named_groups: bool,
+    wtf8: bool,
 }
 
 impl Translator {
@@ -123,8 +320,16 @@ impl Translator {
                     self.out.push_str(r"\{");
                     self.index += 1;
                 }
-                '.' if !self.dot_all => {
-                    self.out.push_str(JS_DOT);
+                '.' if !self.dot_all || self.wtf8 => {
+                    let scalar = if self.dot_all { ANY } else { JS_DOT };
+                    if self.wtf8 {
+                        self.out.push_str(&combine_scalar_and_surrogates(
+                            Some(scalar),
+                            &SurrogateSet::all(),
+                        ));
+                    } else {
+                        self.out.push_str(scalar);
+                    }
                     self.index += 1;
                 }
                 _ if !self.unicode && u32::from(c) > 0xFFFF => {
@@ -190,9 +395,17 @@ impl Translator {
     fn atom_escape(&mut self) {
         let escaped = self.chars[self.index + 1];
         if let Some((body, negated)) = class_escape_body(escaped) {
-            self.out.push_str(if negated { "[^" } else { "[" });
-            self.out.push_str(body);
-            self.out.push(']');
+            if negated && self.wtf8 {
+                let scalar = format!("[^{body}]");
+                self.out.push_str(&combine_scalar_and_surrogates(
+                    Some(&scalar),
+                    &SurrogateSet::all(),
+                ));
+            } else {
+                self.out.push_str(if negated { "[^" } else { "[" });
+                self.out.push_str(body);
+                self.out.push(']');
+            }
             self.index += 2;
             return;
         }
@@ -242,10 +455,26 @@ impl Translator {
                     .then(|| text.get(3..text.len().saturating_sub(1)))
                     .flatten()
                     .and_then(string_property_pattern);
-                match (string_property, surrogate_property_class(&text)) {
-                    (Some(pattern), _) => self.out.push_str(&pattern),
-                    (None, Some(class)) => self.out.push_str(class),
-                    (None, None) => self.out.push_str(&text),
+                if let Some(pattern) = string_property {
+                    self.out.push_str(&pattern);
+                } else if self.wtf8 {
+                    let scalar = match surrogate_property_class(&text) {
+                        Some(class) if class == NEVER => None,
+                        Some(class) => Some(class),
+                        None => Some(text.as_str()),
+                    };
+                    let surrogates = if property_escape_matches_surrogates(&text) {
+                        SurrogateSet::all()
+                    } else {
+                        SurrogateSet::empty()
+                    };
+                    self.out
+                        .push_str(&combine_scalar_and_surrogates(scalar, &surrogates));
+                } else {
+                    match surrogate_property_class(&text) {
+                        Some(class) => self.out.push_str(class),
+                        None => self.out.push_str(&text),
+                    }
                 }
                 self.index = end;
             }
@@ -289,7 +518,15 @@ impl Translator {
                 push_char(&mut self.out, combine(unit, low));
                 return;
             }
-            self.out.push_str(NEVER);
+            if self.wtf8 {
+                self.out.push_str(
+                    &SurrogateSet::single(unit)
+                        .to_wtf8_regex()
+                        .expect("surrogate unit encodes to WTF-8"),
+                );
+            } else {
+                self.out.push_str(NEVER);
+            }
             return;
         }
         if self.unicode
@@ -297,7 +534,19 @@ impl Translator {
             && let Some(close) = self.chars[self.index + 3..].iter().position(|&c| c == '}')
             && let Some(value) = hex_value(&self.chars, self.index + 3, close)
         {
-            push_char(&mut self.out, value);
+            if is_surrogate(value) {
+                if self.wtf8 {
+                    self.out.push_str(
+                        &SurrogateSet::single(value)
+                            .to_wtf8_regex()
+                            .expect("surrogate code point encodes to WTF-8"),
+                    );
+                } else {
+                    self.out.push_str(NEVER);
+                }
+            } else {
+                push_char(&mut self.out, value);
+            }
             self.index += 4 + close;
             return;
         }
@@ -314,7 +563,14 @@ impl Translator {
                 return;
             }
             (Some('^'), Some(']')) => {
-                self.out.push_str(ANY);
+                if self.wtf8 {
+                    self.out.push_str(&combine_scalar_and_surrogates(
+                        Some(ANY),
+                        &SurrogateSet::all(),
+                    ));
+                } else {
+                    self.out.push_str(ANY);
+                }
                 self.index += 3;
                 return;
             }
@@ -371,9 +627,10 @@ impl Translator {
         let as_char = |atom: &ClassAtom| match atom {
             ClassAtom::Char(value) => Some(*value),
             ClassAtom::Dash => Some(u32::from('-')),
-            ClassAtom::Set(_) => None,
+            ClassAtom::Set(_, _) => None,
         };
         let mut body = String::new();
+        let mut surrogates = SurrogateSet::empty();
         let mut position = 0;
         while position < atoms.len() {
             let atom = &atoms[position];
@@ -382,16 +639,46 @@ impl Translator {
                 atoms.get(position + 1),
                 atoms.get(position + 2).map(as_char),
             ) {
-                self.push_class_range(&mut body, first, last);
+                self.push_class_range(&mut body, &mut surrogates, first, last);
                 position += 3;
                 continue;
             }
             match (atom, as_char(atom)) {
-                (ClassAtom::Set(text), _) => body.push_str(text),
-                (_, Some(value)) => self.push_class_range(&mut body, value, value),
+                (ClassAtom::Set(text, set_surrogates), _) => {
+                    if !self.wtf8 || text != NEVER {
+                        body.push_str(text);
+                    }
+                    if self.wtf8 && !set_surrogates.is_empty() {
+                        surrogates = surrogates.union(set_surrogates);
+                    }
+                }
+                (_, Some(value)) => {
+                    self.push_class_range(&mut body, &mut surrogates, value, value);
+                }
                 (_, None) => {}
             }
             position += 1;
+        }
+        if self.wtf8 {
+            if negated {
+                let negated_surrogates = surrogates.complement();
+                let scalar = if body.is_empty() {
+                    ANY.to_string()
+                } else {
+                    format!("[^{body}]")
+                };
+                self.out.push_str(&combine_scalar_and_surrogates(
+                    Some(&scalar),
+                    &negated_surrogates,
+                ));
+            } else {
+                let scalar = (!body.is_empty()).then(|| format!("[{body}]"));
+                self.out.push_str(&combine_scalar_and_surrogates(
+                    scalar.as_deref(),
+                    &surrogates,
+                ));
+            }
+            return;
         }
         self.out.push('[');
         if negated {
@@ -403,12 +690,21 @@ impl Translator {
         self.out.push(']');
     }
 
-    fn push_class_range(&self, body: &mut String, first: u32, last: u32) {
+    fn push_class_range(
+        &self,
+        body: &mut String,
+        surrogates: &mut SurrogateSet,
+        first: u32,
+        last: u32,
+    ) {
         if first > last {
             // A SyntaxError in JavaScript; keep it an error here.
             push_range(body, first, last);
         } else if self.unicode {
             push_scalar_range(body, first, last);
+            if self.wtf8 {
+                surrogates.insert_range(first, last);
+            }
         } else {
             push_non_unicode_range(body, first, last);
         }
@@ -419,11 +715,18 @@ impl Translator {
         let escaped = self.chars[self.index + 1];
         self.index += 2;
         if let Some((body, negated)) = class_escape_body(escaped) {
-            return ClassAtom::Set(if negated {
-                format!("[^{body}]")
-            } else {
-                body.to_string()
-            });
+            return ClassAtom::Set(
+                if negated {
+                    format!("[^{body}]")
+                } else {
+                    body.to_string()
+                },
+                if negated {
+                    SurrogateSet::all()
+                } else {
+                    SurrogateSet::empty()
+                },
+            );
         }
         match escaped {
             'b' => ClassAtom::Char(8),
@@ -486,8 +789,14 @@ impl Translator {
                 let end = close.map_or(self.index, |close| self.index + close + 1);
                 let text: String = self.chars[self.index - 2..end].iter().collect();
                 self.index = end;
+                let surrogates = if property_escape_matches_surrogates(&text) {
+                    SurrogateSet::all()
+                } else {
+                    SurrogateSet::empty()
+                };
                 ClassAtom::Set(
                     surrogate_property_class(&text).map_or(text, |class| class.to_string()),
+                    surrogates,
                 )
             }
             other => ClassAtom::Char(u32::from(other)),
@@ -518,7 +827,7 @@ impl Translator {
     /// (bd-9vouw.355).
     fn unicode_sets_class(&mut self) {
         let start = self.index;
-        if self.class_has_strings() {
+        if self.wtf8 || self.class_has_strings() {
             if let Some(value) = self.class_set_value() {
                 self.emit_class_set(value);
                 return;
@@ -542,8 +851,14 @@ impl Translator {
                     }
                 }
                 '\\' if self.peek(1).is_some() => match self.class_escape() {
-                    ClassAtom::Char(value) => push_char(&mut self.out, value),
-                    ClassAtom::Set(text) => {
+                    ClassAtom::Char(value) => {
+                        if is_surrogate(value) {
+                            self.out.push_str(NEVER);
+                        } else {
+                            push_char(&mut self.out, value);
+                        }
+                    }
+                    ClassAtom::Set(text, _) => {
                         let nested = text.starts_with('[') || text.starts_with('\\');
                         if !nested {
                             self.out.push('[');
@@ -639,7 +954,12 @@ impl Translator {
             if !value.strings.is_empty() {
                 return None;
             }
-            value.chars = format!("[^{}]", value.chars);
+            value.chars = if value.chars == NEVER {
+                ANY.to_string()
+            } else {
+                format!("[^{}]", value.chars)
+            };
+            value.surrogates = value.surrogates.complement();
         }
         Some(value)
     }
@@ -657,10 +977,17 @@ impl Translator {
             if last < first {
                 return None;
             }
-            let mut chars = String::from("[");
+            let mut chars = String::new();
             push_scalar_range(&mut chars, first, last);
-            chars.push(']');
-            return Some(ClassSetValue::chars(chars));
+            let mut value = if chars.is_empty() {
+                ClassSetValue::empty()
+            } else {
+                ClassSetValue::chars(format!("[{chars}]"))
+            };
+            if self.wtf8 {
+                value.surrogates.insert_range(first, last);
+            }
+            return Some(value);
         }
         self.index = start;
         self.class_set_operand()
@@ -728,20 +1055,51 @@ impl Translator {
             ('\\', Some(escaped))
                 if class_escape_body(escaped).is_some() || matches!(escaped, 'p' | 'P') =>
             {
-                match self.class_escape() {
-                    ClassAtom::Set(text) if text.starts_with('[') => {
-                        Some(ClassSetValue::chars(text))
+                if escaped == 'p' && self.peek(2) == Some('{') {
+                    let body: String = self.chars[self.index + 3..]
+                        .iter()
+                        .take_while(|&&c| c != '}')
+                        .collect();
+                    if STRING_PROPERTY_NAMES.binary_search(&body.as_str()).is_ok() {
+                        return None;
                     }
-                    ClassAtom::Set(text) => Some(ClassSetValue::chars(format!("[{text}]"))),
+                }
+                match self.class_escape() {
+                    ClassAtom::Set(text, surrogates) => {
+                        let chars = if text == NEVER {
+                            NEVER.to_string()
+                        } else if text.starts_with('[') {
+                            text
+                        } else {
+                            format!("[{text}]")
+                        };
+                        Some(ClassSetValue {
+                            chars,
+                            surrogates: if self.wtf8 {
+                                surrogates
+                            } else {
+                                SurrogateSet::empty()
+                            },
+                            strings: std::collections::BTreeSet::new(),
+                        })
+                    }
                     _ => None,
                 }
             }
             _ => {
                 let value = self.class_set_character()?;
-                let mut chars = String::from("[");
-                push_char(&mut chars, value);
-                chars.push(']');
-                Some(ClassSetValue::chars(chars))
+                if is_surrogate(value) {
+                    let mut set = ClassSetValue::empty();
+                    if self.wtf8 {
+                        set.surrogates.insert_range(value, value);
+                    }
+                    Some(set)
+                } else {
+                    let mut chars = String::from("[");
+                    push_char(&mut chars, value);
+                    chars.push(']');
+                    Some(ClassSetValue::chars(chars))
+                }
             }
         }
     }
@@ -751,7 +1109,7 @@ impl Translator {
     /// class's strings by descending length), then its characters, then the
     /// empty string if it holds one.
     fn emit_class_set(&mut self, value: ClassSetValue) {
-        if value.strings.is_empty() {
+        if value.strings.is_empty() && (!self.wtf8 || value.surrogates.is_empty()) {
             self.out.push_str(&value.chars);
             return;
         }
@@ -764,23 +1122,43 @@ impl Translator {
                 empty = true;
                 continue;
             }
-            // No UTF-8 string holds a lone surrogate.
-            if string.iter().any(|&unit| is_surrogate(unit)) {
+            if !self.wtf8 && string.iter().any(|&unit| is_surrogate(unit)) {
                 continue;
             }
             let mut text = String::new();
             for &unit in string {
-                push_char(&mut text, unit);
+                if is_surrogate(unit) {
+                    text.push_str(
+                        &SurrogateSet::single(unit)
+                            .to_wtf8_regex()
+                            .expect("surrogate unit encodes to WTF-8"),
+                    );
+                } else {
+                    push_char(&mut text, unit);
+                }
             }
             alternatives.push(text);
         }
-        alternatives.push(value.chars);
+        if value.chars != NEVER {
+            alternatives.push(value.chars);
+        }
+        if self.wtf8
+            && let Some(surr) = value.surrogates.to_wtf8_regex()
+        {
+            alternatives.push(surr);
+        }
         if empty {
             alternatives.push(String::new());
         }
-        self.out.push_str("(?:");
-        self.out.push_str(&alternatives.join("|"));
-        self.out.push(')');
+        if alternatives.is_empty() {
+            self.out.push_str(NEVER);
+        } else if alternatives.len() == 1 {
+            self.out.push_str(&alternatives[0]);
+        } else {
+            self.out.push_str("(?:");
+            self.out.push_str(&alternatives.join("|"));
+            self.out.push(')');
+        }
     }
 }
 
@@ -800,6 +1178,7 @@ const KEYCAP_ESCAPE: [char; 25] = [
 /// here, a string of two or more characters never being a character.
 struct ClassSetValue {
     chars: String,
+    surrogates: SurrogateSet,
     strings: std::collections::BTreeSet<Vec<u32>>,
 }
 
@@ -811,6 +1190,7 @@ impl ClassSetValue {
     fn chars(chars: String) -> Self {
         Self {
             chars,
+            surrogates: SurrogateSet::empty(),
             strings: std::collections::BTreeSet::new(),
         }
     }
@@ -818,30 +1198,53 @@ impl ClassSetValue {
     /// A `\q{..}` alternative: a single character joins the characters.
     fn add_string(&mut self, string: Vec<u32>) {
         if let [unit] = string.as_slice() {
-            let mut chars = String::from("[");
-            chars.push_str(&self.chars);
-            push_char(&mut chars, *unit);
-            chars.push(']');
-            self.chars = chars;
+            if is_surrogate(*unit) {
+                self.surrogates.insert_range(*unit, *unit);
+            } else {
+                let mut chars = String::from("[");
+                chars.push_str(&self.chars);
+                push_char(&mut chars, *unit);
+                chars.push(']');
+                self.chars = chars;
+            }
         } else {
             self.strings.insert(string);
         }
     }
 
     fn union(mut self, other: Self) -> Self {
-        self.chars = format!("[{}{}]", self.chars, other.chars);
+        self.chars = if self.chars == NEVER {
+            other.chars
+        } else if other.chars == NEVER {
+            self.chars
+        } else {
+            format!("[{}{}]", self.chars, other.chars)
+        };
+        self.surrogates = self.surrogates.union(&other.surrogates);
         self.strings.extend(other.strings);
         self
     }
 
     fn intersect(mut self, other: Self) -> Self {
-        self.chars = format!("[{}&&{}]", self.chars, other.chars);
+        self.chars = if self.chars == NEVER || other.chars == NEVER {
+            NEVER.to_string()
+        } else {
+            format!("[{}&&{}]", self.chars, other.chars)
+        };
+        self.surrogates = self.surrogates.intersect(&other.surrogates);
         self.strings.retain(|string| other.strings.contains(string));
         self
     }
 
     fn subtract(mut self, other: Self) -> Self {
-        self.chars = format!("[{}--{}]", self.chars, other.chars);
+        self.chars = if self.chars == NEVER {
+            NEVER.to_string()
+        } else if other.chars == NEVER {
+            self.chars
+        } else {
+            format!("[{}--{}]", self.chars, other.chars)
+        };
+        self.surrogates = self.surrogates.subtract(&other.surrogates);
         self.strings
             .retain(|string| !other.strings.contains(string));
         self
@@ -2080,22 +2483,93 @@ fn string_property_pattern(body: &str) -> Option<String> {
     })
 }
 
-/// The class for a `\p{..}` or `\P{..}` (whole escape text) that names the
-/// surrogate category, which the `regex` crate does not know. Matching runs
-/// over strings that hold no lone surrogate (see the module notes), so
-/// `\p{Cs}` matches nothing and `\P{Cs}` any character. ohm-js compiles
-/// `\p{Cs}` among all General_Category values when it loads.
+/// The scalar class for a `\p{..}` or `\P{..}` (whole escape text) that the
+/// `regex` crate does not define directly:
+/// - `Cs` / `Surrogate`: Rust `char` excludes surrogates, so scalar matching
+///   is empty for `\p{Cs}` and any scalar for `\P{Cs}` (WTF-8 mode adds the
+///   surrogate byte range via `property_escape_matches_surrogates`).
+/// - `Script=Unknown` / `Zzzz` and `Script_Extensions=Unknown` / `Zzzz`:
+///   `regex-syntax` omits the default `Unknown` script, whose Unicode scalar
+///   members are exactly `[\p{Cn}\p{Co}]` (verified exhaustively across all
+///   1,114,112 code points against Node v26.3.0; surrogates `Cs` are handled
+///   separately in WTF-8 mode, bd-ufeaw).
 pub(super) fn surrogate_property_class(text: &str) -> Option<&'static str> {
     let body = text.get(3..text.len().checked_sub(1)?)?;
-    let surrogate = matches!(
+    let negated = text.starts_with(r"\P");
+    if matches!(
         body,
         "Cs" | "Surrogate"
             | "gc=Cs"
             | "gc=Surrogate"
             | "General_Category=Cs"
             | "General_Category=Surrogate"
-    );
-    surrogate.then_some(if text.starts_with(r"\P") { ANY } else { NEVER })
+    ) {
+        return Some(if negated { ANY } else { NEVER });
+    }
+    if matches!(
+        body,
+        "sc=Unknown"
+            | "sc=Zzzz"
+            | "Script=Unknown"
+            | "Script=Zzzz"
+            | "scx=Unknown"
+            | "scx=Zzzz"
+            | "Script_Extensions=Unknown"
+            | "Script_Extensions=Zzzz"
+    ) {
+        return Some(if negated {
+            r"[^\p{Cn}\p{Co}]"
+        } else {
+            r"[\p{Cn}\p{Co}]"
+        });
+    }
+    None
+}
+
+/// Whether a Unicode property expression (`body` inside `\p{body}`) contains
+/// the surrogate code points `0xD800..=0xDFFF` (uniform across all 2,048
+/// surrogates per Unicode PropertyAliases / PropertyValueAliases, verified
+/// against Node v26.3.0 for all ECMAScript property tables).
+pub(super) fn property_includes_surrogates(body: &str) -> bool {
+    matches!(
+        body,
+        "Any"
+            | "Assigned"
+            | "C"
+            | "Other"
+            | "Cs"
+            | "Surrogate"
+            | "gc=C"
+            | "gc=Other"
+            | "gc=Cs"
+            | "gc=Surrogate"
+            | "General_Category=C"
+            | "General_Category=Other"
+            | "General_Category=Cs"
+            | "General_Category=Surrogate"
+            | "sc=Unknown"
+            | "sc=Zzzz"
+            | "Script=Unknown"
+            | "Script=Zzzz"
+            | "scx=Unknown"
+            | "scx=Zzzz"
+            | "Script_Extensions=Unknown"
+            | "Script_Extensions=Zzzz"
+    )
+}
+
+/// Whether a whole `\p{..}` or `\P{..}` escape matches surrogate code points
+/// `0xD800..=0xDFFF`.
+pub(super) fn property_escape_matches_surrogates(text: &str) -> bool {
+    let Some(body) = text.get(3..text.len().saturating_sub(1)) else {
+        return false;
+    };
+    let positive = property_includes_surrogates(body);
+    if text.starts_with(r"\P") {
+        !positive
+    } else {
+        positive
+    }
 }
 
 fn valid_property_escape(body: &str, negated: bool, unicode_sets: bool) -> bool {
@@ -2120,8 +2594,8 @@ mod tests {
     use super::super::{InterpreterConfig, InterpreterCore};
     use super::{
         GENERAL_CATEGORY_VALUES, LONE_PROPERTY_NAMES, SCRIPT_VALUES, STRING_PROPERTY_NAMES,
-        group_modifier_error, has_nested_quantifier, js_pattern_to_rust, unicode_mode_syntax_error,
-        unicode_property_escape_error, unicode_sets_class_error,
+        group_modifier_error, has_nested_quantifier, js_pattern_to_rust, js_pattern_to_rust_wtf8,
+        unicode_mode_syntax_error, unicode_property_escape_error, unicode_sets_class_error,
     };
     use crate::js_string::JsString;
     use regex::{Regex, RegexBuilder};
@@ -3003,6 +3477,113 @@ mod tests {
             "(?ms-i)", "(?-s)", "(?-u:a)", "(?u:a)", "(?ii:a)", "(?i-i:a)", "(?-:a)",
         ] {
             assert!(group_modifier_error(pattern, false).is_some(), "{pattern}");
+        }
+    }
+
+    fn wtf8_bytes(units: &[u16]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for decoded in char::decode_utf16(units.iter().copied()) {
+            match decoded {
+                Ok(ch) => {
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                }
+                Err(err) => {
+                    let unit = err.unpaired_surrogate();
+                    out.push(0xED);
+                    out.push(0x80 | (((unit >> 6) & 0x3F) as u8));
+                    out.push(0x80 | ((unit & 0x3F) as u8));
+                }
+            }
+        }
+        out
+    }
+
+    fn wtf8_regex(pattern: &str, flags: &str) -> regex::bytes::Regex {
+        let translated = js_pattern_to_rust_wtf8(pattern, flags);
+        regex::bytes::RegexBuilder::new(&translated)
+            .case_insensitive(flags.contains('i'))
+            .multi_line(flags.contains('m'))
+            .dot_matches_new_line(flags.contains('s'))
+            .unicode(true)
+            .build()
+            .unwrap_or_else(|err| panic!("WTF-8 pattern {pattern:?} -> {translated:?}: {err}"))
+    }
+
+    /// bd-ufeaw: Unicode (`u`/`v`) patterns compiled for WTF-8 bytes match lone
+    /// surrogates with exact ECMAScript property, range, and literal semantics
+    /// (verified against Node v26.3.0), never aliasing `U+FFFD` or `U+F0000`.
+    #[test]
+    fn wtf8_unicode_patterns_match_lone_surrogates_and_properties_bd_ufeaw() {
+        let lone_high = wtf8_bytes(&[0xD800]);
+        let lone_low = wtf8_bytes(&[0xDFFF]);
+        let pair_astral = wtf8_bytes(&[0xD800, 0xDC00]); // U+10000
+        let fffd = wtf8_bytes(&[0xFFFD]);
+        let pua = "\u{F0000}".as_bytes().to_vec();
+
+        // Property escapes whose surrogate membership differs from U+FFFD.
+        for (pattern, flags, subject, expected) in [
+            (r"^\p{Cs}$", "u", &lone_high, true),
+            (r"^\p{Cs}$", "u", &lone_low, true),
+            (r"^\p{Cs}$", "u", &pair_astral, false),
+            (r"^\p{Cs}$", "u", &fffd, false),
+            (r"^\p{Cs}$", "u", &pua, false),
+            (r"^\P{Cs}$", "u", &lone_high, false),
+            (r"^\P{Cs}$", "u", &fffd, true),
+            (r"^\p{Assigned}$", "u", &lone_high, true),
+            (r"^\P{Assigned}$", "u", &lone_high, false),
+            (r"^\p{C}$", "u", &lone_high, true),
+            (r"^\p{Other}$", "u", &lone_low, true),
+            (r"^\p{General_Category=Other}$", "u", &fffd, false),
+            (r"^\p{Script=Unknown}$", "u", &lone_high, true),
+            (r"^\p{Script=Unknown}$", "u", &fffd, false),
+            (r"^\p{Script=Common}$", "u", &lone_high, false),
+            (r"^\p{Script=Common}$", "u", &fffd, true),
+            (r"^\P{Script=Common}$", "u", &lone_high, true),
+            (r"^\P{Script=Common}$", "u", &fffd, false),
+            (r"^\P{Script=Lao}$", "u", &lone_high, true),
+            (r"^\P{Script_Extensions=Common}$", "u", &lone_high, true),
+            (r"^\p{So}$", "u", &lone_high, false),
+            (r"^\p{So}$", "u", &fffd, true),
+            (r"^\P{So}$", "u", &lone_high, true),
+            (r"^\p{Gr_Base}$", "u", &lone_high, false),
+            (r"^\P{Gr_Base}$", "u", &lone_high, true),
+            // Literals, ranges, negations, dot, and shorthands.
+            (r"^\u{D800}$", "u", &lone_high, true),
+            (r"^\u{D800}$", "u", &pair_astral, false),
+            (r"^\uD800$", "u", &lone_high, true),
+            (r"^\uD800$", "u", &pair_astral, false),
+            (r"^\u{FFFD}$", "u", &lone_high, false),
+            (r"^\u{FFFD}$", "u", &fffd, true),
+            (r"^[\uD800-\uDFFF]$", "u", &lone_high, true),
+            (r"^[\uD800-\uDFFF]$", "u", &pair_astral, false),
+            (r"^[^\uD800-\uDFFF]$", "u", &lone_high, false),
+            (r"^[^\uD800-\uDFFF]$", "u", &pair_astral, true),
+            (r"^[^\uD800]$", "u", &lone_high, false),
+            (r"^[^\uD800]$", "u", &lone_low, true),
+            (r"^.$", "u", &lone_high, true),
+            (r"^.$", "us", &lone_high, true),
+            (r"^[\s\S]$", "u", &lone_high, true),
+            (r"^\S$", "u", &lone_high, true),
+            (r"^\D$", "u", &lone_high, true),
+            (r"^\W$", "u", &lone_high, true),
+            (r"^\s$", "u", &lone_high, false),
+            (r"^\p{Cs}$", "ui", &lone_high, true),
+            // Unicode sets (`v`) classes, subtraction, intersection, negation.
+            (r"^[\p{Cs}]$", "v", &lone_high, true),
+            (r"^[\P{Script=Common}]$", "v", &lone_high, true),
+            (r"^[\p{Any}--\p{Cs}]$", "v", &lone_high, false),
+            (r"^[\p{Any}--\p{Cs}]$", "v", &fffd, true),
+            (r"^[\p{C}&&\p{Script=Unknown}]$", "v", &lone_high, true),
+            (r"^[^\p{Cs}]$", "v", &lone_high, false),
+            (r"^[^\p{Cs}]$", "v", &fffd, true),
+        ] {
+            let re = wtf8_regex(pattern, flags);
+            assert_eq!(
+                re.is_match(subject),
+                expected,
+                "pattern=/{pattern}/{flags} subject={subject:02X?}"
+            );
         }
     }
 }

@@ -2400,6 +2400,7 @@ mod memory_accounting_tests {
                         array: None,
                         typed_array: None,
                         collection: None,
+                        is_string: false,
                         iterator_receiver: None,
                         next_method: Some(next_method.to_runtime_value()),
                         timers_interval: None,

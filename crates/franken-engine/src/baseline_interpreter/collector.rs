@@ -720,6 +720,7 @@ impl GcMarker {
                     array,
                     typed_array,
                     collection,
+                    is_string: _,
                     iterator_receiver,
                     next_method,
                     timers_interval,

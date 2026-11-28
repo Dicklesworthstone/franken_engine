@@ -10327,6 +10327,7 @@ impl InterpreterCore {
             ARRAY_ITERATOR_PROTOTYPE
             | MAP_ITERATOR_PROTOTYPE
             | SET_ITERATOR_PROTOTYPE
+            | STRING_ITERATOR_PROTOTYPE
             | GENERATOR_PROTOTYPE
             | iterator_helpers::ITERATOR_HELPER_PROTOTYPE
             | iterator_helpers::WRAP_FOR_VALID_ITERATOR_PROTOTYPE
@@ -10710,17 +10711,42 @@ impl InterpreterCore {
             }
             ARRAY_ITERATOR_PROTOTYPE => (
                 "Array Iterator",
-                vec![method("next", BuiltinFunctionKind::IteratorNext)],
+                vec![(
+                    RuntimePropertyKey::String(JsString::from("next")),
+                    Value::BuiltinFunction(BuiltinFunction::iterator_prototype_next(
+                        ARRAY_ITERATOR_PROTOTYPE,
+                    )),
+                )],
                 None,
             ),
             MAP_ITERATOR_PROTOTYPE => (
                 "Map Iterator",
-                vec![method("next", BuiltinFunctionKind::IteratorNext)],
+                vec![(
+                    RuntimePropertyKey::String(JsString::from("next")),
+                    Value::BuiltinFunction(BuiltinFunction::iterator_prototype_next(
+                        MAP_ITERATOR_PROTOTYPE,
+                    )),
+                )],
                 None,
             ),
             SET_ITERATOR_PROTOTYPE => (
                 "Set Iterator",
-                vec![method("next", BuiltinFunctionKind::IteratorNext)],
+                vec![(
+                    RuntimePropertyKey::String(JsString::from("next")),
+                    Value::BuiltinFunction(BuiltinFunction::iterator_prototype_next(
+                        SET_ITERATOR_PROTOTYPE,
+                    )),
+                )],
+                None,
+            ),
+            STRING_ITERATOR_PROTOTYPE => (
+                "String Iterator",
+                vec![(
+                    RuntimePropertyKey::String(JsString::from("next")),
+                    Value::BuiltinFunction(BuiltinFunction::iterator_prototype_next(
+                        STRING_ITERATOR_PROTOTYPE,
+                    )),
+                )],
                 None,
             ),
             GENERATOR_PROTOTYPE => (
@@ -11672,8 +11698,7 @@ impl InterpreterCore {
 
     /// The intrinsic prototype a promise, generator, async generator or
     /// iterator value (no property storage of its own) reports and inherits
-    /// from. Map, Set and String iterators are array iterators over a
-    /// snapshot here, so every iterator reports %ArrayIteratorPrototype%.
+    /// from.
     pub(super) fn exotic_intrinsic_prototype_name(&self, value: &Value) -> Option<&'static str> {
         match value {
             Value::Promise(_) => Some("Promise"),
@@ -11684,9 +11709,9 @@ impl InterpreterCore {
         }
     }
 
-    /// %MapIteratorPrototype% or %SetIteratorPrototype% for a Map or Set
-    /// iterator (bd-9vouw.121; they were array iterators over a copy before
-    /// bd-9vouw.131), %ArrayIteratorPrototype% for the others.
+    /// `%MapIteratorPrototype%`, `%SetIteratorPrototype%`, or
+    /// `%StringIteratorPrototype%` for Map, Set, and String iterators
+    /// (bd-9vouw.121), `%ArrayIteratorPrototype%` for the others.
     pub(super) fn iterator_intrinsic_prototype_name(&self, handle: u32) -> &'static str {
         match self.iterators.get(handle as usize) {
             Some(RuntimeIteratorState::ForOf(RuntimeForOfState {
@@ -11697,6 +11722,9 @@ impl InterpreterCore {
                 collection: Some(_),
                 ..
             })) => SET_ITERATOR_PROTOTYPE,
+            Some(RuntimeIteratorState::ForOf(RuntimeForOfState {
+                is_string: true, ..
+            })) => STRING_ITERATOR_PROTOTYPE,
             _ => ARRAY_ITERATOR_PROTOTYPE,
         }
     }

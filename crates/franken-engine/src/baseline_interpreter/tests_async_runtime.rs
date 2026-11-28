@@ -11301,6 +11301,7 @@ fn call_frame_super_and_timer_iterator_payloads_are_eagerly_counted_bd_6pdka_bd_
         array: None,
         typed_array: None,
         collection: None,
+        is_string: false,
         iterator_receiver: None,
         next_method: None,
         timers_interval: Some((

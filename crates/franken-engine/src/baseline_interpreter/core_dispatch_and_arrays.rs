@@ -718,36 +718,38 @@ impl InterpreterCore {
                 Ok(value)
             }
             BuiltinFunctionKind::IteratorNext => {
-                // %ArrayIteratorPrototype%, %MapIteratorPrototype% and
-                // %SetIteratorPrototype% next (ES2020 22.1.5.2.1, 23.1.5.2.1,
-                // 23.2.5.2.1 steps 1-3): `this` must be an iterator of the
-                // method's kind. A bound `it.next` used its own iterator
-                // whatever the receiver, so `next.call({})` and a Map
-                // iterator's next on a Set iterator advanced it; now they are
-                // TypeErrors and an iterator receiver is the one advanced.
-                // So is a detached `next()` (no receiver) and
-                // `next.call(undefined)`, which stepped the iterator the
-                // method was read from (bd-9vouw.310); the iteration
-                // statements advance iterators directly, not through here.
+                // %ArrayIteratorPrototype%, %MapIteratorPrototype%,
+                // %SetIteratorPrototype% and %StringIteratorPrototype% next
+                // (ES2020 22.1.5.2.1, 23.1.5.2.1, 23.2.5.2.1, 21.1.5.2.1
+                // steps 1-3): `this` must be an iterator of the method's kind.
+                // Both iterator-bound `next` handles and prototype-tagged
+                // `next` functions enforce receiver brand checks so
+                // `next.call({})`, detached `next()`, and cross-kind calls
+                // (e.g. `%StringIteratorPrototype%.next.call([][Symbol.iterator]())`)
+                // throw TypeError (bd-9vouw.310, bd-9vouw.121).
                 let incompatible = |name: &str| {
                     let tag = match name {
                         MAP_ITERATOR_PROTOTYPE => "Map Iterator",
                         SET_ITERATOR_PROTOTYPE => "Set Iterator",
+                        STRING_ITERATOR_PROTOTYPE => "String Iterator",
                         _ => "Array Iterator",
                     };
                     format!("Method {tag}.prototype.next called on incompatible receiver")
                 };
-                let iterator_handle = match (&receiver, builtin.iterator_handle) {
-                    (Some(Value::Iterator(handle)), Some(bound)) => {
-                        let method_kind = self.iterator_intrinsic_prototype_name(bound);
+                let expected_proto = if let Some(bound) = builtin.iterator_handle {
+                    Some(self.iterator_intrinsic_prototype_name(bound))
+                } else {
+                    builtin.module_specifier.0.as_deref()
+                };
+                let iterator_handle = match (&receiver, expected_proto) {
+                    (Some(Value::Iterator(handle)), Some(method_kind)) => {
                         if self.iterator_intrinsic_prototype_name(*handle) != method_kind {
                             return Err(self.throw_js_error("TypeError", incompatible(method_kind)));
                         }
                         *handle
                     }
                     (Some(Value::Iterator(handle)), None) => *handle,
-                    (_, Some(bound)) => {
-                        let method_kind = self.iterator_intrinsic_prototype_name(bound);
+                    (_, Some(method_kind)) => {
                         return Err(self.throw_js_error("TypeError", incompatible(method_kind)));
                     }
                     (_, None) => {

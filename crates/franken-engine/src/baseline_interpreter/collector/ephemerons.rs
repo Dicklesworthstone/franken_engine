@@ -450,6 +450,7 @@ mod tests {
                 array: None,
                 typed_array: None,
                 collection: None,
+                is_string: false,
                 iterator_receiver: None,
                 next_method: None,
                 timers_interval: None,

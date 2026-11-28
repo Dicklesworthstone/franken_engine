@@ -1496,6 +1496,7 @@ fn canonical_builtin_prototype_name(name: &str) -> Option<&'static str> {
         ARRAY_ITERATOR_PROTOTYPE => Some(ARRAY_ITERATOR_PROTOTYPE),
         MAP_ITERATOR_PROTOTYPE => Some(MAP_ITERATOR_PROTOTYPE),
         SET_ITERATOR_PROTOTYPE => Some(SET_ITERATOR_PROTOTYPE),
+        STRING_ITERATOR_PROTOTYPE => Some(STRING_ITERATOR_PROTOTYPE),
         GENERATOR_PROTOTYPE => Some(GENERATOR_PROTOTYPE),
         ASYNC_GENERATOR_PROTOTYPE => Some(ASYNC_GENERATOR_PROTOTYPE),
         ASYNC_ITERATOR_PROTOTYPE => Some(ASYNC_ITERATOR_PROTOTYPE),
@@ -4634,6 +4635,20 @@ impl BuiltinFunction {
         }
     }
 
+    /// `%ArrayIteratorPrototype%.next`, `%MapIteratorPrototype%.next`,
+    /// `%SetIteratorPrototype%.next`, or `%StringIteratorPrototype%.next`
+    /// tagged with its intrinsic prototype name so each iterator prototype has
+    /// a distinct `next` function that enforces receiver brand checks
+    /// (bd-9vouw.121).
+    fn iterator_prototype_next(prototype_name: &str) -> Self {
+        Self {
+            kind: BuiltinFunctionKind::IteratorNext,
+            module_specifier: BuiltinModuleSpecifier::from_nonempty(prototype_name),
+            iterator_handle: None,
+            bound_object: None,
+        }
+    }
+
     fn iterator_self(iterator_handle: u32) -> Self {
         Self {
             kind: BuiltinFunctionKind::IteratorSelf,
@@ -6762,10 +6777,11 @@ const TYPED_ARRAY_PROTOTYPE_SPECIFIER: &str = "%TypedArray%.prototype";
 /// identifiers, so no `builtin:proto:` tag can reach them.
 const ITERATOR_PROTOTYPE: &str = "%IteratorPrototype%";
 const ARRAY_ITERATOR_PROTOTYPE: &str = "%ArrayIteratorPrototype%";
-/// %MapIteratorPrototype% and %SetIteratorPrototype% (ES2020 23.1.5.2,
-/// 23.2.5.2; bd-9vouw.121): the prototypes of the live Map and Set iterators.
+/// %MapIteratorPrototype%, %SetIteratorPrototype%, and %StringIteratorPrototype%
+/// (ES2020 23.1.5.2, 23.2.5.2, 21.1.5.2; bd-9vouw.121).
 const MAP_ITERATOR_PROTOTYPE: &str = "%MapIteratorPrototype%";
 const SET_ITERATOR_PROTOTYPE: &str = "%SetIteratorPrototype%";
+const STRING_ITERATOR_PROTOTYPE: &str = "%StringIteratorPrototype%";
 const GENERATOR_PROTOTYPE: &str = "%GeneratorPrototype%";
 const ASYNC_GENERATOR_PROTOTYPE: &str = "%AsyncGeneratorPrototype%";
 /// %AsyncIteratorPrototype% (ES2018 25.1.3): %AsyncGeneratorPrototype%'s
@@ -11396,6 +11412,9 @@ struct RuntimeForOfState {
     typed_array: Option<RuntimeTypedArrayIterator>,
     /// Map and Set iterators read the live entry list (bd-9vouw.131).
     collection: Option<RuntimeCollectionIterator>,
+    /// String iterators created from `String.prototype[@@iterator]` or string
+    /// `for-of` inherit from `%StringIteratorPrototype%` (bd-9vouw.121).
+    is_string: bool,
     iterator_receiver: Option<Value>,
     next_method: Option<Value>,
     /// bd-suwvw: a `require('timers/promises').setInterval` iterable —
@@ -11415,6 +11434,7 @@ struct RuntimeForOfInit {
     array: Option<RuntimeArrayIterator>,
     typed_array: Option<RuntimeTypedArrayIterator>,
     collection: Option<RuntimeCollectionIterator>,
+    is_string: bool,
     iterator_receiver: Option<Value>,
     next_method: Option<Value>,
     timers_interval: Option<(u64, Value)>,
@@ -11427,9 +11447,19 @@ impl RuntimeForOfInit {
             array: None,
             typed_array: None,
             collection: None,
+            is_string: false,
             iterator_receiver: None,
             next_method: None,
             timers_interval: None,
+        }
+    }
+
+    /// Code-point elements of a string iterator, reporting
+    /// `%StringIteratorPrototype%` (ES2020 21.1.5.2; bd-9vouw.121).
+    fn from_string_values(values: Vec<Value>) -> Self {
+        Self {
+            is_string: true,
+            ..Self::from_values(values)
         }
     }
 
@@ -11461,6 +11491,7 @@ impl RuntimeForOfInit {
             array: None,
             typed_array: None,
             collection: None,
+            is_string: false,
             iterator_receiver: Some(Value::Object(iterator_object)),
             next_method: Some(next_method),
             timers_interval: None,
@@ -11473,6 +11504,7 @@ impl RuntimeForOfInit {
             array: None,
             typed_array: None,
             collection: None,
+            is_string: false,
             iterator_receiver: Some(receiver),
             next_method: Some(next_method),
             timers_interval: None,
@@ -11495,6 +11527,7 @@ impl RuntimeForOfInit {
             array: None,
             typed_array: None,
             collection: None,
+            is_string: false,
             iterator_receiver: None,
             next_method: None,
             timers_interval: Some((delay_ms, value)),

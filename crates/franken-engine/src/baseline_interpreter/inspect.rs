@@ -1756,7 +1756,15 @@ impl InterpreterCore {
             Value::Promise(handle) => self.inspect_promise(state, *handle, recurse_times),
             Value::Generator(_) => Ok("Object [Generator] {}".to_string()),
             Value::AsyncGeneratorObject(_) => Ok("Object [AsyncGenerator] {}".to_string()),
-            Value::Iterator(_) => Ok("Object [Array Iterator] {}".to_string()),
+            Value::Iterator(handle) => {
+                let tag = match self.iterator_intrinsic_prototype_name(*handle) {
+                    MAP_ITERATOR_PROTOTYPE => "Map Iterator",
+                    SET_ITERATOR_PROTOTYPE => "Set Iterator",
+                    STRING_ITERATOR_PROTOTYPE => "String Iterator",
+                    _ => "Array Iterator",
+                };
+                Ok(format!("Object [{tag}] {{}}"))
+            }
             Value::AsyncFunctionObject(_) => Ok(format!(
                 "Promise {{ {} }}",
                 state.stylize("special", "<pending>".to_string())

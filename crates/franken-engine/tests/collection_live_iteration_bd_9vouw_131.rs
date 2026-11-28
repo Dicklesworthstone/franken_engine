@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! bd-9vouw.131: Map and Set iteration (for-of, the keys/values/entries
 //! iterators and forEach) walks the live entry list (ES2020 23.1.5.2.1,
 //! 23.2.5.2.1, 23.1.3.5, 23.2.3.6): entries added while iterating are
@@ -103,8 +105,6 @@ fn map_and_set_iterators_have_their_own_prototypes() {
 /// (ES2020 21.1.3.29): core-js's iterator feature detection calls it on `new
 /// String`, and the engine's "expected string iterator receiver" error aborted
 /// xregexp's bundle while it loaded. Expected values are Node v22.2.0's.
-/// No-claim: the iterator's own prototype and toStringTag ("String Iterator")
-/// are not covered (bd-9vouw.121 remainder).
 #[test]
 fn string_iterator_accepts_wrapper_number_and_object_receivers() {
     let source = "var it = String.prototype[Symbol.iterator];\n\
@@ -114,6 +114,71 @@ fn string_iterator_accepts_wrapper_number_and_object_receivers() {
                   var e = ''; try { it.call(null); } catch (err) { e = err.constructor.name; }\n\
                   [w.join(','), n.join(','), o.join(','), e].join(' ');";
     assert_eq!(eval(source), "a,b 1,2 x,y TypeError");
+}
+
+/// bd-9vouw.121: String iterators inherit `%StringIteratorPrototype%`
+/// (ES2020 21.1.5.2) with own `next` and `@@toStringTag: "String Iterator"`
+/// under `%IteratorPrototype%`, distinct from `%ArrayIteratorPrototype%`,
+/// `%MapIteratorPrototype%`, and `%SetIteratorPrototype%`, and each iterator
+/// prototype's `next` enforces its own receiver brand check.
+#[test]
+fn string_iterator_has_its_own_prototype_and_brand_checked_next_bd_9vouw_121() {
+    let source = r#"
+const util = require('util');
+const si = 'a\u{1F600}b'[Symbol.iterator]();
+const wsi = (new String('xy'))[Symbol.iterator]();
+const ai = [1][Symbol.iterator]();
+const mi = new Map([[1, 2]]).keys();
+const seti = new Set([1]).values();
+const StrP = Object.getPrototypeOf(si);
+const AP = Object.getPrototypeOf(ai);
+const MP = Object.getPrototypeOf(mi);
+const SP = Object.getPrototypeOf(seti);
+const IP = Object.getPrototypeOf(AP);
+const tagDesc = Object.getOwnPropertyDescriptor(StrP, Symbol.toStringTag);
+const nextDesc = Object.getOwnPropertyDescriptor(StrP, 'next');
+function errName(fn) {
+  try { fn(); return 'OK'; } catch (e) { return e.name; }
+}
+const steps = [si.next(), si.next(), si.next(), si.next()];
+const out = [
+  Object.prototype.toString.call(si),
+  String(si),
+  Object.prototype.toString.call(wsi),
+  util.inspect(si),
+  Object.getPrototypeOf(StrP) === IP,
+  StrP === Object.getPrototypeOf(wsi),
+  StrP !== AP,
+  StrP !== MP,
+  StrP !== SP,
+  StrP[Symbol.toStringTag],
+  `${tagDesc.writable}/${tagDesc.enumerable}/${tagDesc.configurable}`,
+  `${nextDesc.writable}/${nextDesc.enumerable}/${nextDesc.configurable}`,
+  `${StrP.next.name}/${StrP.next.length}`,
+  StrP.next === si.next,
+  StrP.next !== AP.next,
+  MP.next !== SP.next,
+  si[Symbol.iterator]() === si,
+  errName(() => StrP.next.call(ai)),
+  errName(() => AP.next.call(si)),
+  errName(() => MP.next.call(seti)),
+  errName(() => StrP.next.call({})),
+  errName(() => StrP.next.call(undefined)),
+  errName(() => si.next.call(ai)),
+  steps.map((r) => `${r.value}:${r.done}`).join(','),
+];
+delete StrP[Symbol.toStringTag];
+out.push(Object.prototype.toString.call('q'[Symbol.iterator]()));
+out.join(' | ');
+"#;
+    assert_eq!(
+        eval(source),
+        "[object String Iterator] | [object String Iterator] | [object String Iterator] | \
+         Object [String Iterator] {} | true | true | true | true | true | String Iterator | \
+         false/false/true | true/false/true | next/0 | true | true | true | true | \
+         TypeError | TypeError | TypeError | TypeError | TypeError | TypeError | \
+         a:false,\u{1F600}:false,b:false,undefined:true | [object Iterator]"
+    );
 }
 
 /// for-of and spread honor an overridden @@iterator on a Map or Set: a

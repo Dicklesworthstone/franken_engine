@@ -459,8 +459,14 @@ impl InterpreterCore {
             Value::AsyncGeneratorObject(_) => {
                 return Err(self.throw_data_clone_error("[object AsyncGenerator]", &state.label));
             }
-            Value::Iterator(_) => {
-                return Err(self.throw_data_clone_error("[object Array Iterator]", &state.label));
+            Value::Iterator(handle) => {
+                let tag = match self.iterator_intrinsic_prototype_name(*handle) {
+                    MAP_ITERATOR_PROTOTYPE => "[object Map Iterator]",
+                    SET_ITERATOR_PROTOTYPE => "[object Set Iterator]",
+                    STRING_ITERATOR_PROTOTYPE => "[object String Iterator]",
+                    _ => "[object Array Iterator]",
+                };
+                return Err(self.throw_data_clone_error(tag, &state.label));
             }
             Value::Function(_)
             | Value::Closure(_)

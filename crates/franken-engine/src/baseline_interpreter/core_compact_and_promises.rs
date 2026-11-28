@@ -2045,9 +2045,12 @@ impl InterpreterCore {
             });
         }
 
-        Ok(RuntimeForOfInit::from_values(
-            self.collect_for_of_values(iterable)?,
-        ))
+        let values = self.collect_for_of_values(iterable)?;
+        if matches!(iterable, Value::Str(_)) {
+            Ok(RuntimeForOfInit::from_string_values(values))
+        } else {
+            Ok(RuntimeForOfInit::from_values(values))
+        }
     }
 
     /// Whether GetMethod(`object_id`, @@iterator) on a Map or Set (`kind`)
@@ -2384,6 +2387,7 @@ impl InterpreterCore {
             array: init.array,
             typed_array: init.typed_array,
             collection: init.collection,
+            is_string: init.is_string,
             iterator_receiver: init.iterator_receiver,
             next_method: init.next_method,
             timers_interval: init.timers_interval,
@@ -3177,7 +3181,9 @@ impl InterpreterCore {
 
     pub(super) fn iterator_property_value(&self, iterator_handle: u32, key: &str) -> Value {
         match key {
-            "next" => Value::BuiltinFunction(BuiltinFunction::iterator_next(iterator_handle)),
+            "next" => Value::BuiltinFunction(BuiltinFunction::iterator_prototype_next(
+                self.iterator_intrinsic_prototype_name(iterator_handle),
+            )),
             _ => Value::Undefined,
         }
     }
@@ -7775,6 +7781,7 @@ impl InterpreterCore {
             let tag = match self.iterator_intrinsic_prototype_name(*handle) {
                 MAP_ITERATOR_PROTOTYPE => "Map Iterator",
                 SET_ITERATOR_PROTOTYPE => "Set Iterator",
+                STRING_ITERATOR_PROTOTYPE => "String Iterator",
                 _ => "Array Iterator",
             };
             return Value::str(format!("[object {tag}]"));

@@ -623,7 +623,7 @@ impl FlowEnvelope {
 
     /// Content-addressable identity.
     pub fn content_hash(&self) -> ContentHash {
-        let bytes = serde_json::to_vec(self).unwrap();
+        let bytes = serde_json::to_vec(self).expect("serialization should succeed");
         ContentHash::compute(&bytes)
     }
 }
@@ -654,6 +654,21 @@ pub struct DeclassificationRoute {
     pub conditions: Vec<String>,
 }
 
+/// Enforcement strategy for [`FlowPolicy`] checks.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+pub enum FlowPolicyEnforcement {
+    /// Preserve legacy lattice-open behavior: explicit denials win, explicit
+    /// allows win, configured declassification routes produce obligations, and
+    /// otherwise lattice-legal flows are admitted.
+    LatticeOpen,
+    /// Fail closed unless a flow is explicitly allowed or routed through a
+    /// declassification obligation.
+    #[default]
+    AllowlistOnly,
+}
+
 // ---------------------------------------------------------------------------
 // FlowPolicy — defines allowed information flows
 // ---------------------------------------------------------------------------
@@ -669,12 +684,15 @@ pub struct FlowPolicy {
     pub label_classes: BTreeSet<Label>,
     /// Sink authorization clearance classes.
     pub clearance_classes: BTreeSet<Label>,
-    /// Allowed flows (lattice-legal by default if source <= sink).
+    /// Allowed flows. In `AllowlistOnly` mode, this is the direct allowlist.
     pub allowed_flows: Vec<FlowRule>,
     /// Explicitly prohibited flows (override lattice legality).
     pub prohibited_flows: Vec<FlowRule>,
     /// Approved cross-label declassification routes.
     pub declassification_routes: Vec<DeclassificationRoute>,
+    /// Flow enforcement behavior. Missing legacy fields default fail-closed.
+    #[serde(default)]
+    pub enforcement_mode: FlowPolicyEnforcement,
     /// Security epoch this policy is valid for.
     pub epoch_id: u64,
     /// Schema version.
@@ -692,6 +710,22 @@ impl FlowPolicy {
 
     /// Check whether a flow from source to sink is allowed under this policy.
     pub fn is_flow_allowed(&self, source: &Label, sink: &Label) -> FlowCheckResult {
+        self.is_flow_allowed_with_enforcement(source, sink, self.enforcement_mode)
+    }
+
+    /// Check whether a flow is allowed using allowlist-only enforcement.
+    pub fn is_flow_allowed_strict(&self, source: &Label, sink: &Label) -> FlowCheckResult {
+        self.is_flow_allowed_with_enforcement(source, sink, FlowPolicyEnforcement::AllowlistOnly)
+    }
+
+    /// Check whether a flow from source to sink is allowed under the selected
+    /// enforcement strategy.
+    pub fn is_flow_allowed_with_enforcement(
+        &self,
+        source: &Label,
+        sink: &Label,
+        enforcement: FlowPolicyEnforcement,
+    ) -> FlowCheckResult {
         // Check explicit prohibitions first
         for rule in &self.prohibited_flows {
             if rule.source_label == *source && rule.sink_clearance == *sink {
@@ -706,18 +740,19 @@ impl FlowPolicy {
             }
         }
 
-        // Check lattice legality
-        if source.can_flow_to(sink) {
-            return FlowCheckResult::LatticeAllowed;
-        }
-
-        // Check declassification routes
+        // Check declassification routes before lattice legality so explicit
+        // obligation policy cannot be bypassed by a lattice-legal pair.
         for route in &self.declassification_routes {
             if route.source_label == *source && route.target_clearance == *sink {
                 return FlowCheckResult::DeclassificationRequired {
                     route_id: route.route_id.clone(),
                 };
             }
+        }
+
+        // Check lattice legality when the policy is not in allowlist-only mode.
+        if enforcement == FlowPolicyEnforcement::LatticeOpen && source.can_flow_to(sink) {
+            return FlowCheckResult::LatticeAllowed;
         }
 
         FlowCheckResult::Denied
@@ -761,7 +796,7 @@ impl SignaturePreimage for FlowPolicy {
     fn unsigned_view(&self) -> CanonicalValue {
         let mut copy = self.clone();
         copy.signature = Signature::from_bytes(SIGNATURE_SENTINEL);
-        CanonicalValue::Bytes(serde_json::to_vec(&copy).unwrap())
+        CanonicalValue::Bytes(serde_json::to_vec(&copy).expect("serialization should succeed"))
     }
 }
 
@@ -880,7 +915,7 @@ impl SignaturePreimage for FlowProof {
     fn unsigned_view(&self) -> CanonicalValue {
         let mut copy = self.clone();
         copy.signature = Signature::from_bytes(SIGNATURE_SENTINEL);
-        CanonicalValue::Bytes(serde_json::to_vec(&copy).unwrap())
+        CanonicalValue::Bytes(serde_json::to_vec(&copy).expect("serialization should succeed"))
     }
 }
 
@@ -1063,7 +1098,7 @@ impl SignaturePreimage for DeclassificationReceipt {
     fn unsigned_view(&self) -> CanonicalValue {
         let mut copy = self.clone();
         copy.signature = Signature::from_bytes(SIGNATURE_SENTINEL);
-        CanonicalValue::Bytes(serde_json::to_vec(&copy).unwrap())
+        CanonicalValue::Bytes(serde_json::to_vec(&copy).expect("serialization should succeed"))
     }
 }
 
@@ -1177,7 +1212,7 @@ impl SignaturePreimage for ConfinementClaim {
     fn unsigned_view(&self) -> CanonicalValue {
         let mut copy = self.clone();
         copy.signature = Signature::from_bytes(SIGNATURE_SENTINEL);
-        CanonicalValue::Bytes(serde_json::to_vec(&copy).unwrap())
+        CanonicalValue::Bytes(serde_json::to_vec(&copy).expect("serialization should succeed"))
     }
 }
 
@@ -1291,6 +1326,7 @@ mod tests {
                 target_clearance: Label::Internal,
                 conditions: vec!["audit_approval".to_string()],
             }],
+            enforcement_mode: FlowPolicyEnforcement::LatticeOpen,
             epoch_id: 1,
             schema_version: IfcSchemaVersion::CURRENT,
             signature: sentinel_sig(),
@@ -1549,6 +1585,76 @@ mod tests {
         assert_eq!(
             policy.is_flow_allowed(&Label::Secret, &Label::Public),
             FlowCheckResult::Denied
+        );
+    }
+
+    #[test]
+    fn flow_policy_allowlist_only_fails_closed_by_default() {
+        assert_eq!(
+            FlowPolicyEnforcement::default(),
+            FlowPolicyEnforcement::AllowlistOnly
+        );
+
+        let mut policy = make_flow_policy();
+        policy.enforcement_mode = FlowPolicyEnforcement::AllowlistOnly;
+        // Explicit allow remains permitted.
+        assert_eq!(
+            policy.is_flow_allowed(&Label::Internal, &Label::Confidential),
+            FlowCheckResult::Allowed
+        );
+        // Unallowlisted lattice-legal flow fails closed.
+        assert_eq!(
+            policy.is_flow_allowed(&Label::Public, &Label::Internal),
+            FlowCheckResult::Denied
+        );
+        // Configured declassification route still surfaces obligation.
+        assert_eq!(
+            policy.is_flow_allowed(&Label::Secret, &Label::Internal),
+            FlowCheckResult::DeclassificationRequired {
+                route_id: "declass-1".to_string()
+            }
+        );
+
+        // Strict helper denies lattice-legal flows even on LatticeOpen policy.
+        let open_policy = make_flow_policy();
+        assert_eq!(
+            open_policy.is_flow_allowed_strict(&Label::Public, &Label::Internal),
+            FlowCheckResult::Denied
+        );
+
+        // Legacy serialized FlowPolicy omitting `enforcement_mode` defaults
+        // fail-closed to AllowlistOnly.
+        let mut value = serde_json::to_value(&open_policy).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("enforcement_mode")
+            .unwrap();
+        let legacy: FlowPolicy = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            legacy.enforcement_mode,
+            FlowPolicyEnforcement::AllowlistOnly
+        );
+        assert_eq!(
+            legacy.is_flow_allowed(&Label::Public, &Label::Internal),
+            FlowCheckResult::Denied
+        );
+    }
+
+    #[test]
+    fn flow_policy_declassification_route_precedes_lattice_open_legality() {
+        let mut policy = make_flow_policy();
+        policy.declassification_routes.push(DeclassificationRoute {
+            route_id: "declass-public-internal".to_string(),
+            source_label: Label::Public,
+            target_clearance: Label::Internal,
+            conditions: vec!["explicit_audit".to_string()],
+        });
+        assert_eq!(
+            policy.is_flow_allowed(&Label::Public, &Label::Internal),
+            FlowCheckResult::DeclassificationRequired {
+                route_id: "declass-public-internal".to_string()
+            }
         );
     }
 

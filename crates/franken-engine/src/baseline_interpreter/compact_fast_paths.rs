@@ -1554,9 +1554,13 @@ impl InterpreterCore {
                     tracked_backedge_delta += 1;
                     let total_iters = tracked_backedge_base.wrapping_add(tracked_backedge_delta);
                     if total_iters == jit_hot_threshold {
-                        // Emit exact tier_promotion event at the exact instruction tick.
+                        // Emit exact tier_promotion event at the exact instruction tick
+                        // and keep batched `est_mem` synchronized with `push_event`'s
+                        // `estimated_memory_bytes` delta.
                         self.instructions_executed = exec_ticks;
+                        self.estimated_memory_bytes = est_mem;
                         self.emit_tier_promotion_event(0, total_iters);
+                        est_mem = self.estimated_memory_bytes;
                     }
                 }
                 ip = target_ip;
@@ -2122,8 +2126,10 @@ impl InterpreterCore {
                     let total_calls = tracked_call_base.wrapping_add(tracked_call_delta);
                     if total_calls == jit_hot_threshold {
                         self.instructions_executed = exec_ticks + 1;
+                        self.estimated_memory_bytes = est_mem;
                         self.emit_tier_promotion_event(func_idx, total_calls);
                         self.emit_tier_promotion_event(func_idx, total_calls);
+                        est_mem = self.estimated_memory_bytes;
                     }
 
                     if physical_frame_end > self.registers.value.len() {
@@ -2649,7 +2655,9 @@ impl InterpreterCore {
                             break;
                         }
                         note_remembered!(oid);
-                        total_writes += 1;
+                        // Tier-R calls `join_object_mutation_label` (+1) and
+                        // `set_object_runtime_property_ref` -> `mutate_heap` (+1).
+                        total_writes += 2;
                         // Plain own-property SetProperty = 1 dispatch + 4 observation ticks.
                         exec_ticks += 5;
                         tier_i_ops += 1;
@@ -2675,7 +2683,11 @@ impl InterpreterCore {
                             .overwrite_plain_dense_index(oid.0 as usize, idx, val)
                         {
                             note_remembered!(oid);
-                            total_writes += 1;
+                            // Tier-R calls `join_object_mutation_label` (+1),
+                            // 3x `reflect_admit_mutation_label` (+3),
+                            // `set_object_property` (+1), and
+                            // `maintain_array_index_assignment` (+1).
+                            total_writes += 6;
                             // Own dense array element overwrite = 1 dispatch + 4 observation ticks.
                             exec_ticks += 5;
                             tier_i_ops += 1;
@@ -2713,9 +2725,11 @@ impl InterpreterCore {
                             }
                             est_mem = next_mem;
                             note_remembered!(oid);
-                            // Tier-R performs 4 mutate_heap calls for dense array append
-                            // (set_object_runtime_property + length update + 2 cache updates).
-                            total_writes += 4;
+                            // Tier-R performs 4 label-admission writes
+                            // (`join_object_mutation_label` + 3x `reflect_admit_mutation_label`)
+                            // plus 4 `mutate_heap` calls for dense array append
+                            // (`set_object_runtime_property` + length update + 2 cache updates).
+                            total_writes += 8;
                             exec_ticks += append_ticks;
                             tier_i_ops += 1;
                             specialized_ops += 1;
@@ -3108,7 +3122,9 @@ impl InterpreterCore {
                     }
                     est_mem = next_mem;
                     note_remembered!(oid);
-                    total_writes += 1;
+                    // Tier-R calls `join_object_mutation_label` (+1) and
+                    // `define_own_property_value` -> `mutate_heap` (+1).
+                    total_writes += 2;
                     exec_ticks += 1;
                     tier_i_ops += 1;
                     specialized_ops += 1;
@@ -3657,7 +3673,9 @@ impl InterpreterCore {
         if len < 2
             || *context_label != Label::Public
             || !self.all_register_labels_public
-            || self.active_execution_context_label().is_some()
+            || self
+                .active_execution_context_label()
+                .is_some_and(|label| *label != Label::Public)
             || self
                 .active_inline_callback_context_label
                 .as_ref()
@@ -3669,6 +3687,7 @@ impl InterpreterCore {
             || self.profiling_data.is_some()
             || self.state_capture_tick.is_some()
             || self.active_generated_function_artifact.is_some()
+            || self.effective_call_depth() >= self.config.max_call_depth
             || self
                 .hook
                 .as_ref()
@@ -3802,9 +3821,37 @@ impl InterpreterCore {
 
             let mut width = 1usize;
             while width < len {
+                if self
+                    .config
+                    .cancellation_token
+                    .as_ref()
+                    .is_some_and(crate::checkpoint::CancellationToken::is_cancelled)
+                {
+                    self.instructions_executed = exec_ticks;
+                    if call_delta > 0 {
+                        *self.jit_function_call_counts.entry(func_idx).or_insert(0) += call_delta;
+                    }
+                    return Err(InterpreterError::Cancelled);
+                }
                 merged.clear();
                 let mut start_idx = 0usize;
+                let mut run_count = 0usize;
                 while start_idx < len {
+                    if run_count & 255 == 255
+                        && self
+                            .config
+                            .cancellation_token
+                            .as_ref()
+                            .is_some_and(crate::checkpoint::CancellationToken::is_cancelled)
+                    {
+                        self.instructions_executed = exec_ticks;
+                        if call_delta > 0 {
+                            *self.jit_function_call_counts.entry(func_idx).or_insert(0) +=
+                                call_delta;
+                        }
+                        return Err(InterpreterError::Cancelled);
+                    }
+                    run_count += 1;
                     let middle = start_idx.saturating_add(width).min(len);
                     let end_idx = start_idx.saturating_add(width.saturating_mul(2)).min(len);
                     let (mut left, mut right) = (start_idx, middle);
@@ -4350,7 +4397,11 @@ mod tests {
             sum;
         "#;
         let module = lower_script(src);
-        let router = LaneRouter::new();
+        let mut cfg_q = InterpreterConfig::quickjs_defaults();
+        cfg_q.granted_capabilities = test_capabilities();
+        let mut cfg_v = InterpreterConfig::v8_defaults();
+        cfg_v.granted_capabilities = test_capabilities();
+        let router = LaneRouter::with_configs(cfg_q, cfg_v);
         let routed = router
             .execute(&module, "accessor-inv", None)
             .expect("routed execution");

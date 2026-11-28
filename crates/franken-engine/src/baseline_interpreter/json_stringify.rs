@@ -826,7 +826,9 @@ impl InterpreterCore {
         &mut self,
         input: &Value,
     ) -> Result<Option<Value>, InterpreterError> {
-        if self.active_execution_context_label().is_some()
+        if self
+            .active_execution_context_label()
+            .is_some_and(|label| *label != Label::Public)
             || self
                 .active_inline_callback_context_label
                 .as_ref()
@@ -1200,6 +1202,8 @@ impl InterpreterCore {
                                         || self.object_mutation_labels.contains_key(&oid)
                                         || self.is_module_namespace(oid)
                                         || !self.object_is_free_of_host_tables(oid)
+                                        || (!self.mapped_argument_bindings.is_empty()
+                                            && self.mapped_argument_bindings.contains_key(&oid))
                                         || obj.properties.get("toJSON").is_some()
                                     {
                                         break;
@@ -1246,39 +1250,142 @@ impl InterpreterCore {
                                         });
                                     }
                                     Err(prop_count) => {
-                                        let entries_bytes = (prop_count as u64).saturating_mul(
-                                            std::mem::size_of::<(String, Value)>() as u64,
-                                        );
-                                        if self.json_reserve_temporary(entries_bytes).is_err() {
-                                            break;
-                                        }
-                                        charged = charged.saturating_add(entries_bytes);
-                                        let Some(obj) = self.heap.get(oid.0 as usize) else {
-                                            break;
+                                        // Zero-allocation fast path for plain leaf objects
+                                        // (<= 16 default-enumerable properties, all primitive
+                                        // values): avoids per-object Vec, String, and Value clones.
+                                        let leaf_upper_bound = if prop_count <= 16 {
+                                            self.heap.get(oid.0 as usize).and_then(|obj| {
+                                                if !obj.property_attributes.is_empty() {
+                                                    return None;
+                                                }
+                                                let mut bound = 2usize; // "{}"
+                                                for (k, v) in obj.properties.iter() {
+                                                    if v.is_callable() {
+                                                        return None;
+                                                    }
+                                                    let val_bound = match v {
+                                                        Value::Undefined | Value::Symbol(_) => {
+                                                            continue;
+                                                        }
+                                                        Value::Null | Value::Bool(_) => 5usize,
+                                                        Value::Int(_) | Value::Float(_) => 32usize,
+                                                        Value::Str(s)
+                                                            if s.is_well_formed()
+                                                                && s.concat_parts().nodes == 0 =>
+                                                        {
+                                                            let text = s.as_str()?;
+                                                            text.len()
+                                                                .checked_mul(6)?
+                                                                .checked_add(2)?
+                                                        }
+                                                        _ => return None,
+                                                    };
+                                                    let key_bound =
+                                                        k.len().checked_mul(6)?.checked_add(4)?;
+                                                    bound = bound
+                                                        .checked_add(key_bound)?
+                                                        .checked_add(val_bound)?;
+                                                    if bound > 4096 {
+                                                        return None;
+                                                    }
+                                                }
+                                                if out.len().checked_add(bound)? <= max_string_size
+                                                {
+                                                    Some(bound)
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                        } else {
+                                            None
                                         };
-                                        let default_attrs = obj.property_attributes.is_empty();
-                                        let mut entries = Vec::with_capacity(prop_count);
-                                        for (k, v) in obj.properties.iter() {
-                                            if !default_attrs
-                                                && !obj
-                                                    .property_attributes
-                                                    .get(&RuntimePropertyKey::String(
-                                                        JsString::from(k),
-                                                    ))
-                                                    .is_none_or(|a| a.enumerable)
-                                            {
-                                                continue;
+                                        if let Some(upper_bound) = leaf_upper_bound {
+                                            ensure_out_capacity!(upper_bound);
+                                            let Some(obj) = self.heap.get(oid.0 as usize) else {
+                                                break;
+                                            };
+                                            out.push(b'{');
+                                            let mut emitted = false;
+                                            for (k, v) in obj.properties.iter() {
+                                                if matches!(v, Value::Undefined | Value::Symbol(_))
+                                                {
+                                                    continue;
+                                                }
+                                                if emitted {
+                                                    out.push(b',');
+                                                }
+                                                emitted = true;
+                                                push_quoted_utf8_raw(&mut out, k);
+                                                out.push(b':');
+                                                match v {
+                                                    Value::Null => out.extend_from_slice(b"null"),
+                                                    Value::Bool(b) => {
+                                                        out.extend_from_slice(if *b {
+                                                            b"true"
+                                                        } else {
+                                                            b"false"
+                                                        })
+                                                    }
+                                                    Value::Int(n) => {
+                                                        push_int_json_raw(&mut out, *n);
+                                                    }
+                                                    Value::Float(f) => {
+                                                        let n = f.inner();
+                                                        if n.is_finite() {
+                                                            let mut rbuf = ryu_js::Buffer::new();
+                                                            out.extend_from_slice(
+                                                                rbuf.format(n).as_bytes(),
+                                                            );
+                                                        } else {
+                                                            out.extend_from_slice(b"null");
+                                                        }
+                                                    }
+                                                    Value::Str(s) => {
+                                                        if let Some(text) = s.as_str() {
+                                                            push_quoted_utf8_raw(&mut out, text);
+                                                        }
+                                                    }
+                                                    _ => unreachable!(
+                                                        "leaf object values validated above"
+                                                    ),
+                                                }
                                             }
-                                            entries.push((k.to_string(), v.clone()));
+                                            out.push(b'}');
+                                        } else {
+                                            let entries_bytes = (prop_count as u64).saturating_mul(
+                                                std::mem::size_of::<(String, Value)>() as u64,
+                                            );
+                                            if self.json_reserve_temporary(entries_bytes).is_err() {
+                                                break;
+                                            }
+                                            charged = charged.saturating_add(entries_bytes);
+                                            let Some(obj) = self.heap.get(oid.0 as usize) else {
+                                                break;
+                                            };
+                                            let default_attrs = obj.property_attributes.is_empty();
+                                            let mut entries = Vec::with_capacity(prop_count);
+                                            for (k, v) in obj.properties.iter() {
+                                                if !default_attrs
+                                                    && !obj
+                                                        .property_attributes
+                                                        .get(&RuntimePropertyKey::String(
+                                                            JsString::from(k),
+                                                        ))
+                                                        .is_none_or(|a| a.enumerable)
+                                                {
+                                                    continue;
+                                                }
+                                                entries.push((k.to_string(), v.clone()));
+                                            }
+                                            ensure_out_capacity!(1);
+                                            out.push(b'{');
+                                            ancestors.push(oid);
+                                            frames.push(FastContainer::Object {
+                                                entries,
+                                                next: 0,
+                                                emitted: false,
+                                            });
                                         }
-                                        ensure_out_capacity!(1);
-                                        out.push(b'{');
-                                        ancestors.push(oid);
-                                        frames.push(FastContainer::Object {
-                                            entries,
-                                            next: 0,
-                                            emitted: false,
-                                        });
                                     }
                                 }
                             }
@@ -1384,6 +1491,77 @@ impl InterpreterCore {
             Value::Str(text) => Ok(Some(text.to_string())),
             _ => unreachable!("JSON result is String or undefined"),
         }
+    }
+}
+
+fn push_quoted_utf8_raw(out: &mut Vec<u8>, s: &str) {
+    out.push(b'"');
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b < 0x20 || b == b'"' || b == b'\\' {
+                break;
+            }
+            i += 1;
+        }
+        if i > start {
+            out.extend_from_slice(&bytes[start..i]);
+        }
+        if i < bytes.len() {
+            let b = bytes[i];
+            i += 1;
+            match b {
+                b'"' => out.extend_from_slice(b"\\\""),
+                b'\\' => out.extend_from_slice(b"\\\\"),
+                0x08 => out.extend_from_slice(b"\\b"),
+                0x0c => out.extend_from_slice(b"\\f"),
+                b'\n' => out.extend_from_slice(b"\\n"),
+                b'\r' => out.extend_from_slice(b"\\r"),
+                b'\t' => out.extend_from_slice(b"\\t"),
+                ctrl => {
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    out.extend_from_slice(&[
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX[usize::from(ctrl >> 4)],
+                        HEX[usize::from(ctrl & 0x0f)],
+                    ]);
+                }
+            }
+        }
+    }
+    out.push(b'"');
+}
+
+fn push_int_json_raw(out: &mut Vec<u8>, n: i64) {
+    if (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&n) {
+        let mut buf = [0u8; 24];
+        let neg = n < 0;
+        let mut mag = n.unsigned_abs();
+        let mut pos = buf.len();
+        if mag == 0 {
+            pos -= 1;
+            buf[pos] = b'0';
+        } else {
+            while mag > 0 {
+                pos -= 1;
+                buf[pos] = b'0' + (mag % 10) as u8;
+                mag /= 10;
+            }
+        }
+        if neg {
+            pos -= 1;
+            buf[pos] = b'-';
+        }
+        out.extend_from_slice(&buf[pos..]);
+    } else {
+        let mut rbuf = ryu_js::Buffer::new();
+        out.extend_from_slice(rbuf.format(n as f64).as_bytes());
     }
 }
 
@@ -2068,5 +2246,80 @@ mod tests {
             release_test_state(&mut actual_core, actual);
             release_test_state(&mut expected_core, expected);
         }
+    }
+
+    #[test]
+    fn plain_fast_path_activates_under_public_context_handles_leaf_objects_and_respects_secret() {
+        let mut core = core();
+        let leaf = core.alloc_object_with_prototype(None).unwrap();
+        // Mix array-index keys and named keys, escapes, omitted Undefined, NaN, -0.0, bool, null.
+        core.set_object_property(leaf, "b".to_string(), Value::Int(1))
+            .unwrap();
+        core.set_object_property(leaf, "2".to_string(), Value::Int(2))
+            .unwrap();
+        core.set_object_property(leaf, "0".to_string(), Value::str("q\"\\\n\x01"))
+            .unwrap();
+        core.set_object_property(leaf, "skip".to_string(), Value::Undefined)
+            .unwrap();
+        core.set_object_property(leaf, "nan".to_string(), Value::Float(f64::NAN.into()))
+            .unwrap();
+        core.set_object_property(leaf, "neg0".to_string(), Value::Float((-0.0).into()))
+            .unwrap();
+        core.set_object_property(leaf, "flag".to_string(), Value::Bool(true))
+            .unwrap();
+        core.set_object_property(leaf, "empty".to_string(), Value::Null)
+            .unwrap();
+        let arr = core
+            .alloc_array_from_values(&[Value::Object(leaf)])
+            .unwrap();
+
+        // Mirror `json_stringify_builtin`'s real entry state where
+        // `active_inline_callback_context_label` is `Some(Label::Public)`.
+        core.json_observe_label(Label::Public).unwrap();
+        let fast = core
+            .try_fast_json_stringify_plain(&Value::Object(arr))
+            .expect("plain fast path should succeed under Some(Label::Public)");
+        assert_eq!(
+            fast,
+            Some(Value::str(
+                r#"[{"0":"q\"\\\n\u0001","2":2,"b":1,"nan":null,"neg0":0,"flag":true,"empty":null}]"#
+            ))
+        );
+        assert_accounted(&core);
+
+        // Secret context must bail cleanly so canonical IFC tracking runs.
+        core.json_observe_label(Label::Secret).unwrap();
+        assert_eq!(
+            core.try_fast_json_stringify_plain(&Value::Object(arr))
+                .expect("secret context check"),
+            None
+        );
+        assert_accounted(&core);
+
+        // Builtin path on a tainted object must still taint `pending_hostcall_result_label`.
+        let mut secret_core = self::core();
+        let secret_obj = secret_core.alloc_object_with_prototype(None).unwrap();
+        secret_core
+            .set_object_property(secret_obj, "k".to_string(), Value::Int(9))
+            .unwrap();
+        secret_core
+            .set_own_runtime_property_label(
+                secret_obj,
+                &RuntimePropertyKey::String(JsString::from("k")),
+                &Label::Secret,
+            )
+            .unwrap();
+        secret_core
+            .seed_register(0, Value::Object(secret_obj))
+            .unwrap();
+        assert_eq!(
+            stringify(&mut secret_core).unwrap(),
+            Value::str(r#"{"k":9}"#)
+        );
+        assert_eq!(
+            secret_core.pending_hostcall_result_label,
+            Some(Label::Secret)
+        );
+        assert_accounted(&secret_core);
     }
 }

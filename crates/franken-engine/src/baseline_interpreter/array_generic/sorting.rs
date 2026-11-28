@@ -203,7 +203,9 @@ impl InterpreterCore {
         };
         if len_u32 < 2
             || !self.all_register_labels_public
-            || self.active_execution_context_label().is_some()
+            || self
+                .active_execution_context_label()
+                .is_some_and(|label| *label != Label::Public)
             || self
                 .active_inline_callback_context_label
                 .as_ref()
@@ -321,6 +323,10 @@ impl InterpreterCore {
                     && obj.cached_dense_length == Some(len_u32)
                     && obj.properties.exact_len() == obj.properties.len()
                     && obj.property_labels.exact_is_empty()
+                    && obj
+                        .property_attributes
+                        .iter()
+                        .all(|(k, attrs)| attrs.writable || k.as_str() == Some("length"))
             });
             if !still_plain {
                 return Ok(None);
@@ -336,7 +342,11 @@ impl InterpreterCore {
                     return Ok(None);
                 }
             }
-            self.native_hole_reads.set(projected_reads);
+            self.native_hole_reads.set(
+                self.native_hole_reads
+                    .get()
+                    .saturating_add(hole_reads_needed),
+            );
             self.gc_write_barrier(object);
             Ok(Some(self.generic_object_value(object)))
         })();
@@ -1114,6 +1124,95 @@ mod tests {
         assert_eq!(
             core.estimated_memory_bytes(),
             core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
+    fn dense_leaf_sort_activates_under_public_context_and_respects_secret_context() {
+        use crate::hash_tiers::ContentHash;
+        use crate::ir_contract::{Ir3FunctionDesc, Ir3Instruction, Ir3Module};
+
+        let mut module = Ir3Module::new(ContentHash::compute(b"dense-leaf-sort"), "dense-leaf");
+        module.instructions = vec![
+            Ir3Instruction::Halt,
+            Ir3Instruction::Sub {
+                dst: 2,
+                lhs: 0,
+                rhs: 1,
+            },
+            Ir3Instruction::Return { value: 2 },
+        ];
+        module.function_table = vec![
+            Ir3FunctionDesc {
+                entry: 0,
+                arity: 0,
+                frame_size: 4,
+                name: Some("main".to_string()),
+                is_generator: false,
+                rest_param_index: None,
+            },
+            Ir3FunctionDesc {
+                entry: 1,
+                arity: 2,
+                frame_size: 3,
+                name: Some("cmp".to_string()),
+                is_generator: false,
+                rest_param_index: None,
+            },
+        ];
+
+        let mut core = InterpreterCore::new(
+            sort_config(InterpreterConfig::quickjs_defaults()),
+            "dense-leaf-public-context",
+        );
+        // Mirror `generic_sort_properties`'s real entry state where the inline
+        // observation context holds `Some(Label::Public)`.
+        core.json_observe_label(Label::Public).unwrap();
+        let arr = core
+            .alloc_array_from_values(&[
+                Value::Undefined,
+                Value::Int(42),
+                Value::Int(-5),
+                Value::Float(f64::NAN.into()),
+                Value::Int(7),
+                Value::Int(-5),
+            ])
+            .unwrap();
+        let cmp = Value::Function(1);
+        let fast = core
+            .try_fast_generic_sort_dense_leaf(&module, arr, 6, &cmp)
+            .expect("public dense leaf sort should succeed");
+        assert_eq!(
+            fast,
+            Some(Value::Object(arr)),
+            "dense leaf sort fast path must activate under Some(Label::Public) context"
+        );
+        let sorted: Vec<Value> = (0..6)
+            .map(|i| {
+                core.heap
+                    .get(arr.0 as usize)
+                    .and_then(|o| o.properties.get_index(i))
+                    .cloned()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(sorted[0], Value::Int(-5));
+        assert_eq!(sorted[1], Value::Int(-5));
+        assert_eq!(sorted[5], Value::Undefined);
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+
+        // Non-Public context must refuse the fast path so IFC provenance stays intact.
+        core.json_observe_label(Label::Secret).unwrap();
+        let secret_fast = core
+            .try_fast_generic_sort_dense_leaf(&module, arr, 6, &cmp)
+            .expect("secret context check should not fail");
+        assert!(
+            secret_fast.is_none(),
+            "dense leaf sort fast path must bail under Secret context"
         );
     }
 }

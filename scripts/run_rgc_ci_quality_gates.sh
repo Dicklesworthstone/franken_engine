@@ -153,7 +153,31 @@ rch_missing_remote_exit_error_code() {
 declare -a commands_run=()
 declare -a events_buffer=()
 declare -a failed_lanes=()
-declare -A lane_status_by_name=()
+declare -a lane_status_keys=()
+declare -a lane_status_vals=()
+
+set_lane_status() {
+  local key="$1" val="$2" idx
+  for idx in "${!lane_status_keys[@]}"; do
+    if [[ "${lane_status_keys[$idx]}" == "$key" ]]; then
+      lane_status_vals[idx]="$val"
+      return
+    fi
+  done
+  lane_status_keys+=("$key")
+  lane_status_vals+=("$val")
+}
+
+get_lane_status() {
+  local key="$1" default="${2:-not_run}" idx
+  for idx in "${!lane_status_keys[@]}"; do
+    if [[ "${lane_status_keys[$idx]}" == "$key" ]]; then
+      printf '%s' "${lane_status_vals[$idx]}"
+      return
+    fi
+  done
+  printf '%s' "$default"
+}
 failed_command=""
 failure_owner=""
 failure_lane=""
@@ -325,7 +349,7 @@ run_step_rch() {
   shift 2
 
   commands_run+=("$command_text")
-  lane_status_by_name["$lane"]="running"
+  set_lane_status "$lane" "running"
   echo "==> $command_text"
   step_counter=$((step_counter + 1))
   command_slug="$(printf '%s' "$command_text" | tr '[:space:]/:' '_' | tr -cd '[:alnum:]_.-' | cut -c1-64)"
@@ -354,7 +378,7 @@ run_step_rch() {
       failure_lane="$lane"
       failure_owner="$(default_owner_for_lane "$lane")"
       failed_lanes+=("$lane")
-      lane_status_by_name["$lane"]="fail"
+      set_lane_status "$lane" "fail"
       record_event "lane_failed" "fail" "FE-RGC-CI-QUALITY-GATE-0004" "$lane" "$failed_command"
       return 1
     fi
@@ -379,7 +403,7 @@ run_step_rch() {
         failure_lane="$lane"
         failure_owner="$(default_owner_for_lane "$lane")"
         failed_lanes+=("$lane")
-        lane_status_by_name["$lane"]="fail"
+        set_lane_status "$lane" "fail"
         record_event "lane_failed" "fail" "FE-RGC-CI-QUALITY-GATE-0003" "$lane" "$failed_command"
         return 1
       else
@@ -394,7 +418,7 @@ run_step_rch() {
         failure_lane="$lane"
         failure_owner="$(default_owner_for_lane "$lane")"
         failed_lanes+=("$lane")
-        lane_status_by_name["$lane"]="fail"
+        set_lane_status "$lane" "fail"
         record_event "lane_failed" "fail" "$missing_marker_error_code" "$lane" "$failed_command"
         return 1
       fi
@@ -405,7 +429,7 @@ run_step_rch() {
       failure_lane="$lane"
       failure_owner="$(default_owner_for_lane "$lane")"
       failed_lanes+=("$lane")
-      lane_status_by_name["$lane"]="fail"
+      set_lane_status "$lane" "fail"
       record_event "lane_failed" "fail" "FE-RGC-CI-QUALITY-GATE-0002" "$lane" "$failed_command"
       return 1
     fi
@@ -422,7 +446,7 @@ run_step_rch() {
       failure_lane="$lane"
       failure_owner="$(default_owner_for_lane "$lane")"
       failed_lanes+=("$lane")
-      lane_status_by_name["$lane"]="fail"
+      set_lane_status "$lane" "fail"
       record_event "lane_failed" "fail" "$missing_marker_error_code" "$lane" "$failed_command"
       return 1
     fi
@@ -432,7 +456,7 @@ run_step_rch() {
       failure_lane="$lane"
       failure_owner="$(default_owner_for_lane "$lane")"
       failed_lanes+=("$lane")
-      lane_status_by_name["$lane"]="fail"
+      set_lane_status "$lane" "fail"
       record_event "lane_failed" "fail" "FE-RGC-CI-QUALITY-GATE-0003" "$lane" "$failed_command"
       return 1
     fi
@@ -440,7 +464,7 @@ run_step_rch() {
     break
   done
 
-  lane_status_by_name["$lane"]="pass"
+  set_lane_status "$lane" "pass"
   record_event "lane_completed" "pass" "" "$lane" "$command_text"
 }
 
@@ -450,19 +474,19 @@ run_step_local() {
   shift 2
 
   commands_run+=("$command_text")
-  lane_status_by_name["$lane"]="running"
+  set_lane_status "$lane" "running"
   echo "==> $command_text"
   if ! "$@"; then
     failed_command="$command_text"
     failure_lane="$lane"
     failure_owner="$(default_owner_for_lane "$lane")"
     failed_lanes+=("$lane")
-    lane_status_by_name["$lane"]="fail"
+    set_lane_status "$lane" "fail"
     record_event "lane_failed" "fail" "FE-RGC-CI-QUALITY-GATE-0004" "$lane" "$command_text"
     return 1
   fi
 
-  lane_status_by_name["$lane"]="pass"
+  set_lane_status "$lane" "pass"
   record_event "lane_completed" "pass" "" "$lane" "$command_text"
 }
 
@@ -483,7 +507,7 @@ evaluate_regression_verdict() {
   local highest_severity is_blocking open_high_count detail
 
   commands_run+=("$(regression_verdict_command_text)")
-  lane_status_by_name["$lane"]="running"
+  set_lane_status "$lane" "running"
 
   if [[ -z "$regression_verdict_path" ]]; then
     if [[ "$require_regression_verdict" == "true" ]]; then
@@ -491,12 +515,12 @@ evaluate_regression_verdict() {
       failure_lane="$lane"
       failure_owner="$(default_owner_for_lane "$lane")"
       failed_lanes+=("$lane")
-      lane_status_by_name["$lane"]="fail"
+      set_lane_status "$lane" "fail"
       record_event "regression_verdict_missing" "fail" "FE-RGC-CI-QUALITY-GATE-0005" "$lane" "$failed_command"
       return 1
     fi
 
-    lane_status_by_name["$lane"]="skipped"
+    set_lane_status "$lane" "skipped"
     record_event "regression_verdict_skipped" "pass" "" "$lane" "no verdict path configured"
     return 0
   fi
@@ -507,12 +531,12 @@ evaluate_regression_verdict() {
       failure_lane="$lane"
       failure_owner="$(default_owner_for_lane "$lane")"
       failed_lanes+=("$lane")
-      lane_status_by_name["$lane"]="fail"
+      set_lane_status "$lane" "fail"
       record_event "regression_verdict_missing" "fail" "FE-RGC-CI-QUALITY-GATE-0006" "$lane" "$failed_command"
       return 1
     fi
 
-    lane_status_by_name["$lane"]="skipped"
+    set_lane_status "$lane" "skipped"
     record_event "regression_verdict_skipped" "pass" "" "$lane" "configured verdict file missing; skipping (prework mode)"
     return 0
   fi
@@ -527,12 +551,12 @@ evaluate_regression_verdict() {
     failure_lane="$lane"
     failure_owner="$(default_owner_for_lane "$lane")"
     failed_lanes+=("$lane")
-    lane_status_by_name["$lane"]="fail"
+    set_lane_status "$lane" "fail"
     record_event "regression_verdict_blocked" "fail" "FE-RGC-CI-QUALITY-GATE-0007" "$lane" "$detail"
     return 1
   fi
 
-  lane_status_by_name["$lane"]="pass"
+  set_lane_status "$lane" "pass"
   detail="regression verdict clear: highest_severity=${highest_severity}, blocking=${is_blocking}, open_high_or_critical=${open_high_count}, file=${regression_verdict_path}"
   record_event "regression_verdict_clear" "pass" "" "$lane" "$detail"
 }
@@ -700,7 +724,7 @@ write_failure_routing_matrix() {
 
   while IFS= read -r lane; do
     [[ -z "$lane" ]] && continue
-    status="${lane_status_by_name[$lane]:-not_run}"
+    status="$(get_lane_status "$lane" "not_run")"
     owner_hint="$(default_owner_for_lane "$lane")"
     requires_rch_json="$(lane_requires_rch "$lane")"
     commands_json="$(lane_commands_json "$lane")"
@@ -838,7 +862,7 @@ write_gate_health_summary() {
     echo "## Lane Status"
     while IFS= read -r lane; do
       [[ -z "$lane" ]] && continue
-      status="${lane_status_by_name[$lane]:-not_run}"
+      status="$(get_lane_status "$lane" "not_run")"
       echo "- \`${lane}\`: \`${status}\`"
     done < <(planned_lanes)
     echo

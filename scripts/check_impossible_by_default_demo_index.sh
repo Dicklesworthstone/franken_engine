@@ -9,15 +9,19 @@ readonly root_readme="${IMPOSSIBLE_DEMO_INDEX_ROOT_README:-$root_dir/README.md}"
 readonly examples_readme="${IMPOSSIBLE_DEMO_INDEX_EXAMPLES_README:-$root_dir/examples/README.md}"
 
 declare -a failures=()
-declare -A root_demo_by_capability=()
-declare -A root_command_by_capability=()
-declare -A root_raw_command_by_capability=()
-declare -A examples_demo_by_capability=()
-declare -A examples_command_by_capability=()
-declare -A examples_raw_command_by_capability=()
+declare -a root_demo_by_capability=()
+declare -a root_command_by_capability=()
+declare -a root_raw_command_by_capability=()
+declare -a examples_demo_by_capability=()
+declare -a examples_command_by_capability=()
+declare -a examples_raw_command_by_capability=()
 
 record_failure() {
   failures+=("$1")
+}
+
+to_lower() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
 }
 
 trim() {
@@ -42,7 +46,7 @@ first_inline_code_or_trimmed() {
 looks_like_stale_placeholder() {
   local value
   value="$(trim "$1")"
-  value="${value,,}"
+  value="$(to_lower "$value")"
 
   [[ "$value" == *"no dedicated example"* ]] ||
     [[ "$value" == *"not currently shipped"* ]] ||
@@ -56,7 +60,7 @@ looks_like_stale_placeholder() {
 raw_command_is_fixture() {
   local value
   value="$(trim "$1")"
-  value="${value,,}"
+  value="$(to_lower "$value")"
 
   [[ "$value" == *"fixture"* ]]
 }
@@ -68,7 +72,8 @@ extract_live_companion_command() {
     return 0
   fi
   after_first="${after_first#*\`}"
-  local lower="${after_first,,}"
+  local lower
+  lower="$(to_lower "$after_first")"
   if [[ "$lower" != *"live"* ]]; then
     return 0
   fi
@@ -132,15 +137,7 @@ extract_capability_rows() {
 load_table() {
   local label="$1"
   local markdown_file="$2"
-  local demo_map_name="$3"
-  local command_map_name="$4"
-  local raw_command_map_name="$5"
-  # shellcheck disable=SC2178
-  local -n demo_map="$demo_map_name"
-  # shellcheck disable=SC2178
-  local -n command_map="$command_map_name"
-  # shellcheck disable=SC2178
-  local -n raw_command_map="$raw_command_map_name"
+  local table_kind="$3"
   local count=0
 
   if [[ ! -f "$markdown_file" ]]; then
@@ -161,9 +158,16 @@ load_table() {
       continue
     fi
 
-    if [[ -n "${demo_map[$number]+set}" ]]; then
-      record_failure "$label has duplicate row for capability $number"
-      continue
+    if [[ "$table_kind" == "root" ]]; then
+      if [[ -n "${root_demo_by_capability[$number]+set}" ]]; then
+        record_failure "$label has duplicate row for capability $number"
+        continue
+      fi
+    else
+      if [[ -n "${examples_demo_by_capability[$number]+set}" ]]; then
+        record_failure "$label has duplicate row for capability $number"
+        continue
+      fi
     fi
 
     if looks_like_stale_placeholder "$raw_demo"; then
@@ -178,9 +182,18 @@ load_table() {
       record_failure "$label capability $number has stale capability text: $capability"
     fi
 
-    demo_map["$number"]="$(first_inline_code_or_trimmed "$raw_demo")"
-    command_map["$number"]="$(first_inline_code_or_trimmed "$raw_command")"
-    raw_command_map["$number"]="$raw_command"
+    local parsed_demo parsed_command
+    parsed_demo="$(first_inline_code_or_trimmed "$raw_demo")"
+    parsed_command="$(first_inline_code_or_trimmed "$raw_command")"
+    if [[ "$table_kind" == "root" ]]; then
+      root_demo_by_capability[number]="$parsed_demo"
+      root_command_by_capability[number]="$parsed_command"
+      root_raw_command_by_capability[number]="$raw_command"
+    else
+      examples_demo_by_capability[number]="$parsed_demo"
+      examples_command_by_capability[number]="$parsed_command"
+      examples_raw_command_by_capability[number]="$raw_command"
+    fi
   done < <(extract_capability_rows "$markdown_file")
 
   if ((count != capability_count)); then
@@ -190,25 +203,27 @@ load_table() {
 
 validate_document_set() {
   local label="$1"
-  local demo_map_name="$2"
-  local command_map_name="$3"
-  local raw_command_map_name="$4"
-  # shellcheck disable=SC2178
-  local -n demo_map="$demo_map_name"
-  # shellcheck disable=SC2178
-  local -n command_map="$command_map_name"
-  # shellcheck disable=SC2178
-  local -n raw_command_map="$raw_command_map_name"
+  local table_kind="$2"
+  local demo command raw_command
 
   for number in $(seq 1 "$capability_count"); do
-    if [[ -z "${demo_map[$number]+set}" ]]; then
-      record_failure "$label is missing capability $number"
-      continue
+    if [[ "$table_kind" == "root" ]]; then
+      if [[ -z "${root_demo_by_capability[$number]+set}" ]]; then
+        record_failure "$label is missing capability $number"
+        continue
+      fi
+      demo="${root_demo_by_capability[$number]}"
+      command="${root_command_by_capability[$number]}"
+      raw_command="${root_raw_command_by_capability[$number]}"
+    else
+      if [[ -z "${examples_demo_by_capability[$number]+set}" ]]; then
+        record_failure "$label is missing capability $number"
+        continue
+      fi
+      demo="${examples_demo_by_capability[$number]}"
+      command="${examples_command_by_capability[$number]}"
+      raw_command="${examples_raw_command_by_capability[$number]}"
     fi
-
-    local demo="${demo_map[$number]}"
-    local command="${command_map[$number]}"
-    local raw_command="${raw_command_map[$number]}"
 
     if [[ -z "$demo" ]]; then
       record_failure "$label capability $number has an empty demo directory"
@@ -311,11 +326,11 @@ validate_cross_document_consistency() {
   done
 }
 
-load_table "README.md" "$root_readme" root_demo_by_capability root_command_by_capability root_raw_command_by_capability
-load_table "examples/README.md" "$examples_readme" examples_demo_by_capability examples_command_by_capability examples_raw_command_by_capability
+load_table "README.md" "$root_readme" root
+load_table "examples/README.md" "$examples_readme" examples
 
-validate_document_set "README.md" root_demo_by_capability root_command_by_capability root_raw_command_by_capability
-validate_document_set "examples/README.md" examples_demo_by_capability examples_command_by_capability examples_raw_command_by_capability
+validate_document_set "README.md" root
+validate_document_set "examples/README.md" examples
 validate_cross_document_consistency
 
 if ((${#failures[@]} > 0)); then

@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
 
 # PERF-ALIEN-2.4 (bd-o4cbn.10.4): focused bench validation for the H10/ALIEN-2
@@ -86,13 +86,8 @@ BENCHES=(
     transport_certificate_serialization
 )
 
-# ALIEN-2.4 gated benches (absolute caps).
+# ALIEN-2.4 gated benches (absolute caps in ns enforced in the Python verdict block below).
 ALIEN2_BENCHES=(parser_arena_materialization lowering_pipeline_ir3)
-# Absolute caps in nanoseconds (parser_arena 26 us, lowering 70 us).
-declare -A ABS_CAP_NS=(
-    [parser_arena_materialization]=26000
-    [lowering_pipeline_ir3]=70000
-)
 
 RUN_TS="$(date -u +%Y%m%dT%H%M%SZ)"
 RUN_DIR="tests/artifacts/perf/alien2_bench/${RUN_TS}"

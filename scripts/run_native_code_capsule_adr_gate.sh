@@ -127,11 +127,23 @@ if [[ ! "$seed" =~ ^[A-Za-z0-9._:-]{1,128}$ ]]; then
 fi
 
 hash_text() {
-  printf '%s' "$1" | sha256sum | cut -d' ' -f1
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s' "$1" | sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    printf '%s' "$1" | shasum -a 256 | awk '{print $1}'
+  else
+    printf '%s' "$1" | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  fi
 }
 
 hash_file() {
-  sha256sum "$1" | cut -d' ' -f1
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+  fi
 }
 
 add_error() {
@@ -164,11 +176,14 @@ join_codes() {
 
 require_tools() {
   local tool_name
-  for tool_name in jq sha256sum python3 sed tr; do
+  for tool_name in jq python3 sed tr; do
     if ! command -v "$tool_name" >/dev/null 2>&1; then
       add_error "NCC-TOOL-MISSING" "required tool is unavailable: ${tool_name}"
     fi
   done
+  if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+    add_error "NCC-TOOL-MISSING" "required hash tool is unavailable: sha256sum or shasum"
+  fi
 }
 
 reject_duplicate_json_keys() {
@@ -666,24 +681,24 @@ validate_lifecycle() {
 
 validate_source_locks() {
   local manifest_text="$1"
-  declare -A expected_sha=(
-    [cranelift-license]="23823edf263108ef7acbefde293225117b4784759c9c5bcd0b4966d0a1e34f55"
-    [cranelift-ir]="e2f5d46863cb4bd8a310317e590e678b9c0a0570e83aa4ad7dbfb7f6c3dd0b96"
-    [cranelift-jit-backend]="6c04557c1eaa47de216a6d319320dc5ac1e07fa994afe1ef5de39085494e6448"
-    [cranelift-module]="a1b165473f5b69acbe3168f4b19f94b3d8ae2bf4185499796a87ede29d3a9a4f"
-    [cranelift-object]="cf05796d06d64113b5fc7e6278bab3a5ec2a281a01ef2955c7a4eaf9b67551fb"
-    [apple-jit-porting]="101c002b9414846b410c5fd07665d2d60e82fe3b7b59d76840ed27870f39e3ba"
-    [apple-pointer-authentication]="dcfa3327860b622e6ea72a1ec598b820b17abff82f6adf161858bdc2dc8336fb"
-    [windows-virtualprotect]="f26723e4e9177f09d42a2877d0ad7caa9314d855fc63df8aadfd46a9c161db16"
-    [windows-valid-call-targets]="1bfb7ee2e24cc445a9db972d5bc4e144b3030cfc108eb82c0209911e2e104191"
-    [windows-flush-instruction-cache]="24f8d11f01a864a4331eadfd8569cbf8bec3e0f4c7f48454eff4f1f2088433d3"
-    [windows-dynamic-function-table]="f29647f2898eea354712eef0c1641dede0dfe02104134933e7d2d684d57591a5"
-    [windows-control-flow-guard]="62fa60db6e1f5fa194362e7364286e35b4586e0b7432892588197fe76f63db4c"
-    [linux-mprotect]="8a5cea5eb745c5272c8204a92610fc3702eb137fd75e708287a59224da626a24"
-    [linux-memfd-create]="926a3a2f67e2de64bc3559c5c5448a0c21a8f01debcbd89d808a81d0ebf22896"
-    [linux-seccomp]="1693fb82f6cf66c08a44eeeb87944eeb9a8794219ca9591f29362ec59174e6de"
-    [copy-and-patch]="019459feb894390013f5dbc15bd086e468103ad5a9badc15053076fb7a62fdd4"
-    [druid-baseline-meta-compilation]="c7088cd329182be0fdb3eb0327f45effd2cee5688349934af59655ffc621477d"
+  local -a expected_sha_entries=(
+    "cranelift-license:23823edf263108ef7acbefde293225117b4784759c9c5bcd0b4966d0a1e34f55"
+    "cranelift-ir:e2f5d46863cb4bd8a310317e590e678b9c0a0570e83aa4ad7dbfb7f6c3dd0b96"
+    "cranelift-jit-backend:6c04557c1eaa47de216a6d319320dc5ac1e07fa994afe1ef5de39085494e6448"
+    "cranelift-module:a1b165473f5b69acbe3168f4b19f94b3d8ae2bf4185499796a87ede29d3a9a4f"
+    "cranelift-object:cf05796d06d64113b5fc7e6278bab3a5ec2a281a01ef2955c7a4eaf9b67551fb"
+    "apple-jit-porting:101c002b9414846b410c5fd07665d2d60e82fe3b7b59d76840ed27870f39e3ba"
+    "apple-pointer-authentication:dcfa3327860b622e6ea72a1ec598b820b17abff82f6adf161858bdc2dc8336fb"
+    "windows-virtualprotect:f26723e4e9177f09d42a2877d0ad7caa9314d855fc63df8aadfd46a9c161db16"
+    "windows-valid-call-targets:1bfb7ee2e24cc445a9db972d5bc4e144b3030cfc108eb82c0209911e2e104191"
+    "windows-flush-instruction-cache:24f8d11f01a864a4331eadfd8569cbf8bec3e0f4c7f48454eff4f1f2088433d3"
+    "windows-dynamic-function-table:f29647f2898eea354712eef0c1641dede0dfe02104134933e7d2d684d57591a5"
+    "windows-control-flow-guard:62fa60db6e1f5fa194362e7364286e35b4586e0b7432892588197fe76f63db4c"
+    "linux-mprotect:8a5cea5eb745c5272c8204a92610fc3702eb137fd75e708287a59224da626a24"
+    "linux-memfd-create:926a3a2f67e2de64bc3559c5c5448a0c21a8f01debcbd89d808a81d0ebf22896"
+    "linux-seccomp:1693fb82f6cf66c08a44eeeb87944eeb9a8794219ca9591f29362ec59174e6de"
+    "copy-and-patch:019459feb894390013f5dbc15bd086e468103ad5a9badc15053076fb7a62fdd4"
+    "druid-baseline-meta-compilation:c7088cd329182be0fdb3eb0327f45effd2cee5688349934af59655ffc621477d"
   )
 
   if ! jq -e '
@@ -708,14 +723,16 @@ validate_source_locks() {
     return
   fi
 
-  local source_id observed
-  for source_id in "${!expected_sha[@]}"; do
+  local entry source_id expected observed
+  for entry in "${expected_sha_entries[@]}"; do
+    source_id="${entry%%:*}"
+    expected="${entry#*:}"
     observed="$(
       jq -r --arg source_id "$source_id" '
         .source_locks[] | select(.id == $source_id) | .sha256
       ' <<<"$manifest_text"
     )"
-    if [[ "$observed" != "${expected_sha[$source_id]}" ]]; then
+    if [[ "$observed" != "$expected" ]]; then
       add_error "NCC-SOURCE-LOCK-DRIFT" \
         "source lock ${source_id} does not match the reviewed 2026-07-24 digest"
     fi

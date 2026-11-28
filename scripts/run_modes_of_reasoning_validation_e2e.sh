@@ -36,13 +36,23 @@ PASS_COUNT=0
 FAIL_COUNT=0
 
 # Epic tracking
-declare -A EPIC_TESTS
-EPIC_TESTS["crypto"]=0
-EPIC_TESTS["capabilities"]=0
-EPIC_TESTS["float"]=0
-EPIC_TESTS["memory"]=0
-EPIC_TESTS["deontic"]=0
-EPIC_TESTS["regression"]=0
+EPIC_TESTS_crypto=0
+EPIC_TESTS_capabilities=0
+EPIC_TESTS_float=0
+EPIC_TESTS_memory=0
+EPIC_TESTS_deontic=0
+EPIC_TESTS_regression=0
+
+inc_epic_test() {
+    case "$1" in
+        crypto) EPIC_TESTS_crypto=$((EPIC_TESTS_crypto + 1)) ;;
+        capabilities) EPIC_TESTS_capabilities=$((EPIC_TESTS_capabilities + 1)) ;;
+        float) EPIC_TESTS_float=$((EPIC_TESTS_float + 1)) ;;
+        memory) EPIC_TESTS_memory=$((EPIC_TESTS_memory + 1)) ;;
+        deontic) EPIC_TESTS_deontic=$((EPIC_TESTS_deontic + 1)) ;;
+        regression) EPIC_TESTS_regression=$((EPIC_TESTS_regression + 1)) ;;
+    esac
+}
 
 log_event() {
     local test_id="$1"
@@ -65,7 +75,7 @@ EOF
     # Update epic test counts
     for epic in crypto capabilities float memory deontic regression; do
         if echo "$epics_exercised" | grep -q "$epic"; then
-            EPIC_TESTS["$epic"]=$((EPIC_TESTS["$epic"] + 1))
+            inc_epic_test "$epic"
         fi
     done
 }
@@ -231,12 +241,12 @@ cat > "$VALIDATION_REPORT" << EOF
   "failed": $FAIL_COUNT,
   "pass_rate": "$(echo "scale=1; $PASS_COUNT * 100 / $TEST_COUNT" | bc -l)%",
   "epic_coverage": {
-    "crypto": ${EPIC_TESTS["crypto"]},
-    "capabilities": ${EPIC_TESTS["capabilities"]},
-    "float": ${EPIC_TESTS["float"]},
-    "memory": ${EPIC_TESTS["memory"]},
-    "deontic": ${EPIC_TESTS["deontic"]},
-    "regression": ${EPIC_TESTS["regression"]}
+    "crypto": ${EPIC_TESTS_crypto},
+    "capabilities": ${EPIC_TESTS_capabilities},
+    "float": ${EPIC_TESTS_float},
+    "memory": ${EPIC_TESTS_memory},
+    "deontic": ${EPIC_TESTS_deontic},
+    "regression": ${EPIC_TESTS_regression}
   },
   "cross_epic_tests": {
     "crypto_capabilities": 2,
@@ -332,7 +342,7 @@ EOF
 echo ""
 echo "Completed: $(date -Iseconds)" | tee -a "$COMMANDS_LOG"
 echo "Results: $PASS_COUNT/$TEST_COUNT passed" | tee -a "$COMMANDS_LOG"
-echo "Epic coverage: crypto=${EPIC_TESTS["crypto"]}, capabilities=${EPIC_TESTS["capabilities"]}, float=${EPIC_TESTS["float"]}, memory=${EPIC_TESTS["memory"]}, deontic=${EPIC_TESTS["deontic"]}" | tee -a "$COMMANDS_LOG"
+echo "Epic coverage: crypto=${EPIC_TESTS_crypto}, capabilities=${EPIC_TESTS_capabilities}, float=${EPIC_TESTS_float}, memory=${EPIC_TESTS_memory}, deontic=${EPIC_TESTS_deontic}" | tee -a "$COMMANDS_LOG"
 echo "Artifacts: $OUT_DIR" | tee -a "$COMMANDS_LOG"
 
 if [ $FAIL_COUNT -eq 0 ]; then

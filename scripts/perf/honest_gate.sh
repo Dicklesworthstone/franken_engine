@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
 
 # PERF-ARTIFACT-1.2 (bd-o4cbn.12.2): honest-gate walker.
@@ -603,12 +603,48 @@ PYAUTO
 # ---------------------------------------------------------------------------
 # Pass 2 (bash): for NEEDS_INPUT questions, read answers file or prompt.
 # ---------------------------------------------------------------------------
-declare -A ANS
-declare -A SRC
+ANS_KEYS=()
+ANS_VALS=()
+SRC_VALS=()
+
+set_ans_src() {
+    local key="$1" ans_val="$2" src_val="$3" idx
+    for idx in "${!ANS_KEYS[@]}"; do
+        if [[ "${ANS_KEYS[$idx]}" == "$key" ]]; then
+            ANS_VALS[idx]="$ans_val"
+            SRC_VALS[idx]="$src_val"
+            return
+        fi
+    done
+    ANS_KEYS+=("$key")
+    ANS_VALS+=("$ans_val")
+    SRC_VALS+=("$src_val")
+}
+
+get_ans() {
+    local key="$1" idx
+    for idx in "${!ANS_KEYS[@]}"; do
+        if [[ "${ANS_KEYS[$idx]}" == "$key" ]]; then
+            printf '%s' "${ANS_VALS[$idx]}"
+            return
+        fi
+    done
+}
+
+get_src() {
+    local key="$1" idx
+    for idx in "${!ANS_KEYS[@]}"; do
+        if [[ "${ANS_KEYS[$idx]}" == "$key" ]]; then
+            printf '%s' "${SRC_VALS[$idx]}"
+            return
+        fi
+    done
+}
+
 while IFS=$'\t' read -r qid ans src; do
     [[ -z "$qid" ]] && continue
     if [[ "$ans" != "NEEDS_INPUT" ]]; then
-        ANS[$qid]="$ans"; SRC[$qid]="auto:$src"
+        set_ans_src "$qid" "$ans" "auto:$src"
     fi
 done < "$AUTO_TSV"
 
@@ -616,8 +652,8 @@ prompt_for() {
     local qid="$1" text="$2" a=""
     if [[ -n "$ANS_FILE" ]]; then
         a=$(awk -v k="$qid" 'index($0,k"=")==1{print substr($0,length(k)+2);exit}' "$ANS_FILE")
-        if [[ -n "$a" ]]; then ANS[$qid]="$a"; SRC[$qid]="answers-file"; return; fi
-        ANS[$qid]="unknown"; SRC[$qid]="non-interactive:no-answer"; return
+        if [[ -n "$a" ]]; then set_ans_src "$qid" "$a" "answers-file"; return; fi
+        set_ans_src "$qid" "unknown" "non-interactive:no-answer"; return
     fi
     if [[ -t 0 ]]; then
         while true; do
@@ -626,15 +662,15 @@ prompt_for() {
             [[ "$a" =~ ^(pass|fail|waive:.+)$ ]] && break
             echo "  invalid; expected pass / fail / waive:<reason>"
         done
-        ANS[$qid]="$a"; SRC[$qid]="interactive"
+        set_ans_src "$qid" "$a" "interactive"
     else
-        ANS[$qid]="unknown"; SRC[$qid]="no-tty:no-answer"
+        set_ans_src "$qid" "unknown" "no-tty:no-answer"
     fi
 }
 
 for q in "${QUESTIONS[@]}"; do
     qid="${q%%:*}"; text="${q#*:}"
-    if [[ -z "${ANS[$qid]:-}" ]]; then
+    if [[ -z "$(get_ans "$qid")" ]]; then
         prompt_for "$qid" "$text"
     fi
 done
@@ -644,7 +680,7 @@ MERGED_TSV="$OUT/.merged_answers.tsv"
 : > "$MERGED_TSV"
 for q in "${QUESTIONS[@]}"; do
     qid="${q%%:*}"; text="${q#*:}"
-    printf '%s\t%s\t%s\t%s\n' "$qid" "$text" "${ANS[$qid]}" "${SRC[$qid]}" >> "$MERGED_TSV"
+    printf '%s\t%s\t%s\t%s\n' "$qid" "$text" "$(get_ans "$qid")" "$(get_src "$qid")" >> "$MERGED_TSV"
 done
 
 # ---------------------------------------------------------------------------

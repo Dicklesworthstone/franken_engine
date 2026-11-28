@@ -49,10 +49,60 @@ TOTAL_TESTS=0
 PASSED_TESTS=0
 FAILED_TESTS=0
 
-# Evidence tracking arrays
-declare -A VISION_GOALS
-declare -A EVIDENCE_PATHS
-declare -A TEST_RESULTS
+# Evidence tracking (Bash 3.2-safe indexed parallel arrays)
+GOAL_KEYS=()
+GOAL_STATUSES=()
+GOAL_EVIDENCE=()
+GOAL_RESULTS=()
+
+set_goal_record() {
+    local goal="$1" status="$2" evidence="$3" desc="$4" idx
+    for idx in "${!GOAL_KEYS[@]}"; do
+        if [[ "${GOAL_KEYS[$idx]}" == "$goal" ]]; then
+            GOAL_STATUSES[idx]="$status"
+            GOAL_EVIDENCE[idx]="$evidence"
+            GOAL_RESULTS[idx]="$desc"
+            return
+        fi
+    done
+    GOAL_KEYS+=("$goal")
+    GOAL_STATUSES+=("$status")
+    GOAL_EVIDENCE+=("$evidence")
+    GOAL_RESULTS+=("$desc")
+}
+
+get_goal_status() {
+    local goal="$1" default="${2:-}" idx
+    for idx in "${!GOAL_KEYS[@]}"; do
+        if [[ "${GOAL_KEYS[$idx]}" == "$goal" ]]; then
+            printf '%s' "${GOAL_STATUSES[$idx]}"
+            return
+        fi
+    done
+    printf '%s' "$default"
+}
+
+get_goal_evidence() {
+    local goal="$1" default="${2:-}" idx
+    for idx in "${!GOAL_KEYS[@]}"; do
+        if [[ "${GOAL_KEYS[$idx]}" == "$goal" ]]; then
+            printf '%s' "${GOAL_EVIDENCE[$idx]}"
+            return
+        fi
+    done
+    printf '%s' "$default"
+}
+
+get_goal_result() {
+    local goal="$1" default="${2:-}" idx
+    for idx in "${!GOAL_KEYS[@]}"; do
+        if [[ "${GOAL_KEYS[$idx]}" == "$goal" ]]; then
+            printf '%s' "${GOAL_RESULTS[$idx]}"
+            return
+        fi
+    done
+    printf '%s' "$default"
+}
 
 log_test_result() {
     local goal="$1"
@@ -70,9 +120,7 @@ log_test_result() {
         echo "✗ $goal: FAIL - $description" | tee -a "$COMMANDS_LOG"
     fi
 
-    VISION_GOALS["$goal"]="$status"
-    EVIDENCE_PATHS["$goal"]="$evidence_path"
-    TEST_RESULTS["$goal"]="$description"
+    set_goal_record "$goal" "$status" "$evidence_path" "$description"
 }
 
 log_fail_closed_artifact() {
@@ -737,9 +785,9 @@ for goal in non_trivial_js async_execution guardplane_integration fleet_quaranti
         echo "," >> "$ACCEPTANCE_REPORT"
     fi
 
-    status="${VISION_GOALS[$goal]:-UNTESTED}"
-    evidence="${EVIDENCE_PATHS[$goal]:-none}"
-    description="${TEST_RESULTS[$goal]:-No result}"
+    status="$(get_goal_status "$goal" "UNTESTED")"
+    evidence="$(get_goal_evidence "$goal" "none")"
+    description="$(get_goal_result "$goal" "No result")"
 
     cat >> "$ACCEPTANCE_REPORT" << EOF
     "$goal": {
@@ -753,13 +801,13 @@ done
 cat >> "$ACCEPTANCE_REPORT" << EOF
   },
   "readiness_assessment": {
-    "core_execution": "$( [ "${VISION_GOALS[non_trivial_js]}" = "PASS" ] && echo "READY" || echo "BLOCKED" )",
-    "async_capability": "$( [ "${VISION_GOALS[async_execution]}" = "PASS" ] && echo "READY" || echo "BLOCKED" )",
-    "security_integration": "$( [ "${VISION_GOALS[guardplane_integration]}" = "PASS" ] && echo "VERIFIED" || echo "BLOCKED" )",
-    "fleet_readiness": "$( [ "${VISION_GOALS[fleet_quarantine]}" = "PASS" ] && echo "VERIFIED" || echo "BLOCKED" )",
-    "performance_validation": "$( [ "${VISION_GOALS[performance_benchmark]}" = "PASS" ] && echo "VERIFIED" || echo "BLOCKED" )",
-    "build_independence": "$( [ "${VISION_GOALS[standalone_build]}" = "PASS" ] && echo "VERIFIED" || echo "FAILED" )",
-    "standards_compliance": "$( [ "${VISION_GOALS[test262_conformance]}" = "PASS" ] && echo "VERIFIED" || echo "BLOCKED" )"
+    "core_execution": "$( [ "$(get_goal_status non_trivial_js)" = "PASS" ] && echo "READY" || echo "BLOCKED" )",
+    "async_capability": "$( [ "$(get_goal_status async_execution)" = "PASS" ] && echo "READY" || echo "BLOCKED" )",
+    "security_integration": "$( [ "$(get_goal_status guardplane_integration)" = "PASS" ] && echo "VERIFIED" || echo "BLOCKED" )",
+    "fleet_readiness": "$( [ "$(get_goal_status fleet_quarantine)" = "PASS" ] && echo "VERIFIED" || echo "BLOCKED" )",
+    "performance_validation": "$( [ "$(get_goal_status performance_benchmark)" = "PASS" ] && echo "VERIFIED" || echo "BLOCKED" )",
+    "build_independence": "$( [ "$(get_goal_status standalone_build)" = "PASS" ] && echo "VERIFIED" || echo "FAILED" )",
+    "standards_compliance": "$( [ "$(get_goal_status test262_conformance)" = "PASS" ] && echo "VERIFIED" || echo "BLOCKED" )"
   },
   "blockers": [
 EOF
@@ -767,14 +815,14 @@ EOF
 # Add blockers for failed tests
 first=true
 for goal in non_trivial_js async_execution guardplane_integration fleet_quarantine performance_benchmark standalone_build test262_conformance; do
-    if [ "${VISION_GOALS[$goal]:-UNTESTED}" = "FAIL" ]; then
+    if [ "$(get_goal_status "$goal" "UNTESTED")" = "FAIL" ]; then
         if [ "$first" = "true" ]; then
             first=false
         else
             echo "," >> "$ACCEPTANCE_REPORT"
         fi
 
-        description="${TEST_RESULTS[$goal]:-Unknown failure}"
+        description="$(get_goal_result "$goal" "Unknown failure")"
         echo "    { \"goal\": \"$goal\", \"description\": \"$description\" }" >> "$ACCEPTANCE_REPORT"
     fi
 done
@@ -796,10 +844,10 @@ cat >> "$ACCEPTANCE_REPORT" << EOF
   ],
   "artifact_completeness": {
     "execution_evidence": "$([ -d "$OUT_DIR/execution_evidence" ] && echo "COMPLETE" || echo "MISSING")",
-    "benchmark_evidence": "$([ "${VISION_GOALS[performance_benchmark]}" = "PASS" ] && echo "COMPLETE" || echo "FAIL_CLOSED")",
-    "guardplane_evidence": "$([ "${VISION_GOALS[guardplane_integration]}" = "PASS" ] && echo "COMPLETE" || echo "FAIL_CLOSED")",
-    "fleet_evidence": "$([ "${VISION_GOALS[fleet_quarantine]}" = "PASS" ] && echo "COMPLETE" || echo "FAIL_CLOSED")",
-    "test262_evidence": "$([ "${VISION_GOALS[test262_conformance]}" = "PASS" ] && echo "COMPLETE" || echo "FAIL_CLOSED")",
+    "benchmark_evidence": "$([ "$(get_goal_status performance_benchmark)" = "PASS" ] && echo "COMPLETE" || echo "FAIL_CLOSED")",
+    "guardplane_evidence": "$([ "$(get_goal_status guardplane_integration)" = "PASS" ] && echo "COMPLETE" || echo "FAIL_CLOSED")",
+    "fleet_evidence": "$([ "$(get_goal_status fleet_quarantine)" = "PASS" ] && echo "COMPLETE" || echo "FAIL_CLOSED")",
+    "test262_evidence": "$([ "$(get_goal_status test262_conformance)" = "PASS" ] && echo "COMPLETE" || echo "FAIL_CLOSED")",
     "build_evidence": "$([ -d "$OUT_DIR/build_evidence" ] && echo "COMPLETE" || echo "MISSING")"
   }
 }

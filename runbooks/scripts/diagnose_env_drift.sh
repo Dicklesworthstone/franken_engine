@@ -101,7 +101,17 @@ die() {
 iso_now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
 sha256_of() {
-  if [[ -f "$1" ]]; then sha256sum "$1" | awk '{print $1}'; else printf ''; fi
+  if [[ -f "$1" ]]; then
+    if command -v sha256sum >/dev/null 2>&1; then
+      sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+      shasum -a 256 "$1" | awk '{print $1}'
+    else
+      python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+    fi
+  else
+    printf ''
+  fi
 }
 
 # --- run-bundle plumbing (bd-cixqu.45) --------------------------------------

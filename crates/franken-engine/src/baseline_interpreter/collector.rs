@@ -1271,12 +1271,24 @@ impl InterpreterCore {
         Some(previous)
     }
 
+    /// Adaptive GC nursery floor for large configured budgets: triggers early
+    /// reclamation of short-lived object churn (32k objects) so empty heap
+    /// chunks return to the allocator for cache-warm page reuse instead of
+    /// faulting hundreds of megabytes before the first collection, while
+    /// keeping the byte floor at 64 MiB so large single-array workloads do not
+    /// trigger spurious full-heap traces and preserving the exact budget-derived
+    /// ceiling for smaller test/sandbox budgets.
+    const ADAPTIVE_GC_FLOOR_OBJECTS: usize = 32_768;
+    const ADAPTIVE_GC_FLOOR_BYTES: u64 = 64 * 1024 * 1024;
+
     fn gc_reset_triggers(&mut self) {
         let max_objects = self.config.max_heap_objects as usize;
-        self.gc.trigger_objects = (max_objects / 4).saturating_mul(3).max(1);
-        self.gc.trigger_bytes = (self.config.max_total_memory_bytes / 4)
+        let budget_objects = (max_objects / 4).saturating_mul(3).max(1);
+        self.gc.trigger_objects = budget_objects.min(Self::ADAPTIVE_GC_FLOOR_OBJECTS);
+        let budget_bytes = (self.config.max_total_memory_bytes / 4)
             .saturating_mul(3)
             .max(1);
+        self.gc.trigger_bytes = budget_bytes.min(Self::ADAPTIVE_GC_FLOOR_BYTES);
     }
 
     /// Checked at the top of every dispatch-loop iteration.
@@ -1334,6 +1346,8 @@ impl InterpreterCore {
             .estimated_memory_bytes
             .wrapping_sub(self.recompute_base_estimated_memory_bytes());
 
+        let live_before = self.heap.live_len();
+        let bytes_before = self.estimated_memory_bytes;
         let mut reclaimed_objects = 0u64;
         let mut reclaimed_bytes = 0u64;
         // Parameter maps are strong only from their arguments object. A
@@ -1654,15 +1668,37 @@ impl InterpreterCore {
             .reclaimed_async_generators
             .saturating_add(reclaimed_async_generators);
 
-        // Next trigger: halfway between the surviving live set and the
-        // budget, so collection cost stays proportional to allocation.
+        // Survival-rate-adaptive next trigger:
+        // - When a collection reclaims at least half of the heap (short-lived
+        //   nursery churn), keep the next trigger at `2x live` floored at the
+        //   cache-warm adaptive threshold so empty chunks recycle cleanly.
+        // - When more than half of the heap survives (growing retained graph),
+        //   back off immediately to halfway to the hard budget so non-generational
+        //   stop-the-world traces do not repeatedly scan a large live set.
+        //   If the workload later enters a high-churn phase, the next collection
+        //   will reclaim >= 50% and automatically return to nursery cadence.
         let max_objects = self.config.max_heap_objects as usize;
         let live = self.heap.live_len();
-        self.gc.trigger_objects =
+        let budget_next_objects =
             live.saturating_add((max_objects.saturating_sub(live) / 2).max(1));
+        self.gc.trigger_objects = if live.saturating_mul(2) <= live_before {
+            live.saturating_mul(2)
+                .max(Self::ADAPTIVE_GC_FLOOR_OBJECTS)
+                .min(budget_next_objects)
+        } else {
+            budget_next_objects
+        };
         let max_bytes = self.config.max_total_memory_bytes;
         let bytes = self.estimated_memory_bytes;
-        self.gc.trigger_bytes = bytes.saturating_add((max_bytes.saturating_sub(bytes) / 2).max(1));
+        let budget_next_bytes = bytes.saturating_add((max_bytes.saturating_sub(bytes) / 2).max(1));
+        self.gc.trigger_bytes = if bytes.saturating_mul(2) <= bytes_before {
+            bytes
+                .saturating_mul(2)
+                .max(Self::ADAPTIVE_GC_FLOOR_BYTES)
+                .min(budget_next_bytes)
+        } else {
+            budget_next_bytes
+        };
     }
 
     fn gc_drain(&self, marker: &mut GcMarker) {
@@ -4334,5 +4370,99 @@ mod tests {
         core.microtask_enqueue_witness = Some((7, expected_hash));
         core.collect_garbage();
         assert_eq!(core.microtask_enqueue_witness, Some((7, expected_hash)));
+    }
+
+    #[test]
+    fn adaptive_gc_triggers_reclaim_short_lived_churn_and_scale_with_live_set() {
+        // Small budgets retain the exact 3/4 hard-budget trigger ceiling.
+        let mut small_cfg = InterpreterConfig::quickjs_defaults();
+        small_cfg.max_heap_objects = 2_000;
+        small_cfg.max_total_memory_bytes = 256 * 1024;
+        let small_core = InterpreterCore::new(small_cfg, "gc-adaptive-small");
+        assert_eq!(small_core.gc.trigger_objects, 1_500);
+        assert_eq!(small_core.gc.trigger_bytes, 192 * 1024);
+
+        // Large budgets start at the cache-warm adaptive nursery floor and
+        // actively reclaim short-lived object churn before approaching OOM.
+        let mut large_cfg = InterpreterConfig::quickjs_defaults();
+        large_cfg.instruction_budget = 1_000_000_000;
+        large_cfg.max_heap_objects = 2_000_000;
+        large_cfg.max_total_memory_bytes = 512 * 1024 * 1024;
+        large_cfg.granted_capabilities = [
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+            RuntimeCapability::Builtin,
+        ]
+        .into_iter()
+        .collect();
+        let mut core = InterpreterCore::new(large_cfg, "gc-adaptive-churn");
+        assert_eq!(
+            core.gc.trigger_objects,
+            InterpreterCore::ADAPTIVE_GC_FLOOR_OBJECTS
+        );
+        assert_eq!(
+            core.gc.trigger_bytes,
+            InterpreterCore::ADAPTIVE_GC_FLOOR_BYTES
+        );
+        let module = carrier_module(
+            "let sum = 0; \
+             for (let i = 0; i < 45000; i++) { \
+               const tmp = { a: i, b: i + 1 }; \
+               sum += tmp.a & 3; \
+             } \
+             sum",
+        );
+        let result = core.execute(&module).expect("short-lived churn succeeds");
+        assert_eq!(result.value, Value::Int(67_500));
+        let stats = core.gc_stats();
+        assert!(
+            stats.collections >= 1 && stats.reclaimed_objects >= 30_000,
+            "expected adaptive GC to reclaim short-lived churn under 512 MiB budget: {stats:?}"
+        );
+        assert!(
+            core.heap.live_len() < InterpreterCore::ADAPTIVE_GC_FLOOR_OBJECTS,
+            "live set should remain bounded after reclamation, got {}",
+            core.heap.live_len()
+        );
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+
+        // Growing live sets (>50% survival) back off immediately to the
+        // hard-budget midpoint after a single probe collection so full
+        // stop-the-world traces do not repeatedly rescan a retained graph.
+        let retained_mod = carrier_module(
+            "const keep = []; \
+             for (let i = 0; i < 40000; i++) { keep[i] = { v: i }; } \
+             keep.length",
+        );
+        let mut grow_cfg = InterpreterConfig::quickjs_defaults();
+        grow_cfg.instruction_budget = 1_000_000_000;
+        grow_cfg.max_heap_objects = 2_000_000;
+        grow_cfg.max_total_memory_bytes = 512 * 1024 * 1024;
+        grow_cfg.granted_capabilities = [
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+            RuntimeCapability::Builtin,
+        ]
+        .into_iter()
+        .collect();
+        let mut grow_core = InterpreterCore::new(grow_cfg, "gc-adaptive-grow");
+        let grow_res = grow_core
+            .execute(&retained_mod)
+            .expect("live growth succeeds");
+        assert_eq!(grow_res.value, Value::Int(40_000));
+        assert!(
+            grow_core.gc.trigger_objects >= 500_000,
+            "high-survival live heap should back off to budget midpoint, got trigger_objects={}",
+            grow_core.gc.trigger_objects,
+        );
+        assert_eq!(
+            grow_core.gc_stats().collections,
+            1,
+            "high-survival live heap must perform only one probe collection: {:?}",
+            grow_core.gc_stats()
+        );
     }
 }

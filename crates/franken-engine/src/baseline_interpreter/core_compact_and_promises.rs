@@ -4566,7 +4566,15 @@ impl InterpreterCore {
                 .size_limit(REGEXP_CACHE_MAX_PROGRAM_BYTES)
                 .dfa_size_limit(REGEXP_CACHE_MAX_DFA_BYTES)
                 .build()
-                .map(|regex| CompiledRegExp::automaton(regex, pattern, flags)),
+                .map(|regex| {
+                    CompiledRegExp::automaton_with_cache_limits(
+                        regex,
+                        pattern,
+                        flags,
+                        REGEXP_CACHE_MAX_PROGRAM_BYTES,
+                        REGEXP_CACHE_MAX_DFA_BYTES,
+                    )
+                }),
         };
         let regex = match built {
             Ok(CompiledRegExp::Backtracking(regexp))
@@ -5238,7 +5246,8 @@ impl InterpreterCore {
             .is_some_and(|(_, flags)| flags.contains('u') || flags.contains('v'));
         let prepared = self.prepare_regexp_input(subject, full_unicode)?;
         let input = prepared.as_bytes();
-        let mut matches: Vec<(usize, usize, Vec<Option<Vec<u8>>>)> = Vec::new();
+        type RegExpReplaceMatch = (usize, usize, Vec<Option<Vec<u8>>>);
+        let mut matches: Vec<RegExpReplaceMatch> = Vec::new();
         let mut group_names: Vec<Option<String>> = Vec::new();
         // Every match is held natively until the output is built, so the
         // match list is charged to the guest's memory headroom
@@ -5261,7 +5270,7 @@ impl InterpreterCore {
         };
         let template = self.prepare_regexp_input(&template_value, full_unicode)?;
         let mut budget = self.regexp_retention_budget();
-        let match_entry_bytes = std::mem::size_of::<(usize, usize, Vec<Option<Vec<u8>>>)>();
+        let match_entry_bytes = std::mem::size_of::<RegExpReplaceMatch>();
         if let Some((source, flags)) = regexp {
             let regex = self.compile_regexp_pattern(&source, &flags)?;
             group_names = regex.group_names().into_iter().skip(1).collect();

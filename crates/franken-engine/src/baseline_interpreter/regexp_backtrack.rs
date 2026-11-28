@@ -1896,6 +1896,24 @@ impl Compiler {
 // ---------------------------------------------------------------------------
 // Engine selection
 
+/// Borrowed cached WTF-8 byte regex or one-shot uncached fallback when a
+/// cached pattern's WTF-8 expansion exceeds the RegExp cache caps (bd-ufeaw).
+enum Wtf8RegexRef<'a> {
+    Borrowed(&'a regex::bytes::Regex),
+    Owned(regex::bytes::Regex),
+}
+
+impl std::ops::Deref for Wtf8RegexRef<'_> {
+    type Target = regex::bytes::Regex;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(regex) => regex,
+            Self::Owned(regex) => regex,
+        }
+    }
+}
+
 /// A compiled RegExp: the `regex` crate's automaton for patterns it can
 /// express (rewritten by `regexp_syntax`), this module's matcher otherwise.
 /// Compiled `regex` automaton with an on-demand WTF-8 byte matcher for
@@ -1906,33 +1924,56 @@ pub(super) struct AutomatonRegExp {
     utf8: Regex,
     pattern: String,
     flags: String,
+    /// `(program_bytes, dfa_bytes)` enforced on the cached WTF-8 automaton so
+    /// a cached entry cannot lazily retain a larger DFA than the RegExp cache
+    /// budget allows.
+    cache_limits: Option<(usize, usize)>,
     wtf8: Rc<std::cell::OnceCell<Option<regex::bytes::Regex>>>,
 }
 
 impl AutomatonRegExp {
-    pub(super) fn new(utf8: Regex, pattern: String, flags: String) -> Self {
+    pub(super) fn new(
+        utf8: Regex,
+        pattern: String,
+        flags: String,
+        cache_limits: Option<(usize, usize)>,
+    ) -> Self {
         Self {
             utf8,
             pattern,
             flags,
+            cache_limits,
             wtf8: Rc::new(std::cell::OnceCell::new()),
         }
     }
 
-    fn wtf8_regex(&self) -> Option<&regex::bytes::Regex> {
-        self.wtf8
-            .get_or_init(|| {
-                let translated =
-                    super::regexp_syntax::js_pattern_to_rust_wtf8(&self.pattern, &self.flags);
-                let mut builder = regex::bytes::RegexBuilder::new(&translated);
-                builder
-                    .case_insensitive(self.flags.contains('i'))
-                    .multi_line(self.flags.contains('m'))
-                    .dot_matches_new_line(self.flags.contains('s'))
-                    .unicode(true);
-                builder.build().ok()
-            })
+    fn build_wtf8_regex(&self, limits: Option<(usize, usize)>) -> Option<regex::bytes::Regex> {
+        let translated = super::regexp_syntax::js_pattern_to_rust_wtf8(&self.pattern, &self.flags);
+        let mut builder = regex::bytes::RegexBuilder::new(&translated);
+        builder
+            .case_insensitive(self.flags.contains('i'))
+            .multi_line(self.flags.contains('m'))
+            .dot_matches_new_line(self.flags.contains('s'))
+            .unicode(true);
+        if let Some((program_bytes, dfa_bytes)) = limits {
+            builder.size_limit(program_bytes).dfa_size_limit(dfa_bytes);
+        }
+        builder.build().ok()
+    }
+
+    fn wtf8_regex(&self) -> Option<Wtf8RegexRef<'_>> {
+        if let Some(cached) = self
+            .wtf8
+            .get_or_init(|| self.build_wtf8_regex(self.cache_limits))
             .as_ref()
+        {
+            return Some(Wtf8RegexRef::Borrowed(cached));
+        }
+        // Cached pattern fit the UTF-8 cache caps, but its WTF-8 expansion
+        // exceeded them: compile one-shot under default limits without caching
+        // rather than degrading to lossy U+FFFD projection.
+        self.cache_limits?;
+        self.build_wtf8_regex(None).map(Wtf8RegexRef::Owned)
     }
 }
 
@@ -1948,6 +1989,22 @@ impl CompiledRegExp {
             utf8,
             pattern.to_string(),
             flags.to_string(),
+            None,
+        ))
+    }
+
+    pub(super) fn automaton_with_cache_limits(
+        utf8: Regex,
+        pattern: &str,
+        flags: &str,
+        max_program_bytes: usize,
+        max_dfa_bytes: usize,
+    ) -> Self {
+        Self::Automaton(AutomatonRegExp::new(
+            utf8,
+            pattern.to_string(),
+            flags.to_string(),
+            Some((max_program_bytes, max_dfa_bytes)),
         ))
     }
 
@@ -2917,6 +2974,57 @@ mod tests {
             exec(r"(?<=a)\p{Lu}\p{Lu}\P{Lu}", "u", "aBCd"),
             Some((1, groups(&[Some("BCd")])))
         );
+    }
+
+    /// Cached WTF-8 automatons enforce the same program/DFA byte caps as the
+    /// UTF-8 automaton, falling back to an uncached one-shot compile if the
+    /// WTF-8 expansion exceeds the cache limit rather than retaining an
+    /// oversized DFA or degrading to U+FFFD projection (bd-ufeaw).
+    #[test]
+    fn cached_wtf8_automaton_respects_cache_limits_and_preserves_matching() {
+        let pattern = r"\p{C}";
+        let flags = "u";
+        let utf8 = regex::Regex::new(r"\p{C}").expect("valid utf8 regex");
+        // Tiny cap (1 byte) forces the cached WTF-8 build to refuse retention,
+        // while the one-shot fallback must still match a lone surrogate.
+        let capped =
+            CompiledRegExp::automaton_with_cache_limits(utf8.clone(), pattern, flags, 1, 1);
+        let subject = JsString::from_code_units(&[b'a' as u16, 0xD800, b'b' as u16]);
+        let input = RegExpInput::new(&subject, true);
+        let found = capped
+            .captures_at_input(&subject, &input, 0, false)
+            .expect("matching succeeds");
+        // Byte 0 is 'a' (1 byte), bytes 1..4 are the 3-byte WTF-8 surrogate.
+        assert_eq!(found, Some(vec![Some((1, 4))]));
+        if let CompiledRegExp::Automaton(automaton) = &capped {
+            assert!(
+                automaton.wtf8.get().is_some_and(Option::is_none),
+                "oversized WTF-8 regex must not be retained in the cached OnceCell"
+            );
+        } else {
+            panic!("expected Automaton variant");
+        }
+
+        // With generous cache limits, the WTF-8 automaton IS cached in OnceCell.
+        let cached = CompiledRegExp::automaton_with_cache_limits(
+            utf8,
+            pattern,
+            flags,
+            1024 * 1024,
+            512 * 1024,
+        );
+        let found_cached = cached
+            .captures_at_input(&subject, &input, 0, false)
+            .expect("matching succeeds");
+        assert_eq!(found_cached, Some(vec![Some((1, 4))]));
+        if let CompiledRegExp::Automaton(automaton) = &cached {
+            assert!(
+                automaton.wtf8.get().is_some_and(Option::is_some),
+                "within-limit WTF-8 regex should be cached in OnceCell"
+            );
+        } else {
+            panic!("expected Automaton variant");
+        }
     }
 }
 

@@ -861,7 +861,6 @@ fn test_golden_manifest_full_serde_roundtrip() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "pre-existing: canonical ecosystem patterns score below DEFAULT_COMPATIBILITY_THRESHOLD (950_000 millionths), so gate_passed=false in the bundled compat report. Unblocking requires fixing canonical react_ecosystem_compatibility patterns, tracked separately from bd-2j7uk."]
 fn write_bundle_creates_expected_files_and_manifest() {
     let out_dir = unique_temp_dir("bundle-files");
     let commands = vec![

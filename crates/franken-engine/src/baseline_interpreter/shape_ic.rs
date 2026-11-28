@@ -447,6 +447,31 @@ pub(super) enum IpIcSlot {
         value: Value,
         witness: Option<PropertyWitnessWords>,
     },
+    /// Monomorphic new own-property addition (`SetProperty`/`SetPropertySloppy`)
+    /// on a plain extensible object (e.g. `this.x = v` in constructors).
+    PropAdd {
+        from_shape_id: u32,
+        receiver_proto: Option<ObjectId>,
+        proto_shape_id: u32,
+        object_proto_id: Option<ObjectId>,
+        object_proto_shape_id: u32,
+        key: JsString,
+        steps: u32,
+        to_shape_id: u32,
+        to_slot: usize,
+    },
+    /// Monomorphic plain base constructor (`Construct`) cache.
+    ConstructSite {
+        closure_id: Option<u32>,
+        func_idx: u32,
+        prototype: ObjectId,
+        proto_shape_id: u32,
+        instance_shape_id: u32,
+        own_prop_key: (crate::hash_tiers::ContentHash, u32),
+        backing_id: Option<ObjectId>,
+        backing_shape_id: u32,
+        backing_proto_slot: Option<usize>,
+    },
 }
 
 /// Per-module table of per-IP inline cache slots and loop-header bail cooldowns.

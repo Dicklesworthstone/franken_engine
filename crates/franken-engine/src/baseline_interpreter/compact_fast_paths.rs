@@ -71,6 +71,9 @@ pub(super) enum FastOpcode {
     CreateDataProperty,
     Call,
     CallMethod,
+    Construct,
+    LoadThis,
+    LoadNewTarget,
     Return,
     BeginTry,
     EndTry,
@@ -280,6 +283,16 @@ fn compile_fast_instruction(instruction: &Ir3Instruction) -> Option<FastOp> {
             u16::try_from(*callee).ok()?,
             u64::from(args.start) | (u64::from(args.count) << 32),
         )),
+        Ir3Instruction::Construct { callee, args, dst } => Some(FastOp::new(
+            Op::Construct,
+            0,
+            u16::try_from(*dst).ok()?,
+            u16::try_from(*callee).ok()?,
+            u16::try_from(args.start).ok()?,
+            u64::from(args.count),
+        )),
+        Ir3Instruction::LoadThis { dst } => FastOp::with_dst(Op::LoadThis, *dst, 0),
+        Ir3Instruction::LoadNewTarget { dst } => FastOp::with_dst(Op::LoadNewTarget, *dst, 0),
         Ir3Instruction::Return { value } => Some(FastOp::new(
             Op::Return,
             0,
@@ -425,13 +438,45 @@ fn compute_fast_call_fn_meta(
             let Some(window) = ops.get(start..end) else {
                 return FastCallFnMeta::default();
             };
+            let Some(raw_window) = module.instructions.get(start..end) else {
+                return FastCallFnMeta::default();
+            };
             if window.is_empty() {
                 return FastCallFnMeta::default();
             }
+            // Functions whose entry instruction is a `HostCall` or `Throw`
+            // (e.g. sloppy-mode `builtin:SloppyThis`, lazy `arguments` staging,
+            // or generator prologues) would bail immediately on every call;
+            // keep them on Tier-R to avoid `FastFrame` materialization overhead.
+            if matches!(
+                raw_window.first(),
+                Some(Ir3Instruction::HostCall { .. } | Ir3Instruction::Throw { .. })
+            ) {
+                return FastCallFnMeta::default();
+            }
             let mut uses_scoped_ops = false;
-            for op in window {
+            for (op, raw_instr) in window.iter().zip(raw_window.iter()) {
                 match op.opcode {
-                    FastOpcode::Baseline | FastOpcode::Halt => return FastCallFnMeta::default(),
+                    FastOpcode::Halt => return FastCallFnMeta::default(),
+                    FastOpcode::Baseline => {
+                        // Allow cold error/hostcall branches (such as ES6 class
+                        // constructors' `if (!new.target) throw TypeError(...)`)
+                        // because hitting `Op::Baseline` cleanly materializes
+                        // active `FastFrame`s and resumes Tier-R at exact IP.
+                        let allowed_cold = match raw_instr {
+                            Ir3Instruction::Throw { .. } => true,
+                            Ir3Instruction::HostCall { capability, .. } => {
+                                capability.0
+                                    != crate::lowering_pipeline::ARGUMENTS_OBJECT_CAPABILITY
+                                    && capability.0
+                                        != crate::capability::GENERATOR_PROLOGUE_CAPABILITY
+                            }
+                            _ => false,
+                        };
+                        if !allowed_cold {
+                            return FastCallFnMeta::default();
+                        }
+                    }
                     FastOpcode::LoadScoped | FastOpcode::StoreScoped => uses_scoped_ops = true,
                     _ => {}
                 }
@@ -771,6 +816,10 @@ struct FastFrame {
     func_idx: u32,
     closure_id: Option<u32>,
     scope_inert_leaf: bool,
+    this_object: Option<ObjectId>,
+    new_target: Option<(Option<u32>, u32)>,
+    construct_this: Option<ObjectId>,
+    super_home_object: Option<ObjectId>,
 }
 
 #[inline(always)]
@@ -1008,7 +1057,10 @@ impl InterpreterCore {
             };
             let cacheable = match &val {
                 Value::BuiltinFunction(b) => b.bound_object.is_none(),
-                Value::Closure(cid) => !self.closure_method_metadata.contains_key(cid),
+                Value::Closure(cid) => self
+                    .closure_method_metadata
+                    .get(cid)
+                    .is_none_or(|meta| meta.definition_label == Label::Public),
                 other => copy_fast_value(other).is_some(),
             };
             if !cacheable {
@@ -1093,7 +1145,10 @@ impl InterpreterCore {
             };
             let cacheable = match &val {
                 Value::BuiltinFunction(b) => b.bound_object.is_none(),
-                Value::Closure(cid) => !self.closure_method_metadata.contains_key(cid),
+                Value::Closure(cid) => self
+                    .closure_method_metadata
+                    .get(cid)
+                    .is_none_or(|meta| meta.definition_label == Label::Public),
                 other => copy_fast_value(other).is_some(),
             };
             if !cacheable {
@@ -1153,6 +1208,207 @@ impl InterpreterCore {
             slot: prop_slot,
         };
         Some(prop_slot)
+    }
+
+    /// Populate a monomorphic `PropAdd` IC slot for adding a new own string data
+    /// property on a plain extensible object (e.g. `this.value = v` in constructors).
+    /// Returns the verified prototype-walk `steps` after checking canonical
+    /// `plain_store_observation_steps` and committing the first property write.
+    fn try_populate_and_apply_prop_add_ic(
+        &mut self,
+        current_slot: &mut IpIcSlot,
+        object_id: ObjectId,
+        key: &JsString,
+        val: Value,
+        est_mem: &mut u64,
+        exec_ticks: u64,
+    ) -> Option<u32> {
+        let key_str = key.as_str()?;
+        if key_str == "__proto__" || Self::canonical_array_index_key(key_str).is_some() {
+            return None;
+        }
+        let from_shape_id = self.ensure_plain_object_shape_id(object_id);
+        if from_shape_id == SHAPE_ID_UNVERIFIED {
+            return None;
+        }
+        let meta = self.shape_table.meta(from_shape_id)?;
+        if meta.is_array
+            || meta.is_frozen
+            || meta.is_builtin_prototype
+            || !meta.all_indices_writable
+            || meta.key_slots.contains_key(key_str)
+        {
+            return None;
+        }
+        let receiver_proto = {
+            let obj = self.heap.get(object_id.0 as usize)?;
+            if !obj.extensible()
+                || obj.is_null_prototype
+                || obj.brand().is_some()
+                || obj.properties.exact_len() != obj.properties.len()
+                || obj.properties.contains_key(key_str)
+            {
+                return None;
+            }
+            obj.prototype
+        };
+        let proto_shape_id = if let Some(pid) = receiver_proto {
+            let ps = self.ensure_plain_object_shape_id(pid);
+            if ps == SHAPE_ID_UNVERIFIED {
+                return None;
+            }
+            let proto_ok = self.heap.get(pid.0 as usize).is_some_and(|p| {
+                !p.is_null_prototype && p.prototype.is_none() && p.brand().is_none()
+            });
+            if !proto_ok {
+                return None;
+            }
+            ps
+        } else {
+            0
+        };
+        let object_proto_id = self.builtin_prototypes.get("Object").copied();
+        let object_proto_shape_id = if let Some(opid) = object_proto_id {
+            let ops = self.ensure_plain_object_shape_id(opid);
+            if ops == SHAPE_ID_UNVERIFIED {
+                return None;
+            }
+            let op_ok = self
+                .heap
+                .get(opid.0 as usize)
+                .is_some_and(|p| p.prototype.is_none() && p.brand().is_none());
+            if !op_ok {
+                return None;
+            }
+            ops
+        } else {
+            0
+        };
+        let prop_key = RuntimePropertyKey::String(key.clone());
+        let steps = self.plain_store_observation_steps(object_id, &prop_key)?;
+        if steps > 3 {
+            return None;
+        }
+        let add_ticks = 1 + u64::from(steps) + 3;
+        let new_bytes = Self::estimate_property_entry_bytes(key_str, &val);
+        let next_mem = est_mem.saturating_add(new_bytes);
+        if self.memory_request_exceeds_budget(next_mem, self.config.max_total_memory_bytes)
+            || exec_ticks.saturating_add(add_ticks) > self.config.instruction_budget
+        {
+            return None;
+        }
+        let key_owned = key_str.to_string();
+        let to_slot = if let Some(obj) = self.heap.value.get_mut(object_id.0 as usize) {
+            obj.properties.insert(key_owned, val);
+            obj.properties.ordinary_slot_of(key_str)
+        } else {
+            return None;
+        };
+        let (to_shape_id, to_slot) = match to_slot {
+            Some(slot) => (self.ensure_plain_object_shape_id(object_id), slot),
+            None => (SHAPE_ID_UNVERIFIED, usize::MAX),
+        };
+        *est_mem = next_mem;
+        *current_slot = IpIcSlot::PropAdd {
+            from_shape_id,
+            receiver_proto,
+            proto_shape_id,
+            object_proto_id,
+            object_proto_shape_id,
+            key: key.clone(),
+            steps,
+            to_shape_id,
+            to_slot,
+        };
+        Some(steps)
+    }
+
+    /// Populate a monomorphic `ConstructSite` IC slot for a plain base user
+    /// constructor (`Value::Function` or `Value::Closure`) whose default
+    /// prototype is already materialized, non-derived, free of class instance
+    /// fields and builtin subclass ancestors, and not overridden on the
+    /// constructor's own-property backing.
+    fn populate_construct_ic(
+        &mut self,
+        module: &Ir3Module,
+        callee_val: &Value,
+        callee_closure_id: Option<u32>,
+        func_idx: u32,
+    ) -> Option<IpIcSlot> {
+        if self.function_uses_lexical_super(module, func_idx).ok()? {
+            return None;
+        }
+        let owner_ids = self.prototype_owner_ids(module);
+        let (proto_key, own_prop_key) = match callee_closure_id {
+            Some(cid) => ((owner_ids.closure, cid), (owner_ids.own_property[1], cid)),
+            None => (
+                (owner_ids.function, func_idx),
+                (owner_ids.own_property[0], func_idx),
+            ),
+        };
+        let prototype = self.function_prototypes.get(&proto_key).copied()?;
+        let backing_id = self.function_prototypes.get(&own_prop_key).copied();
+        let (backing_shape_id, backing_proto_slot) = if let Some(bid) = backing_id {
+            let bs = self.ensure_plain_object_shape_id(bid);
+            if bs == SHAPE_ID_UNVERIFIED {
+                return None;
+            }
+            let proto_slot = match self.heap.get(bid.0 as usize)?.properties.get("prototype") {
+                // ES6 classes (`ClassMembersNonEnumerable`) and `Object.defineProperty`
+                // materialize the default `prototype` slot on the constructor backing.
+                // Admit it when it still points directly at `prototype` and verify the
+                // slot on every IC hit so `C.prototype = other` invalidates immediately.
+                Some(Value::Object(override_id)) if *override_id == prototype => {
+                    let (slot, _) = *self.shape_table.meta(bs)?.key_slots.get("prototype")?;
+                    Some(slot)
+                }
+                Some(_) => return None,
+                None => None,
+            };
+            (bs, proto_slot)
+        } else {
+            if self
+                .constructor_prototype_override(module, callee_val)
+                .ok()?
+                .is_some()
+            {
+                return None;
+            }
+            (0, None)
+        };
+        let proto_shape_id = self.ensure_plain_object_shape_id(prototype);
+        if proto_shape_id == SHAPE_ID_UNVERIFIED {
+            return None;
+        }
+        let proto_ok = self.heap.get(prototype.0 as usize).is_some_and(|p| {
+            !p.is_derived_constructor
+                && !p.is_default_derived_constructor
+                && p.class_fields.is_none()
+                && p.prototype.is_none()
+                && !p.is_null_prototype
+                && p.brand().is_none()
+        });
+        if !proto_ok
+            || self
+                .builtin_subclass_ancestor_name(prototype)
+                .ok()?
+                .is_some()
+        {
+            return None;
+        }
+        let empty_template = HeapObject::new();
+        let instance_shape_id = self.shape_table.intern_plain_object(&empty_template, false);
+        Some(IpIcSlot::ConstructSite {
+            closure_id: callee_closure_id,
+            func_idx,
+            prototype,
+            proto_shape_id,
+            instance_shape_id,
+            own_prop_key,
+            backing_id,
+            backing_shape_id,
+            backing_proto_slot,
+        })
     }
 
     /// Count prototype-chain steps (`<= 3`) for a plain dense array append
@@ -1270,20 +1526,39 @@ impl InterpreterCore {
                 None
             };
 
+            let this_value = frame
+                .this_object
+                .map(Value::Object)
+                .unwrap_or(Value::Undefined);
+            let new_target_value = match frame.new_target {
+                Some((Some(cid), _)) => Value::Closure(cid),
+                Some((None, fidx)) => Value::Function(fidx),
+                None => Value::Undefined,
+            };
+            let super_value = match frame.super_home_object {
+                Some(home) => self
+                    .heap
+                    .get(home.0 as usize)
+                    .and_then(|o| o.prototype)
+                    .map(Value::Object)
+                    .unwrap_or(Value::Null),
+                None => Value::Undefined,
+            };
+
             let pushed_frame = CallFrame {
                 return_ip: frame.return_ip,
                 return_reg: u32::from(frame.return_reg),
                 register_base: frame.caller_base,
                 register_width: frame.caller_width,
                 function_index: Some(frame.func_idx),
-                this_value: Value::Undefined,
+                this_value,
                 this_label: Label::Public,
-                new_target_value: Value::Undefined,
+                new_target_value,
                 new_target_label: Label::Public,
-                super_value: Value::Undefined,
+                super_value,
                 super_label: Label::Public,
-                super_home_object: None,
-                construct_this: None,
+                super_home_object: frame.super_home_object,
+                construct_this: frame.construct_this.map(Value::Object),
                 derived_constructor: false,
                 this_initialized: true,
                 initialize_derived_this_on_return: false,
@@ -2023,6 +2298,7 @@ impl InterpreterCore {
                                     || self.closure_method_metadata.contains_key(cid)
                                     || self.closure_lexical_super_metadata.contains_key(cid)
                                     || self.arrow_lexical_this.contains_key(cid)
+                                    || self.arrow_derived_this.contains_key(cid)
                                     || self
                                         .closure_module_origins
                                         .get(cid)
@@ -2181,6 +2457,10 @@ impl InterpreterCore {
                         func_idx,
                         closure_id: callee_closure_id,
                         scope_inert_leaf: meta.scope_inert_leaf,
+                        this_object: None,
+                        new_target: None,
+                        construct_this: None,
+                        super_home_object: None,
                     });
                     base = next_base;
                     cur_width = callee_width;
@@ -2196,6 +2476,303 @@ impl InterpreterCore {
                     specialized_ops += 1;
                     ip = meta.entry as usize;
                 }
+                Op::Construct => {
+                    let dst = op.dst;
+                    let callee_reg = usize::from(op.lhs);
+                    let args_start = usize::from(op.rhs);
+                    let args_count = op.payload as usize;
+                    if usize::from(dst) >= frame_limit
+                        || callee_reg >= frame_limit
+                        || !heap_alloc_allowed
+                        || self.profiling_data.is_some()
+                        || exec_ticks >= budget_limit
+                    {
+                        break;
+                    }
+                    if self.heap.value.live_len() >= max_heap_objects
+                        || (gc_safe_at_depth
+                            && (self.heap.value.live_len() >= gc_trigger_objects
+                                || est_mem >= gc_trigger_bytes))
+                    {
+                        break;
+                    }
+                    let (func_idx, callee_closure_id, callee_val) =
+                        match &self.registers.value[base + callee_reg] {
+                            Value::Function(idx) => (*idx, None, Value::Function(*idx)),
+                            Value::Closure(cid) => {
+                                if self.closure_generated_function_artifacts.contains_key(cid)
+                                    || self.closure_method_metadata.contains_key(cid)
+                                    || self.closure_lexical_super_metadata.contains_key(cid)
+                                    || self.arrow_lexical_this.contains_key(cid)
+                                    || self.arrow_derived_this.contains_key(cid)
+                                    || self
+                                        .closure_module_origins
+                                        .get(cid)
+                                        .is_some_and(|origin| origin != &module.header.source_label)
+                                {
+                                    break;
+                                }
+                                let Some(closure) = self.closures.get(*cid as usize) else {
+                                    break;
+                                };
+                                (closure.function_index, Some(*cid), Value::Closure(*cid))
+                            }
+                            _ => break,
+                        };
+                    let Some(meta) = program.fast_call_fn(func_idx) else {
+                        break;
+                    };
+                    if base_call_depth.saturating_add(fast_frames.len()) >= max_call_depth {
+                        break;
+                    }
+                    if callee_closure_id.is_none() && active_closure_id.is_some() {
+                        break;
+                    }
+                    let (callee_base_scope_depth, captured_env_len) =
+                        if let Some(cid) = callee_closure_id {
+                            let Some(closure) = self.closures.get(cid as usize) else {
+                                break;
+                            };
+                            (closure.captured_env.len(), closure.captured_env.len())
+                        } else {
+                            (cur_scope_depth, 0)
+                        };
+                    if callee_base_scope_depth >= max_scope_depth {
+                        break;
+                    }
+                    let copy_count = args_count.min(usize::from(meta.arity));
+                    if args_start.saturating_add(copy_count) > frame_limit {
+                        break;
+                    }
+                    let mut arg_buf = [const { Value::Undefined }; 8];
+                    if copy_count > arg_buf.len() {
+                        break;
+                    }
+                    let mut all_args_static = true;
+                    for (i, slot) in arg_buf.iter_mut().enumerate().take(copy_count) {
+                        if let Some(v) =
+                            copy_static_value(&self.registers.value[base + args_start + i])
+                        {
+                            *slot = v;
+                        } else {
+                            all_args_static = false;
+                            break;
+                        }
+                    }
+                    if !all_args_static {
+                        break;
+                    }
+                    let next_base = base.saturating_add(cur_width);
+                    let callee_width = usize::from(meta.frame_size).min(max_registers);
+                    let physical_frame_end = next_base.saturating_add(max_registers);
+                    if physical_frame_end > reg_slot_limit {
+                        break;
+                    }
+                    let Ok(id_u32) = u32::try_from(self.heap.value.len()) else {
+                        break;
+                    };
+
+                    // Resolve verified plain base constructor prototype via per-IP IC.
+                    let ic_slot = &mut ic_table.slots[ip];
+                    let hit_proto = match ic_slot {
+                        IpIcSlot::ConstructSite {
+                            closure_id: cached_cid,
+                            func_idx: cached_fidx,
+                            prototype,
+                            proto_shape_id,
+                            instance_shape_id,
+                            own_prop_key,
+                            backing_id,
+                            backing_shape_id,
+                            backing_proto_slot,
+                        } if *cached_cid == callee_closure_id
+                            && *cached_fidx == func_idx
+                            && self.heap.value.slot_shape_id(prototype.0 as usize)
+                                == Some(*proto_shape_id) =>
+                        {
+                            let backing_ok = match (backing_id, backing_proto_slot) {
+                                (Some(bid), Some(pslot)) => {
+                                    self.heap.value.slot_shape_id(bid.0 as usize)
+                                        == Some(*backing_shape_id)
+                                        && self
+                                            .heap
+                                            .value
+                                            .get(bid.0 as usize)
+                                            .and_then(|b| b.properties.get_ordinary_slot(*pslot))
+                                            == Some(&Value::Object(*prototype))
+                                }
+                                (Some(bid), None) => {
+                                    self.heap.value.slot_shape_id(bid.0 as usize)
+                                        == Some(*backing_shape_id)
+                                }
+                                (None, _) => !self.function_prototypes.contains_key(own_prop_key),
+                            };
+                            backing_ok.then_some((*prototype, *instance_shape_id))
+                        }
+                        _ => None,
+                    };
+                    let (prototype, instance_shape_id) = if let Some(pair) = hit_proto {
+                        pair
+                    } else {
+                        let Some(populated) = self.populate_construct_ic(
+                            module,
+                            &callee_val,
+                            callee_closure_id,
+                            func_idx,
+                        ) else {
+                            break;
+                        };
+                        let IpIcSlot::ConstructSite {
+                            prototype,
+                            instance_shape_id,
+                            ..
+                        } = populated
+                        else {
+                            break;
+                        };
+                        *ic_slot = populated;
+                        (prototype, instance_shape_id)
+                    };
+
+                    let mut object = HeapObject::new();
+                    object.prototype = Some(prototype);
+                    object.constructor_function = Some(func_idx);
+                    let obj_bytes = Self::estimate_heap_object_bytes(&object);
+                    let scope_clone_frames = if meta.scope_inert_leaf {
+                        1u64
+                    } else {
+                        1u64.saturating_add(captured_env_len as u64)
+                            .saturating_add(cur_scope_depth as u64)
+                    };
+                    let virtual_stack_bytes = ((fast_frames.len() + 1) as u64).saturating_mul(
+                        MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES.saturating_add(
+                            scope_clone_frames
+                                .saturating_mul(MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES),
+                        ),
+                    );
+                    if self.memory_request_exceeds_budget(
+                        est_mem
+                            .saturating_add(obj_bytes)
+                            .saturating_add(virtual_stack_bytes),
+                        max_mem,
+                    ) {
+                        break;
+                    }
+
+                    self.heap.value.push(object);
+                    if instance_shape_id != SHAPE_ID_UNVERIFIED {
+                        self.heap
+                            .value
+                            .set_slot_shape_id(id_u32 as usize, instance_shape_id);
+                    }
+                    est_mem = est_mem.saturating_add(obj_bytes);
+                    let this_id = ObjectId(id_u32);
+                    // Tier-R Construct performs 2 mutate_heap calls:
+                    // alloc_object_with_prototype (+1) + setting constructor_function (+1).
+                    total_writes += 2;
+
+                    if physical_frame_end > self.registers.value.len() {
+                        self.registers
+                            .value
+                            .resize(physical_frame_end, Value::Undefined);
+                    }
+                    if physical_frame_end > self.register_labels.len() {
+                        self.register_labels
+                            .resize(physical_frame_end, Label::Public);
+                    }
+
+                    let window_end = next_base.saturating_add(callee_width);
+                    let clear_end = window_end
+                        .max(max_reg_written_end)
+                        .min(self.registers.value.len());
+                    for slot in &mut self.registers.value[next_base..clear_end] {
+                        if !matches!(slot, Value::Undefined) {
+                            if !Self::static_register_value(slot) {
+                                let old_bytes = Self::estimate_value_bytes(slot);
+                                est_mem = est_mem.saturating_sub(old_bytes);
+                                reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
+                            }
+                            *slot = Value::Undefined;
+                        }
+                    }
+                    if window_end < max_reg_written_end {
+                        reg_dirty_lowered = true;
+                    }
+                    max_reg_written_end = window_end;
+                    total_writes += 1;
+
+                    for (i, val) in arg_buf.into_iter().take(copy_count).enumerate() {
+                        self.registers.value[next_base + i] = val;
+                    }
+                    total_writes += copy_count as u64;
+
+                    fast_frames.push(FastFrame {
+                        return_ip: ip + 1,
+                        return_reg: dst,
+                        caller_base: base,
+                        caller_width: cur_width,
+                        caller_frame_limit: frame_limit,
+                        caller_closure_id: active_closure_id,
+                        caller_scope_depth: cur_scope_depth,
+                        func_idx,
+                        closure_id: callee_closure_id,
+                        scope_inert_leaf: meta.scope_inert_leaf,
+                        this_object: Some(this_id),
+                        new_target: Some((callee_closure_id, func_idx)),
+                        construct_this: Some(this_id),
+                        super_home_object: None,
+                    });
+                    base = next_base;
+                    cur_width = callee_width;
+                    frame_limit = callee_width;
+                    active_closure_id = callee_closure_id;
+                    cur_scope_depth = if meta.scope_inert_leaf {
+                        callee_base_scope_depth
+                    } else {
+                        callee_base_scope_depth.saturating_add(1)
+                    };
+                    exec_ticks += 1;
+                    tier_i_ops += 1;
+                    specialized_ops += 1;
+                    ip = meta.entry as usize;
+                }
+                Op::LoadThis => {
+                    let dst = usize::from(op.dst);
+                    if dst >= frame_limit {
+                        break;
+                    }
+                    let Some(frame) = fast_frames.last() else {
+                        break;
+                    };
+                    let this_val = frame
+                        .this_object
+                        .map(Value::Object)
+                        .unwrap_or(Value::Undefined);
+                    write_static_reg!(dst, this_val);
+                    exec_ticks += 1;
+                    tier_i_ops += 1;
+                    specialized_ops += 1;
+                    ip += 1;
+                }
+                Op::LoadNewTarget => {
+                    let dst = usize::from(op.dst);
+                    if dst >= frame_limit {
+                        break;
+                    }
+                    let Some(frame) = fast_frames.last() else {
+                        break;
+                    };
+                    let nt_val = match frame.new_target {
+                        Some((Some(cid), _)) => Value::Closure(cid),
+                        Some((None, fidx)) => Value::Function(fidx),
+                        None => Value::Undefined,
+                    };
+                    write_static_reg!(dst, nt_val);
+                    exec_ticks += 1;
+                    tier_i_ops += 1;
+                    specialized_ops += 1;
+                    ip += 1;
+                }
                 Op::Return => {
                     if fast_frames.is_empty() {
                         break;
@@ -2204,11 +2781,15 @@ impl InterpreterCore {
                     if val_reg >= frame_limit {
                         break;
                     }
-                    let Some(ret_val) = copy_fast_value(&self.registers.value[base + val_reg])
+                    let Some(raw_ret_val) = copy_fast_value(&self.registers.value[base + val_reg])
                     else {
                         break;
                     };
                     let frame = *fast_frames.last().expect("fast_frames checked non-empty");
+                    let ret_val = match frame.construct_this {
+                        Some(this_id) if !raw_ret_val.is_object_like() => Value::Object(this_id),
+                        _ => raw_ret_val,
+                    };
                     let caller_phys = frame.caller_base + usize::from(frame.return_reg);
                     if !Self::static_register_value(&ret_val) {
                         let old_bytes =
@@ -2256,7 +2837,9 @@ impl InterpreterCore {
                             let filter_read = |val: &Value| -> Option<Value> {
                                 let v = copy_fast_value(val)?;
                                 if let Value::Closure(cid) = &v
-                                    && closure_meta.contains_key(cid)
+                                    && closure_meta
+                                        .get(cid)
+                                        .is_some_and(|meta| meta.definition_label != Label::Public)
                                 {
                                     return None;
                                 }
@@ -2375,9 +2958,12 @@ impl InterpreterCore {
                                                 Value::BuiltinFunction(b) => {
                                                     b.bound_object.is_none().then(|| v.clone())
                                                 }
-                                                Value::Closure(cid) => (!closure_meta
-                                                    .contains_key(cid))
-                                                .then(|| v.clone()),
+                                                Value::Closure(cid) => closure_meta
+                                                    .get(cid)
+                                                    .is_none_or(|meta| {
+                                                        meta.definition_label == Label::Public
+                                                    })
+                                                    .then(|| v.clone()),
                                                 other => copy_fast_value(other),
                                             })
                                     } else {
@@ -2422,7 +3008,12 @@ impl InterpreterCore {
                                         .and_then(|v| {
                                             let copied = copy_fast_value(v)?;
                                             if let Value::Closure(cid) = &copied
-                                                && self.closure_method_metadata.contains_key(cid)
+                                                && self
+                                                    .closure_method_metadata
+                                                    .get(cid)
+                                                    .is_some_and(|meta| {
+                                                        meta.definition_label != Label::Public
+                                                    })
                                             {
                                                 return None;
                                             }
@@ -2486,7 +3077,9 @@ impl InterpreterCore {
                                 .and_then(|v| {
                                     let copied = copy_fast_value(v)?;
                                     if let Value::Closure(cid) = &copied
-                                        && self.closure_method_metadata.contains_key(cid)
+                                        && self.closure_method_metadata.get(cid).is_some_and(
+                                            |meta| meta.definition_label != Label::Public,
+                                        )
                                     {
                                         return None;
                                     }
@@ -2619,51 +3212,227 @@ impl InterpreterCore {
                     let Value::Object(oid) = self.registers.value[base + obj_reg] else {
                         break;
                     };
-                    let Some(val) =
-                        copy_static_property_value(&self.registers.value[base + val_reg])
+                    let Some(val) = copy_fast_property_value(&self.registers.value[base + val_reg])
                     else {
                         break;
                     };
                     let key_val = &self.registers.value[base + key_reg];
                     if let Value::Str(key_str) = key_val {
                         let ic_slot = &mut ic_table.slots[ip];
-                        let prop_slot = match ic_slot {
+                        let obj_shape = self.heap.value.slot_shape_id(oid.0 as usize);
+                        enum PropStoreFastHit {
+                            Write(usize),
+                            Add {
+                                steps: u32,
+                                to_shape_id: u32,
+                                to_slot: usize,
+                            },
+                            Miss,
+                        }
+                        let hit = match ic_slot {
                             IpIcSlot::PropWrite {
                                 shape_id,
                                 key,
                                 slot,
-                            } if self.heap.value.slot_shape_id(oid.0 as usize)
-                                == Some(*shape_id)
-                                && key == key_str =>
-                            {
-                                *slot
+                            } if obj_shape == Some(*shape_id) && key == key_str => {
+                                PropStoreFastHit::Write(*slot)
                             }
-                            _ => {
-                                let key_owned = key_str.clone();
-                                let Some(s) = self.populate_prop_write_ic(ic_slot, oid, &key_owned)
-                                else {
+                            IpIcSlot::PropAdd {
+                                from_shape_id,
+                                receiver_proto,
+                                proto_shape_id,
+                                object_proto_id,
+                                object_proto_shape_id,
+                                key,
+                                steps,
+                                to_shape_id,
+                                to_slot,
+                            } if obj_shape == Some(*from_shape_id) && key == key_str => {
+                                let chain_ok =
+                                    self.heap.value.get(oid.0 as usize).is_some_and(|obj| {
+                                        obj.extensible()
+                                            && !obj.is_null_prototype
+                                            && obj.prototype == *receiver_proto
+                                            && obj.brand().is_none()
+                                    }) && receiver_proto.is_none_or(|pid| {
+                                        self.heap.value.slot_shape_id(pid.0 as usize)
+                                            == Some(*proto_shape_id)
+                                    }) && self.builtin_prototypes.get("Object").copied()
+                                        == *object_proto_id
+                                        && object_proto_id.is_none_or(|opid| {
+                                            self.heap.value.slot_shape_id(opid.0 as usize)
+                                                == Some(*object_proto_shape_id)
+                                        });
+                                if chain_ok {
+                                    PropStoreFastHit::Add {
+                                        steps: *steps,
+                                        to_shape_id: *to_shape_id,
+                                        to_slot: *to_slot,
+                                    }
+                                } else {
+                                    PropStoreFastHit::Miss
+                                }
+                            }
+                            _ => PropStoreFastHit::Miss,
+                        };
+                        match hit {
+                            PropStoreFastHit::Add {
+                                steps,
+                                to_shape_id,
+                                to_slot,
+                            } => {
+                                let Some(key_utf8) = key_str.as_str() else {
                                     break;
                                 };
-                                s
+                                let add_ticks = 1 + u64::from(steps) + 3;
+                                let new_bytes = Self::estimate_property_entry_bytes(key_utf8, &val);
+                                let next_mem = est_mem.saturating_add(new_bytes);
+                                if self.memory_request_exceeds_budget(next_mem, max_mem)
+                                    || exec_ticks.saturating_add(add_ticks) > budget_limit
+                                {
+                                    break;
+                                }
+                                let key_owned = key_utf8.to_string();
+                                let slot_matches =
+                                    if let Some(obj) = self.heap.value.get_mut(oid.0 as usize) {
+                                        obj.properties.insert(key_owned, val);
+                                        to_shape_id != SHAPE_ID_UNVERIFIED
+                                            && obj.properties.ordinary_key_at_slot(to_slot)
+                                                == Some(key_utf8)
+                                    } else {
+                                        break;
+                                    };
+                                if slot_matches {
+                                    self.heap
+                                        .value
+                                        .set_slot_shape_id(oid.0 as usize, to_shape_id);
+                                }
+                                est_mem = next_mem;
+                                note_remembered!(oid);
+                                total_writes += 2;
+                                exec_ticks += add_ticks;
+                                tier_i_ops += 1;
+                                specialized_ops += 1;
+                                ip += 1;
                             }
-                        };
-                        if !self.heap.value.overwrite_plain_ordinary_slot(
-                            oid.0 as usize,
-                            prop_slot,
-                            val,
-                        ) {
+                            PropStoreFastHit::Write(prop_slot) => {
+                                if Self::static_register_value(&val) {
+                                    if !self.heap.value.overwrite_plain_ordinary_slot(
+                                        oid.0 as usize,
+                                        prop_slot,
+                                        val,
+                                    ) {
+                                        break;
+                                    }
+                                } else {
+                                    let new_val_bytes = Self::estimate_value_bytes(&val);
+                                    let old_val_bytes = self
+                                        .heap
+                                        .value
+                                        .get(oid.0 as usize)
+                                        .and_then(|obj| obj.properties.get_ordinary_slot(prop_slot))
+                                        .map_or(0, Self::estimate_value_bytes);
+                                    let next_mem = est_mem
+                                        .saturating_sub(old_val_bytes)
+                                        .saturating_add(new_val_bytes);
+                                    if self.memory_request_exceeds_budget(next_mem, max_mem) {
+                                        break;
+                                    }
+                                    let Ok((old_bytes, new_bytes)) =
+                                        self.heap.value.overwrite_plain_ordinary_slot_with_delta(
+                                            oid.0 as usize,
+                                            prop_slot,
+                                            val,
+                                        )
+                                    else {
+                                        break;
+                                    };
+                                    est_mem =
+                                        est_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
+                                }
+                                note_remembered!(oid);
+                                // Tier-R calls `join_object_mutation_label` (+1) and
+                                // `set_object_runtime_property_ref` -> `mutate_heap` (+1).
+                                total_writes += 2;
+                                // Plain own-property SetProperty = 1 dispatch + 4 observation ticks.
+                                exec_ticks += 5;
+                                tier_i_ops += 1;
+                                specialized_ops += 1;
+                                ip += 1;
+                            }
+                            PropStoreFastHit::Miss => {
+                                let key_owned = key_str.clone();
+                                if let Some(prop_slot) =
+                                    self.populate_prop_write_ic(ic_slot, oid, &key_owned)
+                                {
+                                    if Self::static_register_value(&val) {
+                                        if !self.heap.value.overwrite_plain_ordinary_slot(
+                                            oid.0 as usize,
+                                            prop_slot,
+                                            val,
+                                        ) {
+                                            break;
+                                        }
+                                    } else {
+                                        let new_val_bytes = Self::estimate_value_bytes(&val);
+                                        let old_val_bytes = self
+                                            .heap
+                                            .value
+                                            .get(oid.0 as usize)
+                                            .and_then(|obj| {
+                                                obj.properties.get_ordinary_slot(prop_slot)
+                                            })
+                                            .map_or(0, Self::estimate_value_bytes);
+                                        let next_mem = est_mem
+                                            .saturating_sub(old_val_bytes)
+                                            .saturating_add(new_val_bytes);
+                                        if self.memory_request_exceeds_budget(next_mem, max_mem) {
+                                            break;
+                                        }
+                                        let Ok((old_bytes, new_bytes)) = self
+                                            .heap
+                                            .value
+                                            .overwrite_plain_ordinary_slot_with_delta(
+                                                oid.0 as usize,
+                                                prop_slot,
+                                                val,
+                                            )
+                                        else {
+                                            break;
+                                        };
+                                        est_mem = est_mem
+                                            .saturating_sub(old_bytes)
+                                            .saturating_add(new_bytes);
+                                    }
+                                    note_remembered!(oid);
+                                    total_writes += 2;
+                                    exec_ticks += 5;
+                                    tier_i_ops += 1;
+                                    specialized_ops += 1;
+                                    ip += 1;
+                                } else if let Some(steps) = self.try_populate_and_apply_prop_add_ic(
+                                    ic_slot,
+                                    oid,
+                                    &key_owned,
+                                    val,
+                                    &mut est_mem,
+                                    exec_ticks,
+                                ) {
+                                    note_remembered!(oid);
+                                    total_writes += 2;
+                                    exec_ticks += 1 + u64::from(steps) + 3;
+                                    tier_i_ops += 1;
+                                    specialized_ops += 1;
+                                    ip += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    } else if let Some(idx) = numeric_array_index(key_val) {
+                        if !Self::static_register_value(&val) {
                             break;
                         }
-                        note_remembered!(oid);
-                        // Tier-R calls `join_object_mutation_label` (+1) and
-                        // `set_object_runtime_property_ref` -> `mutate_heap` (+1).
-                        total_writes += 2;
-                        // Plain own-property SetProperty = 1 dispatch + 4 observation ticks.
-                        exec_ticks += 5;
-                        tier_i_ops += 1;
-                        specialized_ops += 1;
-                        ip += 1;
-                    } else if let Some(idx) = numeric_array_index(key_val) {
                         let shape_id = match self.heap.value.slot_shape_id(oid.0 as usize) {
                             Some(s) if s != SHAPE_ID_UNVERIFIED => s,
                             _ => self.ensure_plain_object_shape_id(oid),
@@ -2847,6 +3616,181 @@ impl InterpreterCore {
                     let builtin_kind = match &self.registers.value[base + callee_reg] {
                         Value::BuiltinFunction(builtin) if builtin.bound_object.is_none() => {
                             builtin.kind
+                        }
+                        Value::Function(_) | Value::Closure(_) => {
+                            if exec_ticks >= budget_limit
+                                || !self.inline_callback_start_probes.is_empty()
+                            {
+                                break;
+                            }
+                            let Value::Object(recv_oid) = self.registers.value[base + recv_reg]
+                            else {
+                                break;
+                            };
+                            let (func_idx, callee_closure_id, super_home_object) = match &self
+                                .registers
+                                .value[base + callee_reg]
+                            {
+                                Value::Function(idx) => (*idx, None, None),
+                                Value::Closure(cid) => {
+                                    if self.closure_generated_function_artifacts.contains_key(cid)
+                                        || self.closure_lexical_super_metadata.contains_key(cid)
+                                        || self.arrow_lexical_this.contains_key(cid)
+                                        || self.arrow_derived_this.contains_key(cid)
+                                        || self.closure_module_origins.get(cid).is_some_and(
+                                            |origin| origin != &module.header.source_label,
+                                        )
+                                    {
+                                        break;
+                                    }
+                                    let method_home =
+                                        if let Some(meta) = self.closure_method_metadata.get(cid) {
+                                            if meta.definition_label != Label::Public
+                                                || self
+                                                    .binary_storage_label_ref(meta.home_object)
+                                                    .is_some()
+                                            {
+                                                break;
+                                            }
+                                            Some(meta.home_object)
+                                        } else {
+                                            None
+                                        };
+                                    let Some(closure) = self.closures.get(*cid as usize) else {
+                                        break;
+                                    };
+                                    (closure.function_index, Some(*cid), method_home)
+                                }
+                                _ => unreachable!(),
+                            };
+                            let Some(meta) = program.fast_call_fn(func_idx) else {
+                                break;
+                            };
+                            if base_call_depth.saturating_add(fast_frames.len()) >= max_call_depth {
+                                break;
+                            }
+                            if callee_closure_id.is_none() && active_closure_id.is_some() {
+                                break;
+                            }
+                            let (callee_base_scope_depth, captured_env_len) =
+                                if let Some(cid) = callee_closure_id {
+                                    let Some(closure) = self.closures.get(cid as usize) else {
+                                        break;
+                                    };
+                                    (closure.captured_env.len(), closure.captured_env.len())
+                                } else {
+                                    (cur_scope_depth, 0)
+                                };
+                            if callee_base_scope_depth >= max_scope_depth {
+                                break;
+                            }
+                            let scope_clone_frames = if meta.scope_inert_leaf {
+                                1u64
+                            } else {
+                                1u64.saturating_add(captured_env_len as u64)
+                                    .saturating_add(cur_scope_depth as u64)
+                            };
+                            let virtual_stack_bytes = ((fast_frames.len() + 1) as u64)
+                                .saturating_mul(
+                                    MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES
+                                        .saturating_add(scope_clone_frames.saturating_mul(
+                                            MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES,
+                                        )),
+                                );
+                            if self.memory_request_exceeds_budget(
+                                est_mem.saturating_add(virtual_stack_bytes),
+                                max_mem,
+                            ) {
+                                break;
+                            }
+                            let copy_count = args_count.min(usize::from(meta.arity));
+                            let mut arg_buf = [const { Value::Undefined }; 8];
+                            if copy_count > arg_buf.len() {
+                                break;
+                            }
+                            let mut all_args_static = true;
+                            for (i, slot) in arg_buf.iter_mut().enumerate().take(copy_count) {
+                                if let Some(v) =
+                                    copy_static_value(&self.registers.value[base + args_start + i])
+                                {
+                                    *slot = v;
+                                } else {
+                                    all_args_static = false;
+                                    break;
+                                }
+                            }
+                            if !all_args_static {
+                                break;
+                            }
+                            let next_base = base.saturating_add(cur_width);
+                            let callee_width = usize::from(meta.frame_size).min(max_registers);
+                            let physical_frame_end = next_base.saturating_add(max_registers);
+                            if physical_frame_end > reg_slot_limit {
+                                break;
+                            }
+                            if physical_frame_end > self.registers.value.len() {
+                                self.registers
+                                    .value
+                                    .resize(physical_frame_end, Value::Undefined);
+                            }
+                            if physical_frame_end > self.register_labels.len() {
+                                self.register_labels
+                                    .resize(physical_frame_end, Label::Public);
+                            }
+                            let window_end = next_base.saturating_add(callee_width);
+                            let clear_end = window_end
+                                .max(max_reg_written_end)
+                                .min(self.registers.value.len());
+                            for slot in &mut self.registers.value[next_base..clear_end] {
+                                if !matches!(slot, Value::Undefined) {
+                                    if !Self::static_register_value(slot) {
+                                        let old_bytes = Self::estimate_value_bytes(slot);
+                                        est_mem = est_mem.saturating_sub(old_bytes);
+                                        reg_bytes_released =
+                                            reg_bytes_released.saturating_add(old_bytes);
+                                    }
+                                    *slot = Value::Undefined;
+                                }
+                            }
+                            if window_end < max_reg_written_end {
+                                reg_dirty_lowered = true;
+                            }
+                            max_reg_written_end = window_end;
+                            total_writes += 1;
+                            for (i, val) in arg_buf.into_iter().take(copy_count).enumerate() {
+                                self.registers.value[next_base + i] = val;
+                            }
+                            total_writes += copy_count as u64;
+                            fast_frames.push(FastFrame {
+                                return_ip: ip + 1,
+                                return_reg: dst as u16,
+                                caller_base: base,
+                                caller_width: cur_width,
+                                caller_frame_limit: frame_limit,
+                                caller_closure_id: active_closure_id,
+                                caller_scope_depth: cur_scope_depth,
+                                func_idx,
+                                closure_id: callee_closure_id,
+                                scope_inert_leaf: meta.scope_inert_leaf,
+                                this_object: Some(recv_oid),
+                                new_target: None,
+                                construct_this: None,
+                                super_home_object,
+                            });
+                            base = next_base;
+                            cur_width = callee_width;
+                            frame_limit = callee_width;
+                            active_closure_id = callee_closure_id;
+                            cur_scope_depth = if meta.scope_inert_leaf {
+                                callee_base_scope_depth
+                            } else {
+                                callee_base_scope_depth.saturating_add(1)
+                            };
+                            exec_ticks += 1;
+                            tier_i_ops += 1;
+                            specialized_ops += 1;
+                            ip = meta.entry as usize;
+                            continue;
                         }
                         _ => break,
                     };
@@ -3489,10 +4433,13 @@ impl InterpreterCore {
             }
         }
 
-        // Record header progress vs bail cooldown to prevent bail-thrashing.
-        if completed_iters > 0 || fast_sccs.get(ip).copied() != Some(header_scc_id) {
+        // Record header progress vs bail cooldown to prevent bail-thrashing
+        // (including when a loop bails inside a callee before completing iter 0).
+        if completed_iters > 0
+            || (fast_frames.is_empty() && fast_sccs.get(ip).copied() != Some(header_scc_id))
+        {
             ic_table.note_header_progress(header_ip);
-        } else if fast_frames.is_empty() {
+        } else {
             ic_table.note_header_bail(header_ip);
         }
 
@@ -3567,6 +4514,7 @@ impl InterpreterCore {
                     || self.closure_method_metadata.contains_key(cid)
                     || self.closure_lexical_super_metadata.contains_key(cid)
                     || self.arrow_lexical_this.contains_key(cid)
+                    || self.arrow_derived_this.contains_key(cid)
                     || self
                         .closure_module_origins
                         .get(cid)
@@ -3703,6 +4651,7 @@ impl InterpreterCore {
                     || self.closure_method_metadata.contains_key(cid)
                     || self.closure_lexical_super_metadata.contains_key(cid)
                     || self.arrow_lexical_this.contains_key(cid)
+                    || self.arrow_derived_this.contains_key(cid)
                     || self
                         .closure_module_origins
                         .get(cid)
@@ -4510,6 +5459,348 @@ mod tests {
             "#,
             Value::Int(128),
             500_000,
+        );
+    }
+
+    #[test]
+    fn fast_tarjan_wave10b_class_construction_methods_and_edge_cases_match_tier_r_bit_for_bit() {
+        // Core ES6 class instantiation + property initialization + prototype method call.
+        // Verify explicitly that the hoisted Tarjan quantum stays on Tier-I for the
+        // entire 200-iteration class loop (not just a 3-instruction pre-Construct prefix).
+        let class_counter_src = r#"
+                class Counter {
+                    constructor(value) {
+                        this.value = value;
+                    }
+                    bump() {
+                        this.value = this.value + 1;
+                        return this.value;
+                    }
+                }
+                var i = 0;
+                var sum = 0;
+                while (i < 200) {
+                    var c = new Counter(i);
+                    sum = sum + c.bump();
+                    i = i + 1;
+                }
+                sum;
+            "#;
+        assert_fast_matches_tier_r(class_counter_src, Value::Int(20_100), 500_000);
+        let cc_mod = lower_script(class_counter_src);
+        let cc_prog = CompactTier1Program::compile(&cc_mod).expect("compact program");
+        let mut cc_cfg = InterpreterConfig::quickjs_defaults();
+        cc_cfg.instruction_budget = 500_000;
+        cc_cfg.granted_capabilities = test_capabilities();
+        let mut cc_core = InterpreterCore::new(cc_cfg, "class-counter-hot");
+        let cc_res = cc_core
+            .execute_with_trace_handoff(&cc_mod, Some(&cc_prog), TraceHandoff::RetainInCore)
+            .expect("Tier-I class Counter");
+        assert_eq!(cc_res.value, Value::Int(20_100));
+        assert!(
+            cc_core.tier_i_specialized_instructions_executed >= 5_000,
+            "expected ES6 class Counter loop to execute on hoisted Tier-I without Construct bailout, got {} specialized ops",
+            cc_core.tier_i_specialized_instructions_executed
+        );
+
+        // Constructor explicit object return overrides `this`; primitive return is ignored.
+        assert_fast_matches_tier_r(
+            r#"
+                function Boxed(v) {
+                    this.v = v;
+                    if ((v & 1) === 0) {
+                        return { v: v * 10 };
+                    }
+                    return 999;
+                }
+                var total = 0;
+                for (var i = 0; i < 100; i++) {
+                    var b = new Boxed(i);
+                    total = total + b.v;
+                }
+                total;
+            "#,
+            Value::Int(27_000),
+            500_000,
+        );
+
+        // Class constructor called without `new` must bail through cold Baseline
+        // `TypeError` throw path identically to Tier-R.
+        let without_new_src = r#"
+            class StrictBox {
+                constructor(x) { this.x = x; }
+            }
+            var caught = 0;
+            for (var i = 0; i < 10; i++) {
+                try {
+                    if (i === 5) {
+                        StrictBox(i);
+                    } else {
+                        var b = new StrictBox(i);
+                        caught = caught + b.x;
+                    }
+                } catch (e) {
+                    caught = caught + 1000;
+                }
+            }
+            caught;
+        "#;
+        let module = lower_script(without_new_src);
+        let program = CompactTier1Program::compile(&module).expect("compact program");
+        let mut cfg_r = InterpreterConfig::quickjs_defaults();
+        cfg_r.instruction_budget = 200_000;
+        cfg_r.granted_capabilities = test_capabilities();
+        let res_r = InterpreterCore::new(cfg_r, "class-no-new-r")
+            .execute(&module)
+            .expect("Tier-R");
+        let mut cfg_i = InterpreterConfig::quickjs_defaults();
+        cfg_i.instruction_budget = 200_000;
+        cfg_i.granted_capabilities = test_capabilities();
+        let res_i = InterpreterCore::new(cfg_i, "class-no-new-i")
+            .execute_with_trace_handoff(&module, Some(&program), TraceHandoff::RetainInCore)
+            .expect("Tier-I");
+        assert_eq!(res_i.value, Value::Int(1040));
+        assert_eq!(res_i.value, res_r.value);
+        assert_eq!(res_i.instructions_executed, res_r.instructions_executed);
+
+        // Reassigning `C.prototype` mid-loop must invalidate ConstructSite IC,
+        // and installing a setter on `Object.prototype` must invalidate PropAdd IC.
+        let inv_src = r#"
+            function Pair(x) { this.val = x; }
+            Pair.prototype.read = function() { return this.val; };
+            var sum = 0;
+            var altProto = { read: function() { return this.val + 100; } };
+            for (var i = 0; i < 20; i++) {
+                if (i === 10) {
+                    Pair.prototype = altProto;
+                }
+                var p = new Pair(i);
+                sum = sum + p.read();
+            }
+            sum;
+        "#;
+        let inv_mod = lower_script(inv_src);
+        let inv_prog = CompactTier1Program::compile(&inv_mod).expect("compact program");
+        let mut cfg_r = InterpreterConfig::quickjs_defaults();
+        cfg_r.instruction_budget = 200_000;
+        cfg_r.granted_capabilities = test_capabilities();
+        let res_r = InterpreterCore::new(cfg_r, "proto-inv-r")
+            .execute(&inv_mod)
+            .expect("Tier-R");
+        let mut cfg_i = InterpreterConfig::quickjs_defaults();
+        cfg_i.instruction_budget = 200_000;
+        cfg_i.granted_capabilities = test_capabilities();
+        let res_i = InterpreterCore::new(cfg_i, "proto-inv-i")
+            .execute_with_trace_handoff(&inv_mod, Some(&inv_prog), TraceHandoff::RetainInCore)
+            .expect("Tier-I");
+        assert_eq!(res_i.value, Value::Int(1190));
+        assert_eq!(res_i.value, res_r.value);
+        assert_eq!(res_i.instructions_executed, res_r.instructions_executed);
+
+        // Setter defined on Object.prototype mid-loop must invalidate PropAdd IC.
+        let setter_src = r#"
+            function Item(x) { this.tag = x; }
+            var hits = 0;
+            for (var i = 0; i < 16; i++) {
+                if (i === 8) {
+                    Object.defineProperty(Object.prototype, "tag", {
+                        set: function(v) { hits = hits + v; },
+                        configurable: true,
+                    });
+                }
+                var it = new Item(i);
+                if (i < 8) {
+                    hits = hits + it.tag;
+                }
+            }
+            delete Object.prototype.tag;
+            hits;
+        "#;
+        let setter_mod = lower_script(setter_src);
+        let setter_prog = CompactTier1Program::compile(&setter_mod).expect("compact program");
+        let mut cfg_r = InterpreterConfig::quickjs_defaults();
+        cfg_r.instruction_budget = 200_000;
+        cfg_r.granted_capabilities = test_capabilities();
+        let res_r = InterpreterCore::new(cfg_r, "setter-inv-r")
+            .execute(&setter_mod)
+            .expect("Tier-R");
+        let mut cfg_i = InterpreterConfig::quickjs_defaults();
+        cfg_i.instruction_budget = 200_000;
+        cfg_i.granted_capabilities = test_capabilities();
+        let res_i = InterpreterCore::new(cfg_i, "setter-inv-i")
+            .execute_with_trace_handoff(&setter_mod, Some(&setter_prog), TraceHandoff::RetainInCore)
+            .expect("Tier-I");
+        assert_eq!(res_i.value, Value::Int(120));
+        assert_eq!(res_i.value, res_r.value);
+        assert_eq!(res_i.instructions_executed, res_r.instructions_executed);
+
+        // Derived class (`extends`) must bail cleanly to Tier-R with exact semantics.
+        let derived_src = r#"
+            class Base {
+                constructor(x) { this.x = x; }
+            }
+            class Sub extends Base {
+                constructor(x, y) {
+                    super(x);
+                    this.y = y;
+                }
+                total() { return this.x + this.y; }
+            }
+            var acc = 0;
+            for (var i = 0; i < 20; i++) {
+                var s = new Sub(i, i + 1);
+                acc = acc + s.total();
+            }
+            acc;
+        "#;
+        let derived_mod = lower_script(derived_src);
+        let derived_prog = CompactTier1Program::compile(&derived_mod).expect("compact program");
+        let mut cfg_r = InterpreterConfig::quickjs_defaults();
+        cfg_r.instruction_budget = 200_000;
+        cfg_r.granted_capabilities = test_capabilities();
+        let res_r = InterpreterCore::new(cfg_r, "derived-r")
+            .execute(&derived_mod)
+            .expect("Tier-R");
+        let mut cfg_i = InterpreterConfig::quickjs_defaults();
+        cfg_i.instruction_budget = 200_000;
+        cfg_i.granted_capabilities = test_capabilities();
+        let res_i = InterpreterCore::new(cfg_i, "derived-i")
+            .execute_with_trace_handoff(
+                &derived_mod,
+                Some(&derived_prog),
+                TraceHandoff::RetainInCore,
+            )
+            .expect("Tier-I");
+        assert_eq!(res_i.value, Value::Int(400));
+        assert_eq!(res_i.value, res_r.value);
+        assert_eq!(res_i.instructions_executed, res_r.instructions_executed);
+
+        // Arrow closure capturing a derived constructor's shared `this` binding
+        // (`arrow_derived_this`) must bail cleanly in Call/CallMethod.
+        let derived_arrow_src = r#"
+            class Base {
+                constructor(x) { this.x = x; }
+            }
+            class Sub extends Base {
+                constructor(x) {
+                    var readThis = () => this.x;
+                    super(x);
+                    this.reader = readThis;
+                }
+            }
+            var total = 0;
+            for (var i = 0; i < 12; i++) {
+                var s = new Sub(i);
+                var fnRef = s.reader;
+                total = total + fnRef() + s.reader();
+            }
+            total;
+        "#;
+        let da_mod = lower_script(derived_arrow_src);
+        let da_prog = CompactTier1Program::compile(&da_mod).expect("compact program");
+        let mut cfg_r = InterpreterConfig::quickjs_defaults();
+        cfg_r.instruction_budget = 200_000;
+        cfg_r.granted_capabilities = test_capabilities();
+        let res_r = InterpreterCore::new(cfg_r, "derived-arrow-r")
+            .execute(&da_mod)
+            .expect("Tier-R");
+        let mut cfg_i = InterpreterConfig::quickjs_defaults();
+        cfg_i.instruction_budget = 200_000;
+        cfg_i.granted_capabilities = test_capabilities();
+        let res_i = InterpreterCore::new(cfg_i, "derived-arrow-i")
+            .execute_with_trace_handoff(&da_mod, Some(&da_prog), TraceHandoff::RetainInCore)
+            .expect("Tier-I");
+        assert_eq!(res_i.value, Value::Int(132));
+        assert_eq!(res_i.value, res_r.value);
+        assert_eq!(res_i.instructions_executed, res_r.instructions_executed);
+
+        // Adversarial PropAdd regression 1: canonical array-index string key `"0"`
+        // on plain objects with and without an existing `"0"` entry must never
+        // populate PropAdd or drift memory accounting.
+        let idx_key_src = r#"
+            var sum = 0;
+            for (var i = 0; i < 16; i++) {
+                var o = (i % 2 === 0) ? {} : { "0": 5 };
+                var k = "0";
+                o[k] = i + 1;
+                sum = sum + o[k];
+            }
+            sum;
+        "#;
+        let idx_mod = lower_script(idx_key_src);
+        let idx_prog = CompactTier1Program::compile(&idx_mod).expect("compact program");
+        let mut cfg_r = InterpreterConfig::quickjs_defaults();
+        cfg_r.instruction_budget = 200_000;
+        cfg_r.granted_capabilities = test_capabilities();
+        let mut core_r = InterpreterCore::new(cfg_r, "prop-add-idx-r");
+        let res_r = core_r.execute(&idx_mod).expect("Tier-R");
+        let mut cfg_i = InterpreterConfig::quickjs_defaults();
+        cfg_i.instruction_budget = 200_000;
+        cfg_i.granted_capabilities = test_capabilities();
+        let mut core_i = InterpreterCore::new(cfg_i, "prop-add-idx-i");
+        let res_i = core_i
+            .execute_with_trace_handoff(&idx_mod, Some(&idx_prog), TraceHandoff::RetainInCore)
+            .expect("Tier-I");
+        assert_eq!(res_i.value, Value::Int(136));
+        assert_eq!(res_i.value, res_r.value);
+        assert_eq!(res_i.instructions_executed, res_r.instructions_executed);
+        assert_eq!(
+            core_i.estimated_memory_bytes(),
+            core_r.estimated_memory_bytes()
+        );
+        assert_eq!(
+            core_i.estimated_memory_bytes(),
+            core_i.recompute_estimated_memory_bytes()
+        );
+
+        // Adversarial PropAdd regression 2: Small `{ b: 100 }` vs formerly-Large
+        // `{ b: 100 }` (20 keys inserted then 19 deleted) adding `"a"` must never
+        // alias `"a"` onto slot 0 (`"b"`).
+        let large_tombstone_src = r#"
+            function makeLargeReduced() {
+                var o = {
+                    b: 100, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7,
+                    p8: 8, p9: 9, p10: 10, p11: 11, p12: 12, p13: 13, p14: 14,
+                    p15: 15, p16: 16, p17: 17, p18: 18, p19: 19
+                };
+                delete o.p1; delete o.p2; delete o.p3; delete o.p4; delete o.p5;
+                delete o.p6; delete o.p7; delete o.p8; delete o.p9; delete o.p10;
+                delete o.p11; delete o.p12; delete o.p13; delete o.p14; delete o.p15;
+                delete o.p16; delete o.p17; delete o.p18; delete o.p19;
+                return o;
+            }
+            var objs = [];
+            for (var i = 0; i < 12; i++) {
+                objs[i] = (i % 2 === 0) ? { b: 100 } : makeLargeReduced();
+            }
+            var total = 0;
+            for (var i = 0; i < 12; i++) {
+                var o = objs[i];
+                o.a = i + 1;
+                total = total + o.a * 1000 + o.b;
+            }
+            total;
+        "#;
+        let lt_mod = lower_script(large_tombstone_src);
+        let lt_prog = CompactTier1Program::compile(&lt_mod).expect("compact program");
+        let mut cfg_r = InterpreterConfig::quickjs_defaults();
+        cfg_r.instruction_budget = 400_000;
+        cfg_r.granted_capabilities = test_capabilities();
+        let mut core_r = InterpreterCore::new(cfg_r, "prop-add-large-r");
+        let res_r = core_r.execute(&lt_mod).expect("Tier-R");
+        let mut cfg_i = InterpreterConfig::quickjs_defaults();
+        cfg_i.instruction_budget = 400_000;
+        cfg_i.granted_capabilities = test_capabilities();
+        let mut core_i = InterpreterCore::new(cfg_i, "prop-add-large-i");
+        let res_i = core_i
+            .execute_with_trace_handoff(&lt_mod, Some(&lt_prog), TraceHandoff::RetainInCore)
+            .expect("Tier-I");
+        assert_eq!(res_i.value, Value::Int(79_200));
+        assert_eq!(res_i.value, res_r.value);
+        assert_eq!(res_i.instructions_executed, res_r.instructions_executed);
+        assert_eq!(
+            core_i.estimated_memory_bytes(),
+            core_r.estimated_memory_bytes()
         );
     }
 }

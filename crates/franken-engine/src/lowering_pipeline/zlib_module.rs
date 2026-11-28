@@ -14,7 +14,7 @@ pub(super) const GLOBALS: [&str; 9] = [
     "Uint8Array",
     "Uint32Array",
 ];
-pub(super) const PLACEHOLDERS: [(&str, &str); 14] = [
+pub(super) const PLACEHOLDERS: [(&str, &str); 19] = [
     ("__franken_zlib_gzip_sync", "%ZlibGzipSync"),
     ("__franken_zlib_gunzip_sync", "%ZlibGunzipSync"),
     ("__franken_zlib_deflate_sync", "%ZlibDeflateSync"),
@@ -34,6 +34,11 @@ pub(super) const PLACEHOLDERS: [(&str, &str); 14] = [
     ("__franken_zlib_gunzip", "%ZlibGunzip"),
     ("__franken_zlib_deflate", "%ZlibDeflate"),
     ("__franken_zlib_inflate", "%ZlibInflate"),
+    ("__franken_zlib_deflate_raw", "%ZlibDeflateRaw"),
+    ("__franken_zlib_inflate_raw", "%ZlibInflateRaw"),
+    ("__franken_zlib_unzip", "%ZlibUnzip"),
+    ("__franken_zlib_brotli_compress", "%ZlibBrotliCompress"),
+    ("__franken_zlib_brotli_decompress", "%ZlibBrotliDecompress"),
     ("__franken_zlib_constants", "%ZlibConstants"),
 ];
 
@@ -52,6 +57,11 @@ pub(super) fn intrinsic_capability(name: &str) -> Option<&'static str> {
         "%ZlibGunzip" => Some("builtin:ZlibGunzip"),
         "%ZlibDeflate" => Some("builtin:ZlibDeflate"),
         "%ZlibInflate" => Some("builtin:ZlibInflate"),
+        "%ZlibDeflateRaw" => Some("builtin:ZlibDeflateRaw"),
+        "%ZlibInflateRaw" => Some("builtin:ZlibInflateRaw"),
+        "%ZlibUnzip" => Some("builtin:ZlibUnzip"),
+        "%ZlibBrotliCompress" => Some("builtin:ZlibBrotliCompress"),
+        "%ZlibBrotliDecompress" => Some("builtin:ZlibBrotliDecompress"),
         "%ZlibConstants" => Some("builtin:ZlibConstants"),
         _ => None,
     }

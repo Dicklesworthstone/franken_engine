@@ -251,3 +251,28 @@ fn brotli_quality_param_roundtrip_matches_fixture_tc_zlib_0016_bd_znj5l() {
     );
     assert_eq!(output, "brotli with quality option");
 }
+
+#[test]
+fn raw_brotli_and_autodetection_deliver_deferred_codec_results() {
+    let output = eval_console(
+        r#"
+        const z = require('node:zlib');
+        z.deflateRaw('raw', { level: 1 }, (error, bytes) => {
+            if (error) throw error;
+            z.inflateRaw(bytes, (error, result) => console.log(error === null, result.toString()));
+        });
+        z.brotliCompress('brotli', (error, bytes) => {
+            if (error) throw error;
+            z.brotliDecompress(bytes, (error, result) => console.log(error === null, result.toString()));
+        });
+        z.unzip(z.gzipSync('gzip'), (error, result) => console.log(error === null, result.toString()));
+        z.unzip(z.deflateSync('wrapped'), (error, result) => console.log(error === null, result.toString()));
+        z.inflateRaw(Buffer.from([255]), (error, result) => console.log(error.code, typeof result));
+        console.log('scheduled');
+        "#,
+    );
+    assert_eq!(
+        output,
+        "scheduled\ntrue gzip\ntrue wrapped\nZ_DATA_ERROR undefined\ntrue raw\ntrue brotli"
+    );
+}

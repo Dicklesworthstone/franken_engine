@@ -3440,6 +3440,11 @@ impl InterpreterCore {
             "builtin:ZlibGunzip" => (false, ZlibFormat::Gzip, true),
             "builtin:ZlibDeflate" => (true, ZlibFormat::Zlib, true),
             "builtin:ZlibInflate" => (false, ZlibFormat::Zlib, true),
+            "builtin:ZlibDeflateRaw" => (true, ZlibFormat::Raw, true),
+            "builtin:ZlibInflateRaw" => (false, ZlibFormat::Raw, true),
+            "builtin:ZlibUnzip" => (false, ZlibFormat::Auto, true),
+            "builtin:ZlibBrotliCompress" => (true, ZlibFormat::Brotli, true),
+            "builtin:ZlibBrotliDecompress" => (false, ZlibFormat::Brotli, true),
             _ => {
                 return Err(InterpreterError::InternalError {
                     details: format!("unknown zlib builtin {cap}"),
@@ -9894,6 +9899,11 @@ impl InterpreterCore {
             "builtin:ZlibGunzip" => self.dispatch_zlib_hostcall(cap, args),
             "builtin:ZlibDeflate" => self.dispatch_zlib_hostcall(cap, args),
             "builtin:ZlibInflate" => self.dispatch_zlib_hostcall(cap, args),
+            "builtin:ZlibDeflateRaw" => self.dispatch_zlib_hostcall(cap, args),
+            "builtin:ZlibInflateRaw" => self.dispatch_zlib_hostcall(cap, args),
+            "builtin:ZlibUnzip" => self.dispatch_zlib_hostcall(cap, args),
+            "builtin:ZlibBrotliCompress" => self.dispatch_zlib_hostcall(cap, args),
+            "builtin:ZlibBrotliDecompress" => self.dispatch_zlib_hostcall(cap, args),
             "builtin:CryptoCreateHash" => self.crypto_create_hash(args),
             "builtin:CryptoCreateHmac" => self.crypto_create_hmac(args),
             "builtin:CryptoCreateSign" => {

@@ -17,6 +17,8 @@ const routes = {
   unzip_sync: 'unzipSync', brotli_compress_sync: 'brotliCompressSync',
   brotli_decompress_sync: 'brotliDecompressSync',
   gzip: 'gzip', gunzip: 'gunzip', deflate: 'deflate', inflate: 'inflate',
+  deflate_raw: 'deflateRaw', inflate_raw: 'inflateRaw', unzip: 'unzip',
+  brotli_compress: 'brotliCompress', brotli_decompress: 'brotliDecompress',
 };
 function candidate(overrides = {}, globals = {}) {
   const imports = Object.create(null);
@@ -53,7 +55,7 @@ test('unzip autodetects gzip and zlib wrappers through an escaped export', () =>
     assert.equal(unzipSync(compress('autodetect')).toString(), 'autodetect');
   }
 });
-test('all thirteen exports route exactly once with original arguments', () => {
+test('all codec exports route exactly once with original arguments', () => {
   let calls = 0;
   const input = {}, opts = {}, callback = () => {}, sentinel = {};
   const overrides = {};
@@ -68,19 +70,20 @@ test('all thirteen exports route exactly once with original arguments', () => {
   }
   const api = candidate(overrides);
   for (const name of Object.values(routes)) assert.equal(api[name](input,opts,callback),sentinel);
-  assert.equal(calls, 13);
+  assert.equal(calls, 18);
 });
 test('native callback overloads retain two/three arguments without moving the callback', () => {
-  for (const name of ['gzip','gunzip','deflate','inflate']) {
+  for (const [key, name] of Object.entries(routes).filter(([,name]) => !name.endsWith('Sync'))) {
     const calls = [], input = {}, callback = () => {};
-    const api = candidate({[name](...args){calls.push(args);}});
+    const api = candidate({[key](...args){calls.push(args);}});
     assert.equal(api[name](input, callback), undefined);
     api[name](input, undefined, callback);
     api[name](input, null, callback);
     assert.deepEqual(calls, [[input,callback], [input,undefined,callback], [input,null,callback]]);
   }
 });
-for (const [encode,decode] of [['gzip','gunzip'],['deflate','inflate']]) {
+for (const [encode,decode] of [['gzip','gunzip'],['deflate','inflate'],
+  ['deflateRaw','inflateRaw'],['brotliCompress','brotliDecompress'],['gzip','unzip'],['deflate','unzip']]) {
   test('promisified ' + encode + '/' + decode + ' compose without module receiver', async () => {
     for (const api of [native,candidate()]) {
       const pack = promisify(api[encode]), unpack = promisify(api[decode]);
@@ -124,7 +127,7 @@ test('sync errors and falsy native throws retain their identity', () => {
 });
 test('malformed compressed input rejects promisification instead of publishing bytes', async () => {
   for (const api of [native,candidate()]) {
-    for (const name of ['gunzip','inflate']) {
+    for (const name of ['gunzip','inflate','inflateRaw','unzip']) {
       await assert.rejects(promisify(api[name])(Buffer.from('not compressed')), e=>e.code==='Z_DATA_ERROR');
     }
   }
@@ -177,7 +180,7 @@ test('public function descriptors and arities are usable by package wrappers', (
     assert.equal(d.writable,true);assert.equal(d.enumerable,true);assert.equal(d.configurable,true);
     assert.equal(api[name].length,name.endsWith('Sync')?2:3);
   }
-  for (const name of ['createGzip','createInflate','zstdCompress','deflateRaw','brotliCompress']) {
+  for (const name of ['createGzip','createInflate','zstdCompress','createInflateRaw','createBrotliCompress']) {
     assert.equal(Object.hasOwn(api,name),false,'unimplemented APIs are not fabricated');
   }
 });

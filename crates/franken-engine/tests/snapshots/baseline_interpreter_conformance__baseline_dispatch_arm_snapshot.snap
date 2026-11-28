@@ -2,8 +2,8 @@
 source: crates/franken-engine/tests/baseline_interpreter_conformance.rs
 expression: actual
 ---
-total=308
-unique=308
+total=313
+unique=313
 duplicates=0
 
 builtin:ApplyHostCall
@@ -297,8 +297,11 @@ builtin:WeakMap
 builtin:WeakMapPrototypeGet
 builtin:WeakMapPrototypeHas
 builtin:WeakSet
+builtin:ZlibBrotliCompress
+builtin:ZlibBrotliDecompress
 builtin:ZlibConstants
 builtin:ZlibDeflate
+builtin:ZlibDeflateRaw
 builtin:ZlibDeflateRawSync
 builtin:ZlibDeflateSync
 builtin:ZlibGunzip
@@ -306,8 +309,10 @@ builtin:ZlibGunzipSync
 builtin:ZlibGzip
 builtin:ZlibGzipSync
 builtin:ZlibInflate
+builtin:ZlibInflateRaw
 builtin:ZlibInflateRawSync
 builtin:ZlibInflateSync
+builtin:ZlibUnzip
 builtin:ZlibUnzipSync
 builtin:isFinite
 builtin:isNaN

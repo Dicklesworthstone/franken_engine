@@ -1147,7 +1147,7 @@ pub(super) fn is_require_zlib_module_initializer(
 /// The methods backed by the engine's bounded codec implementation. Both the
 /// legacy direct-call lowering and ordinary runtime module objects use this
 /// inventory; exporting a function never grants its invocation authority.
-pub(crate) const ZLIB_METHOD_NAMES: [&str; 13] = [
+pub(crate) const ZLIB_METHOD_NAMES: [&str; 18] = [
     "gzipSync",
     "gunzipSync",
     "deflateSync",
@@ -1161,6 +1161,11 @@ pub(crate) const ZLIB_METHOD_NAMES: [&str; 13] = [
     "inflate",
     "brotliCompressSync",
     "brotliDecompressSync",
+    "deflateRaw",
+    "inflateRaw",
+    "unzip",
+    "brotliCompress",
+    "brotliDecompress",
 ];
 
 pub(crate) fn zlib_method_capability(method: &str) -> Option<&'static str> {
@@ -1176,6 +1181,11 @@ pub(crate) fn zlib_method_capability(method: &str) -> Option<&'static str> {
         "gunzip" => Some("builtin:ZlibGunzip"),
         "deflate" => Some("builtin:ZlibDeflate"),
         "inflate" => Some("builtin:ZlibInflate"),
+        "deflateRaw" => Some("builtin:ZlibDeflateRaw"),
+        "inflateRaw" => Some("builtin:ZlibInflateRaw"),
+        "unzip" => Some("builtin:ZlibUnzip"),
+        "brotliCompress" => Some("builtin:ZlibBrotliCompress"),
+        "brotliDecompress" => Some("builtin:ZlibBrotliDecompress"),
         "brotliCompressSync" => Some("builtin:ZlibBrotliCompressSync"),
         "brotliDecompressSync" => Some("builtin:ZlibBrotliDecompressSync"),
         _ => None,

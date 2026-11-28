@@ -7484,10 +7484,8 @@ fn parse_primary_expression(
     // or at the `(` of a parenthesized callee, as minifiers write it
     // (`new(function () {...})`, `new(F)`); those were read as a call of a
     // reference to `new` (bd-9vouw.454).
-    if let Some(rest) = expression.strip_prefix("new").filter(|rest| {
-        rest.starts_with(|ch: char| ch == '(' || ch == '\u{feff}' || ch.is_whitespace())
-    }) {
-        return parse_new_expression(rest.trim(), span, context, recursion_depth);
+    if let Some(rest) = new_operand(expression) {
+        return parse_new_expression(expression, rest, span, context, recursion_depth);
     }
 
     // Async function expression: `async function (...) {...}` (bd-xbv99). No
@@ -8419,16 +8417,54 @@ fn find_top_level_arrow(s: &str) -> Option<usize> {
 // New expression parsing
 // ---------------------------------------------------------------------------
 
+/// The operand of a leading `new` operator. `new.target` is a meta-property.
+fn new_operand(source: &str) -> Option<&str> {
+    source
+        .strip_prefix("new")
+        .filter(|rest| {
+            rest.starts_with(|ch: char| ch == '(' || ch == '\u{feff}' || ch.is_whitespace())
+        })
+        .map(str::trim_start)
+}
+
+/// Outermost constructor arguments in a NewExpression. Argument lists bind
+/// to nested `new` operators from the inside out. Parentheses that group
+/// the primary or occur in a function/class head are not argument lists.
+fn constructor_argument_pair(rest: &str) -> Option<(usize, usize)> {
+    let mut tail = rest;
+    let mut inner_constructors = 0usize;
+    while let Some(operand) = new_operand(tail) {
+        inner_constructors += 1;
+        tail = operand;
+    }
+    if tail.starts_with('(') {
+        tail = extract_balanced(tail, '(', ')')?.1;
+    } else if starts_with_keyword(tail, "class") {
+        let class = class_text_through_body(tail)?;
+        tail = &tail[class.len()..];
+    } else if starts_with_keyword(tail, "function") || tail.starts_with("async function") {
+        let function = function_text_through_body(tail)?;
+        tail = &tail[function.len()..];
+    }
+    loop {
+        let (open, close) = find_first_top_level_paren_pair(tail)?;
+        if inner_constructors == 0 {
+            let offset = rest.len() - tail.len();
+            return Some((offset + open, offset + close));
+        }
+        inner_constructors -= 1;
+        tail = &tail[close + 1..];
+    }
+}
+
 fn parse_new_expression(
+    expression: &str,
     rest: &str,
     span: &SourceSpan,
     context: &mut ParseExecutionContext<'_>,
     recursion_depth: u64,
 ) -> ParseResult<Expression> {
-    // `rest` is everything after `new `, e.g. `Foo(a, b)` or `Foo` or `Foo.Bar()`
-    //
-    // An ImportCall is not a constructor target (`new import('')`).
-    if let Some(after) = rest.trim_start().strip_prefix("import")
+    if let Some(after) = rest.strip_prefix("import")
         && after.trim_start().starts_with('(')
     {
         return Err(invalid_syntax_error(
@@ -8437,69 +8473,32 @@ fn parse_new_expression(
             context,
         ));
     }
-    //
-    // A member / call / index chain that follows the constructor's argument list
-    // binds to the NEW RESULT, not the callee: per ES2020 §13.3, `new X(a).b`
-    // parses as `(new X(a)).b` (and `new X(a)()` / `new X(a)[i]` likewise). The
-    // base cases below only handle a `rest` whose constructor call is the whole
-    // expression; when a trailing chain follows the `)`, re-group explicitly so
-    // the trailing access applies to the constructed object, reusing the existing
-    // postfix (member/call/index) machinery (bd-if9uy). The parenthesised form is
-    // known-good, so this is a faithful regrouping rather than new parsing logic.
-    // A parenthesised callee (`new (K)().m()`, `new (o.K)(a).b`) is not the
-    // argument list: the arguments are the next top-level pair after it.
-    let argument_pair = find_first_top_level_paren_pair(rest).and_then(|(open, close)| {
-        if rest[..open].trim().is_empty() {
-            find_first_top_level_paren_pair(&rest[close + 1..])
-                .map(|(next_open, next_close)| (close + 1 + next_open, close + 1 + next_close))
-        } else {
-            Some((open, close))
-        }
-    });
-    if let Some((open, close)) = argument_pair {
-        let callee_src = rest[..open].trim();
-        let trailing = rest[close + 1..].trim();
-        if !callee_src.is_empty()
-            && !trailing.is_empty()
-            && (trailing.starts_with('.') || trailing.starts_with('[') || trailing.starts_with('('))
-        {
-            let grouped = format!("(new {}){}", &rest[..=close], trailing);
-            return parse_expression(&grouped, span, context, recursion_depth + 1);
-        }
-    }
 
-    // Find the arguments list at the end, if any. A parenthesised callee with
-    // no argument list (lodash's `new (Map || ListCache)`) is not an argument
-    // list with an empty callee: it falls through to `new Foo` below.
-    if rest.ends_with(')')
-        && let Some((callee_src, args_inner)) = {
-            let open = find_matching_open_paren(rest);
-            open.map(|pos| (rest[..pos].trim(), &rest[pos + 1..rest.len() - 1]))
+    let (callee_src, args_src) = match constructor_argument_pair(rest) {
+        Some((open, close)) => {
+            let trailing = rest[close + 1..].trim();
+            if !trailing.is_empty() {
+                // This suffix operates on the constructed value. Parse the
+                // original source: its subexpressions retain their locations
+                // for Function.prototype.toString and diagnostics.
+                if (trailing.starts_with(['.', '[', '(', '`']) || trailing.starts_with("?."))
+                    && let Some(result) =
+                        try_parse_postfix(expression, span, context, recursion_depth)
+                {
+                    return result;
+                }
+                return Err(invalid_syntax_error(
+                    "unexpected syntax after constructor arguments",
+                    span,
+                    context,
+                ));
+            }
+            (rest[..open].trim(), rest[open + 1..close].trim())
         }
-        && !callee_src.is_empty()
-    {
-        let callee = parse_expression(callee_src, span, context, recursion_depth + 1)?;
-        let arguments = if args_inner.trim().is_empty() {
-            Vec::new()
-        } else {
-            parse_comma_separated_exprs(args_inner, span, context, recursion_depth + 1)?
-        };
-        if new_callee_is_optional_chain(callee_src, &callee) {
-            return Err(ParseError::new(
-                ParseErrorCode::UnsupportedSyntax,
-                "optional chaining cannot be used in constructor position",
-                context.source_label.to_string(),
-                Some(span.clone()),
-            ));
-        }
-        return Ok(Expression::New {
-            callee: Box::new(callee),
-            arguments,
-        });
-    }
-    // `new Foo` without arguments.
-    let callee = parse_expression(rest, span, context, recursion_depth + 1)?;
-    if new_callee_is_optional_chain(rest, &callee) {
+        None => (rest, ""),
+    };
+    let callee = parse_expression(callee_src, span, context, recursion_depth + 1)?;
+    if new_callee_is_optional_chain(callee_src, &callee) {
         return Err(ParseError::new(
             ParseErrorCode::UnsupportedSyntax,
             "optional chaining cannot be used in constructor position",
@@ -8507,9 +8506,14 @@ fn parse_new_expression(
             Some(span.clone()),
         ));
     }
+    let arguments = if args_src.is_empty() {
+        Vec::new()
+    } else {
+        parse_comma_separated_exprs(args_src, span, context, recursion_depth + 1)?
+    };
     Ok(Expression::New {
         callee: Box::new(callee),
-        arguments: Vec::new(),
+        arguments,
     })
 }
 

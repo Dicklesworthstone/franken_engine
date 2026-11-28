@@ -186,6 +186,33 @@ fn inline_call_and_index_on_new_result() {
     );
 }
 
+#[test]
+fn optional_chains_and_tags_use_the_constructed_value() {
+    for (source, expected) in [
+        (r#"new Error("boom")?.message"#, "boom"),
+        (r#"new (Error)("boom")?.["message"]"#, "boom"),
+        (
+            "function Maker() { return function (x) { return x + 1; }; } new Maker()?.(8)",
+            "9",
+        ),
+        (
+            "function Maker() { return function (strings) { return strings[0]; }; } new Maker()`tagged`",
+            "tagged",
+        ),
+        (
+            "function Factory() { this.Item = function (v) { this.value = v; }; } new new Factory().Item(8).value",
+            "8",
+        ),
+        ("new function () { this.value = 11; }().value", "11"),
+        (
+            "function Holder(cb) { this.cb = cb; } new Holder(function original( ) { /* keep */ return 1; }).cb.toString()",
+            "function original( ) { /* keep */ return 1; }",
+        ),
+    ] {
+        assert_eq!(eval_value(source), expected, "{source}");
+    }
+}
+
 /// bd-8enww.4.5 (YTBG-D5) AC3: string coercion of error objects is
 /// deterministic and follows Error.prototype.toString — `"<name>: <message>"`,
 /// or just the name when the message is empty. Covers concatenation (both

@@ -8113,6 +8113,42 @@ fn new_expression_member_callee() {
 }
 
 #[test]
+fn constructor_arguments_bind_inside_out_and_precede_result_chains() {
+    let tree = parse_script("new new (Factory)(1).Item(2)?.value");
+    let Expression::OptionalMember {
+        object,
+        computed: false,
+        ..
+    } = first_expr(&tree)
+    else {
+        panic!("expected an optional property on the constructed result");
+    };
+    let Expression::New { callee, arguments } = object.as_ref() else {
+        panic!("expected outer construction");
+    };
+    assert!(matches!(
+        arguments.as_slice(),
+        [Expression::NumericLiteral(2)]
+    ));
+    assert!(matches!(callee.as_ref(), Expression::Member { object, .. }
+        if matches!(object.as_ref(), Expression::New { arguments, .. }
+            if matches!(arguments.as_slice(), [Expression::NumericLiteral(1)]))));
+
+    for source in ["new C?.()", "new C?.x()", "new C?.[key]()", "new C()?.x`tag`"] {
+        assert!(
+            CanonicalEs2020Parser.parse(source, ParseGoal::Script).is_err(),
+            "{source}"
+        );
+    }
+    for source in ["new (C?.x)()", "new C(\"a)b\")?.x", r"new C(/\)/)?.x"] {
+        assert!(
+            CanonicalEs2020Parser.parse(source, ParseGoal::Script).is_ok(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn new_in_variable_decl() {
     let tree = parse_script("const m = new Map()");
     match &tree.body[0] {

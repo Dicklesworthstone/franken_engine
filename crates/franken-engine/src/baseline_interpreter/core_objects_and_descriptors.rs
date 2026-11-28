@@ -6379,7 +6379,14 @@ impl InterpreterCore {
         let algorithm_arg = self.builtin_arg(args, 0)?;
         let data_value = self.crypto_required_arg(args, 1, "message")?;
         let key_value = self.crypto_required_arg(args, 2, "key handle")?;
-        let (algorithm, private_key, lifecycle_label) = self.crypto_key_pair_private(&key_value)?;
+        let (algorithm, private_key, lifecycle_label) =
+            self.crypto_key_pair_private(&key_value).map_err(|error| {
+                self.crypto_map_key_handle_error(
+                    error,
+                    &invocation_label,
+                    Self::estimate_label_bytes(&invocation_label),
+                )
+            })?;
         let key_scratch_bytes = u64::try_from(private_key.capacity())
             .unwrap_or(u64::MAX)
             .saturating_add(Self::estimate_label_bytes(&lifecycle_label))
@@ -6392,9 +6399,22 @@ impl InterpreterCore {
                 .saturating_add(Self::estimate_label_bytes(&invocation_label)),
         )?;
         let message = Zeroizing::new(self.crypto_input_bytes(&data_value, None)?);
+        let result_label = self.clone_dominant_label_with_temporary_budget(
+            &invocation_label,
+            &lifecycle_label,
+            key_scratch_bytes.saturating_add(u64::try_from(message.capacity()).unwrap_or(u64::MAX)),
+        )?;
+        let sign_scratch_bytes = key_scratch_bytes
+            .saturating_add(u64::try_from(message.capacity()).unwrap_or(u64::MAX))
+            .saturating_add(Self::estimate_label_bytes(&result_label));
         let signature: Vec<u8> = match algorithm {
             CryptoKeyPairAlgorithm::Ed25519 => {
-                Self::require_null_ed25519_algorithm(algorithm_arg, "sign", &invocation_label)?;
+                self.require_null_ed25519_algorithm(
+                    algorithm_arg,
+                    "sign",
+                    &result_label,
+                    sign_scratch_bytes,
+                )?;
                 self.charge_crypto_work(Self::crypto_byte_work(message.len().saturating_add(64)))?;
                 let Ok(seed_bytes) = <&[u8; 32]>::try_from(private_key.as_slice()) else {
                     return Err(InterpreterError::InternalError {
@@ -6404,7 +6424,11 @@ impl InterpreterCore {
                 Self::ed25519_sign_detached(seed_bytes, &message).to_vec()
             }
             CryptoKeyPairAlgorithm::EcP256 => {
-                self.require_sha256_p256_algorithm(algorithm_arg, &invocation_label)?;
+                self.require_sha256_p256_algorithm(
+                    algorithm_arg,
+                    &result_label,
+                    sign_scratch_bytes,
+                )?;
                 self.charge_crypto_work(Self::crypto_byte_work(message.len().saturating_add(144)))?;
                 let Ok(scalar_bytes) = <&[u8; 32]>::try_from(private_key.as_slice()) else {
                     return Err(InterpreterError::InternalError {
@@ -6414,15 +6438,12 @@ impl InterpreterCore {
                 Self::p256_sign_detached_der(scalar_bytes, &message)
             }
         };
-        let result_label = invocation_label.join(&lifecycle_label);
         self.crypto_output_value_with_temporary_budget(
             &signature,
             None,
             &result_label,
             true,
-            key_scratch_bytes
-                .saturating_add(u64::try_from(message.capacity()).unwrap_or(u64::MAX))
-                .saturating_add(Self::estimate_label_bytes(&result_label)),
+            sign_scratch_bytes,
         )
     }
 
@@ -6444,7 +6465,14 @@ impl InterpreterCore {
         let data_value = self.crypto_required_arg(args, 1, "message")?;
         let key_value = self.crypto_required_arg(args, 2, "key handle")?;
         let signature_value = self.crypto_required_arg(args, 3, "signature")?;
-        let (algorithm, public_key, lifecycle_label) = self.crypto_key_pair_public(&key_value)?;
+        let (algorithm, public_key, lifecycle_label) =
+            self.crypto_key_pair_public(&key_value).map_err(|error| {
+                self.crypto_map_key_handle_error(
+                    error,
+                    &invocation_label,
+                    Self::estimate_label_bytes(&invocation_label),
+                )
+            })?;
         let input_scratch_bytes = u64::try_from(public_key.capacity())
             .unwrap_or(u64::MAX)
             .saturating_add(Self::estimate_label_bytes(&lifecycle_label))
@@ -6461,12 +6489,24 @@ impl InterpreterCore {
         )?;
         let message = Zeroizing::new(self.crypto_input_bytes(&data_value, None)?);
         let signature = Zeroizing::new(self.crypto_input_bytes(&signature_value, None)?);
+        let result_label = self.clone_dominant_label_with_temporary_budget(
+            &invocation_label,
+            &lifecycle_label,
+            input_scratch_bytes,
+        )?;
+        let verify_scratch_bytes =
+            input_scratch_bytes.saturating_add(Self::estimate_label_bytes(&result_label));
         self.charge_crypto_work(Self::crypto_byte_work(
             message.len().saturating_add(signature.len()),
         ))?;
         let verified = match algorithm {
             CryptoKeyPairAlgorithm::Ed25519 => {
-                Self::require_null_ed25519_algorithm(algorithm_arg, "verify", &invocation_label)?;
+                self.require_null_ed25519_algorithm(
+                    algorithm_arg,
+                    "verify",
+                    &result_label,
+                    verify_scratch_bytes,
+                )?;
                 let Ok(public_key_bytes) = <[u8; 32]>::try_from(public_key.as_slice()) else {
                     return Err(InterpreterError::InternalError {
                         details: "ed25519 public key must be exactly 32 bytes".to_string(),
@@ -6482,8 +6522,8 @@ impl InterpreterCore {
                                 "Invalid Ed25519 signature length: expected 64 bytes, got {}",
                                 signature.len()
                             ),
-                            &invocation_label,
-                            input_scratch_bytes,
+                            &result_label,
+                            verify_scratch_bytes,
                         ));
                     }
                     Err(other) => {
@@ -6494,7 +6534,11 @@ impl InterpreterCore {
                 }
             }
             CryptoKeyPairAlgorithm::EcP256 => {
-                self.require_sha256_p256_algorithm(algorithm_arg, &invocation_label)?;
+                self.require_sha256_p256_algorithm(
+                    algorithm_arg,
+                    &result_label,
+                    verify_scratch_bytes,
+                )?;
                 match Self::p256_verify_detached_der(&public_key, &message, &signature) {
                     Ok(verified) => verified,
                     Err("ERR_CRYPTO_INVALID_SIGNATURE") => {
@@ -6502,8 +6546,8 @@ impl InterpreterCore {
                             "RangeError",
                             "ERR_CRYPTO_INVALID_SIGNATURE",
                             "Invalid ECDSA signature encoding".to_string(),
-                            &invocation_label,
-                            input_scratch_bytes,
+                            &result_label,
+                            verify_scratch_bytes,
                         ));
                     }
                     Err(other) => {
@@ -6514,7 +6558,7 @@ impl InterpreterCore {
                 }
             }
         };
-        self.replace_pending_hostcall_result_label(Some(invocation_label.join(&lifecycle_label)))?;
+        self.replace_pending_hostcall_result_label(Some(result_label))?;
         Ok(Value::Bool(verified))
     }
 
@@ -6677,23 +6721,32 @@ impl InterpreterCore {
             }
         };
         let key_value = self.crypto_required_arg(args, 0, "private key handle")?;
-        let (key_algorithm, private_key, key_label) = self.crypto_key_pair_private(&key_value)?;
+        let prior_and_invocation_label = self.clone_dominant_label_with_temporary_budget(
+            previous.lifecycle_label(),
+            &invocation_label,
+            retained_state_bytes.saturating_add(invocation_label_bytes),
+        )?;
+        let prior_and_invocation_bytes = Self::estimate_label_bytes(&prior_and_invocation_label);
+        let (key_algorithm, private_key, key_label) =
+            self.crypto_key_pair_private(&key_value).map_err(|error| {
+                self.crypto_map_key_handle_error(
+                    error,
+                    &prior_and_invocation_label,
+                    retained_state_bytes
+                        .saturating_add(invocation_label_bytes)
+                        .saturating_add(prior_and_invocation_bytes),
+                )
+            })?;
         let requested_output_encoding = self.builtin_arg(args, 1)?;
         let key_scratch_bytes = u64::try_from(private_key.capacity())
             .unwrap_or(u64::MAX)
             .saturating_add(Self::estimate_label_bytes(&key_label))
             .saturating_add(invocation_label_bytes)
             .saturating_add(retained_state_bytes);
-        let prior_and_invocation_label = self.clone_dominant_label_with_temporary_budget(
-            previous.lifecycle_label(),
-            &invocation_label,
-            key_scratch_bytes,
-        )?;
         let result_label = self.clone_dominant_label_with_temporary_budget(
             &prior_and_invocation_label,
             &key_label,
-            key_scratch_bytes
-                .saturating_add(Self::estimate_label_bytes(&prior_and_invocation_label)),
+            key_scratch_bytes.saturating_add(prior_and_invocation_bytes),
         )?;
         let result_label_bytes = Self::estimate_label_bytes(&result_label);
         let output_encoding = match requested_output_encoding {
@@ -6735,10 +6788,15 @@ impl InterpreterCore {
             }
             CryptoKeyPairAlgorithm::EcP256 => {
                 if digest_algorithm != CryptoHashAlgorithm::Sha256 {
-                    return Err(InterpreterError::TypeError {
-                        expected: "a SHA-256 digest (\"sha256\" / \"SHA256\") for P-256 createSign in this engine slice".to_string(),
-                        got: format!("{digest_algorithm:?}"),
-                    });
+                    return Err(self.crypto_throw_node_error_with_temporary_budget(
+                        "TypeError",
+                        "ERR_CRYPTO_INVALID_DIGEST",
+                        format!(
+                            "Expected a SHA-256 digest (\"sha256\" / \"SHA256\") for P-256 createSign in this engine slice, got {digest_algorithm:?}"
+                        ),
+                        &result_label,
+                        key_scratch_bytes.saturating_add(result_label_bytes),
+                    ));
                 }
             }
         }
@@ -6851,26 +6909,43 @@ impl InterpreterCore {
         let key_value = self.crypto_required_arg(args, 0, "public or private key handle")?;
         let signature_value = self.crypto_required_arg(args, 1, "signature")?;
         let signature_encoding = self.builtin_arg(args, 2)?;
-        let (key_algorithm, public_key, key_label) = self.crypto_key_pair_public(&key_value)?;
-        let sig_bound = self
-            .crypto_update_input_allocation_bound(&signature_value, signature_encoding.as_ref())?;
-        let scratch_bytes = u64::try_from(public_key.capacity())
-            .unwrap_or(u64::MAX)
-            .saturating_add(Self::estimate_label_bytes(&key_label))
-            .saturating_add(invocation_label_bytes)
-            .saturating_add(retained_state_bytes)
-            .saturating_add(sig_bound);
         let prior_and_invocation_label = self.clone_dominant_label_with_temporary_budget(
             previous.lifecycle_label(),
             &invocation_label,
-            scratch_bytes,
+            retained_state_bytes.saturating_add(invocation_label_bytes),
         )?;
+        let prior_and_invocation_bytes = Self::estimate_label_bytes(&prior_and_invocation_label);
+        let (key_algorithm, public_key, key_label) =
+            self.crypto_key_pair_public(&key_value).map_err(|error| {
+                self.crypto_map_key_handle_error(
+                    error,
+                    &prior_and_invocation_label,
+                    retained_state_bytes
+                        .saturating_add(invocation_label_bytes)
+                        .saturating_add(prior_and_invocation_bytes),
+                )
+            })?;
+        let key_scratch_bytes = u64::try_from(public_key.capacity())
+            .unwrap_or(u64::MAX)
+            .saturating_add(Self::estimate_label_bytes(&key_label))
+            .saturating_add(invocation_label_bytes)
+            .saturating_add(retained_state_bytes);
         let result_label = self.clone_dominant_label_with_temporary_budget(
             &prior_and_invocation_label,
             &key_label,
-            scratch_bytes.saturating_add(Self::estimate_label_bytes(&prior_and_invocation_label)),
+            key_scratch_bytes.saturating_add(prior_and_invocation_bytes),
         )?;
         let result_label_bytes = Self::estimate_label_bytes(&result_label);
+        let sig_bound = self
+            .crypto_update_input_allocation_bound(&signature_value, signature_encoding.as_ref())
+            .map_err(|error| {
+                self.crypto_map_key_handle_error(
+                    error,
+                    &result_label,
+                    key_scratch_bytes.saturating_add(result_label_bytes),
+                )
+            })?;
+        let scratch_bytes = key_scratch_bytes.saturating_add(sig_bound);
         match key_algorithm {
             CryptoKeyPairAlgorithm::Ed25519 => {
                 return Err(self.crypto_throw_node_error_with_temporary_budget(
@@ -6883,10 +6958,15 @@ impl InterpreterCore {
             }
             CryptoKeyPairAlgorithm::EcP256 => {
                 if digest_algorithm != CryptoHashAlgorithm::Sha256 {
-                    return Err(InterpreterError::TypeError {
-                        expected: "a SHA-256 digest (\"sha256\" / \"SHA256\") for P-256 createVerify in this engine slice".to_string(),
-                        got: format!("{digest_algorithm:?}"),
-                    });
+                    return Err(self.crypto_throw_node_error_with_temporary_budget(
+                        "TypeError",
+                        "ERR_CRYPTO_INVALID_DIGEST",
+                        format!(
+                            "Expected a SHA-256 digest (\"sha256\" / \"SHA256\") for P-256 createVerify in this engine slice, got {digest_algorithm:?}"
+                        ),
+                        &result_label,
+                        scratch_bytes.saturating_add(result_label_bytes),
+                    ));
                 }
             }
         }
@@ -6900,7 +6980,14 @@ impl InterpreterCore {
                 .saturating_add(96),
         )?;
         let signature = Zeroizing::new(
-            self.crypto_update_input_bytes(&signature_value, signature_encoding.as_ref())?,
+            self.crypto_update_input_bytes(&signature_value, signature_encoding.as_ref())
+                .map_err(|error| {
+                    self.crypto_map_key_handle_error(
+                        error,
+                        &result_label,
+                        scratch_bytes.saturating_add(result_label_bytes),
+                    )
+                })?,
         );
         self.charge_crypto_work(Self::crypto_byte_work(
             input.len().saturating_add(signature.len()),
@@ -6938,17 +7025,44 @@ impl InterpreterCore {
         Ok(Value::Bool(verified))
     }
 
+    fn crypto_map_key_handle_error(
+        &mut self,
+        error: InterpreterError,
+        label: &Label,
+        already_owned_temporary_bytes: u64,
+    ) -> InterpreterError {
+        match error {
+            InterpreterError::TypeError { expected, got } => self
+                .crypto_throw_node_error_with_temporary_budget(
+                    "TypeError",
+                    "ERR_INVALID_ARG_TYPE",
+                    format!("Expected {expected}, got {got}"),
+                    label,
+                    already_owned_temporary_bytes,
+                ),
+            other => other,
+        }
+    }
+
     pub(super) fn require_null_ed25519_algorithm(
+        &mut self,
         value: Option<Value>,
         operation: &str,
-        _invocation_label: &Label,
+        error_label: &Label,
+        already_owned_temporary_bytes: u64,
     ) -> Result<(), InterpreterError> {
         match value {
             None | Some(Value::Undefined) | Some(Value::Null) => Ok(()),
-            Some(other) => Err(InterpreterError::TypeError {
-                expected: format!("null algorithm for Ed25519 {operation}"),
-                got: other.type_name().to_string(),
-            }),
+            Some(other) => Err(self.crypto_throw_node_error_with_temporary_budget(
+                "TypeError",
+                "ERR_INVALID_ARG_VALUE",
+                format!(
+                    "Expected null algorithm for Ed25519 {operation}, got {}",
+                    other.type_name()
+                ),
+                error_label,
+                already_owned_temporary_bytes,
+            )),
         }
     }
 
@@ -6958,7 +7072,8 @@ impl InterpreterCore {
     pub(super) fn require_sha256_p256_algorithm(
         &mut self,
         value: Option<Value>,
-        _invocation_label: &Label,
+        error_label: &Label,
+        already_owned_temporary_bytes: u64,
     ) -> Result<(), InterpreterError> {
         match value {
             Some(Value::Str(name))
@@ -6968,13 +7083,18 @@ impl InterpreterCore {
             {
                 Ok(())
             }
-            other => Err(InterpreterError::TypeError {
-                expected: "a SHA-256 digest (\"sha256\" / \"SHA256\") for P-256 sign/verify in this engine slice"
-                    .to_string(),
-                got: other
-                    .map(|value| value.type_name().to_string())
-                    .unwrap_or_else(|| "null".to_string()),
-            }),
+            other => Err(self.crypto_throw_node_error_with_temporary_budget(
+                "TypeError",
+                "ERR_CRYPTO_INVALID_DIGEST",
+                format!(
+                    "Expected a SHA-256 digest (\"sha256\" / \"SHA256\") for P-256 sign/verify in this engine slice, got {}",
+                    other
+                        .map(|value| value.type_name().to_string())
+                        .unwrap_or_else(|| "null".to_string())
+                ),
+                error_label,
+                already_owned_temporary_bytes,
+            )),
         }
     }
 

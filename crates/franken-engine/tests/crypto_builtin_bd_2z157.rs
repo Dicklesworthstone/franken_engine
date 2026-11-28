@@ -2262,3 +2262,223 @@ fn streaming_create_sign_and_create_verify_p256_lifecycle_and_ifc_bd_53l89() {
         "createVerify verdict over Secret input must remain Secret: {leak_verify_error}"
     );
 }
+
+/// bd-53l89: caught TypeError / RangeError paths across streaming
+/// `createSign`/`createVerify` and one-shot `sign`/`verify` must preserve
+/// key/lifecycle/invocation IFC labels on the thrown exception so secret
+/// provenance cannot escape through a `catch (e)` binding to a public sink,
+/// while keeping all-public errors at `Label::Public`.
+#[test]
+fn asymmetric_crypto_error_paths_preserve_ifc_exception_labels_bd_53l89() {
+    use frankenengine_engine::ast::ParseGoal;
+    use frankenengine_engine::baseline_interpreter::{InterpreterConfig, InterpreterCore, Value};
+    use frankenengine_engine::capability::CapabilityProfile;
+    use frankenengine_engine::ir_contract::Ir0Module;
+    use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+    use frankenengine_engine::parser::{CanonicalEs2020Parser, Es2020Parser};
+
+    // 1. Direct runtime InterpreterCore completion_label check across every
+    //    fixed error path: static lowering succeeds (no sink), the catch block
+    //    executes at runtime and returns `e.name + ':' + e.code`, and
+    //    `result.completion_label` proves the exact runtime exception label.
+    for (case_name, entropy, expected_tag, expected_label, source) in [
+        (
+            "public_control_wrong_key_stays_public",
+            vec![],
+            "TypeError:ERR_INVALID_ARG_TYPE",
+            Label::Public,
+            "const crypto = require('crypto'); \
+             const s = crypto.createSign('sha256'); \
+             s.update('public'); \
+             let out = ''; \
+             try { s.sign(123); } catch (e) { out = e.name + ':' + e.code; } \
+             out;",
+        ),
+        (
+            "createSign_p256_non_sha256_digest_secret",
+            vec![vec![0x42; 32]],
+            "TypeError:ERR_CRYPTO_INVALID_DIGEST",
+            Label::Secret,
+            "const crypto = require('crypto'); \
+             const ec = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }); \
+             const s = crypto.createSign('sha512'); \
+             s.update('public-msg'); \
+             let out = ''; \
+             try { s.sign(ec.privateKey); } catch (e) { out = e.name + ':' + e.code; } \
+             out;",
+        ),
+        (
+            "createVerify_p256_non_sha256_digest_secret",
+            vec![vec![0x42; 32]],
+            "TypeError:ERR_CRYPTO_INVALID_DIGEST",
+            Label::Secret,
+            "const crypto = require('crypto'); \
+             const ec = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }); \
+             const sig = crypto.sign('sha256', Buffer.from('msg'), ec.privateKey); \
+             const v = crypto.createVerify('sha512'); \
+             v.update('msg'); \
+             let out = ''; \
+             try { v.verify(ec.publicKey, sig); } catch (e) { out = e.name + ':' + e.code; } \
+             out;",
+        ),
+        (
+            "createSign_wrong_key_with_runtime_secret_input",
+            vec![vec![0x33; 16]],
+            "TypeError:ERR_INVALID_ARG_TYPE",
+            Label::Secret,
+            "const crypto = require('crypto'); \
+             const secret = Buffer.alloc(16); \
+             crypto.randomFillSync(secret); \
+             const s = crypto.createSign('sha256'); \
+             s.update(secret); \
+             let out = ''; \
+             try { s.sign(123); } catch (e) { out = e.name + ':' + e.code; } \
+             out;",
+        ),
+        (
+            "createVerify_invalid_signature_encoding_with_runtime_secret_input",
+            vec![vec![0x42; 32], vec![0x33; 16]],
+            "TypeError:ERR_INVALID_ARG_TYPE",
+            Label::Secret,
+            "const crypto = require('crypto'); \
+             const ec = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }); \
+             const secret = Buffer.alloc(16); \
+             crypto.randomFillSync(secret); \
+             const v = crypto.createVerify('sha256'); \
+             v.update(secret); \
+             let out = ''; \
+             try { v.verify(ec.publicKey, 'abcd', 'bogus-enc'); } catch (e) { out = e.name + ':' + e.code; } \
+             out;",
+        ),
+        (
+            "sync_sign_p256_non_sha256_digest_secret",
+            vec![vec![0x42; 32]],
+            "TypeError:ERR_CRYPTO_INVALID_DIGEST",
+            Label::Secret,
+            "const crypto = require('crypto'); \
+             const ec = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }); \
+             let out = ''; \
+             try { crypto.sign('sha512', Buffer.from('public'), ec.privateKey); } catch (e) { out = e.name + ':' + e.code; } \
+             out;",
+        ),
+        (
+            "sync_verify_p256_non_sha256_digest_secret",
+            vec![vec![0x42; 32]],
+            "TypeError:ERR_CRYPTO_INVALID_DIGEST",
+            Label::Secret,
+            "const crypto = require('crypto'); \
+             const ec = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }); \
+             let out = ''; \
+             try { crypto.verify('sha512', Buffer.from('public'), ec.publicKey, Buffer.from([1])); } catch (e) { out = e.name + ':' + e.code; } \
+             out;",
+        ),
+        (
+            "sync_sign_ed25519_non_null_digest_secret",
+            vec![vec![0x42; 32]],
+            "TypeError:ERR_INVALID_ARG_VALUE",
+            Label::Secret,
+            "const crypto = require('crypto'); \
+             const ed = crypto.generateKeyPairSync('ed25519'); \
+             let out = ''; \
+             try { crypto.sign('sha256', Buffer.from('public'), ed.privateKey); } catch (e) { out = e.name + ':' + e.code; } \
+             out;",
+        ),
+        (
+            "sync_verify_p256_malformed_der_secret_key",
+            vec![vec![0x42; 32]],
+            "RangeError:ERR_CRYPTO_INVALID_SIGNATURE",
+            Label::Secret,
+            "const crypto = require('crypto'); \
+             const ec = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }); \
+             let out = ''; \
+             try { crypto.verify('sha256', Buffer.from('public'), ec.publicKey, Buffer.from([0x00])); } catch (e) { out = e.name + ':' + e.code; } \
+             out;",
+        ),
+    ] {
+        let parser = CanonicalEs2020Parser;
+        let tree = parser
+            .parse(source, ParseGoal::Script)
+            .unwrap_or_else(|err| panic!("{case_name}: parse failed: {err}"));
+        let ir0 = Ir0Module::from_syntax_tree(tree, format!("{case_name}.js"));
+        let lowered = lower_ir0_to_ir3(
+            &ir0,
+            &LoweringContext::new("trace-53l89-ifc", "decision-53l89-ifc", "policy-53l89-ifc"),
+        )
+        .unwrap_or_else(|err| panic!("{case_name}: lowering failed: {err}"));
+
+        let expected_calls = entropy.len();
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.granted_capabilities = CapabilityProfile::full().capabilities().clone();
+        let provider = Arc::new(ScriptedRandomHostIo::bytes(entropy));
+        let mut core = InterpreterCore::new(config, "trace-53l89-ifc");
+        core.set_host_io(provider.clone(), None);
+        let result = core
+            .execute(&lowered.ir3)
+            .unwrap_or_else(|err| panic!("{case_name}: execution failed: {err:?}"));
+        assert_eq!(
+            provider.calls.load(Ordering::Acquire),
+            expected_calls,
+            "{case_name}: unexpected entropy draw count"
+        );
+        assert_eq!(
+            result.value,
+            Value::str(expected_tag),
+            "{case_name}: unexpected caught error tag"
+        );
+        assert_eq!(
+            result.completion_label, expected_label,
+            "{case_name}: caught error completion label mismatch"
+        );
+    }
+
+    // 2. End-to-end runtime sink denial via ExecutionOrchestrator: statically
+    //    Public `Buffer.alloc(16)` mutated by `randomFillSync` lowers cleanly
+    //    to IR3, enters `catch (e)` at runtime, and is refused at `console.log`
+    //    with `CapabilityDenied` (`:confidentiality`) and zero leaked output.
+    for (case_name, leak_source) in [
+        (
+            "orchestrated_createSign_wrong_key_runtime_secret_sink_denial",
+            "const crypto = require('crypto'); \
+             const secret = Buffer.alloc(16); \
+             crypto.randomFillSync(secret); \
+             const s = crypto.createSign('sha256'); \
+             s.update(secret); \
+             try { s.sign(123); } catch (e) { console.log(e.name); }",
+        ),
+        (
+            "orchestrated_createVerify_wrong_key_runtime_secret_sink_denial",
+            "const crypto = require('crypto'); \
+             const secret = Buffer.alloc(16); \
+             crypto.randomFillSync(secret); \
+             const v = crypto.createVerify('sha256'); \
+             v.update(secret); \
+             try { v.verify(123, 'abcd'); } catch (e) { console.log(e.name); }",
+        ),
+    ] {
+        let provider = Arc::new(ScriptedRandomHostIo::bytes([vec![0x33; 16]]));
+        let recorder: Arc<dyn HostIoRecorder> = Arc::new(InMemoryHostIoTranscript::recording());
+        let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
+        orchestrator.set_host_io(provider.clone(), Some(recorder));
+        let error = orchestrator
+            .execute(&crypto_package(leak_source, true))
+            .expect_err("caught Secret-labeled crypto error must not reach public console");
+        let primary_error = error.primary_error();
+        assert!(
+            matches!(
+                primary_error,
+                OrchestratorError::Interpreter(InterpreterError::CapabilityDenied { capability })
+                    if capability.ends_with(":confidentiality")
+            ),
+            "{case_name}: expected runtime confidentiality CapabilityDenied, got {primary_error:?}"
+        );
+        assert_eq!(
+            provider.calls.load(Ordering::Acquire),
+            1,
+            "{case_name}: entropy draw must have occurred before runtime IFC denial"
+        );
+        assert!(
+            orchestrator.last_failed_console_output().is_empty(),
+            "{case_name}: console output must remain empty on IFC denial"
+        );
+    }
+}

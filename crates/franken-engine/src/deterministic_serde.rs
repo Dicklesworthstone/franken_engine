@@ -348,19 +348,40 @@ pub fn encode_value(value: &CanonicalValue) -> Vec<u8> {
     buf
 }
 
+/// Compute the SHA-256 [`ContentHash`] of `value`'s canonical encoding by
+/// streaming directly into a hasher without allocating an intermediate byte
+/// buffer.
+pub fn hash_value(value: &CanonicalValue) -> ContentHash {
+    let mut writer = CanonicalWriter::hasher();
+    writer.value(value);
+    writer.finish_hash()
+}
+
 /// Destination for canonical bytes: an owned encoding or an incremental hash.
 /// Both sinks consume the identical tagged, length-prefixed byte sequence.
 pub(crate) trait CanonicalSink {
     fn append(&mut self, bytes: &[u8]);
+
+    #[inline]
+    fn append_byte(&mut self, byte: u8) {
+        self.append(&[byte]);
+    }
 }
 
 impl CanonicalSink for Vec<u8> {
+    #[inline]
     fn append(&mut self, bytes: &[u8]) {
         self.extend_from_slice(bytes);
+    }
+
+    #[inline]
+    fn append_byte(&mut self, byte: u8) {
+        self.push(byte);
     }
 }
 
 impl CanonicalSink for Sha256 {
+    #[inline]
     fn append(&mut self, bytes: &[u8]) {
         Digest::update(self, bytes);
     }
@@ -383,10 +404,6 @@ impl CanonicalWriter<Vec<u8>> {
     pub(crate) fn finish(self) -> Vec<u8> {
         self.sink
     }
-
-    pub(crate) fn value(&mut self, value: &CanonicalValue) {
-        encode_into(&mut self.sink, value);
-    }
 }
 
 impl CanonicalWriter<Sha256> {
@@ -402,13 +419,17 @@ impl CanonicalWriter<Sha256> {
 }
 
 impl<S: CanonicalSink> CanonicalWriter<S> {
+    pub(crate) fn value(&mut self, value: &CanonicalValue) {
+        encode_into_sink(&mut self.sink, value);
+    }
+
     pub(crate) fn u64(&mut self, value: u64) {
-        self.sink.append(&[TAG_U64]);
+        self.sink.append_byte(TAG_U64);
         self.sink.append(&value.to_be_bytes());
     }
 
     pub(crate) fn i64(&mut self, value: i64) {
-        self.sink.append(&[TAG_I64]);
+        self.sink.append_byte(TAG_I64);
         self.sink.append(&value.to_be_bytes());
     }
 
@@ -417,16 +438,16 @@ impl<S: CanonicalSink> CanonicalWriter<S> {
     }
 
     pub(crate) fn null(&mut self) {
-        self.sink.append(&[TAG_NULL]);
+        self.sink.append_byte(TAG_NULL);
     }
 
     pub(crate) fn string(&mut self, value: &str) {
-        self.sink.append(&[TAG_STRING]);
+        self.sink.append_byte(TAG_STRING);
         self.key(value);
     }
 
     pub(crate) fn bytes(&mut self, value: &[u8]) {
-        self.sink.append(&[TAG_BYTES]);
+        self.sink.append_byte(TAG_BYTES);
         self.length_prefixed_bytes(value);
     }
 
@@ -450,7 +471,7 @@ impl<S: CanonicalSink> CanonicalWriter<S> {
 
     fn container_header(&mut self, tag: u8, len: usize) -> usize {
         let clamped = len.min(u32::MAX as usize);
-        self.sink.append(&[tag]);
+        self.sink.append_byte(tag);
         self.sink.append(&(clamped as u32).to_be_bytes());
         clamped
     }
@@ -569,6 +590,42 @@ mod writer_tests {
             );
         }
     }
+
+    #[test]
+    fn hash_value_and_writer_value_match_encode_value_for_all_variants() {
+        let nested_map = CanonicalValue::map_from_entries([
+            ("alpha", CanonicalValue::U64(42)),
+            ("beta", CanonicalValue::I64(-99)),
+            ("delta", CanonicalValue::Bool(false)),
+            ("epsilon", CanonicalValue::Bytes(vec![0, 1, 254, 255])),
+            ("gamma", CanonicalValue::str("é🚀\0")),
+            ("omega", CanonicalValue::Null),
+            ("pi", CanonicalValue::Float(CanonicalF64::new(-0.0))),
+            ("nan", CanonicalValue::Float(CanonicalF64::new(f64::NAN))),
+            (
+                "zeta",
+                CanonicalValue::Array(vec![
+                    CanonicalValue::map_from_entries([
+                        ("k2", CanonicalValue::Bool(true)),
+                        ("k1", CanonicalValue::U64(7)),
+                    ]),
+                    CanonicalValue::Array(Vec::new()),
+                    CanonicalValue::Map(BTreeMap::new()),
+                ]),
+            ),
+        ]);
+        let encoded = encode_value(&nested_map);
+        let expected_hash = ContentHash::compute(&encoded);
+        assert_eq!(hash_value(&nested_map), expected_hash);
+
+        let mut vec_writer = CanonicalWriter::new();
+        vec_writer.value(&nested_map);
+        assert_eq!(vec_writer.finish(), encoded);
+
+        let mut hash_writer = CanonicalWriter::hasher();
+        hash_writer.value(&nested_map);
+        assert_eq!(hash_writer.finish_hash(), expected_hash);
+    }
 }
 
 #[cfg(feature = "_h4_profile")]
@@ -578,9 +635,94 @@ fn encode_into(buf: &mut Vec<u8>, value: &CanonicalValue) {
 
 #[cfg(not(feature = "_h4_profile"))]
 fn encode_into(buf: &mut Vec<u8>, value: &CanonicalValue) {
-    encode_into_impl(buf, value);
+    encode_into_sink(buf, value);
 }
 
+fn encode_into_sink<S: CanonicalSink>(sink: &mut S, value: &CanonicalValue) {
+    enum EncodeWork<'a> {
+        Value(&'a CanonicalValue),
+        MapKey(&'a str),
+    }
+
+    let mut stack = vec![EncodeWork::Value(value)];
+    while let Some(work) = stack.pop() {
+        match work {
+            EncodeWork::MapKey(key) => {
+                let key_bytes = key.as_bytes();
+                let key_clamped = key_bytes.len().min(u32::MAX as usize);
+                sink.append(&(key_clamped as u32).to_be_bytes());
+                sink.append(&key_bytes[..key_clamped]);
+            }
+            EncodeWork::Value(current) => match current {
+                CanonicalValue::U64(v) => {
+                    sink.append_byte(TAG_U64);
+                    sink.append(&v.to_be_bytes());
+                }
+                CanonicalValue::I64(v) => {
+                    sink.append_byte(TAG_I64);
+                    sink.append(&v.to_be_bytes());
+                }
+                CanonicalValue::Bool(v) => {
+                    sink.append(&[TAG_BOOL, u8::from(*v)]);
+                }
+                CanonicalValue::Bytes(v) => {
+                    sink.append_byte(TAG_BYTES);
+                    // Clamp length to u32::MAX and only write that many bytes so
+                    // the encoded length prefix matches the data that follows,
+                    // preventing decode-cursor misalignment on roundtrip.
+                    let clamped = v.len().min(u32::MAX as usize);
+                    sink.append(&(clamped as u32).to_be_bytes());
+                    sink.append(&v[..clamped]);
+                }
+                CanonicalValue::String(v) => {
+                    sink.append_byte(TAG_STRING);
+                    let bytes = v.as_bytes();
+                    let clamped = bytes.len().min(u32::MAX as usize);
+                    sink.append(&(clamped as u32).to_be_bytes());
+                    sink.append(&bytes[..clamped]);
+                }
+                CanonicalValue::Array(items) => {
+                    sink.append_byte(TAG_ARRAY);
+                    let clamped = items.len().min(u32::MAX as usize);
+                    sink.append(&(clamped as u32).to_be_bytes());
+                    for item in items[..clamped].iter().rev() {
+                        stack.push(EncodeWork::Value(item));
+                    }
+                }
+                CanonicalValue::Map(entries) => {
+                    sink.append_byte(TAG_MAP);
+                    // BTreeMap guarantees lexicographic ordering and implements
+                    // DoubleEndedIterator, so reversing avoids a temporary Vec
+                    // allocation on every map node.
+                    let clamped = entries.len().min(u32::MAX as usize);
+                    sink.append(&(clamped as u32).to_be_bytes());
+                    if entries.len() <= clamped {
+                        for (key, val) in entries.iter().rev() {
+                            stack.push(EncodeWork::Value(val));
+                            stack.push(EncodeWork::MapKey(key.as_str()));
+                        }
+                    } else {
+                        let pairs: Vec<(&String, &CanonicalValue)> =
+                            entries.iter().take(clamped).collect();
+                        for (key, val) in pairs.into_iter().rev() {
+                            stack.push(EncodeWork::Value(val));
+                            stack.push(EncodeWork::MapKey(key.as_str()));
+                        }
+                    }
+                }
+                CanonicalValue::Null => {
+                    sink.append_byte(TAG_NULL);
+                }
+                CanonicalValue::Float(v) => {
+                    sink.append_byte(TAG_F64);
+                    sink.append(&v.to_bits().to_be_bytes());
+                }
+            },
+        }
+    }
+}
+
+#[cfg(feature = "_h4_profile")]
 fn encode_into_impl(buf: &mut Vec<u8>, value: &CanonicalValue) {
     enum EncodeWork<'a> {
         Value(&'a CanonicalValue),
@@ -611,29 +753,11 @@ fn encode_into_impl(buf: &mut Vec<u8>, value: &CanonicalValue) {
                 }
                 CanonicalValue::Bytes(v) => {
                     buf.push(TAG_BYTES);
-                    #[cfg(feature = "_h4_profile")]
                     _h4_phase_write_field_bytes(buf, v);
-                    #[cfg(not(feature = "_h4_profile"))]
-                    {
-                        // Clamp length to u32::MAX and only write that many bytes so
-                        // the encoded length prefix matches the data that follows,
-                        // preventing decode-cursor misalignment on roundtrip.
-                        let clamped = v.len().min(u32::MAX as usize);
-                        buf.extend_from_slice(&(clamped as u32).to_be_bytes());
-                        buf.extend_from_slice(&v[..clamped]);
-                    }
                 }
                 CanonicalValue::String(v) => {
                     buf.push(TAG_STRING);
-                    #[cfg(feature = "_h4_profile")]
                     _h4_phase_write_field_bytes(buf, v.as_bytes());
-                    #[cfg(not(feature = "_h4_profile"))]
-                    {
-                        let bytes = v.as_bytes();
-                        let clamped = bytes.len().min(u32::MAX as usize);
-                        buf.extend_from_slice(&(clamped as u32).to_be_bytes());
-                        buf.extend_from_slice(&bytes[..clamped]);
-                    }
                 }
                 CanonicalValue::Array(items) => {
                     buf.push(TAG_ARRAY);
@@ -644,21 +768,7 @@ fn encode_into_impl(buf: &mut Vec<u8>, value: &CanonicalValue) {
                     }
                 }
                 CanonicalValue::Map(entries) => {
-                    #[cfg(feature = "_h4_profile")]
                     _h4_phase_encode_map_entries(buf, entries);
-                    #[cfg(not(feature = "_h4_profile"))]
-                    {
-                        buf.push(TAG_MAP);
-                        // BTreeMap guarantees lexicographic ordering.
-                        let clamped = entries.len().min(u32::MAX as usize);
-                        buf.extend_from_slice(&(clamped as u32).to_be_bytes());
-                        let pairs: Vec<(&String, &CanonicalValue)> =
-                            entries.iter().take(clamped).collect();
-                        for (key, val) in pairs.into_iter().rev() {
-                            stack.push(EncodeWork::Value(val));
-                            stack.push(EncodeWork::MapKey(key.as_str()));
-                        }
-                    }
                 }
                 CanonicalValue::Null => {
                     buf.push(TAG_NULL);

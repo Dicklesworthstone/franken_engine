@@ -20,9 +20,11 @@
 use std::collections::BTreeMap;
 
 use frankenengine_engine::deterministic_serde::{
-    CanonicalValue, SchemaDefinition, SchemaHash, SchemaRegistry, SerdeError, canonical_hash,
-    decode_value, deserialize_with_schema, encode_value, serialize_with_schema,
+    CanonicalF64, CanonicalValue, SchemaDefinition, SchemaHash, SchemaRegistry, SerdeError,
+    canonical_hash, decode_value, deserialize_with_schema, encode_value, hash_value,
+    serialize_with_schema,
 };
+use frankenengine_engine::hash_tiers::ContentHash;
 use proptest::prelude::*;
 
 // ---------------------------------------------------------------------------
@@ -1768,4 +1770,54 @@ fn enrichment_registry_three_schemas_all_lookup_ok() {
     assert_eq!(reg.lookup(&h1).unwrap().name, "A");
     assert_eq!(reg.lookup(&h2).unwrap().name, "B");
     assert_eq!(reg.lookup(&h3).unwrap().name, "C");
+}
+
+#[test]
+fn streaming_hash_value_matches_encode_value_for_all_variants_and_deep_nesting() {
+    let mut inner = BTreeMap::new();
+    inner.insert("z_last".to_string(), CanonicalValue::Bool(true));
+    inner.insert("a_first".to_string(), CanonicalValue::U64(7));
+
+    let mut root = BTreeMap::new();
+    root.insert("alpha".to_string(), CanonicalValue::U64(42));
+    root.insert("beta".to_string(), CanonicalValue::I64(-99));
+    root.insert("delta".to_string(), CanonicalValue::Bool(false));
+    root.insert(
+        "epsilon".to_string(),
+        CanonicalValue::Bytes(vec![0, 1, 254, 255]),
+    );
+    root.insert(
+        "gamma".to_string(),
+        CanonicalValue::String("é🚀\0".to_string()),
+    );
+    root.insert("omega".to_string(), CanonicalValue::Null);
+    root.insert(
+        "pi".to_string(),
+        CanonicalValue::Float(CanonicalF64::new(-0.0)),
+    );
+    root.insert(
+        "nan".to_string(),
+        CanonicalValue::Float(CanonicalF64::new(f64::NAN)),
+    );
+    root.insert(
+        "zeta".to_string(),
+        CanonicalValue::Array(vec![
+            CanonicalValue::Map(inner),
+            CanonicalValue::Array(Vec::new()),
+            CanonicalValue::Map(BTreeMap::new()),
+        ]),
+    );
+
+    let value = CanonicalValue::Map(root);
+    let encoded = encode_value(&value);
+    assert_eq!(hash_value(&value), ContentHash::compute(&encoded));
+    assert_eq!(decode_value(&encoded).unwrap(), value);
+
+    // Verify iterative streaming encoder matches encode_value across deep nesting.
+    let mut deep = CanonicalValue::U64(99);
+    for _ in 0..256 {
+        deep = CanonicalValue::Array(vec![deep]);
+    }
+    let deep_encoded = encode_value(&deep);
+    assert_eq!(hash_value(&deep), ContentHash::compute(&deep_encoded));
 }

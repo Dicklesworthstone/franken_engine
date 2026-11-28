@@ -1,5 +1,6 @@
 //! Integration tests for ir_contract (bd-1wa).
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,
@@ -14,7 +15,8 @@
 )]
 
 use frankenengine_engine::ast::{
-    Expression, ExpressionStatement, ParseGoal, SourceSpan, Statement, SyntaxTree,
+    Expression, ExpressionStatement, FunctionSourceText, ParseGoal, SourceSpan, Statement,
+    SyntaxTree,
 };
 use frankenengine_engine::deterministic_serde::CanonicalValue;
 use frankenengine_engine::hash_tiers::ContentHash;
@@ -2403,4 +2405,55 @@ fn enrichment_module_headers_have_correct_levels() {
 
     let ir4 = Ir4Module::new(h, "t.js");
     assert_eq!(ir4.header.level, IrLevel::Ir4);
+}
+
+#[test]
+fn streaming_content_hash_matches_canonical_bytes_across_all_ir_levels() {
+    let ir0 = make_ir0();
+    assert_eq!(
+        ir0.content_hash(),
+        ContentHash::compute(&ir0.canonical_bytes())
+    );
+
+    let ir1 = make_ir1(ir0.content_hash());
+    assert_eq!(
+        ir1.content_hash(),
+        ContentHash::compute(&ir1.canonical_bytes())
+    );
+
+    let ir2 = make_ir2(ir1.content_hash());
+    assert_eq!(
+        ir2.content_hash(),
+        ContentHash::compute(&ir2.canonical_bytes())
+    );
+
+    let mut ir3 = make_ir3(ir2.content_hash());
+    assert_eq!(
+        ir3.content_hash(),
+        ContentHash::compute(&ir3.canonical_bytes())
+    );
+
+    // Exercise all optional Ir3Module metadata branches through streaming module_hash.
+    ir3.function_lengths.insert(0, 2);
+    ir3.function_sources.insert(
+        0,
+        FunctionSourceText::from("function f(a, b) { return a + b; }"),
+    );
+    ir3.sloppy_functions.insert(0, true);
+    ir3.specialization = Some(SpecializationLinkage {
+        proof_input_ids: vec!["proof-a".to_string(), "proof-b".to_string()],
+        optimization_class: "inline_cache".to_string(),
+        validity_epoch: 7,
+        rollback_token: ContentHash::compute(b"rollback-token"),
+    });
+    assert_eq!(
+        ir3.content_hash(),
+        ContentHash::compute(&ir3.canonical_bytes())
+    );
+
+    let ir4 = make_ir4(ir3.content_hash());
+    assert_eq!(
+        ir4.content_hash(),
+        ContentHash::compute(&ir4.canonical_bytes())
+    );
 }

@@ -219,11 +219,17 @@ impl Ir0Module {
     }
 
     pub fn canonical_bytes(&self) -> Vec<u8> {
-        deterministic_serde::encode_value(&self.canonical_value())
+        let value = self.canonical_value();
+        let bytes = deterministic_serde::encode_value(&value);
+        deterministic_serde::drop_canonical_value_iteratively(value);
+        bytes
     }
 
     pub fn content_hash(&self) -> ContentHash {
-        ContentHash::compute(&self.canonical_bytes())
+        let value = self.canonical_value();
+        let hash = deterministic_serde::hash_value(&value);
+        deterministic_serde::drop_canonical_value_iteratively(value);
+        hash
     }
 }
 
@@ -1345,11 +1351,17 @@ impl Ir1Module {
     }
 
     pub fn canonical_bytes(&self) -> Vec<u8> {
-        deterministic_serde::encode_value(&self.canonical_value())
+        let value = self.canonical_value();
+        let bytes = deterministic_serde::encode_value(&value);
+        deterministic_serde::drop_canonical_value_iteratively(value);
+        bytes
     }
 
     pub fn content_hash(&self) -> ContentHash {
-        ContentHash::compute(&self.canonical_bytes())
+        let value = self.canonical_value();
+        let hash = deterministic_serde::hash_value(&value);
+        deterministic_serde::drop_canonical_value_iteratively(value);
+        hash
     }
 }
 
@@ -1536,11 +1548,17 @@ impl Ir2Module {
     }
 
     pub fn canonical_bytes(&self) -> Vec<u8> {
-        deterministic_serde::encode_value(&self.canonical_value())
+        let value = self.canonical_value();
+        let bytes = deterministic_serde::encode_value(&value);
+        deterministic_serde::drop_canonical_value_iteratively(value);
+        bytes
     }
 
     pub fn content_hash(&self) -> ContentHash {
-        ContentHash::compute(&self.canonical_bytes())
+        let value = self.canonical_value();
+        let hash = deterministic_serde::hash_value(&value);
+        deterministic_serde::drop_canonical_value_iteratively(value);
+        hash
     }
 }
 
@@ -2990,7 +3008,7 @@ impl Ir3Module {
     }
 
     pub fn content_hash(&self) -> ContentHash {
-        ContentHash::compute(&self.canonical_bytes())
+        canonical::module_hash(self)
     }
 }
 
@@ -3204,11 +3222,17 @@ impl Ir4Module {
     }
 
     pub fn canonical_bytes(&self) -> Vec<u8> {
-        deterministic_serde::encode_value(&self.canonical_value())
+        let value = self.canonical_value();
+        let bytes = deterministic_serde::encode_value(&value);
+        deterministic_serde::drop_canonical_value_iteratively(value);
+        bytes
     }
 
     pub fn content_hash(&self) -> ContentHash {
-        ContentHash::compute(&self.canonical_bytes())
+        let value = self.canonical_value();
+        let hash = deterministic_serde::hash_value(&value);
+        deterministic_serde::drop_canonical_value_iteratively(value);
+        hash
     }
 }
 

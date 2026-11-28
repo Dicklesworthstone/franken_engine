@@ -332,9 +332,13 @@ fn every_opcode_preserves_reference_bytes_and_hash() {
             let mut writer = CanonicalWriter::new();
             instruction(&mut writer, &op);
             let actual = writer.finish();
+            let mut hasher = CanonicalWriter::hasher();
+            instruction(&mut hasher, &op);
+            let streamed_hash = hasher.finish_hash();
             let reference_value = op.canonical_value();
             let expected = encode_value(&reference_value);
             assert_eq!(actual, expected, "{op:?}");
+            assert_eq!(streamed_hash, ContentHash::compute(&expected), "{op:?}");
             assert_eq!(
                 ContentHash::compute(&actual),
                 ContentHash::compute(&expected)

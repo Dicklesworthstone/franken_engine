@@ -6,7 +6,7 @@
 //! remaining whole-module tree of owned maps, strings and arrays per hash.
 
 use super::{Ir3FunctionDesc, Ir3Instruction, Ir3Module, RegRange};
-use crate::deterministic_serde::CanonicalWriter;
+use crate::deterministic_serde::{CanonicalSink, CanonicalWriter};
 use crate::hash_tiers::ContentHash;
 use crate::import_attributes::ImportAttributes;
 use crate::js_string::JsString;
@@ -70,7 +70,10 @@ impl From<Option<u32>> for Field<'_> {
     }
 }
 
-fn fields<const N: usize>(writer: &mut CanonicalWriter, mut entries: [(&str, Field<'_>); N]) {
+fn fields<S: CanonicalSink, const N: usize>(
+    writer: &mut CanonicalWriter<S>,
+    mut entries: [(&str, Field<'_>); N],
+) {
     // The largest instruction has six fields. Sorting its borrowed stack
     // array replaces N owned keys and a BTreeMap without changing key order.
     entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
@@ -101,7 +104,7 @@ fn fields<const N: usize>(writer: &mut CanonicalWriter, mut entries: [(&str, Fie
     }
 }
 
-fn instruction(writer: &mut CanonicalWriter, instruction: &Ir3Instruction) {
+fn instruction<S: CanonicalSink>(writer: &mut CanonicalWriter<S>, instruction: &Ir3Instruction) {
     use Ir3Instruction::*;
 
     macro_rules! emit {
@@ -432,7 +435,7 @@ fn instruction(writer: &mut CanonicalWriter, instruction: &Ir3Instruction) {
     }
 }
 
-fn string(writer: &mut CanonicalWriter, value: &JsString) {
+fn string<S: CanonicalSink>(writer: &mut CanonicalWriter<S>, value: &JsString) {
     if let Some(text) = value.as_str() {
         writer.string(text);
     } else {
@@ -445,7 +448,7 @@ fn string(writer: &mut CanonicalWriter, value: &JsString) {
     }
 }
 
-fn function(writer: &mut CanonicalWriter, value: &Ir3FunctionDesc) {
+fn function<S: CanonicalSink>(writer: &mut CanonicalWriter<S>, value: &Ir3FunctionDesc) {
     // rest_param_index is intentionally excluded by the existing contract.
     fields(
         writer,
@@ -462,8 +465,7 @@ fn function(writer: &mut CanonicalWriter, value: &Ir3FunctionDesc) {
     );
 }
 
-pub(super) fn module_bytes(module: &Ir3Module) -> Vec<u8> {
-    let mut writer = CanonicalWriter::new();
+fn write_module<S: CanonicalSink>(writer: &mut CanonicalWriter<S>, module: &Ir3Module) {
     let has_lengths = !module.function_lengths.is_empty();
     let has_sources = !module.function_sources.is_empty();
     let has_sloppy = !module.sloppy_functions.is_empty();
@@ -476,7 +478,7 @@ pub(super) fn module_bytes(module: &Ir3Module) -> Vec<u8> {
     writer.key("constant_pool");
     let count = writer.array_header(module.constant_pool.len());
     for value in module.constant_pool.iter().take(count) {
-        string(&mut writer, value);
+        string(writer, value);
     }
     if has_lengths {
         writer.key("function_lengths");
@@ -499,14 +501,14 @@ pub(super) fn module_bytes(module: &Ir3Module) -> Vec<u8> {
     writer.key("function_table");
     let count = writer.array_header(module.function_table.len());
     for value in module.function_table.iter().take(count) {
-        function(&mut writer, value);
+        function(writer, value);
     }
     writer.key("header");
     writer.value(&module.header.canonical_value());
     writer.key("instructions");
     let count = writer.array_header(module.instructions.len());
     for value in module.instructions.iter().take(count) {
-        instruction(&mut writer, value);
+        instruction(writer, value);
     }
     writer.key("required_capabilities");
     let count = writer.array_header(module.required_capabilities.len());
@@ -528,7 +530,18 @@ pub(super) fn module_bytes(module: &Ir3Module) -> Vec<u8> {
     } else {
         writer.null();
     }
+}
+
+pub(super) fn module_bytes(module: &Ir3Module) -> Vec<u8> {
+    let mut writer = CanonicalWriter::new();
+    write_module(&mut writer, module);
     writer.finish()
+}
+
+pub(super) fn module_hash(module: &Ir3Module) -> ContentHash {
+    let mut writer = CanonicalWriter::hasher();
+    write_module(&mut writer, module);
+    writer.finish_hash()
 }
 
 #[cfg(test)]

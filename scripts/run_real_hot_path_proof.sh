@@ -27,7 +27,8 @@ policy_id="policy-real-hot-path-proof-v1"
 component="real_hot_path_proof"
 bead_id="bd-t5k40.3"
 
-toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
+pinned_toolchain="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${root_dir}/rust-toolchain.toml" 2>/dev/null | head -n 1 || true)"
+toolchain="${RUSTUP_TOOLCHAIN:-${pinned_toolchain:-nightly-2026-09-21}}"
 target_dir="${CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_real_hot_path_proof_${timestamp}_$$}"
 cargo_incremental="${CARGO_INCREMENTAL:-0}"
 cargo_build_jobs="${CARGO_BUILD_JOBS:-4}"
@@ -329,11 +330,13 @@ case "$mode" in
     ;;
   check)
     cargo_text="cargo check -p frankenengine-engine --no-default-features --bench hot_paths"
-    cargo_cmd=(cargo check -p frankenengine-engine --no-default-features --bench hot_paths)
+    cargo_subcmd="check"
+    cargo_args=(-p frankenengine-engine --no-default-features --bench hot_paths)
     ;;
   smoke|ci)
     cargo_text="cargo bench -p frankenengine-engine --no-default-features --bench hot_paths -- --test"
-    cargo_cmd=(cargo bench -p frankenengine-engine --no-default-features --bench hot_paths -- --test)
+    cargo_subcmd="bench"
+    cargo_args=(-p frankenengine-engine --no-default-features --bench hot_paths -- --test)
     ;;
   *)
     echo "usage: $0 [dry-run|check|smoke|ci]" >&2
@@ -357,7 +360,7 @@ env -u CARGO_ENCODED_RUSTFLAGS \
   "CARGO_INCREMENTAL=${cargo_incremental}" \
   "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
   "RUSTFLAGS=${rustflags}" \
-  "${cargo_cmd[@]}" 2>&1 | tee "$step_log_path"
+  cargo "${cargo_subcmd}" "${cargo_args[@]}" 2>&1 | tee "$step_log_path"
 step_status="${PIPESTATUS[0]}"
 set -e
 

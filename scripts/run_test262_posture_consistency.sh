@@ -117,50 +117,77 @@ timed_out="$(jq -r '.timed_out // 0' "$posture_json" 2>/dev/null || echo 0)"
 crashed="$(jq -r '.crashed // 0' "$posture_json" 2>/dev/null || echo 0)"
 pass_rate="$(jq -r '.pass_rate_millionths // 0' "$posture_json" 2>/dev/null || echo 0)"
 
-# A failed test ([[ ... ]] returning 1) must record a FAIL, not abort the gate
-# under `set -e`. Disable errexit across the check region; re-enable afterwards.
-set +e
+# A failed check must record a FAIL, not abort the gate under `set -e`.
+check_cmd() {
+  local label="$1"
+  shift
+  if "$@"; then
+    check 0 "$label"
+  else
+    check 1 "$label"
+  fi
+}
 
-[[ "$full_suite" == "false" ]]; check $? "posture json: full_suite_claim_allowed == false (got '${full_suite}')"
-[[ "$proof_state" == "checked_in_vectors_provisional" ]]; check $? "posture json: proof_state is provisional (got '${proof_state}')"
+if [[ "$full_suite" == "false" ]]; then
+  check 0 "posture json: full_suite_claim_allowed == false (got '${full_suite}')"
+else
+  check 1 "posture json: full_suite_claim_allowed == false (got '${full_suite}')"
+fi
+if [[ "$proof_state" == "checked_in_vectors_provisional" ]]; then
+  check 0 "posture json: proof_state is provisional (got '${proof_state}')"
+else
+  check 1 "posture json: proof_state is provisional (got '${proof_state}')"
+fi
 
 # count-sum + pass-rate arithmetic must be internally honest
 counter_sum=$((passed + failed + skipped + waived + timed_out + crashed))
-[[ "$denominator" -gt 0 && "$counter_sum" -eq "$denominator" ]]
-check $? "posture json: counts sum to denominator (${counter_sum} == ${denominator})"
+if [[ "$denominator" -gt 0 && "$counter_sum" -eq "$denominator" ]]; then
+  check 0 "posture json: counts sum to denominator (${counter_sum} == ${denominator})"
+else
+  check 1 "posture json: counts sum to denominator (${counter_sum} == ${denominator})"
+fi
 if [[ "$denominator" -gt 0 ]]; then
   expected_rate=$((passed * 1000000 / denominator))
 else
   expected_rate=-1
 fi
-[[ "$expected_rate" -eq "$pass_rate" ]]
-check $? "posture json: pass_rate_millionths matches passed/denominator (${expected_rate} == ${pass_rate})"
+if [[ "$expected_rate" -eq "$pass_rate" ]]; then
+  check 0 "posture json: pass_rate_millionths matches passed/denominator (${expected_rate} == ${pass_rate})"
+else
+  check 1 "posture json: pass_rate_millionths matches passed/denominator (${expected_rate} == ${pass_rate})"
+fi
 
 # --- 2. matrix: FE-CLAIM-TEST262 must be 'target' (never over-promoted to observed) ---
 t262_state="$(jq -r '.claims[] | select(.claim_id=="FE-CLAIM-TEST262") | .allowed_state' "$matrix_json" 2>/dev/null || echo "")"
 t262_wording="$(jq -r '.claims[] | select(.claim_id=="FE-CLAIM-TEST262") | .actual_wording_state' "$matrix_json" 2>/dev/null || echo "")"
-[[ "$t262_state" == "target" || "$t262_state" == "hypothesis" ]]
-check $? "matrix: FE-CLAIM-TEST262 allowed_state is target/hypothesis, not observed (got '${t262_state}')"
-[[ "$t262_wording" == "target" || "$t262_wording" == "hypothesis" ]]
-check $? "matrix: FE-CLAIM-TEST262 actual_wording_state is target/hypothesis (got '${t262_wording}')"
+if [[ "$t262_state" == "target" || "$t262_state" == "hypothesis" ]]; then
+  check 0 "matrix: FE-CLAIM-TEST262 allowed_state is target/hypothesis, not observed (got '${t262_state}')"
+else
+  check 1 "matrix: FE-CLAIM-TEST262 allowed_state is target/hypothesis, not observed (got '${t262_state}')"
+fi
+if [[ "$t262_wording" == "target" || "$t262_wording" == "hypothesis" ]]; then
+  check 0 "matrix: FE-CLAIM-TEST262 actual_wording_state is target/hypothesis (got '${t262_wording}')"
+else
+  check 1 "matrix: FE-CLAIM-TEST262 actual_wording_state is target/hypothesis (got '${t262_wording}')"
+fi
 
 # --- 3. README: honest wording present, over-claim absent ---
-grep -qF "full-suite conformance is TARGETED" "$readme"
-check $? "README: contains 'full-suite conformance is TARGETED'"
-grep -qF "full_suite_claim_allowed=false" "$readme"
-check $? "README: contains 'full_suite_claim_allowed=false'"
+check_cmd "README: contains 'full-suite conformance is TARGETED'" grep -qF "full-suite conformance is TARGETED" "$readme"
+check_cmd "README: contains 'full_suite_claim_allowed=false'" grep -qF "full_suite_claim_allowed=false" "$readme"
 
 # Forbidden over-claims: full Test262 conformance asserted as a present fact.
 overclaim=0
 if grep -niE "passes the (full|entire|complete) (official )?test262" "$readme" >/dev/null 2>&1; then overclaim=1; fi
 if grep -niE "full (official )?test262 (suite )?conformance (is )?(OBSERVED|achieved|passing)" "$readme" >/dev/null 2>&1; then overclaim=1; fi
-[[ "$overclaim" -eq 0 ]]
-check $? "README: no full-suite Test262 conformance over-claim present"
+if [[ "$overclaim" -eq 0 ]]; then
+  check 0 "README: no full-suite Test262 conformance over-claim present"
+else
+  check 1 "README: no full-suite Test262 conformance over-claim present"
+fi
 
 # --- 4. posture MD doc: consistent provisional language ---
 if [[ -f "$posture_md" ]]; then
-  grep -qiE "provisional|not a full official Test262 pass-rate" "$posture_md"
-  check $? "posture md: states provisional / not-full-official"
+  check_cmd "posture md: states provisional / not-full-official" grep -qiE "provisional|not a full official Test262 pass-rate" "$posture_md"
 fi
 
 sha256_file() {
@@ -169,13 +196,14 @@ sha256_file() {
     sha256sum "$path" | awk '{print $1}'
   elif command -v shasum >/dev/null 2>&1; then
     shasum -a 256 "$path" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$path" | awk '{print $NF}'
   else
     python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
   fi
 }
 
 # --- emit standard bundle ---
-set -e
 verdict=$([[ "$fail" -eq 0 ]] && echo "pass" || echo "fail")
 report_sha="$(sha256_file "$report_path")"
 events_sha="$(sha256_file "$events_path")"

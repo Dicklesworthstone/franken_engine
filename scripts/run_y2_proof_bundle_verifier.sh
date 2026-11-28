@@ -222,8 +222,37 @@ PY
   bundle_root="$(cd "${stage}" && find . -maxdepth 1 -mindepth 1 -type d | head -n1)"
   bundle_root="${bundle_root#./}"
   local tar="${work}/proof_bundle_tampered.tar.gz"
-  ( cd "${stage}" && tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 \
-      --numeric-owner -czf "${tar}" "${bundle_root}" )
+  if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
+    ( cd "${stage}" && tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 \
+        --numeric-owner -czf "${tar}" "${bundle_root}" )
+  elif command -v gtar >/dev/null 2>&1; then
+    ( cd "${stage}" && gtar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 \
+        --numeric-owner -czf "${tar}" "${bundle_root}" )
+  else
+    python3 - "${stage}" "${bundle_root}" "${tar}" <<'PYTAR'
+import gzip, os, sys, tarfile
+parent_dir, base_name, tar_path = sys.argv[1:4]
+root = os.path.join(parent_dir, base_name)
+entries = [root]
+for dirpath, dirnames, filenames in os.walk(root):
+    dirnames.sort()
+    filenames.sort()
+    for name in dirnames + filenames:
+        entries.append(os.path.join(dirpath, name))
+entries.sort(key=lambda p: os.path.relpath(p, parent_dir))
+with open(tar_path, "wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz:
+    with tarfile.open(fileobj=gz, mode="w") as tf:
+        for path in entries:
+            arcname = os.path.relpath(path, parent_dir)
+            ti = tf.gettarinfo(path, arcname=arcname)
+            ti.uid = 0; ti.gid = 0; ti.uname = ""; ti.gname = ""; ti.mtime = 0
+            if ti.isfile():
+                with open(path, "rb") as fh:
+                    tf.addfile(ti, fh)
+            else:
+                tf.addfile(ti)
+PYTAR
+  fi
   printf '%s\n' "${tar}"
 }
 

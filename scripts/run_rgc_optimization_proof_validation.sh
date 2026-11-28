@@ -177,19 +177,12 @@ generate_optimization_test_cases() {
 
     cd "$PROJECT_ROOT"
 
-    info "Running optimization test case generation..."
-
-    # Use the Rust module to generate test cases
-    run_cargo cargo run -p frankenengine-engine --features governance-surfaces --bin optimization_test_generator 2>/dev/null || { # rch-cargo-allow: wrapped by run_cargo
-        info "Optimization test generator binary not found, using integration tests..."
-
-        # Run the integration tests which include test case generation
-        if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test optimization_proof_carriers_integration; then # rch-cargo-allow: wrapped by run_cargo
-            success "Optimization test cases validated via integration tests"
-        else
-            error "Optimization test case validation failed"
-        fi
-    }
+    info "Running optimization proof carrier integration tests..."
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test optimization_proof_carriers_integration; then # rch-cargo-allow: wrapped by run_cargo
+        success "Optimization test cases validated via integration tests"
+    else
+        error "Optimization test case validation failed"
+    fi
 }
 
 # Validate optimization proof carrier core functionality

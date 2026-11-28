@@ -143,19 +143,12 @@ generate_full_ir_test_cases() {
 
     cd "$PROJECT_ROOT"
 
-    info "Running full IR validation test case generation..."
-
-    # Use the Rust module to generate test cases
-    run_cargo cargo run -p frankenengine-engine --features governance-surfaces --bin full_ir_test_generator 2>/dev/null || { # rch-cargo-allow: wrapped by run_cargo
-        info "Full IR test generator binary not found, using integration tests..."
-
-        # Run the integration tests which include test case generation
-        if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test full_ir_translation_validator_integration; then # rch-cargo-allow: wrapped by run_cargo
-            success "Full IR test cases validated via integration tests"
-        else
-            error "Full IR test case validation failed"
-        fi
-    }
+    info "Running full IR validation integration tests..."
+    if run_cargo cargo test -p frankenengine-engine --features governance-surfaces --test full_ir_translation_validator_integration; then # rch-cargo-allow: wrapped by run_cargo
+        success "Full IR test cases validated via integration tests"
+    else
+        error "Full IR test case validation failed"
+    fi
 }
 
 # Validate IR pipeline transformations

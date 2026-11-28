@@ -394,6 +394,7 @@ verify_mode_clears_encoded_rustflags_precedence() {
   chmod +x "${fake_bin}/rch"
 
   local expected_argv='argv=exec -- env -u CARGO_ENCODED_RUSTFLAGS CARGO_INCREMENTAL=0 RUSTFLAGS=-Clinker-features=-lld cargo check -p verifier-smoke' # rch-cargo-allow: grep -Fx expected argv assertion
+  # linker-policy-negative-fixtures-begin: hostile CARGO_ENCODED_RUSTFLAGS override probe
   if PATH="${fake_bin}:${PATH}" \
       RCH_CAPTURE_PATH="${capture}" \
       CARGO_ENCODED_RUSTFLAGS="hostile-override" \
@@ -410,6 +411,7 @@ verify_mode_clears_encoded_rustflags_precedence() {
   else
     fail "Cargo replay must clear encoded rustflags on both rch boundaries"
   fi
+  # linker-policy-negative-fixtures-end
 }
 
 missing_command_fails_closed() {

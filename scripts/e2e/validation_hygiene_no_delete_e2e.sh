@@ -372,11 +372,20 @@ run_unknown_output() {
 write_aggregate_report() {
   local aggregate_json="${output_root}/validation_hygiene_no_delete_e2e_report.json"
   local aggregate_md="${output_root}/validation_hygiene_no_delete_e2e_report.md"
+  local -a case_reports=()
+  local case_report
+  while IFS= read -r case_report; do
+    [[ -n "$case_report" ]] && case_reports+=("$case_report")
+  done < <(find "$output_root" -name case_report.json -print | sort)
+  local cases_json="[]"
+  if [[ "${#case_reports[@]}" -gt 0 ]]; then
+    cases_json="$(jq -s '.' "${case_reports[@]}")"
+  fi
   jq -n \
     --arg schema_version "franken-engine.validation-hygiene-no-delete-e2e.v1" \
     --arg bead_id "bd-u9sp4.6" \
     --arg output_root "$output_root" \
-    --slurpfile cases <(find "$output_root" -name case_report.json -print | sort | xargs -r jq -c '.') \
+    --argjson cases "$cases_json" \
     '{
       schema_version:$schema_version,
       bead_id:$bead_id,

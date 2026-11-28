@@ -287,7 +287,7 @@ copy_or_run "$untracked_file" "$untracked_snapshot" git -C "$repo_root" ls-files
 copy_or_run "$ignored_file" "$ignored_snapshot" git -C "$repo_root" ls-files --others -i --exclude-standard
 
 declare -a normalized_scopes=()
-for scoped_path in "${scoped_paths[@]}"; do
+for scoped_path in ${scoped_paths[@]+"${scoped_paths[@]}"}; do
   normalized_scopes+=("$(normalize_path "$scoped_path")")
 done
 
@@ -302,17 +302,17 @@ while IFS= read -r line || [[ -n "$line" ]]; do
   parsed_path="$(parse_porcelain_path "$line")"
   case "$status_code" in
     '??')
-      if ! path_in_array "$parsed_path" "${untracked_paths[@]}"; then
+      if ! path_in_array "$parsed_path" ${untracked_paths[@]+"${untracked_paths[@]}"}; then
         untracked_paths+=("$parsed_path")
       fi
       ;;
     '!!')
-      if ! path_in_array "$parsed_path" "${ignored_paths[@]}"; then
+      if ! path_in_array "$parsed_path" ${ignored_paths[@]+"${ignored_paths[@]}"}; then
         ignored_paths+=("$parsed_path")
       fi
       ;;
     *)
-      if ! path_in_array "$parsed_path" "${tracked_dirty[@]}"; then
+      if ! path_in_array "$parsed_path" ${tracked_dirty[@]+"${tracked_dirty[@]}"}; then
         tracked_dirty+=("$parsed_path")
       fi
       ;;
@@ -322,7 +322,7 @@ done <"$status_snapshot"
 while IFS= read -r path || [[ -n "$path" ]]; do
   [[ -z "$path" ]] && continue
   parsed_path="$(normalize_path "$path")"
-  if ! path_in_array "$parsed_path" "${tracked_dirty[@]}"; then
+  if ! path_in_array "$parsed_path" ${tracked_dirty[@]+"${tracked_dirty[@]}"}; then
     tracked_dirty+=("$parsed_path")
   fi
 done <"$diff_snapshot"
@@ -330,7 +330,7 @@ done <"$diff_snapshot"
 while IFS= read -r path || [[ -n "$path" ]]; do
   [[ -z "$path" ]] && continue
   parsed_path="$(normalize_path "$path")"
-  if ! path_in_array "$parsed_path" "${untracked_paths[@]}"; then
+  if ! path_in_array "$parsed_path" ${untracked_paths[@]+"${untracked_paths[@]}"}; then
     untracked_paths+=("$parsed_path")
   fi
 done <"$untracked_snapshot"
@@ -338,18 +338,18 @@ done <"$untracked_snapshot"
 while IFS= read -r path || [[ -n "$path" ]]; do
   [[ -z "$path" ]] && continue
   parsed_path="$(normalize_path "$path")"
-  if ! path_in_array "$parsed_path" "${ignored_paths[@]}"; then
+  if ! path_in_array "$parsed_path" ${ignored_paths[@]+"${ignored_paths[@]}"}; then
     ignored_paths+=("$parsed_path")
   fi
 done <"$ignored_snapshot"
 
-for scoped_path in "${normalized_scopes[@]}"; do
+for scoped_path in ${normalized_scopes[@]+"${normalized_scopes[@]}"}; do
   git_state="clean_or_unknown"
-  if path_in_array "$scoped_path" "${tracked_dirty[@]}"; then
+  if path_in_array "$scoped_path" ${tracked_dirty[@]+"${tracked_dirty[@]}"}; then
     git_state="tracked_dirty"
-  elif path_in_array "$scoped_path" "${untracked_paths[@]}"; then
+  elif path_in_array "$scoped_path" ${untracked_paths[@]+"${untracked_paths[@]}"}; then
     git_state="untracked"
-  elif path_in_array "$scoped_path" "${ignored_paths[@]}"; then
+  elif path_in_array "$scoped_path" ${ignored_paths[@]+"${ignored_paths[@]}"}; then
     git_state="ignored"
   fi
   safe_write_json_object "$scoped_jsonl" \
@@ -359,8 +359,8 @@ for scoped_path in "${normalized_scopes[@]}"; do
   candidate_records+=("scoped_file|$scoped_path")
 done
 
-for path in "${tracked_dirty[@]}"; do
-  if path_in_array "$path" "${normalized_scopes[@]}"; then
+for path in ${tracked_dirty[@]+"${tracked_dirty[@]}"}; do
+  if path_in_array "$path" ${normalized_scopes[@]+"${normalized_scopes[@]}"}; then
     continue
   fi
   safe_write_json_object "$tracked_jsonl" \
@@ -369,8 +369,8 @@ for path in "${tracked_dirty[@]}"; do
   candidate_records+=("tracked_unrelated_dirty|$path")
 done
 
-for path in "${untracked_paths[@]}"; do
-  if path_in_array "$path" "${normalized_scopes[@]}"; then
+for path in ${untracked_paths[@]+"${untracked_paths[@]}"}; do
+  if path_in_array "$path" ${normalized_scopes[@]+"${normalized_scopes[@]}"}; then
     continue
   fi
   classification_pair="$(classify_untracked "$path")"
@@ -390,8 +390,8 @@ for path in "${untracked_paths[@]}"; do
   candidate_records+=("${classification}|$path")
 done
 
-for path in "${ignored_paths[@]}"; do
-  if path_in_array "$path" "${normalized_scopes[@]}"; then
+for path in ${ignored_paths[@]+"${ignored_paths[@]}"}; do
+  if path_in_array "$path" ${normalized_scopes[@]+"${normalized_scopes[@]}"}; then
     continue
   fi
   safe_write_json_object "$ignored_jsonl" \
@@ -415,7 +415,7 @@ first_summary=""
 if [[ -n "$transcript_text" ]]; then
   while IFS= read -r line || [[ -n "$line" ]]; do
     lower="$(printf '%s' "$line" | tr '[:upper:]' '[:lower:]')"
-    for record in "${candidate_records[@]}"; do
+    for record in ${candidate_records[@]+"${candidate_records[@]}"}; do
       candidate_class="${record%%|*}"
       candidate_path="${record#*|}"
       if [[ -n "$candidate_path" && "$line" == *"$candidate_path"* ]]; then
@@ -485,7 +485,11 @@ untracked_source_json="$(jq -s '.' "$untracked_source_jsonl")"
 ignored_json="$(jq -s '.' "$ignored_jsonl")"
 external_json="$(jq -s '.' "$external_jsonl")"
 first_blocker="$(cat "$first_blocker_json")"
-scope_json="$(printf '%s\n' "${normalized_scopes[@]}" | jq -R . | jq -s 'map(select(length > 0))')"
+if [[ "${#normalized_scopes[@]}" -gt 0 ]]; then
+  scope_json="$(printf '%s\n' "${normalized_scopes[@]}" | jq -R . | jq -s 'map(select(length > 0))')"
+else
+  scope_json="[]"
+fi
 
 jq -n \
   --arg schema_version "franken-engine.validation-hygiene-report.v1" \

@@ -255,7 +255,7 @@ classifier_args=(
   --source-revision "$source_revision"
   --output-dir "$classifier_dir"
 )
-for scoped_path in "${scoped_paths[@]}"; do
+for scoped_path in ${scoped_paths[@]+"${scoped_paths[@]}"}; do
   classifier_args+=(--scope "$scoped_path")
 done
 
@@ -271,8 +271,12 @@ fi
 write_event "wrapped_command.completed" "$command_exit" "$first_failure_line"
 write_event "classifier.completed" "$classifier_exit" "$classifier_report"
 
-command_argv_json="$(array_to_json "${command_argv[@]}")"
-scope_json="$(printf '%s\n' "${scoped_paths[@]}" | jq -R . | jq -s 'map(select(length > 0))')"
+command_argv_json="$(array_to_json ${command_argv[@]+"${command_argv[@]}"})"
+if [[ "${#scoped_paths[@]}" -gt 0 ]]; then
+  scope_json="$(printf '%s\n' "${scoped_paths[@]}" | jq -R . | jq -s 'map(select(length > 0))')"
+else
+  scope_json="[]"
+fi
 classifier_report_json="$(cat "$classifier_report")"
 
 jq -n \

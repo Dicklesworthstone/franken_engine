@@ -244,7 +244,7 @@ declare -a normalized_scopes=()
 declare -a tracked_dirty=()
 declare -a untracked_paths=()
 
-for scoped_path in "${scoped_paths[@]}"; do
+for scoped_path in ${scoped_paths[@]+"${scoped_paths[@]}"}; do
   normalized_scopes+=("$(normalize_path "$scoped_path")")
 done
 
@@ -254,30 +254,30 @@ while IFS= read -r line || [[ -n "$line" ]]; do
   parsed_path="$(parse_porcelain_path "$line")"
   case "$status_code" in
     '??')
-      if ! path_in_array "$parsed_path" "${untracked_paths[@]}"; then
+      if ! path_in_array "$parsed_path" ${untracked_paths[@]+"${untracked_paths[@]}"}; then
         untracked_paths+=("$parsed_path")
       fi
       ;;
     '!!')
       ;;
     *)
-      if ! path_in_array "$parsed_path" "${tracked_dirty[@]}"; then
+      if ! path_in_array "$parsed_path" ${tracked_dirty[@]+"${tracked_dirty[@]}"}; then
         tracked_dirty+=("$parsed_path")
       fi
       ;;
   esac
 done < <(git -C "$repo_root" status --porcelain=v1 --untracked-files=all)
 
-for scoped_path in "${normalized_scopes[@]}"; do
+for scoped_path in ${normalized_scopes[@]+"${normalized_scopes[@]}"}; do
   git_state="clean_or_unknown"
-  if path_in_array "$scoped_path" "${tracked_dirty[@]}"; then
+  if path_in_array "$scoped_path" ${tracked_dirty[@]+"${tracked_dirty[@]}"}; then
     git_state="tracked_dirty"
     append_object "$risks_jsonl" \
       --arg risk_type "in_scope_dirty" \
       --arg path "$scoped_path" \
       --arg severity "review" \
       '{risk_type:$risk_type,path:$path,severity:$severity,summary:"scoped file is dirty and must be validated before closeout"}'
-  elif path_in_array "$scoped_path" "${untracked_paths[@]}"; then
+  elif path_in_array "$scoped_path" ${untracked_paths[@]+"${untracked_paths[@]}"}; then
     git_state="untracked"
     append_object "$risks_jsonl" \
       --arg risk_type "in_scope_untracked" \
@@ -291,8 +291,8 @@ for scoped_path in "${normalized_scopes[@]}"; do
     '{path:$path,git_state:$git_state}'
 done
 
-for path in "${tracked_dirty[@]}"; do
-  if path_in_array "$path" "${normalized_scopes[@]}"; then
+for path in ${tracked_dirty[@]+"${tracked_dirty[@]}"}; do
+  if path_in_array "$path" ${normalized_scopes[@]+"${normalized_scopes[@]}"}; then
     continue
   fi
   append_object "$tracked_jsonl" \
@@ -305,8 +305,8 @@ for path in "${tracked_dirty[@]}"; do
     '{risk_type:$risk_type,path:$path,severity:$severity,summary:"unrelated tracked dirty file may contaminate package/workspace validation"}'
 done
 
-for path in "${untracked_paths[@]}"; do
-  if path_in_array "$path" "${normalized_scopes[@]}"; then
+for path in ${untracked_paths[@]+"${untracked_paths[@]}"}; do
+  if path_in_array "$path" ${normalized_scopes[@]+"${normalized_scopes[@]}"}; then
     continue
   fi
   classification_pair="$(classify_untracked "$path")"
@@ -324,9 +324,9 @@ for path in "${untracked_paths[@]}"; do
     '{risk_type:$risk_type,path:$path,severity:$severity,summary:"untracked file may contaminate package/workspace validation if discovered by the command"}'
 done
 
-scope_text="$(printf '%q ' "${normalized_scopes[@]}")"
-scope_text="${scope_text% }"
 if [[ "${#normalized_scopes[@]}" -gt 0 ]]; then
+  scope_text="$(printf '%q ' "${normalized_scopes[@]}")"
+  scope_text="${scope_text% }"
   append_object "$suggestions_jsonl" \
     --arg command "git diff --check -- ${scope_text}" \
     --arg claim_scope "scoped_whitespace_only" \
@@ -336,7 +336,7 @@ fi
 declare -a shell_scopes=()
 declare -a rust_scopes=()
 declare -a docs_scopes=()
-for scoped_path in "${normalized_scopes[@]}"; do
+for scoped_path in ${normalized_scopes[@]+"${normalized_scopes[@]}"}; do
   case "$scoped_path" in
     *.sh)
       shell_scopes+=("$scoped_path")
@@ -391,7 +391,7 @@ untracked_json="$(jq -s '.' "$untracked_jsonl")"
 scope_json="$(jq -s '.' "$scope_jsonl")"
 risks_json="$(jq -s '.' "$risks_jsonl")"
 suggestions_json="$(jq -s '.' "$suggestions_jsonl")"
-scope_paths_json="$(json_array "${normalized_scopes[@]}")"
+scope_paths_json="$(json_array ${normalized_scopes[@]+"${normalized_scopes[@]}"})"
 
 jq -n \
   --arg schema_version "franken-engine.validation-hygiene-preflight.v1" \

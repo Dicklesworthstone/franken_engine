@@ -18,6 +18,38 @@ PROOFS_DIR="$PROJECT_ROOT/proofs/lean4"
 LOG_DIR="$PROJECT_ROOT/target/policy_theorem_logs"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 LOG_FILE="$LOG_DIR/policy_theorem_validation_$TIMESTAMP.log"
+DEFAULT_TOOLCHAIN="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "$PROJECT_ROOT/rust-toolchain.toml" 2>/dev/null || true)"
+TOOLCHAIN="${RUSTUP_TOOLCHAIN:-${DEFAULT_TOOLCHAIN:-nightly-2026-09-21}}"
+TARGET_DIR="${CARGO_TARGET_DIR:-$PROJECT_ROOT/target_rch_rgc_policy_theorem_validation}"
+USE_RCH=true
+if ! command -v rch >/dev/null 2>&1; then
+    if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+        USE_RCH=false
+    else
+        echo "ERROR: rch is required for policy theorem validation heavy cargo commands" >&2
+        exit 2
+    fi
+fi
+
+run_rch() {
+    if [[ "$USE_RCH" == true ]]; then
+        rch exec --require-remote -- env \
+            "RUSTUP_TOOLCHAIN=$TOOLCHAIN" \
+            "CARGO_TARGET_DIR=$TARGET_DIR" \
+            "CARGO_INCREMENTAL=0" \
+            "CARGO_PROFILE_DEV_DEBUG=0" \
+            "CARGO_PROFILE_TEST_DEBUG=0" \
+            "$@"
+    else
+        env \
+            "RUSTUP_TOOLCHAIN=$TOOLCHAIN" \
+            "CARGO_TARGET_DIR=$TARGET_DIR" \
+            "CARGO_INCREMENTAL=0" \
+            "CARGO_PROFILE_DEV_DEBUG=0" \
+            "CARGO_PROFILE_TEST_DEBUG=0" \
+            "$@"
+    fi
+}
 
 # Colors for output
 RED='\033[0;31m'
@@ -114,19 +146,12 @@ generate_policy_test_cases() {
 
     cd "$PROJECT_ROOT"
 
-    info "Running policy theorem test case generation..."
-
-    # Use the Rust module to generate test cases
-    cargo run --bin policy_test_generator 2>/dev/null || {
-        info "Policy test generator binary not found, using integration tests..."
-
-        # Run the integration tests which include test case generation
-        if cargo test --test policy_theorem_engine_integration 2>&1 | tee -a "$LOG_FILE"; then
-            success "Policy theorem test cases validated via integration tests"
-        else
-            error "Policy theorem test case validation failed"
-        fi
-    }
+    info "Running policy theorem integration test suite..."
+    if run_rch cargo test -p frankenengine-engine --test policy_theorem_engine_integration 2>&1 | tee -a "$LOG_FILE"; then # rch-cargo-allow: delegated to run_rch
+        success "Policy theorem test cases validated via integration tests"
+    else
+        error "Policy theorem test case validation failed"
+    fi
 }
 
 # Validate policy theorem engine core functionality
@@ -138,28 +163,28 @@ validate_policy_theorem_engine() {
     info "Running policy theorem engine validation tests..."
 
     # Test basic engine creation and configuration
-    if cargo test --test policy_theorem_engine_integration policy_theorem_engine_creation_and_configuration 2>&1 | tee -a "$LOG_FILE"; then
+    if run_rch cargo test -p frankenengine-engine --test policy_theorem_engine_integration policy_theorem_engine_creation_and_configuration 2>&1 | tee -a "$LOG_FILE"; then # rch-cargo-allow: delegated to run_rch
         info "✓ Policy theorem engine creation and configuration passed"
     else
         error "Policy theorem engine creation and configuration failed"
     fi
 
     # Test monotonicity theorem generation
-    if cargo test --test policy_theorem_engine_integration monotonicity_theorem_generation_and_verification 2>&1 | tee -a "$LOG_FILE"; then
+    if run_rch cargo test -p frankenengine-engine --test policy_theorem_engine_integration monotonicity_theorem_generation_and_verification 2>&1 | tee -a "$LOG_FILE"; then # rch-cargo-allow: delegated to run_rch
         info "✓ Monotonicity theorem generation and verification passed"
     else
         error "Monotonicity theorem generation and verification failed"
     fi
 
     # Test non-interference theorem generation
-    if cargo test --test policy_theorem_engine_integration non_interference_theorem_generation 2>&1 | tee -a "$LOG_FILE"; then
+    if run_rch cargo test -p frankenengine-engine --test policy_theorem_engine_integration non_interference_theorem_generation 2>&1 | tee -a "$LOG_FILE"; then # rch-cargo-allow: delegated to run_rch
         info "✓ Non-interference theorem generation passed"
     else
         error "Non-interference theorem generation failed"
     fi
 
     # Test capability attenuation theorem generation
-    if cargo test --test policy_theorem_engine_integration capability_attenuation_theorem_generation 2>&1 | tee -a "$LOG_FILE"; then
+    if run_rch cargo test -p frankenengine-engine --test policy_theorem_engine_integration capability_attenuation_theorem_generation 2>&1 | tee -a "$LOG_FILE"; then # rch-cargo-allow: delegated to run_rch
         info "✓ Capability attenuation theorem generation passed"
     else
         error "Capability attenuation theorem generation failed"
@@ -175,21 +200,21 @@ validate_smt_verification() {
     cd "$PROJECT_ROOT"
 
     # Test SMT declaration generation
-    if cargo test --test policy_theorem_engine_integration smt_declaration_generation 2>&1 | tee -a "$LOG_FILE"; then
+    if run_rch cargo test -p frankenengine-engine --test policy_theorem_engine_integration smt_declaration_generation 2>&1 | tee -a "$LOG_FILE"; then # rch-cargo-allow: delegated to run_rch
         info "✓ SMT declaration generation passed"
     else
         error "SMT declaration generation failed"
     fi
 
     # Test policy verification with different SMT solvers
-    if cargo test --test policy_theorem_engine_integration policy_verification_different_smt_solvers 2>&1 | tee -a "$LOG_FILE"; then
+    if run_rch cargo test -p frankenengine-engine --test policy_theorem_engine_integration policy_verification_different_smt_solvers 2>&1 | tee -a "$LOG_FILE"; then # rch-cargo-allow: delegated to run_rch
         info "✓ Policy verification with different SMT solvers passed"
     else
         error "Policy verification with different SMT solvers failed"
     fi
 
     # Test comprehensive policy verification workflow
-    if cargo test --test policy_theorem_engine_integration comprehensive_policy_verification_workflow 2>&1 | tee -a "$LOG_FILE"; then
+    if run_rch cargo test -p frankenengine-engine --test policy_theorem_engine_integration comprehensive_policy_verification_workflow 2>&1 | tee -a "$LOG_FILE"; then # rch-cargo-allow: delegated to run_rch
         info "✓ Comprehensive policy verification workflow passed"
     else
         error "Comprehensive policy verification workflow failed"
@@ -205,21 +230,21 @@ run_security_property_tests() {
     cd "$PROJECT_ROOT"
 
     # Test security level ordering
-    if cargo test --test policy_theorem_engine_integration security_level_ordering_relationships 2>&1 | tee -a "$LOG_FILE"; then
+    if run_rch cargo test -p frankenengine-engine --test policy_theorem_engine_integration security_level_ordering_relationships 2>&1 | tee -a "$LOG_FILE"; then # rch-cargo-allow: delegated to run_rch
         info "✓ Security level ordering relationships passed"
     else
         error "Security level ordering relationships failed"
     fi
 
     # Test policy test case execution
-    if cargo test --test policy_theorem_engine_integration policy_test_case_generation_and_execution 2>&1 | tee -a "$LOG_FILE"; then
+    if run_rch cargo test -p frankenengine-engine --test policy_theorem_engine_integration policy_test_case_generation_and_execution 2>&1 | tee -a "$LOG_FILE"; then # rch-cargo-allow: delegated to run_rch
         info "✓ Policy test case generation and execution passed"
     else
         error "Policy test case generation and execution failed"
     fi
 
     # Test integration with translation validation
-    if cargo test --test policy_theorem_engine_integration integration_with_translation_validation 2>&1 | tee -a "$LOG_FILE"; then
+    if run_rch cargo test -p frankenengine-engine --test policy_theorem_engine_integration integration_with_translation_validation 2>&1 | tee -a "$LOG_FILE"; then # rch-cargo-allow: delegated to run_rch
         info "✓ Integration with translation validation passed"
     else
         error "Integration with translation validation failed"
@@ -235,21 +260,21 @@ run_performance_tests() {
     cd "$PROJECT_ROOT"
 
     # Test performance and scalability
-    if cargo test --test policy_theorem_engine_integration policy_verification_performance_scalability 2>&1 | tee -a "$LOG_FILE"; then
+    if run_rch cargo test -p frankenengine-engine --test policy_theorem_engine_integration policy_verification_performance_scalability 2>&1 | tee -a "$LOG_FILE"; then # rch-cargo-allow: delegated to run_rch
         info "✓ Policy verification performance and scalability passed"
     else
         error "Policy verification performance and scalability failed"
     fi
 
     # Test concurrent policy verification
-    if cargo test --test policy_theorem_engine_integration concurrent_policy_verification 2>&1 | tee -a "$LOG_FILE"; then
+    if run_rch cargo test -p frankenengine-engine --test policy_theorem_engine_integration concurrent_policy_verification 2>&1 | tee -a "$LOG_FILE"; then # rch-cargo-allow: delegated to run_rch
         info "✓ Concurrent policy verification passed"
     else
         error "Concurrent policy verification failed"
     fi
 
     # Test error handling
-    if cargo test --test policy_theorem_engine_integration policy_verification_error_handling 2>&1 | tee -a "$LOG_FILE"; then
+    if run_rch cargo test -p frankenengine-engine --test policy_theorem_engine_integration policy_verification_error_handling 2>&1 | tee -a "$LOG_FILE"; then # rch-cargo-allow: delegated to run_rch
         info "✓ Policy verification error handling passed"
     else
         error "Policy verification error handling failed"
@@ -262,18 +287,14 @@ run_performance_tests() {
 verify_formal_proofs() {
     log "Verifying formal proofs with external tools..."
 
-    # Z3 SMT solver verification
+    # Z3 SMT solver availability note (no fabricated simulation claim)
     if [[ "$Z3_AVAILABLE" == "true" ]]; then
-        info "Running Z3 SMT verification..."
-        # In a real implementation, would generate and verify SMT-LIB files
-        success "Z3 verification completed (simulation)"
+        info "Z3 binary detected; external SMT-LIB emission is not wired in this script (relying on Rust integration tests)"
     fi
 
-    # CVC5 SMT solver verification
+    # CVC5 SMT solver availability note (no fabricated simulation claim)
     if [[ "$CVC5_AVAILABLE" == "true" ]]; then
-        info "Running CVC5 SMT verification..."
-        # In a real implementation, would generate and verify SMT-LIB files
-        success "CVC5 verification completed (simulation)"
+        info "CVC5 binary detected; external SMT-LIB emission is not wired in this script (relying on Rust integration tests)"
     fi
 
     # Lean 4 formal verification

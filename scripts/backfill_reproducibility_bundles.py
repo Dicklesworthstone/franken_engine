@@ -22,9 +22,9 @@ OBSERVED_CLAIMS = [
         "claim_id": "FE-CLAIM-001",
         "claim_scope": "runtime",
         "original_artifact_path": "docs/audit/ga_success_criteria_gap_analysis.md",
-        "verification_command": "CARGO_TARGET_DIR=/data/projects/franken_engine/target_<agent> CARGO_INCREMENTAL=0 RUSTFLAGS=\"-C linker=cc -Clinker-features=-lld\" cargo check -p frankenengine-engine --tests",
+        "verification_command": "rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_<agent> CARGO_INCREMENTAL=0 RUSTFLAGS=\"-C linker=cc -Clinker-features=-lld\" cargo test -p frankenengine-engine --no-default-features --test execution_orchestrator --test baseline_interpreter_conformance",
         "replay_commands": [
-            "cargo check -p frankenengine-engine --tests"
+            "cargo test -p frankenengine-engine --no-default-features --test execution_orchestrator --test baseline_interpreter_conformance"
         ]
     },
     {

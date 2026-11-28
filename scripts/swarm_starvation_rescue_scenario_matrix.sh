@@ -101,6 +101,19 @@ if ! jq -e '
   exit 64
 fi
 
+relative_path_from() {
+  local base_dir="$1"
+  local target_path="$2"
+  if command -v realpath >/dev/null 2>&1 && realpath --relative-to="$base_dir" "$target_path" 2>/dev/null; then
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os, sys; print(os.path.relpath(os.path.realpath(sys.argv[2]), os.path.realpath(sys.argv[1])))' "$base_dir" "$target_path"
+    return 0
+  fi
+  printf '%s\n' "${target_path#"$base_dir"/}"
+}
+
 mkdir -p "$output_dir"
 cases_dir="${output_dir}/cases"
 case_summaries_dir="${output_dir}/case_summaries"
@@ -109,13 +122,13 @@ commands_path="${output_dir}/commands.txt"
 report_path="${output_dir}/report.md"
 report_json_path="${output_dir}/swarm_starvation_rescue_scenario_matrix_report.json"
 report_tmp="${report_json_path}.tmp"
-matrix_rel_path="$(realpath --relative-to="$root_dir" "$matrix_json")"
+matrix_rel_path="$(relative_path_from "$root_dir" "$matrix_json")"
 
 mkdir -p "$cases_dir" "$case_summaries_dir"
 : >"$events_path"
 
 printf './scripts/swarm_starvation_rescue_scenario_matrix.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -215,7 +228,7 @@ while IFS= read -r case_json; do
     --arg decision "$actual_decision" \
     --arg readiness "$actual_readiness" \
     --arg local_fallback "$actual_local_fallback" \
-    --arg relative_report_path "$(realpath --relative-to="$output_dir" "$report_json")" \
+    --arg relative_report_path "$(relative_path_from "$output_dir" "$report_json")" \
     --argjson expected "$(jq -c '.expected' <<<"$case_json")" \
     --argjson matched_expected "$matched_expected" \
     --slurpfile report "${case_dir}/swarm_starvation_rescue_input.scrubbed.json" \

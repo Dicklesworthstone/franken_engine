@@ -85,18 +85,43 @@ printf './scripts/rch_policy_compliance_gate.sh' >"$commands_path"
 if [[ -n "$scope_file" ]]; then
   printf ' --scope-file %q' "$scope_file" >>"$commands_path"
 fi
-for path in "${requested_paths[@]}"; do
+for path in ${requested_paths[@]+"${requested_paths[@]}"}; do
   printf ' %q' "$path" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
+
+canonicalize_path() {
+  local path="$1"
+  if command -v realpath >/dev/null 2>&1 && realpath "$path" 2>/dev/null; then
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$path"
+    return 0
+  fi
+  printf '%s\n' "$path"
+}
+
+relative_path_from() {
+  local base_dir="$1"
+  local target_path="$2"
+  if command -v realpath >/dev/null 2>&1 && realpath --relative-to="$base_dir" "$target_path" 2>/dev/null; then
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os, sys; print(os.path.relpath(os.path.realpath(sys.argv[2]), os.path.realpath(sys.argv[1])))' "$base_dir" "$target_path"
+    return 0
+  fi
+  printf '%s\n' "${target_path#"$base_dir"/}"
+}
 
 repo_relative_path() {
   local path="$1"
   local rel_path
   if [[ "$path" = /* ]]; then
-    rel_path="$(realpath --relative-to="$root_dir" "$path")"
+    rel_path="$(relative_path_from "$root_dir" "$path")"
     if [[ "$rel_path" == ../* ]]; then
-      realpath "$path"
+      canonicalize_path "$path"
     else
       printf '%s\n' "$rel_path"
     fi

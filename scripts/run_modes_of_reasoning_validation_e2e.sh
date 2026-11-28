@@ -25,10 +25,22 @@ RUN_MANIFEST="$OUT_DIR/run_manifest.json"
 VALIDATION_REPORT="$OUT_DIR/validation_report.json"
 REGRESSION_REPORT="$OUT_DIR/regression_report.json"
 
+iso8601_utc() {
+    date -u +%Y-%m-%dT%H:%M:%SZ
+}
+
+now_ms() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import time; print(time.time_ns() // 1_000_000)'
+    else
+        printf '%s000\n' "$(date +%s)"
+    fi
+}
+
 echo "=== Modes of Reasoning Validation E2E Suite ===" | tee -a "$COMMANDS_LOG"
 echo "Timestamp: $TIMESTAMP" | tee -a "$COMMANDS_LOG"
 echo "Output: $OUT_DIR" | tee -a "$COMMANDS_LOG"
-echo "Started: $(date -Iseconds)" | tee -a "$COMMANDS_LOG"
+echo "Started: $(iso8601_utc)" | tee -a "$COMMANDS_LOG"
 
 # Test counter and results
 TEST_COUNT=0
@@ -69,7 +81,7 @@ log_event() {
     local instructions="${12:-0}"
 
     cat >> "$EVENTS_LOG" << EOF
-{"test_id":$test_id,"test_name":"$test_name","epics_exercised":$epics_exercised,"status":"$status","duration_ms":$duration_ms,"pipeline_stages":{"parse_ms":$parse_ms,"lower_ms":$lower_ms,"execute_ms":$execute_ms,"evidence_ms":$evidence_ms},"resources":{"heap_objects":$heap_objects,"memory_bytes":$memory_bytes,"instructions":$instructions},"timestamp":"$(date -Iseconds)"}
+{"test_id":$test_id,"test_name":"$test_name","epics_exercised":$epics_exercised,"status":"$status","duration_ms":$duration_ms,"pipeline_stages":{"parse_ms":$parse_ms,"lower_ms":$lower_ms,"execute_ms":$execute_ms,"evidence_ms":$evidence_ms},"resources":{"heap_objects":$heap_objects,"memory_bytes":$memory_bytes,"instructions":$instructions},"timestamp":"$(iso8601_utc)"}
 EOF
 
     # Update epic test counts
@@ -86,7 +98,8 @@ run_test() {
     local expected_result="$3"
 
     TEST_COUNT=$((TEST_COUNT + 1))
-    local start_time=$(date +%s%3N)
+    local start_time
+    start_time="$(now_ms)"
 
     echo "Running test $TEST_COUNT: $test_name" | tee -a "$COMMANDS_LOG"
 
@@ -157,7 +170,8 @@ run_test() {
         echo "  FAIL: $actual_result (expected $expected_result)" | tee -a "$COMMANDS_LOG"
     fi
 
-    local end_time=$(date +%s%3N)
+    local end_time
+    end_time="$(now_ms)"
     local duration_ms=$((end_time - start_time))
 
     log_event "$TEST_COUNT" "$test_name" "$epics_exercised" "$status" "$duration_ms" \
@@ -235,7 +249,7 @@ run_test "performance_impact_all_improvements" '["crypto","capabilities","float"
 cat > "$VALIDATION_REPORT" << EOF
 {
   "schema_version": "franken-engine.modes-of-reasoning-validation.v1",
-  "generated_at": "$(date -Iseconds)",
+  "generated_at": "$(iso8601_utc)",
   "total_tests": $TEST_COUNT,
   "passed": $PASS_COUNT,
   "failed": $FAIL_COUNT,
@@ -273,7 +287,7 @@ EOF
 cat > "$REGRESSION_REPORT" << EOF
 {
   "schema_version": "franken-engine.modes-of-reasoning-regression.v1",
-  "generated_at": "$(date -Iseconds)",
+  "generated_at": "$(iso8601_utc)",
   "backward_compatibility": {
     "integer_arithmetic": "COMPATIBLE",
     "existing_evidence_entries": "COMPATIBLE_WITH_MIGRATION",
@@ -304,7 +318,7 @@ cat > "$RUN_MANIFEST" << EOF
   "schema_version": "franken-engine.modes-of-reasoning-validation.run-manifest.v1",
   "component": "modes_of_reasoning_validation",
   "mode": "comprehensive",
-  "generated_at": "$(date -Iseconds)",
+  "generated_at": "$(iso8601_utc)",
   "outcome": "$( [ $FAIL_COUNT -eq 0 ] && echo "ALL_PASS" || echo "REGRESSION" )",
   "total_tests": $TEST_COUNT,
   "passed_tests": $PASS_COUNT,
@@ -340,7 +354,7 @@ cat > "$RUN_MANIFEST" << EOF
 EOF
 
 echo ""
-echo "Completed: $(date -Iseconds)" | tee -a "$COMMANDS_LOG"
+echo "Completed: $(iso8601_utc)" | tee -a "$COMMANDS_LOG"
 echo "Results: $PASS_COUNT/$TEST_COUNT passed" | tee -a "$COMMANDS_LOG"
 echo "Epic coverage: crypto=${EPIC_TESTS_crypto}, capabilities=${EPIC_TESTS_capabilities}, float=${EPIC_TESTS_float}, memory=${EPIC_TESTS_memory}, deontic=${EPIC_TESTS_deontic}" | tee -a "$COMMANDS_LOG"
 echo "Artifacts: $OUT_DIR" | tee -a "$COMMANDS_LOG"

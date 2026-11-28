@@ -220,7 +220,14 @@ safe_token() {
 repo_relative_path() {
   local path="$1"
   if [[ "$path" = /* ]]; then
-    realpath --relative-to="$root_dir" "$path"
+    if command -v realpath >/dev/null 2>&1 && realpath --relative-to="$root_dir" "$path" 2>/dev/null; then
+      return 0
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+      python3 -c 'import os, sys; print(os.path.relpath(os.path.realpath(sys.argv[2]), os.path.realpath(sys.argv[1])))' "$root_dir" "$path"
+      return 0
+    fi
+    printf '%s\n' "${path#"$root_dir"/}"
   else
     printf '%s\n' "${path#./}"
   fi

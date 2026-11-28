@@ -101,6 +101,19 @@ if ! jq -e '
   exit 64
 fi
 
+relative_path_from() {
+  local base_dir="$1"
+  local target_path="$2"
+  if command -v realpath >/dev/null 2>&1 && realpath --relative-to="$base_dir" "$target_path" 2>/dev/null; then
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os, sys; print(os.path.relpath(os.path.realpath(sys.argv[2]), os.path.realpath(sys.argv[1])))' "$base_dir" "$target_path"
+    return 0
+  fi
+  printf '%s\n' "${target_path#"$base_dir"/}"
+}
+
 mkdir -p "$output_dir"
 cases_dir="${output_dir}/cases"
 case_summaries_dir="${output_dir}/case_summaries"
@@ -109,13 +122,13 @@ commands_path="${output_dir}/commands.txt"
 report_path="${output_dir}/report.md"
 report_json_path="${output_dir}/swarm_high_core_scenario_matrix_report.json"
 report_tmp="${report_json_path}.tmp"
-matrix_rel_path="$(realpath --relative-to="$root_dir" "$matrix_json")"
+matrix_rel_path="$(relative_path_from "$root_dir" "$matrix_json")"
 
 mkdir -p "$cases_dir" "$case_summaries_dir"
 : >"$events_path"
 
 printf './scripts/swarm_high_core_slo_scenario_matrix.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -405,10 +418,10 @@ while IFS= read -r case_json; do
     --arg tail_traceability "$actual_tail_traceability" \
     --arg chaos_traceability "$actual_chaos_traceability" \
     --arg claim_map_traceability "$actual_claim_map_traceability" \
-    --arg relative_capacity_path "$(realpath --relative-to="$output_dir" "$capacity_path")" \
-    --arg relative_slo_path "$(realpath --relative-to="$output_dir" "$slo_path")" \
-    --arg relative_events_path "$(realpath --relative-to="$output_dir" "${case_dir}/events.jsonl")" \
-    --arg relative_report_path "$(realpath --relative-to="$output_dir" "${case_dir}/report.md")" \
+    --arg relative_capacity_path "$(relative_path_from "$output_dir" "$capacity_path")" \
+    --arg relative_slo_path "$(relative_path_from "$output_dir" "$slo_path")" \
+    --arg relative_events_path "$(relative_path_from "$output_dir" "${case_dir}/events.jsonl")" \
+    --arg relative_report_path "$(relative_path_from "$output_dir" "${case_dir}/report.md")" \
     --argjson expected "$(jq -c '.expected' <<<"$case_json")" \
     --argjson matched_expected "$matched_expected" \
     --slurpfile capacity "${case_dir}/swarm_capacity_snapshot.scrubbed.json" \

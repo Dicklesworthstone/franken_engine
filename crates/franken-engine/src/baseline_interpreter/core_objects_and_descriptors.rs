@@ -1,3 +1,5 @@
+mod brotli_codec;
+
 use super::core_math_and_registers::PreparedDataView;
 use super::*;
 
@@ -3290,7 +3292,7 @@ impl InterpreterCore {
             ZlibFormat::Auto if input.starts_with(&[0x1f, 0x8b]) => self.zlib_gunzip_bytes(input),
             ZlibFormat::Auto => self.zlib_inflate_stream(input, dictionary, true),
             // Brotli never reaches the shared flate paths: dispatch_zlib_hostcall
-            // routes it through brotli_decompress_bytes before this helper.
+            // routes it through brotli_codec before this helper.
             ZlibFormat::Brotli => Err(ZlibOperationFailure::data(
                 "brotli inflate must use the dedicated brotli codec",
             )),
@@ -3543,9 +3545,14 @@ impl InterpreterCore {
             // own codec; it never shares the deflate dictionary/level path.
             let (quality, lgwin) = self.zlib_brotli_params(options.as_ref())?;
             if compress {
-                Self::brotli_compress_bytes(&input, quality, lgwin)
+                brotli_codec::compress(
+                    &input,
+                    quality,
+                    lgwin,
+                    MAX_ARRAY_BUFFER_BYTE_LENGTH as usize,
+                )
             } else {
-                Self::brotli_decompress_bytes(&input)
+                brotli_codec::decompress(&input, MAX_ARRAY_BUFFER_BYTE_LENGTH as usize)
             }
         } else if compress {
             self.zlib_deflate_bytes(format, &input, dictionary.as_deref(), level)
@@ -3672,51 +3679,6 @@ impl InterpreterCore {
         Ok((quality, lgwin))
     }
 
-    /// One-shot Brotli compression with explicit (quality, lgwin) parameters.
-    pub(super) fn brotli_compress_bytes(
-        input: &[u8],
-        quality: u32,
-        lgwin: u32,
-    ) -> Result<Vec<u8>, ZlibOperationFailure> {
-        // brotli 8.x stores both knobs as i32; the parser above already
-        // range-checked quality into 0..=11 and lgwin into 10..=24.
-        let params = brotli::enc::backward_references::BrotliEncoderParams {
-            quality: quality as i32,
-            lgwin: lgwin as i32,
-            ..brotli::enc::backward_references::BrotliEncoderParams::default()
-        };
-        let mut output = Vec::new();
-        let mut writer = brotli::CompressorWriter::with_params(&mut output, 4096, &params);
-        use std::io::Write as _;
-        writer
-            .write_all(input)
-            .map_err(|_| ZlibOperationFailure::OutputLimit)?;
-        writer
-            .flush()
-            .map_err(|_| ZlibOperationFailure::OutputLimit)?;
-        drop(writer);
-        Ok(output)
-    }
-
-    /// One-shot Brotli decompression via the pull-based reader so decoder
-    /// faults actually surface: the push-style DecompressorWriter buffers
-    /// internally and its write/flush pair can return Ok while swallowing a
-    /// corrupt stream, which would hand guests a silent empty Buffer where
-    /// Node throws. Corrupt or truncated input must always fail as a data
-    /// error (fixture 0009 semantics).
-    pub(super) fn brotli_decompress_bytes(input: &[u8]) -> Result<Vec<u8>, ZlibOperationFailure> {
-        use std::io::Read as _;
-        if input.is_empty() {
-            // A valid Brotli stream is never zero bytes; Node rejects this.
-            return Err(ZlibOperationFailure::data("unexpected end of brotli input"));
-        }
-        let mut reader = brotli::Decompressor::new(input, 4096);
-        let mut output = Vec::new();
-        reader
-            .read_to_end(&mut output)
-            .map_err(|error| ZlibOperationFailure::data(error.to_string()))?;
-        Ok(output)
-    }
     // ---------------------------------------------------------------------
     // Deterministic Node crypto builtins (bd-2z157)
     // ---------------------------------------------------------------------

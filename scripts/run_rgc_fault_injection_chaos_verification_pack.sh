@@ -55,10 +55,19 @@ validate_vectors_contract() {
   local -a deterministic_seeds=()
   local -a validation_errors=()
 
-  mapfile -t required_classes < <(jq -r '.required_chaos_classes[]? // empty' "$contract_json")
-  mapfile -t classes_seen < <(jq -r '.vectors[]?.chaos_class // empty' "$vectors_json")
-  mapfile -t scenario_ids < <(jq -r '.vectors[]?.scenario_id // empty' "$vectors_json")
-  mapfile -t deterministic_seeds < <(jq -r '.vectors[]?.deterministic_seed // empty' "$vectors_json")
+  local _item
+  while IFS= read -r _item; do
+    [[ -n "$_item" ]] && required_classes+=("$_item")
+  done < <(jq -r '.required_chaos_classes[]? // empty' "$contract_json")
+  while IFS= read -r _item; do
+    [[ -n "$_item" ]] && classes_seen+=("$_item")
+  done < <(jq -r '.vectors[]?.chaos_class // empty' "$vectors_json")
+  while IFS= read -r _item; do
+    [[ -n "$_item" ]] && scenario_ids+=("$_item")
+  done < <(jq -r '.vectors[]?.scenario_id // empty' "$vectors_json")
+  while IFS= read -r _item; do
+    [[ -n "$_item" ]] && deterministic_seeds+=("$_item")
+  done < <(jq -r '.vectors[]?.deterministic_seed // empty' "$vectors_json")
 
   if (( ${#scenario_ids[@]} == 0 )); then
     validation_errors+=("vectors array must be non-empty")

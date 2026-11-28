@@ -148,14 +148,17 @@ emit_event() {
 extract_expected_scenarios() {
   awk '
     /^const EXPECTED_SCENARIOS:/,/^];$/ {
-      if (match($0, /"([^"]+)"/, m)) {
-        print m[1]
+      if (match($0, /"[^"]+"/)) {
+        print substr($0, RSTART + 1, RLENGTH - 2)
       }
     }
   ' "${PROJECT_DIR}/crates/franken-engine/tests/red_team_scenario_manifest_validation.rs"
 }
 
-readarray -t EXPECTED_SCENARIOS < <(extract_expected_scenarios)
+EXPECTED_SCENARIOS=()
+while IFS= read -r _scenario; do
+  [[ -n "${_scenario}" ]] && EXPECTED_SCENARIOS+=("${_scenario}")
+done < <(extract_expected_scenarios)
 if [[ ${#EXPECTED_SCENARIOS[@]} -eq 0 ]]; then
   echo "ERROR: failed to extract EXPECTED_SCENARIOS from red_team_scenario_manifest_validation.rs" >&2
   exit 3

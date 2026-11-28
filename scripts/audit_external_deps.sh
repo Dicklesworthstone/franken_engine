@@ -133,9 +133,11 @@ declare -a discovered_dependency_matches=()
 
 commands_run+=("rg -n 'path = \"/dp/' -g 'Cargo.toml' .")
 
-mapfile -t discovered_dependency_matches < <(discover_dependency_lines)
+while IFS= read -r _dep_line; do
+  [[ -n "$_dep_line" ]] && discovered_dependency_matches+=("$_dep_line")
+done < <(discover_dependency_lines)
 
-for match in "${discovered_dependency_matches[@]}"; do
+for match in "${discovered_dependency_matches[@]+"${discovered_dependency_matches[@]}"}"; do
   [[ -z "$match" ]] && continue
 
   file_path="${match%%:*}"
@@ -174,17 +176,23 @@ for match in "${discovered_dependency_matches[@]}"; do
     fi
   fi
 
-  mapfile -t source_reference_files < <(
+  source_reference_files=()
+  while IFS= read -r _ref_file; do
+    [[ -n "$_ref_file" ]] && source_reference_files+=("$_ref_file")
+  done < <(
     rg -l --glob '*.rs' "${crate_module}" crates/*/src 2>/dev/null | sort || true
   )
-  mapfile -t test_reference_files < <(
+  test_reference_files=()
+  while IFS= read -r _ref_file; do
+    [[ -n "$_ref_file" ]] && test_reference_files+=("$_ref_file")
+  done < <(
     rg -l --glob '*.rs' "${crate_module}" crates/*/tests 2>/dev/null | sort || true
   )
 
   imported_symbols_json="$(known_imported_symbols_json "$crate_module")"
   boundary_files_json="$(approved_boundary_files_json "$crate_module")"
-  source_reference_files_json="$(json_array_from_args "${source_reference_files[@]}")"
-  test_reference_files_json="$(json_array_from_args "${test_reference_files[@]}")"
+  source_reference_files_json="$(json_array_from_args "${source_reference_files[@]+"${source_reference_files[@]}"}")"
+  test_reference_files_json="$(json_array_from_args "${test_reference_files[@]+"${test_reference_files[@]}"}")"
 
   compile_status="not_attempted"
   compile_attempted=false

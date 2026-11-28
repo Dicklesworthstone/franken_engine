@@ -200,11 +200,15 @@ write_closeout_summary() {
 run_suite() {
   local -a required_paths=()
   local -a json_paths=()
-  local bead_id preserved_dir
+  local rel_path bead_id preserved_dir
   ensure_run_dir
 
-  mapfile -t required_paths < <(contract_rel_paths)
-  mapfile -t json_paths < <(json_rel_paths)
+  while IFS= read -r rel_path; do
+    [[ -n "$rel_path" ]] && required_paths+=("$rel_path")
+  done < <(contract_rel_paths)
+  while IFS= read -r rel_path; do
+    [[ -n "$rel_path" ]] && json_paths+=("$rel_path")
+  done < <(json_rel_paths)
 
   run_step "tracked-required-paths" git -C "$root_dir" ls-files --error-unmatch "${required_paths[@]}"
   run_step "json-contracts-and-fixtures" jq empty "${json_paths[@]/#/${root_dir}/}"

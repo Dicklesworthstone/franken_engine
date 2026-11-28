@@ -194,29 +194,35 @@ run_step() {
 
 validate_readme_against_contract() {
   local fragment
-  mapfile -t required_readme_fragments < <(jq -r '.required_readme_fragments[]' "$contract_json")
-  mapfile -t banned_readme_fragments < <(jq -r '.banned_readme_fragments[]' "$contract_json")
+  local -a required_readme_fragments=()
+  local -a banned_readme_fragments=()
+  while IFS= read -r fragment; do
+    [[ -n "$fragment" ]] && required_readme_fragments+=("$fragment")
+  done < <(jq -r '.required_readme_fragments[]' "$contract_json")
+  while IFS= read -r fragment; do
+    [[ -n "$fragment" ]] && banned_readme_fragments+=("$fragment")
+  done < <(jq -r '.banned_readme_fragments[]' "$contract_json")
 
   missing_readme_fragments=()
   banned_readme_fragments_found=()
 
-  for fragment in "${required_readme_fragments[@]}"; do
+  for fragment in "${required_readme_fragments[@]+"${required_readme_fragments[@]}"}"; do
     if ! rg -Fq -- "$fragment" README.md; then
       missing_readme_fragments+=("$fragment")
     fi
   done
 
-  for fragment in "${banned_readme_fragments[@]}"; do
+  for fragment in "${banned_readme_fragments[@]+"${banned_readme_fragments[@]}"}"; do
     if rg -Fq -- "$fragment" README.md; then
       banned_readme_fragments_found+=("$fragment")
     fi
   done
 
   if [[ "${#missing_readme_fragments[@]}" -gt 0 || "${#banned_readme_fragments_found[@]}" -gt 0 ]]; then
-    for fragment in "${missing_readme_fragments[@]}"; do
+    for fragment in "${missing_readme_fragments[@]+"${missing_readme_fragments[@]}"}"; do
       echo "missing README fragment: ${fragment}" >&2
     done
-    for fragment in "${banned_readme_fragments_found[@]}"; do
+    for fragment in "${banned_readme_fragments_found[@]+"${banned_readme_fragments_found[@]}"}"; do
       echo "unsupported README fragment still present: ${fragment}" >&2
     done
     return 1
@@ -227,18 +233,21 @@ validate_readme_against_contract() {
 
 validate_migration_doc_against_contract() {
   local fragment
-  mapfile -t required_migration_fragments < <(jq -r '.required_migration_fragments[]' "$contract_json")
+  local -a required_migration_fragments=()
+  while IFS= read -r fragment; do
+    [[ -n "$fragment" ]] && required_migration_fragments+=("$fragment")
+  done < <(jq -r '.required_migration_fragments[]' "$contract_json")
 
   missing_migration_fragments=()
 
-  for fragment in "${required_migration_fragments[@]}"; do
+  for fragment in "${required_migration_fragments[@]+"${required_migration_fragments[@]}"}"; do
     if ! rg -Fq -- "$fragment" "$contract_doc"; then
       missing_migration_fragments+=("$fragment")
     fi
   done
 
   if [[ "${#missing_migration_fragments[@]}" -gt 0 ]]; then
-    for fragment in "${missing_migration_fragments[@]}"; do
+    for fragment in "${missing_migration_fragments[@]+"${missing_migration_fragments[@]}"}"; do
       echo "missing migration-doc fragment: ${fragment}" >&2
     done
     return 1

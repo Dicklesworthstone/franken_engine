@@ -253,7 +253,10 @@ done < <(jq -r '.child_beads[] | select(.parent_child == true) | .bead_id' "$cas
 write_event "parent_children.checked" "checked" "$parent_child_failures" "${parent_child_failures} parent-child mismatches"
 
 graph_exit=0
-mapfile -t graph_argv < <(jq -r '.graph_check.argv[]' "$cases_json")
+graph_argv=()
+while IFS= read -r _argv_item; do
+  [[ -n "$_argv_item" ]] && graph_argv+=("$_argv_item")
+done < <(jq -r '.graph_check.argv[]' "$cases_json")
 print_command "graph_check" "${graph_argv[@]}"
 set +e
 "${graph_argv[@]}" >"$graph_path"
@@ -273,7 +276,10 @@ for ((i = 0; i < proof_count; i++)); do
   expected_exit="$(jq -r ".proof_commands[$i].expected_exit_code" "$cases_json")"
   stdout_path="${proof_dir}/${proof_id}.stdout"
   stderr_path="${proof_dir}/${proof_id}.stderr"
-  mapfile -t proof_argv < <(jq -r ".proof_commands[$i].argv[]" "$cases_json")
+  proof_argv=()
+  while IFS= read -r _argv_item; do
+    [[ -n "$_argv_item" ]] && proof_argv+=("$_argv_item")
+  done < <(jq -r ".proof_commands[$i].argv[]" "$cases_json")
   print_command "$proof_id" "${proof_argv[@]}"
   code=0
   set +e

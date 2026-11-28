@@ -204,16 +204,19 @@ validate_source_inputs() {
   commands_run+=("jq empty ${contract_json}")
   commands_run+=("jq empty ${mode_matrix_json}")
 
-  mapfile -t source_inputs < <(jq -r '.source_inputs[]' "$contract_json")
+  local -a source_inputs=()
+  local -a required_areas=(parser typescript runtime module platform_support observability_mode)
+  while IFS= read -r input; do
+    [[ -n "$input" ]] && source_inputs+=("$input")
+  done < <(jq -r '.source_inputs[]' "$contract_json")
   validation_errors=()
 
-  for input in "${source_inputs[@]}"; do
+  for input in "${source_inputs[@]+"${source_inputs[@]}"}"; do
     if [[ ! -e "$input" ]]; then
       validation_errors+=("missing source input: ${input}")
     fi
   done
 
-  mapfile -t required_areas < <(printf '%s\n' parser typescript runtime module platform_support observability_mode)
   for input in "${required_areas[@]}"; do
     if ! jq -e --arg area "$input" '.surface_rows | any(.area == $area)' "$contract_json" >/dev/null; then
       validation_errors+=("missing support-surface area: ${input}")

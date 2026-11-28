@@ -336,8 +336,11 @@ axiom_note="$(grep -E "depends on axioms|does not depend" "$ax_log" | tr '\n' ' 
 log "no-mock axiom check PASSED (no sorryAx in keystone theorems)"
 
 # --- 3. theorem ids actually declared in the source ---
-mapfile -t theorem_ids < <(
-    grep -hE '^\s*theorem\s+[A-Za-z_][A-Za-z0-9_]+' "$LEAN_SRC" \
+theorem_ids=()
+while IFS= read -r _theorem_id; do
+    [[ -n "$_theorem_id" ]] && theorem_ids+=("$_theorem_id")
+done < <(
+    grep -hE '^[[:space:]]*theorem[[:space:]]+[A-Za-z_][A-Za-z0-9_]+' "$LEAN_SRC" \
         | awk '{print $2}' | sort -u
 )
 (( ${#theorem_ids[@]} > 0 )) || refuse "no theorem declarations found — refusing empty bundle"

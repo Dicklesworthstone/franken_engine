@@ -1058,7 +1058,10 @@ unexpected_tier_source_entry="$(
 [[ -z "$unexpected_tier_source_entry" ]] \
   || fail_gate "tier_r.source_copy" 97 \
     "retained Tier-R source closure contains a non-regular entry: ${unexpected_tier_source_entry}"
-mapfile -t actual_tier_source_artifacts < <(
+actual_tier_source_artifacts=()
+while IFS= read -r _tier_art; do
+  [[ -n "$_tier_art" ]] && actual_tier_source_artifacts+=("$_tier_art")
+done < <(
   python3 - "$tier_source_root" <<'PY'
 import os, sys
 root = sys.argv[1]
@@ -1072,7 +1075,10 @@ for p in sorted(paths, key=lambda s: s.encode("utf-8")):
     print(p)
 PY
 )
-mapfile -t expected_tier_source_artifacts < <(
+expected_tier_source_artifacts=()
+while IFS= read -r _tier_art; do
+  [[ -n "$_tier_art" ]] && expected_tier_source_artifacts+=("$_tier_art")
+done < <(
   printf '%s\n' "${tier_source_artifacts[@]}" | LC_ALL=C sort
 )
 if [[ "$(printf '%s\n' "${actual_tier_source_artifacts[@]}")" \
@@ -1343,7 +1349,11 @@ if [[ "$source_state" == "dirty" ]]; then
   required_files+=(source.diff)
 fi
 required_files+=("${tier_source_artifacts[@]}")
-mapfile -t required_files < <(printf '%s\n' "${required_files[@]}" | LC_ALL=C sort)
+sorted_required_files=()
+while IFS= read -r _req_file; do
+  [[ -n "$_req_file" ]] && sorted_required_files+=("$_req_file")
+done < <(printf '%s\n' "${required_files[@]}" | LC_ALL=C sort)
+required_files=("${sorted_required_files[@]}")
 required_files_json="$(printf '%s\n' "${required_files[@]}" \
   | jq -Rsc 'split("\n")[:-1]')"
 
@@ -1459,7 +1469,10 @@ unexpected_bundle_entry="$(
 [[ -z "$unexpected_bundle_entry" ]] \
   || fail_gate "publication.regular_files" 103 \
     "bundle contains a symlink or non-regular entry: ${unexpected_bundle_entry}"
-mapfile -t actual_before_manifest < <(
+actual_before_manifest=()
+while IFS= read -r _manifest_art; do
+  [[ -n "$_manifest_art" ]] && actual_before_manifest+=("$_manifest_art")
+done < <(
   python3 - "$run_dir" <<'PY'
 import os, sys
 root = sys.argv[1]

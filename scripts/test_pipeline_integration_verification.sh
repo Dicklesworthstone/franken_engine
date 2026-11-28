@@ -278,7 +278,10 @@ tests_json="$(cat <<'JSON'
 JSON
 )"
 
-mapfile -t test_rows < <(printf '%s\n' "${tests_json}" | jq -cr '.[]')
+test_rows=()
+while IFS= read -r _test_row; do
+  [[ -n "$_test_row" ]] && test_rows+=("$_test_row")
+done < <(printf '%s\n' "${tests_json}" | jq -cr '.[]')
 
 run_test() {
   local test_json="$1"

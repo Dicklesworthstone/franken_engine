@@ -466,7 +466,10 @@ if (( TIMEOUT_SECONDS > 0 )) && command -v timeout >/dev/null 2>&1; then
 fi
 
 log "verifying lakefile @[default_target] closure against ${LEAN_PROOFS_DIR}/*.lean"
-mapfile -t default_target_modules < <(verify_lean_target_closure)
+default_target_modules=()
+while IFS= read -r _mod; do
+    [[ -n "$_mod" ]] && default_target_modules+=("$_mod")
+done < <(verify_lean_target_closure)
 if (( ${#default_target_modules[@]} == 0 )); then
     refuse "no verified @[default_target] Lean modules found"
 fi
@@ -505,7 +508,10 @@ done
 log "leanchecker verified all ${#default_target_modules[@]} module(s)"
 
 log "running kernel axiom-closure check (zero sorryAx / custom axioms / native_decide)"
-mapfile -t theorem_ids < <(verify_lean_axiom_closure_and_extract_theorems "${default_target_modules[@]}")
+theorem_ids=()
+while IFS= read -r _theorem_id; do
+    [[ -n "$_theorem_id" ]] && theorem_ids+=("$_theorem_id")
+done < <(verify_lean_axiom_closure_and_extract_theorems "${default_target_modules[@]}")
 if (( ${#theorem_ids[@]} == 0 )); then
     refuse "kernel axiom-closure check produced 0 verified theorems — refusing to emit empty bundle"
 fi

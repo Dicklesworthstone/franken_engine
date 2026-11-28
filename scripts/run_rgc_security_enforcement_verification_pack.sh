@@ -60,10 +60,19 @@ validate_vectors_contract() {
   vectors_contract_version="$(jq -r '.contract_version // ""' "$vectors_json")"
   contract_bead_id="$(jq -r '.bead_id // ""' "$contract_json")"
   vectors_bead_id="$(jq -r '.bead_id // ""' "$vectors_json")"
-  mapfile -t required_classes < <(jq -r '.required_attack_classes[]? // empty' "$contract_json")
-  mapfile -t attack_classes < <(jq -r '.vectors[]?.attack_class // empty' "$vectors_json")
-  mapfile -t scenario_ids < <(jq -r '.vectors[]?.scenario_id // empty' "$vectors_json")
-  mapfile -t deterministic_seeds < <(jq -r '.vectors[]?.deterministic_seed // empty' "$vectors_json")
+  local _item
+  while IFS= read -r _item; do
+    [[ -n "$_item" ]] && required_classes+=("$_item")
+  done < <(jq -r '.required_attack_classes[]? // empty' "$contract_json")
+  while IFS= read -r _item; do
+    [[ -n "$_item" ]] && attack_classes+=("$_item")
+  done < <(jq -r '.vectors[]?.attack_class // empty' "$vectors_json")
+  while IFS= read -r _item; do
+    [[ -n "$_item" ]] && scenario_ids+=("$_item")
+  done < <(jq -r '.vectors[]?.scenario_id // empty' "$vectors_json")
+  while IFS= read -r _item; do
+    [[ -n "$_item" ]] && deterministic_seeds+=("$_item")
+  done < <(jq -r '.vectors[]?.deterministic_seed // empty' "$vectors_json")
 
   if [[ -z "$contract_version" || -z "$vectors_contract_version" || "$contract_version" != "$vectors_contract_version" ]]; then
     validation_errors+=("contract_version mismatch: pack=${contract_version:-<missing>} vectors=${vectors_contract_version:-<missing>}")
@@ -191,8 +200,8 @@ step_log_index=0
 
 run_step() {
   local command_text="$1"
-  local step_log_path="${step_logs_dir}/step_$(printf '%03d' "$step_log_index").log"
-  local status remote_exit_code
+  local step_log_path status remote_exit_code
+  step_log_path="${step_logs_dir}/step_$(printf '%03d' "$step_log_index").log"
   step_log_index=$((step_log_index + 1))
   shift
 

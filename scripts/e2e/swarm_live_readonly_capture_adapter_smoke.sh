@@ -47,11 +47,10 @@ write_json_input() {
 }
 
 add_arg_if_present() {
-  local -n args_ref="$1"
-  local flag="$2"
-  local path="$3"
+  local flag="$1"
+  local path="$2"
   if [[ -n "$path" ]]; then
-    args_ref+=("$flag" "$path")
+    args+=("$flag" "$path")
   fi
 }
 
@@ -81,17 +80,17 @@ run_case() {
   proof_transcript="$(write_json_input "$case_json" '.inputs.proof_transcript' "${case_dir}/proof_transcript.json")"
 
   args=(--output-dir "$out_dir" --source-revision fixture-revision --now-ts "2026-05-09T12:00:00Z" --swarm-ops-state-json "$swarm_ops")
-  add_arg_if_present args --br-ready-json "$br_ready"
-  add_arg_if_present args --br-in-progress-json "$br_in_progress"
-  add_arg_if_present args --br-sync-status-json "$br_sync"
-  add_arg_if_present args --bv-plan-json "$bv_plan"
-  add_arg_if_present args --agent-mail-json "$agent_mail"
-  add_arg_if_present args --rch-status-json "$rch_status"
-  add_arg_if_present args --rch-queue-json "$rch_queue"
-  add_arg_if_present args --git-status-json "$git_status"
-  add_arg_if_present args --git-diff-check-json "$git_diff"
-  add_arg_if_present args --resource-pressure-json "$resource_pressure"
-  add_arg_if_present args --proof-transcript-json "$proof_transcript"
+  add_arg_if_present --br-ready-json "$br_ready"
+  add_arg_if_present --br-in-progress-json "$br_in_progress"
+  add_arg_if_present --br-sync-status-json "$br_sync"
+  add_arg_if_present --bv-plan-json "$bv_plan"
+  add_arg_if_present --agent-mail-json "$agent_mail"
+  add_arg_if_present --rch-status-json "$rch_status"
+  add_arg_if_present --rch-queue-json "$rch_queue"
+  add_arg_if_present --git-status-json "$git_status"
+  add_arg_if_present --git-diff-check-json "$git_diff"
+  add_arg_if_present --resource-pressure-json "$resource_pressure"
+  add_arg_if_present --proof-transcript-json "$proof_transcript"
 
   "$adapter" "${args[@]}" >/dev/null
 

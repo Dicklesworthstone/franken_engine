@@ -270,7 +270,10 @@ jq -r '
 cut -f2 "${run_dir}/intent_pairs.tsv" | sort | uniq -d >"${run_dir}/duplicate_intents.txt"
 while IFS= read -r intent; do
   [[ -z "$intent" ]] && continue
-  mapfile -t surfaces < <(awk -v intent="$intent" '$2 == intent {print $1}' "${run_dir}/intent_pairs.tsv" | sort -u)
+  surfaces=()
+  while IFS= read -r _surface_id; do
+    [[ -n "$_surface_id" ]] && surfaces+=("$_surface_id")
+  done < <(awk -v intent="$intent" '$2 == intent {print $1}' "${run_dir}/intent_pairs.tsv" | sort -u)
   for ((i = 0; i < ${#surfaces[@]}; i++)); do
     for ((j = i + 1; j < ${#surfaces[@]}; j++)); do
       left="${surfaces[$i]}"

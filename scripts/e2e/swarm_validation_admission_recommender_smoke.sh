@@ -56,12 +56,15 @@ write_case_files() {
 run_case() {
   local case_json="$1"
   local tmp_root="$2"
-  local case_id case_dir paths ps_path br_path dirty_path expected_exit actual_exit
+  local -a paths=()
+  local case_id case_dir path_line ps_path br_path dirty_path expected_exit actual_exit
 
   case_id="$(jq -r '.case_id' <<<"$case_json")"
   case_dir="${tmp_root}/${case_id}"
   mkdir -p "$case_dir"
-  mapfile -t paths < <(write_case_files "$case_json" "$case_dir")
+  while IFS= read -r path_line; do
+    paths+=("$path_line")
+  done < <(write_case_files "$case_json" "$case_dir")
   ps_path="${paths[0]}"
   br_path="${paths[1]}"
   dirty_path="${paths[2]}"

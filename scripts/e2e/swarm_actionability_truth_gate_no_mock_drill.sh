@@ -429,11 +429,14 @@ write_report_md() {
 }
 
 run_fixture_mode() {
-  local selected_case_ids primary_scenario_id="" trace_ids_json="[]" overall_decision="pass"
+  local -a selected_case_ids=()
+  local case_id primary_scenario_id="" trace_ids_json="[]" overall_decision="pass"
 
   [[ -f "$fixtures_json" ]] || { printf 'missing fixture bundle: %s\n' "$fixtures_json" >&2; exit 64; }
   jq empty "$fixtures_json" >/dev/null
-  mapfile -t selected_case_ids < <(
+  while IFS= read -r case_id; do
+    [[ -n "$case_id" ]] && selected_case_ids+=("$case_id")
+  done < <(
     if [[ -n "$scenario_filter" ]]; then
       jq -r --arg scenario "$scenario_filter" '.cases[] | select(.case_id == $scenario) | .case_id' "$fixtures_json"
     else

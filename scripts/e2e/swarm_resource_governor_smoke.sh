@@ -121,12 +121,18 @@ base_args() {
 
 run_selftest() {
   local tmp_parent tmp_root
+  local -a base_argv=()
+  local arg
 
   tmp_parent="${SWARM_RESOURCE_GOVERNOR_SMOKE_ARTIFACT_ROOT:-${TMPDIR:-/tmp}}"
   mkdir -p "$tmp_parent"
   tmp_root="$(mktemp -d "${tmp_parent%/}/swarm-resource-governor.XXXXXX")"
 
-  mapfile -t healthy_args < <(base_args)
+  while IFS= read -r arg; do
+    base_argv+=("$arg")
+  done < <(base_args)
+
+  local -a healthy_args=("${base_argv[@]}")
   run_case "healthy" "${tmp_root}/healthy" "admit" 0 "${healthy_args[@]}"
   assert_case_golden \
     "healthy" \
@@ -134,7 +140,7 @@ run_selftest() {
     "${tmp_root}/healthy" \
     "${golden_dir}/swarm_resource_governor_healthy.golden"
 
-  mapfile -t high_compile_args < <(base_args)
+  local -a high_compile_args=("${base_argv[@]}")
   high_compile_args[1]=5
   run_case "high-compile-count" "${tmp_root}/high-compile-count" "defer" 75 "${high_compile_args[@]}"
   assert_case_golden \
@@ -143,7 +149,7 @@ run_selftest() {
     "${tmp_root}/high-compile-count" \
     "${golden_dir}/swarm_resource_governor_high_compile_count.golden"
 
-  mapfile -t disk_pressure_args < <(base_args)
+  local -a disk_pressure_args=("${base_argv[@]}")
   disk_pressure_args[3]=64
   run_case "disk-pressure" "${tmp_root}/disk-pressure" "fail_closed" 42 "${disk_pressure_args[@]}"
   assert_case_golden \
@@ -152,7 +158,7 @@ run_selftest() {
     "${tmp_root}/disk-pressure" \
     "${golden_dir}/swarm_resource_governor_disk_pressure.golden"
 
-  mapfile -t non_writable_args < <(base_args)
+  local -a non_writable_args=("${base_argv[@]}")
   non_writable_args[7]=false
   run_case "non-writable-target" "${tmp_root}/non-writable-target" "fail_closed" 42 "${non_writable_args[@]}"
   assert_case_golden \
@@ -161,7 +167,7 @@ run_selftest() {
     "${tmp_root}/non-writable-target" \
     "${golden_dir}/swarm_resource_governor_non_writable_target.golden"
 
-  mapfile -t missing_rch_args < <(base_args)
+  local -a missing_rch_args=("${base_argv[@]}")
   missing_rch_args[11]=false
   missing_rch_args[13]=missing
   run_case "missing-rch" "${tmp_root}/missing-rch" "fail_closed" 42 "${missing_rch_args[@]}"
@@ -171,7 +177,7 @@ run_selftest() {
     "${tmp_root}/missing-rch" \
     "${golden_dir}/swarm_resource_governor_missing_rch.golden"
 
-  mapfile -t local_fallback_args < <(base_args)
+  local -a local_fallback_args=("${base_argv[@]}")
   local_fallback_args[15]=true
   run_case "fallback-detected" "${tmp_root}/fallback-detected" "fail_closed" 42 "${local_fallback_args[@]}"
   assert_case_golden \
@@ -180,7 +186,7 @@ run_selftest() {
     "${tmp_root}/fallback-detected" \
     "${golden_dir}/swarm_resource_governor_local_fallback.golden"
 
-  mapfile -t unknown_ownership_args < <(base_args)
+  local -a unknown_ownership_args=("${base_argv[@]}")
   unknown_ownership_args[21]=unknown
   run_case "unknown-ownership" "${tmp_root}/unknown-ownership" "fail_closed" 42 "${unknown_ownership_args[@]}"
   assert_case_golden \
@@ -189,7 +195,7 @@ run_selftest() {
     "${tmp_root}/unknown-ownership" \
     "${golden_dir}/swarm_resource_governor_unknown_ownership.golden"
 
-  mapfile -t override_args < <(base_args)
+  local -a override_args=("${base_argv[@]}")
   override_args[1]=5
   override_args+=(--override-note "operator confirms script-only validation; no heavy cargo")
   run_case "override-note" "${tmp_root}/override-note" "admit_narrow" 0 "${override_args[@]}"

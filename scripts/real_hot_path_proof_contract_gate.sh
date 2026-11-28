@@ -420,8 +420,10 @@ metric_fields_json="$(manifest_json '{remote_exit_code: .rch.remote_exit_code, l
 manifest_command_matches_fields() {
   local index=0
   local token name value
-  local -A client_env=()
-  local -A remote_env=()
+  local ce_wait_timeout="" ce_queue_when_busy="" ce_priority="" ce_visibility="" ce_test_timeout=""
+  local ce_seen_wait_timeout=0 ce_seen_queue_when_busy=0 ce_seen_priority=0 ce_seen_visibility=0 ce_seen_test_timeout=0
+  local re_toolchain="" re_target_dir="" re_incremental="" re_build_jobs="" re_rustflags=""
+  local re_seen_toolchain=0 re_seen_target_dir=0 re_seen_incremental=0 re_seen_build_jobs=0 re_seen_rustflags=0
   local -a expected_cargo=()
   local expected
 
@@ -450,19 +452,40 @@ manifest_command_matches_fields() {
     value="${token#*=}"
     [[ "$name" =~ ^[A-Z][A-Z0-9_]*$ ]] || return 1
     case "$name" in
-      RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS|RCH_QUEUE_WHEN_BUSY|RCH_PRIORITY|RCH_VISIBILITY|RCH_TEST_TIMEOUT_SEC)
-        [[ -z "${client_env[$name]+present}" ]] || return 1
-        client_env[$name]="$value"
+      RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS)
+        [[ "$ce_seen_wait_timeout" -eq 0 ]] || return 1
+        ce_seen_wait_timeout=1
+        ce_wait_timeout="$value"
+        ;;
+      RCH_QUEUE_WHEN_BUSY)
+        [[ "$ce_seen_queue_when_busy" -eq 0 ]] || return 1
+        ce_seen_queue_when_busy=1
+        ce_queue_when_busy="$value"
+        ;;
+      RCH_PRIORITY)
+        [[ "$ce_seen_priority" -eq 0 ]] || return 1
+        ce_seen_priority=1
+        ce_priority="$value"
+        ;;
+      RCH_VISIBILITY)
+        [[ "$ce_seen_visibility" -eq 0 ]] || return 1
+        ce_seen_visibility=1
+        ce_visibility="$value"
+        ;;
+      RCH_TEST_TIMEOUT_SEC)
+        [[ "$ce_seen_test_timeout" -eq 0 ]] || return 1
+        ce_seen_test_timeout=1
+        ce_test_timeout="$value"
         ;;
       *) return 1 ;;
     esac
     index=$((index + 1))
   done
-  [[ "${client_env[RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS]:-}" == "$manifest_wait_timeout" ]] || return 1
-  [[ "${client_env[RCH_QUEUE_WHEN_BUSY]:-}" == "1" && "$manifest_queue_when_busy" == "true" ]] || return 1
-  [[ "${client_env[RCH_PRIORITY]:-}" == "$manifest_priority" ]] || return 1
-  [[ "${client_env[RCH_VISIBILITY]:-}" == "$manifest_visibility" && -n "$manifest_visibility" ]] || return 1
-  [[ "${client_env[RCH_TEST_TIMEOUT_SEC]:-}" == "$manifest_test_timeout" ]] || return 1
+  [[ "$ce_seen_wait_timeout" -eq 1 && "$ce_wait_timeout" == "$manifest_wait_timeout" ]] || return 1
+  [[ "$ce_seen_queue_when_busy" -eq 1 && "$ce_queue_when_busy" == "1" && "$manifest_queue_when_busy" == "true" ]] || return 1
+  [[ "$ce_seen_priority" -eq 1 && "$ce_priority" == "$manifest_priority" ]] || return 1
+  [[ "$ce_seen_visibility" -eq 1 && "$ce_visibility" == "$manifest_visibility" && -n "$manifest_visibility" ]] || return 1
+  [[ "$ce_seen_test_timeout" -eq 1 && "$ce_test_timeout" == "$manifest_test_timeout" ]] || return 1
   [[ "$manifest_exec_timeout" =~ ^[0-9]+$ ]] || return 1
   [[ "$manifest_wait_timeout" =~ ^[0-9]+$ ]] || return 1
   [[ "$manifest_test_timeout" =~ ^[0-9]+$ ]] || return 1
@@ -481,19 +504,40 @@ manifest_command_matches_fields() {
     value="${token#*=}"
     [[ "$name" =~ ^[A-Z][A-Z0-9_]*$ ]] || return 1
     case "$name" in
-      RUSTUP_TOOLCHAIN|CARGO_TARGET_DIR|CARGO_INCREMENTAL|CARGO_BUILD_JOBS|RUSTFLAGS)
-        [[ -z "${remote_env[$name]+present}" ]] || return 1
-        remote_env[$name]="$value"
+      RUSTUP_TOOLCHAIN)
+        [[ "$re_seen_toolchain" -eq 0 ]] || return 1
+        re_seen_toolchain=1
+        re_toolchain="$value"
+        ;;
+      CARGO_TARGET_DIR)
+        [[ "$re_seen_target_dir" -eq 0 ]] || return 1
+        re_seen_target_dir=1
+        re_target_dir="$value"
+        ;;
+      CARGO_INCREMENTAL)
+        [[ "$re_seen_incremental" -eq 0 ]] || return 1
+        re_seen_incremental=1
+        re_incremental="$value"
+        ;;
+      CARGO_BUILD_JOBS)
+        [[ "$re_seen_build_jobs" -eq 0 ]] || return 1
+        re_seen_build_jobs=1
+        re_build_jobs="$value"
+        ;;
+      RUSTFLAGS)
+        [[ "$re_seen_rustflags" -eq 0 ]] || return 1
+        re_seen_rustflags=1
+        re_rustflags="$value"
         ;;
       *) return 1 ;;
     esac
     index=$((index + 1))
   done
-  [[ "${remote_env[RUSTUP_TOOLCHAIN]:-}" == "$manifest_toolchain" ]] || return 1
-  [[ "${remote_env[CARGO_TARGET_DIR]:-}" == "$manifest_target_dir" ]] || return 1
-  [[ "${remote_env[CARGO_INCREMENTAL]:-}" == "$manifest_incremental" ]] || return 1
-  [[ "${remote_env[CARGO_BUILD_JOBS]:-}" == "$manifest_build_jobs" ]] || return 1
-  [[ "${remote_env[RUSTFLAGS]:-}" == "$manifest_rustflags" ]] || return 1
+  [[ "$re_seen_toolchain" -eq 1 && "$re_toolchain" == "$manifest_toolchain" ]] || return 1
+  [[ "$re_seen_target_dir" -eq 1 && "$re_target_dir" == "$manifest_target_dir" ]] || return 1
+  [[ "$re_seen_incremental" -eq 1 && "$re_incremental" == "$manifest_incremental" ]] || return 1
+  [[ "$re_seen_build_jobs" -eq 1 && "$re_build_jobs" == "$manifest_build_jobs" ]] || return 1
+  [[ "$re_seen_rustflags" -eq 1 && "$re_rustflags" == "$manifest_rustflags" ]] || return 1
   [[ "$manifest_toolchain" =~ ^[A-Za-z0-9._+-]+$ ]] || return 1
   [[ "$manifest_target_dir" =~ ^/tmp/[A-Za-z0-9._/-]+$ ]] || return 1
   [[ "$manifest_incremental" =~ ^[0-9]+$ ]] || return 1

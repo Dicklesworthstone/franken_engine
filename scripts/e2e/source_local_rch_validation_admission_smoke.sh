@@ -125,7 +125,10 @@ run_case() {
   fi
 }
 
-mapfile -t case_ids < <(jq -r '.cases[].case_id' "$fixture_path")
+case_ids=()
+while IFS= read -r case_id; do
+  [[ -n "$case_id" ]] && case_ids+=("$case_id")
+done < <(jq -r '.cases[].case_id' "$fixture_path")
 for case_id in "${case_ids[@]}"; do
   run_case "$case_id"
 done

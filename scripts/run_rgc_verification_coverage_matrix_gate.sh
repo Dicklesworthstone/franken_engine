@@ -47,11 +47,10 @@ failed_command=""
 manifest_written=false
 
 array_to_json() {
-  local -n ref="$1"
-  if (( ${#ref[@]} == 0 )); then
+  if (( $# == 0 )); then
     printf '[]'
   else
-    printf '%s\n' "${ref[@]}" | jq -R . | jq -s .
+    printf '%s\n' "$@" | jq -R . | jq -s .
   fi
 }
 
@@ -73,10 +72,16 @@ run_step() {
 selector_matches_bead() {
   local selector="$1"
   local bead="$2"
+  local prefix
 
   # Support wildcard selectors from the matrix (e.g. bd-1lsy.*).
   if [[ "$selector" == *"*"* ]]; then
-    [[ "$bead" == $selector ]]
+    prefix="${selector%\*}"
+    if [[ "$selector" == "${prefix}*" && "$prefix" != *"*"* ]]; then
+      [[ "$bead" == "${prefix}"* ]]
+    else
+      python3 -c 'import fnmatch, sys; sys.exit(0 if fnmatch.fnmatchcase(sys.argv[2], sys.argv[1]) else 1)' "$selector" "$bead"
+    fi
   else
     [[ "$bead" == "$selector" ]]
   fi
@@ -148,27 +153,40 @@ load_matrix_contract() {
     record_error "unexpected schema_version in ${matrix_json}"
   fi
 
-  mapfile -t coverage_rows < <(jq -c '(.rows // .coverage_rows // [])[]' "$matrix_json")
+  local _item
+  coverage_rows=()
+  while IFS= read -r _item; do
+    [[ -n "$_item" ]] && coverage_rows+=("$_item")
+  done < <(jq -c '(.rows // .coverage_rows // [])[]' "$matrix_json")
   if (( ${#coverage_rows[@]} == 0 )); then
     record_error "matrix has no coverage rows"
   fi
 
-  mapfile -t required_log_fields < <(jq -r '(.required_log_fields // .required_structured_log_fields // [])[]' "$matrix_json")
+  required_log_fields=()
+  while IFS= read -r _item; do
+    [[ -n "$_item" ]] && required_log_fields+=("$_item")
+  done < <(jq -r '(.required_log_fields // .required_structured_log_fields // [])[]' "$matrix_json")
   if (( ${#required_log_fields[@]} == 0 )); then
     record_error "matrix missing required_log_fields/required_structured_log_fields"
   fi
 
-  mapfile -t required_artifact_triad < <(jq -r '(.required_artifact_triad // [])[]' "$matrix_json")
+  required_artifact_triad=()
+  while IFS= read -r _item; do
+    [[ -n "$_item" ]] && required_artifact_triad+=("$_item")
+  done < <(jq -r '(.required_artifact_triad // [])[]' "$matrix_json")
   if (( ${#required_artifact_triad[@]} == 0 )); then
     record_error "matrix missing required_artifact_triad"
   fi
 
-  mapfile -t snapshot_scope_beads < <(jq -r '(.scope.open_bead_ids // [])[]' "$matrix_json")
+  snapshot_scope_beads=()
+  while IFS= read -r _item; do
+    [[ -n "$_item" ]] && snapshot_scope_beads+=("$_item")
+  done < <(jq -r '(.scope.open_bead_ids // [])[]' "$matrix_json")
   if (( ${#snapshot_scope_beads[@]} == 0 )); then
     record_error "matrix missing scope.open_bead_ids snapshot"
   fi
   previous_bead=""
-  for bead in "${snapshot_scope_beads[@]}"; do
+  for bead in "${snapshot_scope_beads[@]+"${snapshot_scope_beads[@]}"}"; do
     if [[ -n "$previous_bead" && "$bead" < "$previous_bead" ]]; then
       record_error "scope.open_bead_ids must be sorted lexicographically"
       break
@@ -180,7 +198,10 @@ load_matrix_contract() {
     previous_bead="$bead"
   done
 
-  mapfile -t critical_beads < <(jq -r '(.critical_behavior_bead_ids // [])[]' "$matrix_json")
+  critical_beads=()
+  while IFS= read -r _item; do
+    [[ -n "$_item" ]] && critical_beads+=("$_item")
+  done < <(jq -r '(.critical_behavior_bead_ids // [])[]' "$matrix_json")
 
   return 0
 }
@@ -237,7 +258,11 @@ compute_coverage() {
   local -a only_in_snapshot=()
   local -a only_in_live=()
 
-  mapfile -t active_beads < <(
+  local _bead_line
+  active_beads=()
+  while IFS= read -r _bead_line; do
+    [[ -n "$_bead_line" ]] && active_beads+=("$_bead_line")
+  done < <(
     br list --json --limit 0 | jq -r '
       .[]
       | select((.id | startswith("bd-1lsy")) and (.status != "closed"))
@@ -252,19 +277,23 @@ compute_coverage() {
   fi
 
   if (( ${#snapshot_scope_beads[@]} > 0 )); then
-    mapfile -t only_in_snapshot < <(
+    while IFS= read -r _bead_line; do
+      [[ -n "$_bead_line" ]] && only_in_snapshot+=("$_bead_line")
+    done < <(
       comm -23 \
         <(printf '%s\n' "${snapshot_scope_beads[@]}" | sort -u) \
         <(printf '%s\n' "${active_beads[@]}" | sort -u)
     )
-    mapfile -t only_in_live < <(
+    while IFS= read -r _bead_line; do
+      [[ -n "$_bead_line" ]] && only_in_live+=("$_bead_line")
+    done < <(
       comm -13 \
         <(printf '%s\n' "${snapshot_scope_beads[@]}" | sort -u) \
         <(printf '%s\n' "${active_beads[@]}" | sort -u)
     )
 
     if (( ${#only_in_snapshot[@]} > 0 || ${#only_in_live[@]} > 0 )); then
-      record_error "scope.open_bead_ids snapshot drift: stale=[${only_in_snapshot[*]}] missing=[${only_in_live[*]}]"
+      record_error "scope.open_bead_ids snapshot drift: stale=[${only_in_snapshot[*]-}] missing=[${only_in_live[*]-}]"
     fi
   fi
 
@@ -320,10 +349,10 @@ compute_coverage() {
 write_report() {
   local active_json uncovered_json errors_json critical_json
 
-  active_json="$(array_to_json active_beads)"
-  uncovered_json="$(array_to_json uncovered_beads)"
-  errors_json="$(array_to_json validation_errors)"
-  critical_json="$(array_to_json critical_gaps)"
+  active_json="$(array_to_json "${active_beads[@]+"${active_beads[@]}"}")"
+  uncovered_json="$(array_to_json "${uncovered_beads[@]+"${uncovered_beads[@]}"}")"
+  errors_json="$(array_to_json "${validation_errors[@]+"${validation_errors[@]}"}")"
+  critical_json="$(array_to_json "${critical_gaps[@]+"${critical_gaps[@]}"}")"
 
   jq -n \
     --arg schema_version "rgc.verification-coverage-matrix.report.v1" \

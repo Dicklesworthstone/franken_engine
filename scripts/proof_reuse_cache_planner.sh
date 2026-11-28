@@ -391,11 +391,13 @@ if [[ -z "$index_parse_error" ]]; then
     done < <(jq -r '.[]' <<<"$covered_paths_json")
 
     if [[ "${#invalidated_paths[@]}" -ne 0 ]]; then
-      mapfile -t invalidated_paths < <(printf '%s\n' "${invalidated_paths[@]}" | LC_ALL=C sort -u)
+      sorted_invalidated_paths=()
       while IFS= read -r path; do
         [[ -n "$path" ]] || continue
+        sorted_invalidated_paths+=("$path")
         printf '%s\n' "$path" >>"$invalidated_paths_jsonl"
-      done < <(printf '%s\n' "${invalidated_paths[@]}")
+      done < <(printf '%s\n' "${invalidated_paths[@]}" | LC_ALL=C sort -u)
+      invalidated_paths=("${sorted_invalidated_paths[@]+"${sorted_invalidated_paths[@]}"}")
     fi
     invalidated_paths_json="$(printf '%s\n' "${invalidated_paths[@]:-}" | json_array_from_lines)"
 

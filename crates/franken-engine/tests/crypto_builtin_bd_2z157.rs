@@ -833,10 +833,10 @@ fn asymmetric_inline_and_escaped_uses_remain_fail_closed() {
         "require('crypto').randomUUID();",
         "require('crypto').randomFillSync(Buffer.alloc(8));",
         "require('crypto').randomInt(10);",
-        // bd-53l89 slice 1 shipped ed25519 generation; the remaining pinned
-        // forms below must still fail closed. createSign lands with the
-        // sign/verify slice and stays denied until then.
-        "const crypto = require('crypto'); crypto.createSign('sha256');",
+        // bd-53l89 shipped ed25519/P-256 key generation, sign/verify, and
+        // streaming createSign/createVerify; unsupported key-import and raw
+        // alias forms below must still fail closed.
+        "const crypto = require('crypto'); crypto.createPublicKey({});",
         "const crypto = require('crypto'); crypto.generateKeyPairSync('p256');",
         "const crypto = require('crypto'); crypto;",
         "const crypto = require('crypto'); crypto['createHash']('sha256');",
@@ -2068,5 +2068,197 @@ fn hash_hmac_cipher_chains_coexist_with_property_setting_functions_and_util_bd_9
     assert!(
         mutated_under_secret.contains("unauthorized flow detected"),
         "mutated crypto object with secret source must still fail high: {mutated_under_secret}"
+    );
+}
+
+/// bd-53l89: streaming `crypto.createSign` and `crypto.createVerify` over
+/// authenticated P-256 KeyObjects (contract §§1–9):
+/// - multi-chunk `.update(chunk[, encoding])` + `.end([chunk])` + `.sign(key[, enc])`
+///   produces RFC 6979 signatures identical to one-shot `crypto.sign('sha256', ...)`;
+/// - `createVerify` accepts Buffer or encoded signatures and both publicKey/privateKey;
+/// - failed operations (wrong key type, Ed25519 unsupported, malformed DER) leave
+///   the active object intact and reusable; finalized objects throw
+///   `ERR_CRYPTO_INVALID_STATE`; invalid digests throw `ERR_CRYPTO_INVALID_DIGEST`;
+/// - forged/prototype-polluted objects cannot sign or verify;
+/// - IFC labels match contract §6 (signatures are Secret; all-public verify verdict
+///   is Public; Secret-message verify verdict is Secret and denied at public console).
+#[test]
+fn streaming_create_sign_and_create_verify_p256_lifecycle_and_ifc_bd_53l89() {
+    let source = r#"
+        const crypto = require('crypto');
+        const ec = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+        const otherEc = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+        const ed = crypto.generateKeyPairSync('ed25519');
+
+        const s1 = crypto.createSign('SHA256');
+        s1.update('68656c6c6f20', 'hex');
+        s1.end('world');
+        const sigHex = s1.sign(ec.privateKey, 'hex');
+
+        const s2 = crypto.createSign('sha-256');
+        s2.update('hello ');
+        s2.update('world');
+        s2.end();
+        const sigBuf = s2.sign(ec.privateKey);
+        const syncSig = crypto.sign('sha256', Buffer.from('hello world'), ec.privateKey);
+        if (!sigBuf.equals(syncSig)) {
+            throw new Error('streaming createSign must match one-shot RFC 6979 crypto.sign');
+        }
+        if (sigBuf.toString('hex') !== sigHex) {
+            throw new Error('hex encoding must match raw DER signature buffer');
+        }
+
+        const vHex = crypto.createVerify('SHA-256');
+        vHex.update('hello ');
+        vHex.end('world');
+        if (!vHex.verify(ec.publicKey, sigHex, 'hex')) {
+            throw new Error('streaming createVerify hex should verify');
+        }
+
+        const vBuf = crypto.createVerify('sha256');
+        vBuf.update('hello world');
+        if (!vBuf.verify(ec.publicKey, sigBuf)) {
+            throw new Error('streaming createVerify buffer should verify');
+        }
+
+        const vPriv = crypto.createVerify('SHA256');
+        vPriv.update('hello world');
+        if (!vPriv.verify(ec.privateKey, sigHex, 'hex')) {
+            throw new Error('createVerify must accept privateKey handle like Node');
+        }
+
+        const vTampered = crypto.createVerify('sha256');
+        vTampered.update('hello WORLD');
+        if (vTampered.verify(ec.publicKey, sigHex, 'hex') !== false) {
+            throw new Error('tampered message must not verify');
+        }
+
+        const vWrongKey = crypto.createVerify('sha256');
+        vWrongKey.update('hello world');
+        if (vWrongKey.verify(otherEc.publicKey, sigHex, 'hex') !== false) {
+            throw new Error('wrong key must not verify');
+        }
+
+        // Contract §5 + §8: failed sign/verify leaves active object intact and reusable.
+        const reusableSign = crypto.createSign('sha256');
+        reusableSign.update('hello world');
+        let pubErr = '';
+        try { reusableSign.sign(ec.publicKey); } catch (e) { pubErr = e.name; }
+        let edSignCode = '';
+        try { reusableSign.sign(ed.privateKey); } catch (e) { edSignCode = e.code || e.name; }
+        let forgedErr = '';
+        try { reusableSign.sign({ type: 'private', asymmetricKeyType: 'ec' }); } catch (e) { forgedErr = e.name; }
+        let badEncCode = '';
+        try { reusableSign.sign(ec.privateKey, 'bogus'); } catch (e) { badEncCode = e.name + ':' + e.code; }
+        const recoveredSig = reusableSign.sign(ec.privateKey);
+        if (!recoveredSig.equals(syncSig)) {
+            throw new Error('reusableSign must remain intact after failed attempts');
+        }
+
+        let postSignUpdateCode = '';
+        try { reusableSign.update('more'); } catch (e) { postSignUpdateCode = e.code || e.name; }
+        let postSignRepeatCode = '';
+        try { reusableSign.sign(ec.privateKey); } catch (e) { postSignRepeatCode = e.code || e.name; }
+        let postSignEndCode = '';
+        try { reusableSign.end(); } catch (e) { postSignEndCode = e.code || e.name; }
+
+        const reusableVerify = crypto.createVerify('sha256');
+        reusableVerify.update('hello world');
+        let edVerifyCode = '';
+        try { reusableVerify.verify(ed.publicKey, sigBuf); } catch (e) { edVerifyCode = e.code || e.name; }
+        let badDerCode = '';
+        try { reusableVerify.verify(ec.publicKey, '00', 'hex'); } catch (e) { badDerCode = e.code || e.name; }
+        if (!reusableVerify.verify(ec.publicKey, sigBuf)) {
+            throw new Error('reusableVerify must remain intact after failed attempts');
+        }
+
+        let postVerifyUpdateCode = '';
+        try { reusableVerify.update('more'); } catch (e) { postVerifyUpdateCode = e.code || e.name; }
+        let postVerifyRepeatCode = '';
+        try { reusableVerify.verify(ec.publicKey, sigBuf); } catch (e) { postVerifyRepeatCode = e.code || e.name; }
+
+        let badSignAlg = '';
+        try { crypto.createSign('not-a-digest'); } catch (e) { badSignAlg = e.name + ':' + e.code; }
+        let badVerifyAlg = '';
+        try { crypto.createVerify('not-a-digest'); } catch (e) { badVerifyAlg = e.name + ':' + e.code; }
+
+        if (pubErr !== 'TypeError') {
+            throw new Error('createSign.sign(publicKey) must throw TypeError');
+        }
+        if (edSignCode !== 'ERR_CRYPTO_UNSUPPORTED_OPERATION') {
+            throw new Error('createSign.sign(ed25519) must throw ERR_CRYPTO_UNSUPPORTED_OPERATION');
+        }
+        if (forgedErr !== 'TypeError') {
+            throw new Error('createSign.sign(forgedObject) must throw TypeError');
+        }
+        if (badEncCode !== 'TypeError:ERR_UNKNOWN_ENCODING') {
+            throw new Error('createSign.sign(key, bogus) must throw TypeError:ERR_UNKNOWN_ENCODING');
+        }
+        if (postSignUpdateCode !== 'ERR_CRYPTO_INVALID_STATE') {
+            throw new Error('finalized Sign.update must throw ERR_CRYPTO_INVALID_STATE');
+        }
+        if (postSignRepeatCode !== 'ERR_CRYPTO_INVALID_STATE') {
+            throw new Error('finalized Sign.sign must throw ERR_CRYPTO_INVALID_STATE');
+        }
+        if (postSignEndCode !== 'ERR_CRYPTO_INVALID_STATE') {
+            throw new Error('finalized Sign.end must throw ERR_CRYPTO_INVALID_STATE');
+        }
+        if (edVerifyCode !== 'ERR_CRYPTO_UNSUPPORTED_OPERATION') {
+            throw new Error('createVerify.verify(ed25519) must throw ERR_CRYPTO_UNSUPPORTED_OPERATION');
+        }
+        if (badDerCode !== 'ERR_CRYPTO_INVALID_SIGNATURE') {
+            throw new Error('createVerify.verify(badDer) must throw ERR_CRYPTO_INVALID_SIGNATURE');
+        }
+        if (postVerifyUpdateCode !== 'ERR_CRYPTO_INVALID_STATE') {
+            throw new Error('finalized Verify.update must throw ERR_CRYPTO_INVALID_STATE');
+        }
+        if (postVerifyRepeatCode !== 'ERR_CRYPTO_INVALID_STATE') {
+            throw new Error('finalized Verify.verify must throw ERR_CRYPTO_INVALID_STATE');
+        }
+        if (badSignAlg !== 'TypeError:ERR_CRYPTO_INVALID_DIGEST') {
+            throw new Error('createSign(invalid) must throw TypeError:ERR_CRYPTO_INVALID_DIGEST');
+        }
+        if (badVerifyAlg !== 'TypeError:ERR_CRYPTO_INVALID_DIGEST') {
+            throw new Error('createVerify(invalid) must throw TypeError:ERR_CRYPTO_INVALID_DIGEST');
+        }
+    "#;
+    let provider = Arc::new(ScriptedRandomHostIo::bytes([
+        vec![0x33; 32],
+        vec![0x55; 32],
+        vec![0x77; 32],
+    ]));
+    let recorder = Arc::new(InMemoryHostIoTranscript::recording());
+    let result = execute_crypto(source, provider.clone(), recorder.clone());
+    assert_eq!(provider.calls.load(Ordering::Acquire), 3);
+    assert_eq!(result.host_effect_transcript, recorder.recorded_entries());
+    assert_eq!(result.host_effect_transcript.len(), 3);
+
+    // Contract §6 IFC: signature derived from PrivateKey is Secret and cannot
+    // reach public console.log without declassification.
+    let leak_sig_error = eval_crypto_error(
+        "const crypto = require('crypto'); \
+         const { privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }); \
+         const sig = crypto.createSign('sha256').update('public-msg').sign(privateKey, 'hex'); \
+         console.log(sig);",
+    );
+    assert!(
+        leak_sig_error.contains("unauthorized flow") || leak_sig_error.contains("confidentiality"),
+        "createSign output must remain Secret at public sink: {leak_sig_error}"
+    );
+
+    // Contract §6 IFC: verify verdict over a Secret message is Secret and denied
+    // at public console.log.
+    let leak_verify_error = eval_crypto_error(
+        "const crypto = require('crypto'); \
+         const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }); \
+         const secret = crypto.randomUUID(); \
+         const sig = crypto.createSign('sha256').update(secret).sign(privateKey); \
+         const ok = crypto.createVerify('sha256').update(secret).verify(publicKey, sig); \
+         console.log(ok);",
+    );
+    assert!(
+        leak_verify_error.contains("unauthorized flow")
+            || leak_verify_error.contains("confidentiality"),
+        "createVerify verdict over Secret input must remain Secret: {leak_verify_error}"
     );
 }

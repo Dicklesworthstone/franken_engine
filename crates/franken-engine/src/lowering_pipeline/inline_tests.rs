@@ -5073,15 +5073,15 @@ fn crypto_asymmetric_and_untrusted_alias_uses_fail_closed_bd_2z157() {
             "let crypto = require('crypto'); crypto.getHashes();",
         ),
         (
-            // bd-53l89 slice 1 (7faab498c) shipped `generateKeyPairSync('ed25519')`
-            // via typed `RandomRead` entropy; unsupported asymmetric surfaces
-            // (`createSign`, `createVerify`) continue to fail closed at lowering.
-            "asymmetric sign",
-            "const crypto = require('crypto'); crypto.createSign('sha256');",
+            // bd-53l89 shipped `generateKeyPairSync`, `sign`/`verify`, and
+            // streaming `createSign`/`createVerify`; unsupported asymmetric
+            // key-import surfaces continue to fail closed at lowering.
+            "asymmetric createPublicKey",
+            "const crypto = require('crypto'); crypto.createPublicKey({});",
         ),
         (
-            "asymmetric verify",
-            "const crypto = require('crypto'); crypto.createVerify('sha256');",
+            "asymmetric createPrivateKey",
+            "const crypto = require('crypto'); crypto.createPrivateKey({});",
         ),
         (
             "escaped",

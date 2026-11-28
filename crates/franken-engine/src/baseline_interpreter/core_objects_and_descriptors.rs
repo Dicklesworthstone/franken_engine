@@ -4365,6 +4365,20 @@ impl InterpreterCore {
                 ("digest", BuiltinFunctionKind::CryptoDigest),
             ],
             Some(
+                CryptoObjectState::SignActive { .. } | CryptoObjectState::SignFinalized { .. },
+            ) => &[
+                ("update", BuiltinFunctionKind::CryptoUpdate),
+                ("end", BuiltinFunctionKind::CryptoObjectEnd),
+                ("sign", BuiltinFunctionKind::CryptoObjectSign),
+            ],
+            Some(
+                CryptoObjectState::VerifyActive { .. } | CryptoObjectState::VerifyFinalized { .. },
+            ) => &[
+                ("update", BuiltinFunctionKind::CryptoUpdate),
+                ("end", BuiltinFunctionKind::CryptoObjectEnd),
+                ("verify", BuiltinFunctionKind::CryptoObjectVerify),
+            ],
+            Some(
                 CryptoObjectState::CipherActive {
                     algorithm: CryptoCipherAlgorithm::Aes256Gcm,
                     direction: CryptoCipherDirection::Encrypt,
@@ -4696,6 +4710,47 @@ impl InterpreterCore {
         })
     }
 
+    /// bd-53l89 (contract §§1,3,5,6,7,8,9): Node `crypto.createSign(algorithm)`.
+    pub(super) fn crypto_create_sign(&mut self, args: RegRange) -> Result<Value, InterpreterError> {
+        let invocation_label = self.crypto_invocation_label(args)?;
+        let algorithm_name = self.crypto_required_string_arg(args, 0, "crypto sign algorithm")?;
+        let Some(algorithm) = CryptoHashAlgorithm::parse(&algorithm_name) else {
+            return Err(self.crypto_throw_node_error(
+                "TypeError",
+                "ERR_CRYPTO_INVALID_DIGEST",
+                "Invalid digest".to_string(),
+                &invocation_label,
+            ));
+        };
+        self.crypto_alloc_object(CryptoObjectState::SignActive {
+            algorithm,
+            input: Zeroizing::new(Vec::new()),
+            lifecycle_label: invocation_label,
+        })
+    }
+
+    /// bd-53l89 (contract §§1,3,5,6,7,8,9): Node `crypto.createVerify(algorithm)`.
+    pub(super) fn crypto_create_verify(
+        &mut self,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        let invocation_label = self.crypto_invocation_label(args)?;
+        let algorithm_name = self.crypto_required_string_arg(args, 0, "crypto verify algorithm")?;
+        let Some(algorithm) = CryptoHashAlgorithm::parse(&algorithm_name) else {
+            return Err(self.crypto_throw_node_error(
+                "TypeError",
+                "ERR_CRYPTO_INVALID_DIGEST",
+                "Invalid digest".to_string(),
+                &invocation_label,
+            ));
+        };
+        self.crypto_alloc_object(CryptoObjectState::VerifyActive {
+            algorithm,
+            input: Zeroizing::new(Vec::new()),
+            lifecycle_label: invocation_label,
+        })
+    }
+
     pub(super) fn crypto_update(
         &mut self,
         receiver: Option<Value>,
@@ -4731,6 +4786,24 @@ impl InterpreterCore {
         let previous = self.crypto_state_snapshot(object_id)?;
         if matches!(
             previous,
+            CryptoObjectState::SignFinalized { .. } | CryptoObjectState::VerifyFinalized { .. }
+        ) {
+            let label = self.clone_dominant_label_with_temporary_budget(
+                previous.lifecycle_label(),
+                &invocation_label,
+                Self::estimate_crypto_object_state_bytes(&previous)
+                    .saturating_add(Self::estimate_label_bytes(&invocation_label)),
+            )?;
+            return Err(self.crypto_throw_node_error_with_temporary_budget(
+                "Error",
+                "ERR_CRYPTO_INVALID_STATE",
+                "Not initialised".to_string(),
+                &label,
+                retained_state_bytes.saturating_add(Self::estimate_label_bytes(&invocation_label)),
+            ));
+        }
+        if matches!(
+            previous,
             CryptoObjectState::HashFinalized { .. } | CryptoObjectState::HmacFinalized { .. }
         ) {
             let label = self.clone_dominant_label_with_temporary_budget(
@@ -4750,11 +4823,13 @@ impl InterpreterCore {
         let bytes = Zeroizing::new(self.crypto_update_input_bytes(&value, encoding.as_ref())?);
         let previous_input_len = match &previous {
             CryptoObjectState::HashActive { input, .. }
-            | CryptoObjectState::HmacActive { input, .. } => input.len(),
+            | CryptoObjectState::HmacActive { input, .. }
+            | CryptoObjectState::SignActive { input, .. }
+            | CryptoObjectState::VerifyActive { input, .. } => input.len(),
             _ => {
                 return Err(InterpreterError::TypeError {
-                    expected: "hash or HMAC receiver".to_string(),
-                    got: "cipher receiver".to_string(),
+                    expected: "hash, HMAC, sign, or verify receiver".to_string(),
+                    got: "incompatible crypto receiver".to_string(),
                 });
             }
         };
@@ -4822,7 +4897,31 @@ impl InterpreterCore {
                     lifecycle_label: next_lifecycle_label,
                 }
             }
-            _ => unreachable!("active hash/HMAC state was checked"),
+            CryptoObjectState::SignActive {
+                algorithm, input, ..
+            } => {
+                let mut next_input = Zeroizing::new(Vec::with_capacity(next_input_len));
+                next_input.extend_from_slice(input);
+                next_input.extend_from_slice(&bytes);
+                CryptoObjectState::SignActive {
+                    algorithm: *algorithm,
+                    input: next_input,
+                    lifecycle_label: next_lifecycle_label,
+                }
+            }
+            CryptoObjectState::VerifyActive {
+                algorithm, input, ..
+            } => {
+                let mut next_input = Zeroizing::new(Vec::with_capacity(next_input_len));
+                next_input.extend_from_slice(input);
+                next_input.extend_from_slice(&bytes);
+                CryptoObjectState::VerifyActive {
+                    algorithm: *algorithm,
+                    input: next_input,
+                    lifecycle_label: next_lifecycle_label,
+                }
+            }
+            _ => unreachable!("active hash/HMAC/sign/verify state was checked"),
         };
         let previous_bytes = Self::estimate_crypto_object_state_bytes(&previous);
         let next_bytes = Self::estimate_crypto_object_state_bytes(&next);
@@ -4871,9 +4970,13 @@ impl InterpreterCore {
             | CryptoObjectState::HashFinalized { .. }
             | CryptoObjectState::CipherActive { .. }
             | CryptoObjectState::CipherFinalized { .. }
-            // bd-53l89: key pair handles expose no digest/final lifecycle.
+            // bd-53l89: key pair and sign/verify handles expose no digest lifecycle.
             | CryptoObjectState::PrivateKey { .. }
-            | CryptoObjectState::PublicKey { .. } => 0,
+            | CryptoObjectState::PublicKey { .. }
+            | CryptoObjectState::SignActive { .. }
+            | CryptoObjectState::SignFinalized { .. }
+            | CryptoObjectState::VerifyActive { .. }
+            | CryptoObjectState::VerifyFinalized { .. } => 0,
         };
         let candidate_state_bound = CRYPTO_STATE_BASE_BYTES
             .saturating_add(MEMORY_ESTIMATE_MAP_ENTRY_BYTES)
@@ -4942,12 +5045,16 @@ impl InterpreterCore {
                     got: "cipher receiver".to_string(),
                 });
             }
-            // bd-53l89: digest/final is not a key pair operation; the
-            // lifecycle gate already refuses these tags for asymmetric keys.
-            CryptoObjectState::PrivateKey { .. } | CryptoObjectState::PublicKey { .. } => {
+            // bd-53l89: digest/final is not a key pair or sign/verify operation.
+            CryptoObjectState::PrivateKey { .. }
+            | CryptoObjectState::PublicKey { .. }
+            | CryptoObjectState::SignActive { .. }
+            | CryptoObjectState::SignFinalized { .. }
+            | CryptoObjectState::VerifyActive { .. }
+            | CryptoObjectState::VerifyFinalized { .. } => {
                 return Err(InterpreterError::TypeError {
                     expected: "hash or HMAC receiver".to_string(),
-                    got: "key pair receiver".to_string(),
+                    got: "asymmetric crypto receiver".to_string(),
                 });
             }
         };
@@ -6411,6 +6518,426 @@ impl InterpreterCore {
         Ok(Value::Bool(verified))
     }
 
+    /// bd-53l89: Node `Sign.prototype.end([data[, encoding]])` /
+    /// `Verify.prototype.end([data[, encoding]])`. Appends optional final chunk
+    /// while leaving the streaming state active for `.sign()` / `.verify()`.
+    pub(super) fn crypto_object_end(
+        &mut self,
+        receiver: Option<Value>,
+        builtin: &BuiltinFunction,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        if args.count > 0 && !matches!(self.builtin_arg(args, 0)?, None | Some(Value::Undefined)) {
+            return self.crypto_update(receiver, builtin, args);
+        }
+        let object_id = self.crypto_receiver_id(receiver, builtin, "end")?;
+        let invocation_label = self.crypto_invocation_label(args)?;
+        let retained_state_bytes = self
+            .crypto_objects
+            .get(&object_id)
+            .map(Self::estimate_crypto_object_state_bytes)
+            .expect("authenticated crypto receiver has state");
+        let invocation_label_bytes = Self::estimate_label_bytes(&invocation_label);
+        self.check_temporary_memory_budget(
+            retained_state_bytes.saturating_add(invocation_label_bytes),
+        )?;
+        let previous = self.crypto_state_snapshot(object_id)?;
+        match &previous {
+            CryptoObjectState::SignFinalized { .. } | CryptoObjectState::VerifyFinalized { .. } => {
+                let label = self.clone_dominant_label_with_temporary_budget(
+                    previous.lifecycle_label(),
+                    &invocation_label,
+                    retained_state_bytes.saturating_add(invocation_label_bytes),
+                )?;
+                Err(self.crypto_throw_node_error_with_temporary_budget(
+                    "Error",
+                    "ERR_CRYPTO_INVALID_STATE",
+                    "Not initialised".to_string(),
+                    &label,
+                    retained_state_bytes.saturating_add(invocation_label_bytes),
+                ))
+            }
+            CryptoObjectState::SignActive {
+                algorithm, input, ..
+            } => {
+                let next_label = self.clone_dominant_label_with_temporary_budget(
+                    previous.lifecycle_label(),
+                    &invocation_label,
+                    retained_state_bytes.saturating_add(invocation_label_bytes),
+                )?;
+                self.check_temporary_memory_budget(
+                    Self::estimate_crypto_object_state_bytes(&previous)
+                        .saturating_mul(2)
+                        .saturating_add(Self::estimate_label_bytes(&next_label)),
+                )?;
+                let next = CryptoObjectState::SignActive {
+                    algorithm: *algorithm,
+                    input: input.clone(),
+                    lifecycle_label: next_label.clone(),
+                };
+                let previous_bytes = Self::estimate_crypto_object_state_bytes(&previous);
+                let next_bytes = Self::estimate_crypto_object_state_bytes(&next);
+                let previous_estimated_bytes = self.estimated_memory_bytes;
+                self.apply_memory_component_delta(previous_bytes, next_bytes)?;
+                self.crypto_objects.insert(object_id, next);
+                if let Err(error) = self.replace_pending_hostcall_result_label(Some(next_label)) {
+                    self.crypto_objects.insert(object_id, previous);
+                    self.estimated_memory_bytes = previous_estimated_bytes;
+                    return Err(error);
+                }
+                Ok(Value::Object(object_id))
+            }
+            CryptoObjectState::VerifyActive {
+                algorithm, input, ..
+            } => {
+                let next_label = self.clone_dominant_label_with_temporary_budget(
+                    previous.lifecycle_label(),
+                    &invocation_label,
+                    retained_state_bytes.saturating_add(invocation_label_bytes),
+                )?;
+                self.check_temporary_memory_budget(
+                    Self::estimate_crypto_object_state_bytes(&previous)
+                        .saturating_mul(2)
+                        .saturating_add(Self::estimate_label_bytes(&next_label)),
+                )?;
+                let next = CryptoObjectState::VerifyActive {
+                    algorithm: *algorithm,
+                    input: input.clone(),
+                    lifecycle_label: next_label.clone(),
+                };
+                let previous_bytes = Self::estimate_crypto_object_state_bytes(&previous);
+                let next_bytes = Self::estimate_crypto_object_state_bytes(&next);
+                let previous_estimated_bytes = self.estimated_memory_bytes;
+                self.apply_memory_component_delta(previous_bytes, next_bytes)?;
+                self.crypto_objects.insert(object_id, next);
+                if let Err(error) = self.replace_pending_hostcall_result_label(Some(next_label)) {
+                    self.crypto_objects.insert(object_id, previous);
+                    self.estimated_memory_bytes = previous_estimated_bytes;
+                    return Err(error);
+                }
+                Ok(Value::Object(object_id))
+            }
+            _ => Err(InterpreterError::TypeError {
+                expected: "sign or verify receiver".to_string(),
+                got: "incompatible crypto receiver".to_string(),
+            }),
+        }
+    }
+
+    /// bd-53l89 (contract §§1,2,3,5,6,7,8,9): Node `Sign.prototype.sign(privateKey[, outputEncoding])`.
+    /// Transitions `SignActive -> SignFinalized` atomically on success only;
+    /// failed validation or key-type mismatch leaves `SignActive` intact.
+    pub(super) fn crypto_object_sign(
+        &mut self,
+        receiver: Option<Value>,
+        builtin: &BuiltinFunction,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        let object_id = self.crypto_receiver_id(receiver, builtin, "sign")?;
+        let invocation_label = self.crypto_invocation_label(args)?;
+        if args.count == 0 || args.count > 2 {
+            return Err(InterpreterError::TypeError {
+                expected: "sign(privateKey[, outputEncoding])".to_string(),
+                got: format!("{} argument(s)", args.count),
+            });
+        }
+        let retained_state_bytes = self
+            .crypto_objects
+            .get(&object_id)
+            .map(Self::estimate_crypto_object_state_bytes)
+            .expect("authenticated crypto receiver has state");
+        let invocation_label_bytes = Self::estimate_label_bytes(&invocation_label);
+        self.check_temporary_memory_budget(
+            retained_state_bytes.saturating_add(invocation_label_bytes),
+        )?;
+        let previous = self.crypto_state_snapshot(object_id)?;
+        let (digest_algorithm, input) = match &previous {
+            CryptoObjectState::SignFinalized { .. } => {
+                let label = self.clone_dominant_label_with_temporary_budget(
+                    previous.lifecycle_label(),
+                    &invocation_label,
+                    retained_state_bytes.saturating_add(invocation_label_bytes),
+                )?;
+                return Err(self.crypto_throw_node_error_with_temporary_budget(
+                    "Error",
+                    "ERR_CRYPTO_INVALID_STATE",
+                    "Not initialised".to_string(),
+                    &label,
+                    retained_state_bytes.saturating_add(invocation_label_bytes),
+                ));
+            }
+            CryptoObjectState::SignActive {
+                algorithm, input, ..
+            } => (*algorithm, input),
+            _ => {
+                return Err(InterpreterError::TypeError {
+                    expected: "sign receiver".to_string(),
+                    got: "incompatible crypto receiver".to_string(),
+                });
+            }
+        };
+        let key_value = self.crypto_required_arg(args, 0, "private key handle")?;
+        let (key_algorithm, private_key, key_label) = self.crypto_key_pair_private(&key_value)?;
+        let requested_output_encoding = self.builtin_arg(args, 1)?;
+        let key_scratch_bytes = u64::try_from(private_key.capacity())
+            .unwrap_or(u64::MAX)
+            .saturating_add(Self::estimate_label_bytes(&key_label))
+            .saturating_add(invocation_label_bytes)
+            .saturating_add(retained_state_bytes);
+        let prior_and_invocation_label = self.clone_dominant_label_with_temporary_budget(
+            previous.lifecycle_label(),
+            &invocation_label,
+            key_scratch_bytes,
+        )?;
+        let result_label = self.clone_dominant_label_with_temporary_budget(
+            &prior_and_invocation_label,
+            &key_label,
+            key_scratch_bytes
+                .saturating_add(Self::estimate_label_bytes(&prior_and_invocation_label)),
+        )?;
+        let result_label_bytes = Self::estimate_label_bytes(&result_label);
+        let output_encoding = match requested_output_encoding {
+            None | Some(Value::Undefined) => None,
+            Some(Value::Str(ref encoding)) => {
+                let Some(normalized) = Self::crypto_canonical_buffer_encoding(encoding) else {
+                    return Err(self.crypto_throw_node_error_with_temporary_budget(
+                        "TypeError",
+                        "ERR_UNKNOWN_ENCODING",
+                        format!(
+                            "Unknown encoding: {}",
+                            Self::crypto_diagnostic_fragment(encoding)
+                        ),
+                        &result_label,
+                        key_scratch_bytes.saturating_add(result_label_bytes),
+                    ));
+                };
+                Some(Value::str(normalized.to_string()))
+            }
+            Some(other) => {
+                return Err(self.crypto_throw_node_error_with_temporary_budget(
+                    "TypeError",
+                    "ERR_UNKNOWN_ENCODING",
+                    format!("Unknown encoding: received {}", other.type_name()),
+                    &result_label,
+                    key_scratch_bytes.saturating_add(result_label_bytes),
+                ));
+            }
+        };
+        match key_algorithm {
+            CryptoKeyPairAlgorithm::Ed25519 => {
+                return Err(self.crypto_throw_node_error_with_temporary_budget(
+                    "Error",
+                    "ERR_CRYPTO_UNSUPPORTED_OPERATION",
+                    "Unsupported crypto operation".to_string(),
+                    &result_label,
+                    key_scratch_bytes.saturating_add(result_label_bytes),
+                ));
+            }
+            CryptoKeyPairAlgorithm::EcP256 => {
+                if digest_algorithm != CryptoHashAlgorithm::Sha256 {
+                    return Err(InterpreterError::TypeError {
+                        expected: "a SHA-256 digest (\"sha256\" / \"SHA256\") for P-256 createSign in this engine slice".to_string(),
+                        got: format!("{digest_algorithm:?}"),
+                    });
+                }
+            }
+        }
+        let candidate_state_bound = CRYPTO_STATE_BASE_BYTES
+            .saturating_add(MEMORY_ESTIMATE_MAP_ENTRY_BYTES)
+            .saturating_add(result_label_bytes);
+        let signature_bound: u64 = 160;
+        self.check_temporary_memory_budget(
+            key_scratch_bytes
+                .saturating_add(result_label_bytes)
+                .saturating_add(signature_bound)
+                .saturating_add(candidate_state_bound)
+                .saturating_add(Self::crypto_output_publication_peak_bytes(
+                    signature_bound,
+                    &result_label,
+                    true,
+                )),
+        )?;
+        self.charge_crypto_work(Self::crypto_byte_work(input.len().saturating_add(144)))?;
+        let Ok(scalar_bytes) = <&[u8; 32]>::try_from(private_key.as_slice()) else {
+            return Err(InterpreterError::InternalError {
+                details: "P-256 signing scalar must be exactly 32 bytes".to_string(),
+            });
+        };
+        let signature = Self::p256_sign_detached_der(scalar_bytes, input);
+        let next = CryptoObjectState::SignFinalized {
+            lifecycle_label: result_label.clone(),
+        };
+        let previous_state_bytes = Self::estimate_crypto_object_state_bytes(&previous);
+        let next_state_bytes = Self::estimate_crypto_object_state_bytes(&next);
+        let previous_heap_len = self.heap.len();
+        let previous_estimated_bytes = self.estimated_memory_bytes;
+        let result = (|| {
+            self.apply_memory_component_delta(previous_state_bytes, next_state_bytes)?;
+            self.crypto_objects.insert(object_id, next);
+            self.crypto_output_value_with_temporary_budget(
+                &signature,
+                output_encoding,
+                &result_label,
+                true,
+                key_scratch_bytes
+                    .saturating_add(result_label_bytes)
+                    .saturating_add(u64::try_from(signature.capacity()).unwrap_or(u64::MAX)),
+            )
+        })();
+        if result
+            .as_ref()
+            .is_err_and(|error| !matches!(error, InterpreterError::UncaughtException { .. }))
+        {
+            self.crypto_objects.insert(object_id, previous);
+            self.rollback_heap_to_len(previous_heap_len);
+            self.estimated_memory_bytes = previous_estimated_bytes;
+        }
+        result
+    }
+
+    /// bd-53l89 (contract §§1,2,3,5,6,7,8,9): Node
+    /// `Verify.prototype.verify(publicKey, signature[, signatureEncoding])`.
+    /// Transitions `VerifyActive -> VerifyFinalized` atomically on success only;
+    /// invalid key/digest/encoding errors leave `VerifyActive` intact.
+    pub(super) fn crypto_object_verify(
+        &mut self,
+        receiver: Option<Value>,
+        builtin: &BuiltinFunction,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        let object_id = self.crypto_receiver_id(receiver, builtin, "verify")?;
+        let invocation_label = self.crypto_invocation_label(args)?;
+        if args.count < 2 || args.count > 3 {
+            return Err(InterpreterError::TypeError {
+                expected: "verify(publicKey, signature[, signatureEncoding])".to_string(),
+                got: format!("{} argument(s)", args.count),
+            });
+        }
+        let retained_state_bytes = self
+            .crypto_objects
+            .get(&object_id)
+            .map(Self::estimate_crypto_object_state_bytes)
+            .expect("authenticated crypto receiver has state");
+        let invocation_label_bytes = Self::estimate_label_bytes(&invocation_label);
+        self.check_temporary_memory_budget(
+            retained_state_bytes.saturating_add(invocation_label_bytes),
+        )?;
+        let previous = self.crypto_state_snapshot(object_id)?;
+        let (digest_algorithm, input) = match &previous {
+            CryptoObjectState::VerifyFinalized { .. } => {
+                let label = self.clone_dominant_label_with_temporary_budget(
+                    previous.lifecycle_label(),
+                    &invocation_label,
+                    retained_state_bytes.saturating_add(invocation_label_bytes),
+                )?;
+                return Err(self.crypto_throw_node_error_with_temporary_budget(
+                    "Error",
+                    "ERR_CRYPTO_INVALID_STATE",
+                    "Not initialised".to_string(),
+                    &label,
+                    retained_state_bytes.saturating_add(invocation_label_bytes),
+                ));
+            }
+            CryptoObjectState::VerifyActive {
+                algorithm, input, ..
+            } => (*algorithm, input),
+            _ => {
+                return Err(InterpreterError::TypeError {
+                    expected: "verify receiver".to_string(),
+                    got: "incompatible crypto receiver".to_string(),
+                });
+            }
+        };
+        let key_value = self.crypto_required_arg(args, 0, "public or private key handle")?;
+        let signature_value = self.crypto_required_arg(args, 1, "signature")?;
+        let signature_encoding = self.builtin_arg(args, 2)?;
+        let (key_algorithm, public_key, key_label) = self.crypto_key_pair_public(&key_value)?;
+        let sig_bound = self
+            .crypto_update_input_allocation_bound(&signature_value, signature_encoding.as_ref())?;
+        let scratch_bytes = u64::try_from(public_key.capacity())
+            .unwrap_or(u64::MAX)
+            .saturating_add(Self::estimate_label_bytes(&key_label))
+            .saturating_add(invocation_label_bytes)
+            .saturating_add(retained_state_bytes)
+            .saturating_add(sig_bound);
+        let prior_and_invocation_label = self.clone_dominant_label_with_temporary_budget(
+            previous.lifecycle_label(),
+            &invocation_label,
+            scratch_bytes,
+        )?;
+        let result_label = self.clone_dominant_label_with_temporary_budget(
+            &prior_and_invocation_label,
+            &key_label,
+            scratch_bytes.saturating_add(Self::estimate_label_bytes(&prior_and_invocation_label)),
+        )?;
+        let result_label_bytes = Self::estimate_label_bytes(&result_label);
+        match key_algorithm {
+            CryptoKeyPairAlgorithm::Ed25519 => {
+                return Err(self.crypto_throw_node_error_with_temporary_budget(
+                    "Error",
+                    "ERR_CRYPTO_UNSUPPORTED_OPERATION",
+                    "Unsupported crypto operation".to_string(),
+                    &result_label,
+                    scratch_bytes.saturating_add(result_label_bytes),
+                ));
+            }
+            CryptoKeyPairAlgorithm::EcP256 => {
+                if digest_algorithm != CryptoHashAlgorithm::Sha256 {
+                    return Err(InterpreterError::TypeError {
+                        expected: "a SHA-256 digest (\"sha256\" / \"SHA256\") for P-256 createVerify in this engine slice".to_string(),
+                        got: format!("{digest_algorithm:?}"),
+                    });
+                }
+            }
+        }
+        let candidate_state_bound = CRYPTO_STATE_BASE_BYTES
+            .saturating_add(MEMORY_ESTIMATE_MAP_ENTRY_BYTES)
+            .saturating_add(result_label_bytes);
+        self.check_temporary_memory_budget(
+            scratch_bytes
+                .saturating_add(result_label_bytes)
+                .saturating_add(candidate_state_bound)
+                .saturating_add(96),
+        )?;
+        let signature = Zeroizing::new(
+            self.crypto_update_input_bytes(&signature_value, signature_encoding.as_ref())?,
+        );
+        self.charge_crypto_work(Self::crypto_byte_work(
+            input.len().saturating_add(signature.len()),
+        ))?;
+        let verified = match Self::p256_verify_detached_der(&public_key, input, &signature) {
+            Ok(verified) => verified,
+            Err("ERR_CRYPTO_INVALID_SIGNATURE") => {
+                return Err(self.crypto_throw_node_error_with_temporary_budget(
+                    "RangeError",
+                    "ERR_CRYPTO_INVALID_SIGNATURE",
+                    "Invalid ECDSA signature encoding".to_string(),
+                    &result_label,
+                    scratch_bytes.saturating_add(result_label_bytes),
+                ));
+            }
+            Err(other) => {
+                return Err(InterpreterError::InternalError {
+                    details: other.to_string(),
+                });
+            }
+        };
+        let next = CryptoObjectState::VerifyFinalized {
+            lifecycle_label: result_label.clone(),
+        };
+        let previous_state_bytes = Self::estimate_crypto_object_state_bytes(&previous);
+        let next_state_bytes = Self::estimate_crypto_object_state_bytes(&next);
+        let previous_estimated_bytes = self.estimated_memory_bytes;
+        self.apply_memory_component_delta(previous_state_bytes, next_state_bytes)?;
+        self.crypto_objects.insert(object_id, next);
+        if let Err(error) = self.replace_pending_hostcall_result_label(Some(result_label)) {
+            self.crypto_objects.insert(object_id, previous);
+            self.estimated_memory_bytes = previous_estimated_bytes;
+            return Err(error);
+        }
+        Ok(Value::Bool(verified))
+    }
+
     pub(super) fn require_null_ed25519_algorithm(
         value: Option<Value>,
         operation: &str,
@@ -7594,7 +8121,11 @@ impl InterpreterCore {
                 CryptoObjectState::HashActive { .. }
                 | CryptoObjectState::HashFinalized { .. }
                 | CryptoObjectState::HmacActive { .. }
-                | CryptoObjectState::HmacFinalized { .. } => BuiltinFunctionKind::CryptoUpdate,
+                | CryptoObjectState::HmacFinalized { .. }
+                | CryptoObjectState::SignActive { .. }
+                | CryptoObjectState::SignFinalized { .. }
+                | CryptoObjectState::VerifyActive { .. }
+                | CryptoObjectState::VerifyFinalized { .. } => BuiltinFunctionKind::CryptoUpdate,
                 CryptoObjectState::CipherActive { .. }
                 | CryptoObjectState::CipherFinalized { .. } => {
                     BuiltinFunctionKind::CryptoCipherUpdate
@@ -7602,7 +8133,7 @@ impl InterpreterCore {
                 // Asymmetric keys never have a hash/HMAC/cipher lifecycle.
                 CryptoObjectState::PrivateKey { .. } | CryptoObjectState::PublicKey { .. } => {
                     return Err(InterpreterError::TypeError {
-                        expected: "hash, HMAC, or cipher receiver".to_string(),
+                        expected: "hash, HMAC, sign, verify, or cipher receiver".to_string(),
                         got: "key pair receiver".to_string(),
                     });
                 }
@@ -7612,6 +8143,9 @@ impl InterpreterCore {
             "builtin:CryptoObjectFinal" => BuiltinFunctionKind::CryptoCipherFinal,
             "builtin:CryptoObjectGetAuthTag" => BuiltinFunctionKind::CryptoGetAuthTag,
             "builtin:CryptoObjectSetAuthTag" => BuiltinFunctionKind::CryptoSetAuthTag,
+            "builtin:CryptoObjectSign" => BuiltinFunctionKind::CryptoObjectSign,
+            "builtin:CryptoObjectVerify" => BuiltinFunctionKind::CryptoObjectVerify,
+            "builtin:CryptoObjectEnd" => BuiltinFunctionKind::CryptoObjectEnd,
             _ => {
                 return Err(InterpreterError::InternalError {
                     details: format!(
@@ -7652,6 +8186,15 @@ impl InterpreterCore {
             }
             BuiltinFunctionKind::CryptoSetAuthTag => {
                 self.crypto_set_auth_tag(receiver, &builtin, method_args)
+            }
+            BuiltinFunctionKind::CryptoObjectSign => {
+                self.crypto_object_sign(receiver, &builtin, method_args)
+            }
+            BuiltinFunctionKind::CryptoObjectVerify => {
+                self.crypto_object_verify(receiver, &builtin, method_args)
+            }
+            BuiltinFunctionKind::CryptoObjectEnd => {
+                self.crypto_object_end(receiver, &builtin, method_args)
             }
             _ => unreachable!("finite crypto lifecycle capability selected a crypto method"),
         };
@@ -9942,6 +10485,8 @@ impl InterpreterCore {
             "builtin:ZlibInflate" => self.dispatch_zlib_hostcall(cap, args),
             "builtin:CryptoCreateHash" => self.crypto_create_hash(args),
             "builtin:CryptoCreateHmac" => self.crypto_create_hmac(args),
+            "builtin:CryptoCreateSign" => self.crypto_create_sign(args),
+            "builtin:CryptoCreateVerify" => self.crypto_create_verify(args),
             "builtin:CryptoTimingSafeEqual" => self.crypto_timing_safe_equal(args),
             "builtin:CryptoPbkdf2Sync" => self.crypto_pbkdf2(args, false),
             "builtin:CryptoPbkdf2" => self.crypto_pbkdf2(args, true),
@@ -9968,7 +10513,10 @@ impl InterpreterCore {
             | "builtin:CryptoObjectCopy"
             | "builtin:CryptoObjectFinal"
             | "builtin:CryptoObjectGetAuthTag"
-            | "builtin:CryptoObjectSetAuthTag" => self.crypto_object_hostcall(cap, args),
+            | "builtin:CryptoObjectSetAuthTag"
+            | "builtin:CryptoObjectSign"
+            | "builtin:CryptoObjectVerify"
+            | "builtin:CryptoObjectEnd" => self.crypto_object_hostcall(cap, args),
             "builtin:HttpCreateServer" => self.construct_http_server(args),
             "builtin:HttpGet" => self.construct_http_client_request(args, true),
             "builtin:HttpRequest" => self.construct_http_client_request(args, false),

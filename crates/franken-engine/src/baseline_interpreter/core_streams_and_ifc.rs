@@ -17723,6 +17723,9 @@ impl InterpreterCore {
             BuiltinFunctionKind::CryptoCipherFinal => "builtin:CryptoObjectFinal",
             BuiltinFunctionKind::CryptoGetAuthTag => "builtin:CryptoObjectGetAuthTag",
             BuiltinFunctionKind::CryptoSetAuthTag => "builtin:CryptoObjectSetAuthTag",
+            BuiltinFunctionKind::CryptoObjectSign => "builtin:CryptoObjectSign",
+            BuiltinFunctionKind::CryptoObjectVerify => "builtin:CryptoObjectVerify",
+            BuiltinFunctionKind::CryptoObjectEnd => "builtin:CryptoObjectEnd",
             // StaticHostcall already gates its exact tag. Direct HostCall
             // dispatch does not enter this function and keeps its own gate.
             _ => return None,

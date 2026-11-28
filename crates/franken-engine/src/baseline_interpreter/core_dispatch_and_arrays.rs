@@ -5552,6 +5552,15 @@ impl InterpreterCore {
             BuiltinFunctionKind::CryptoSetAuthTag => {
                 self.crypto_set_auth_tag(receiver, builtin, args)
             }
+            BuiltinFunctionKind::CryptoObjectSign => {
+                self.crypto_object_sign(receiver, builtin, args)
+            }
+            BuiltinFunctionKind::CryptoObjectVerify => {
+                self.crypto_object_verify(receiver, builtin, args)
+            }
+            BuiltinFunctionKind::CryptoObjectEnd => {
+                self.crypto_object_end(receiver, builtin, args)
+            }
             BuiltinFunctionKind::ConsoleLog => self.dispatch_console_hostcall("console:log", args, Some(module)),
             BuiltinFunctionKind::ConsoleError => {
                 self.dispatch_console_hostcall("console:error", args, Some(module))

@@ -1245,6 +1245,26 @@ enum CryptoObjectState {
         public_key: Vec<u8>,
         lifecycle_label: Label,
     },
+    /// Streaming asymmetric signer created by `crypto.createSign(algorithm)`
+    /// (bd-53l89; contract §§1,3,5,6,7,8,9).
+    SignActive {
+        algorithm: CryptoHashAlgorithm,
+        input: Zeroizing<Vec<u8>>,
+        lifecycle_label: Label,
+    },
+    SignFinalized {
+        lifecycle_label: Label,
+    },
+    /// Streaming asymmetric verifier created by `crypto.createVerify(algorithm)`
+    /// (bd-53l89; contract §§1,3,5,6,7,8,9).
+    VerifyActive {
+        algorithm: CryptoHashAlgorithm,
+        input: Zeroizing<Vec<u8>>,
+        lifecycle_label: Label,
+    },
+    VerifyFinalized {
+        lifecycle_label: Label,
+    },
 }
 
 /// Asymmetric algorithms available to `crypto.generateKeyPairSync`
@@ -1277,7 +1297,15 @@ impl CryptoObjectState {
             }
             | Self::PublicKey {
                 lifecycle_label, ..
-            } => lifecycle_label,
+            }
+            | Self::SignActive {
+                lifecycle_label, ..
+            }
+            | Self::SignFinalized { lifecycle_label }
+            | Self::VerifyActive {
+                lifecycle_label, ..
+            }
+            | Self::VerifyFinalized { lifecycle_label } => lifecycle_label,
         }
     }
 
@@ -1292,6 +1320,18 @@ impl CryptoObjectState {
             Self::HmacActive { .. } | Self::HmacFinalized { .. } => matches!(
                 capability,
                 "builtin:CryptoObjectUpdate" | "builtin:CryptoObjectDigest"
+            ),
+            Self::SignActive { .. } | Self::SignFinalized { .. } => matches!(
+                capability,
+                "builtin:CryptoObjectUpdate"
+                    | "builtin:CryptoObjectEnd"
+                    | "builtin:CryptoObjectSign"
+            ),
+            Self::VerifyActive { .. } | Self::VerifyFinalized { .. } => matches!(
+                capability,
+                "builtin:CryptoObjectUpdate"
+                    | "builtin:CryptoObjectEnd"
+                    | "builtin:CryptoObjectVerify"
             ),
             Self::CipherActive {
                 algorithm,
@@ -4331,6 +4371,15 @@ pub enum BuiltinFunctionKind {
     /// Callable exported function bound to a live `WebAssembly.Instance` object.
     /// Append only.
     WebAssemblyExportCall,
+    /// Authenticated streaming asymmetric `Sign.prototype.sign` method (bd-53l89).
+    /// Append only: builtin ordinals participate in deterministic register hashing.
+    CryptoObjectSign,
+    /// Authenticated streaming asymmetric `Verify.prototype.verify` method (bd-53l89).
+    /// Append only.
+    CryptoObjectVerify,
+    /// Authenticated streaming `Sign.prototype.end` / `Verify.prototype.end` method (bd-53l89).
+    /// Append only.
+    CryptoObjectEnd,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -6211,6 +6260,9 @@ impl BuiltinFunction {
             BuiltinFunctionKind::CryptoCipherFinal => "final",
             BuiltinFunctionKind::CryptoGetAuthTag => "getAuthTag",
             BuiltinFunctionKind::CryptoSetAuthTag => "setAuthTag",
+            BuiltinFunctionKind::CryptoObjectSign => "sign",
+            BuiltinFunctionKind::CryptoObjectVerify => "verify",
+            BuiltinFunctionKind::CryptoObjectEnd => "end",
             BuiltinFunctionKind::DateConstructor => "Date",
             BuiltinFunctionKind::PromiseConstructor => "Promise",
             BuiltinFunctionKind::DateNow => "now",

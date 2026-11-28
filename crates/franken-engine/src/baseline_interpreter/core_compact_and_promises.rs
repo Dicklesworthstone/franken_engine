@@ -7000,9 +7000,28 @@ impl InterpreterCore {
                 CryptoObjectState::HashActive { .. }
                 | CryptoObjectState::HashFinalized { .. }
                 | CryptoObjectState::HmacActive { .. }
-                | CryptoObjectState::HmacFinalized { .. },
+                | CryptoObjectState::HmacFinalized { .. }
+                | CryptoObjectState::SignActive { .. }
+                | CryptoObjectState::SignFinalized { .. }
+                | CryptoObjectState::VerifyActive { .. }
+                | CryptoObjectState::VerifyFinalized { .. },
                 "update",
             ) => BuiltinFunctionKind::CryptoUpdate,
+            (
+                CryptoObjectState::SignActive { .. }
+                | CryptoObjectState::SignFinalized { .. }
+                | CryptoObjectState::VerifyActive { .. }
+                | CryptoObjectState::VerifyFinalized { .. },
+                "end",
+            ) => BuiltinFunctionKind::CryptoObjectEnd,
+            (
+                CryptoObjectState::SignActive { .. } | CryptoObjectState::SignFinalized { .. },
+                "sign",
+            ) => BuiltinFunctionKind::CryptoObjectSign,
+            (
+                CryptoObjectState::VerifyActive { .. } | CryptoObjectState::VerifyFinalized { .. },
+                "verify",
+            ) => BuiltinFunctionKind::CryptoObjectVerify,
             (
                 CryptoObjectState::HashActive { .. }
                 | CryptoObjectState::HashFinalized { .. }

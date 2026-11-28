@@ -17903,6 +17903,12 @@ fn try_lower_postfix_chain_to_ir1(
                         LoweringOnlyModuleAliasSurface::CryptoCipherObject => {
                             matches!(method, "update" | "final" | "getAuthTag" | "setAuthTag")
                         }
+                        LoweringOnlyModuleAliasSurface::CryptoSignObject => {
+                            matches!(method, "update" | "end" | "sign")
+                        }
+                        LoweringOnlyModuleAliasSurface::CryptoVerifyObject => {
+                            matches!(method, "update" | "end" | "verify")
+                        }
                         _ => false,
                     }
                 {
@@ -17913,6 +17919,11 @@ fn try_lower_postfix_chain_to_ir1(
                         (LoweringOnlyModuleAliasSurface::CryptoHmacObject, "update") => {
                             Some(surface)
                         }
+                        (
+                            LoweringOnlyModuleAliasSurface::CryptoSignObject
+                            | LoweringOnlyModuleAliasSurface::CryptoVerifyObject,
+                            "update" | "end",
+                        ) => Some(surface),
                         _ => None,
                     };
                     Some(capability)

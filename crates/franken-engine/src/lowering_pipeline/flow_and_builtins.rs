@@ -1340,6 +1340,14 @@ pub(super) fn crypto_cipher_object_alias_sentinel(name: &str) -> String {
     format!("\0cryptoobj\0cipher\0{name}")
 }
 
+pub(super) fn crypto_sign_object_alias_sentinel(name: &str) -> String {
+    format!("\0cryptoobj\0sign\0{name}")
+}
+
+pub(super) fn crypto_verify_object_alias_sentinel(name: &str) -> String {
+    format!("\0cryptoobj\0verify\0{name}")
+}
+
 pub(super) fn crypto_object_alias_surface(
     name: &str,
     binding_lookup: &BTreeMap<String, BindingId>,
@@ -1350,6 +1358,10 @@ pub(super) fn crypto_object_alias_surface(
         Some(LoweringOnlyModuleAliasSurface::CryptoHmacObject)
     } else if binding_lookup.contains_key(&crypto_cipher_object_alias_sentinel(name)) {
         Some(LoweringOnlyModuleAliasSurface::CryptoCipherObject)
+    } else if binding_lookup.contains_key(&crypto_sign_object_alias_sentinel(name)) {
+        Some(LoweringOnlyModuleAliasSurface::CryptoSignObject)
+    } else if binding_lookup.contains_key(&crypto_verify_object_alias_sentinel(name)) {
+        Some(LoweringOnlyModuleAliasSurface::CryptoVerifyObject)
     } else {
         None
     }
@@ -1365,6 +1377,10 @@ pub(super) fn insert_crypto_object_alias_sentinel(
         LoweringOnlyModuleAliasSurface::CryptoHmacObject => crypto_hmac_object_alias_sentinel(name),
         LoweringOnlyModuleAliasSurface::CryptoCipherObject => {
             crypto_cipher_object_alias_sentinel(name)
+        }
+        LoweringOnlyModuleAliasSurface::CryptoSignObject => crypto_sign_object_alias_sentinel(name),
+        LoweringOnlyModuleAliasSurface::CryptoVerifyObject => {
+            crypto_verify_object_alias_sentinel(name)
         }
         _ => unreachable!("only crypto-object surfaces have object sentinels"),
     };
@@ -1390,9 +1406,11 @@ pub(super) fn is_require_crypto_module_initializer(
 /// Supported native crypto exports, shared by lowering and runtime providers.
 /// Randomness still requires RandomRead at the invocation boundary; loading
 /// the crypto module supplies no entropy or additional authority.
-pub(crate) const CRYPTO_METHOD_NAMES: [&str; 17] = [
+pub(crate) const CRYPTO_METHOD_NAMES: [&str; 19] = [
     "createHash",
     "createHmac",
+    "createSign",
+    "createVerify",
     "timingSafeEqual",
     "pbkdf2Sync",
     "pbkdf2",
@@ -1414,6 +1432,10 @@ pub(crate) fn crypto_method_capability(method: &str) -> Option<&'static str> {
     match method {
         "createHash" => Some("builtin:CryptoCreateHash"),
         "createHmac" => Some("builtin:CryptoCreateHmac"),
+        // bd-53l89: streaming asymmetric Sign/Verify over authenticated
+        // P-256 KeyObject handles.
+        "createSign" => Some("builtin:CryptoCreateSign"),
+        "createVerify" => Some("builtin:CryptoCreateVerify"),
         "timingSafeEqual" => Some("builtin:CryptoTimingSafeEqual"),
         "pbkdf2Sync" => Some("builtin:CryptoPbkdf2Sync"),
         "pbkdf2" => Some("builtin:CryptoPbkdf2"),
@@ -1525,6 +1547,9 @@ pub(super) fn crypto_object_method_capability(method: &str) -> Option<&'static s
         "final" => Some("builtin:CryptoObjectFinal"),
         "getAuthTag" => Some("builtin:CryptoObjectGetAuthTag"),
         "setAuthTag" => Some("builtin:CryptoObjectSetAuthTag"),
+        "sign" => Some("builtin:CryptoObjectSign"),
+        "verify" => Some("builtin:CryptoObjectVerify"),
+        "end" => Some("builtin:CryptoObjectEnd"),
         _ => None,
     }
 }
@@ -1544,6 +1569,10 @@ pub(super) fn crypto_object_factory_surface(
         Some("builtin:CryptoCreateHmac") => Some(LoweringOnlyModuleAliasSurface::CryptoHmacObject),
         Some("builtin:CryptoCreateCipheriv" | "builtin:CryptoCreateDecipheriv") => {
             Some(LoweringOnlyModuleAliasSurface::CryptoCipherObject)
+        }
+        Some("builtin:CryptoCreateSign") => Some(LoweringOnlyModuleAliasSurface::CryptoSignObject),
+        Some("builtin:CryptoCreateVerify") => {
+            Some(LoweringOnlyModuleAliasSurface::CryptoVerifyObject)
         }
         _ => None,
     }
@@ -1597,6 +1626,11 @@ pub(super) fn crypto_object_expression_surface(
         surface = match (surface, method) {
             (LoweringOnlyModuleAliasSurface::CryptoHashObject, "update" | "copy") => surface,
             (LoweringOnlyModuleAliasSurface::CryptoHmacObject, "update") => surface,
+            (
+                LoweringOnlyModuleAliasSurface::CryptoSignObject
+                | LoweringOnlyModuleAliasSurface::CryptoVerifyObject,
+                "update" | "end",
+            ) => surface,
             _ => return None,
         };
     }
@@ -1639,6 +1673,16 @@ pub(super) fn crypto_object_builtin_call_capability(
         }
         LoweringOnlyModuleAliasSurface::CryptoCipherObject
             if matches!(method, "update" | "final" | "getAuthTag" | "setAuthTag") =>
+        {
+            Some(capability)
+        }
+        LoweringOnlyModuleAliasSurface::CryptoSignObject
+            if matches!(method, "update" | "end" | "sign") =>
+        {
+            Some(capability)
+        }
+        LoweringOnlyModuleAliasSurface::CryptoVerifyObject
+            if matches!(method, "update" | "end" | "verify") =>
         {
             Some(capability)
         }
@@ -1690,6 +1734,12 @@ pub(super) fn is_crypto_object_alias_usage(
             LoweringOnlyModuleAliasSurface::CryptoCipherObject => {
                 matches!(method, "update" | "final" | "getAuthTag" | "setAuthTag")
             }
+            LoweringOnlyModuleAliasSurface::CryptoSignObject => {
+                matches!(method, "update" | "end" | "sign")
+            }
+            LoweringOnlyModuleAliasSurface::CryptoVerifyObject => {
+                matches!(method, "update" | "end" | "verify")
+            }
             _ => false,
         })
             && arguments
@@ -1715,6 +1765,10 @@ pub(super) fn is_discarded_crypto_identity_call(
             }
             LoweringOnlyModuleAliasSurface::CryptoHmacObject => method == "update",
             LoweringOnlyModuleAliasSurface::CryptoCipherObject => method == "setAuthTag",
+            LoweringOnlyModuleAliasSurface::CryptoSignObject
+            | LoweringOnlyModuleAliasSurface::CryptoVerifyObject => {
+                matches!(method, "update" | "end")
+            }
             _ => false,
         })
             && arguments
@@ -1761,6 +1815,10 @@ pub(super) fn crypto_object_alias_identity_chain_rejected_use(
                 matches!(method, "update" | "copy")
             }
             LoweringOnlyModuleAliasSurface::CryptoHmacObject => method == "update",
+            LoweringOnlyModuleAliasSurface::CryptoSignObject
+            | LoweringOnlyModuleAliasSurface::CryptoVerifyObject => {
+                matches!(method, "update" | "end")
+            }
             _ => false,
         };
         if !returns_authenticated_identity {
@@ -1816,7 +1874,8 @@ pub(super) fn crypto_object_alias_closed_result_call_rejected_use(
             LoweringOnlyModuleAliasSurface::CryptoHashObject
                 | LoweringOnlyModuleAliasSurface::CryptoHmacObject,
             "digest"
-        )
+        ) | (LoweringOnlyModuleAliasSurface::CryptoSignObject, "sign")
+            | (LoweringOnlyModuleAliasSurface::CryptoVerifyObject, "verify")
     );
     returns_closed_result.then(|| {
         receiver_rejected
@@ -3132,6 +3191,8 @@ pub(super) enum LoweringOnlyModuleAliasSurface {
     CryptoHashObject,
     CryptoHmacObject,
     CryptoCipherObject,
+    CryptoSignObject,
+    CryptoVerifyObject,
     BufferObject,
     Cluster,
     ChildProcess,
@@ -3149,7 +3210,11 @@ impl LoweringOnlyModuleAliasSurface {
     pub(super) fn is_crypto_object(self) -> bool {
         matches!(
             self,
-            Self::CryptoHashObject | Self::CryptoHmacObject | Self::CryptoCipherObject
+            Self::CryptoHashObject
+                | Self::CryptoHmacObject
+                | Self::CryptoCipherObject
+                | Self::CryptoSignObject
+                | Self::CryptoVerifyObject
         )
     }
 
@@ -3267,7 +3332,9 @@ pub(super) fn is_module_alias_usage(
         LoweringOnlyModuleAliasSurface::Crypto => is_crypto_alias_usage(expr, alias),
         LoweringOnlyModuleAliasSurface::CryptoHashObject
         | LoweringOnlyModuleAliasSurface::CryptoHmacObject
-        | LoweringOnlyModuleAliasSurface::CryptoCipherObject => {
+        | LoweringOnlyModuleAliasSurface::CryptoCipherObject
+        | LoweringOnlyModuleAliasSurface::CryptoSignObject
+        | LoweringOnlyModuleAliasSurface::CryptoVerifyObject => {
             is_crypto_object_alias_usage(expr, alias, surface)
         }
         LoweringOnlyModuleAliasSurface::BufferObject => is_buffer_object_alias_usage(expr, alias),
@@ -3841,7 +3908,9 @@ pub(super) fn module_alias_expr_has_rejected_use(
                 .is_some_and(|method| crypto_method_call_capability(method, arguments).is_some()),
             LoweringOnlyModuleAliasSurface::CryptoHashObject
             | LoweringOnlyModuleAliasSurface::CryptoHmacObject
-            | LoweringOnlyModuleAliasSurface::CryptoCipherObject => {
+            | LoweringOnlyModuleAliasSurface::CryptoCipherObject
+            | LoweringOnlyModuleAliasSurface::CryptoSignObject
+            | LoweringOnlyModuleAliasSurface::CryptoVerifyObject => {
                 is_crypto_object_alias_usage(expr, alias, surface)
             }
             LoweringOnlyModuleAliasSurface::BufferObject => {
@@ -9771,6 +9840,8 @@ pub(super) enum CryptoFlowObjectKind {
     Hash,
     Hmac,
     Cipher,
+    Sign,
+    Verify,
 }
 
 pub(super) fn crypto_flow_kind_supports_capability(
@@ -9794,6 +9865,14 @@ pub(super) fn crypto_flow_kind_supports_capability(
                 | "builtin:CryptoObjectFinal"
                 | "builtin:CryptoObjectGetAuthTag"
                 | "builtin:CryptoObjectSetAuthTag"
+        ),
+        CryptoFlowObjectKind::Sign => matches!(
+            capability,
+            "builtin:CryptoObjectUpdate" | "builtin:CryptoObjectEnd" | "builtin:CryptoObjectSign"
+        ),
+        CryptoFlowObjectKind::Verify => matches!(
+            capability,
+            "builtin:CryptoObjectUpdate" | "builtin:CryptoObjectEnd" | "builtin:CryptoObjectVerify"
         ),
     }
 }
@@ -10625,6 +10704,8 @@ pub(super) fn hostcall_exception_is_operand_derived(
         capability,
         "builtin:CryptoCreateHash"
             | "builtin:CryptoCreateHmac"
+            | "builtin:CryptoCreateSign"
+            | "builtin:CryptoCreateVerify"
             | "builtin:CryptoTimingSafeEqual"
             | "builtin:CryptoPbkdf2Sync"
             | "builtin:CryptoPbkdf2"
@@ -10643,6 +10724,9 @@ pub(super) fn hostcall_exception_is_operand_derived(
             | "builtin:CryptoObjectFinal"
             | "builtin:CryptoObjectGetAuthTag"
             | "builtin:CryptoObjectSetAuthTag"
+            | "builtin:CryptoObjectSign"
+            | "builtin:CryptoObjectVerify"
+            | "builtin:CryptoObjectEnd"
             // bd-53l89 slice 2: pure-compute Ed25519 sign/verify over
             // KeyPairActive handles and closed inputs.
             | "builtin:CryptoSign"
@@ -12839,6 +12923,8 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     "builtin:CryptoCreateCipheriv" | "builtin:CryptoCreateDecipheriv" => {
                         Some(CryptoFlowObjectKind::Cipher)
                     }
+                    "builtin:CryptoCreateSign" => Some(CryptoFlowObjectKind::Sign),
+                    "builtin:CryptoCreateVerify" => Some(CryptoFlowObjectKind::Verify),
                     _ => None,
                 };
                 if let Some(kind) = constructor_kind {
@@ -12858,6 +12944,9 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                         | "builtin:CryptoObjectFinal"
                         | "builtin:CryptoObjectGetAuthTag"
                         | "builtin:CryptoObjectSetAuthTag"
+                        | "builtin:CryptoObjectSign"
+                        | "builtin:CryptoObjectVerify"
+                        | "builtin:CryptoObjectEnd"
                 ) {
                     let receiver_origin = inputs.last().and_then(|value| value.crypto_origin);
                     if let Some((origin, prior)) = receiver_origin
@@ -12873,8 +12962,10 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     {
                         result_label = prior.lifecycle_label.join(&operation_data_label);
                         match capability.as_str() {
-                            "builtin:CryptoObjectUpdate" => {
-                                if prior.kind == CryptoFlowObjectKind::Hmac {
+                            "builtin:CryptoObjectUpdate" | "builtin:CryptoObjectEnd" => {
+                                if capability == "builtin:CryptoObjectUpdate"
+                                    && prior.kind == CryptoFlowObjectKind::Hmac
+                                {
                                     // bd-vw7s1: `createHmac` already cleared key
                                     // ingress at `Internal` and elevated the
                                     // handle to `Secret`. Measure `hmac.update`
@@ -12906,7 +12997,10 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                                 );
                                 if matches!(
                                     prior.kind,
-                                    CryptoFlowObjectKind::Hash | CryptoFlowObjectKind::Hmac
+                                    CryptoFlowObjectKind::Hash
+                                        | CryptoFlowObjectKind::Hmac
+                                        | CryptoFlowObjectKind::Sign
+                                        | CryptoFlowObjectKind::Verify
                                 ) {
                                     result_origin = Some(origin);
                                 } else {
@@ -12959,6 +13053,35 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                                     }
                                     _ => FlowValueShape::ClosedResult,
                                 };
+                            }
+                            "builtin:CryptoObjectSign" => {
+                                crypto_flow_states.insert(
+                                    origin,
+                                    CryptoFlowObjectState {
+                                        kind: prior.kind,
+                                        lifecycle_label: result_label.clone(),
+                                    },
+                                );
+                                let arguments = &inputs[..inputs.len() - 1];
+                                result_shape = match arguments {
+                                    [_key] => FlowValueShape::BufferObject,
+                                    [_key, encoding]
+                                        if encoding.shape == FlowValueShape::Primitive =>
+                                    {
+                                        FlowValueShape::Primitive
+                                    }
+                                    _ => FlowValueShape::ClosedResult,
+                                };
+                            }
+                            "builtin:CryptoObjectVerify" => {
+                                crypto_flow_states.insert(
+                                    origin,
+                                    CryptoFlowObjectState {
+                                        kind: prior.kind,
+                                        lifecycle_label: result_label.clone(),
+                                    },
+                                );
+                                result_shape = FlowValueShape::Primitive;
                             }
                             "builtin:CryptoObjectGetAuthTag" => {
                                 crypto_flow_states.insert(

@@ -4,6 +4,7 @@
 //! lifecycle workflows, witness construction, validation, publication
 //! pipeline, error conditions, and serde round-trips.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

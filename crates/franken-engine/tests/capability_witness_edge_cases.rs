@@ -20,6 +20,7 @@
 //! - Determinism of publication artifact IDs
 //! - Unsigned bytes: metadata and rollback token affect output
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

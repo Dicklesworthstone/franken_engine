@@ -99,10 +99,24 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for swarm topology queue signal normalization\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for swarm topology queue signal normalization\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 \
+  && ! command -v shasum >/dev/null 2>&1 \
+  && ! command -v openssl >/dev/null 2>&1 \
+  && ! command -v python3 >/dev/null 2>&1; then
+  printf 'sha256sum, shasum, openssl, or python3 is required for swarm topology queue signal normalization\n' >&2
   exit 2
 fi
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  fi
+}
 
 mkdir -p "$run_dir"
 input_path="${run_dir}/swarm_topology_queue_signal_input.json"
@@ -124,7 +138,7 @@ placement_adoption_history_normalized="${run_dir}/placement_adoption_history.nor
 operator_status_snapshot_normalized="${run_dir}/operator_status_snapshot.normalized.json"
 
 printf './scripts/swarm_topology_queue_signal_normalizer.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -450,7 +464,7 @@ jq -n \
     }
   }' >"$core_path"
 
-queue_signal_input_id="swarm-topology-queue-signal-$(jq -cS 'del(.artifact_paths,.source_artifacts)' "$core_path" | sha256sum | awk '{print $1}' | cut -c1-16)"
+queue_signal_input_id="swarm-topology-queue-signal-$(jq -cS 'del(.artifact_paths,.source_artifacts)' "$core_path" | sha256_stdin | cut -c1-16)"
 jq --arg queue_signal_input_id "$queue_signal_input_id" '. + {queue_signal_input_id:$queue_signal_input_id}' "$core_path" >"$input_tmp"
 mv "$input_tmp" "$input_path"
 jq '.source_artifacts' "$input_path" >"$sources_path"

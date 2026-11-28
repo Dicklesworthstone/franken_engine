@@ -99,10 +99,24 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for topology-aware queue fidelity ledgers\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for topology-aware queue fidelity ledgers\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 \
+  && ! command -v shasum >/dev/null 2>&1 \
+  && ! command -v openssl >/dev/null 2>&1 \
+  && ! command -v python3 >/dev/null 2>&1; then
+  printf 'sha256sum, shasum, openssl, or python3 is required for topology-aware queue fidelity ledgers\n' >&2
   exit 2
 fi
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  fi
+}
 
 mkdir -p "$run_dir"
 receipt_path="${run_dir}/swarm_topology_aware_queue_fidelity_receipt.json"
@@ -126,7 +140,7 @@ bottleneck_report_normalized="${run_dir}/bottleneck_report.normalized.json"
 locality_outcome_samples_normalized="${run_dir}/locality_outcome_samples.normalized.json"
 
 printf './scripts/swarm_topology_aware_queue_fidelity_ledger.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -543,7 +557,7 @@ receipt_id="$(
     --arg rank_bias_mode "$rank_bias_mode" \
     --arg recommended_topology_class "$recommended_topology_class" \
     '{source_revision:$source_revision,decision:$decision,truth_state:$truth_state,reason_codes:$reason_codes,rank_bias_mode:$rank_bias_mode,recommended_topology_class:$recommended_topology_class}' \
-    | jq -cS . | sha256sum | awk '{print "stqf-" substr($1,1,16)}'
+    | jq -cS . | sha256_stdin | awk '{print "stqf-" substr($1,1,16)}'
 )"
 
 jq -n \
@@ -663,7 +677,7 @@ drift_ledger_id="$(
     --argjson reason_codes "$reason_codes_json" \
     --argjson matched_task_ids "$matched_task_ids_json" \
     '{source_revision:$source_revision,decision:$decision,reason_codes:$reason_codes,matched_task_ids:$matched_task_ids}' \
-    | jq -cS . | sha256sum | awk '{print "stqd-" substr($1,1,16)}'
+    | jq -cS . | sha256_stdin | awk '{print "stqd-" substr($1,1,16)}'
 )"
 
 jq -n \

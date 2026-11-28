@@ -175,10 +175,24 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for swarm telemetry snapshot normalization\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for swarm telemetry snapshot normalization\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 \
+  && ! command -v shasum >/dev/null 2>&1 \
+  && ! command -v openssl >/dev/null 2>&1 \
+  && ! command -v python3 >/dev/null 2>&1; then
+  printf 'sha256sum, shasum, openssl, or python3 is required for swarm telemetry snapshot normalization\n' >&2
   exit 2
 fi
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  fi
+}
 if ! is_int "$now_epoch_seconds" || ! is_int "$stale_after_seconds"; then
   printf 'now/stale thresholds must be non-negative integers\n' >&2
   exit 64
@@ -229,7 +243,7 @@ high_core_traceability_jsonl="${run_dir}/high_core_traceability.jsonl"
 : >"$high_core_traceability_jsonl"
 
 printf './scripts/swarm_telemetry_snapshot_normalizer.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -1084,7 +1098,7 @@ jq -n \
     }
   ' >"$core_path"
 
-snapshot_id="swarm-capacity-snapshot-$(jq -cS 'del(.artifact_paths)' "$core_path" | sha256sum | awk '{print $1}' | cut -c1-16)"
+snapshot_id="swarm-capacity-snapshot-$(jq -cS 'del(.artifact_paths)' "$core_path" | sha256_stdin | cut -c1-16)"
 jq --arg snapshot_id "$snapshot_id" '. + {snapshot_id: $snapshot_id}' "$core_path" >"$snapshot_tmp"
 mv "$snapshot_tmp" "$snapshot_path"
 
@@ -1113,7 +1127,7 @@ jq '{
         report_md: .artifact_paths.report_md
       }
     }' "$snapshot_path" >"$slo_core_path"
-slo_snapshot_id="swarm-slo-input-snapshot-$(jq -cS 'del(.artifact_paths)' "$slo_core_path" | sha256sum | awk '{print $1}' | cut -c1-16)"
+slo_snapshot_id="swarm-slo-input-snapshot-$(jq -cS 'del(.artifact_paths)' "$slo_core_path" | sha256_stdin | cut -c1-16)"
 jq --arg snapshot_id "$slo_snapshot_id" '. + {snapshot_id: $snapshot_id}' "$slo_core_path" >"$slo_snapshot_tmp"
 mv "$slo_snapshot_tmp" "$slo_snapshot_path"
 

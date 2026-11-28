@@ -812,29 +812,58 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
-        let frame = self
-            .call_stack
-            .last()
-            .ok_or_else(|| InterpreterError::TypeError {
-                expected: "active derived constructor".to_string(),
-                got: "super() outside a constructor".to_string(),
-            })?;
-        if frame.derived_constructor && frame.this_initialized {
-            // ES2020 8.1.1.3.1 BindThisValue step 3.
-            return Err(self.throw_js_error(
-                "ReferenceError",
-                "Super constructor may only be called once".to_string(),
-            ));
-        }
-        if !frame.derived_constructor {
-            return Err(InterpreterError::TypeError {
-                expected: "uninitialized derived-constructor this binding".to_string(),
-                got: "super() in a base constructor".to_string(),
-            });
-        }
+        let (super_value, super_label, new_target_value, new_target_label) =
+            if let Some(binding_id) = self.call_stack.top_derived_this_binding() {
+                let binding = self.derived_this_bindings.get(&binding_id).ok_or_else(|| {
+                    InterpreterError::TypeError {
+                        expected: "active derived constructor".to_string(),
+                        got: "missing derived constructor this binding".to_string(),
+                    }
+                })?;
+                if binding.initialized {
+                    // ES2020 8.1.1.3.1 BindThisValue step 3.
+                    return Err(self.throw_js_error(
+                        "ReferenceError",
+                        "Super constructor may only be called once".to_string(),
+                    ));
+                }
+                (
+                    binding.super_value.clone(),
+                    binding.super_label.clone(),
+                    binding.new_target_value.clone(),
+                    binding.new_target_label.clone(),
+                )
+            } else {
+                let frame = self
+                    .call_stack
+                    .last()
+                    .ok_or_else(|| InterpreterError::TypeError {
+                        expected: "active derived constructor".to_string(),
+                        got: "super() outside a constructor".to_string(),
+                    })?;
+                if frame.derived_constructor && frame.this_initialized {
+                    // ES2020 8.1.1.3.1 BindThisValue step 3.
+                    return Err(self.throw_js_error(
+                        "ReferenceError",
+                        "Super constructor may only be called once".to_string(),
+                    ));
+                }
+                if !frame.derived_constructor {
+                    return Err(InterpreterError::TypeError {
+                        expected: "uninitialized derived-constructor this binding".to_string(),
+                        got: "super() in a base constructor".to_string(),
+                    });
+                }
+                (
+                    frame.super_value.clone(),
+                    frame.super_label.clone(),
+                    frame.new_target_value.clone(),
+                    frame.new_target_label.clone(),
+                )
+            };
         // A builtin parent (`extends Array`, `extends Error`, ...) is
         // registered by its canonical constructor name.
-        let parent = match frame.super_value.clone() {
+        let parent = match super_value {
             Value::Str(name) => {
                 let name = name.to_string();
                 STANDARD_CONSTRUCTOR_GLOBALS
@@ -850,13 +879,10 @@ impl InterpreterCore {
             parent => parent,
         };
         let labels = IsolatedCallLabels {
-            receiver: frame.super_label.clone(),
+            receiver: super_label,
             arguments: IsolatedArgumentLabels::Public,
         };
-        let new_target = (
-            frame.new_target_value.clone(),
-            frame.new_target_label.clone(),
-        );
+        let new_target = (new_target_value, new_target_label);
         let source = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         let mut context = self.join_arg_range_label(args)?;
         if let Some(exec_ctx) = self.active_execution_context_label() {
@@ -876,22 +902,7 @@ impl InterpreterCore {
             .pending_hostcall_result_label
             .clone()
             .unwrap_or(Label::Public);
-        let frame = self
-            .call_stack
-            .last_mut()
-            .ok_or_else(|| InterpreterError::TypeError {
-                expected: "enclosing derived constructor".to_string(),
-                got: "missing caller frame after super()".to_string(),
-            })?;
-        if !frame.derived_constructor || frame.this_initialized {
-            return Err(InterpreterError::TypeError {
-                expected: "uninitialized enclosing derived-constructor this binding".to_string(),
-                got: "super() attempted to initialize this twice".to_string(),
-            });
-        }
-        frame.this_value = value.clone();
-        frame.this_label = label;
-        frame.this_initialized = true;
+        self.initialize_active_derived_this(value.clone(), label)?;
         // The derived class's instance fields initialize once super() returns
         // (ES2022 SuperCall step 11), whichever form the call took.
         self.run_derived_class_instance_fields(module)?;

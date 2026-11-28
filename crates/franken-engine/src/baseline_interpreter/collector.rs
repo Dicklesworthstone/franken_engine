@@ -328,6 +328,10 @@ struct GcMarker {
     /// Promise-value carriers (bd-9vouw.69) named by a traced `JsValue`.
     carriers: HashSet<u32>,
     carrier_stack: Vec<u32>,
+    /// Shared derived-constructor `this` environments (bd-9vouw.178) named by
+    /// active/suspended call stacks or live arrow closures.
+    derived_this_bindings: HashSet<u64>,
+    derived_this_binding_stack: Vec<u64>,
     /// Async-function records named by a call frame or an await
     /// continuation. Records that have not completed are always kept.
     async_functions: ChunkedMarks,
@@ -363,6 +367,8 @@ impl GcMarker {
             promise_stack: Vec::new(),
             carriers: HashSet::new(),
             carrier_stack: Vec::new(),
+            derived_this_bindings: HashSet::new(),
+            derived_this_binding_stack: Vec::new(),
             async_functions: ChunkedMarks::new(async_functions_len),
             iterators: ChunkedMarks::new(iterators_len),
             iterator_stack: Vec::new(),
@@ -419,6 +425,12 @@ impl GcMarker {
     fn delegation(&mut self, delegation: &Option<GeneratorDelegation>) {
         if let Some(delegation) = delegation {
             self.iterator_handle(delegation.iterator);
+        }
+    }
+
+    fn derived_this_binding(&mut self, id: u64) {
+        if self.derived_this_bindings.insert(id) {
+            self.derived_this_binding_stack.push(id);
         }
     }
 
@@ -629,6 +641,7 @@ impl GcMarker {
             active_inline_callback_context_label: _,
             pc_label_stack: _,
             call_stack,
+            call_stack_derived_this_bindings,
             ip: _,
             register_base: _,
             register_width: _,
@@ -649,6 +662,9 @@ impl GcMarker {
         self.delegation(delegation);
         registers.iter().for_each(|value| self.value(value));
         call_stack.iter().for_each(|frame| self.call_frame(frame));
+        call_stack_derived_this_bindings
+            .iter()
+            .for_each(|&(_, id)| self.derived_this_binding(id));
         if let Some(value) = pending_exception {
             self.value(value);
         }
@@ -676,6 +692,7 @@ impl GcMarker {
             active_inline_callback_context_label: _,
             pc_label_stack: _,
             call_stack,
+            call_stack_derived_this_bindings,
             ip: _,
             register_base: _,
             register_width: _,
@@ -695,6 +712,9 @@ impl GcMarker {
         self.delegation(generator_delegation);
         registers.iter().for_each(|value| self.value(value));
         call_stack.iter().for_each(|frame| self.call_frame(frame));
+        call_stack_derived_this_bindings
+            .iter()
+            .for_each(|&(_, id)| self.derived_this_binding(id));
         if let Some(value) = pending_exception {
             self.value(value);
         }
@@ -1462,10 +1482,20 @@ impl InterpreterCore {
                 self.closure_method_metadata.remove(&id);
                 self.closure_lexical_super_metadata.remove(&id);
                 self.arrow_lexical_this.remove(&id);
+                self.arrow_derived_this.remove(&id);
                 self.closure_module_origins.remove(&id);
                 self.closure_generated_function_artifacts.remove(&id);
             }
             let released = before.saturating_sub(self.recompute_base_estimated_memory_bytes());
+            self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_sub(released);
+            reclaimed_bytes = reclaimed_bytes.saturating_add(released);
+        }
+
+        if !self.derived_this_bindings.is_empty() {
+            let before = self.derived_this_bindings_memory_bytes();
+            self.derived_this_bindings
+                .retain(|id, _| marker.derived_this_bindings.contains(id));
+            let released = before.saturating_sub(self.derived_this_bindings_memory_bytes());
             self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_sub(released);
             reclaimed_bytes = reclaimed_bytes.saturating_add(released);
         }
@@ -1690,6 +1720,17 @@ impl InterpreterCore {
             if let Some(carrier) = marker.carrier_stack.pop() {
                 if let Some(value) = self.promise_value_carriers.get(&carrier) {
                     marker.value(value);
+                }
+                continue;
+            }
+            if let Some(binding_id) = marker.derived_this_binding_stack.pop() {
+                if let Some(binding) = self.derived_this_bindings.get(&binding_id) {
+                    marker.value(&binding.this_value);
+                    marker.value(&binding.super_value);
+                    marker.value(&binding.new_target_value);
+                    if let Some(fields) = &binding.class_instance_fields {
+                        marker.value(fields);
+                    }
                 }
                 continue;
             }
@@ -1986,6 +2027,9 @@ impl InterpreterCore {
         if let Some((value, _)) = self.arrow_lexical_this.get(&closure) {
             marker.value(value);
         }
+        if let Some(&binding_id) = self.arrow_derived_this.get(&closure) {
+            marker.derived_this_binding(binding_id);
+        }
     }
 
     /// Enumerate every root. The exhaustive destructuring is the registration
@@ -2117,6 +2161,10 @@ impl InterpreterCore {
             // Per-module memo of IR headers and booleans (bd-9vouw.159).
             lexical_super_functions: _,
             arrow_lexical_this: _,
+            arrow_derived_this: _,
+            // Traced per active/suspended frame and live arrow closure, then swept.
+            derived_this_bindings: _,
+            next_derived_this_binding_id: _,
             closure_module_origins: _,
             closure_generated_function_artifacts: _,
             module_reentrant_call_depth: _,
@@ -2303,6 +2351,10 @@ impl InterpreterCore {
         if !drop_execution_roots {
             registers.iter().for_each(|value| m.value(value));
             call_stack.iter().for_each(|frame| m.call_frame(frame));
+            call_stack
+                .derived_this_bindings_slice()
+                .iter()
+                .for_each(|&(_, id)| m.derived_this_binding(id));
             m.scope_frames(&scope_chain.frames);
             realm_dynamic_globals
                 .values()

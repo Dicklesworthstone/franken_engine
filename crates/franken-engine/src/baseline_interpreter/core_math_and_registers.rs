@@ -4929,6 +4929,9 @@ impl InterpreterCore {
                     .iter()
                     .map(Self::estimate_call_frame_bytes),
             ))
+            .saturating_add(Self::estimate_call_stack_derived_this_bindings_bytes(
+                &execution.call_stack_derived_this_bindings,
+            ))
             .saturating_add(
                 u64::try_from(execution.catch_frames.len())
                     .unwrap_or(u64::MAX)
@@ -5058,6 +5061,48 @@ impl InterpreterCore {
             .saturating_add(std::mem::size_of::<u32>() as u64)
             .saturating_add(Self::estimate_value_bytes(&entry.0))
             .saturating_add(Self::estimate_label_bytes(&entry.1))
+    }
+
+    pub(super) fn estimate_arrow_derived_this_entry_bytes() -> u64 {
+        MEMORY_ESTIMATE_MAP_ENTRY_BYTES
+            .saturating_add(std::mem::size_of::<u32>() as u64)
+            .saturating_add(std::mem::size_of::<u64>() as u64)
+    }
+
+    pub(super) fn estimate_call_stack_derived_this_bindings_bytes(entries: &[(usize, u64)]) -> u64 {
+        u64::try_from(entries.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(std::mem::size_of::<(usize, u64)>() as u64)
+    }
+
+    pub(super) fn estimate_derived_this_binding_entry_bytes(binding: &DerivedThisBinding) -> u64 {
+        MEMORY_ESTIMATE_MAP_ENTRY_BYTES
+            .saturating_add(std::mem::size_of::<u64>() as u64)
+            .saturating_add(std::mem::size_of::<DerivedThisBinding>() as u64)
+            .saturating_add(Self::estimate_value_bytes(&binding.this_value))
+            .saturating_add(Self::estimate_label_bytes(&binding.this_label))
+            .saturating_add(Self::estimate_value_bytes(&binding.super_value))
+            .saturating_add(Self::estimate_label_bytes(&binding.super_label))
+            .saturating_add(Self::estimate_value_bytes(&binding.new_target_value))
+            .saturating_add(Self::estimate_label_bytes(&binding.new_target_label))
+            .saturating_add(
+                binding
+                    .class_instance_fields
+                    .as_ref()
+                    .map(Self::estimate_value_bytes)
+                    .unwrap_or(0),
+            )
+    }
+
+    pub(super) fn derived_this_bindings_memory_bytes(&self) -> u64 {
+        if self.derived_this_bindings.is_empty() {
+            return 0;
+        }
+        Self::saturating_sum(
+            self.derived_this_bindings
+                .values()
+                .map(Self::estimate_derived_this_binding_entry_bytes),
+        )
     }
 
     pub(super) fn registers_memory_bytes(&self) -> u64 {
@@ -5379,6 +5424,7 @@ impl InterpreterCore {
             .saturating_add(self.closure_method_metadata.bytes())
             .saturating_add(self.closure_lexical_super_metadata.bytes())
             .saturating_add(self.arrow_lexical_this.bytes())
+            .saturating_add(self.arrow_derived_this.bytes())
             .saturating_add(self.closure_module_origins.bytes())
             .saturating_add(self.closure_generated_function_artifacts.bytes())
             .saturating_add(self.runtime_name_references_memory_bytes());
@@ -5419,6 +5465,11 @@ impl InterpreterCore {
                 self.arrow_lexical_this
                     .values()
                     .map(Self::estimate_arrow_lexical_this_entry_bytes),
+            ))
+            .saturating_add(Self::saturating_sum(
+                self.arrow_derived_this
+                    .values()
+                    .map(|_| Self::estimate_arrow_derived_this_entry_bytes()),
             ))
             .saturating_add(Self::saturating_sum(
                 self.closure_module_origins.values().map(|origin| {
@@ -5464,6 +5515,9 @@ impl InterpreterCore {
     pub(super) fn call_stack_memory_bytes(&self) -> u64 {
         self.call_stack_frame_memory_bytes()
             .saturating_add(self.abrupt_completion_memory_bytes())
+            .saturating_add(Self::estimate_call_stack_derived_this_bindings_bytes(
+                self.call_stack.derived_this_bindings_slice(),
+            ))
     }
 
     pub(super) fn module_snapshot_call_stack_memory_bytes(&self) -> u64 {
@@ -5473,6 +5527,9 @@ impl InterpreterCore {
                 .map(Self::estimate_call_frame_snapshot_clone_bytes),
         )
         .saturating_add(self.abrupt_completion_memory_bytes())
+        .saturating_add(Self::estimate_call_stack_derived_this_bindings_bytes(
+            self.call_stack.derived_this_bindings_slice(),
+        ))
     }
 
     pub(super) fn event_listeners_memory_bytes(&self) -> u64 {
@@ -5920,6 +5977,7 @@ impl InterpreterCore {
             .saturating_add(self.realm_dynamic_globals_memory_bytes())
             .saturating_add(self.generated_function_realm_globals_memory_bytes())
             .saturating_add(closure_bytes)
+            .saturating_add(self.derived_this_bindings_memory_bytes())
             .saturating_add(self.call_stack_memory_bytes())
             .saturating_add(iterator_bytes)
             .saturating_add(generator_bytes)
@@ -8999,6 +9057,15 @@ impl InterpreterCore {
     }
 
     pub(super) fn current_this_binding(&mut self) -> Result<(Value, Label), InterpreterError> {
+        if let Some(binding_id) = self.call_stack.top_derived_this_binding()
+            && let Some(binding) = self.derived_this_bindings.get(&binding_id)
+        {
+            return Ok(if binding.initialized {
+                (binding.this_value.clone(), binding.this_label.clone())
+            } else {
+                (Value::Undefined, Label::Public)
+            });
+        }
         if let Some(frame) = self.call_stack.last() {
             return Ok((frame.this_value.clone(), frame.this_label.clone()));
         }
@@ -9010,6 +9077,87 @@ impl InterpreterCore {
         // object, which the parser's SloppyThis conversion makes of this
         // undefined for every top-level script read, its arrows' included.
         Ok((Value::Undefined, Label::Public))
+    }
+
+    pub(super) fn closure_derived_this_binding(&self, callee: &Value) -> Option<u64> {
+        let closure_id = match callee {
+            Value::Closure(closure_id) | Value::AsyncFunction(closure_id) => closure_id,
+            _ => return None,
+        };
+        self.arrow_derived_this.get(closure_id).copied()
+    }
+
+    /// Initialize the active derived constructor's shared `this` binding on
+    /// completion of `super(...)` (ES2020 8.1.1.3.1 BindThisValue; bd-9vouw.178).
+    /// Handles both direct derived-constructor frames and arrow closures
+    /// created inside a derived constructor's lexical scope.
+    pub(super) fn initialize_active_derived_this(
+        &mut self,
+        value: Value,
+        label: Label,
+    ) -> Result<(), InterpreterError> {
+        if let Some(binding_id) = self.call_stack.top_derived_this_binding() {
+            let already_initialized = self
+                .derived_this_bindings
+                .get(&binding_id)
+                .ok_or_else(|| InterpreterError::TypeError {
+                    expected: "enclosing derived constructor".to_string(),
+                    got: "missing derived constructor this binding".to_string(),
+                })?
+                .initialized;
+            if already_initialized {
+                return Err(self.throw_js_error(
+                    "ReferenceError",
+                    "Super constructor may only be called once".to_string(),
+                ));
+            }
+            let previous_bytes = self.derived_this_bindings_memory_bytes();
+            let (previous_value, previous_label) = {
+                let binding = self
+                    .derived_this_bindings
+                    .get_mut(&binding_id)
+                    .expect("binding verified present");
+                let prev_val = std::mem::replace(&mut binding.this_value, value);
+                let prev_label = std::mem::replace(&mut binding.this_label, label);
+                binding.initialized = true;
+                (prev_val, prev_label)
+            };
+            if let Err(error) = self.apply_memory_component_delta(
+                previous_bytes,
+                self.derived_this_bindings_memory_bytes(),
+            ) {
+                if let Some(binding) = self.derived_this_bindings.get_mut(&binding_id) {
+                    binding.this_value = previous_value;
+                    binding.this_label = previous_label;
+                    binding.initialized = false;
+                }
+                return Err(error);
+            }
+            return Ok(());
+        }
+        let frame = self
+            .call_stack
+            .last_mut()
+            .ok_or_else(|| InterpreterError::TypeError {
+                expected: "enclosing derived constructor".to_string(),
+                got: "missing caller frame after super()".to_string(),
+            })?;
+        if !frame.derived_constructor {
+            return Err(InterpreterError::TypeError {
+                expected: "uninitialized enclosing derived-constructor this binding".to_string(),
+                got: "super() attempted to initialize non-derived frame".to_string(),
+            });
+        }
+        if frame.this_initialized {
+            return Err(self.throw_js_error(
+                "ReferenceError",
+                "Super constructor may only be called once".to_string(),
+            ));
+        }
+        frame.this_value = value;
+        frame.this_label = label;
+        frame.this_initialized = true;
+        Ok(())
     }
 
     pub(super) fn clone_closure_lexical_this_binding(
@@ -10177,13 +10325,33 @@ impl InterpreterCore {
         &mut self,
         module: Option<&Ir3Module>,
     ) -> Result<(), InterpreterError> {
-        let Some(frame) = self.call_stack.last_mut() else {
+        let (fields, this_value) =
+            if let Some(binding_id) = self.call_stack.top_derived_this_binding() {
+                let previous_bytes = self.derived_this_bindings_memory_bytes();
+                let (fields, this_value) = match self.derived_this_bindings.get_mut(&binding_id) {
+                    Some(binding) => (
+                        binding.class_instance_fields.take(),
+                        binding.this_value.clone(),
+                    ),
+                    None => (None, Value::Undefined),
+                };
+                if fields.is_some() {
+                    let _ = self.apply_memory_component_delta(
+                        previous_bytes,
+                        self.derived_this_bindings_memory_bytes(),
+                    );
+                }
+                (fields, this_value)
+            } else {
+                let Some(frame) = self.call_stack.last_mut() else {
+                    return Ok(());
+                };
+                (frame.class_instance_fields.take(), frame.this_value.clone())
+            };
+        let Some(fields) = fields else {
             return Ok(());
         };
-        let Some(fields) = frame.class_instance_fields.take() else {
-            return Ok(());
-        };
-        let Value::Object(object_id) = frame.this_value else {
+        let Value::Object(object_id) = this_value else {
             return Ok(());
         };
         let module = module.ok_or_else(|| InterpreterError::InternalError {

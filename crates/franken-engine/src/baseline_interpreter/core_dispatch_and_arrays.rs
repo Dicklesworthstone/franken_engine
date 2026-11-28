@@ -7361,6 +7361,8 @@ impl InterpreterCore {
         let previous_closure_bytes =
             (!scope_inert_activation).then(|| self.closures_memory_bytes());
         let previous_call_stack_bytes = self.call_stack_memory_bytes();
+        let top_derived_binding_id = self.call_stack.top_derived_this_binding();
+        let previous_derived_bytes = self.derived_this_bindings_memory_bytes();
         if let Some(mut frame) = self.call_stack.pop(&mut self.closures.cold_cells) {
             let new_depth = self.call_stack.len();
             while self
@@ -7378,6 +7380,16 @@ impl InterpreterCore {
                         expected: "object or undefined from derived constructor".to_string(),
                         got: return_val.type_name().to_string(),
                     })
+                } else if let Some(binding) =
+                    top_derived_binding_id.and_then(|id| self.derived_this_bindings.get(&id))
+                {
+                    if binding.initialized {
+                        Ok((binding.this_value.clone(), binding.this_label.clone()))
+                    } else {
+                        Err(InterpreterError::UninitializedBinding {
+                            name: "this".to_string(),
+                        })
+                    }
                 } else if frame.this_initialized {
                     Ok((frame.this_value.clone(), frame.this_label.clone()))
                 } else {
@@ -7393,6 +7405,19 @@ impl InterpreterCore {
                     _ => (return_val, return_label),
                 })
             };
+            if frame.derived_constructor
+                && let Some(binding_id) = top_derived_binding_id
+                && self
+                    .derived_this_bindings
+                    .get(&binding_id)
+                    .is_some_and(|binding| !binding.captured_by_arrow)
+            {
+                self.derived_this_bindings.remove(&binding_id);
+                let _ = self.apply_memory_component_delta(
+                    previous_derived_bytes,
+                    self.derived_this_bindings_memory_bytes(),
+                );
+            }
             let async_function_id = frame.async_function_id;
             let async_failure_label = async_function_id.map(|_| {
                 let label = completion
@@ -7437,23 +7462,10 @@ impl InterpreterCore {
             }
             let (effective_val, effective_label) = completion?;
             if frame.initialize_derived_this_on_return {
-                let derived_frame =
-                    self.call_stack
-                        .last_mut()
-                        .ok_or_else(|| InterpreterError::TypeError {
-                            expected: "enclosing derived constructor".to_string(),
-                            got: "missing caller frame after super()".to_string(),
-                        })?;
-                if !derived_frame.derived_constructor || derived_frame.this_initialized {
-                    return Err(InterpreterError::TypeError {
-                        expected: "uninitialized enclosing derived-constructor this binding"
-                            .to_string(),
-                        got: "super() attempted to initialize this twice".to_string(),
-                    });
-                }
-                derived_frame.this_value = effective_val.clone();
-                derived_frame.this_label = effective_label.clone();
-                derived_frame.this_initialized = true;
+                self.initialize_active_derived_this(
+                    effective_val.clone(),
+                    effective_label.clone(),
+                )?;
             }
             if let Some(async_id) = async_function_id {
                 if let Err(error) =
@@ -8717,11 +8729,22 @@ impl InterpreterCore {
         let previous_scope_bytes = self.scope_chain_memory_bytes();
         let previous_closure_bytes = self.closures_memory_bytes();
         let previous_call_stack_bytes = self.call_stack_memory_bytes();
+        let previous_derived_bytes = self.derived_this_bindings_memory_bytes();
         let mut restored_pending_exception = None;
         let mut restored_pending_return = None;
         let mut restored_suspended_abrupt_depth = None;
         while self.call_stack.len() > target_depth {
+            let popped_derived_binding = self.call_stack.top_derived_this_binding();
             if let Some(frame) = self.call_stack.pop(&mut self.closures.cold_cells) {
+                if frame.derived_constructor
+                    && let Some(binding_id) = popped_derived_binding
+                    && self
+                        .derived_this_bindings
+                        .get(&binding_id)
+                        .is_some_and(|binding| !binding.captured_by_arrow)
+                {
+                    self.derived_this_bindings.remove(&binding_id);
+                }
                 self.register_base = frame.register_base;
                 self.register_width = frame.register_width;
                 self.finally_frames.truncate(frame.saved_finally_mode_depth);
@@ -8737,6 +8760,10 @@ impl InterpreterCore {
         }
         self.pc_label_stack
             .retain(|frame| frame.call_depth <= target_depth);
+        let new_derived_bytes = self.derived_this_bindings_memory_bytes();
+        if new_derived_bytes != previous_derived_bytes {
+            let _ = self.apply_memory_component_delta(previous_derived_bytes, new_derived_bytes);
+        }
         self.apply_scope_closure_call_stack_memory_delta(
             previous_scope_bytes,
             previous_closure_bytes,
@@ -10060,23 +10087,7 @@ impl InterpreterCore {
                 result_label
             };
             if initialize_derived_this_on_return {
-                let frame =
-                    self.call_stack
-                        .last_mut()
-                        .ok_or_else(|| InterpreterError::TypeError {
-                            expected: "enclosing derived constructor".to_string(),
-                            got: "missing caller frame after super()".to_string(),
-                        })?;
-                if !frame.derived_constructor || frame.this_initialized {
-                    return Err(InterpreterError::TypeError {
-                        expected: "uninitialized enclosing derived-constructor this binding"
-                            .to_string(),
-                        got: "super() attempted to initialize this twice".to_string(),
-                    });
-                }
-                frame.this_value = result.clone();
-                frame.this_label = result_label.clone();
-                frame.this_initialized = true;
+                self.initialize_active_derived_this(result.clone(), result_label.clone())?;
             }
             self.write_reg_with_label(return_reg, result, result_label)?;
             self.ip = return_ip;
@@ -10203,6 +10214,29 @@ impl InterpreterCore {
         let previous_scope_bytes = self.scope_chain_memory_bytes();
         let previous_closure_bytes = self.closures_memory_bytes();
         let previous_call_stack_bytes = self.call_stack_memory_bytes();
+        let previous_derived_bytes = self.derived_this_bindings_memory_bytes();
+        let mut class_instance_fields = class_instance_fields;
+        let derived_binding_id = if derived_constructor {
+            let id = self.next_derived_this_binding_id;
+            self.next_derived_this_binding_id = id.saturating_add(1);
+            self.derived_this_bindings.insert(
+                id,
+                DerivedThisBinding {
+                    initialized: false,
+                    captured_by_arrow: false,
+                    this_value: Value::Undefined,
+                    this_label: this_label.clone(),
+                    super_value: super_value.clone(),
+                    super_label: super_label.clone(),
+                    new_target_value: new_target_value.clone(),
+                    new_target_label: new_target_label.clone(),
+                    class_instance_fields: class_instance_fields.take(),
+                },
+            );
+            Some(id)
+        } else {
+            None
+        };
         // The callee's environment replaces the caller's chain below, so the
         // frame takes the chain itself rather than a copy (bd-9vouw.504);
         // nothing reads the chain until the environment is in place.
@@ -10243,19 +10277,33 @@ impl InterpreterCore {
         };
         self.call_stack
             .push(pushed_frame, &mut self.closures.cold_cells);
+        if let Some(binding_id) = derived_binding_id {
+            self.call_stack.set_top_derived_this_binding(binding_id);
+        }
 
         if let Some(environment) = captured_env {
             self.scope_chain.frames = environment;
         }
         if let Err(error) = self.scope_chain.push(self.config.max_scope_depth) {
+            if let Some(binding_id) = derived_binding_id {
+                self.derived_this_bindings.remove(&binding_id);
+            }
             self.rollback_call_setup_state();
             return Err(error);
         }
-        if let Err(error) = self.apply_scope_closure_call_stack_memory_delta(
-            previous_scope_bytes,
-            previous_closure_bytes,
-            previous_call_stack_bytes,
+        if let Err(error) = self.apply_memory_component_delta(
+            previous_scope_bytes
+                .saturating_add(previous_closure_bytes)
+                .saturating_add(previous_call_stack_bytes)
+                .saturating_add(previous_derived_bytes),
+            self.scope_chain_memory_bytes()
+                .saturating_add(self.closures_memory_bytes())
+                .saturating_add(self.call_stack_memory_bytes())
+                .saturating_add(self.derived_this_bindings_memory_bytes()),
         ) {
+            if let Some(binding_id) = derived_binding_id {
+                self.derived_this_bindings.remove(&binding_id);
+            }
             self.rollback_call_setup_state();
             return Err(error);
         }
@@ -10574,6 +10622,7 @@ impl InterpreterCore {
                 async_function_id: None,
                 native_boundary: false,
             }],
+            call_stack_derived_this_bindings: Vec::new(),
             ip: func.entry as usize,
             register_base: 0,
             register_width: max_registers,
@@ -10631,6 +10680,9 @@ impl InterpreterCore {
         let cleared_labels = std::mem::take(&mut self.register_labels);
         self.all_register_labels_public = true;
         self.keep_spare_register_files(cleared_registers, cleared_labels);
+        let (call_stack, call_stack_derived_this_bindings) = self
+            .call_stack
+            .take_with_derived_this_bindings(&mut self.closures.cold_cells);
         GeneratorExecutionSnapshot {
             register_len,
             register_label_len,
@@ -10643,7 +10695,8 @@ impl InterpreterCore {
             delegation: self.generator_delegation.take(),
             active_inline_callback_context_label: self.active_inline_callback_context_label.take(),
             pc_label_stack: std::mem::take(&mut self.pc_label_stack),
-            call_stack: self.call_stack.take(&mut self.closures.cold_cells),
+            call_stack,
+            call_stack_derived_this_bindings,
             ip: std::mem::take(&mut self.ip),
             register_base: std::mem::take(&mut self.register_base),
             register_width: std::mem::replace(
@@ -11131,8 +11184,11 @@ impl InterpreterCore {
         self.generator_delegation = execution.delegation;
         self.active_inline_callback_context_label = execution.active_inline_callback_context_label;
         self.pc_label_stack = execution.pc_label_stack;
-        self.call_stack
-            .replace(execution.call_stack, &mut self.closures.cold_cells);
+        self.call_stack.replace_with_derived_this_bindings(
+            execution.call_stack,
+            execution.call_stack_derived_this_bindings,
+            &mut self.closures.cold_cells,
+        );
         self.ip = execution.ip;
         self.register_base = execution.register_base;
         self.register_width = execution.register_width;
@@ -13790,6 +13846,10 @@ impl InterpreterCore {
                             };
                             self.call_stack
                                 .push(pushed_frame, &mut self.closures.cold_cells);
+                            if let Some(binding_id) = self.closure_derived_this_binding(&callee_val)
+                            {
+                                self.call_stack.set_top_derived_this_binding(binding_id);
+                            }
 
                             if let Some(env) = captured_env {
                                 self.scope_chain.frames = env;
@@ -14076,6 +14136,10 @@ impl InterpreterCore {
                             };
                             self.call_stack
                                 .push(pushed_frame, &mut self.closures.cold_cells);
+                            if let Some(binding_id) = self.closure_derived_this_binding(&callee_val)
+                            {
+                                self.call_stack.set_top_derived_this_binding(binding_id);
+                            }
 
                             if scope_inert_activation {
                                 if let Err(err) =
@@ -14507,6 +14571,10 @@ impl InterpreterCore {
                             };
                             self.call_stack
                                 .push(pushed_frame, &mut self.closures.cold_cells);
+                            if let Some(binding_id) = self.closure_derived_this_binding(&callee_val)
+                            {
+                                self.call_stack.set_top_derived_this_binding(binding_id);
+                            }
 
                             if let Some(env) = captured_env {
                                 self.scope_chain.frames = env;
@@ -14754,6 +14822,9 @@ impl InterpreterCore {
                     };
                     self.call_stack
                         .push(pushed_frame, &mut self.closures.cold_cells);
+                    if let Some(binding_id) = self.closure_derived_this_binding(&callee_val) {
+                        self.call_stack.set_top_derived_this_binding(binding_id);
+                    }
 
                     if scope_inert_activation {
                         if let Err(err) =
@@ -16877,36 +16948,65 @@ impl InterpreterCore {
                     self.ip += 1;
                 }
                 Ir3Instruction::ConstructSuper { args, dst } => {
-                    let Some(frame) = self.call_stack.last() else {
-                        return Err(InterpreterError::TypeError {
-                            expected: "active derived constructor".to_string(),
-                            got: "super() outside a constructor".to_string(),
-                        });
-                    };
-                    if !frame.derived_constructor || frame.this_initialized {
-                        // A second super() is a ReferenceError (ES2020
-                        // 8.1.1.3.1 BindThisValue step 3).
-                        let error = if frame.derived_constructor {
-                            self.throw_js_error(
-                                "ReferenceError",
-                                "Super constructor may only be called once".to_string(),
-                            )
+                    let super_state =
+                        if let Some(binding_id) = self.call_stack.top_derived_this_binding() {
+                            let Some(binding) = self.derived_this_bindings.get(&binding_id) else {
+                                return Err(InterpreterError::TypeError {
+                                    expected: "active derived constructor".to_string(),
+                                    got: "missing derived constructor this binding".to_string(),
+                                });
+                            };
+                            if binding.initialized {
+                                Err(self.throw_js_error(
+                                    "ReferenceError",
+                                    "Super constructor may only be called once".to_string(),
+                                ))
+                            } else {
+                                Ok((
+                                    binding.super_value.clone(),
+                                    binding.super_label.clone(),
+                                    binding.new_target_value.clone(),
+                                    binding.new_target_label.clone(),
+                                ))
+                            }
                         } else {
-                            InterpreterError::TypeError {
-                                expected: "uninitialized derived-constructor this binding"
-                                    .to_string(),
-                                got: "super() in a base constructor".to_string(),
+                            let Some(frame) = self.call_stack.last() else {
+                                return Err(InterpreterError::TypeError {
+                                    expected: "active derived constructor".to_string(),
+                                    got: "super() outside a constructor".to_string(),
+                                });
+                            };
+                            if !frame.derived_constructor || frame.this_initialized {
+                                // A second super() is a ReferenceError (ES2020
+                                // 8.1.1.3.1 BindThisValue step 3).
+                                Err(if frame.derived_constructor {
+                                    self.throw_js_error(
+                                        "ReferenceError",
+                                        "Super constructor may only be called once".to_string(),
+                                    )
+                                } else {
+                                    InterpreterError::TypeError {
+                                        expected: "uninitialized derived-constructor this binding"
+                                            .to_string(),
+                                        got: "super() in a base constructor".to_string(),
+                                    }
+                                })
+                            } else {
+                                Ok((
+                                    frame.super_value.clone(),
+                                    frame.super_label.clone(),
+                                    frame.new_target_value.clone(),
+                                    frame.new_target_label.clone(),
+                                ))
                             }
                         };
-                        match self.route_isolated_explicit_throw(module, error)? {
+                    let (parent, parent_label, new_target, new_target_label) = match super_state {
+                        Ok(values) => values,
+                        Err(error) => match self.route_isolated_explicit_throw(module, error)? {
                             None => continue,
                             Some(error) => return Err(error),
-                        }
-                    }
-                    let parent = frame.super_value.clone();
-                    let parent_label = frame.super_label.clone();
-                    let new_target = frame.new_target_value.clone();
-                    let new_target_label = frame.new_target_label.clone();
+                        },
+                    };
                     if let Err(error) = self.enter_constructor_call(
                         module,
                         parent,
@@ -17694,11 +17794,17 @@ impl InterpreterCore {
                     return Err(InterpreterError::Halted);
                 }
                 Ir3Instruction::LoadThis { dst } => {
-                    if self
-                        .call_stack
-                        .last()
-                        .is_some_and(|frame| frame.derived_constructor && !frame.this_initialized)
-                    {
+                    let uninitialized_derived_this =
+                        if let Some(binding_id) = self.call_stack.top_derived_this_binding() {
+                            self.derived_this_bindings
+                                .get(&binding_id)
+                                .is_some_and(|binding| !binding.initialized)
+                        } else {
+                            self.call_stack.last().is_some_and(|frame| {
+                                frame.derived_constructor && !frame.this_initialized
+                            })
+                        };
+                    if uninitialized_derived_this {
                         let error = InterpreterError::UninitializedBinding {
                             name: "this".to_string(),
                         };
@@ -17997,6 +18103,7 @@ impl InterpreterCore {
                     // Resolved before the accounting snapshot: a first
                     // top-level read allocates the top-level `this` object.
                     let lexical_this = self.current_this_binding()?;
+                    let inherited_derived_this = self.call_stack.top_derived_this_binding();
                     let previous_estimated_memory_bytes = self.estimated_memory_bytes;
                     let previous_closure_bytes = self.closures_memory_bytes();
                     let lexical_super_metadata =
@@ -18007,8 +18114,15 @@ impl InterpreterCore {
                         .unwrap_or(0);
                     let lexical_this_temporary_bytes =
                         Self::estimate_arrow_lexical_this_entry_bytes(&lexical_this);
+                    let derived_this_temporary_bytes = if inherited_derived_this.is_some() {
+                        Self::estimate_arrow_derived_this_entry_bytes()
+                    } else {
+                        0
+                    };
                     let captured_env = self.snapshot_scope_chain_with_temporary_budget(
-                        lexical_super_temporary_bytes.saturating_add(lexical_this_temporary_bytes),
+                        lexical_super_temporary_bytes
+                            .saturating_add(lexical_this_temporary_bytes)
+                            .saturating_add(derived_this_temporary_bytes),
                     )?;
                     let closure_id = u32::try_from(self.closures.len()).map_err(|_| {
                         InterpreterError::TypeError {
@@ -18026,10 +18140,26 @@ impl InterpreterCore {
                             .insert(closure_id, metadata);
                     }
                     self.arrow_lexical_this.insert(closure_id, lexical_this);
+                    let previous_captured_by_arrow =
+                        inherited_derived_this.and_then(|binding_id| {
+                            self.arrow_derived_this.insert(closure_id, binding_id);
+                            self.derived_this_bindings
+                                .get_mut(&binding_id)
+                                .map(|binding| {
+                                    std::mem::replace(&mut binding.captured_by_arrow, true)
+                                })
+                        });
                     if let Err(err) = self.apply_closures_memory_delta(previous_closure_bytes) {
                         self.closures.pop();
                         self.closure_lexical_super_metadata.remove(&closure_id);
                         self.arrow_lexical_this.remove(&closure_id);
+                        self.arrow_derived_this.remove(&closure_id);
+                        if let (Some(binding_id), Some(prev)) =
+                            (inherited_derived_this, previous_captured_by_arrow)
+                            && let Some(binding) = self.derived_this_bindings.get_mut(&binding_id)
+                        {
+                            binding.captured_by_arrow = prev;
+                        }
                         self.remove_closure_program_provenance(closure_id);
                         return Err(err);
                     }
@@ -18037,6 +18167,13 @@ impl InterpreterCore {
                         self.closures.pop();
                         self.closure_lexical_super_metadata.remove(&closure_id);
                         self.arrow_lexical_this.remove(&closure_id);
+                        self.arrow_derived_this.remove(&closure_id);
+                        if let (Some(binding_id), Some(prev)) =
+                            (inherited_derived_this, previous_captured_by_arrow)
+                            && let Some(binding) = self.derived_this_bindings.get_mut(&binding_id)
+                        {
+                            binding.captured_by_arrow = prev;
+                        }
                         self.remove_closure_program_provenance(closure_id);
                         self.estimated_memory_bytes = previous_estimated_memory_bytes;
                         return Err(err);
@@ -18150,6 +18287,7 @@ impl InterpreterCore {
                     // Resolved before the accounting snapshot: a first
                     // top-level read allocates the top-level `this` object.
                     let lexical_this = self.current_this_binding()?;
+                    let inherited_derived_this = self.call_stack.top_derived_this_binding();
                     let previous_estimated_memory_bytes = self.estimated_memory_bytes;
                     let lexical_super_metadata =
                         self.capture_current_lexical_super_metadata(module, function_index)?;
@@ -18159,8 +18297,15 @@ impl InterpreterCore {
                         .unwrap_or(0);
                     let lexical_this_temporary_bytes =
                         Self::estimate_arrow_lexical_this_entry_bytes(&lexical_this);
+                    let derived_this_temporary_bytes = if inherited_derived_this.is_some() {
+                        Self::estimate_arrow_derived_this_entry_bytes()
+                    } else {
+                        0
+                    };
                     let captured_env = self.snapshot_scope_chain_with_temporary_budget(
-                        lexical_super_temporary_bytes.saturating_add(lexical_this_temporary_bytes),
+                        lexical_super_temporary_bytes
+                            .saturating_add(lexical_this_temporary_bytes)
+                            .saturating_add(derived_this_temporary_bytes),
                     )?;
                     let closure_id = u32::try_from(self.closures.len()).map_err(|_| {
                         InterpreterError::TypeError {
@@ -18179,10 +18324,26 @@ impl InterpreterCore {
                             .insert(closure_id, metadata);
                     }
                     self.arrow_lexical_this.insert(closure_id, lexical_this);
+                    let previous_captured_by_arrow =
+                        inherited_derived_this.and_then(|binding_id| {
+                            self.arrow_derived_this.insert(closure_id, binding_id);
+                            self.derived_this_bindings
+                                .get_mut(&binding_id)
+                                .map(|binding| {
+                                    std::mem::replace(&mut binding.captured_by_arrow, true)
+                                })
+                        });
                     if let Err(err) = self.apply_closures_memory_delta(previous_closure_bytes) {
                         self.closures.pop();
                         self.closure_lexical_super_metadata.remove(&closure_id);
                         self.arrow_lexical_this.remove(&closure_id);
+                        self.arrow_derived_this.remove(&closure_id);
+                        if let (Some(binding_id), Some(prev)) =
+                            (inherited_derived_this, previous_captured_by_arrow)
+                            && let Some(binding) = self.derived_this_bindings.get_mut(&binding_id)
+                        {
+                            binding.captured_by_arrow = prev;
+                        }
                         self.remove_closure_program_provenance(closure_id);
                         return Err(err);
                     }
@@ -18190,6 +18351,13 @@ impl InterpreterCore {
                         self.closures.pop();
                         self.closure_lexical_super_metadata.remove(&closure_id);
                         self.arrow_lexical_this.remove(&closure_id);
+                        self.arrow_derived_this.remove(&closure_id);
+                        if let (Some(binding_id), Some(prev)) =
+                            (inherited_derived_this, previous_captured_by_arrow)
+                            && let Some(binding) = self.derived_this_bindings.get_mut(&binding_id)
+                        {
+                            binding.captured_by_arrow = prev;
+                        }
                         self.remove_closure_program_provenance(closure_id);
                         self.estimated_memory_bytes = previous_estimated_memory_bytes;
                         return Err(err);

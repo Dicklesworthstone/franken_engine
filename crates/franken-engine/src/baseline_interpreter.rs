@@ -12075,6 +12075,7 @@ struct GeneratorExecutionSnapshot {
     active_inline_callback_context_label: Option<Label>,
     pc_label_stack: Vec<PcLabelFrame>,
     call_stack: Vec<CallFrame>,
+    call_stack_derived_this_bindings: Vec<(usize, u64)>,
     ip: usize,
     register_base: usize,
     register_width: usize,
@@ -13325,6 +13326,26 @@ struct ClosureLexicalSuperMetadata {
     this_label: Label,
 }
 
+/// Shared ES2020 derived-constructor `this` environment (bd-9vouw.178).
+/// Allocated on derived-constructor entry and referenced by id from both the
+/// constructor's call-stack slot and every arrow closure created within its
+/// lexical scope (including nested arrows), so `super()` inside an arrow
+/// initializes the owning derived constructor's `this`, runs its instance
+/// fields, and updates every subsequent `this` read in both the constructor
+/// and its captured arrows.
+#[derive(Debug, Clone)]
+struct DerivedThisBinding {
+    initialized: bool,
+    captured_by_arrow: bool,
+    this_value: Value,
+    this_label: Label,
+    super_value: Value,
+    super_label: Label,
+    new_target_value: Value,
+    new_target_label: Label,
+    class_instance_fields: Option<Value>,
+}
+
 type RestoredAbruptCompletionState = (Option<(Value, Label)>, Option<LabeledReturn>);
 
 /// A call stack frame.
@@ -13440,6 +13461,11 @@ struct CallStack {
     /// below it with the strictly greatest `super_label` among the frames
     /// that carry a HomeObject (`active_execution_context_label`).
     below_top_super_winner: Vec<Option<usize>>,
+    /// Sparse `(frame_index, derived_this_binding_id)` entries sorted by
+    /// ascending `frame_index` for active derived-constructor frames and
+    /// arrow-closure frames executing in a derived constructor's lexical
+    /// environment (bd-9vouw.178). Empty outside derived constructors.
+    derived_this_bindings: Vec<(usize, u64)>,
 }
 
 impl std::ops::Deref for CallStack {
@@ -13523,6 +13549,13 @@ impl CallStack {
 
     fn pop(&mut self, cold: &mut ColdBindingCells) -> Option<CallFrame> {
         let frame = self.frames.pop()?;
+        if self
+            .derived_this_bindings
+            .last()
+            .is_some_and(|&(index, _)| index >= self.frames.len())
+        {
+            self.derived_this_bindings.pop();
+        }
         self.top_bytes.set(None);
         if let Some(top) = self.frames.last() {
             self.below_top_super_winner.pop();
@@ -13548,8 +13581,36 @@ impl CallStack {
         Some(frame)
     }
 
-    /// Remove and return every frame.
-    fn take(&mut self, cold: &mut ColdBindingCells) -> Vec<CallFrame> {
+    #[inline]
+    fn top_derived_this_binding(&self) -> Option<u64> {
+        let top_index = self.frames.len().checked_sub(1)?;
+        self.derived_this_bindings
+            .last()
+            .and_then(|&(index, id)| (index == top_index).then_some(id))
+    }
+
+    fn set_top_derived_this_binding(&mut self, binding_id: u64) {
+        if let Some(top_index) = self.frames.len().checked_sub(1) {
+            if let Some((index, existing)) = self.derived_this_bindings.last_mut()
+                && *index == top_index
+            {
+                *existing = binding_id;
+            } else {
+                self.derived_this_bindings.push((top_index, binding_id));
+            }
+        }
+    }
+
+    #[inline]
+    fn derived_this_bindings_slice(&self) -> &[(usize, u64)] {
+        &self.derived_this_bindings
+    }
+
+    /// Remove and return every frame along with its sparse derived-this bindings.
+    fn take_with_derived_this_bindings(
+        &mut self,
+        cold: &mut ColdBindingCells,
+    ) -> (Vec<CallFrame>, Vec<(usize, u64)>) {
         if let Some((_, below_top)) = self.frames.split_last() {
             for frame in below_top {
                 if let Some(saved) = &frame.saved_scope_chain {
@@ -13561,18 +13622,31 @@ impl CallStack {
         self.below_top_frame_bytes.clear();
         self.top_bytes.set(None);
         self.below_top_super_winner.clear();
-        std::mem::take(&mut self.frames)
+        (
+            std::mem::take(&mut self.frames),
+            std::mem::take(&mut self.derived_this_bindings),
+        )
     }
 
     fn clear(&mut self, cold: &mut ColdBindingCells) {
-        drop(self.take(cold));
+        drop(self.take_with_derived_this_bindings(cold));
     }
 
-    fn replace(&mut self, frames: Vec<CallFrame>, cold: &mut ColdBindingCells) {
+    fn replace_with_derived_this_bindings(
+        &mut self,
+        frames: Vec<CallFrame>,
+        derived_this_bindings: Vec<(usize, u64)>,
+        cold: &mut ColdBindingCells,
+    ) {
         self.clear(cold);
         for frame in frames {
             self.push(frame, cold);
         }
+        let frame_count = self.frames.len();
+        self.derived_this_bindings = derived_this_bindings
+            .into_iter()
+            .filter(|&(index, _)| index < frame_count)
+            .collect();
     }
 
     /// The top frame is measured on demand, so it may change in place.
@@ -16370,6 +16444,7 @@ struct ModuleExecutionSnapshot {
     /// activation.
     pc_label_stack: Vec<PcLabelFrame>,
     call_stack: Vec<CallFrame>,
+    call_stack_derived_this_bindings: Vec<(usize, u64)>,
     ip: usize,
     register_base: usize,
     register_width: usize,
@@ -18347,6 +18422,16 @@ pub struct InterpreterCore {
     /// binds the arrow's defining `this` instead of the receiver or the
     /// caller's live `this`. Ordinary closures have no entry.
     arrow_lexical_this: ClosureSideTable<(Value, Label)>,
+    /// Shared derived-constructor `this` binding captured by arrow closures
+    /// created inside a derived constructor (or a nested arrow inside one)
+    /// (bd-9vouw.178): closure_id -> key in `derived_this_bindings`.
+    arrow_derived_this: ClosureSideTable<u64>,
+    /// Live shared derived-constructor `this` environments referenced by
+    /// active derived-constructor call frames and captured arrow closures
+    /// (bd-9vouw.178). Swept by GC once no frame or live closure names them.
+    derived_this_bindings: BTreeMap<u64, DerivedThisBinding>,
+    /// Monotonic id allocator for `derived_this_bindings`.
+    next_derived_this_binding_id: u64,
     /// Program provenance for closures created by the live interpreter. Test
     /// fixtures that seed the private closure table directly intentionally
     /// have no entry and retain same-module behavior.

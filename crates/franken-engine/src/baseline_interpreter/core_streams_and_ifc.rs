@@ -9720,6 +9720,9 @@ impl InterpreterCore {
         self.closure_method_metadata.clear();
         self.closure_lexical_super_metadata.clear();
         self.arrow_lexical_this.clear();
+        self.arrow_derived_this.clear();
+        self.derived_this_bindings.clear();
+        self.next_derived_this_binding_id = 0;
         self.closure_module_origins.clear();
         self.closure_generated_function_artifacts.clear();
         for generator in self.generators.iter_mut() {
@@ -10286,6 +10289,10 @@ impl InterpreterCore {
             active_inline_callback_context_label: self.active_inline_callback_context_label.clone(),
             pc_label_stack: self.pc_label_stack.clone(),
             call_stack: self.call_stack.to_vec(),
+            call_stack_derived_this_bindings: self
+                .call_stack
+                .derived_this_bindings_slice()
+                .to_vec(),
             ip: self.ip,
             register_base: self.register_base,
             register_width: self.register_width,
@@ -10325,8 +10332,11 @@ impl InterpreterCore {
         self.register_dirty_end = snapshot.register_dirty_end;
         self.active_inline_callback_context_label = snapshot.active_inline_callback_context_label;
         self.pc_label_stack = snapshot.pc_label_stack;
-        self.call_stack
-            .replace(snapshot.call_stack, &mut self.closures.cold_cells);
+        self.call_stack.replace_with_derived_this_bindings(
+            snapshot.call_stack,
+            snapshot.call_stack_derived_this_bindings,
+            &mut self.closures.cold_cells,
+        );
         self.ip = snapshot.ip;
         self.register_base = snapshot.register_base;
         self.register_width = snapshot.register_width;

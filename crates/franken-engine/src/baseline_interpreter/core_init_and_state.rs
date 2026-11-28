@@ -1188,6 +1188,11 @@ impl InterpreterCore {
             arrow_lexical_this: ClosureSideTable::new(
                 Self::estimate_arrow_lexical_this_entry_bytes,
             ),
+            arrow_derived_this: ClosureSideTable::new(|_| {
+                Self::estimate_arrow_derived_this_entry_bytes()
+            }),
+            derived_this_bindings: BTreeMap::new(),
+            next_derived_this_binding_id: 0,
             closure_module_origins: ClosureSideTable::new(|origin| {
                 Self::estimate_closure_module_origin_entry_bytes(origin)
             }),

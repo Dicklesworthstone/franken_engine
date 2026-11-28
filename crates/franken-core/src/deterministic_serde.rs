@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::hash_tiers::ContentHash;
 
@@ -265,6 +266,37 @@ impl std::error::Error for SerdeError {}
 // Encoding
 // ---------------------------------------------------------------------------
 
+/// Destination for canonical bytes: an owned buffer or an incremental SHA-256
+/// digest. Both sinks consume the exact same tagged, length-prefixed byte
+/// sequence.
+trait CanonicalSink {
+    fn append(&mut self, bytes: &[u8]);
+
+    #[inline]
+    fn append_byte(&mut self, byte: u8) {
+        self.append(&[byte]);
+    }
+}
+
+impl CanonicalSink for Vec<u8> {
+    #[inline]
+    fn append(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+
+    #[inline]
+    fn append_byte(&mut self, byte: u8) {
+        self.push(byte);
+    }
+}
+
+impl CanonicalSink for Sha256 {
+    #[inline]
+    fn append(&mut self, bytes: &[u8]) {
+        Digest::update(self, bytes);
+    }
+}
+
 /// Serialize a `CanonicalValue` to deterministic bytes (without schema prefix).
 pub fn encode_value(value: &CanonicalValue) -> Vec<u8> {
     let mut buf = Vec::new();
@@ -272,63 +304,118 @@ pub fn encode_value(value: &CanonicalValue) -> Vec<u8> {
     buf
 }
 
+/// Compute the SHA-256 [`ContentHash`] of `value`'s canonical encoding by
+/// streaming directly into a hasher without allocating an intermediate byte
+/// buffer.
+pub fn hash_value(value: &CanonicalValue) -> ContentHash {
+    let mut hasher = Sha256::new();
+    encode_into_sink(&mut hasher, value);
+    ContentHash::from_bytes(hasher.finalize().into())
+}
+
 fn encode_into(buf: &mut Vec<u8>, value: &CanonicalValue) {
-    match value {
-        CanonicalValue::U64(v) => {
-            buf.push(TAG_U64);
-            buf.extend_from_slice(&v.to_be_bytes());
-        }
-        CanonicalValue::I64(v) => {
-            buf.push(TAG_I64);
-            buf.extend_from_slice(&v.to_be_bytes());
-        }
-        CanonicalValue::Bool(v) => {
-            buf.push(TAG_BOOL);
-            buf.push(if *v { 0x01 } else { 0x00 });
-        }
-        CanonicalValue::Bytes(v) => {
-            buf.push(TAG_BYTES);
-            // Clamp length to u32::MAX and only write that many bytes so
-            // the encoded length prefix matches the data that follows,
-            // preventing decode-cursor misalignment on roundtrip.
-            let clamped = v.len().min(u32::MAX as usize);
-            buf.extend_from_slice(&(clamped as u32).to_be_bytes());
-            buf.extend_from_slice(&v[..clamped]);
-        }
-        CanonicalValue::String(v) => {
-            buf.push(TAG_STRING);
-            let bytes = v.as_bytes();
-            let clamped = bytes.len().min(u32::MAX as usize);
-            buf.extend_from_slice(&(clamped as u32).to_be_bytes());
-            buf.extend_from_slice(&bytes[..clamped]);
-        }
-        CanonicalValue::Array(items) => {
-            buf.push(TAG_ARRAY);
-            let clamped = items.len().min(u32::MAX as usize);
-            buf.extend_from_slice(&(clamped as u32).to_be_bytes());
-            for item in items.iter().take(clamped) {
-                encode_into(buf, item);
-            }
-        }
-        CanonicalValue::Map(entries) => {
-            buf.push(TAG_MAP);
-            // BTreeMap guarantees lexicographic ordering.
-            let clamped = entries.len().min(u32::MAX as usize);
-            buf.extend_from_slice(&(clamped as u32).to_be_bytes());
-            for (key, val) in entries.iter().take(clamped) {
+    encode_into_sink(buf, value);
+}
+
+fn encode_into_sink<S: CanonicalSink>(sink: &mut S, value: &CanonicalValue) {
+    enum EncodeWork<'a> {
+        Value(&'a CanonicalValue),
+        MapKey(&'a str),
+    }
+
+    let mut stack = vec![EncodeWork::Value(value)];
+    while let Some(work) = stack.pop() {
+        match work {
+            EncodeWork::MapKey(key) => {
                 let key_bytes = key.as_bytes();
                 let key_clamped = key_bytes.len().min(u32::MAX as usize);
-                buf.extend_from_slice(&(key_clamped as u32).to_be_bytes());
-                buf.extend_from_slice(&key_bytes[..key_clamped]);
-                encode_into(buf, val);
+                sink.append(&(key_clamped as u32).to_be_bytes());
+                sink.append(&key_bytes[..key_clamped]);
             }
+            EncodeWork::Value(current) => match current {
+                CanonicalValue::U64(v) => {
+                    sink.append_byte(TAG_U64);
+                    sink.append(&v.to_be_bytes());
+                }
+                CanonicalValue::I64(v) => {
+                    sink.append_byte(TAG_I64);
+                    sink.append(&v.to_be_bytes());
+                }
+                CanonicalValue::Bool(v) => {
+                    sink.append(&[TAG_BOOL, u8::from(*v)]);
+                }
+                CanonicalValue::Bytes(v) => {
+                    sink.append_byte(TAG_BYTES);
+                    // Clamp length to u32::MAX and only write that many bytes so
+                    // the encoded length prefix matches the data that follows,
+                    // preventing decode-cursor misalignment on roundtrip.
+                    let clamped = v.len().min(u32::MAX as usize);
+                    sink.append(&(clamped as u32).to_be_bytes());
+                    sink.append(&v[..clamped]);
+                }
+                CanonicalValue::String(v) => {
+                    sink.append_byte(TAG_STRING);
+                    let bytes = v.as_bytes();
+                    let clamped = bytes.len().min(u32::MAX as usize);
+                    sink.append(&(clamped as u32).to_be_bytes());
+                    sink.append(&bytes[..clamped]);
+                }
+                CanonicalValue::Array(items) => {
+                    sink.append_byte(TAG_ARRAY);
+                    let clamped = items.len().min(u32::MAX as usize);
+                    sink.append(&(clamped as u32).to_be_bytes());
+                    for item in items[..clamped].iter().rev() {
+                        stack.push(EncodeWork::Value(item));
+                    }
+                }
+                CanonicalValue::Map(entries) => {
+                    sink.append_byte(TAG_MAP);
+                    // BTreeMap guarantees lexicographic ordering and implements
+                    // DoubleEndedIterator, so reversing avoids allocating a
+                    // temporary Vec per map node.
+                    let clamped = entries.len().min(u32::MAX as usize);
+                    sink.append(&(clamped as u32).to_be_bytes());
+                    if entries.len() <= clamped {
+                        for (key, val) in entries.iter().rev() {
+                            stack.push(EncodeWork::Value(val));
+                            stack.push(EncodeWork::MapKey(key.as_str()));
+                        }
+                    } else {
+                        let pairs: Vec<(&String, &CanonicalValue)> =
+                            entries.iter().take(clamped).collect();
+                        for (key, val) in pairs.into_iter().rev() {
+                            stack.push(EncodeWork::Value(val));
+                            stack.push(EncodeWork::MapKey(key.as_str()));
+                        }
+                    }
+                }
+                CanonicalValue::Null => {
+                    sink.append_byte(TAG_NULL);
+                }
+                CanonicalValue::Float(v) => {
+                    sink.append_byte(TAG_F64);
+                    sink.append(&v.to_bits().to_be_bytes());
+                }
+            },
         }
-        CanonicalValue::Null => {
-            buf.push(TAG_NULL);
-        }
-        CanonicalValue::Float(v) => {
-            buf.push(TAG_F64);
-            buf.extend_from_slice(&v.to_bits().to_be_bytes());
+    }
+}
+
+/// Drop an arbitrarily deep `CanonicalValue` iteratively so deeply nested
+/// AST/IR canonical trees do not overflow the Rust call stack on drop.
+pub(crate) fn drop_canonical_value_iteratively(value: CanonicalValue) {
+    let mut stack = vec![value];
+    while let Some(current) = stack.pop() {
+        match current {
+            CanonicalValue::Array(items) => stack.extend(items),
+            CanonicalValue::Map(entries) => stack.extend(entries.into_values()),
+            CanonicalValue::U64(_)
+            | CanonicalValue::I64(_)
+            | CanonicalValue::Bool(_)
+            | CanonicalValue::Bytes(_)
+            | CanonicalValue::String(_)
+            | CanonicalValue::Null
+            | CanonicalValue::Float(_) => {}
         }
     }
 }
@@ -2033,5 +2120,58 @@ mod tests {
         for _ in 0..10 {
             assert_eq!(encode_value(&val), first);
         }
+    }
+
+    #[test]
+    fn hash_value_matches_encode_value_for_all_variants() {
+        let mut inner = BTreeMap::new();
+        inner.insert("k2".to_string(), CanonicalValue::Bool(true));
+        inner.insert("k1".to_string(), CanonicalValue::U64(7));
+
+        let mut root = BTreeMap::new();
+        root.insert("alpha".to_string(), CanonicalValue::U64(42));
+        root.insert("beta".to_string(), CanonicalValue::I64(-99));
+        root.insert("delta".to_string(), CanonicalValue::Bool(false));
+        root.insert(
+            "epsilon".to_string(),
+            CanonicalValue::Bytes(vec![0, 1, 254, 255]),
+        );
+        root.insert(
+            "gamma".to_string(),
+            CanonicalValue::String("é🚀\0".to_string()),
+        );
+        root.insert("omega".to_string(), CanonicalValue::Null);
+        root.insert(
+            "pi".to_string(),
+            CanonicalValue::Float(CanonicalF64::new(-0.0)),
+        );
+        root.insert(
+            "nan".to_string(),
+            CanonicalValue::Float(CanonicalF64::new(f64::NAN)),
+        );
+        root.insert(
+            "zeta".to_string(),
+            CanonicalValue::Array(vec![
+                CanonicalValue::Map(inner),
+                CanonicalValue::Array(Vec::new()),
+                CanonicalValue::Map(BTreeMap::new()),
+            ]),
+        );
+
+        let value = CanonicalValue::Map(root);
+        let encoded = encode_value(&value);
+        assert_eq!(hash_value(&value), ContentHash::compute(&encoded));
+        assert_eq!(decode_value(&encoded).expect("roundtrip"), value);
+    }
+
+    #[test]
+    fn deeply_nested_value_encodes_hashes_and_drops_iteratively() {
+        let mut value = CanonicalValue::U64(1);
+        for _ in 0..4_000 {
+            value = CanonicalValue::Array(vec![value]);
+        }
+        let encoded = encode_value(&value);
+        assert_eq!(hash_value(&value), ContentHash::compute(&encoded));
+        drop_canonical_value_iteratively(value);
     }
 }

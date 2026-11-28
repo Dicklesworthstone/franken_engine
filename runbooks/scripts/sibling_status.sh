@@ -29,15 +29,17 @@ export TZ=UTC
 export LC_ALL=C
 export LANG=C
 
-readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly PROJECT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+readonly SCRIPT_DIR PROJECT_DIR
 cd "${PROJECT_DIR}"
 
 readonly ISOLATION_DOC="docs/CROSS_REPO_DEPENDENCY_ISOLATION_V1.md"
 readonly LEDGER="artifacts/sibling_repo_health/ledger.json"
 readonly SCHEMA_VERSION="franken-engine.sibling-repo-health.v1"
-readonly TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-readonly GENERATED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+GENERATED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+readonly TIMESTAMP GENERATED_UTC
 readonly SIBLINGS_ROOT="${SIBLINGS_ROOT:-/dp}"
 
 MODE="${1:-status}"

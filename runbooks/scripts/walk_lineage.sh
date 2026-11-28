@@ -38,13 +38,15 @@ export TZ=UTC
 export LC_ALL=C
 export LANG=C
 
-readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly PROJECT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+readonly SCRIPT_DIR PROJECT_DIR
 cd "${PROJECT_DIR}"
 
 readonly SCHEMA_VERSION="franken-engine.self-replacement-lineage.v1"
-readonly TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-readonly GENERATED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+GENERATED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+readonly TIMESTAMP GENERATED_UTC
 
 # Core: read a lineage chain file, order its receipts, verify linkage, and emit
 # the JSON walk report. Args: <slot_id> <lineage.json>

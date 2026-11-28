@@ -10,7 +10,7 @@ const { test } = require('node:test');
 const source = fs.readFileSync(process.env.FRANKEN_GLOB_TEST_SOURCE || path.join(__dirname,
   '../../crates/franken-engine/src/lowering_pipeline/fs_directory.js'), 'utf8');
 function candidate(overrides = {}, instrument = false) {
-  const context = vm.createContext({});
+  const context = vm.createContext({ queueMicrotask });
   if (instrument) vm.runInContext(`
     globalThis.allocations = 0;
     const originalCreate = Object.create;
@@ -72,7 +72,7 @@ test('literal state cannot be inherited by wildcard segments from guest prototyp
 test('literal optimization does not skip unsupported-pattern or resource validation', () => {
   let reads = 0;
   const { io } = candidate({ realpathSync: x => x, readdirSync: () => { reads++; return []; } });
-  for (const pattern of ['name@(a|b).json', 'name+(a|b).json', '{1..9}', '../package.json', 'x'.repeat(4097)]) {
+  for (const pattern of ['name!(a|b).json', '{1..9}', '../package.json', 'x'.repeat(4097)]) {
     assert.throws(() => io.globSync(pattern, { cwd: '/safe' }));
   }
   assert.equal(reads, 0);

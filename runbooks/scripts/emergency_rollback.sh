@@ -7,9 +7,6 @@
 
 set -euo pipefail
 
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-root_dir="$(cd "$script_dir/../.." && pwd)"
-
 log() {
     echo "$(date -u '+%Y-%m-%d %H:%M:%S UTC') EMERGENCY_ROLLBACK: $*" | tee -a /var/log/franken-rollback.log
 }

@@ -12,6 +12,8 @@
 //! The collector is fed a fixed `now_unix` (never the wall clock) so the test is
 //! deterministic; only the git-commit-time fallback case reads real commit time.
 
+#![forbid(unsafe_code)]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

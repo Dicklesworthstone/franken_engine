@@ -12,6 +12,8 @@
 //! These back the reflexive soundness claim (`FE-CLAIM-025`, CEI-H.2): the gate
 //! that polices over-promotion is itself held to a checkable standard.
 
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::claim_evidence_lattice::{
     ClaimAssertionState, ClaimRow, EvidenceFacts, IntegrityReport, ceiling,
     scan_document_consistency, tier,

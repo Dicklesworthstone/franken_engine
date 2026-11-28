@@ -21,6 +21,8 @@
 //! No-claim: a small committed corpus bounds false positives and detections on
 //! these programs only; it is not a measured real-world false-positive rate.
 
+#![forbid(unsafe_code)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};

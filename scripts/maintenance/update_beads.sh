@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-br update bd-1rf0 -d "## Overview
+set -euo pipefail
+
+br update bd-1rf0 -d "$(cat <<'EOF'
+## Overview
 This epic captures the profound integration of the `/dp/asupersync` library and the 'fresh eyes' bug fixes into the FrankenEngine project. It ensures that the engine operates strictly on the canonical contracts designed in the asupersync libraries (eradicating local type forks) and corrects critical logic bugs in the probabilistic guardplane and native baseline execution lanes. The overarching goal is to achieve deterministic, mathematically rigorous runtime security for untrusted extension code.
 
 ## Key Deliverables
@@ -13,9 +16,12 @@ This epic captures the profound integration of the `/dp/asupersync` library and 
 ## Testing and Verification Requirements
 - Every child task must implement comprehensive unit tests for normal and edge-case paths.
 - End-to-end (e2e) test scripts must be written to exercise lifecycle transitions, error recovery, and invariant enforcement.
-- Structured logging with detailed, stable fields (`trace_id`, `decision_id`, `policy_id`, `component`, `event`, `outcome`, `error_code`) must be emitted and asserted in tests to guarantee post-implementation correctness and forensic auditability."
+- Structured logging with detailed, stable fields (`trace_id`, `decision_id`, `policy_id`, `component`, `event`, `outcome`, `error_code`) must be emitted and asserted in tests to guarantee post-implementation correctness and forensic auditability.
+EOF
+)"
 
-br update bd-2ww1 -d "## Background
+br update bd-2ww1 -d "$(cat <<'EOF'
+## Background
 The ChangePointDetector is responsible for identifying regime shifts in extension behavior.
 
 ## Problem
@@ -27,9 +33,12 @@ Modify the update mechanism to supply two distinct likelihoods: `predictive_cont
 ## Testing and Validation Requirements
 - **Unit Tests:** Verify that supplying different likelihoods for continuation vs new regime correctly shifts the change point probability. Test boundary conditions (extremely high/low likelihoods).
 - **E2E Tests:** Simulate an extension undergoing a behavior regime shift and assert that the change point is detected and reported accurately in the logs.
-- **Logging:** Ensure the system emits structured logs during a regime shift with detailed metrics for verification."
+- **Logging:** Ensure the system emits structured logs during a regime shift with detailed metrics for verification.
+EOF
+)"
 
-br update bd-21bz -d "## Background
+br update bd-21bz -d "$(cat <<'EOF'
+## Background
 `cumulative_llr_millionths` tracks the evidence weight between benign and malicious states.
 
 ## Problem
@@ -41,9 +50,12 @@ Replace this with a symmetric piecewise approximation that uses the larger of th
 ## Testing and Validation Requirements
 - **Unit Tests:** Provide symmetric benign and malicious evidence and assert that the LLR approximation correctly balances out.
 - **E2E Tests:** Execute long-running extension simulations to ensure that accumulated LLR does not drift due to approximation asymmetries over time.
-- **Logging:** Emit the LLR steps in structured logs to verify runtime calculation accuracy."
+- **Logging:** Emit the LLR steps in structured logs to verify runtime calculation accuracy.
+EOF
+)"
 
-br update bd-1a3t -d "## Background
+br update bd-1a3t -d "$(cat <<'EOF'
+## Background
 The baseline interpreter evaluates IR3 flat instructions.
 
 ## Problem
@@ -55,9 +67,12 @@ Update the bounds-checking logic. Falling off the end of a function now cleanly 
 ## Testing and Validation Requirements
 - **Unit Tests:** Create IR3 instruction sequences with missing returns in nested functions to ensure graceful fallback.
 - **E2E Tests:** Run comprehensive execution scripts that trigger edge cases in instruction fall-offs to assert stability.
-- **Logging:** Add detailed telemetry tracing the call stack pop events due to stream exhaustion."
+- **Logging:** Add detailed telemetry tracing the call stack pop events due to stream exhaustion.
+EOF
+)"
 
-br update bd-gxnb -d "## Background
+br update bd-gxnb -d "$(cat <<'EOF'
+## Background
 The Halt instruction serves as a normal termination, returning the value of register 0 (r0).
 
 ## Problem
@@ -69,9 +84,12 @@ Update the termination handler to correctly use `self.read_reg(0)`, which proper
 ## Testing and Validation Requirements
 - **Unit Tests:** Execute `Halt` instructions within deeply nested functions to ensure the returned register matches the local frame context.
 - **E2E Tests:** Verify system-level correctness by executing full IR payloads ending with nested halts.
-- **Logging:** Log the resolved register values at termination for diagnostic verification."
+- **Logging:** Log the resolved register values at termination for diagnostic verification.
+EOF
+)"
 
-br update bd-1sp1 -d "## Background
+br update bd-1sp1 -d "$(cat <<'EOF'
+## Background
 The expected loss selector computes a confidence margin between the selected action and the runner-up.
 
 ## Problem
@@ -83,9 +101,12 @@ Correct the order of operations to divide the `u64` by 10 BEFORE casting to `i64
 ## Testing and Validation Requirements
 - **Unit Tests:** Craft edge-case loss inputs that trigger the `u64` overflow threshold and verify that the confidence interval remains positive and mathematically sound.
 - **E2E Tests:** Provide adversarial telemetry designed to maximize expected loss differentials and verify system robustness.
-- **Logging:** Log the calculated confidence intervals to provide transparency over expected-loss determinations."
+- **Logging:** Log the calculated confidence intervals to provide transparency over expected-loss determinations.
+EOF
+)"
 
-br update bd-44z9 -d "## Background
+br update bd-44z9 -d "$(cat <<'EOF'
+## Background
 ADR-0001 requires that canonical control-plane types (`Cx`, `TraceId`, `SchemaVersion`, etc.) be imported strictly from `/dp/asupersync` with zero local forks.
 
 ## Problem
@@ -97,6 +118,8 @@ Completely eradicate the local `SchemaVersion` structs. Route all modules to use
 ## Testing and Validation Requirements
 - **Unit Tests:** Ensure all modules utilizing `SchemaVersion` correctly leverage the canonical `/dp/asupersync` implementation. Check compatibility edge cases.
 - **E2E Tests:** Replay legacy evidence entries to ensure that schema version parsing remains backward-compatible without local forks.
-- **Logging:** Capture schema version metadata in structured logs for validation."
+- **Logging:** Capture schema version metadata in structured logs for validation.
+EOF
+)"
 
 br sync --flush-only

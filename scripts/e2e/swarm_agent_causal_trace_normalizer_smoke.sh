@@ -179,12 +179,12 @@ run_selftest() {
   jq -e 'any(.fail_closed_reasons[]; .code == "local_rch_fallback_contaminates_remote_proof")' "${local_fallback}/out/swarm_agent_causal_trace_events.json" >/dev/null
 
   write_common_fixtures "$ownership_conflict" "closed"
-  jq '{paths:["docs/OTHER.md"]}' >"${ownership_conflict}/write_set.json"
+  jq -n '{paths:["docs/OTHER.md"]}' >"${ownership_conflict}/write_set.json"
   expect_fail_closed "$ownership_conflict" "${ownership_conflict}/out"
   jq -e 'any(.fail_closed_reasons[]; .code == "reservation_without_matching_bead_scope")' "${ownership_conflict}/out/swarm_agent_causal_trace_events.json" >/dev/null
 
   write_common_fixtures "$missing_commit" "closed"
-  jq '{commits:[]}' >"${missing_commit}/commits.json"
+  jq -n '{commits:[]}' >"${missing_commit}/commits.json"
   expect_fail_closed "$missing_commit" "${missing_commit}/out"
   jq -e 'any(.fail_closed_reasons[]; .code == "closed_bead_missing_commit")' "${missing_commit}/out/swarm_agent_causal_trace_events.json" >/dev/null
 

@@ -204,14 +204,14 @@ rewrite_case_fixtures() {
       mv "$tmp_path" "${fixture_dir}/rch.json"
       ;;
     ownership_conflict)
-      jq '{paths:["docs/OTHER.md"]}' >"${fixture_dir}/write_set.json"
+      jq -n '{paths:["docs/OTHER.md"]}' >"${fixture_dir}/write_set.json"
       jq -n '{paths:["docs/UNRESERVED.md"]}' >"${fixture_dir}/git_status.json"
       ;;
     closed_without_commit)
-      jq '{commits:[]}' >"${fixture_dir}/commits.json"
+      jq -n '{commits:[]}' >"${fixture_dir}/commits.json"
       ;;
     closed_without_validation)
-      jq '{commands:[]}' >"${fixture_dir}/validation.json"
+      jq -n '{commands:[]}' >"${fixture_dir}/validation.json"
       ;;
     *)
       record_failure "unknown fixture case ${case_id}"

@@ -189,13 +189,13 @@ run_selftest() {
   jq -e 'any(.anomalies[]; .anomaly_class == "local_rch_fallback_contaminates_remote_proof")' "${local_fallback}/graph/swarm_agent_causal_trace_anomalies.json" >/dev/null
 
   write_common_fixtures "$missing_commit" "closed"
-  jq '{commits:[]}' >"${missing_commit}/commits.json"
+  jq -n '{commits:[]}' >"${missing_commit}/commits.json"
   run_normalizer_case "$missing_commit" "${missing_commit}/normalizer"
   expect_graph_fail_closed "${missing_commit}/normalizer" "${missing_commit}/graph"
   jq -e 'any(.anomalies[]; .anomaly_class == "closed_bead_missing_commit")' "${missing_commit}/graph/swarm_agent_causal_trace_anomalies.json" >/dev/null
 
   write_common_fixtures "$ownership_conflict" "closed"
-  jq '{paths:["docs/OTHER.md"]}' >"${ownership_conflict}/write_set.json"
+  jq -n '{paths:["docs/OTHER.md"]}' >"${ownership_conflict}/write_set.json"
   run_normalizer_case "$ownership_conflict" "${ownership_conflict}/normalizer"
   expect_graph_fail_closed "${ownership_conflict}/normalizer" "${ownership_conflict}/graph"
   jq -e 'any(.anomalies[]; .anomaly_class == "reservation_without_matching_bead_scope")' "${ownership_conflict}/graph/swarm_agent_causal_trace_anomalies.json" >/dev/null

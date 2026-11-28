@@ -7,6 +7,8 @@
 //! library level (so they are fast and deterministic), then confirm the live
 //! scorer applies exactly that criterion to the real committed matrix.
 
+#![forbid(unsafe_code)]
+
 use std::path::PathBuf;
 
 use frankenengine_engine::claim_evidence_lattice::{

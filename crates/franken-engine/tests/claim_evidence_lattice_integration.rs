@@ -8,6 +8,8 @@
 //! evidence and raises coverage toward 1.0. They never hard-assert the *current*
 //! (drifted) coverage value, which is exactly what tracks B/C/D are fixing.
 
+#![forbid(unsafe_code)]
+
 use std::path::PathBuf;
 
 use frankenengine_engine::claim_evidence_lattice::{

@@ -7,6 +7,8 @@
 //! `docs/evidence/<CLAIM>/` bundles (not just synthetic fixtures), and that the
 //! A.1 whole-matrix scorer remains deterministic and sound-flagging on top of it.
 
+#![forbid(unsafe_code)]
+
 use std::path::PathBuf;
 
 use frankenengine_engine::claim_evidence_lattice::{

@@ -6,6 +6,7 @@
 //! registration, resume from suspended state, by_state filtering,
 //! forensic snapshot generation during quarantine, and dead-state rejection.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

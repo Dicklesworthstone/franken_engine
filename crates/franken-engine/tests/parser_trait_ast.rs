@@ -734,6 +734,33 @@ fn parser_emits_do_while_statement() {
 }
 
 #[test]
+fn do_while_accepts_keyword_trivia_and_unbraced_sequence_bodies() {
+    for trivia in [
+        "\n",
+        "\r\n",
+        "\t",
+        "\u{2028}",
+        "\u{FEFF}",
+        "/**/",
+        "// body\n",
+    ] {
+        let source = format!("do{trivia}(node = fiber), (fiber = node.parent); while (fiber);");
+        let tree = CanonicalEs2020Parser
+            .parse(source.as_str(), ParseGoal::Script)
+            .unwrap_or_else(|error| panic!("{source:?}: {error}"));
+        assert_eq!(tree.body.len(), 1, "{source:?}");
+        assert!(matches!(&tree.body[0], Statement::DoWhile(_)), "{source:?}");
+    }
+    for name in ["double", "do$", "do_", "do0", "do\u{200C}", "do\\u0061"] {
+        let source = format!("{name}();");
+        let tree = CanonicalEs2020Parser
+            .parse(source.as_str(), ParseGoal::Script)
+            .unwrap_or_else(|error| panic!("{source:?}: {error}"));
+        assert!(matches!(&tree.body[0], Statement::Expression(_)), "{source:?}");
+    }
+}
+
+#[test]
 fn parser_emits_return_statement_with_argument() {
     let parser = CanonicalEs2020Parser;
     let tree = parser

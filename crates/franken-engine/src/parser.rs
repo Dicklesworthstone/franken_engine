@@ -5289,7 +5289,10 @@ fn parse_statement_inner(
     if statement.starts_with("while ") || statement.starts_with("while(") {
         return self::parse_while_statement(statement, goal, span, context);
     }
-    if statement.starts_with("do ") || statement.starts_with("do{") {
+    if statement
+        .strip_prefix("do")
+        .is_some_and(|tail| !starts_directive_identifier_part(tail))
+    {
         return self::parse_do_while_statement(statement, goal, span, context);
     }
     if statement == "return"
@@ -16021,10 +16024,7 @@ fn parse_do_while_statement(
     span: SourceSpan,
     context: &mut ParseExecutionContext<'_>,
 ) -> ParseResult<Statement> {
-    let after_do = statement
-        .strip_prefix("do")
-        .unwrap_or(statement)
-        .trim_start();
+    let after_do = trim_directive_whitespace(statement.strip_prefix("do").unwrap_or(statement)).0;
     // Body is a block or single statement, followed by "while(condition)"
     let (body_src, rest) = if after_do.starts_with('{') {
         let (inner, r) = extract_balanced(after_do, '{', '}').ok_or_else(|| {

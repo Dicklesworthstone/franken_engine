@@ -72,6 +72,24 @@ fn conditions_use_the_final_operand_on_every_evaluation() {
 }
 
 #[test]
+fn do_while_keyword_trivia_preserves_sequence_order_and_completion() {
+    for trivia in [
+        "\n",
+        "\r\n",
+        "\t",
+        "\u{2028}",
+        "\u{FEFF}",
+        "/**/",
+        "// body\n",
+    ] {
+        let source = format!(
+            "let i = 0, sum = 0; do{trivia}(i += 1), (sum += i); while (i < 3); console.log(i, sum);"
+        );
+        assert_output(&source, &["3 6"]);
+    }
+}
+
+#[test]
 fn all_three_for_clauses_preserve_sequence_effects() {
     assert_output(
         r#"

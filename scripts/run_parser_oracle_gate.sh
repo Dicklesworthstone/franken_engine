@@ -696,12 +696,17 @@ write_supporting_artifacts() {
   os_name="$(uname -s | tr '[:upper:]' '[:lower:]')"
   arch="$(uname -m)"
   cpu_model="$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | sed 's/.*: //')"
+  [[ -n "$cpu_model" ]] || cpu_model="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)"
   [[ -n "$cpu_model" ]] || cpu_model="unknown"
   cpu_feature_profile="$(grep -m1 '^flags' /proc/cpuinfo 2>/dev/null | sed 's/^[^:]*:[[:space:]]*//')"
   [[ -n "$cpu_feature_profile" ]] || cpu_feature_profile="unknown"
-  cores="$(nproc 2>/dev/null || echo 0)"
+  cores="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 0)"
   mem_kb="$(awk '/MemTotal/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
-  mem_bytes="$((mem_kb * 1024))"
+  if [[ "$mem_kb" -gt 0 ]]; then
+    mem_bytes="$((mem_kb * 1024))"
+  else
+    mem_bytes="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
+  fi
   rustc_version="$(rustc --version | sed 's/^rustc //')"
   cargo_version="$(cargo --version | sed 's/^cargo //')"
   deterministic_env_version="${PARSER_ORACLE_ENV_BOOTSTRAP_VERSION:-franken-engine.parser-oracle.env-bootstrap.v1}"

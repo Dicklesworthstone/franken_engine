@@ -564,9 +564,9 @@ run_stage "state_capture" bash "${root_dir}/scripts/swarm_ops_state_snapshot_cap
   --project-key "$root_dir" \
   --agent-name "${AGENT_NAME:-BrownCreek}" \
   --source-revision "$source_revision" \
-  "${state_fixture_args[@]}"
+  ${state_fixture_args[@]+"${state_fixture_args[@]}"}
 
-host_cpu_slots="$(nproc 2>/dev/null || printf 4)"
+host_cpu_slots="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || printf 4)"
 jq -n \
   --slurpfile captured "${state_out}/swarm_ops_state_snapshot.json" \
   --slurpfile case "$case_json" \

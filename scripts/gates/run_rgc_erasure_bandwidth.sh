@@ -21,8 +21,9 @@
 #   EBW_RUN_ID          run id / bundle dir name (default: UTC timestamp)
 #   EBW_CONFIG          optional bandwidth config JSON passed to the gate
 #   CARGO_TARGET_DIR    cargo target dir (default: <repo>/target)
-#   RUSTUP_TOOLCHAIN    toolchain (default: nightly-x86_64-unknown-linux-gnu)
-#   CARGO_BIN           cargo binary (default: cargo)
+#   RUSTUP_TOOLCHAIN    toolchain (default: channel from rust-toolchain.toml)
+#   CARGO_BIN           cargo binary override (default: cargo; uses rch when unset/cargo)
+#   RCH_BIN             rch binary (default: rch)
 #
 # Exit codes:
 #   0  all lanes passed
@@ -43,9 +44,53 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 CARGO_BIN="${CARGO_BIN:-cargo}"
-export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly-x86_64-unknown-linux-gnu}"
+RCH_BIN="${RCH_BIN:-rch}"
+default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${REPO_ROOT}/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 PKG="frankenengine-engine"
+
+rch_reject_local_fallback() {
+  local log_path="$1"
+  if grep -Eiq 'Remote toolchain failure, falling back to local|falling back to local|fallback to local|local fallback|running locally|\[RCH\] local \(|Failed to query daemon:.*running locally|Dependency preflight blocked remote execution|RCH-E326' "$log_path"; then
+    echo "ERROR: rch reported local fallback; refusing local execution" >&2
+    return 1
+  fi
+}
+
+run_cargo_lane() {
+  local name="$1" log="$2"
+  shift 2
+  if [[ "${CARGO_BIN}" != "cargo" ]]; then
+    run_lane "${name}" "${log}" "${CARGO_BIN}" "$@"
+    return
+  fi
+  if command -v "${RCH_BIN}" >/dev/null 2>&1; then
+    record_cmd "${RCH_BIN} exec -- env RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN} CARGO_TARGET_DIR=${CARGO_TARGET_DIR} cargo $*"
+    if "${RCH_BIN}" exec -- env \
+      "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" \
+      "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" \
+      cargo "$@" >"${log}" 2>&1 && rch_reject_local_fallback "${log}"; then # rch-cargo-allow: executed via RCH_BIN exec
+      record_lane "${name}" "pass"
+    else
+      echo "   (see ${log})"
+      record_lane "${name}" "fail"
+    fi
+  elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    record_cmd "cargo $*"
+    if cargo "$@" >"${log}" 2>&1; then # rch-cargo-allow: guarded by GITHUB_ACTIONS=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1
+      record_lane "${name}" "pass"
+    else
+      echo "   (see ${log})"
+      record_lane "${name}" "fail"
+    fi
+  else
+    record_cmd "cargo $* (refused: rch unavailable)"
+    echo "ERROR: rch is required for cargo lanes (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 to override)" >"${log}"
+    echo "   (see ${log})"
+    record_lane "${name}" "fail"
+  fi
+}
 
 RUN_ID="${EBW_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 ARTIFACT_ROOT="${EBW_ARTIFACT_ROOT:-${REPO_ROOT}/artifacts/rgc_erasure_bandwidth}"
@@ -93,17 +138,17 @@ fi
 cd "${REPO_ROOT}"
 
 # 1. Build frankenctl.
-run_lane "build_frankenctl" "${LOG_DIR}/build.log" \
-  "${CARGO_BIN}" build -p "${PKG}" --bin frankenctl
+run_cargo_lane "build_frankenctl" "${LOG_DIR}/build.log" \
+  build -p "${PKG}" --bin frankenctl
 
 FRANKENCTL="${CARGO_TARGET_DIR}/debug/frankenctl"
 
 # 2. Run the bandwidth gate twice into separate directories.
 if [[ "${LANE_STATUS[0]}" == "pass" && -x "${FRANKENCTL}" ]]; then
   run_lane "report_run_a" "${LOG_DIR}/report_a.log" \
-    "${FRANKENCTL}" gates erasure-bandwidth --out-dir "${BUNDLE_DIR}/report_a" "${CONFIG_ARGS[@]}"
+    "${FRANKENCTL}" gates erasure-bandwidth --out-dir "${BUNDLE_DIR}/report_a" ${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"}
   run_lane "report_run_b" "${LOG_DIR}/report_b.log" \
-    "${FRANKENCTL}" gates erasure-bandwidth --out-dir "${BUNDLE_DIR}/report_b" "${CONFIG_ARGS[@]}"
+    "${FRANKENCTL}" gates erasure-bandwidth --out-dir "${BUNDLE_DIR}/report_b" ${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"}
 
   # 3. Deterministic replay: the two reports must be byte-identical.
   record_cmd "cmp report_a/bandwidth_efficiency_report.json report_b/bandwidth_efficiency_report.json"
@@ -149,8 +194,8 @@ else
 fi
 
 # 6. Rust test lane.
-run_lane "bandwidth_tests" "${LOG_DIR}/tests.log" \
-  "${CARGO_BIN}" test -p "${PKG}" --test erasure_bandwidth_accounting_integration
+run_cargo_lane "bandwidth_tests" "${LOG_DIR}/tests.log" \
+  test -p "${PKG}" --test erasure_bandwidth_accounting_integration
 
 # 7. Gate manifest + summary.
 OUTCOME="pass"

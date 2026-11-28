@@ -14,7 +14,8 @@ stderr_path="${run_dir}/frankenctl_stderr.log"
 events_path="${run_dir}/events.jsonl"
 extension_id="event-loop-ordering-e2e"
 RCH_BIN="${RCH_BIN:-rch}"
-RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly}"
+default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${root_dir}/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
 CARGO_TARGET_DIR="${EVENT_LOOP_E2E_CARGO_TARGET_DIR:-${root_dir}/target_event_loop_e2e}"
 cargo_stderr_path="${run_dir}/cargo_build_stderr.log"
@@ -42,11 +43,11 @@ else
     "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" \
     "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
     "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
-    cargo build -p frankenengine-engine --bin frankenctl > /dev/null 2>"$cargo_stderr_path"
+    cargo build -p frankenengine-engine --bin frankenctl >"$cargo_stderr_path" 2>&1
   build_status=$?
   set -e
 
-  if grep -Eiq 'falling back to local|local fallback|running locally|\[RCH\] local \(|Dependency preflight blocked remote execution|RCH-E326' "$cargo_stderr_path"; then
+  if grep -Eiq 'Remote toolchain failure, falling back to local|falling back to local|fallback to local|local fallback|running locally|\[RCH\] local \(|Failed to query daemon:.*running locally|Dependency preflight blocked remote execution|RCH-E326' "$cargo_stderr_path"; then
     cat "$cargo_stderr_path" >&2
     echo "rch reported local fallback; refusing local execution" >&2
     exit 125

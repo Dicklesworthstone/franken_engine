@@ -31,8 +31,9 @@ set -euo pipefail
 #   YTBG_ARTIFACT_ROOT   artifact root            (default: <repo>/artifacts/ytbg_release_gate)
 #   YTBG_RUN_ID          run id / bundle dir name (default: UTC timestamp)
 #   CARGO_TARGET_DIR     cargo target dir         (default: /tmp/ytbg_release_gate_target)
-#   RUSTUP_TOOLCHAIN     toolchain                (default: nightly-x86_64-unknown-linux-gnu)
-#   CARGO_BIN            cargo binary             (default: cargo)
+#   RUSTUP_TOOLCHAIN     toolchain                (default: channel from rust-toolchain.toml)
+#   CARGO_BIN            cargo binary override    (default: cargo; uses rch when unset/cargo)
+#   RCH_BIN              rch binary               (default: rch)
 #   YTBG_JOBS            cargo -j value           (default: 24)
 
 usage() {
@@ -74,10 +75,20 @@ RUN_ID="${YTBG_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 RUN_DIR="${ARTIFACT_ROOT}/${RUN_ID}"
 LOG_DIR="${RUN_DIR}/logs"
 TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/ytbg_release_gate_target}"
-TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly-x86_64-unknown-linux-gnu}"
+default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${REPO_ROOT}/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+TOOLCHAIN="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
 CARGO="${CARGO_BIN:-cargo}"
+RCH_BIN="${RCH_BIN:-rch}"
 JOBS="${YTBG_JOBS:-24}"
 PKG="frankenengine-engine"
+
+rch_reject_local_fallback() {
+  local log_path="$1"
+  if grep -Eiq 'Remote toolchain failure, falling back to local|falling back to local|fallback to local|local fallback|running locally|\[RCH\] local \(|Failed to query daemon:.*running locally|Dependency preflight blocked remote execution|RCH-E326' "$log_path"; then
+    echo "[ytbg-gate] ERROR: rch reported local fallback; refusing local execution" >&2
+    return 1
+  fi
+}
 
 mkdir -p "${LOG_DIR}"
 MANIFEST="${RUN_DIR}/run_manifest.json"
@@ -120,27 +131,77 @@ LANE_FACTS="${RUN_DIR}/.lane_facts.tsv"
 run_lane() {
   local lane="$1" target="$2" category="$3" required="$4"
   local log="${LOG_DIR}/${lane}.log"
-  local cmd=("${CARGO}" test -p "${PKG}" --test "${target}" -j "${JOBS}" -- --nocapture)
+  local cargo_args=(test -p "${PKG}" --test "${target}" -j "${JOBS}" -- --nocapture)
   echo "[ytbg-gate] lane=${lane} target=${target} (required=${required})"
-  echo "RUSTUP_TOOLCHAIN=${TOOLCHAIN} CARGO_TARGET_DIR=${TARGET_DIR} ${cmd[*]}" >>"${COMMANDS}"
 
   local started ended duration exit_code=0
   started="$(date +%s)"
-  if RUSTUP_TOOLCHAIN="${TOOLCHAIN}" RUSTUP_AUTO_INSTALL=0 CARGO_TARGET_DIR="${TARGET_DIR}" \
-    "${cmd[@]}" >"${log}" 2>&1; then
-    exit_code=0
+  if [[ "${CARGO}" != "cargo" ]]; then
+    echo "RUSTUP_TOOLCHAIN=${TOOLCHAIN} CARGO_TARGET_DIR=${TARGET_DIR} ${CARGO} ${cargo_args[*]}" >>"${COMMANDS}"
+    if RUSTUP_TOOLCHAIN="${TOOLCHAIN}" RUSTUP_AUTO_INSTALL=0 CARGO_TARGET_DIR="${TARGET_DIR}" \
+      "${CARGO}" "${cargo_args[@]}" >"${log}" 2>&1; then
+      exit_code=0
+    else
+      exit_code=$?
+    fi
+  elif command -v "${RCH_BIN}" >/dev/null 2>&1; then
+    echo "${RCH_BIN} exec -- env RUSTUP_TOOLCHAIN=${TOOLCHAIN} RUSTUP_AUTO_INSTALL=0 CARGO_TARGET_DIR=${TARGET_DIR} cargo ${cargo_args[*]}" >>"${COMMANDS}"
+    if "${RCH_BIN}" exec -- env \
+      "RUSTUP_TOOLCHAIN=${TOOLCHAIN}" \
+      "RUSTUP_AUTO_INSTALL=0" \
+      "CARGO_TARGET_DIR=${TARGET_DIR}" \
+      cargo "${cargo_args[@]}" >"${log}" 2>&1; then # rch-cargo-allow: executed via RCH_BIN exec
+      exit_code=0
+    else
+      exit_code=$?
+    fi
+    if ! rch_reject_local_fallback "${log}"; then
+      exit_code=125
+    fi
+  elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    echo "RUSTUP_TOOLCHAIN=${TOOLCHAIN} CARGO_TARGET_DIR=${TARGET_DIR} cargo ${cargo_args[*]}" >>"${COMMANDS}"
+    if RUSTUP_TOOLCHAIN="${TOOLCHAIN}" RUSTUP_AUTO_INSTALL=0 CARGO_TARGET_DIR="${TARGET_DIR}" \
+      cargo "${cargo_args[@]}" >"${log}" 2>&1; then # rch-cargo-allow: guarded by GITHUB_ACTIONS=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1
+      exit_code=0
+    else
+      exit_code=$?
+    fi
   else
-    exit_code=$?
+    echo "cargo ${cargo_args[*]} (refused: rch unavailable)" >>"${COMMANDS}"
+    echo "ERROR: rch is required for cargo test (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 to override)" >"${log}"
+    exit_code=2
   fi
   ended="$(date +%s)"
   duration=$((ended - started))
 
-  # Parse the cargo test summary line. A target may emit several "test result:"
-  # lines (one per test binary section); sum them.
+  # Parse anchored Rust "test result:" summary lines (so --nocapture stdout
+  # mentioning "N failed" never corrupts lane counts, and without requiring bc).
   local passed failed ignored status
-  passed="$(grep -oE 'test result: [a-zA-Z]+\. [0-9]+ passed' "${log}" | grep -oE '[0-9]+ passed' | grep -oE '[0-9]+' | paste -sd+ - | bc 2>/dev/null || echo 0)"
-  failed="$(grep -oE '[0-9]+ failed' "${log}" | grep -oE '[0-9]+' | paste -sd+ - | bc 2>/dev/null || echo 0)"
-  ignored="$(grep -oE '[0-9]+ ignored' "${log}" | grep -oE '[0-9]+' | paste -sd+ - | bc 2>/dev/null || echo 0)"
+  read -r passed failed ignored <<<"$(
+    awk '
+      {
+        gsub(/\033\[[0-9;]*[A-Za-z]/, "")
+        if ($0 ~ /^[[:space:]]*test result: [A-Za-z]+\. [0-9]+ passed; [0-9]+ failed; [0-9]+ ignored/) {
+          if (match($0, /[0-9]+ passed;/)) {
+            s = substr($0, RSTART, RLENGTH)
+            sub(/[^0-9].*/, "", s)
+            p += s + 0
+          }
+          if (match($0, /[0-9]+ failed;/)) {
+            s = substr($0, RSTART, RLENGTH)
+            sub(/[^0-9].*/, "", s)
+            f += s + 0
+          }
+          if (match($0, /[0-9]+ ignored;/)) {
+            s = substr($0, RSTART, RLENGTH)
+            sub(/[^0-9].*/, "", s)
+            ig += s + 0
+          }
+        }
+      }
+      END { printf "%d %d %d\n", p + 0, f + 0, ig + 0 }
+    ' "${log}"
+  )"
   passed="${passed:-0}"
   failed="${failed:-0}"
   ignored="${ignored:-0}"

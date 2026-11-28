@@ -11,7 +11,8 @@ TEST_FILTER="${FRANKEN_ENGINE_LIB_UNIT_TEST_FILTER:-adversarial_coevolution_harn
 RCH_BIN="${RCH_BIN:-rch}"
 CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
-RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly}"
+default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${repo_root}/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
 LINKER_POLICY_RUSTFLAG="-Clinker-features=-lld"
 
 linker_policy_is_effective() {
@@ -166,7 +167,7 @@ scan_log_for_forbidden_support() {
     fail "forbidden_support_dependency package=${PACKAGE} target_kind=${TARGET_KIND} log=${candidate_log}"
   fi
 
-  if grep -Eiq 'Remote toolchain failure, falling back to local|falling back to local|fallback to local|local fallback|\[RCH\] local \(|running locally' "$candidate_log"; then
+  if grep -Eiq 'Remote toolchain failure, falling back to local|falling back to local|fallback to local|local fallback|\[RCH\] local \(|running locally|Failed to query daemon:.*running locally|Dependency preflight blocked remote execution|RCH-E326' "$candidate_log"; then
     fail "rch_local_fallback_detected log=${candidate_log}"
   fi
 
@@ -334,7 +335,7 @@ preflight_worker_selection() {
   fi
 
   set +e
-  env -u CARGO_ENCODED_RUSTFLAGS "${RCH_SELECTION_ENV[@]}" "${diagnose_command[@]}" >"$diagnose_path" 2>"$diagnose_stderr_path"
+  env -u CARGO_ENCODED_RUSTFLAGS ${RCH_SELECTION_ENV[@]+"${RCH_SELECTION_ENV[@]}"} "${diagnose_command[@]}" >"$diagnose_path" 2>"$diagnose_stderr_path"
   local diagnose_status=$?
   set -e
 
@@ -411,7 +412,13 @@ run_gate() {
   fi
 
   set +e
-  timeout "$RCH_TIMEOUT_SECONDS" env -u CARGO_ENCODED_RUSTFLAGS "${RCH_SELECTION_ENV[@]}" "${command[@]}" >"$log_path" 2>&1
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$RCH_TIMEOUT_SECONDS" env -u CARGO_ENCODED_RUSTFLAGS ${RCH_SELECTION_ENV[@]+"${RCH_SELECTION_ENV[@]}"} "${command[@]}" >"$log_path" 2>&1
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout "$RCH_TIMEOUT_SECONDS" env -u CARGO_ENCODED_RUSTFLAGS ${RCH_SELECTION_ENV[@]+"${RCH_SELECTION_ENV[@]}"} "${command[@]}" >"$log_path" 2>&1
+  else
+    env -u CARGO_ENCODED_RUSTFLAGS ${RCH_SELECTION_ENV[@]+"${RCH_SELECTION_ENV[@]}"} "${command[@]}" >"$log_path" 2>&1
+  fi
   local exit_code=$?
   set -e
 

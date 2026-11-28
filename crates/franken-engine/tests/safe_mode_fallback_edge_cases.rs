@@ -5,6 +5,7 @@
 //! stress, multi-failure recovery ordering, attestation policy config
 //! permutations, and end-to-end integration scenarios not covered inline.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

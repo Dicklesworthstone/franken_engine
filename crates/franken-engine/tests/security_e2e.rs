@@ -3,6 +3,7 @@
 //! Validates all 8 attack categories, the suite runner, determinism,
 //! and evidence artifact production.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

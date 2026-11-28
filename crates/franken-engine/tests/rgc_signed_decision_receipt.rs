@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! In-tree cargo companion for the FE-CLAIM-004 signed-decision-receipt gate
 //! (`scripts/run_rgc_signed_decision_receipt.sh`, bd-cixqu.1.4).
 //!

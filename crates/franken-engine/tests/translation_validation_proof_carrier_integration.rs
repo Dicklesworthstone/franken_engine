@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Integration tests for the translation validation proof carrier.
 //!
 //! These tests pin the **fail-closed** contract between G.4's translation

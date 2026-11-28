@@ -4,6 +4,8 @@
 //! expected-loss-minimizing action selection, safe default fallback,
 //! serde roundtrips, error handling, and decision sequencing.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 
 use frankenengine_engine::policy_controller::{

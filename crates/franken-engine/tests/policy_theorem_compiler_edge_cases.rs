@@ -3,6 +3,7 @@
 //! Covers type serde/display/ordering, compilation passes via public API,
 //! machine-check hooks, PolicyValidationReceipt signing, and CompilerError.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

@@ -2,6 +2,8 @@
 //!
 //! Invalid model inputs must never become successful, zero-cost decisions.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 
 use frankenengine_engine::error_code::{FrankenErrorCode, HasErrorCode};

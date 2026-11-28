@@ -5,6 +5,7 @@
 //! including expected-loss computation, guardrail blocking, safe-default
 //! fallback, evidence emission, decision tracking, and loss-matrix updates.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

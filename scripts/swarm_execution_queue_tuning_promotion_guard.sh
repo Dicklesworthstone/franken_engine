@@ -81,10 +81,25 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for tuning promotion guard validation\n' >&2
   exit 64
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for tuning promotion guard validation\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 \
+  && ! command -v shasum >/dev/null 2>&1 \
+  && ! command -v openssl >/dev/null 2>&1 \
+  && ! command -v python3 >/dev/null 2>&1; then
+  printf 'sha256sum, shasum, openssl, or python3 is required for tuning promotion guard validation\n' >&2
   exit 64
 fi
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$path" | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  fi
+}
 if [[ -z "$source_revision" ]]; then
   source_revision="$(git -C "$root_dir" rev-parse HEAD 2>/dev/null || printf unknown)"
 fi
@@ -100,7 +115,7 @@ bundle_normalized="${run_dir}/candidate_bundle.normalized.json"
 policy_state_normalized="${run_dir}/current_policy_state.normalized.json"
 
 printf './scripts/swarm_execution_queue_tuning_promotion_guard.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -135,8 +150,8 @@ json_input() {
 json_input "$candidate_bundle_json" "$bundle_normalized" "candidate_bundle_json"
 json_input "$current_policy_state_json" "$policy_state_normalized" "current_policy_state_json"
 
-bundle_sha="$(sha256sum "$candidate_bundle_json" | awk '{print $1}')"
-policy_state_sha="$(sha256sum "$current_policy_state_json" | awk '{print $1}')"
+bundle_sha="$(sha256_file "$candidate_bundle_json")"
+policy_state_sha="$(sha256_file "$current_policy_state_json")"
 
 jq -n \
   --arg source_revision "$source_revision" \

@@ -76,10 +76,25 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for swarm feedback contract profile\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for swarm feedback contract profile\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 \
+  && ! command -v shasum >/dev/null 2>&1 \
+  && ! command -v openssl >/dev/null 2>&1 \
+  && ! command -v python3 >/dev/null 2>&1; then
+  printf 'sha256sum, shasum, openssl, or python3 is required for swarm feedback contract profile\n' >&2
   exit 2
 fi
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$path" | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  fi
+}
 if ! jq empty "$input_json" >/dev/null 2>&1; then
   printf 'invalid input JSON: %s\n' "$input_json" >&2
   exit 64
@@ -112,10 +127,10 @@ for artifact_path in \
 done
 
 jq -cS . "$input_json" >"$normalized_input"
-input_hash="$(sha256sum "$normalized_input" | awk '{print $1}')"
+input_hash="$(sha256_file "$normalized_input")"
 
 printf './scripts/swarm_feedback_contract_profile.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"

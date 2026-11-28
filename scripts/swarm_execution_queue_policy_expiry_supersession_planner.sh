@@ -96,10 +96,36 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for expiry/supersession planning\n' >&2
   exit 64
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for expiry/supersession planning\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 \
+  && ! command -v shasum >/dev/null 2>&1 \
+  && ! command -v openssl >/dev/null 2>&1 \
+  && ! command -v python3 >/dev/null 2>&1; then
+  printf 'sha256sum, shasum, openssl, or python3 is required for expiry/supersession planning\n' >&2
   exit 64
 fi
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$path" | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  fi
+}
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  fi
+}
 if [[ -z "$source_revision" ]]; then
   source_revision="$(git -C "$root_dir" rev-parse HEAD 2>/dev/null || printf unknown)"
 fi
@@ -120,7 +146,7 @@ candidate_normalized="${run_dir}/newer_candidate_bundle.normalized.json"
 ownership_normalized="${run_dir}/evidence_ownership.normalized.json"
 
 printf './scripts/swarm_execution_queue_policy_expiry_supersession_planner.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -158,11 +184,11 @@ json_input "$post_adoption_drift_ledger_json" "$drift_normalized" "post_adoption
 json_input "$newer_candidate_bundle_json" "$candidate_normalized" "newer_candidate_bundle_json"
 json_input "$evidence_ownership_json" "$ownership_normalized" "evidence_ownership_json"
 
-adoption_sha="$(sha256sum "$adoption_receipt_json" | awk '{print $1}')"
-sustained_sha="$(sha256sum "$sustained_gain_receipt_json" | awk '{print $1}')"
-drift_sha="$(sha256sum "$post_adoption_drift_ledger_json" | awk '{print $1}')"
-candidate_sha="$(sha256sum "$newer_candidate_bundle_json" | awk '{print $1}')"
-ownership_sha="$(sha256sum "$evidence_ownership_json" | awk '{print $1}')"
+adoption_sha="$(sha256_file "$adoption_receipt_json")"
+sustained_sha="$(sha256_file "$sustained_gain_receipt_json")"
+drift_sha="$(sha256_file "$post_adoption_drift_ledger_json")"
+candidate_sha="$(sha256_file "$newer_candidate_bundle_json")"
+ownership_sha="$(sha256_file "$evidence_ownership_json")"
 
 jq -n \
   --arg source_revision "$source_revision" \
@@ -375,7 +401,7 @@ jq '.evidence_hashes' "$core_path" >"$evidence_hashes_path"
 jq '.expiry_supersession_plan' "$core_path" >"$plan_path"
 jq '.expiry_supersession_ledger' "$core_path" >"$ledger_path"
 
-plan_id="queue-policy-expiry-supersession-$(jq -cS 'del(.plan_id)' "$plan_path" | sha256sum | awk '{print $1}' | cut -c1-16)"
+plan_id="queue-policy-expiry-supersession-$(jq -cS 'del(.plan_id)' "$plan_path" | sha256_stdin | cut -c1-16)"
 tmp_plan="${plan_path}.tmp"
 jq --arg plan_id "$plan_id" '.plan_id = $plan_id' "$plan_path" >"$tmp_plan"
 mv "$tmp_plan" "$plan_path"

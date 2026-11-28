@@ -94,10 +94,24 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for rch admission refusal receipt\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for rch admission refusal receipt\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 \
+  && ! command -v shasum >/dev/null 2>&1 \
+  && ! command -v openssl >/dev/null 2>&1 \
+  && ! command -v python3 >/dev/null 2>&1; then
+  printf 'sha256sum, shasum, openssl, or python3 is required for rch admission refusal receipt\n' >&2
   exit 2
 fi
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  fi
+}
 if [[ ! -f "$diagnose_json" ]]; then
   printf 'diagnose JSON not found: %s\n' "$diagnose_json" >&2
   exit 64
@@ -120,11 +134,11 @@ for artifact_path in "$receipt_path" "$events_path" "$commands_path" "$report_pa
   fi
 done
 
-input_hash="$(jq -cS . "$diagnose_json" | sha256sum | awk '{print $1}')"
+input_hash="$(jq -cS . "$diagnose_json" | sha256_stdin)"
 receipt_id="rch-admission-refusal-${input_hash:0:16}"
 
 printf './scripts/rch_admission_refusal_receipt.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"

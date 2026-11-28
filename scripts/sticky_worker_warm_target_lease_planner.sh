@@ -103,10 +103,24 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for sticky-worker warm-target planning\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for sticky-worker warm-target planning\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 \
+  && ! command -v shasum >/dev/null 2>&1 \
+  && ! command -v openssl >/dev/null 2>&1 \
+  && ! command -v python3 >/dev/null 2>&1; then
+  printf 'sha256sum, shasum, openssl, or python3 is required for sticky-worker warm-target planning\n' >&2
   exit 2
 fi
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  fi
+}
 
 mkdir -p "$run_dir"
 plan_path="${run_dir}/sticky_worker_warm_target_plan.json"
@@ -124,7 +138,7 @@ plan_core="${run_dir}/plan_core.json"
 : >"$events_path"
 
 printf './scripts/sticky_worker_warm_target_lease_planner.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -417,9 +431,9 @@ input_hash="$(
         reservation_snapshot: ($reservations[0]),
         local_fallback_markers: ($markers[0])
       }
-    ' | jq -cS . | sha256sum | awk '{print $1}'
+    ' | jq -cS . | sha256_stdin
 )"
-plan_hash="$(jq -cS . "$plan_core" | sha256sum | awk '{print $1}')"
+plan_hash="$(jq -cS . "$plan_core" | sha256_stdin)"
 
 jq \
   --arg input_hash "$input_hash" \

@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 artifact_root="${RCH_SYNC_CLOSURE_HOTSPOT_LEDGER_ARTIFACT_ROOT:-artifacts/rch_sync_closure_hotspot_ledger}"
 run_id="${RCH_SYNC_CLOSURE_HOTSPOT_LEDGER_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 run_dir="${RCH_SYNC_CLOSURE_HOTSPOT_LEDGER_RUN_DIR:-${artifact_root}/${run_id}}"
@@ -72,10 +71,24 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for sync closure hotspot ledger generation\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for sync closure hotspot ledger generation\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 \
+  && ! command -v shasum >/dev/null 2>&1 \
+  && ! command -v openssl >/dev/null 2>&1 \
+  && ! command -v python3 >/dev/null 2>&1; then
+  printf 'sha256sum, shasum, openssl, or python3 is required for sync closure hotspot ledger generation\n' >&2
   exit 2
 fi
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  fi
+}
 
 mkdir -p "$run_dir"
 ledger_path="${run_dir}/sync_closure_hotspots.json"
@@ -90,7 +103,7 @@ ledger_core="${run_dir}/ledger_core.json"
 : >"$events_path"
 
 printf './scripts/rch_sync_closure_hotspot_ledger.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -255,10 +268,10 @@ input_hash="$(
       suite_manifest: ($manifest[0]),
       transfer_rows: ($rows[0] // [])
     }
-  ' | jq -cS . | sha256sum | awk '{print $1}'
+  ' | jq -cS . | sha256_stdin
 )"
 
-ledger_hash="$(jq -cS . "$ledger_core" | sha256sum | awk '{print $1}')"
+ledger_hash="$(jq -cS . "$ledger_core" | sha256_stdin)"
 
 jq \
   --arg input_hash "$input_hash" \

@@ -97,10 +97,6 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for source-local rch validation admission\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for source-local rch validation admission\n' >&2
-  exit 2
-fi
 
 mkdir -p "$run_dir"
 admission_path="${run_dir}/source_local_rch_validation_admission.json"
@@ -134,7 +130,7 @@ done
 : >"$events_path"
 
 printf './scripts/source_local_rch_validation_admission.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"

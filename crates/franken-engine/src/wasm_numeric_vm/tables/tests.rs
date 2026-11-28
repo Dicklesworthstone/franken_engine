@@ -393,9 +393,9 @@ fn element_drop_is_idempotent_instance_local_and_keeps_copied_references() {
     first.call_export("f", &args([0, 0, 0])).unwrap();
     assert!(matches!(
         first.call_export("f", &args([1, 0, 1])),
-        Err(WasmNumericVmError::State(WasmStateError::LimitExceeded {
-            actual: 1,
-            max: 0,
+        Err(WasmNumericVmError::State(WasmStateError::ElementSourceOutOfBounds {
+            length: 1,
+            element_count: 0,
             ..
         }))
     ));
@@ -424,9 +424,9 @@ fn all_active_and_declarative_encodings_are_dropped_before_guest_execution() {
         let before = instance.table_export("u").unwrap().to_vec();
         assert!(matches!(
             instance.call_export("f", &args([0, 0, 1])),
-            Err(WasmNumericVmError::State(WasmStateError::LimitExceeded {
-                actual: 1,
-                max: 0,
+            Err(WasmNumericVmError::State(WasmStateError::ElementSourceOutOfBounds {
+                length: 1,
+                element_count: 0,
                 ..
             }))
         ));
@@ -463,9 +463,15 @@ fn table_init_checks_source_and_destination_extents_before_writes() {
     }
     let mut instance = vm.instantiate().unwrap();
     instance.call_export("f", &args([6, 3, 0])).unwrap();
-    assert!(
-        matches!(instance.call_export("f", &args([0, 2, 2])), Err(WasmNumericVmError::State(WasmStateError::LimitExceeded { actual: 4, max: 3, resource })) if resource == "element segment 0 source range")
-    );
+    assert!(matches!(
+        instance.call_export("f", &args([0, 2, 2])),
+        Err(WasmNumericVmError::State(WasmStateError::ElementSourceOutOfBounds {
+            element: 0,
+            offset: 2,
+            length: 2,
+            element_count: 3,
+        }))
+    ));
 }
 
 #[test]
@@ -733,4 +739,22 @@ fn passive_initialization_does_not_bypass_indirect_signature_checks() {
         ))
     ));
     assert_eq!(instance.table_export("u").unwrap()[0], Some(3));
+}
+
+#[test]
+fn js_admission_accounts_for_table_storage_separately_from_memory_pages() {
+    let mut bytes = b"\0asm\x01\0\0\0".to_vec();
+    section(&mut bytes, 4, &[2, 0x70, 1, 3, 9, 0x70, 0, 5]);
+    section(&mut bytes, 5, &[1, 1, 0, 2]);
+    section(&mut bytes, 9, &[1, 5, 0x70, 1, 0xd0, 0x70, 0x0b]);
+    let vm = WasmNumericVm::parse(&bytes, WasmNumericLimits::default()).unwrap();
+    let envelope = vm.javascript_instance_envelope().unwrap();
+    assert_eq!(envelope.linear_memory_bytes, 2 * PAGE_BYTES);
+    assert_eq!(
+        envelope.table_bytes,
+        (2 * std::mem::size_of::<Vec<Option<u32>>>()
+            + 8 * std::mem::size_of::<Option<u32>>()
+            + std::mem::size_of::<Option<ElementEntries>>()) as u64
+    );
+    assert_eq!(envelope.table_work, 2 + 8 + 1 + 1);
 }

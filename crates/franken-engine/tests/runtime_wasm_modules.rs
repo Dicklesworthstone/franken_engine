@@ -220,6 +220,87 @@ fn successful_lines(lane: LaneChoice, source: &str, bytes: &[u8]) -> Vec<String>
         .collect()
 }
 
+fn private_dispatch_binary(minimum: u32) -> Vec<u8> {
+    let mut bytes = b"\0asm\x01\0\0\0".to_vec();
+    // answer() -> i32, pick(i32) -> i32, install(i32) -> ()
+    section(
+        &mut bytes,
+        1,
+        &[3, 0x60, 0, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 1, 0x7f, 0],
+    );
+    section(&mut bytes, 3, &[3, 0, 1, 2]);
+    let mut table = vec![1, 0x70, 0];
+    table.extend(leb(minimum));
+    section(&mut bytes, 4, &table);
+    section(
+        &mut bytes,
+        7,
+        &[
+            2, 4, b'p', b'i', b'c', b'k', 0, 1, 7, b'i', b'n', b's', b't', b'a', b'l', b'l', 0, 2,
+        ],
+    );
+    section(&mut bytes, 9, &[1, 0, 0x41, 0, 0x0b, 2, 0, 1]);
+    section(
+        &mut bytes,
+        10,
+        &[
+            3, // three function bodies
+            4, 0, 0x41, 42, 0x0b, // return 42
+            7, 0, 0x20, 0, 0x11, 0, 0, 0x0b, // dispatch through table zero
+            12, 0, 0x20, 0, 0x41, 0, 0x41, 1, 0xfc, 14, 0, 0, 0x0b, // copy slot zero
+        ],
+    );
+    bytes
+}
+
+#[test]
+fn private_tables_dispatch_and_trap_without_sharing_state_across_modules() {
+    let bytes = private_dispatch_binary(3);
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        assert_eq!(
+            successful_lines(
+                lane,
+                r#"
+import { pick, install } from './math.wasm';
+import { pick as other } from './other.wasm';
+console.log(pick(0));
+for (const index of [1, 2, 3]) {
+    try { pick(index); } catch (error) { console.log(error.message.includes('WebAssembly trap')); }
+}
+install(2);
+console.log(pick(2));
+try { other(2); } catch (error) { console.log(error.message.includes('WebAssembly trap')); }
+"#,
+                &bytes,
+            ),
+            ["42", "true", "true", "true", "42", "true"]
+        );
+    }
+}
+
+#[test]
+fn private_table_initialization_spends_the_shared_instruction_budget() {
+    let bytes = private_dispatch_binary(8192);
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let mut runtime = RuntimeConfig::default();
+        runtime.execution.deterministic_budget = 3000;
+        runtime.execution.throughput_budget = 3000;
+        let (result, lines) = run(
+            lane,
+            "import { pick } from './math.wasm'; console.log(pick(0));",
+            &bytes,
+            runtime,
+            Arc::new(AllowAllPolicy),
+            true,
+        );
+        assert!(matches!(
+            result.unwrap_err().primary_error(),
+            OrchestratorError::Interpreter(InterpreterError::BudgetExhausted { .. })
+        ));
+        assert!(lines.is_empty());
+    }
+}
+
 #[test]
 fn numeric_exports_are_real_js_callables_with_ordered_reentrant_conversion() {
     let bytes = binary(
@@ -589,8 +670,15 @@ fn host_imports_and_state_exports_are_explicitly_unsupported() {
         7,
         &[1, 6, b'm', b'e', b'm', b'o', b'r', b'y', 2, 0],
     );
+    let mut table = b"\0asm\x01\0\0\0".to_vec();
+    section(&mut table, 4, &[1, 0x70, 0, 1]);
+    section(&mut table, 7, &[1, 1, b't', 1, 0]);
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
-        for (bytes, reason) in [(&imported, "host functions"), (&memory, "state exports")] {
+        for (bytes, reason) in [
+            (&imported, "host functions"),
+            (&memory, "state exports"),
+            (&table, "state exports"),
+        ] {
             let (result, lines) = run(
                 lane,
                 "await import('./math.wasm'); console.log('unreachable');",

@@ -271,9 +271,14 @@ impl InterpreterCore {
             | WasmNumericVmError::IntegerOverflow { .. }
             | WasmNumericVmError::Unreachable { .. }
             | WasmNumericVmError::State(WasmStateError::MemoryOutOfBounds { .. })
-            | WasmNumericVmError::State(WasmStateError::DataSourceOutOfBounds {
-                ..
-            })) => self.throw_js_error("Error", format!("WebAssembly trap: {error}")),
+            | WasmNumericVmError::State(
+                WasmStateError::DataSourceOutOfBounds { .. }
+                | WasmStateError::TableElementOutOfBounds { .. }
+                | WasmStateError::UninitializedTableElement { .. }
+                | WasmStateError::IndirectCallTypeMismatch { .. }
+                | WasmStateError::ElementSegmentOutOfBounds { .. }
+                | WasmStateError::ElementSourceOutOfBounds { .. },
+            )) => self.throw_js_error("Error", format!("WebAssembly trap: {error}")),
             error => Self::wasm_load_error("<wasm invocation>", error),
         }
     }
@@ -310,7 +315,6 @@ impl InterpreterCore {
             .saturating_add(4096);
         let mut reserved = retained;
         self.json_reserve_temporary(reserved)?;
-        let mut memory_bytes = 0;
         let prepared = (|| {
             let limits = WasmNumericLimits {
                 max_module_bytes: usize::try_from(
@@ -346,11 +350,15 @@ impl InterpreterCore {
             let activation_bytes = vm.activation_memory_envelope();
             self.json_reserve_temporary(activation_bytes)?;
             reserved = reserved.saturating_add(activation_bytes);
-            memory_bytes = vm
-                .javascript_memory_envelope()
+            let envelope = vm
+                .javascript_instance_envelope()
                 .map_err(|error| Self::wasm_load_error(resolved, error))?;
-            self.json_reserve_temporary(memory_bytes)?;
-            reserved = reserved.saturating_add(memory_bytes);
+            let state_bytes = envelope
+                .linear_memory_bytes
+                .saturating_add(envelope.table_bytes);
+            self.json_reserve_temporary(state_bytes)?;
+            reserved = reserved.saturating_add(state_bytes);
+            retained = retained.saturating_add(state_bytes);
             let mut signatures = BTreeMap::<u32, Arc<WasmFunctionSignature>>::new();
             let mut exports = BTreeMap::new();
             let mut bindings = Vec::new();
@@ -385,12 +393,8 @@ impl InterpreterCore {
                 bindings.push((name.to_string(), function));
             }
             let mut imports = WasmHostImports::new(BTreeSet::new());
-            let (pool, before) = self.prepare_wasm_work()?;
             imports
-                .bind_work_pool(pool.clone())
-                .map_err(|error| Self::wasm_load_error(resolved, error))?;
-            imports
-                .bind_memory_pool(WasmMemoryPool::new(memory_bytes / 65_536))
+                .bind_memory_pool(WasmMemoryPool::new(envelope.linear_memory_bytes / 65_536))
                 .map_err(|error| Self::wasm_load_error(resolved, error))?;
             if let Some(token) = self.config.cancellation_token.clone() {
                 imports
@@ -402,6 +406,13 @@ impl InterpreterCore {
                 &origin,
                 resolved,
             )?;
+            if envelope.table_work != 0 {
+                self.charge_wasm_boundary_work(envelope.table_work)?;
+            }
+            let (pool, before) = self.prepare_wasm_work()?;
+            imports
+                .bind_work_pool(pool.clone())
+                .map_err(|error| Self::wasm_load_error(resolved, error))?;
             let native = vm.instantiate_owned_with_imports(imports);
             self.finish_wasm_work(&pool, before);
             let native = match native {
@@ -427,7 +438,6 @@ impl InterpreterCore {
         })();
         self.json_release_temporary(reserved);
         let wasm = Rc::new(prepared?);
-        let retained = retained.saturating_add(memory_bytes);
         let previous = self.module_state.retained_wasm_bytes;
         self.apply_memory_component_delta(previous, previous.saturating_add(retained))?;
         self.module_state.retained_wasm_bytes = previous.saturating_add(retained);

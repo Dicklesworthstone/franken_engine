@@ -82,6 +82,12 @@ pub enum WasmStateError {
         length: usize,
         table_size: u32,
     },
+    ElementSourceOutOfBounds {
+        element: u32,
+        offset: u32,
+        length: u32,
+        element_count: u64,
+    },
     IndirectCallTypeMismatch {
         function_index: u32,
         type_index: u32,
@@ -155,6 +161,15 @@ impl fmt::Display for WasmStateError {
             } => write!(
                 f,
                 "wasm element segment {segment} at {offset} with {length} entries exceeds table {table_index} size {table_size}"
+            ),
+            Self::ElementSourceOutOfBounds {
+                element,
+                offset,
+                length,
+                element_count,
+            } => write!(
+                f,
+                "wasm element segment {element} access [{offset}, +{length}) exceeds {element_count} entries"
             ),
             Self::IndirectCallTypeMismatch {
                 function_index,
@@ -626,6 +641,12 @@ pub struct OwnedWasmNumericInstance {
     state: InstanceState,
 }
 
+pub(crate) struct JsWasmInstanceEnvelope {
+    pub(crate) linear_memory_bytes: u64,
+    pub(crate) table_bytes: u64,
+    pub(crate) table_work: u64,
+}
+
 impl OwnedWasmNumericInstance {
     pub fn call_export(
         &mut self,
@@ -649,23 +670,28 @@ impl WasmNumericVm {
         Ok(OwnedWasmNumericInstance { vm: self, state })
     }
 
-    /// The first JS bridge admits compute-only function namespaces. Internal
-    /// memory and globals persist; reference tables, host imports and exposed
-    /// state objects need their own JS object/authority contract.
-    pub(crate) fn javascript_memory_envelope(&self) -> Result<u64, WasmNumericVmError> {
+    /// JS receives numeric functions. Mutable state, including funcref tables,
+    /// stays inside the instance and is admitted before allocation or startup.
+    pub(crate) fn javascript_instance_envelope(
+        &self,
+    ) -> Result<JsWasmInstanceEnvelope, WasmNumericVmError> {
         if !self.imports.is_empty() {
             return Err(invalid(
                 "JavaScript wasm imports do not bind host functions",
             ));
         }
-        if !self.state.exports.is_empty() || self.state.tables.records() != 0 {
+        if !self.state.exports.is_empty() {
             return Err(invalid(
-                "JavaScript wasm modules currently expose numeric functions only; tables and state exports are unsupported",
+                "JavaScript wasm modules currently expose numeric functions only; state exports are unsupported",
             ));
         }
-        Ok(self.state.memory.as_ref().map_or(0, |memory| {
-            u64::from(memory.maximum.min(self.limits.max_memory_pages)) * PAGE_BYTES
-        }))
+        Ok(JsWasmInstanceEnvelope {
+            linear_memory_bytes: self.state.memory.as_ref().map_or(0, |memory| {
+                u64::from(memory.maximum.min(self.limits.max_memory_pages)) * PAGE_BYTES
+            }),
+            table_bytes: self.state.tables.instance_bytes(),
+            table_work: self.state.tables.records() as u64,
+        })
     }
 
     /// Initialize tables, globals and memory, then run the optional start

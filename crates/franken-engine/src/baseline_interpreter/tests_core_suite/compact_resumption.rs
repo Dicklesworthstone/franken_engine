@@ -205,7 +205,7 @@ fn explicit_reference_execution_restores_an_outer_plan_after_success_or_error() 
         let identity = EntryModuleIdentity::new(&module, Some(retained.clone()));
         let widths = plan.verified_function_frame_clear_widths.clone();
         let mut core = quickjs_test_core();
-        core.top_level_compact_tier1 = Some((identity.clone(), plan));
+        core.top_level_compact_tier1 = Some((identity.clone(), Arc::new(plan)));
         core.entry_frame_widths = Some((identity, widths.clone()));
 
         let result = core.execute(&module);
@@ -270,7 +270,7 @@ fn only_the_exact_retained_owner_inherits_plan_and_frame_widths() {
         let rejected = EntryModuleIdentity::new(&module, Some(foreign.clone()));
         assert!(rejected.retained_module.is_none());
         let mut core = quickjs_test_core();
-        core.top_level_compact_tier1 = Some((identity.clone(), plan.clone()));
+        core.top_level_compact_tier1 = Some((identity.clone(), Arc::new(plan.clone())));
         core.entry_frame_widths = Some((identity.clone(), Arc::from([1])));
         assert_eq!(core.entry_frame_width(retained.as_ref(), 0), Some(1));
         assert_eq!(core.entry_frame_width(foreign.as_ref(), 0), None);

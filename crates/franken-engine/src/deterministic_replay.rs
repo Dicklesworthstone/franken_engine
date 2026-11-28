@@ -98,6 +98,7 @@ impl NondeterminismSource {
         NondeterminismSource::StackLimitEnforcement,
     ];
 
+    #[inline]
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::LaneSelectionRandom => "lane_selection_random",
@@ -201,6 +202,7 @@ impl DeterministicEventWitness {
     /// One step: injective in `word` for a given digest and a bijection of
     /// `digest` for a given word, so two streams that differ in a single
     /// word always end in different digests.
+    #[inline(always)]
     fn mix(digest: u64, word: u64) -> u64 {
         let product = (digest ^ word).wrapping_mul(Self::MULTIPLIER);
         product ^ (product >> 32)
@@ -210,8 +212,8 @@ impl DeterministicEventWitness {
     /// every field `fold` absorbs is length-prefixed, so the padding cannot
     /// make two different event streams equal. It was FNV-1a, one dependent
     /// multiply per byte: 8% of a property-read loop (bd-9vouw.381).
-    fn absorb(&mut self, bytes: &[u8]) {
-        let mut digest = self.digest;
+    #[inline]
+    fn absorb_into(mut digest: u64, bytes: &[u8]) -> u64 {
         let (words, tail) = bytes.as_chunks::<8>();
         for word in words {
             digest = Self::mix(digest, u64::from_le_bytes(*word));
@@ -221,17 +223,26 @@ impl DeterministicEventWitness {
             buffer[..tail.len()].copy_from_slice(tail);
             digest = Self::mix(digest, u64::from_le_bytes(buffer));
         }
-        self.digest = digest;
+        digest
     }
 
     /// Fold one event. Both fields are length-prefixed so distinct
     /// `(source, value)` pairs cannot concatenate to the same byte stream.
+    #[inline]
     pub fn fold(&mut self, source: NondeterminismSource, value: &[u8]) {
         let source = source.as_str().as_bytes();
-        self.absorb(&(source.len() as u64).to_be_bytes());
-        self.absorb(source);
-        self.absorb(&(value.len() as u64).to_be_bytes());
-        self.absorb(value);
+        let mut digest = self.digest;
+        digest = Self::mix(
+            digest,
+            u64::from_le_bytes((source.len() as u64).to_be_bytes()),
+        );
+        digest = Self::absorb_into(digest, source);
+        digest = Self::mix(
+            digest,
+            u64::from_le_bytes((value.len() as u64).to_be_bytes()),
+        );
+        digest = Self::absorb_into(digest, value);
+        self.digest = digest;
         self.event_count = self.event_count.saturating_add(1);
     }
 }
@@ -267,6 +278,7 @@ impl NondeterminismTrace {
     /// it as an event. Use [`Self::capture`] for genuinely nondeterministic
     /// inputs (clocks, randomness, host I/O) and for rare events worth keeping
     /// individually for forensics.
+    #[inline]
     pub fn witness_deterministic(&mut self, source: NondeterminismSource, value: &[u8]) {
         self.deterministic_witness.fold(source, value);
     }
@@ -5091,6 +5103,50 @@ mod tests {
                 .verify_deterministic_witness(&live.deterministic_witness)
                 .expect("non-strict modes record instead of failing");
             assert_eq!(engine.critical_divergences(), 1);
+        }
+    }
+
+    #[test]
+    fn deterministic_event_witness_fold_matches_reference_for_all_sources_and_lengths() {
+        fn ref_absorb(mut digest: u64, bytes: &[u8]) -> u64 {
+            let mut i = 0;
+            while i < bytes.len() {
+                let mut buf = [0_u8; 8];
+                let chunk = (bytes.len() - i).min(8);
+                buf[..chunk].copy_from_slice(&bytes[i..i + chunk]);
+                let product = (digest ^ u64::from_le_bytes(buf))
+                    .wrapping_mul(DeterministicEventWitness::MULTIPLIER);
+                digest = product ^ (product >> 32);
+                i += chunk;
+            }
+            digest
+        }
+
+        let mut witness = DeterministicEventWitness::default();
+        let mut expected_digest = DeterministicEventWitness::SEED;
+        let mut expected_count = 0_u64;
+
+        for source in NondeterminismSource::ALL {
+            for len in 0..=64 {
+                let payload: Vec<u8> = (0..len).map(|b| (b as u8).wrapping_mul(37)).collect();
+                witness.fold(source.clone(), &payload);
+
+                let src_bytes = source.as_str().as_bytes();
+                expected_digest =
+                    ref_absorb(expected_digest, &(src_bytes.len() as u64).to_be_bytes());
+                expected_digest = ref_absorb(expected_digest, src_bytes);
+                expected_digest =
+                    ref_absorb(expected_digest, &(payload.len() as u64).to_be_bytes());
+                expected_digest = ref_absorb(expected_digest, &payload);
+                expected_count += 1;
+
+                assert_eq!(
+                    witness.digest, expected_digest,
+                    "digest mismatch for source={:?} len={len}",
+                    source
+                );
+                assert_eq!(witness.event_count, expected_count);
+            }
         }
     }
 }

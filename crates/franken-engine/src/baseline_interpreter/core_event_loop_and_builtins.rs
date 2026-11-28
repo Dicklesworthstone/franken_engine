@@ -15768,16 +15768,17 @@ impl InterpreterCore {
     }
 
     /// The entry's compact plan for its borrowed module or the exact retained
-    /// copy authenticated at execution entry (O(1): identities and shared
-    /// tables). An imported or generated module never inherits this plan.
+    /// copy authenticated at execution entry (O(1): single `Arc::clone`). An
+    /// imported or generated module never inherits this plan.
+    #[inline]
     pub(super) fn top_level_compact_tier1_for(
         &self,
         module: &Ir3Module,
-    ) -> Option<CompactTier1Program> {
+    ) -> Option<Arc<CompactTier1Program>> {
         self.top_level_compact_tier1
             .as_ref()
             .filter(|(identity, _)| identity.matches(module))
-            .map(|(_, program)| program.clone())
+            .map(|(_, program)| Arc::clone(program))
     }
 
     /// Callees an inline method call runs on the live stack through
@@ -15815,17 +15816,34 @@ impl InterpreterCore {
         let saved_register_base = self.register_base;
         let saved_register_width = self.register_width;
 
-        let previous_context_bytes = self.active_inline_callback_context_memory_bytes();
-        let saved_context = std::mem::replace(
-            &mut self.active_inline_callback_context_label,
-            callback_context_label,
-        );
-        let context_bytes = self.active_inline_callback_context_memory_bytes();
-        if let Err(error) = self.apply_memory_component_delta(previous_context_bytes, context_bytes)
+        let saved_context = if callback_context_label.is_none()
+            && self.active_inline_callback_context_label.is_none()
         {
-            self.active_inline_callback_context_label = saved_context;
-            return Err(error);
-        }
+            if self.memory_request_exceeds_budget(
+                self.estimated_memory_bytes,
+                self.config.max_total_memory_bytes,
+            ) {
+                return Err(self.memory_budget_error(
+                    self.estimated_memory_bytes,
+                    self.heap_object_count_u32(),
+                ));
+            }
+            None
+        } else {
+            let previous_context_bytes = self.active_inline_callback_context_memory_bytes();
+            let saved_context = std::mem::replace(
+                &mut self.active_inline_callback_context_label,
+                callback_context_label,
+            );
+            let context_bytes = self.active_inline_callback_context_memory_bytes();
+            if let Err(error) =
+                self.apply_memory_component_delta(previous_context_bytes, context_bytes)
+            {
+                self.active_inline_callback_context_label = saved_context;
+                return Err(error);
+            }
+            saved_context
+        };
 
         let previous_call_stack_bytes = self.call_stack_memory_bytes();
         let boundary_index = self.call_stack.len();
@@ -15910,8 +15928,11 @@ impl InterpreterCore {
             ];
             self.ip = module.instructions.len();
             let compact_tier1 = self.top_level_compact_tier1_for(module);
-            match self.run_loop_labeled_with_trampoline(module, compact_tier1.as_ref(), &trampoline)
-            {
+            match self.run_loop_labeled_with_trampoline(
+                module,
+                compact_tier1.as_deref(),
+                &trampoline,
+            ) {
                 Err(InterpreterError::Halted) if self.call_stack.len() == boundary_index + 1 => {
                     let value = self.read_reg(0)?;
                     let label = self.clone_register_label_with_temporary_budget(0)?;
@@ -15957,10 +15978,17 @@ impl InterpreterCore {
                 .filter(|label| *label != Label::Public),
             _ => None,
         };
-        let previous_context_bytes = self.active_inline_callback_context_memory_bytes();
-        self.active_inline_callback_context_label = saved_context;
-        let context_bytes = self.active_inline_callback_context_memory_bytes();
-        let restored = self.apply_memory_component_delta(previous_context_bytes, context_bytes);
+        let restored =
+            if saved_context.is_none() && self.active_inline_callback_context_label.is_none() {
+                // Both context labels are `None`, and `apply_call_stack_memory_delta`
+                // above already validated budget for `self.estimated_memory_bytes`.
+                Ok(self.estimated_memory_bytes)
+            } else {
+                let previous_context_bytes = self.active_inline_callback_context_memory_bytes();
+                self.active_inline_callback_context_label = saved_context;
+                let context_bytes = self.active_inline_callback_context_memory_bytes();
+                self.apply_memory_component_delta(previous_context_bytes, context_bytes)
+            };
         unwound?;
         popped?;
         restored?;

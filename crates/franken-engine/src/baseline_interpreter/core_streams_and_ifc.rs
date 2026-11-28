@@ -6777,12 +6777,18 @@ impl InterpreterCore {
     /// (growing it with `Undefined` adds none). A cached sum moves by that
     /// delta instead of being dropped, so the next isolated-callback or
     /// inline-call preflight does not walk the whole file.
+    #[inline(always)]
     pub(super) fn mutate_registers_by_bytes<R>(
         &mut self,
         released: u64,
         added: u64,
         f: impl FnOnce(&mut Vec<Value>) -> R,
     ) -> R {
+        if released == 0 && added == 0 && self.pending_lazy_seeds.is_empty() {
+            self.last_post_run_epoch = None;
+            self.seed_epoch = self.seed_epoch.wrapping_add(1);
+            return f(&mut self.registers.value);
+        }
         let cached = self.registers_value_bytes.get();
         self.before_seed_surface_write();
         let result = f(&mut self.registers.value);
@@ -6818,6 +6824,7 @@ impl InterpreterCore {
         self.register_dirty_end = self.register_dirty_end.max(end);
     }
 
+    #[inline(always)]
     pub(crate) fn mutate_heap<R>(&mut self, f: impl FnOnce(&mut Heap) -> R) -> R {
         self.before_seed_surface_write();
         f(&mut self.heap.value)
@@ -6847,7 +6854,7 @@ impl InterpreterCore {
         f(&mut self.symbol_state.value)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn before_seed_surface_write(&mut self) {
         self.last_post_run_epoch = None;
         // Every register write comes through here, and almost always with no
@@ -6858,6 +6865,8 @@ impl InterpreterCore {
         self.seed_epoch = self.seed_epoch.wrapping_add(1);
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn materialize_pending_lazy_seeds_with_current_state(&mut self) {
         let pending = std::mem::take(&mut self.pending_lazy_seeds);
         for weak in pending {
@@ -7197,6 +7206,7 @@ impl InterpreterCore {
         }
     }
 
+    #[inline]
     pub(super) fn array_buffer_id_for_object(&self, object_id: ObjectId) -> Option<ObjectId> {
         let object = self.heap.get(object_id.0 as usize)?;
         if object.array_buffer.is_some() {
@@ -7208,6 +7218,7 @@ impl InterpreterCore {
         }
     }
 
+    #[inline]
     pub(super) fn binary_storage_label_ref(&self, object_id: ObjectId) -> Option<&Label> {
         self.array_buffer_id_for_object(object_id)
             .and_then(|buffer_id| self.heap.get(buffer_id.0 as usize))
@@ -9093,7 +9104,7 @@ impl InterpreterCore {
         );
         let previous_compact_tier1 = std::mem::replace(
             &mut self.top_level_compact_tier1,
-            compact_tier1.map(|program| (entry_identity, program.clone())),
+            compact_tier1.map(|program| (entry_identity, Arc::new(program.clone()))),
         );
         let result = match self.run_top_level_execution(module, compact_tier1) {
             // `process.exit(code)` ends the program normally (bd-my9hk): the

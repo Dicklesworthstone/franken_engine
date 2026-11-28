@@ -880,6 +880,69 @@ mod shared_binding_cell_accounting_tests_bd_sblaq {
         assert!(out_of_bounds(core.read_reg(max)));
     }
 
+    #[test]
+    fn stage_argument_overflow_fast_path_and_seed_isolated_arguments_preserve_invariants() {
+        let mut core = accounting_test_core();
+        let max = core.config.max_registers;
+        let out_of_bounds = |result: Result<Value, InterpreterError>| {
+            matches!(result, Err(InterpreterError::RegisterOutOfBounds { .. }))
+        };
+
+        // Empty stack + fitting arguments: fast path skips pushing an empty entry.
+        let mut fitting = vec![Value::Int(10), Value::Int(20)];
+        let mut labels = IsolatedArgumentLabels::Public;
+        let depth = core
+            .stage_argument_overflow(2, &mut fitting, &mut labels)
+            .expect("empty-stack fitting stage");
+        assert_eq!(depth, 0);
+        assert!(core.argument_overflow.is_empty());
+        assert!(out_of_bounds(core.read_reg(max)));
+        core.restore_argument_overflow(depth);
+        assert!(core.argument_overflow.is_empty());
+
+        // Non-empty stack + fitting arguments: still pushes a shadowing empty entry.
+        let outer = core.install_argument_overflow(vec![Value::Int(99)], vec![Label::Secret], 16);
+        let mut inner_args = vec![Value::Int(1)];
+        let mut inner_labels = IsolatedArgumentLabels::Public;
+        let nested = core
+            .stage_argument_overflow(2, &mut inner_args, &mut inner_labels)
+            .expect("non-empty-stack fitting stage");
+        assert_eq!(nested, 1);
+        assert_eq!(core.argument_overflow.len(), 2);
+        assert!(out_of_bounds(core.read_reg(max)));
+        core.restore_argument_overflow(nested);
+        assert_eq!(core.read_reg(max).expect("outer restored"), Value::Int(99));
+        core.restore_argument_overflow(outer);
+        assert!(core.argument_overflow.is_empty());
+
+        // Bulk Public seed_isolated_arguments matches per-register write_reg state
+        // (including register_dirty_end and exact seed_epoch count).
+        let mut fast = accounting_test_core();
+        let mut reference = accounting_test_core();
+        fast.enter_stacked_register_frame_width(6)
+            .expect("fast frame");
+        reference
+            .enter_stacked_register_frame_width(6)
+            .expect("ref frame");
+        let mut transport = 0_u64;
+        fast.seed_isolated_arguments(
+            2,
+            vec![Value::Int(3), Value::Int(4), Value::Bool(true)],
+            IsolatedArgumentLabels::Public,
+            &mut transport,
+            "test arg",
+        )
+        .expect("bulk public seed");
+        reference.write_reg(2, Value::Int(3)).expect("ref r2");
+        reference.write_reg(3, Value::Int(4)).expect("ref r3");
+        reference.write_reg(4, Value::Bool(true)).expect("ref r4");
+        assert_eq!(fast.seed_epoch, reference.seed_epoch);
+        assert_eq!(fast.register_dirty_end, reference.register_dirty_end);
+        assert_eq!(fast.read_reg(2).expect("r2"), Value::Int(3));
+        assert_eq!(fast.read_reg(3).expect("r3"), Value::Int(4));
+        assert_eq!(fast.read_reg(4).expect("r4"), Value::Bool(true));
+    }
+
     /// bd-9vouw.50: spread calls whose lists outgrow the register frame run
     /// (a nested one displaces and restores its caller's list), and nothing
     /// staged or charged outlives them.

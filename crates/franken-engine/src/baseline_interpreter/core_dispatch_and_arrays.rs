@@ -9430,7 +9430,11 @@ impl InterpreterCore {
 
     /// bd-9vouw.50: end the out-of-band lists of every call site from `depth`
     /// up, releasing their charge; the caller's list is readable again.
+    #[inline]
     pub(super) fn restore_argument_overflow(&mut self, depth: usize) {
+        if depth >= self.argument_overflow.len() {
+            return;
+        }
         for staged in self.argument_overflow.drain(depth..) {
             self.argument_overflow_bytes =
                 self.argument_overflow_bytes.saturating_sub(staged.bytes);
@@ -9439,11 +9443,14 @@ impl InterpreterCore {
 
     /// bd-9vouw.50: a synthetic call site about to stage `arguments` from
     /// `start_register` moves whatever does not fit the register frame, with
-    /// its labels, out of band. It always pushes an entry (empty when
-    /// everything fits), so a register past the frame only ever reads the
-    /// innermost call site's own arguments. The moved labels stay under the
-    /// call's label-transport charge; the values and both carriers are
-    /// charged here. Returns the depth for [`Self::restore_argument_overflow`].
+    /// its labels, out of band. When `argument_overflow` is already empty and
+    /// all arguments fit, no empty shadowing entry is needed; when an outer
+    /// overflow entry exists, an empty entry is still pushed so a register past
+    /// the frame only ever reads the innermost call site's own arguments. The
+    /// moved labels stay under the call's label-transport charge; the values
+    /// and both carriers are charged here. Returns the depth for
+    /// [`Self::restore_argument_overflow`].
+    #[inline]
     pub(super) fn stage_argument_overflow(
         &mut self,
         start_register: u32,
@@ -9452,6 +9459,9 @@ impl InterpreterCore {
     ) -> Result<usize, InterpreterError> {
         let in_frame = self.config.max_registers.saturating_sub(start_register) as usize;
         if arguments.len() <= in_frame {
+            if self.argument_overflow.is_empty() {
+                return Ok(0);
+            }
             return Ok(self.install_argument_overflow(Vec::new(), Vec::new(), 0));
         }
         let values = arguments.split_off(in_frame);
@@ -9479,6 +9489,45 @@ impl InterpreterCore {
     ) -> Result<(), InterpreterError> {
         match labels {
             IsolatedArgumentLabels::Public => {
+                let arg_len = arguments.len();
+                if arg_len == 0 {
+                    return Ok(());
+                }
+                let end_reg = u32::try_from(arg_len)
+                    .ok()
+                    .and_then(|count| start_register.checked_add(count));
+                if let Some(end_reg) = end_reg
+                    && end_reg <= self.config.max_registers
+                    && let Some(start_actual) =
+                        self.register_base.checked_add(start_register as usize)
+                    && let Some(end_actual) = start_actual.checked_add(arg_len)
+                    && self.all_register_labels_public
+                    && self.active_execution_context_label().is_none()
+                    && end_actual <= self.registers.len()
+                    && end_actual <= self.register_labels.len()
+                    && self.registers[start_actual..end_actual]
+                        .iter()
+                        .all(Self::static_register_value)
+                    && arguments.iter().all(Self::static_register_value)
+                    && !self.memory_request_exceeds_budget(
+                        self.estimated_memory_bytes,
+                        self.config.max_total_memory_bytes,
+                    )
+                {
+                    self.note_registers_written_to(end_actual);
+                    self.mutate_registers_by_bytes(0, 0, |registers| {
+                        for (slot, argument) in registers[start_actual..end_actual]
+                            .iter_mut()
+                            .zip(arguments)
+                        {
+                            *slot = argument;
+                        }
+                    });
+                    if arg_len > 1 {
+                        self.seed_epoch = self.seed_epoch.wrapping_add((arg_len - 1) as u64);
+                    }
+                    return Ok(());
+                }
                 for (index, argument) in arguments.into_iter().enumerate() {
                     let register = start_register
                         .checked_add(u32::try_from(index).map_err(|_| {
@@ -11952,7 +12001,7 @@ impl InterpreterCore {
         trampoline: &[Ir3Instruction],
     ) -> Result<Value, InterpreterError> {
         let compact_tier1 = self.top_level_compact_tier1_for(module);
-        self.run_loop_labeled_with_trampoline(module, compact_tier1.as_ref(), trampoline)
+        self.run_loop_labeled_with_trampoline(module, compact_tier1.as_deref(), trampoline)
             .map(|completion| completion.value)
     }
 
@@ -11984,7 +12033,7 @@ impl InterpreterCore {
         module: &Ir3Module,
     ) -> Result<LabeledReturn, InterpreterError> {
         let compact_tier1 = self.top_level_compact_tier1_for(module);
-        self.run_loop_labeled_with_compact_tier1(module, compact_tier1.as_ref())
+        self.run_loop_labeled_with_compact_tier1(module, compact_tier1.as_deref())
     }
 
     /// Finish a builtin call after the dispatch frame has returned. Generator

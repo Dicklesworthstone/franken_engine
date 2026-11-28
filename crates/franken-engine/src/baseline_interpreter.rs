@@ -18157,7 +18157,7 @@ pub struct InterpreterCore {
     /// the whole execution including CommonJS evaluation and event-loop jobs.
     /// Same-module callbacks and retained continuations share the plan; other
     /// modules keep baseline dispatch. Explicit Tier-R execution installs None.
-    top_level_compact_tier1: Option<(EntryModuleIdentity, CompactTier1Program)>,
+    top_level_compact_tier1: Option<(EntryModuleIdentity, Arc<CompactTier1Program>)>,
     /// Verified frame widths (`frame_size` per function) of the module the
     /// running `execute` call was given, with that module's exact identity
     /// (bd-9vouw.72). A callee window of that module is its function's

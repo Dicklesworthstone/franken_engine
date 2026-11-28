@@ -659,22 +659,35 @@ impl InterpreterCore {
     /// the same observations, the shape label then the stored label, without
     /// the proxy check and the two key lookups that find the property again
     /// (bd-9vouw.504).
+    #[inline]
     pub(super) fn reflect_observe_own_data_property(
         &mut self,
         object: ObjectId,
         stored_label: &Label,
     ) -> Result<(), InterpreterError> {
         self.json_charge_work()?;
-        let shape = self
-            .object_mutation_labels
-            .get(&object)
-            .into_iter()
-            .chain(self.binary_storage_label_ref(object))
-            .max();
+        let mutation_label = if self.object_mutation_labels.is_empty() {
+            None
+        } else {
+            self.object_mutation_labels.get(&object)
+        };
+        let binary_label = self.binary_storage_label_ref(object);
+        let shape = match (mutation_label, binary_label) {
+            (None, None) => None,
+            (Some(label), None) | (None, Some(label)) => Some(label),
+            (Some(left), Some(right)) => Some(left.max(right)),
+        };
         if let Some(shape) = shape {
             self.check_temporary_memory_budget(Self::estimate_label_bytes(shape))?;
             let shape = shape.clone();
             self.json_observe_label(shape)?;
+        }
+        if self
+            .active_inline_callback_context_label
+            .as_ref()
+            .is_some_and(|current| current >= stored_label)
+        {
+            return Ok(());
         }
         self.json_observe_label(stored_label.clone())
     }

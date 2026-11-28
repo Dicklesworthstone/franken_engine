@@ -155,7 +155,7 @@ else
   process_inspection_available="true"
   active_process_count="$(grep -Eic 'cargo|rustc|rch exec' "$ps_snapshot" || true)"
   active_all_targets_count="$(grep -Eic 'cargo (check|clippy) .*--all-targets|cargo (check|clippy) --all-targets' "$ps_snapshot" || true)"
-  active_focused_count="$(grep -Eic 'cargo test .*--(lib|test)|cargo test .*(-p|--package)' "$ps_snapshot" || true)"
+  active_focused_count="$(grep -Eic 'cargo test .*--(lib|test)|cargo test .*(-p|--package)' "$ps_snapshot" || true)" # rch-cargo-allow: grep pattern over ps snapshot, does not invoke cargo
 fi
 
 matrix_class_found="false"

@@ -449,11 +449,19 @@ jq -se '
 append_event "canonical.revalidate" "pass" 0 \
   "canonical bundle independently revalidated" "$canonical_report"
 
+sort_nul_stream() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import sys; data = sys.stdin.buffer.read(); items = [x for x in data.split(b"\0") if x]; items.sort(); sys.stdout.buffer.write(b"".join(x + b"\0" for x in items))'
+  else
+    LC_ALL=C sort -z
+  fi
+}
+
 baseline_hashes="${smoke_dir}/canonical.before.sha256"
 (
   cd "$canonical_dir"
   find . -mindepth 1 -type f -print0 \
-    | LC_ALL=C sort -z \
+    | sort_nul_stream \
     | while IFS= read -r -d '' path; do
         printf '%s  %s\n' "$(sha256_file "$path")" "$path"
       done
@@ -781,7 +789,7 @@ after_hashes="${smoke_dir}/canonical.after.sha256"
 (
   cd "$canonical_dir"
   find . -mindepth 1 -type f -print0 \
-    | LC_ALL=C sort -z \
+    | sort_nul_stream \
     | while IFS= read -r -d '' path; do
         printf '%s  %s\n' "$(sha256_file "$path")" "$path"
       done

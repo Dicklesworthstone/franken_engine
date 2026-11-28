@@ -343,6 +343,14 @@ write_truth_gate_report() {
         }' >"${run_dir}/truth_gate_report.json"
 }
 
+sort_nul_stream() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import sys; data = sys.stdin.buffer.read(); items = [x for x in data.split(b"\0") if x]; items.sort(); sys.stdout.buffer.write(b"".join(x + b"\0" for x in items))'
+  else
+    LC_ALL=C sort -z
+  fi
+}
+
 write_hash_index() {
   local base_dir="$1"
   local output_path="$2"
@@ -353,7 +361,7 @@ write_hash_index() {
     rel="${file#"${base_dir}"/}"
     digest="$(sha256_file "$file")"
     printf '%s\t%s\n' "$digest" "$rel" >>"$tsv_path"
-  done < <(find "$base_dir" -type f ! -name 'artifact_hashes.json' ! -name 'artifact_hashes.json.tsv' ! -name 'artifact_hashes.json.tmp' -print0 | sort -z)
+  done < <(find "$base_dir" -type f ! -name 'artifact_hashes.json' ! -name 'artifact_hashes.json.tsv' ! -name 'artifact_hashes.json.tmp' -print0 | sort_nul_stream)
   jq -R -s --arg schema_version "franken-engine.rch-first-error-conveyor-no-mock-drill-artifact-hashes.v1" '
     split("\n")
     | map(select(length > 0))

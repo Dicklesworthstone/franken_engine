@@ -1,10 +1,12 @@
+#![forbid(unsafe_code)]
 #![no_main]
 
 use arbitrary::{Arbitrary, Unstructured};
 use frankenengine_extension_host::{
-    Capability, DataRef, DeclassificationGateway, DeclassificationOutcome, DeclassificationPurpose,
-    DeclassificationRequest, DenialReason, FlowEnforcementContext, FlowLabel, HostcallDispatcher,
-    HostcallResult, HostcallSinkPolicy, HostcallType, IntegrityLevel, Labeled, SecrecyLevel,
+    Capability, DataRef, DecisionSigningKey, DeclassificationGateway, DeclassificationOutcome,
+    DeclassificationPurpose, DeclassificationRequest, DenialReason, FlowEnforcementContext,
+    FlowLabel, HostcallDispatcher, HostcallResult, HostcallSinkPolicy, HostcallType,
+    IntegrityLevel, Labeled, SecrecyLevel,
 };
 use libfuzzer_sys::fuzz_target;
 use std::collections::BTreeSet;
@@ -138,7 +140,8 @@ fn approved_or_json_claimed_host_trusted_label(
         return json_claimed_host_trusted_label(secrecy, integrity);
     };
 
-    let mut gateway = DeclassificationGateway::default();
+    let mut gateway =
+        DeclassificationGateway::with_default_contracts(DecisionSigningKey::new([0xE7; 32]));
     let request = DeclassificationRequest {
         request_id: "fuzz-flow-label-authority".to_string(),
         requester: "fuzz-extension".to_string(),

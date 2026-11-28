@@ -21,6 +21,8 @@
 //! Retire this test once the BRIDGE-12 Test262 harness runs on every push and
 //! covers these constructs.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -116,6 +118,11 @@ const LEDGER: &[(&str, Expect)] = &[
     ("54_strict_frozen_function_rejects_write", Expect::Pass),
     ("55_direct_ambient_require_fs", Expect::DeniedByDesign),
     ("56_private_field_getter_bd_dtitb", Expect::Pass),
+    ("57_console_log_object_array_bd_ydllu", Expect::Pass),
+    ("58_console_log_nested_depth2_bd_ydllu", Expect::Pass),
+    ("59_console_log_map_set_bd_ydllu", Expect::Pass),
+    ("60_console_log_quoted_strings_bd_ydllu", Expect::Pass),
+    ("61_ifc_keyword_literals_benign_bd_9vouw_19", Expect::Pass),
 ];
 
 #[derive(Debug, Clone)]

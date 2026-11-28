@@ -287,6 +287,31 @@
       "id": "56_private_field_getter_bd_dtitb",
       "source": "class A { #x = 1; get x() { return this.#x; } } class B { #v = 5; static #s = 6; static out = \"\"; static { B.out = \"static:\" + this.#s; } get val() { return this.#v; } read() { return this.#v + B.#s; } } const b = new B(); console.log(\"class:\" + new A().x, b.val, b.read(), B.out);",
       "node_output": "class:1 5 11 static:6"
+    },
+    {
+      "id": "57_console_log_object_array_bd_ydllu",
+      "source": "console.log({ a: 1 }, [1, 2, 3]);",
+      "node_output": "{ a: 1 } [ 1, 2, 3 ]"
+    },
+    {
+      "id": "58_console_log_nested_depth2_bd_ydllu",
+      "source": "console.log({ a: { b: { c: { d: 1 } } } }, [1, [2, [3, [4]]]]);",
+      "node_output": "{ a: { b: { c: [Object] } } } [ 1, [ 2, [ 3, [Array] ] ] ]"
+    },
+    {
+      "id": "59_console_log_map_set_bd_ydllu",
+      "source": "console.log(new Map([['k', 1], ['m', 'v']]), new Set([1, 'two', 3]));",
+      "node_output": "Map(2) { 'k' => 1, 'm' => 'v' } Set(3) { 1, 'two', 3 }"
+    },
+    {
+      "id": "60_console_log_quoted_strings_bd_ydllu",
+      "source": "console.log({ msg: 'hello', quote: \"it's\" }, ['a', 'b']);",
+      "node_output": "{ msg: 'hello', quote: \"it's\" } [ 'a', 'b' ]"
+    },
+    {
+      "id": "61_ifc_keyword_literals_benign_bd_9vouw_19",
+      "source": "console.log(\"tokenizer ready\"); console.log(\"Enter password:\"); console.log(\"password\".length); console.log(JSON.stringify({ token: 1 })); const lexer = { tokens: [] }; console.log(lexer.tokens.length);",
+      "node_output": "tokenizer ready\nEnter password:\n8\n{\"token\":1}\n0"
     }
   ]
 }

@@ -5,6 +5,8 @@
 //! journal; asymmetric, unsupported, escaped, mutated, computed, and inline
 //! require uses remain on the ambient-authority denial path.
 
+#![forbid(unsafe_code)]
+
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

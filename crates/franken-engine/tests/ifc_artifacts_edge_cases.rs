@@ -1,6 +1,7 @@
 //! Integration tests for `ifc_artifacts` — IFC lattice, policies, proofs,
 //! receipts, confinement claims, and validation errors.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

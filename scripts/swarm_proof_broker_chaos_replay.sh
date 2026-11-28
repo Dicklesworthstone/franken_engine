@@ -79,10 +79,24 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for swarm proof broker chaos replay\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for swarm proof broker chaos replay\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 \
+  && ! command -v shasum >/dev/null 2>&1 \
+  && ! command -v openssl >/dev/null 2>&1 \
+  && ! command -v python3 >/dev/null 2>&1; then
+  printf 'sha256sum, shasum, openssl, or python3 is required for swarm proof broker chaos replay\n' >&2
   exit 2
 fi
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  fi
+}
 
 if [[ -n "$fixture_json" ]]; then
   input_json="$fixture_json"
@@ -137,7 +151,7 @@ done
 
 : >"$events_path"
 printf './scripts/swarm_proof_broker_chaos_replay.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -403,7 +417,7 @@ jq -n \
     }
   ' >"$bundle_tmp"
 
-scenario_hash="$(jq -cS '{case_id,decision,fail_closed_reasons,scenario:{scenario_kind:.scenario.scenario_kind,reason_codes:.scenario.reason_codes,deterministic_deltas:.scenario.deterministic_deltas,perturbed_requests:.scenario.perturbed_requests,expected_invariants:.scenario.expected_invariants,replay_commands:.scenario.replay_commands}}' "$bundle_tmp" | sha256sum | awk '{print $1}')"
+scenario_hash="$(jq -cS '{case_id,decision,fail_closed_reasons,scenario:{scenario_kind:.scenario.scenario_kind,reason_codes:.scenario.reason_codes,deterministic_deltas:.scenario.deterministic_deltas,perturbed_requests:.scenario.perturbed_requests,expected_invariants:.scenario.expected_invariants,replay_commands:.scenario.replay_commands}}' "$bundle_tmp" | sha256_stdin)"
 jq --arg scenario_hash "$scenario_hash" '.scenario += {scenario_hash: $scenario_hash}' "$bundle_tmp" >"$bundle_path"
 
 jq -c '.scenario' "$bundle_path" >"$scenarios_jsonl"

@@ -95,10 +95,24 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for the rehabilitation ledger\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for the rehabilitation ledger\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 \
+  && ! command -v shasum >/dev/null 2>&1 \
+  && ! command -v openssl >/dev/null 2>&1 \
+  && ! command -v python3 >/dev/null 2>&1; then
+  printf 'sha256sum, shasum, openssl, or python3 is required for the rehabilitation ledger\n' >&2
   exit 2
 fi
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  fi
+}
 
 mkdir -p "$run_dir"
 ledger_path="${run_dir}/swarm_rch_stall_rehabilitation_ledger.json"
@@ -117,7 +131,7 @@ worker_receipts_jsonl="${run_dir}/worker_receipts.jsonl"
 fail_closed_reasons_jsonl="${run_dir}/fail_closed_reasons.jsonl"
 
 printf './scripts/swarm_rch_stall_rehabilitation_ledger.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -526,7 +540,7 @@ jq -n \
     }
   }' >"$ledger_tmp"
 
-ledger_id="swarm-rch-stall-rehabilitation-$(jq -cS 'del(.artifact_paths,.workers)' "$ledger_tmp" | sha256sum | awk '{print $1}' | cut -c1-16)"
+ledger_id="swarm-rch-stall-rehabilitation-$(jq -cS 'del(.artifact_paths,.workers)' "$ledger_tmp" | sha256_stdin | cut -c1-16)"
 jq --arg ledger_id "$ledger_id" '. + {ledger_id:$ledger_id}' "$ledger_tmp" >"$ledger_path"
 mv "$ledger_path" "$ledger_tmp" 2>/dev/null || true
 mv "$ledger_tmp" "$ledger_path"

@@ -52,6 +52,24 @@ run_rch() {
   fi
 }
 
+rch_reject_local_fallback() {
+  local log_path="$1"
+  if grep -Eiq 'Remote toolchain failure, falling back to local|falling back to local|fallback to local|local fallback|running locally|\[RCH\] local \(|Failed to query daemon:.*running locally|Dependency preflight blocked remote execution|RCH-E326' "$log_path"; then
+    echo "rch reported local fallback; refusing local execution for heavy command" >&2
+    return 1
+  fi
+}
+
+json_escape() {
+  local input="$1"
+  input="${input//\\/\\\\}"
+  input="${input//\"/\\\"}"
+  input="${input//$'\n'/\\n}"
+  input="${input//$'\r'/\\r}"
+  input="${input//$'\t'/\\t}"
+  printf '%s' "$input"
+}
+
 declare -a commands_run=()
 declare -a command_logs=()
 failed_command=""
@@ -62,45 +80,58 @@ run_step() {
   local command_text="$1"
   shift
   local step_index="${#commands_run[@]}"
-  local log_path
+  local log_path run_status tee_status
+  local -a pipeline_status=()
   log_path="${logs_dir}/step_$(printf '%02d' "$step_index").log"
   commands_run+=("$command_text")
   command_logs+=("$log_path")
   echo "==> $command_text"
-  if run_rch "$@" > >(tee "$log_path") 2>&1; then
-    return 0
+  set +e
+  run_rch "$@" 2>&1 | tee "$log_path"
+  pipeline_status=("${PIPESTATUS[@]}")
+  set -e
+  run_status="${pipeline_status[0]:-1}"
+  tee_status="${pipeline_status[1]:-1}"
+
+  if [[ "$tee_status" -ne 0 ]]; then
+    failed_command="${command_text} (tee-exit=${tee_status})"
+    failed_log_path="$log_path"
+    return 1
   fi
 
-  if rg -q "Remote command finished: exit=0" "$log_path"; then
-    echo "==> recovered: remote execution succeeded; artifact retrieval timed out" \
-      | tee -a "$log_path"
-    return 0
+  if [[ "$run_status" -ne 0 ]]; then
+    if [[ "$use_local_ci_runner" != true ]] && rg -q "Remote command finished: exit=0" "$log_path"; then
+      echo "==> recovered: remote execution succeeded; artifact retrieval timed out" \
+        | tee -a "$log_path"
+    else
+      failed_command="$command_text"
+      failed_log_path="$log_path"
+      return 1
+    fi
   fi
 
-  failed_command="$command_text"
-  failed_log_path="$log_path"
-  return 1
+  if [[ "$use_local_ci_runner" != true ]] && ! rch_reject_local_fallback "$log_path"; then
+    failed_command="${command_text} (rch-local-fallback-detected)"
+    failed_log_path="$log_path"
+    return 1
+  fi
+
+  return 0
 }
 
 run_mode() {
   case "$mode" in
     check)
-      run_step "cargo check -p frankenengine-engine --test ga_release_delegate_guard" \
-        cargo check -p frankenengine-engine --test ga_release_delegate_guard # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo check -p frankenengine-engine --test ga_release_delegate_guard" cargo check -p frankenengine-engine --test ga_release_delegate_guard # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     test)
-      run_step "cargo test -p frankenengine-engine --lib ga_guard" \
-        cargo test -p frankenengine-engine --lib ga_guard # rch-cargo-allow: executed via run_step -> run_rch
-      run_step "cargo test -p frankenengine-engine --test ga_release_delegate_guard" \
-        cargo test -p frankenengine-engine --test ga_release_delegate_guard # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --lib ga_guard" cargo test -p frankenengine-engine --lib ga_guard # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --test ga_release_delegate_guard" cargo test -p frankenengine-engine --test ga_release_delegate_guard # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     ci)
-      run_step "cargo check -p frankenengine-engine --test ga_release_delegate_guard" \
-        cargo check -p frankenengine-engine --test ga_release_delegate_guard # rch-cargo-allow: executed via run_step -> run_rch
-      run_step "cargo test -p frankenengine-engine --lib ga_guard" \
-        cargo test -p frankenengine-engine --lib ga_guard # rch-cargo-allow: executed via run_step -> run_rch
-      run_step "cargo test -p frankenengine-engine --test ga_release_delegate_guard" \
-        cargo test -p frankenengine-engine --test ga_release_delegate_guard # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo check -p frankenengine-engine --test ga_release_delegate_guard" cargo check -p frankenengine-engine --test ga_release_delegate_guard # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --lib ga_guard" cargo test -p frankenengine-engine --lib ga_guard # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --test ga_release_delegate_guard" cargo test -p frankenengine-engine --test ga_release_delegate_guard # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     *)
       echo "usage: $0 [check|test|ci]" >&2
@@ -139,19 +170,19 @@ write_manifest() {
   {
     echo "{"
     echo '  "component": "ga_release_delegate_guard",'
-    echo "  \"mode\": \"${mode}\","
-    echo "  \"seed\": \"${seed}\","
-    echo "  \"toolchain\": \"${toolchain}\","
-    echo "  \"cargo_target_dir\": \"${target_dir}\","
-    echo "  \"git_commit\": \"${git_commit}\","
+    echo "  \"mode\": \"$(json_escape "${mode}")\","
+    echo "  \"seed\": \"$(json_escape "${seed}")\","
+    echo "  \"toolchain\": \"$(json_escape "${toolchain}")\","
+    echo "  \"cargo_target_dir\": \"$(json_escape "${target_dir}")\","
+    echo "  \"git_commit\": \"$(json_escape "${git_commit}")\","
     echo "  \"dirty_worktree\": ${dirty_worktree},"
-    echo "  \"generated_at_utc\": \"${timestamp}\","
-    echo "  \"outcome\": \"${outcome}\","
-  if [[ -n "$failed_command" ]]; then
-      echo "  \"failed_command\": \"${failed_command}\","
+    echo "  \"generated_at_utc\": \"$(json_escape "${timestamp}")\","
+    echo "  \"outcome\": \"$(json_escape "${outcome}")\","
+    if [[ -n "$failed_command" ]]; then
+      echo "  \"failed_command\": \"$(json_escape "${failed_command}")\","
     fi
     if [[ -n "$failed_log_path" ]]; then
-      failed_log_json="\"${failed_log_path}\""
+      failed_log_json="\"$(json_escape "${failed_log_path}")\""
     else
       failed_log_json="null"
     fi
@@ -163,7 +194,7 @@ write_manifest() {
       if [[ "$idx" == "$(( ${#commands_run[@]} - 1 ))" ]]; then
         comma=""
       fi
-      echo "    \"${commands_run[$idx]}\"${comma}"
+      echo "    \"$(json_escape "${commands_run[$idx]}")\"${comma}"
     done
     echo '  ],'
     echo '  "command_logs": ['
@@ -172,19 +203,19 @@ write_manifest() {
       if [[ "$idx" == "$(( ${#command_logs[@]} - 1 ))" ]]; then
         comma=""
       fi
-      echo "    \"${command_logs[$idx]}\"${comma}"
+      echo "    \"$(json_escape "${command_logs[$idx]}")\"${comma}"
     done
     echo '  ],'
     echo '  "artifacts": {'
-    echo "    \"command_log\": \"${run_dir}/commands.txt\","
-    echo "    \"logs_dir\": \"${logs_dir}\","
-    echo "    \"manifest\": \"${manifest_path}\""
+    echo "    \"command_log\": \"$(json_escape "${run_dir}/commands.txt")\","
+    echo "    \"logs_dir\": \"$(json_escape "${logs_dir}")\","
+    echo "    \"manifest\": \"$(json_escape "${manifest_path}")\""
     echo '  },'
     echo '  "operator_verification": ['
-    echo "    \"cat ${manifest_path}\","
-    echo "    \"cat ${run_dir}/commands.txt\","
-    echo "    \"find ${logs_dir} -maxdepth 1 -type f | sort\","
-    echo "    \"${0} ci\""
+    echo "    \"cat $(json_escape "${manifest_path}")\","
+    echo "    \"cat $(json_escape "${run_dir}/commands.txt")\","
+    echo "    \"find $(json_escape "${logs_dir}") -maxdepth 1 -type f | sort\","
+    echo "    \"$(json_escape "${0}") ci\""
     echo '  ]'
     echo "}"
   } > "$manifest_path"

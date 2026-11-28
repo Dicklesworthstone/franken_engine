@@ -41,6 +41,14 @@ run_rch() {
   fi
 }
 
+rch_reject_local_fallback() {
+  local log_path="$1"
+  if grep -Eiq 'Remote toolchain failure, falling back to local|falling back to local|fallback to local|local fallback|running locally|\[RCH\] local \(|Failed to query daemon:.*running locally|Dependency preflight blocked remote execution|RCH-E326' "$log_path"; then
+    echo "rch reported local fallback; refusing local execution for heavy command" >&2
+    return 1
+  fi
+}
+
 json_escape() {
   local input="$1"
   input="${input//\\/\\\\}"
@@ -59,52 +67,63 @@ run_step() {
   local command_text="$1"
   shift
   local step_index="${#commands_run[@]}"
-  local log_path
+  local log_path run_status tee_status
+  local -a pipeline_status=()
   log_path="${logs_dir}/step_$(printf '%02d' "$step_index").log"
   commands_run+=("$command_text")
   command_logs+=("$log_path")
 
   echo "==> $command_text"
-  if run_rch "$@" > >(tee "$log_path") 2>&1; then
-    return 0
+  set +e
+  run_rch "$@" 2>&1 | tee "$log_path"
+  pipeline_status=("${PIPESTATUS[@]}")
+  set -e
+  run_status="${pipeline_status[0]:-1}"
+  tee_status="${pipeline_status[1]:-1}"
+
+  if [[ "$tee_status" -ne 0 ]]; then
+    failed_command="${command_text} (tee-exit=${tee_status})"
+    failed_log_path="$log_path"
+    return 1
   fi
 
-  if rg -q "Remote command finished: exit=0" "$log_path"; then
-    echo "==> recovered: remote execution succeeded; artifact retrieval timed out" \
-      | tee -a "$log_path"
-    return 0
+  if [[ "$run_status" -ne 0 ]]; then
+    if [[ "$use_local_ci_runner" != true ]] && rg -q "Remote command finished: exit=0" "$log_path"; then
+      echo "==> recovered: remote execution succeeded; artifact retrieval timed out" \
+        | tee -a "$log_path"
+    else
+      failed_command="$command_text"
+      failed_log_path="$log_path"
+      return 1
+    fi
   fi
 
-  failed_command="$command_text"
-  failed_log_path="$log_path"
-  return 1
+  if [[ "$use_local_ci_runner" != true ]] && ! rch_reject_local_fallback "$log_path"; then
+    failed_command="${command_text} (rch-local-fallback-detected)"
+    failed_log_path="$log_path"
+    return 1
+  fi
+
+  return 0
 }
 
 run_mode() {
   case "$mode" in
     check)
-      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test one_lever_policy" \
-        cargo check -p frankenengine-engine --features governance-surfaces --test one_lever_policy # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test one_lever_policy" cargo check -p frankenengine-engine --features governance-surfaces --test one_lever_policy # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     test)
-      run_step "cargo test -p frankenengine-engine --lib one_lever_policy" \
-        cargo test -p frankenengine-engine --lib one_lever_policy # rch-cargo-allow: executed via run_step -> run_rch
-      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test one_lever_policy" \
-        cargo test -p frankenengine-engine --features governance-surfaces --test one_lever_policy # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --lib one_lever_policy" cargo test -p frankenengine-engine --lib one_lever_policy # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test one_lever_policy" cargo test -p frankenengine-engine --features governance-surfaces --test one_lever_policy # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     clippy)
-      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test one_lever_policy -- -D warnings" \
-        cargo clippy -p frankenengine-engine --features governance-surfaces --test one_lever_policy -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test one_lever_policy -- -D warnings" cargo clippy -p frankenengine-engine --features governance-surfaces --test one_lever_policy -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     ci)
-      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test one_lever_policy" \
-        cargo check -p frankenengine-engine --features governance-surfaces --test one_lever_policy # rch-cargo-allow: executed via run_step -> run_rch
-      run_step "cargo test -p frankenengine-engine --lib one_lever_policy" \
-        cargo test -p frankenengine-engine --lib one_lever_policy # rch-cargo-allow: executed via run_step -> run_rch
-      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test one_lever_policy" \
-        cargo test -p frankenengine-engine --features governance-surfaces --test one_lever_policy # rch-cargo-allow: executed via run_step -> run_rch
-      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test one_lever_policy -- -D warnings" \
-        cargo clippy -p frankenengine-engine --features governance-surfaces --test one_lever_policy -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo check -p frankenengine-engine --features governance-surfaces --test one_lever_policy" cargo check -p frankenengine-engine --features governance-surfaces --test one_lever_policy # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --lib one_lever_policy" cargo test -p frankenengine-engine --lib one_lever_policy # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo test -p frankenengine-engine --features governance-surfaces --test one_lever_policy" cargo test -p frankenengine-engine --features governance-surfaces --test one_lever_policy # rch-cargo-allow: executed via run_step -> run_rch
+      run_step "cargo clippy -p frankenengine-engine --features governance-surfaces --test one_lever_policy -- -D warnings" cargo clippy -p frankenengine-engine --features governance-surfaces --test one_lever_policy -- -D warnings # rch-cargo-allow: executed via run_step -> run_rch
       ;;
     *)
       echo "usage: $0 [check|test|clippy|ci]" >&2

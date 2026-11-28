@@ -32,6 +32,13 @@ canonical_hwm_path="${run_dir}/test262_hwm.json"
 
 mkdir -p "$logs_dir"
 
+use_local_ci_runner=false
+if ! command -v rch >/dev/null 2>&1; then
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_local_ci_runner=true
+  fi
+fi
+
 run_rch() {
   local -a timeout_prefix=()
   if command -v timeout >/dev/null 2>&1; then
@@ -45,7 +52,7 @@ run_rch() {
       "CARGO_PROFILE_DEV_DEBUG=0" \
       "CARGO_PROFILE_TEST_DEBUG=0" \
       "$@"
-  elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+  elif [[ "$use_local_ci_runner" == true ]]; then
     ${timeout_prefix[@]+"${timeout_prefix[@]}"} env \
       "RUSTUP_TOOLCHAIN=${toolchain}" \
       "CARGO_TARGET_DIR=${target_dir}" \
@@ -56,6 +63,14 @@ run_rch() {
   else
     echo "rch is required for test262 ES2020 gate heavy commands" >&2
     return 2
+  fi
+}
+
+rch_reject_local_fallback() {
+  local log_path="$1"
+  if grep -Eiq 'Remote toolchain failure, falling back to local|falling back to local|fallback to local|local fallback|running locally|\[RCH\] local \(|Failed to query daemon:.*running locally|Dependency preflight blocked remote execution|RCH-E326' "$log_path"; then
+    echo "rch reported local fallback; refusing local execution for heavy command" >&2
+    return 1
   fi
 }
 
@@ -81,24 +96,43 @@ run_step() {
   local command_text="$1"
   shift
   local step_index="${#commands_run[@]}"
-  local log_path
+  local log_path run_status tee_status
+  local -a pipeline_status=()
   log_path="${logs_dir}/step_$(printf '%02d' "$step_index").log"
   commands_run+=("$command_text")
   command_logs+=("$log_path")
   echo "==> $command_text"
-  if "$@" > >(tee "$log_path") 2>&1; then
-    return 0
+  set +e
+  "$@" 2>&1 | tee "$log_path"
+  pipeline_status=("${PIPESTATUS[@]}")
+  set -e
+  run_status="${pipeline_status[0]:-1}"
+  tee_status="${pipeline_status[1]:-1}"
+
+  if [[ "$tee_status" -ne 0 ]]; then
+    failed_command="${command_text} (tee-exit=${tee_status})"
+    failed_log_path="$log_path"
+    return 1
   fi
 
-  if rg -q "Remote command finished: exit=0" "$log_path"; then
-    echo "==> recovered: remote execution succeeded; artifact retrieval timed out" \
-      | tee -a "$log_path"
-    return 0
+  if [[ "$run_status" -ne 0 ]]; then
+    if [[ "$use_local_ci_runner" != true ]] && rg -q "Remote command finished: exit=0" "$log_path"; then
+      echo "==> recovered: remote execution succeeded; artifact retrieval timed out" \
+        | tee -a "$log_path"
+    else
+      failed_command="$command_text"
+      failed_log_path="$log_path"
+      return "$run_status"
+    fi
   fi
 
-  failed_command="$command_text"
-  failed_log_path="$log_path"
-  return 1
+  if [[ "$use_local_ci_runner" != true ]] && ! rch_reject_local_fallback "$log_path"; then
+    failed_command="${command_text} (rch-local-fallback-detected)"
+    failed_log_path="$log_path"
+    return 1
+  fi
+
+  return 0
 }
 
 run_check() {

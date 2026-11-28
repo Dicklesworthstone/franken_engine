@@ -388,12 +388,19 @@ run_step() {
   local command_text="$1"
   shift
   local step_index="${#commands_run[@]}"
-  local log_path
+  local log_path run_status tee_status
+  local -a pipeline_status=()
   log_path="${logs_dir}/step_$(printf '%02d' "$step_index").log"
   commands_run+=("$command_text")
   command_logs+=("$log_path")
   echo "==> $command_text"
-  if "$@" > >(tee "$log_path") 2>&1; then
+  set +e
+  "$@" 2>&1 | tee "$log_path"
+  pipeline_status=("${PIPESTATUS[@]}")
+  set -e
+  run_status="${pipeline_status[0]:-1}"
+  tee_status="${pipeline_status[1]:-1}"
+  if [[ "$tee_status" -eq 0 && "$run_status" -eq 0 ]]; then
     return 0
   fi
   failed_command="$command_text"

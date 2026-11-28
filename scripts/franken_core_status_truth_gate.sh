@@ -392,7 +392,7 @@ while IFS= read -r claim_file; do
   previous_lower=""
   while IFS= read -r line || [[ -n "$line" ]]; do
     line_number=$((line_number + 1))
-    lower="${line,,}"
+    lower="$(printf '%s' "$line" | tr '[:upper:]' '[:lower:]')"
     combined_lower="${previous_lower} ${lower}"
 
     if line_has_included_claim "$lower"; then

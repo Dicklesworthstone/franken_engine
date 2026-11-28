@@ -429,7 +429,7 @@ while IFS= read -r claim_file; do
   line_number=0
   while IFS= read -r line || [[ -n "$line" ]]; do
     line_number=$((line_number + 1))
-    lower="${line,,}"
+    lower="$(printf '%s' "$line" | tr '[:upper:]' '[:lower:]')"
     combined_lower="${previous_lower} ${lower}"
     if [[ "$root_workspace_state" == "included" ]] && line_mentions_core "$lower" && line_has_stale_exclusion_claim "$lower" && ! line_negates_stale_exclusion_claim "$combined_lower"; then
       append_violation \

@@ -414,7 +414,7 @@ first_path=""
 first_summary=""
 if [[ -n "$transcript_text" ]]; then
   while IFS= read -r line || [[ -n "$line" ]]; do
-    lower="${line,,}"
+    lower="$(printf '%s' "$line" | tr '[:upper:]' '[:lower:]')"
     for record in "${candidate_records[@]}"; do
       candidate_class="${record%%|*}"
       candidate_path="${record#*|}"

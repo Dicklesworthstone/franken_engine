@@ -249,7 +249,8 @@ entry = {
 with open(results_path, "a", encoding="utf-8") as fh:
     fh.write(json.dumps(entry) + "\n")
 PY
-  echo "[${status^^}] ${name} (exit=${RC}, failure_class=${first_failure_class}, live_node=${node_live_match})"
+  status_upper="$(printf '%s' "${status}" | tr '[:lower:]' '[:upper:]')"
+  echo "[${status_upper}] ${name} (exit=${RC}, failure_class=${first_failure_class}, live_node=${node_live_match})"
 done
 
 TOTAL_COUNT="${#PACKAGE_NAMES[@]}"

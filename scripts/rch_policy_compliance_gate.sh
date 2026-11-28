@@ -330,7 +330,11 @@ scan_file() {
     return
   fi
 
-  mapfile -t trusted_wrappers < <(trusted_rch_wrappers "$scan_path")
+  trusted_wrappers=()
+  local wrapper_name
+  while IFS= read -r wrapper_name; do
+    [[ -n "$wrapper_name" ]] && trusted_wrappers+=("$wrapper_name")
+  done < <(trusted_rch_wrappers "$scan_path")
 
   line_no=0
   previous_line=""
@@ -390,9 +394,12 @@ scan_file() {
   done <"$scan_path"
 }
 
-mapfile -t scope_paths < <(collect_scope | sed '/^[[:space:]]*$/d' | sort -u)
+scope_paths=()
+while IFS= read -r scope_entry; do
+  [[ -n "$scope_entry" ]] && scope_paths+=("$scope_entry")
+done < <(collect_scope | sed '/^[[:space:]]*$/d' | sort -u)
 
-for path in "${scope_paths[@]}"; do
+for path in ${scope_paths[@]+"${scope_paths[@]}"}; do
   scan_file "$path"
 done
 

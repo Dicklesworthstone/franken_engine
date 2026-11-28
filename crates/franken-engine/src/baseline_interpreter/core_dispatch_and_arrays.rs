@@ -78,7 +78,14 @@ impl InterpreterCore {
         if slots.flags.contains('g') || slots.flags.contains('y') {
             return Ok(None);
         }
-        if (slots.flags.contains('u') || slots.flags.contains('v')) && !subject.is_ascii() {
+        let full_unicode = slots.flags.contains('u') || slots.flags.contains('v');
+        // Without `u`/`v`, astral characters and lone surrogates must go through
+        // `RegExpInput`'s private-use UTF-16 code-unit encoding so raw UTF-8
+        // cannot alias U+F0000..=U+F07FF or mismatch surrogate-pair patterns
+        // (bd-9vouw.458).
+        if (full_unicode && !subject.is_ascii())
+            || RegExpInput::needs_encoding(subject, full_unicode)
+        {
             return Ok(None);
         }
         let regexp_proto = self.builtin_prototypes.get("RegExp").copied();

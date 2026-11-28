@@ -5,6 +5,8 @@
 //! replacement templates, split, and the legacy RegExp statics.
 //! The .458 expected results were checked against Node v24.22.1.
 
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::HybridRouter;
 
 fn eval(source: &str) -> String {
@@ -252,4 +254,31 @@ fn replacement_limits_count_decoded_text_bd_9vouw_458() {
             }
         }
     }
+}
+
+#[test]
+fn cached_fast_regexp_test_respects_utf16_surrogate_encoding_bd_9vouw_458() {
+    let source = r#"
+const smile = String.fromCodePoint(0x1F600);
+const privateUse = String.fromCodePoint(0xF003D);
+const reSurrogate = /\uD83D/;
+const reSmile = /^😀?$/;
+// Warm regexp_cache with ASCII/BMP inputs so subsequent `.test()` calls enter
+// the cached fast path (`try_fast_regexp_test_public`).
+const warm = [reSurrogate.test("abc"), reSmile.test("")];
+const results = [];
+for (let i = 0; i < 3; i++) {
+    results.push(
+        reSurrogate.test(privateUse),
+        reSurrogate.test(smile),
+        reSmile.test(smile),
+        reSmile.test(smile + smile)
+    );
+}
+[warm.join(","), results.join(",")].join("|");
+"#;
+    assert_eq!(
+        eval(source),
+        "false,false|false,true,true,false,false,true,true,false,false,true,true,false"
+    );
 }

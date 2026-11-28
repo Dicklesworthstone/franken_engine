@@ -67,7 +67,7 @@ pub(super) struct RegExpInput<'a> {
 }
 
 impl<'a> RegExpInput<'a> {
-    fn needs_encoding(input: &JsString, full_unicode: bool) -> bool {
+    pub(super) fn needs_encoding(input: &JsString, full_unicode: bool) -> bool {
         !full_unicode
             && !input.is_ascii()
             && (!input.is_well_formed()

@@ -87,10 +87,36 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for locality-aware remote proof batch packing\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for locality-aware remote proof batch packing\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 \
+  && ! command -v shasum >/dev/null 2>&1 \
+  && ! command -v openssl >/dev/null 2>&1 \
+  && ! command -v python3 >/dev/null 2>&1; then
+  printf 'sha256sum, shasum, openssl, or python3 is required for locality-aware remote proof batch packing\n' >&2
   exit 2
 fi
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  fi
+}
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$path" | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  fi
+}
 
 mkdir -p "$run_dir"
 manifest_path="${run_dir}/batch_manifest.json"
@@ -107,7 +133,7 @@ manifest_core="${run_dir}/batch_manifest.core.json"
 : >"$events_path"
 
 printf './scripts/locality_aware_remote_proof_batch_packer.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -543,10 +569,9 @@ jq -n \
 
 input_hash="$(
   cat "$bundle_normalized" "$mirror_normalized" "$roi_normalized" "$fairness_normalized" \
-    | sha256sum \
-    | awk '{print $1}'
+    | sha256_stdin
 )"
-manifest_hash="$(sha256sum "$manifest_core" | awk '{print $1}')"
+manifest_hash="$(sha256_file "$manifest_core")"
 
 jq \
   --arg manifest_path "$manifest_path" \

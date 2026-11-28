@@ -110,6 +110,25 @@ if ! is_int "$max_parallel_heavy" ||
   exit 64
 fi
 
+if ! command -v sha256sum >/dev/null 2>&1 \
+  && ! command -v shasum >/dev/null 2>&1 \
+  && ! command -v openssl >/dev/null 2>&1 \
+  && ! command -v python3 >/dev/null 2>&1; then
+  printf 'sha256sum, shasum, openssl, or python3 is required for build storm QoS batch planning\n' >&2
+  exit 2
+fi
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  fi
+}
+
 mkdir -p "$run_dir"
 plan_path="${run_dir}/build_storm_batch_plan.json"
 plan_tmp="${plan_path}.tmp"
@@ -125,7 +144,7 @@ decisions_jsonl="${run_dir}/decisions.jsonl"
 : >"$decisions_jsonl"
 
 printf './scripts/build_storm_qos_batch_planner.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -167,7 +186,7 @@ batch_id="$(
       max_parallel_heavy: $max_parallel_heavy,
       max_per_agent_heavy: $max_per_agent_heavy
     }' |
-    sha256sum |
+    sha256_stdin |
     awk '{print "batch-" substr($1, 1, 16)}'
 )"
 
@@ -322,8 +341,7 @@ mv "$plan_tmp" "$plan_path"
 
 stable_output_hash="$(
   jq -S -c 'del(.artifact_paths, .stable_output_hash)' "$plan_path" |
-    sha256sum |
-    awk '{print $1}'
+    sha256_stdin
 )"
 jq --arg stable_output_hash "$stable_output_hash" \
   '.stable_output_hash = $stable_output_hash' "$plan_path" >"$plan_tmp"

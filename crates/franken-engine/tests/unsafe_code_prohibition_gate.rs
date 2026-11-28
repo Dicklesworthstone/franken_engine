@@ -61,8 +61,8 @@ fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Collect every Rust source file under every workspace crate directory and
-/// top-level workspace examples directory.
+/// Collect every Rust source file under every workspace crate directory,
+/// top-level workspace examples directory, and top-level fuzz directory.
 fn workspace_rust_sources() -> Vec<PathBuf> {
     let root = workspace_root();
     let mut sources = Vec::new();
@@ -70,6 +70,7 @@ fn workspace_rust_sources() -> Vec<PathBuf> {
         rust_sources(&root.join(crate_dir), &mut sources);
     }
     rust_sources(&root.join("examples"), &mut sources);
+    rust_sources(&root.join("fuzz"), &mut sources);
     sources
 }
 
@@ -292,15 +293,57 @@ fn no_source_file_contains_unsafe_constructs() {
     );
 }
 
-/// Every workspace library, binary, example, benchmark, and non-engine
-/// integration test crate root retains the unconditional prohibition (not
-/// merely the absence of the weakened form — the attribute must be present).
-///
-/// `crates/franken-engine/tests/*.rs` is tracked separately for burn-down
-/// under `bd-rc-2026-11-11-epic-g2vrp.5` and will be folded in once all
-/// remaining integration tests in that crate carry `#![forbid(unsafe_code)]`.
-#[test]
-fn crate_roots_declare_unconditional_forbid() {
+fn collect_dir_roots(dir: &Path, roots: &mut Vec<PathBuf>) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+                roots.push(path);
+            } else if path.is_dir() {
+                let subdir_main = path.join("main.rs");
+                if subdir_main.exists() {
+                    roots.push(subdir_main);
+                }
+            }
+        }
+    }
+}
+
+fn collect_manifest_target_roots(
+    base_dir: &Path,
+    manifest_path: &Path,
+    include_tests: bool,
+    roots: &mut Vec<PathBuf>,
+) {
+    if let Ok(manifest_text) = std::fs::read_to_string(manifest_path) {
+        let mut in_target_table = false;
+        for raw_line in manifest_text.lines() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if line.starts_with('[') {
+                in_target_table = match line {
+                    "[[bin]]" | "[[bench]]" | "[[example]]" => true,
+                    "[[test]]" => include_tests,
+                    _ => false,
+                };
+                continue;
+            }
+            if in_target_table
+                && let Some(rest) = line.strip_prefix("path")
+                && let Some(rhs) = rest.trim_start().strip_prefix('=')
+            {
+                let quoted = rhs.trim();
+                if let Some(rel) = quoted.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                    let target = base_dir.join(rel);
+                    if target.is_file() {
+                        roots.push(target);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn enforced_crate_roots() -> Vec<PathBuf> {
     let root = workspace_root();
     let mut roots = Vec::new();
     for crate_dir in WORKSPACE_CRATE_DIRS {
@@ -313,104 +356,59 @@ fn crate_roots_declare_unconditional_forbid() {
         if main_rs.exists() {
             roots.push(main_rs);
         }
-        let bin_dir = crate_path.join("src").join("bin");
-        if let Ok(entries) = std::fs::read_dir(&bin_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
-                    roots.push(path);
-                } else if path.is_dir() {
-                    let subdir_main = path.join("main.rs");
-                    if subdir_main.exists() {
-                        roots.push(subdir_main);
-                    }
-                }
-            }
+        collect_dir_roots(&crate_path.join("src").join("bin"), &mut roots);
+        collect_dir_roots(&crate_path.join("examples"), &mut roots);
+        collect_dir_roots(&crate_path.join("benches"), &mut roots);
+
+        let crate_fuzz_dir = crate_path.join("fuzz");
+        collect_dir_roots(&crate_fuzz_dir.join("fuzz_targets"), &mut roots);
+        collect_manifest_target_roots(
+            &crate_fuzz_dir,
+            &crate_fuzz_dir.join("Cargo.toml"),
+            false,
+            &mut roots,
+        );
+
+        let include_tests = *crate_dir != "crates/franken-engine";
+        if include_tests {
+            collect_dir_roots(&crate_path.join("tests"), &mut roots);
         }
-        let crate_examples_dir = crate_path.join("examples");
-        if let Ok(entries) = std::fs::read_dir(&crate_examples_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
-                    roots.push(path);
-                } else if path.is_dir() {
-                    let subdir_main = path.join("main.rs");
-                    if subdir_main.exists() {
-                        roots.push(subdir_main);
-                    }
-                }
-            }
-        }
-        let crate_benches_dir = crate_path.join("benches");
-        if let Ok(entries) = std::fs::read_dir(&crate_benches_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
-                    roots.push(path);
-                } else if path.is_dir() {
-                    let subdir_main = path.join("main.rs");
-                    if subdir_main.exists() {
-                        roots.push(subdir_main);
-                    }
-                }
-            }
-        }
-        if *crate_dir != "crates/franken-engine" {
-            let crate_tests_dir = crate_path.join("tests");
-            if let Ok(entries) = std::fs::read_dir(&crate_tests_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
-                        roots.push(path);
-                    } else if path.is_dir() {
-                        let subdir_main = path.join("main.rs");
-                        if subdir_main.exists() {
-                            roots.push(subdir_main);
-                        }
-                    }
-                }
-            }
-            // Also resolve explicit `[[test]]` / `[[bin]]` / `[[bench]]` /
-            // `[[example]]` target `path = "..."` declarations in Cargo.toml
-            // (e.g., cross-crate test roots declared under `autotests = false`).
-            let manifest_path = crate_path.join("Cargo.toml");
-            if let Ok(manifest_text) = std::fs::read_to_string(&manifest_path) {
-                let mut in_target_table = false;
-                for raw_line in manifest_text.lines() {
-                    let line = raw_line.split('#').next().unwrap_or("").trim();
-                    if line.starts_with('[') {
-                        in_target_table =
-                            matches!(line, "[[test]]" | "[[bin]]" | "[[bench]]" | "[[example]]");
-                        continue;
-                    }
-                    if in_target_table
-                        && let Some(rest) = line.strip_prefix("path")
-                        && let Some(rhs) = rest.trim_start().strip_prefix('=')
-                    {
-                        let quoted = rhs.trim();
-                        if let Some(rel) =
-                            quoted.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
-                        {
-                            let target = crate_path.join(rel);
-                            if target.is_file() {
-                                roots.push(target);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        // Also resolve explicit `[[bin]]` / `[[bench]]` / `[[example]]` (and
+        // non-engine `[[test]]`) target `path = "..."` declarations in
+        // Cargo.toml (e.g., cross-crate test roots declared under
+        // `autotests = false`).
+        collect_manifest_target_roots(
+            &crate_path,
+            &crate_path.join("Cargo.toml"),
+            include_tests,
+            &mut roots,
+        );
     }
-    let top_examples_dir = root.join("examples");
-    if let Ok(entries) = std::fs::read_dir(&top_examples_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
-                roots.push(path);
-            }
-        }
-    }
+    collect_dir_roots(&root.join("examples"), &mut roots);
+    let top_fuzz_dir = root.join("fuzz");
+    collect_dir_roots(&top_fuzz_dir.join("fuzz_targets"), &mut roots);
+    collect_manifest_target_roots(
+        &top_fuzz_dir,
+        &top_fuzz_dir.join("Cargo.toml"),
+        false,
+        &mut roots,
+    );
     roots.sort();
+    roots.dedup();
+    roots
+}
+
+/// Every workspace library, binary, example, benchmark, fuzz target (crate-local
+/// and top-level), and non-engine integration test crate root retains the
+/// unconditional prohibition (not merely the absence of the weakened form — the
+/// attribute must be present).
+///
+/// `crates/franken-engine/tests/*.rs` is tracked separately for burn-down
+/// under `bd-rc-2026-11-11-epic-g2vrp.5` and will be folded in once all
+/// remaining integration tests in that crate carry `#![forbid(unsafe_code)]`.
+#[test]
+fn crate_roots_declare_unconditional_forbid() {
+    let roots = enforced_crate_roots();
     assert!(!roots.is_empty(), "expected workspace crate roots");
 
     let mut missing = Vec::new();
@@ -431,9 +429,26 @@ fn crate_roots_declare_unconditional_forbid() {
     }
     assert!(
         missing.is_empty(),
-        "every library, binary, example, benchmark, and non-engine integration test root must declare unconditional #![forbid(unsafe_code)], violations:\n  {}",
+        "every library, binary, example, benchmark, fuzz target, and non-engine integration test root must declare unconditional #![forbid(unsafe_code)], violations:\n  {}",
         missing.join("\n  ")
     );
+}
+
+#[test]
+fn crate_roots_gate_covers_all_workspace_and_root_fuzz_targets() {
+    let root = workspace_root();
+    let roots = enforced_crate_roots();
+    for required in [
+        root.join("crates/franken-extension-host/fuzz/fuzz_targets/flow_label_authority_gate.rs"),
+        root.join("crates/franken-engine/fuzz/fuzz_targets/parse_js_ts.rs"),
+        root.join("fuzz/fuzz_targets/decode_dos.rs"),
+    ] {
+        assert!(
+            roots.contains(&required),
+            "expected fuzz target root to be enforced by crate_roots_declare_unconditional_forbid: {}",
+            required.display()
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

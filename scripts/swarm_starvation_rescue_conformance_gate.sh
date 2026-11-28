@@ -141,10 +141,24 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for swarm starvation rescue conformance gating\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for swarm starvation rescue conformance gating\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 \
+  && ! command -v shasum >/dev/null 2>&1 \
+  && ! command -v openssl >/dev/null 2>&1 \
+  && ! command -v python3 >/dev/null 2>&1; then
+  printf 'sha256sum, shasum, openssl, or python3 is required for swarm starvation rescue conformance gating\n' >&2
   exit 2
 fi
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  fi
+}
 if ! command -v grep >/dev/null 2>&1; then
   printf 'grep is required for swarm starvation rescue conformance gating\n' >&2
   exit 2
@@ -178,7 +192,7 @@ matrix_normalized="${run_dir}/swarm_starvation_rescue_scenario_matrix.normalized
 : >"$checked_commands_jsonl"
 
 printf './scripts/swarm_starvation_rescue_conformance_gate.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -437,9 +451,9 @@ if [[ -s "$gate_failures_jsonl" ]]; then
   exit_code=42
 fi
 
-plan_hash="$(jq -cS . "$plan_normalized" | sha256sum | awk '{print $1}')"
-input_hash="$(jq -cS . "$input_normalized" | sha256sum | awk '{print $1}')"
-matrix_hash="$(jq -cS . "$matrix_normalized" | sha256sum | awk '{print $1}')"
+plan_hash="$(jq -cS . "$plan_normalized" | sha256_stdin)"
+input_hash="$(jq -cS . "$input_normalized" | sha256_stdin)"
+matrix_hash="$(jq -cS . "$matrix_normalized" | sha256_stdin)"
 
 jq -n \
   --slurpfile plan "$plan_normalized" \
@@ -522,7 +536,7 @@ jq -n \
      }
    }' >"$core_path"
 
-report_hash="$(jq -cS . "$core_path" | sha256sum | awk '{print $1}')"
+report_hash="$(jq -cS . "$core_path" | sha256_stdin)"
 report_id="swarm-starvation-rescue-conformance-${report_hash:0:16}"
 
 jq \

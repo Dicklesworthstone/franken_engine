@@ -135,10 +135,24 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for swarm starvation rescue input normalization\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for swarm starvation rescue input normalization\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 \
+  && ! command -v shasum >/dev/null 2>&1 \
+  && ! command -v openssl >/dev/null 2>&1 \
+  && ! command -v python3 >/dev/null 2>&1; then
+  printf 'sha256sum, shasum, openssl, or python3 is required for swarm starvation rescue input normalization\n' >&2
   exit 2
 fi
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  fi
+}
 if ! is_int "$now_epoch_seconds" || ! is_int "$stale_after_seconds"; then
   printf 'now/stale thresholds must be non-negative integers\n' >&2
   exit 64
@@ -164,7 +178,7 @@ capacity_forecast_normalized="${run_dir}/swarm_capacity_forecast.normalized.json
 slo_receipt_normalized="${run_dir}/swarm_slo_threshold_receipt.normalized.json"
 
 printf './scripts/swarm_starvation_rescue_input_normalizer.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -456,9 +470,9 @@ input_hash="$(
       admission_budget_plan: ($admission[0]),
       capacity_forecast: ($capacity[0]),
       slo_threshold_receipt: ($slo[0])
-    }' | jq -cS . | sha256sum | awk '{print $1}'
+    }' | jq -cS . | sha256_stdin
 )"
-report_hash="$(jq -cS . "$core_path" | sha256sum | awk '{print $1}')"
+report_hash="$(jq -cS . "$core_path" | sha256_stdin)"
 report_id="swarm-starvation-rescue-input-${report_hash:0:16}"
 
 jq \

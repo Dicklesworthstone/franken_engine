@@ -154,7 +154,7 @@ fi
 
 : >"$events_path"
 printf './scripts/idea_wizard_xiii_claim_promotion_gate.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"

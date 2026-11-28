@@ -92,11 +92,27 @@ find_shell_scripts() {
 }
 
 find_candidate_shell_scripts() {
-  find_shell_scripts | xargs -r grep -lE 'cargo[[:space:]]+(check|test|clippy|fmt|build|run)' || true
+  local -a scripts=()
+  local script_path
+  while IFS= read -r script_path; do
+    [[ -n "$script_path" ]] && scripts+=("$script_path")
+  done < <(find_shell_scripts)
+  if [[ "${#scripts[@]}" -eq 0 ]]; then
+    return 0
+  fi
+  grep -lE 'cargo[[:space:]]+(check|test|clippy|fmt|build|run)' "${scripts[@]}" || true
 }
 
 find_candidate_cargo_lines() {
-  find_shell_scripts | xargs -r grep -nE 'cargo[[:space:]]+(check|test|clippy|fmt|build|run)' || true
+  local -a scripts=()
+  local script_path
+  while IFS= read -r script_path; do
+    [[ -n "$script_path" ]] && scripts+=("$script_path")
+  done < <(find_shell_scripts)
+  if [[ "${#scripts[@]}" -eq 0 ]]; then
+    return 0
+  fi
+  grep -nHE 'cargo[[:space:]]+(check|test|clippy|fmt|build|run)' "${scripts[@]}" || true
 }
 
 is_ignorable_line() {

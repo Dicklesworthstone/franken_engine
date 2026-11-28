@@ -281,7 +281,11 @@ for match in ${discovered_dependency_matches[@]+"${discovered_dependency_matches
   )
 done
 
-printf '%s\n' "${commands_run[@]}" >"$commands_path"
+if [[ "${#commands_run[@]}" -gt 0 ]]; then
+  printf '%s\n' "${commands_run[@]}" >"$commands_path"
+else
+  : >"$commands_path"
+fi
 
 if [[ "${#dependency_entries[@]}" -eq 0 ]]; then
   dependency_entries_json='[]'

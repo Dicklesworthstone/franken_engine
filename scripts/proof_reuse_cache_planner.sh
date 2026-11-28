@@ -169,20 +169,24 @@ paths_overlap() {
   [[ "$left" == "$right" || "$left" == "$right"/* || "$right" == "$left"/* ]]
 }
 
-changed_paths_json="$(
-  printf '%s\n' "${changed_paths[@]:-}" | while IFS= read -r raw_path; do
-    [[ -n "$raw_path" ]] || continue
-    repo_relative_path "$raw_path"
-  done | json_array_from_lines
-)"
+if [[ "${#changed_paths[@]}" -gt 0 ]]; then
+  changed_paths_json="$(
+    printf '%s\n' "${changed_paths[@]}" | while IFS= read -r raw_path; do
+      [[ -n "$raw_path" ]] || continue
+      repo_relative_path "$raw_path"
+    done | json_array_from_lines
+  )"
+else
+  changed_paths_json="[]"
+fi
 
 {
   printf './scripts/proof_reuse_cache_planner.sh --proof-index-json %q' "$proof_index_json"
   printf ' --expected-source-revision %q' "$expected_source_revision"
-  for path in "${changed_paths[@]:-}"; do
+  for path in ${changed_paths[@]+"${changed_paths[@]}"}; do
     printf ' --changed-path %q' "$path"
   done
-  for report in "${freshness_reports[@]:-}"; do
+  for report in ${freshness_reports[@]+"${freshness_reports[@]}"}; do
     printf ' --freshness-report %q' "$report"
   done
   printf '\n'
@@ -235,7 +239,7 @@ if [[ "${#freshness_reports[@]}" -eq 0 ]]; then
   write_event "freshness_reports_missing" "no proof freshness reports were supplied"
 fi
 
-for report_path in "${freshness_reports[@]:-}"; do
+for report_path in ${freshness_reports[@]+"${freshness_reports[@]}"}; do
   normalized_report_path="$(repo_relative_path "$report_path")"
   if [[ ! -f "$report_path" ]]; then
     append_json "$freshness_reports_jsonl" "$(jq -nc \
@@ -382,7 +386,7 @@ if [[ -z "$index_parse_error" ]]; then
     invalidated_paths=()
     while IFS= read -r covered_path; do
       [[ -n "$covered_path" ]] || continue
-      for changed_path in "${changed_paths[@]:-}"; do
+      for changed_path in ${changed_paths[@]+"${changed_paths[@]}"}; do
         normalized_changed="$(repo_relative_path "$changed_path")"
         if paths_overlap "$covered_path" "$normalized_changed"; then
           invalidated_paths+=("$normalized_changed")
@@ -398,8 +402,10 @@ if [[ -z "$index_parse_error" ]]; then
         printf '%s\n' "$path" >>"$invalidated_paths_jsonl"
       done < <(printf '%s\n' "${invalidated_paths[@]}" | LC_ALL=C sort -u)
       invalidated_paths=(${sorted_invalidated_paths[@]+"${sorted_invalidated_paths[@]}"})
+      invalidated_paths_json="$(printf '%s\n' "${invalidated_paths[@]}" | json_array_from_lines)"
+    else
+      invalidated_paths_json="[]"
     fi
-    invalidated_paths_json="$(printf '%s\n' "${invalidated_paths[@]:-}" | json_array_from_lines)"
 
     classification="hit"
     classification_reason="fresh proof artifact may be reused"

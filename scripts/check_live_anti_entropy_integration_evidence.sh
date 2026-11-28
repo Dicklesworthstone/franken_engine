@@ -107,7 +107,7 @@ run_rch_cargo() {
   echo "==> $command_text"
   if [[ "$use_local_ci_runner" == true ]]; then
     if ! env -u CARGO_ENCODED_RUSTFLAGS \
-      "${timeout_prefix[@]}" \
+      ${timeout_prefix[@]+"${timeout_prefix[@]}"} \
       env -u CARGO_ENCODED_RUSTFLAGS \
       "RUSTUP_TOOLCHAIN=${toolchain}" \
       "RUSTFLAGS=${rustflags}" \
@@ -123,7 +123,7 @@ run_rch_cargo() {
   fi
 
   if ! env -u CARGO_ENCODED_RUSTFLAGS \
-    "${timeout_prefix[@]}" \
+    ${timeout_prefix[@]+"${timeout_prefix[@]}"} \
     "$rch_bin" exec --require-remote -- env -u CARGO_ENCODED_RUSTFLAGS \
     "RUSTUP_TOOLCHAIN=${toolchain}" \
     "RUSTFLAGS=${rustflags}" \

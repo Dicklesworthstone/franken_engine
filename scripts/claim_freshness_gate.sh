@@ -162,7 +162,7 @@ done
 : >"$events_path"
 : >"$checks_jsonl"
 printf './scripts/claim_freshness_gate.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"

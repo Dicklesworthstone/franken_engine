@@ -134,9 +134,13 @@ json_array_from_lines() {
   jq -R 'select(length > 0)' | jq -s .
 }
 
-changed_paths_json="$(
-  printf '%s\n' "${changed_paths[@]:-}" | json_array_from_lines
-)"
+if [[ "${#changed_paths[@]}" -gt 0 ]]; then
+  changed_paths_json="$(
+    printf '%s\n' "${changed_paths[@]}" | json_array_from_lines
+  )"
+else
+  changed_paths_json="[]"
+fi
 
 write_event() {
   local event="$1"
@@ -220,7 +224,7 @@ first_changed_overlap() {
   local covered path
 
   while IFS= read -r covered; do
-    for path in "${changed_paths[@]:-}"; do
+    for path in ${changed_paths[@]+"${changed_paths[@]}"}; do
       if paths_overlap "$covered" "$path"; then
         printf '%s -> %s\n' "$path" "$covered"
         return 0
@@ -238,7 +242,7 @@ write_commands() {
     [[ -n "$expected_schema_version" ]] && printf ' --expected-schema-version %q' "$expected_schema_version"
     [[ -n "$superseding_artifact" ]] && printf ' --superseding-artifact %q' "$superseding_artifact"
     printf ' --now-ms %q' "$now_ms"
-    for path in "${changed_paths[@]:-}"; do
+    for path in ${changed_paths[@]+"${changed_paths[@]}"}; do
       printf ' --changed-path %q' "$path"
     done
     printf '\n'

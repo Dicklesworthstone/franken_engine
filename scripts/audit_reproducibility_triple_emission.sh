@@ -78,7 +78,7 @@ main() {
         printf 'total_gates: %d\nenv_json_emitters: %d\nmanifest_json_emitters: %d\nrepro_lock_emitters: %d\nfull_triple_emitters: %d\nno_emission: %d\n' \
             "$total" "$env_yes" "$manifest_yes" "$repro_yes" "$all_three" "$none"
     elif [[ "$format" == "json" ]]; then
-        for row in "${rows[@]}"; do
+        for row in ${rows[@]+"${rows[@]}"}; do
             IFS='|' read -r name e m r <<<"$row"
             jq -n \
                 --arg script "$name" \
@@ -90,7 +90,7 @@ main() {
     else
         echo "| Gate Script | env.json | manifest.json | repro.lock |"
         echo "|---|---|---|---|"
-        for row in "${rows[@]}"; do
+        for row in ${rows[@]+"${rows[@]}"}; do
             IFS='|' read -r name e m r <<<"$row"
             echo "| ${name} | ${e} | ${m} | ${r} |"
         done

@@ -73,8 +73,22 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for proof reuse admission planning\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for proof reuse admission planning\n' >&2
+sha256_hex() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  else
+    return 127
+  fi
+}
+
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1 && ! command -v openssl >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+  printf 'sha256sum, shasum, openssl, or python3 is required for proof reuse admission planning\n' >&2
   exit 2
 fi
 if [[ -z "$proof_index_json" || ! -f "$proof_index_json" ]]; then
@@ -86,7 +100,7 @@ if ! jq empty "$proof_index_json" >/dev/null 2>&1; then
   printf 'invalid proof index JSON: %s\n' "$proof_index_json" >&2
   exit 64
 fi
-for report in "${freshness_reports[@]}"; do
+for report in ${freshness_reports[@]+"${freshness_reports[@]}"}; do
   if [[ ! -f "$report" ]]; then
     printf 'freshness report not found: %s\n' "$report" >&2
     exit 64
@@ -153,7 +167,7 @@ write_event() {
 }
 
 printf './scripts/proof_reuse_admission_bundle.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -164,10 +178,10 @@ planner_cmd=(
   --expected-source-revision "$expected_source_revision"
   --output-dir "$planner_dir"
 )
-for path in "${changed_paths[@]:-}"; do
+for path in ${changed_paths[@]+"${changed_paths[@]}"}; do
   [[ -n "$path" ]] && planner_cmd+=(--changed-path "$path")
 done
-for report in "${freshness_reports[@]}"; do
+for report in ${freshness_reports[@]+"${freshness_reports[@]}"}; do
   [[ -n "$report" ]] && planner_cmd+=(--freshness-report "$report")
 done
 
@@ -191,7 +205,7 @@ if [[ ! -f "${planner_dir}/proof_cache_plan.json" ]]; then
   exit 64
 fi
 
-for report in "${freshness_reports[@]}"; do
+for report in ${freshness_reports[@]+"${freshness_reports[@]}"}; do
   [[ -n "$report" ]] || continue
   jq -nc \
     --arg report_path "$(repo_relative_path "$report")" \
@@ -200,12 +214,16 @@ for report in "${freshness_reports[@]}"; do
 done
 jq -s '.' "$freshness_reports_jsonl" >"$freshness_reports_path"
 
-changed_paths_json="$(
-  printf '%s\n' "${changed_paths[@]:-}" | while IFS= read -r raw_path; do
-    [[ -n "$raw_path" ]] || continue
-    repo_relative_path "$raw_path"
-  done | json_array_from_lines
-)"
+if [[ "${#changed_paths[@]}" -gt 0 ]]; then
+  changed_paths_json="$(
+    printf '%s\n' "${changed_paths[@]}" | while IFS= read -r raw_path; do
+      [[ -n "$raw_path" ]] || continue
+      repo_relative_path "$raw_path"
+    done | json_array_from_lines
+  )"
+else
+  changed_paths_json="[]"
+fi
 
 jq -n \
   --slurpfile plan "${planner_dir}/proof_cache_plan.json" \
@@ -387,7 +405,7 @@ jq -n \
     }
   ' >"$bundle_core"
 
-bundle_hash="$(jq -cS '{source_revision,expected_source_revision,changed_paths,admission_rows,admission_decision}' "$bundle_core" | sha256sum | awk '{print substr($1, 1, 16)}')"
+bundle_hash="$(jq -cS '{source_revision,expected_source_revision,changed_paths,admission_rows,admission_decision}' "$bundle_core" | sha256_hex | awk '{print substr($1, 1, 16)}')"
 jq --arg bundle_id "proof-reuse-admission-${bundle_hash}" '. + {bundle_id:$bundle_id}' "$bundle_core" >"$bundle_tmp"
 mv "$bundle_tmp" "$bundle_path"
 jq -c '.admission_rows[]?' "$bundle_path" >"$admission_rows_path"

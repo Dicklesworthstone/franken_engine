@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Enrichment integration tests for `proof_specialization_receipt` module.
 //!
 //! Covers: Copy/Clone semantics, BTreeSet ordering, serde roundtrips,

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::proof_artifact::{ProofArtifactError, validate_event_json_line};
 
 #[test]

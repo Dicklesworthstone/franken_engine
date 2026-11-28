@@ -94,8 +94,8 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for swarm proof broker no-mock drill\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for swarm proof broker no-mock drill\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+  printf 'sha256sum or shasum is required for swarm proof broker no-mock drill\n' >&2
   exit 2
 fi
 case "$mode" in
@@ -380,7 +380,7 @@ jq -n \
     }
   ' >"$bundle_tmp"
 
-bundle_hash="$(jq -cS '{case_id,mode,decision,fail_closed_reasons,trace_ids,component_summaries,truth_gate_report}' "$bundle_tmp" | sha256sum | awk '{print $1}')"
+bundle_hash="$(jq -cS '{case_id,mode,decision,fail_closed_reasons,trace_ids,component_summaries,truth_gate_report}' "$bundle_tmp" | { if command -v sha256sum >/dev/null 2>&1; then sha256sum; elif command -v shasum >/dev/null 2>&1; then shasum -a 256; else python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'; fi; } | awk '{print $1}')"
 jq --arg bundle_hash "$bundle_hash" '. + {bundle_hash: $bundle_hash}' "$bundle_tmp" >"$bundle_path"
 
 jq '.trace_ids' "$bundle_path" >"$trace_ids_path"

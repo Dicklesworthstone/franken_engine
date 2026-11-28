@@ -28,7 +28,7 @@ export TZ=UTC LC_ALL=C LANG=C
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 project_dir="$(cd "${script_dir}/../.." && pwd)"
-cd "${project_dir}"
+cd "${project_dir}" || exit 2
 
 command -v jq >/dev/null 2>&1 || { echo "ERROR: jq required" >&2; exit 2; }
 
@@ -54,18 +54,28 @@ cleanup()  { restore 2>/dev/null || true; rm -rf "${snap_dir}"; }
 trap cleanup EXIT
 snapshot
 
-declare -A pre_sha
-for f in "${touched[@]}"; do pre_sha["$f"]="$(sha256sum "$f" | cut -d' ' -f1)"; done
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  fi
+}
+
+pre_sha=()
+for f in "${touched[@]}"; do pre_sha+=("$(sha256_file "$f")"); done
 
 drill_run_root="$(mktemp -d)"
 fail=0
 case_no=0
 
-# run_capstone_into <dir> ; echoes overall verdict; sets CAP_EXIT
+# run_capstone_into <dir> ; echoes overall verdict
 run_capstone_into() {
   local d="$1"
-  "${capstone}" ci "$d" >"${d}.log" 2>&1
-  CAP_EXIT=$?
+  "${capstone}" ci "$d" >"${d}.log" 2>&1 || true
   jq -r '.verdict' "${d}/run_manifest.json" 2>/dev/null || echo "MISSING_MANIFEST"
 }
 
@@ -141,12 +151,14 @@ restore
 
 # Restore + verify byte-identical.
 echo "[4] verifying every touched file restored byte-for-byte"
-for f in "${touched[@]}"; do
-  now="$(sha256sum "$f" | cut -d' ' -f1)"
-  if [[ "$now" == "${pre_sha[$f]}" ]]; then
+for idx in "${!touched[@]}"; do
+  f="${touched[$idx]}"
+  expected_sha="${pre_sha[$idx]}"
+  now="$(sha256_file "$f")"
+  if [[ "$now" == "$expected_sha" ]]; then
     echo "  PASS: ${f} restored (sha256 ${now:0:12}...)"
   else
-    echo "  FAIL: ${f} NOT restored (pre=${pre_sha[$f]:0:12} now=${now:0:12})" >&2
+    echo "  FAIL: ${f} NOT restored (pre=${expected_sha:0:12} now=${now:0:12})" >&2
     fail=1
   fi
 done

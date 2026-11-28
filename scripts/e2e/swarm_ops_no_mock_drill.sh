@@ -77,8 +77,8 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for swarm ops no-mock drill\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for swarm ops no-mock drill\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+  printf 'sha256sum or shasum is required for swarm ops no-mock drill\n' >&2
   exit 2
 fi
 if [[ -z "$source_revision" ]]; then
@@ -459,7 +459,7 @@ write_truth_report() {
         }' >"$truth_path"
 
   local truth_hash
-  truth_hash="$(jq -cS 'del(.artifact_paths)' "$truth_path" | sha256sum | awk '{print $1}')"
+  truth_hash="$(jq -cS 'del(.artifact_paths)' "$truth_path" | { if command -v sha256sum >/dev/null 2>&1; then sha256sum; elif command -v shasum >/dev/null 2>&1; then shasum -a 256; else python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'; fi; } | awk '{print $1}')"
   jq -n \
     --arg schema_version "franken-engine.swarm-ops-no-mock-drill-trace-ids.v1" \
     --arg run_id "$run_id" \

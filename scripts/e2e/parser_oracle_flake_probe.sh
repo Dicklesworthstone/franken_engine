@@ -44,6 +44,17 @@ receipt_consumer_action_for_manifest() {
   fi
 }
 
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  fi
+}
+
 reference_sha=""
 for run_index in $(seq 1 "$iterations"); do
   run_root="${probe_root}/run_${run_index}"
@@ -76,7 +87,7 @@ for run_index in $(seq 1 "$iterations"); do
     exit 1
   fi
 
-  current_sha="$(sha256sum "$relation_report_path" | awk '{print $1}')"
+  current_sha="$(sha256_file "$relation_report_path")"
   if [[ -z "$reference_sha" ]]; then
     reference_sha="$current_sha"
     continue

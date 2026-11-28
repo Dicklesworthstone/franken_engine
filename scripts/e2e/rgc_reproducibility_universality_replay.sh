@@ -65,7 +65,17 @@ manifest="${run_dir}/run_manifest.json"
 echo "==> replaying reproducibility-universality bundle: ${run_dir}"
 
 sha256_of() {
-  if [[ -f "$1" ]]; then sha256sum "$1" | awk '{print $1}'; else printf '' | sha256sum | awk '{print $1}'; fi
+  if [[ -f "$1" ]]; then
+    if command -v sha256sum >/dev/null 2>&1; then
+      sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+      shasum -a 256 "$1" | awk '{print $1}'
+    else
+      python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+    fi
+  else
+    printf 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n'
+  fi
 }
 
 result_count="$(jq '.results | length' "$manifest")"

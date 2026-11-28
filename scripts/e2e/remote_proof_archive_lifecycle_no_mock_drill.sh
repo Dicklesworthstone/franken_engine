@@ -747,7 +747,7 @@ run_drill() {
       salvage_pinned_gc_block: .[2]
     }
   ' "${scenario_reports[@]}" >"$input_bundle"
-  input_hash="$(sha256sum "$input_bundle" | awk '{print $1}')"
+  input_hash="$(if command -v sha256sum >/dev/null 2>&1; then sha256sum "$input_bundle" | awk '{print $1}'; elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$input_bundle" | awk '{print $1}'; else python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$input_bundle"; fi)"
 
   jq -n \
     --arg input_hash "$input_hash" \
@@ -774,7 +774,7 @@ run_drill() {
     }
   ' >"${report_json}.core"
 
-  drill_hash="$(jq -cS . "${report_json}.core" | sha256sum | awk '{print $1}')"
+  drill_hash="$(jq -cS . "${report_json}.core" | { if command -v sha256sum >/dev/null 2>&1; then sha256sum; elif command -v shasum >/dev/null 2>&1; then shasum -a 256; else python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'; fi; } | awk '{print $1}')"
   jq \
     --arg drill_hash "$drill_hash" \
     --arg report_path "$report_json" \

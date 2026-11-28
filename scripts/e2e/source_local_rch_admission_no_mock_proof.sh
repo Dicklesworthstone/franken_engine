@@ -86,10 +86,29 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for source-local rch no-mock proof\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for source-local rch no-mock proof\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+  printf 'sha256sum or shasum is required for source-local rch no-mock proof\n' >&2
   exit 2
 fi
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  fi
+}
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  fi
+}
 if ! command -v timeout >/dev/null 2>&1; then
   printf 'timeout is required for source-local rch no-mock proof\n' >&2
   exit 2
@@ -116,12 +135,12 @@ write_event() {
 }
 
 source_revision="$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || printf unknown)"
-source_hash="$(sha256sum "${repo_root}/${covered_path}" | awk '{print $1}')"
-cargo_lock_hash="$(sha256sum "${repo_root}/Cargo.lock" | awk '{print $1}')"
-dependency_root_hash="$(printf '%s\n%s\n%s\n%s\n' "$source_hash" "$cargo_lock_hash" "$package" "$target_kind" | sha256sum | awk '{print $1}')"
+source_hash="$(sha256_file "${repo_root}/${covered_path}")"
+cargo_lock_hash="$(sha256_file "${repo_root}/Cargo.lock")"
+dependency_root_hash="$(printf '%s\n%s\n%s\n%s\n' "$source_hash" "$cargo_lock_hash" "$package" "$target_kind" | sha256_stdin)"
 cargo_command="cargo test -p ${package} --${target_kind} ${test_filter} -- --exact --nocapture"
 rch_command="env -u CARGO_ENCODED_RUSTFLAGS rch exec -- env -u CARGO_ENCODED_RUSTFLAGS CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR=${target_dir} RUSTFLAGS=$(printf '%q' "$rustflags") ${cargo_command}"
-command_fingerprint="$(printf '%s\n%s\n%s\n%s\n%s\n%s\n' "$source_revision" "$cargo_lock_hash" "$dependency_root_hash" "$target_dir" "$rustflags" "$cargo_command" | sha256sum | awk '{print $1}')"
+command_fingerprint="$(printf '%s\n%s\n%s\n%s\n%s\n%s\n' "$source_revision" "$cargo_lock_hash" "$dependency_root_hash" "$target_dir" "$rustflags" "$cargo_command" | sha256_stdin)"
 
 jq -n \
   --arg schema_version "franken-engine.source-local-rch-validation-request.v1" \

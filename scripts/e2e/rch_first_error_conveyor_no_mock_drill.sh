@@ -73,10 +73,20 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for the first-error conveyor no-mock drill\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for the first-error conveyor no-mock drill\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+  printf 'sha256sum or shasum is required for the first-error conveyor no-mock drill\n' >&2
   exit 2
 fi
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  fi
+}
 if [[ -z "$source_revision" ]]; then
   source_revision="$(git -C "$root_dir" rev-parse HEAD 2>/dev/null || printf unknown)"
 fi
@@ -341,7 +351,7 @@ write_hash_index() {
   : >"$tsv_path"
   while IFS= read -r -d '' file; do
     rel="${file#"${base_dir}"/}"
-    digest="$(sha256sum "$file" | awk '{print $1}')"
+    digest="$(sha256_file "$file")"
     printf '%s\t%s\n' "$digest" "$rel" >>"$tsv_path"
   done < <(find "$base_dir" -type f ! -name 'artifact_hashes.json' ! -name 'artifact_hashes.json.tsv' ! -name 'artifact_hashes.json.tmp' -print0 | sort -z)
   jq -R -s --arg schema_version "franken-engine.rch-first-error-conveyor-no-mock-drill-artifact-hashes.v1" '

@@ -87,8 +87,8 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for the warehouse lifecycle no-mock drill\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for the warehouse lifecycle no-mock drill\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+  printf 'sha256sum or shasum is required for the warehouse lifecycle no-mock drill\n' >&2
   exit 2
 fi
 if [[ -z "$source_revision" ]]; then

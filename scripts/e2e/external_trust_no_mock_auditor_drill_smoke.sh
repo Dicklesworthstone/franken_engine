@@ -12,6 +12,17 @@ fi
 
 workdir="$(mktemp -d "${TMPDIR:-/tmp}/external-trust-auditor-drill-smoke.XXXXXX")"
 
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  fi
+}
+
 # 1. Fixture/replay mode must pass deterministically (overall_decision == pass)
 fixture_out="${workdir}/fixture_run"
 python3 scripts/external_trust_no_mock_auditor_drill.py \
@@ -54,7 +65,7 @@ tamper_contradict="${workdir}/tamper_contradictory_receipt"
 cp -R "${fixture_out}" "${tamper_contradict}"
 jq '.decision = "fail_closed" | .reason_codes = ["stale_artifact"]' \
   "${fixture_out}/stages/04_bundle_doctor_healthy.json" >"${tamper_contradict}/stages/04_bundle_doctor_healthy.json"
-new_sha="$(sha256sum "${tamper_contradict}/stages/04_bundle_doctor_healthy.json" | awk '{print $1}')"
+new_sha="$(sha256_file "${tamper_contradict}/stages/04_bundle_doctor_healthy.json")"
 jq --arg sha "${new_sha}" '
   .stages |= map(
     if .stage_id == "04_bundle_doctor_healthy" then
@@ -74,7 +85,7 @@ tamper_mock="${workdir}/tamper_mock_bypass"
 cp -R "${fixture_out}" "${tamper_mock}"
 jq '.decision = "supported" | .reason_codes = []' \
   "${fixture_out}/stages/06_bundle_doctor_mock_contaminated_fail_closed.json" >"${tamper_mock}/stages/06_bundle_doctor_mock_contaminated_fail_closed.json"
-mock_sha="$(sha256sum "${tamper_mock}/stages/06_bundle_doctor_mock_contaminated_fail_closed.json" | awk '{print $1}')"
+mock_sha="$(sha256_file "${tamper_mock}/stages/06_bundle_doctor_mock_contaminated_fail_closed.json")"
 jq --arg sha "${mock_sha}" '
   .stages |= map(
     if .stage_id == "06_bundle_doctor_mock_contaminated_fail_closed" then

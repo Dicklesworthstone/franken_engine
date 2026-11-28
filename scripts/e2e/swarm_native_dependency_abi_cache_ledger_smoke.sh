@@ -107,7 +107,7 @@ canonical_fingerprint_for_case() {
       header_paths,
       abi_fingerprint
     }))
-  }' "$input_path" | sha256sum | awk '{print $1}'
+  }' "$input_path" | { if command -v sha256sum >/dev/null 2>&1; then sha256sum; elif command -v shasum >/dev/null 2>&1; then shasum -a 256; else python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'; fi; } | awk '{print $1}'
 }
 
 materialize_case_input() {

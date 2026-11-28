@@ -2,8 +2,8 @@
 source: crates/franken-engine/tests/baseline_interpreter_conformance.rs
 expression: actual
 ---
-total=391
-unique=391
+total=394
+unique=394
 duplicates=0
 
 builtin:AggregateError
@@ -77,6 +77,8 @@ builtin:CryptoCreateCipheriv
 builtin:CryptoCreateDecipheriv
 builtin:CryptoCreateHash
 builtin:CryptoCreateHmac
+builtin:CryptoCreateSign
+builtin:CryptoCreateVerify
 builtin:CryptoGenerateKeyPairSync
 builtin:CryptoGetCiphers
 builtin:CryptoGetHashes
@@ -364,6 +366,7 @@ builtin:Url
 builtin:UrlFileUrlToPath
 builtin:UrlFormat
 builtin:UrlParse
+builtin:UrlResolveObjectUrl
 builtin:UrlSearchParams
 builtin:UtilFormat
 builtin:UtilInspect

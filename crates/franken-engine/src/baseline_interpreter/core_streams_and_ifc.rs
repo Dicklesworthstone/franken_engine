@@ -12719,15 +12719,27 @@ impl InterpreterCore {
         )?;
         self.register_module_export("default", export_value.clone())?;
         if let Value::Object(object_id) = export_value {
-            let properties = self
-                .heap
-                .get(object_id.0 as usize)
-                .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?
-                .properties
-                .exact_entries()
-                .into_iter()
-                .map(|(key, value)| (key, value.clone()))
-                .collect::<Vec<_>>();
+            let properties = {
+                let object = self
+                    .heap
+                    .get(object_id.0 as usize)
+                    .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?;
+                // Node CJS-to-ESM interop never expands an exported Array's
+                // element indices ("0", "1", ...) or non-enumerable "length"
+                // into named ESM exports; only `default` is published. Skipping
+                // arrays also avoids O(N^2) namespace copying and metered
+                // export budget exhaustion on large CommonJS data arrays.
+                if object.is_array {
+                    Vec::new()
+                } else {
+                    object
+                        .properties
+                        .exact_entries()
+                        .into_iter()
+                        .map(|(key, value)| (key, value.clone()))
+                        .collect::<Vec<_>>()
+                }
+            };
             for (key, value) in properties {
                 if key.as_str() == Some("default") {
                     continue;

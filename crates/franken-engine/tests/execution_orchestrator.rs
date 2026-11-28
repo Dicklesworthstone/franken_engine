@@ -3906,6 +3906,58 @@ fn required_module_is_parsed_under_the_configured_parser_budget() {
     assert_eq!(console_lines(&result), ["40000"]);
 }
 
+/// Exporting an Array from CommonJS exposes `default` to ESM without copying
+/// element indices (`"0"`, `"1"`, ...) or non-enumerable `"length"` into the
+/// module namespace, while plain object exports retain their named exports.
+#[test]
+fn commonjs_array_export_does_not_leak_indices_into_esm_namespace() {
+    let root = tempfile::tempdir().expect("module root tempdir");
+    std::fs::write(
+        root.path().join("arr.cjs"),
+        "module.exports = [10, 20, 30];\n",
+    )
+    .expect("array cjs module");
+    std::fs::write(
+        root.path().join("obj.cjs"),
+        "module.exports = { answer: 42 };\n",
+    )
+    .expect("object cjs module");
+    let entry = root.path().join("entry.mjs");
+    std::fs::write(
+        &entry,
+        concat!(
+            "import * as arrNs from './arr.cjs';\n",
+            "import * as objNs from './obj.cjs';\n",
+            "console.log(Object.keys(arrNs).join(','));\n",
+            "console.log(String(arrNs.default.length) + ':' + String(arrNs.default[1]));\n",
+            "console.log(String(arrNs['0']) + ':' + String(arrNs.length));\n",
+            "console.log(String(objNs.answer) + ':' + String(objNs.default.answer));\n",
+        ),
+    )
+    .expect("entry module");
+
+    let mut package = simple_package(
+        "ext-cjs-array-namespace",
+        &std::fs::read_to_string(&entry).expect("read entry"),
+    );
+    package.source_file = Some(entry.display().to_string());
+    package.module_root = Some(root.path().display().to_string());
+    package.capabilities.push("module_load".to_string());
+    package.capabilities.push("builtin".to_string());
+
+    let result = ExecutionOrchestrator::new(OrchestratorConfig {
+        parse_goal: ParseGoal::Module,
+        ..OrchestratorConfig::default()
+    })
+    .execute(&package)
+    .expect("ESM import of CJS array and object modules must succeed");
+
+    assert_eq!(
+        console_lines(&result),
+        ["default", "3:20", "undefined:undefined", "42:42"]
+    );
+}
+
 /// A declared root widens containment only to itself: imports that escape the
 /// DECLARED root still fail closed, even when the target exists on disk.
 #[test]
@@ -4231,7 +4283,7 @@ fn active_plas_runtime_witness_with_fixture(
             .meta("parse_goal", "script");
     }
     if include_console {
-        for tag in ["console", "heap_allocate", "builtin"] {
+        for tag in ["console:log", "heap_allocate", "builtin"] {
             let capability = Capability::new(tag);
             builder = builder.require(capability.clone()).proof(ProofObligation {
                 capability,
@@ -4323,6 +4375,9 @@ fn assert_plas_runtime_refusal(
     expected_detail: &str,
 ) {
     use frankenengine_engine::storage_adapter::{EventContext, StoreKind, StoreQuery};
+    use frankenengine_engine::typed_persistence_models::{
+        PlasWitnessEntry, TypedStorageAdapterExt,
+    };
 
     let error = orch.execute(package).expect_err("witness must fail closed");
     let OrchestratorError::CapabilityWitnessRejected { detail } = error.primary_error() else {
@@ -4336,9 +4391,14 @@ fn assert_plas_runtime_refusal(
     assert!(orch.last_failed_console_output().is_empty());
     assert!(orch.last_failed_host_effect_journal().is_empty());
     let context = EventContext::new("witness-read", "witness-read", "witness-read").unwrap();
+    let query = StoreQuery {
+        key_prefix: Some(format!("typed/{}/", StoreKind::PlasWitness.as_str())),
+        metadata_filters: BTreeMap::new(),
+        limit: None,
+    };
     assert!(
         orch.storage_adapter_mut()
-            .query(StoreKind::PlasWitness, &StoreQuery::default(), &context)
+            .query_typed::<PlasWitnessEntry>(&query, &context)
             .expect("inspect witness persistence")
             .is_empty(),
         "refused witness must not enter the typed witness store"

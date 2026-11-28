@@ -90,6 +90,26 @@ fn do_while_keyword_trivia_preserves_sequence_order_and_completion() {
 }
 
 #[test]
+fn do_while_rejects_next_line_outside_comments_and_literals() {
+    for source in [
+        "do\u{0085}{}while(false);",
+        "do \u{0085}value++;while(false);",
+        "do/**/\u{0085}value++;while(false);",
+    ] {
+        assert!(
+            CanonicalEs2020Parser
+                .parse(source, ParseGoal::Script)
+                .is_err(),
+            "non-ECMAScript whitespace must be rejected: {source:?}"
+        );
+    }
+    assert_output(
+        "do/*\u{0085}*/{console.log('\u{0085}');}while(false);",
+        &["\u{0085}"],
+    );
+}
+
+#[test]
 fn all_three_for_clauses_preserve_sequence_effects() {
     assert_output(
         r#"

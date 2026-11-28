@@ -8,8 +8,9 @@
 //! explicit `type: "json"` attribute become default-only ESM assets. Installed
 //! ESM packages use browser/import exports conditions and bounded package
 //! metadata; legacy packages may select their explicit ESM module entry.
-//! Computed imports, CommonJS, other attributes, and other non-code assets are
-//! refused.
+//! Strict CommonJS providers are captured as inert factories with separate ESM
+//! facades. Literal require calls preserve lazy evaluation, cycles and shared
+//! exports; computed/ambient require and synchronous require of ESM are refused.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -21,8 +22,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ast::{ExportKind, Expression, ImportClause, Statement};
 use crate::baseline_interpreter::{
-    MAX_PACKAGE_MANIFEST_BYTES, ModuleResolutionFailureReason, PackageManifest,
-    resolve_browser_package,
+    BrowserModuleFormat, MAX_PACKAGE_MANIFEST_BYTES, ModuleResolutionFailureReason,
+    PackageManifest, resolve_browser_package, resolve_browser_require_file,
 };
 use crate::capability::RuntimeCapability;
 use crate::hash_tiers::ContentHash;
@@ -34,12 +35,15 @@ use crate::module_resolver::{
     validate_import_attributes,
 };
 use crate::parser::{CanonicalEs2020Parser, Es2020Parser};
+use crate::react_commonjs::{
+    CommonJsAnalysis, analyze_commonjs, emit_commonjs_facade, emit_commonjs_factory,
+};
 use crate::react_compilation_pipeline::{
     ReactCompileConfig, ReactInputLanguage, compile_react_module,
 };
 
 pub const REACT_CLIENT_BUILD_SCHEMA_VERSION: &str = "franken-engine.react-client-build.v1";
-const EXTENSIONS: &[&str] = &["js", "mjs", "jsx", "ts", "mts", "tsx"];
+const EXTENSIONS: &[&str] = &["js", "mjs", "cjs", "jsx", "ts", "mts", "tsx"];
 
 /// Explicit inputs to an offline client build. `entry` is relative to the
 /// caller's working directory; `project_root` bounds every captured source.
@@ -94,6 +98,17 @@ pub struct ReactClientPackageInput {
     pub source_hash: ContentHash,
 }
 
+/// An inert CommonJS factory. Its source is also represented by a public ESM
+/// facade in `modules`; consumers publish and verify both artifacts together.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReactClientSupportingAsset {
+    pub source_path: String,
+    pub asset_path: String,
+    pub code: String,
+    pub source_map: Option<String>,
+    pub output_hash: ContentHash,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReactClientBuild {
     pub schema_version: String,
@@ -106,6 +121,8 @@ pub struct ReactClientBuild {
     /// Empty graphs retain the original v1 identity and serialized shape.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub package_inputs: Vec<ReactClientPackageInput>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supporting_assets: Vec<ReactClientSupportingAsset>,
     /// The complete explicit provider configuration; no default CDN is chosen.
     pub import_map: BTreeMap<String, String>,
 }
@@ -152,6 +169,30 @@ impl ReactClientBuild {
                 return Err(malformed());
             }
         }
+        if self
+            .supporting_assets
+            .windows(2)
+            .any(|pair| pair[0].source_path >= pair[1].source_path)
+        {
+            return Err(malformed());
+        }
+        for asset in &self.supporting_assets {
+            let origin = self
+                .modules
+                .iter()
+                .find(|module| module.source_path == asset.source_path);
+            if asset.asset_path != commonjs_factory_path(&asset.source_path)
+                || !origin.is_some_and(|module| {
+                    module.dependencies.iter().any(|dependency| {
+                        !dependency.external && dependency.target == asset.asset_path
+                    })
+                })
+                || !paths.insert(asset.asset_path.as_str())
+                || asset.output_hash != ContentHash::compute(asset.code.as_bytes())
+            {
+                return Err(malformed());
+            }
+        }
         if !paths.contains(self.entry_asset.as_str()) {
             return Err(malformed());
         }
@@ -174,6 +215,7 @@ impl ReactClientBuild {
                 &self.import_map,
                 &self.modules,
                 &self.package_inputs,
+                &self.supporting_assets,
             )?
         {
             return Err(malformed());
@@ -276,16 +318,59 @@ impl CapturedPackages {
     }
 }
 
+struct ClientSourceRequest<'a> {
+    referrer: &'a Path,
+    specifier: &'a str,
+    require: bool,
+}
+
 fn resolve_client_source(
-    referrer: &Path,
-    specifier: &str,
+    request: ClientSourceRequest<'_>,
     root: &Path,
     packages: &mut CapturedPackages,
     source_bytes: &mut usize,
     max_source_bytes: usize,
-) -> BuildResult<PathBuf> {
-    if specifier.starts_with("./") || specifier.starts_with("../") {
-        return resolve_local_source(referrer, specifier, root);
+) -> BuildResult<(PathBuf, BrowserModuleFormat)> {
+    let ClientSourceRequest {
+        referrer,
+        specifier,
+        require,
+    } = request;
+    if specifier.starts_with("./")
+        || specifier.starts_with("../")
+        || (require && matches!(specifier, "." | ".."))
+    {
+        let path = if require {
+            if specifier.contains(['\\', '?', '#', '%']) || specifier.chars().any(char::is_control)
+            {
+                return Err(ReactClientBuildError::new(
+                    "FE-REACT-BUILD-SPECIFIER",
+                    "invalid relative CommonJS specifier",
+                ));
+            }
+            let candidate = referrer.parent().ok_or_else(outside_root)?.join(specifier);
+            resolve_browser_require_file(
+                &candidate,
+                specifier.ends_with('/')
+                    || specifier.ends_with("/.")
+                    || specifier.ends_with("/..")
+                    || matches!(specifier, "." | ".."),
+                &mut |directory| {
+                    packages.read_manifest(directory, root, source_bytes, max_source_bytes)
+                },
+                &|path| confined_file(path, root),
+                &|reason| {
+                    ReactClientBuildError::new(
+                        "FE-REACT-BUILD-MISSING",
+                        format!("{specifier}: {reason}"),
+                    )
+                },
+            )?
+        } else {
+            resolve_local_source(referrer, specifier, root)?
+        };
+        let format = local_source_format(&path, root, packages, source_bytes, max_source_bytes)?;
+        return Ok((path, format));
     }
     if specifier.is_empty()
         || specifier.starts_with(['.', '/'])
@@ -305,13 +390,14 @@ fn resolve_client_source(
         specifier,
         referrer,
         root,
+        require,
         &mut |directory| packages.read_manifest(directory, root, source_bytes, max_source_bytes),
         &|path| confined_file(path, root),
         &|reason| match reason {
             ModuleResolutionFailureReason::ModuleNotFound => ReactClientBuildError::new(
                 "FE-REACT-BUILD-EXTERNAL",
                 format!(
-                    "cannot resolve installed ESM package '{specifier}'; declare --external {specifier}=<HTTP(S)-module-URL> or install it inside the project root",
+                    "cannot resolve installed package '{specifier}'; declare --external {specifier}=<HTTP(S)-module-URL> or install it inside the project root",
                 ),
             ),
             reason => ReactClientBuildError::new(
@@ -320,7 +406,7 @@ fn resolve_client_source(
             ),
         },
     )?;
-    let path = confined_file(&target, root)?;
+    let path = confined_file(&target.path, root)?;
     if path
         .to_str()
         .is_some_and(|name| name.ends_with(".d.ts") || name.ends_with(".d.mts"))
@@ -330,7 +416,142 @@ fn resolve_client_source(
             "package entry selects a declaration file instead of runtime code",
         ));
     }
-    Ok(path)
+    Ok((path, target.format))
+}
+
+fn local_source_format(
+    path: &Path,
+    root: &Path,
+    packages: &mut CapturedPackages,
+    source_bytes: &mut usize,
+    max_source_bytes: usize,
+) -> BuildResult<BrowserModuleFormat> {
+    match path.extension().and_then(|extension| extension.to_str()) {
+        Some("cjs") => return Ok(BrowserModuleFormat::CommonJs),
+        Some("mjs" | "mts" | "jsx" | "ts" | "tsx") => {
+            return Ok(BrowserModuleFormat::EsModule);
+        }
+        Some("json") => return Ok(BrowserModuleFormat::Unspecified),
+        _ => {}
+    }
+    for directory in path.parent().ok_or_else(outside_root)?.ancestors() {
+        if !directory.starts_with(root)
+            || directory
+                .file_name()
+                .is_some_and(|name| name == "node_modules")
+        {
+            break;
+        }
+        if let Some(manifest) =
+            packages.read_manifest(directory, root, source_bytes, max_source_bytes)?
+        {
+            return Ok(match manifest.browser_format() {
+                BrowserModuleFormat::CommonJs => BrowserModuleFormat::CommonJsFallback,
+                format => format,
+            });
+        }
+    }
+    Ok(BrowserModuleFormat::Unspecified)
+}
+
+struct PendingCommonJs {
+    source: String,
+    analysis: CommonJsAnalysis,
+    dependencies: BTreeMap<String, String>,
+    json: bool,
+}
+
+fn commonjs_error(error: crate::react_commonjs::CommonJsError) -> ReactClientBuildError {
+    ReactClientBuildError::new(error.code, error.message)
+}
+
+fn record_format_hint(
+    hints: &mut BTreeMap<PathBuf, BrowserModuleFormat>,
+    path: &Path,
+    format: BrowserModuleFormat,
+) -> BuildResult<()> {
+    if !matches!(
+        format,
+        BrowserModuleFormat::Unspecified | BrowserModuleFormat::CommonJsFallback
+    ) {
+        if let Some(previous) = hints.get(path)
+            && *previous != format
+        {
+            return Err(ReactClientBuildError::new(
+                "FE-REACT-BUILD-FORMAT",
+                "one canonical source was selected with conflicting module formats",
+            ));
+        }
+        hints.insert(path.to_path_buf(), format);
+    }
+    Ok(())
+}
+
+fn is_commonjs_source(source: &str, path: &Path, format: BrowserModuleFormat) -> BuildResult<bool> {
+    match format {
+        BrowserModuleFormat::CommonJs => return Ok(true),
+        BrowserModuleFormat::EsModule => return Ok(false),
+        BrowserModuleFormat::Unspecified | BrowserModuleFormat::CommonJsFallback => {}
+    }
+    if matches!(
+        path.extension().and_then(|extension| extension.to_str()),
+        Some("ts" | "tsx" | "jsx")
+    ) {
+        return Ok(false);
+    }
+    fn uses_wrapper(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Object(fields) => {
+                if fields
+                    .get("Identifier")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|name| matches!(name, "require" | "module" | "exports"))
+                {
+                    return true;
+                }
+                fields.iter().any(|(key, value)| {
+                    !(matches!(key.as_str(), "property" | "key")
+                        && fields.get("computed") == Some(&serde_json::Value::Bool(false)))
+                        && uses_wrapper(value)
+                })
+            }
+            serde_json::Value::Array(values) => values.iter().any(uses_wrapper),
+            _ => false,
+        }
+    }
+    if let Ok(tree) = CanonicalEs2020Parser.parse_with_options(
+        source,
+        crate::ast::ParseGoal::Module,
+        &crate::react_commonjs::commonjs_parser_options(),
+    ) {
+        if tree
+            .body
+            .iter()
+            .any(|statement| matches!(statement, Statement::Import(_) | Statement::Export(_)))
+        {
+            return Ok(false);
+        }
+        if uses_wrapper(&serde_json::to_value(tree).map_err(serialization_error)?) {
+            return Ok(true);
+        }
+        // Module-only syntax such as import.meta or top-level await can
+        // identify ESM even without an import/export declaration. Keep the
+        // compiler's existing Module interpretation when Script rejects it.
+        if CanonicalEs2020Parser
+            .parse_with_options(
+                source,
+                crate::ast::ParseGoal::Script,
+                &crate::react_commonjs::commonjs_parser_options(),
+            )
+            .is_err()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(format == BrowserModuleFormat::CommonJsFallback
+        || path
+            .components()
+            .any(|component| component.as_os_str() == "node_modules"))
 }
 
 #[derive(Debug)]
@@ -390,12 +611,100 @@ pub fn build_react_client(config: &ReactClientBuildConfig) -> BuildResult<ReactC
     let mut packages = CapturedPackages::default();
     let mut output_bytes = 0usize;
     let mut resolver = DeterministicModuleResolver::new("/");
+    let mut format_hints = BTreeMap::new();
+    let mut commonjs = BTreeMap::<String, PendingCommonJs>::new();
+    let mut json_sources = BTreeMap::new();
 
     while let Some(path) = queue.pop_front() {
         let name = source_name(&path, &root)?;
         let language = source_language(&path)?;
         let source = read_bounded_source(&path, config.max_source_bytes - source_bytes)?;
         source_bytes += source.len();
+        let format = match format_hints.get(&path) {
+            Some(format) => *format,
+            None => local_source_format(
+                &path,
+                &root,
+                &mut packages,
+                &mut source_bytes,
+                config.max_source_bytes,
+            )?,
+        };
+        let is_commonjs = language.is_some() && is_commonjs_source(&source, &path, format)?;
+        if language.is_some() {
+            record_format_hint(
+                &mut format_hints,
+                &path,
+                if is_commonjs {
+                    BrowserModuleFormat::CommonJs
+                } else {
+                    BrowserModuleFormat::EsModule
+                },
+            )?;
+        }
+        if is_commonjs {
+            let analysis = analyze_commonjs(&source, &name, commonjs_environment(config))
+                .map_err(commonjs_error)?;
+            let mut dependencies = BTreeMap::new();
+            let mut definition = ModuleDefinition::new(ModuleSyntax::CommonJs, source.clone())
+                .require_capability(RuntimeCapability::ModuleLoad)
+                .with_provenance(name.clone());
+            for specifier in &analysis.requires {
+                if config.externals.contains_key(specifier) {
+                    return Err(ReactClientBuildError::new(
+                        "FE-REACT-BUILD-COMMONJS",
+                        format!(
+                            "{name}: synchronous require('{specifier}') cannot load an external ESM provider"
+                        ),
+                    ));
+                }
+                let (dependency, format) = resolve_client_source(
+                    ClientSourceRequest {
+                        referrer: &path,
+                        specifier,
+                        require: true,
+                    },
+                    &root,
+                    &mut packages,
+                    &mut source_bytes,
+                    config.max_source_bytes,
+                )?;
+                record_format_hint(&mut format_hints, &dependency, format)?;
+                let dependency_name = source_name(&dependency, &root)?;
+                definition.dependencies.push(ModuleDependency::new(
+                    format!("/{dependency_name}"),
+                    ImportStyle::Require,
+                ));
+                dependencies.insert(specifier.clone(), dependency_name);
+                if queued.insert(dependency.clone()) {
+                    if queued.len() > config.max_modules {
+                        return Err(ReactClientBuildError::new(
+                            "FE-REACT-BUILD-LIMIT",
+                            "module count exceeds the build budget",
+                        ));
+                    }
+                    queue.push_back(dependency);
+                }
+            }
+            resolver
+                .register_workspace_module(format!("/{name}"), definition)
+                .map_err(|error| {
+                    ReactClientBuildError::new("FE-REACT-BUILD-RESOLVE", error.to_string())
+                })?;
+            commonjs.insert(
+                name,
+                PendingCommonJs {
+                    source,
+                    analysis,
+                    dependencies,
+                    json: false,
+                },
+            );
+            continue;
+        }
+        if language.is_none() {
+            json_sources.insert(name.clone(), source.clone());
+        }
         let mut compile_config = config.compile.clone();
         compile_config.lowering_config.source_file = Some(name.clone());
         let (generated_code, source_map, syntax) = match language {
@@ -490,14 +799,18 @@ pub fn build_react_client(config: &ReactClientBuildConfig) -> BuildResult<ReactC
                     validate_client_import(ModuleSyntax::EsModule, &import, &name)?;
                     (url.clone(), specifier.to_string(), true)
                 } else {
-                    let dependency = resolve_client_source(
-                        &path,
-                        specifier,
+                    let (dependency, format) = resolve_client_source(
+                        ClientSourceRequest {
+                            referrer: &path,
+                            specifier,
+                            require: false,
+                        },
                         &root,
                         &mut packages,
                         &mut source_bytes,
                         config.max_source_bytes,
                     )?;
+                    record_format_hint(&mut format_hints, &dependency, format)?;
                     let dependency_syntax = if source_language(&dependency)?.is_none() {
                         ModuleSyntax::Json
                     } else {
@@ -614,6 +927,212 @@ pub fn build_react_client(config: &ReactClientBuildConfig) -> BuildResult<ReactC
         );
     }
 
+    // JSON required by a CommonJS module must share one identity with ESM
+    // default imports. Replace its direct ESM producer with one lazy factory
+    // and a facade; ordinary JSON-only ESM graphs keep their existing bytes.
+    let required_json: BTreeSet<_> = commonjs
+        .values()
+        .flat_map(|pending| pending.dependencies.values())
+        .filter(|name| json_sources.contains_key(*name))
+        .cloned()
+        .collect();
+    for name in required_json {
+        let previous = modules.remove(&name).expect("captured JSON module");
+        output_bytes -= previous.code.len() + previous.source_map.as_ref().map_or(0, String::len);
+        commonjs.insert(
+            name.clone(),
+            PendingCommonJs {
+                source: json_sources.remove(&name).expect("captured JSON source"),
+                analysis: CommonJsAnalysis::default(),
+                dependencies: BTreeMap::new(),
+                json: true,
+            },
+        );
+    }
+    for (name, pending) in &commonjs {
+        for dependency in pending.dependencies.values() {
+            if !commonjs.contains_key(dependency) {
+                return Err(ReactClientBuildError::new(
+                    "FE-REACT-BUILD-COMMONJS",
+                    format!("{name}: synchronous require of ES module {dependency} is unsupported"),
+                ));
+            }
+        }
+    }
+    let mut export_names: BTreeMap<_, _> = commonjs
+        .iter()
+        .map(|(name, pending)| (name.clone(), pending.analysis.named_exports.clone()))
+        .collect();
+    // Propagate each discovered export once per edge, including through cycles.
+    // Bound the names before expanding facades: a cyclic reexport graph cannot
+    // multiply a large export set without paying the existing output budget.
+    let mut reverse_reexports = BTreeMap::<&str, BTreeSet<&str>>::new();
+    for (name, pending) in &commonjs {
+        for request in &pending.analysis.reexports {
+            if let Some(dependency) = pending.dependencies.get(request) {
+                reverse_reexports
+                    .entry(dependency)
+                    .or_default()
+                    .insert(name);
+            }
+        }
+    }
+    let mut names_to_publish = VecDeque::new();
+    let mut export_name_bytes = 0usize;
+    for (module, names) in &export_names {
+        for name in names {
+            export_name_bytes = export_name_bytes
+                .checked_add(name.len())
+                .filter(|bytes| *bytes <= config.max_output_bytes)
+                .ok_or_else(|| {
+                    ReactClientBuildError::new(
+                        "FE-REACT-BUILD-LIMIT",
+                        "CommonJS export names exceed the output budget",
+                    )
+                })?;
+            names_to_publish.push_back((module.clone(), name.clone()));
+        }
+    }
+    while let Some((module, name)) = names_to_publish.pop_front() {
+        if let Some(dependents) = reverse_reexports.get(module.as_str()) {
+            for dependent in dependents {
+                let target = export_names
+                    .get_mut(*dependent)
+                    .expect("captured CommonJS names");
+                if !target.contains(&name) {
+                    export_name_bytes = export_name_bytes
+                        .checked_add(name.len())
+                        .filter(|bytes| *bytes <= config.max_output_bytes)
+                        .ok_or_else(|| {
+                            ReactClientBuildError::new(
+                                "FE-REACT-BUILD-LIMIT",
+                                "CommonJS reexports exceed the output budget",
+                            )
+                        })?;
+                    target.insert(name.clone());
+                    names_to_publish.push_back(((*dependent).to_string(), name.clone()));
+                }
+            }
+        }
+    }
+    let mut supporting_assets = Vec::new();
+    if queued.len().saturating_add(commonjs.len()) > config.max_modules {
+        return Err(ReactClientBuildError::new(
+            "FE-REACT-BUILD-LIMIT",
+            "source modules and CommonJS factories exceed the build budget",
+        ));
+    }
+    for (name, pending) in &commonjs {
+        let dependencies: BTreeMap<_, _> = pending
+            .dependencies
+            .iter()
+            .map(|(specifier, target)| {
+                (
+                    specifier.clone(),
+                    relative_asset_url(&commonjs_factory_path(target)),
+                )
+            })
+            .collect();
+        let json_body;
+        let body = if pending.json {
+            let (json_code, _) = compile_json_module(
+                &pending.source,
+                name,
+                false,
+                config.max_output_bytes.saturating_sub(output_bytes),
+            )?;
+            let expression = json_code
+                .strip_suffix("export default __franken_json;\n")
+                .expect("JSON producer suffix");
+            json_body = format!("'use strict';\n{expression}module.exports = __franken_json;\n");
+            json_body.as_str()
+        } else {
+            pending.source.as_str()
+        };
+        let factory_path = commonjs_factory_path(name);
+        let mut factory =
+            emit_commonjs_factory(body, name, &dependencies, commonjs_environment(config))
+                .map_err(commonjs_error)?;
+        let source_map = config
+            .compile
+            .generate_source_maps
+            .then(|| {
+                commonjs_source_map(
+                    &pending.source,
+                    &factory,
+                    name,
+                    &factory_path,
+                    if pending.json { 2 } else { 0 },
+                )
+            })
+            .transpose()?;
+        if source_map.is_some() {
+            factory.push_str(&format!(
+                "\n//# sourceMappingURL={}.map\n",
+                factory_path
+                    .strip_prefix("modules/")
+                    .expect("factory prefix")
+            ));
+        }
+        let facade = emit_commonjs_facade(&relative_asset_url(&factory_path), &export_names[name])
+            .map_err(commonjs_error)?;
+        for code in [&factory, &facade] {
+            CanonicalEs2020Parser
+                .parse_with_options(
+                    code.as_str(),
+                    crate::ast::ParseGoal::Module,
+                    &crate::react_commonjs::commonjs_parser_options(),
+                )
+                .map_err(|error| {
+                    ReactClientBuildError::new("FE-REACT-BUILD-EMIT", format!("{name}: {error}"))
+                })?;
+        }
+        output_bytes = output_bytes
+            .checked_add(factory.len())
+            .and_then(|size| size.checked_add(facade.len()))
+            .and_then(|size| size.checked_add(source_map.as_ref().map_or(0, String::len)))
+            .ok_or_else(|| {
+                ReactClientBuildError::new("FE-REACT-BUILD-LIMIT", "CommonJS output size overflow")
+            })?;
+        if output_bytes > config.max_output_bytes {
+            return Err(ReactClientBuildError::new(
+                "FE-REACT-BUILD-LIMIT",
+                "generated CommonJS output exceeds the build budget",
+            ));
+        }
+        let mut published_dependencies = vec![ReactClientDependency {
+            specifier: relative_asset_url(&factory_path),
+            target: factory_path.clone(),
+            external: false,
+        }];
+        published_dependencies.extend(pending.dependencies.iter().map(|(specifier, target)| {
+            ReactClientDependency {
+                specifier: specifier.clone(),
+                target: asset_path(target),
+                external: false,
+            }
+        }));
+        supporting_assets.push(ReactClientSupportingAsset {
+            source_path: name.clone(),
+            asset_path: factory_path,
+            output_hash: ContentHash::compute(factory.as_bytes()),
+            code: factory,
+            source_map,
+        });
+        modules.insert(
+            name.clone(),
+            ReactClientModuleAsset {
+                source_path: name.clone(),
+                asset_path: asset_path(name),
+                source_hash: ContentHash::compute(pending.source.as_bytes()),
+                output_hash: ContentHash::compute(facade.as_bytes()),
+                code: facade,
+                source_map: None,
+                dependencies: published_dependencies,
+            },
+        );
+    }
+
     // Exercise the same capability-aware closed-world resolver used by native
     // execution. Every local edge is re-authorized, including repeated edges
     // and cycles; filesystem discovery never stands in for this check.
@@ -670,11 +1189,13 @@ pub fn build_react_client(config: &ReactClientBuildConfig) -> BuildResult<ReactC
             &config.externals,
             &modules,
             &package_inputs,
+            &supporting_assets,
         )?,
         entry_asset,
         config_hash,
         modules,
         package_inputs,
+        supporting_assets,
         import_map: config.externals.clone(),
     };
     build.verify_integrity()?;
@@ -687,8 +1208,19 @@ fn graph_identity_hash(
     externals: &BTreeMap<String, String>,
     modules: &[ReactClientModuleAsset],
     package_inputs: &[ReactClientPackageInput],
+    supporting_assets: &[ReactClientSupportingAsset],
 ) -> BuildResult<ContentHash> {
-    let identity = if package_inputs.is_empty() {
+    let identity = if !supporting_assets.is_empty() {
+        serde_json::to_vec(&(
+            REACT_CLIENT_BUILD_SCHEMA_VERSION,
+            entry,
+            config_hash,
+            externals,
+            modules,
+            package_inputs,
+            supporting_assets,
+        ))
+    } else if package_inputs.is_empty() {
         serde_json::to_vec(&(
             REACT_CLIENT_BUILD_SCHEMA_VERSION,
             entry,
@@ -957,12 +1489,12 @@ fn compile_json_module(
 fn source_language(path: &Path) -> BuildResult<Option<ReactInputLanguage>> {
     match path.extension().and_then(|extension| extension.to_str()) {
         Some("ts" | "tsx" | "mts") => Ok(Some(ReactInputLanguage::Tsx)),
-        Some("js" | "jsx" | "mjs") => Ok(Some(ReactInputLanguage::Jsx)),
+        Some("js" | "jsx" | "mjs" | "cjs") => Ok(Some(ReactInputLanguage::Jsx)),
         Some("json") => Ok(None),
         _ => Err(ReactClientBuildError::new(
             "FE-REACT-BUILD-FORMAT",
             format!(
-                "{}: client builds accept local ESM JS/JSX/TS/TSX and explicitly typed JSON dependencies; CommonJS and other non-code assets are unsupported",
+                "{}: client builds accept ESM JS/JSX/TS/TSX, strict CommonJS JavaScript, and JSON dependencies; other non-code assets are unsupported",
                 path.display(),
             ),
         )),
@@ -1077,6 +1609,59 @@ fn asset_path(name: &str) -> String {
         "modules/{}.mjs",
         ContentHash::compute(name.as_bytes()).to_hex()
     )
+}
+
+fn commonjs_factory_path(name: &str) -> String {
+    format!(
+        "modules/{}.cjs.mjs",
+        ContentHash::compute(name.as_bytes()).to_hex()
+    )
+}
+
+fn relative_asset_url(asset: &str) -> String {
+    format!(
+        "./{}",
+        asset.strip_prefix("modules/").expect("module asset prefix")
+    )
+}
+
+fn commonjs_environment(config: &ReactClientBuildConfig) -> &'static str {
+    match config.compile.lowering_config.build_mode {
+        crate::react_jsx_lowering::BuildMode::Production => "production",
+        crate::react_jsx_lowering::BuildMode::Development => "development",
+    }
+}
+
+fn commonjs_source_map(
+    source: &str,
+    generated: &str,
+    name: &str,
+    asset: &str,
+    extra_body_lines: usize,
+) -> BuildResult<String> {
+    let marker = crate::react_commonjs::COMMONJS_SOURCE_MARKER;
+    let start = generated.find(marker).ok_or_else(invalid_map)? + marker.len();
+    let first_line = line_offsets(&generated[..start]).len() - 1 + extra_body_lines;
+    let mut mappings = ";".repeat(first_line);
+    // The original body is contiguous and unindented in the factory. A BOM
+    // is removed before parsing; hashbang-to-comment replacement keeps columns.
+    let first_column = i64::from(source.starts_with('\u{feff}') && extra_body_lines == 0);
+    mappings.push_str(&encode_vlq(&[0, 0, 0, first_column]));
+    let mut previous_column = first_column;
+    for offset in line_offsets(source).into_iter().skip(1) {
+        if offset == source.len() {
+            break;
+        }
+        mappings.push(';');
+        mappings.push_str(&encode_vlq(&[0, 0, 1, -previous_column]));
+        previous_column = 0;
+    }
+    serde_json::to_string(&serde_json::json!({
+        "version": 3,
+        "file": asset.strip_prefix("modules/").unwrap_or(asset),
+        "sources": [name], "sourcesContent": [source], "names": [], "mappings": mappings,
+    }))
+    .map_err(serialization_error)
 }
 
 fn import_prefix(clause: &ImportClause) -> BuildResult<String> {
@@ -1677,6 +2262,330 @@ mod tests {
             ..ReactClientBuildConfig::default()
         };
         (directory, config)
+    }
+
+    #[test]
+    fn client_commonjs_selects_mode_and_require_conditions_without_eager_dependencies() {
+        let (_directory, mut config) = fixture(&[
+            (
+                "app.mjs",
+                "import runtime, { answer } from 'runtime'; export { runtime, answer };",
+            ),
+            (
+                "node_modules/runtime/package.json",
+                r##"{"type":"commonjs","exports":"./index.cjs","imports":{"#implementation":{"import":"./wrong.mjs","require":"./actual.cjs"}}}"##,
+            ),
+            (
+                "node_modules/runtime/index.cjs",
+                "'use strict'; if (process.env.NODE_ENV === 'production') module.exports = require('#implementation'); else module.exports = require('./absent-development.cjs');",
+            ),
+            (
+                "node_modules/runtime/actual.cjs",
+                "'use strict'; exports.answer = 42;",
+            ),
+            (
+                "node_modules/runtime/wrong.mjs",
+                "throw new Error('import condition must not be selected by require');",
+            ),
+        ]);
+        config.compile.generate_source_maps = true;
+        let build = build_react_client(&config).expect("strict installed CommonJS runtime");
+        assert_eq!(build.modules.len(), 3);
+        assert_eq!(build.supporting_assets.len(), 2);
+        assert!(build.import_map.is_empty());
+        let facade = build
+            .modules
+            .iter()
+            .find(|module| module.source_path.ends_with("index.cjs"))
+            .unwrap();
+        assert!(
+            facade.code.contains(" as answer"),
+            "reexported names reach the ESM facade"
+        );
+        assert!(
+            facade
+                .dependencies
+                .iter()
+                .any(|dependency| dependency.specifier == "#implementation"
+                    && dependency.target == asset_path("node_modules/runtime/actual.cjs"))
+        );
+        for factory in &build.supporting_assets {
+            assert!(factory.code.contains("export function __require()"));
+            let map: serde_json::Value =
+                serde_json::from_str(factory.source_map.as_ref().unwrap()).unwrap();
+            assert_eq!(map["sources"][0], factory.source_path);
+        }
+        build.verify_integrity().unwrap();
+        assert_eq!(build, build_react_client(&config).unwrap());
+        config.compile.lowering_config.build_mode =
+            crate::react_jsx_lowering::BuildMode::Development;
+        assert!(
+            build_react_client(&config)
+                .unwrap_err()
+                .message
+                .contains("absent-development")
+        );
+    }
+
+    #[test]
+    fn client_commonjs_cycles_and_json_imports_share_one_factory_per_source() {
+        let (_directory, config) = fixture(&[
+            (
+                "app.mjs",
+                "import a from './a.cjs'; import data from './data.json' with {type:'json'}; export {a, data};",
+            ),
+            (
+                "a.cjs",
+                "'use strict'; exports.name = 'a'; exports.peer = require('./b.cjs'); exports.data = require('./data.json');",
+            ),
+            (
+                "b.cjs",
+                "'use strict'; exports.name = 'b'; exports.peer = require('./a.cjs');",
+            ),
+            ("data.json", r#"{"__proto__":{"safe":true},"count":42}"#),
+        ]);
+        let build = build_react_client(&config).expect("cyclic strict providers and shared JSON");
+        assert_eq!(build.modules.len(), 4);
+        assert_eq!(build.supporting_assets.len(), 3);
+        let a = build
+            .supporting_assets
+            .iter()
+            .find(|asset| asset.source_path == "a.cjs")
+            .unwrap();
+        let b = build
+            .supporting_assets
+            .iter()
+            .find(|asset| asset.source_path == "b.cjs")
+            .unwrap();
+        let json = build
+            .supporting_assets
+            .iter()
+            .find(|asset| asset.source_path == "data.json")
+            .unwrap();
+        assert!(a.code.contains(&relative_asset_url(&b.asset_path)));
+        assert!(b.code.contains(&relative_asset_url(&a.asset_path)));
+        assert!(a.code.contains(&relative_asset_url(&json.asset_path)));
+        assert!(
+            json.code.contains("[\"__proto__\"]"),
+            "JSON data does not become a prototype setter"
+        );
+        assert!(
+            build
+                .modules
+                .iter()
+                .find(|module| module.source_path == "data.json")
+                .unwrap()
+                .code
+                .contains(&relative_asset_url(&json.asset_path))
+        );
+        build.verify_integrity().unwrap();
+    }
+
+    #[test]
+    fn client_commonjs_factories_obey_limits_and_cannot_disappear_from_a_verified_build() {
+        let (_directory, mut config) = fixture(&[
+            ("app.mjs", "export {default} from './value.cjs';"),
+            ("value.cjs", "'use strict'; module.exports = 42;"),
+        ]);
+        config.max_modules = 3;
+        let build = build_react_client(&config).unwrap();
+        config.max_modules = 2;
+        assert_eq!(
+            build_react_client(&config).unwrap_err().code,
+            "FE-REACT-BUILD-LIMIT"
+        );
+        config.max_modules = 3;
+        let output: usize = build
+            .modules
+            .iter()
+            .map(|module| module.code.len())
+            .sum::<usize>()
+            + build
+                .supporting_assets
+                .iter()
+                .map(|asset| asset.code.len())
+                .sum::<usize>();
+        config.max_output_bytes = output;
+        build_react_client(&config).expect("exact code-byte budget");
+        config.max_output_bytes -= 1;
+        assert_eq!(
+            build_react_client(&config).unwrap_err().code,
+            "FE-REACT-BUILD-LIMIT"
+        );
+        let mut missing = build.clone();
+        missing.supporting_assets.clear();
+        missing.graph_hash = graph_identity_hash(
+            &missing.entry_asset,
+            missing.config_hash,
+            &missing.import_map,
+            &missing.modules,
+            &missing.package_inputs,
+            &missing.supporting_assets,
+        )
+        .unwrap();
+        assert!(
+            missing.verify_integrity().is_err(),
+            "even rehashed graphs cannot omit a required factory"
+        );
+        let mut tampered = build;
+        tampered.supporting_assets[0]
+            .code
+            .push_str("\nthrow new Error('tampered');");
+        assert!(tampered.verify_integrity().is_err());
+    }
+
+    #[test]
+    fn client_commonjs_refuses_dynamic_loading_sloppy_source_and_sync_esm() {
+        for (source, code) in [
+            ("module.exports = 1;", "FE-REACT-BUILD-COMMONJS"),
+            (
+                "'use strict'; const name = './value.cjs'; module.exports = require(name);",
+                "FE-REACT-BUILD-COMMONJS",
+            ),
+            (
+                "'use strict'; module.exports = require('./esm.mjs');",
+                "FE-REACT-BUILD-COMMONJS",
+            ),
+            (
+                "'use strict'; module.exports = require('node:fs');",
+                "FE-REACT-BUILD-SPECIFIER",
+            ),
+        ] {
+            let (_directory, config) = fixture(&[
+                ("app.mjs", "export {default} from './entry.cjs';"),
+                ("entry.cjs", source),
+                ("esm.mjs", "export const value = 1;"),
+            ]);
+            assert_eq!(
+                build_react_client(&config).unwrap_err().code,
+                code,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn client_commonjs_format_does_not_depend_on_import_discovery_order() {
+        for source in [
+            "import './side.js'; import './entry.cjs';",
+            "import './entry.cjs'; import './side.js';",
+        ] {
+            let (_directory, config) = fixture(&[
+                ("app.mjs", source),
+                ("side.js", "'use strict'; globalThis.side = true;"),
+                ("entry.cjs", "'use strict'; require('./side.js');"),
+            ]);
+            assert!(
+                build_react_client(&config)
+                    .unwrap_err()
+                    .message
+                    .contains("synchronous require of ES module")
+            );
+        }
+    }
+
+    #[test]
+    fn client_local_esm_and_tsx_keep_compiler_semantics_in_commonjs_scopes() {
+        let (_directory, mut config) = fixture(&[
+            ("app.tsx", "export const app = <div>Hello</div>;"),
+            ("package.json", r#"{"type":"commonjs"}"#),
+        ]);
+        config.externals.insert(
+            "react/jsx-runtime".to_string(),
+            "https://example.test/jsx-runtime.mjs".to_string(),
+        );
+        let build = build_react_client(&config).expect("local TSX is an ESM compiler input");
+        assert!(build.supporting_assets.is_empty());
+
+        let (_directory, config) = fixture(&[
+            (
+                "app.js",
+                "import { value } from './value.js'; import side from './side.cjs'; export { value, side };",
+            ),
+            ("package.json", r#"{"type":"commonjs"}"#),
+            ("value.js", "export const value = 42;"),
+            (
+                "side.cjs",
+                "'use strict'; require('./effect.js'); module.exports = true;",
+            ),
+            ("effect.js", "'use strict'; globalThis.effect = true;"),
+        ]);
+        let build = build_react_client(&config).expect("local syntax and explicit scopes coexist");
+        assert_eq!(build.supporting_assets.len(), 2);
+        assert!(
+            build
+                .supporting_assets
+                .iter()
+                .any(|asset| asset.source_path == "effect.js")
+        );
+        assert!(
+            !build
+                .supporting_assets
+                .iter()
+                .any(|asset| asset.source_path == "value.js")
+        );
+    }
+
+    #[test]
+    fn client_commonjs_directory_requests_do_not_probe_files() {
+        for request in ["./directory/", "./directory/."] {
+            let source = format!("'use strict'; module.exports = require('{request}');");
+            let (_directory, config) = fixture(&[
+                ("app.mjs", "export { default } from './entry.cjs';"),
+                ("entry.cjs", &source),
+                (
+                    "directory/.js",
+                    "'use strict'; module.exports = 'wrong hidden file';",
+                ),
+                (
+                    "directory/..js",
+                    "'use strict'; module.exports = 'wrong dotted file';",
+                ),
+                (
+                    "directory.js",
+                    "'use strict'; module.exports = 'wrong sibling file';",
+                ),
+                ("directory/index.js", "'use strict'; exports.answer = 42;"),
+            ]);
+            let build = build_react_client(&config).expect("explicit directory require");
+            assert_eq!(build.modules.len(), 3);
+            assert!(
+                build
+                    .modules
+                    .iter()
+                    .any(|module| module.source_path == "directory/index.js")
+            );
+        }
+    }
+
+    #[test]
+    fn client_untyped_packages_keep_unambiguous_module_syntax() {
+        for source in ["console.log(import.meta.url);", "await Promise.resolve();"] {
+            let (_directory, config) = fixture(&[
+                ("app.mjs", "import 'provider';"),
+                (
+                    "node_modules/provider/package.json",
+                    r#"{"main":"./index.js"}"#,
+                ),
+                ("node_modules/provider/index.js", source),
+            ]);
+            let build = build_react_client(&config).expect("module-only syntax selects ESM");
+            assert!(build.supporting_assets.is_empty());
+        }
+        let (_directory, config) = fixture(&[
+            ("app.mjs", "import 'provider';"),
+            (
+                "node_modules/provider/package.json",
+                r#"{"main":"./index.js"}"#,
+            ),
+            (
+                "node_modules/provider/index.js",
+                "'use strict'; async function task() { await Promise.resolve(); } var text = 'import.meta';",
+            ),
+        ]);
+        let build =
+            build_react_client(&config).expect("nested await and string text remain CommonJS");
+        assert_eq!(build.supporting_assets.len(), 1);
     }
 
     #[test]
@@ -3136,6 +4045,7 @@ export const describe = async () => `loaded:${(await import('./lazy.js')).value}
             &tampered.import_map,
             &tampered.modules,
             &tampered.package_inputs,
+            &tampered.supporting_assets,
         )
         .unwrap();
         assert!(

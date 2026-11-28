@@ -16049,7 +16049,20 @@ fn parse_do_while_statement(
     span: SourceSpan,
     context: &mut ParseExecutionContext<'_>,
 ) -> ParseResult<Statement> {
-    let after_do = trim_directive_whitespace(statement.strip_prefix("do").unwrap_or(statement)).0;
+    let after_do = statement
+        .strip_prefix("do")
+        .unwrap_or(statement)
+        .trim_start_matches(|ch| ch != '\u{0085}' && is_directive_whitespace(ch));
+    // Comment stripping preserves NEXT LINE outside literals because it is
+    // not an ECMAScript whitespace token. Do not let generic trimming eat it.
+    if after_do.starts_with('\u{0085}') {
+        return Err(ParseError::new(
+            ParseErrorCode::InvalidSyntax,
+            "U+0085 is not ECMAScript whitespace after do",
+            context.source_label.to_string(),
+            Some(span),
+        ));
+    }
     // Body is a block or single statement, followed by "while(condition)"
     let (body_src, rest) = if after_do.starts_with('{') {
         let (inner, r) = extract_balanced(after_do, '{', '}').ok_or_else(|| {

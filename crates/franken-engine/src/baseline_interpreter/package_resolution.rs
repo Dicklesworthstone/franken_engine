@@ -91,6 +91,26 @@ enum PackageLookupMode {
     /// Offline browser builds select import/browser conditions and may use
     /// the conventional ESM `module` entry when no exports map exists.
     BrowserEsm,
+    /// Browser CommonJS factories select require/browser conditions without
+    /// acquiring any Node provider or ambient module search path.
+    BrowserCommonJs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BrowserModuleFormat {
+    /// No explicit package or extension contract; the build checks syntax.
+    Unspecified,
+    EsModule,
+    CommonJs,
+    /// Local .js inputs may still declare ESM syntax under a CommonJS scope,
+    /// as supported by the client compiler before package capture. Explicit
+    /// package targets and .cjs extensions use CommonJs instead.
+    CommonJsFallback,
+}
+
+pub(crate) struct BrowserPackageTarget {
+    pub path: PathBuf,
+    pub format: BrowserModuleFormat,
 }
 
 /// Package resolution can select a native provider as well as a source file.
@@ -251,6 +271,18 @@ impl PackageManifest {
             .as_ref()
             .and_then(serde_json::Value::as_str)
             .filter(|main| !main.is_empty())
+    }
+
+    pub(crate) fn browser_format(&self) -> BrowserModuleFormat {
+        match self
+            .module_type
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+        {
+            Some("module") => BrowserModuleFormat::EsModule,
+            Some("commonjs") => BrowserModuleFormat::CommonJs,
+            _ => BrowserModuleFormat::Unspecified,
+        }
     }
 }
 
@@ -825,6 +857,14 @@ struct PackageLookup<'a> {
     root: &'a Path,
     conditions: &'a [&'a str],
     mode: PackageLookupMode,
+    browser_format: Option<&'a std::cell::Cell<BrowserModuleFormat>>,
+}
+
+struct PackageFileSelection<'a> {
+    root: &'a Path,
+    mode: PackageLookupMode,
+    module_entry: bool,
+    browser_format: Option<&'a std::cell::Cell<BrowserModuleFormat>>,
 }
 
 /// Runtime and offline builds share package selection. Callers supply their
@@ -843,6 +883,7 @@ fn resolve_named_package_from<E>(
         root,
         conditions,
         mode,
+        browser_format,
     } = lookup;
     if let Some(native) = NativeBuiltinModule::from_specifier(specifier) {
         return Ok(ModuleResolutionTarget::Native(native));
@@ -867,9 +908,12 @@ fn resolve_named_package_from<E>(
         })?;
         return resolved_package_file(
             target,
-            root,
-            mode,
-            false,
+            PackageFileSelection {
+                root,
+                mode,
+                module_entry: false,
+                browser_format,
+            },
             read_manifest,
             confine_browser_file,
             failed,
@@ -907,9 +951,12 @@ fn resolve_named_package_from<E>(
                     })?;
             return resolved_package_file(
                 target,
-                root,
-                mode,
-                false,
+                PackageFileSelection {
+                    root,
+                    mode,
+                    module_entry: false,
+                    browser_format,
+                },
                 read_manifest,
                 confine_browser_file,
                 failed,
@@ -949,13 +996,25 @@ fn resolve_named_package_from<E>(
                     .map_err(|reason| failed(ModuleResolutionFailureReason::Other(reason)))?;
                 Some(package_dir.join(format!("./{decoded}")))
             };
-            let target =
+            let mut target =
                 found.ok_or_else(|| failed(ModuleResolutionFailureReason::ModuleNotFound))?;
+            if mode == PackageLookupMode::BrowserCommonJs {
+                target = resolve_browser_require_file(
+                    &target,
+                    !subpath.is_empty() && specifier.ends_with('/'),
+                    read_manifest,
+                    confine_browser_file,
+                    failed,
+                )?;
+            }
             return resolved_package_file(
                 target,
-                root,
-                mode,
-                module_entry.is_some(),
+                PackageFileSelection {
+                    root,
+                    mode,
+                    module_entry: module_entry.is_some(),
+                    browser_format,
+                },
                 read_manifest,
                 confine_browser_file,
                 failed,
@@ -971,40 +1030,86 @@ fn resolve_named_package_from<E>(
 
 fn resolved_package_file<E>(
     mut target: PathBuf,
-    root: &Path,
-    mode: PackageLookupMode,
-    module_entry: bool,
+    selection: PackageFileSelection<'_>,
     read_manifest: &mut impl FnMut(&Path) -> Result<Option<PackageManifest>, E>,
     confine_browser_file: &impl Fn(&Path) -> Result<PathBuf, E>,
     failed: &impl Fn(ModuleResolutionFailureReason) -> E,
 ) -> Result<ModuleResolutionTarget, E> {
+    let PackageFileSelection {
+        root,
+        mode,
+        module_entry,
+        browser_format,
+    } = selection;
     if !target.is_file() {
         return Err(failed(ModuleResolutionFailureReason::ModuleNotFound));
     }
-    if mode == PackageLookupMode::BrowserEsm {
+    if matches!(
+        mode,
+        PackageLookupMode::BrowserEsm | PackageLookupMode::BrowserCommonJs
+    ) {
         // Format belongs to the canonical target's nearest package scope,
         // which may differ from the manifest that selected this export.
         // Admit the target before consulting any of that scope's metadata.
         target = confine_browser_file(&target)?;
         let extension = target.extension().and_then(|extension| extension.to_str());
-        let declared_commonjs =
-            if !module_entry && matches!(extension, Some("js" | "jsx" | "ts" | "tsx")) {
-                let scope = package_scope(target.parent().unwrap_or(root), root, read_manifest)?;
-                scope
-                    .as_ref()
-                    .and_then(|(_, manifest)| manifest.module_type.as_ref())
-                    .and_then(serde_json::Value::as_str)
-                    == Some("commonjs")
-            } else {
-                false
-            };
-        if matches!(extension, Some("cjs" | "cts")) || declared_commonjs {
-            return Err(failed(ModuleResolutionFailureReason::Other(
-                "selected package target is CommonJS; client builds require an ESM entry or an explicit external provider".to_string(),
-            )));
+        let format = if matches!(extension, Some("cjs" | "cts")) {
+            BrowserModuleFormat::CommonJs
+        } else if module_entry || matches!(extension, Some("mjs" | "mts")) {
+            BrowserModuleFormat::EsModule
+        } else if matches!(extension, Some("js" | "jsx" | "ts" | "tsx")) {
+            let scope = package_scope(target.parent().unwrap_or(root), root, read_manifest)?;
+            scope
+                .as_ref()
+                .map_or(BrowserModuleFormat::Unspecified, |(_, manifest)| {
+                    manifest.browser_format()
+                })
+        } else {
+            BrowserModuleFormat::Unspecified
+        };
+        if let Some(selected) = browser_format {
+            selected.set(format);
         }
     }
     Ok(ModuleResolutionTarget::File(target))
+}
+
+/// CommonJS file/directory probing with the build's admitted metadata reader.
+/// Export-map targets do not call this helper: those paths remain exact.
+pub(crate) fn resolve_browser_require_file<E>(
+    candidate: &Path,
+    force_directory: bool,
+    read_manifest: &mut impl FnMut(&Path) -> Result<Option<PackageManifest>, E>,
+    confine_file: &impl Fn(&Path) -> Result<PathBuf, E>,
+    failed: &impl Fn(ModuleResolutionFailureReason) -> E,
+) -> Result<PathBuf, E> {
+    if !force_directory {
+        if candidate.is_file() {
+            return confine_file(candidate);
+        }
+        for extension in ["js", "json", "node"] {
+            let path = with_appended_extension(candidate, extension);
+            if path.is_file() {
+                return confine_file(&path);
+            }
+        }
+    }
+    if candidate.is_dir() {
+        // The reader confines package.json before opening it. The selected
+        // source is independently confined even when main names ../ paths.
+        if let Some(manifest) = read_manifest(candidate)?
+            && let Some(path) = resolve_manifest_main(candidate, &manifest)
+        {
+            return confine_file(&path);
+        }
+        for index in ["index.js", "index.json", "index.node"] {
+            let path = candidate.join(index);
+            if path.is_file() {
+                return confine_file(&path);
+            }
+        }
+    }
+    Err(failed(ModuleResolutionFailureReason::ModuleNotFound))
 }
 
 /// Resolve a browser package with canonical exports/imports semantics, using
@@ -1014,31 +1119,30 @@ pub(crate) fn resolve_browser_package<E>(
     specifier: &str,
     referrer: &Path,
     root: &Path,
+    require: bool,
     read_manifest: &mut impl FnMut(&Path) -> Result<Option<PackageManifest>, E>,
     confine_file: &impl Fn(&Path) -> Result<PathBuf, E>,
     failed: &impl Fn(ModuleResolutionFailureReason) -> E,
-) -> Result<PathBuf, E> {
+) -> Result<BrowserPackageTarget, E> {
     let start = referrer
         .parent()
         .filter(|directory| directory.starts_with(root))
         .ok_or_else(|| failed(ModuleResolutionFailureReason::MalformedSpecifier))?;
-    let conditions = ["browser", "import"];
+    let conditions = ["browser", if require { "require" } else { "import" }];
+    let mode = if require {
+        PackageLookupMode::BrowserCommonJs
+    } else {
+        PackageLookupMode::BrowserEsm
+    };
+    let format = std::cell::Cell::new(BrowserModuleFormat::Unspecified);
     fn resolve_named<E>(
-        specifier: &str,
-        start: &Path,
-        root: &Path,
+        lookup: PackageLookup<'_>,
         read_manifest: &mut impl FnMut(&Path) -> Result<Option<PackageManifest>, E>,
         confine_file: &impl Fn(&Path) -> Result<PathBuf, E>,
         failed: &impl Fn(ModuleResolutionFailureReason) -> E,
     ) -> Result<ModuleResolutionTarget, E> {
         resolve_named_package_from(
-            PackageLookup {
-                specifier,
-                start,
-                root,
-                conditions: &["browser", "import"],
-                mode: PackageLookupMode::BrowserEsm,
-            },
+            lookup,
             read_manifest,
             &mut |_, _| Ok(None),
             confine_file,
@@ -1057,16 +1161,29 @@ pub(crate) fn resolve_browser_package<E>(
         {
             ExportsTargetResolution::Found(path) => resolved_package_file(
                 path,
-                root,
-                PackageLookupMode::BrowserEsm,
-                false,
+                PackageFileSelection {
+                    root,
+                    mode,
+                    module_entry: false,
+                    browser_format: Some(&format),
+                },
                 read_manifest,
                 confine_file,
                 failed,
             )?,
-            ExportsTargetResolution::Package(target) => {
-                resolve_named(&target, &scope, root, read_manifest, confine_file, failed)?
-            }
+            ExportsTargetResolution::Package(target) => resolve_named(
+                PackageLookup {
+                    specifier: &target,
+                    start: &scope,
+                    root,
+                    conditions: &conditions,
+                    mode,
+                    browser_format: Some(&format),
+                },
+                read_manifest,
+                confine_file,
+                failed,
+            )?,
             ExportsTargetResolution::Excluded | ExportsTargetResolution::NoMatch => {
                 return Err(failed(
                     ModuleResolutionFailureReason::PackageImportNotDefined,
@@ -1074,10 +1191,25 @@ pub(crate) fn resolve_browser_package<E>(
             }
         }
     } else {
-        resolve_named(specifier, start, root, read_manifest, confine_file, failed)?
+        resolve_named(
+            PackageLookup {
+                specifier,
+                start,
+                root,
+                conditions: &conditions,
+                mode,
+                browser_format: Some(&format),
+            },
+            read_manifest,
+            confine_file,
+            failed,
+        )?
     };
     match target {
-        ModuleResolutionTarget::File(path) => Ok(path),
+        ModuleResolutionTarget::File(path) => Ok(BrowserPackageTarget {
+            path,
+            format: format.get(),
+        }),
         ModuleResolutionTarget::Native(_) => Err(failed(ModuleResolutionFailureReason::Other(
             "Node core modules require an explicit external provider in a client build".to_string(),
         ))),
@@ -1752,6 +1884,7 @@ impl InterpreterCore {
                 root,
                 conditions,
                 mode,
+                browser_format: None,
             },
             &mut |directory| self.read_contained_package_manifest(specifier, directory),
             &mut |path, directory| self.resolve_require_candidate(path, directory),
@@ -1854,13 +1987,14 @@ mod tests {
             "dual",
             &root.path().join("entry.mjs"),
             root.path(),
+            false,
             &mut read_package_manifest,
             &|path| path.canonicalize().map_err(|error| error.to_string()),
             &|reason| reason.to_string(),
         )
         .unwrap();
         assert_eq!(
-            browser.canonicalize().unwrap(),
+            browser.path.canonicalize().unwrap(),
             root.path()
                 .join("node_modules/dual/browser.mjs")
                 .canonicalize()
@@ -1890,6 +2024,7 @@ mod tests {
                     request,
                     &root.path().join("nested/entry.mjs"),
                     root.path(),
+                    false,
                     &mut read_package_manifest,
                     &|path| path.canonicalize().map_err(|error| error.to_string()),
                     &|reason| reason.to_string(),

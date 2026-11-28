@@ -35,6 +35,17 @@ fn newline_and_comment_after_do_keep_sequence_effects_and_loop_completion() {
 }
 
 #[test]
+fn do_while_does_not_treat_next_line_as_javascript_whitespace() {
+    for source in [
+        "do\u{0085}{}while(false);",
+        "do \u{0085}value++;while(false);",
+        "do/**/\u{0085}value++;while(false);",
+    ] {
+        assert!(HybridRouter::default().eval(source).is_err(), "{source:?}");
+    }
+}
+
+#[test]
 fn a_statement_after_a_do_while_condition_runs() {
     let source = r#"
 var out = [];

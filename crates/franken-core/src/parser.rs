@@ -14284,6 +14284,16 @@ fn parse_do_while_statement(
     context: &mut ParseExecutionContext<'_>,
 ) -> ParseResult<Statement> {
     let after_do = trim_directive_trivia(statement.strip_prefix("do").unwrap_or(statement)).0;
+    // Rust treats NEXT LINE as whitespace; ECMAScript does not. Reject it
+    // before the generic body trimming below can erase an invalid token.
+    if after_do.starts_with('\u{0085}') {
+        return Err(ParseError::new(
+            ParseErrorCode::UnsupportedSyntax,
+            "U+0085 is not ECMAScript whitespace after do",
+            context.source_label.to_string(),
+            Some(span),
+        ));
+    }
     // Body is a block or single statement, followed by "while(condition)"
     let (body_src, rest) = if after_do.starts_with('{') {
         let (inner, r) = extract_balanced_with_context(

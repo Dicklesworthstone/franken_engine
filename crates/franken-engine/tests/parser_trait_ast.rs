@@ -756,7 +756,36 @@ fn do_while_accepts_keyword_trivia_and_unbraced_sequence_bodies() {
         let tree = CanonicalEs2020Parser
             .parse(source.as_str(), ParseGoal::Script)
             .unwrap_or_else(|error| panic!("{source:?}: {error}"));
-        assert!(matches!(&tree.body[0], Statement::Expression(_)), "{source:?}");
+        assert!(
+            matches!(&tree.body[0], Statement::Expression(_)),
+            "{source:?}"
+        );
+    }
+}
+
+#[test]
+fn do_while_rejects_next_line_as_trivia_but_preserves_literal_and_comment_contents() {
+    for source in [
+        "do\u{0085}{}while(false);",
+        "do \u{0085}value++;while(false);",
+        "do/**/\u{0085}value++;while(false);",
+    ] {
+        assert!(
+            CanonicalEs2020Parser
+                .parse(source, ParseGoal::Script)
+                .is_err(),
+            "non-ECMAScript whitespace must be rejected: {source:?}"
+        );
+    }
+    for source in [
+        "do/*\u{0085}*/{}while(false);",
+        "do {'\u{0085}';}while(false);",
+    ] {
+        CanonicalEs2020Parser
+            .parse(source, ParseGoal::Script)
+            .unwrap_or_else(|error| {
+                panic!("literal/comment content must survive: {source:?}: {error}")
+            });
     }
 }
 

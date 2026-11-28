@@ -107,8 +107,8 @@ mod number_locale;
 mod object_integrity;
 mod package_resolution;
 pub(crate) use package_resolution::{
-    MAX_PACKAGE_MANIFEST_BYTES, PackageManifest, is_node_core_module_specifier,
-    resolve_browser_package,
+    BrowserModuleFormat, MAX_PACKAGE_MANIFEST_BYTES, PackageManifest,
+    is_node_core_module_specifier, resolve_browser_package, resolve_browser_require_file,
 };
 pub mod packed_taint;
 mod primitive_conversion;

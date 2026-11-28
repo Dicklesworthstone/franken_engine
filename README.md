@@ -785,7 +785,7 @@ frankenctl react  tsx        ─┼─ × ─ ───┤              ─┼�
 ```
 
 - **`frankenctl react compile`** lowers a complete JS/JSX or TS/TSX module under `--source-form jsx|tsx`, preserving imports, exports, and directive prologues while erasing TypeScript types. Choose `--runtime classic|automatic|jsx-dev`; `--sourcemap` retains the input filename and original source. The explicit `jsx-fragment` form accepts one JSX expression and needs no runtime option.
-- **`frankenctl react build --target client`** offers a bounded ES-module client-build preview. It compiles complete local JS/JSX/TS/TSX modules, follows static imports, re-exports, and literal dynamic imports, and accepts local JSON dependencies with `with { type: 'json' }`. It preserves module boundaries and live bindings and emits JavaScript assets with source maps. `ssr` and `hydration` remain unsupported and return exit 25.
+- **`frankenctl react build --target client`** offers a bounded client-build preview. It compiles complete local JS/JSX/TS/TSX modules, follows static imports, re-exports, and literal dynamic imports, and captures installed ESM and explicitly strict CommonJS providers. Local ESM JSON imports require `with { type: 'json' }`. It preserves ESM module boundaries and live bindings and emits JavaScript assets with source maps. `ssr` and `hydration` remain unsupported and return exit 25.
 - **`frankenctl react doctor`** compiles actual source files with `--input <file|directory>` to report syntax errors and JSX lowering warnings, including warnings inside component functions. It also accepts an existing mismatch catalog with `--catalog` and supports severity and target filters.
 - **`frankenctl react contract`** emits the React compile/build contract artifact for downstream consumption.
 
@@ -810,11 +810,33 @@ produce a different directory. Without `--out-dir`, all assets remain available
 in the JSON report. Source maps retain verified source and JSX anchors; positions
 without a verified origin remain unmapped.
 
+Installed providers can instead be captured from `node_modules` inside the
+source root. For example, when the project's installed React providers use the
+supported strict CommonJS subset:
+
+```bash
+frankenctl react build --entry ./app/main.tsx --root . --target client \
+  --out-dir ./dist --out ./client-build.json
+```
+
+CommonJS source must declare `"use strict"` and use literal `require` requests.
+The build selects browser/require package conditions, captures reachable
+production branches, and emits separate lazy factories and ESM facades.
+Dependencies initialize on their first `require`, share cached exports, and
+expose partial exports during cycles. The facade's default is the actual
+`module.exports`; named exports snapshot statically identified own data
+properties. Factories and their source maps are included in `supporting_assets`
+in the JSON report and published alongside the public module assets. The CLI
+uses production mode; it does not read `NODE_ENV` from the build host.
+
 Source discovery stays inside `--root` (the entry directory by default), including
 symlink targets. Missing or ambiguous local files, undeclared bare dependencies,
-CommonJS, computed dynamic imports, dynamic import options, and non-code assets other
-than explicitly typed local JSON fail before publication. Defaults
-bound the build to 1,024 modules, 32 MiB of source, and 64 MiB of generated output.
+sloppy CommonJS, computed or aliased `require`, synchronous requires of ESM or
+external providers, unsupported Node host APIs, computed dynamic imports, and
+non-code assets other than local JSON fail before publication. Defaults bound
+the build to 1,024 module assets (including CommonJS factories), 32 MiB of source,
+and 64 MiB of generated output. JSON import attributes are supported; other
+dynamic import options remain unsupported.
 Literal calls such as `import('./Card.tsx')`, including those used by `React.lazy`,
 are resolved and emitted at build time but retain native lazy `import()` execution.
 They share the static graph's root restrictions, provider configuration, and budgets.
@@ -827,17 +849,19 @@ import settings from './settings.json' with { type: 'json' };
 export { default as settings } from './settings.json' with { type: 'json' };
 ```
 
-Each JSON dependency becomes a default-only ESM asset. Default imports, namespace
-imports, and re-exports share that module's one data value; object keys such as
+Each JSON dependency exposes a default-only ESM asset. Default imports, namespace
+imports, re-exports, and captured CommonJS `require('./data.json')` calls share
+that module's one data value; object keys such as
 `__proto__` remain ordinary data properties. JSON assets count toward the same
 module and byte budgets, and their source maps include the original JSON with
 line-level origins. Malformed JSON, a missing or incorrect type attribute, and
 named JSON exports other than `default` fail before publication. Typed imports of
-external providers, other import attributes, and dynamic JSON imports remain
-unsupported. The entry must still be a JavaScript or TypeScript module.
+external providers and other import attributes remain unsupported. The entry
+must still be a JavaScript or TypeScript module.
 
 External modules and DOM execution remain the selected runtime's responsibility;
-the preview is not an npm bundler or a claim of SSR/hydration support.
+the preview captures installed providers but does not install packages, combine
+modules into chunks, or establish SSR/hydration support.
 
 ### Gates in the FRX family (34 `run_frx_*.sh` scripts)
 

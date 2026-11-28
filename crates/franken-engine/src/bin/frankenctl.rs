@@ -14955,8 +14955,9 @@ fn execute_react_build(args: ReactBuildArgs) -> Result<i32, String> {
         output.diagnostic.waiver_required = false;
         output.diagnostic.max_waiver_age_hours = 0;
         output.diagnostic.message = format!(
-            "Built {} ES modules; entry `{}`. This is the bounded client-build preview; external runtime providers are declared in the import map.",
+            "Built {} source modules and {} strict CommonJS factories; entry `{}`. This is the bounded client-build preview; external runtime providers are declared in the import map.",
             build.modules.len(),
+            build.supporting_assets.len(),
             build.entry_asset,
         );
         output.build = Some(build);
@@ -14977,8 +14978,27 @@ fn publish_react_client_build(build: &ReactClientBuild, out_dir: &Path) -> Resul
         .verify_integrity()
         .map_err(|error| format!("invalid React build: {error}"))?;
     let mut assets = BTreeMap::<PathBuf, Vec<u8>>::new();
-    for module in &build.modules {
-        let path = PathBuf::from(&module.asset_path);
+    for (asset_path, code, source_map, output_hash) in build
+        .modules
+        .iter()
+        .map(|module| {
+            (
+                &module.asset_path,
+                &module.code,
+                &module.source_map,
+                &module.output_hash,
+            )
+        })
+        .chain(build.supporting_assets.iter().map(|asset| {
+            (
+                &asset.asset_path,
+                &asset.code,
+                &asset.source_map,
+                &asset.output_hash,
+            )
+        }))
+    {
+        let path = PathBuf::from(asset_path);
         if path
             .components()
             .any(|component| !matches!(component, std::path::Component::Normal(_)))
@@ -14989,20 +15009,20 @@ fn publish_react_client_build(build: &ReactClientBuild, out_dir: &Path) -> Resul
                 path.display()
             ));
         }
-        if ContentHash::compute(module.code.as_bytes()) != module.output_hash {
+        if ContentHash::compute(code.as_bytes()) != *output_hash {
             return Err(format!(
                 "React output hash mismatch for `{}`",
                 path.display()
             ));
         }
         if assets
-            .insert(path.clone(), module.code.as_bytes().to_vec())
+            .insert(path.clone(), code.as_bytes().to_vec())
             .is_some()
         {
             return Err(format!("duplicate React output asset `{}`", path.display()));
         }
-        if let Some(source_map) = &module.source_map {
-            let map_path = PathBuf::from(format!("{}.map", module.asset_path));
+        if let Some(source_map) = source_map {
+            let map_path = PathBuf::from(format!("{asset_path}.map"));
             if assets
                 .insert(map_path.clone(), source_map.as_bytes().to_vec())
                 .is_some()
@@ -18680,7 +18700,7 @@ fn react_usage() -> String {
         "",
         "notes:",
         "  react compile executes shipped JSX/TSX capability rows and emits native pipeline output;",
-        "  react build --target client compiles a bounded local ES-module graph to browser assets;",
+        "  react build --target client compiles bounded ESM and strict CommonJS graphs to browser assets;",
         "  external runtime providers require explicit --external mappings. SSR/hydration fail closed.",
         "  react doctor consumes a machine-readable mismatch catalog and emits support guidance",
         "  for unsupported React product surfaces.",
@@ -18714,11 +18734,15 @@ fn react_build_usage() -> String {
         "",
         "behavior:",
         "  client preview: compiles local JS/JSX/TS/TSX ES modules with source maps and preserved imports.",
+        "  Installed strict CommonJS providers with literal require calls become lazy ESM factories.",
+        "  CommonJS uses fixed production mode, browser/require conditions, cycles and shared exports.",
         "  --root bounds source access (default: entry directory); --external is repeatable.",
         "  --out-dir publishes index.html, import-map.json and modules under the graph hash.",
         "  Without --out-dir, the JSON report contains all generated assets.",
         "  Literal import('./module') calls join the bounded graph and retain lazy ESM execution.",
-        "  Computed imports, import options and CommonJS are rejected; SSR and hydration remain unsupported.",
+        "  JSON ESM imports require type: 'json'; CommonJS JSON requires share the same data value.",
+        "  Sloppy CommonJS, computed/aliased loading and synchronous ESM/external requires are rejected.",
+        "  Unsupported host APIs and other import options are rejected; SSR/hydration remain unsupported.",
     ]
     .join("\n")
 }
@@ -22801,6 +22825,55 @@ mod tests {
             !tampered_report.exists(),
             "rejected witness must fail closed before writing an output report"
         );
+    }
+
+    #[test]
+    fn publish_react_commonjs_factories_maps_and_reject_existing_tampering() {
+        let project = tempfile::tempdir().expect("client publication fixture");
+        for (name, source) in [
+            ("app.mjs", "export { default } from './provider.cjs';"),
+            (
+                "provider.cjs",
+                "'use strict'; module.exports = require('./data.json');",
+            ),
+            ("data.json", r#"{"answer":42}"#),
+        ] {
+            fs::write(project.path().join(name), source).expect("fixture source");
+        }
+        let mut config = ReactClientBuildConfig {
+            project_root: project.path().to_path_buf(),
+            entry: project.path().join("app.mjs"),
+            ..ReactClientBuildConfig::default()
+        };
+        config.compile.generate_source_maps = true;
+        let build = build_react_client(&config).expect("CommonJS graph with shared JSON");
+        assert_eq!(build.supporting_assets.len(), 2);
+        let output = project.path().join("dist");
+        let published = publish_react_client_build(&build, &output).expect("complete publication");
+        assert_eq!(
+            publish_react_client_build(&build, &output).expect("identical build reuse"),
+            published
+        );
+        for asset in &build.supporting_assets {
+            assert_eq!(
+                fs::read_to_string(published.join(&asset.asset_path)).unwrap(),
+                asset.code
+            );
+            assert_eq!(
+                fs::read_to_string(published.join(format!("{}.map", asset.asset_path))).unwrap(),
+                *asset.source_map.as_ref().expect("factory source map")
+            );
+        }
+        let asset = &build.supporting_assets[0];
+        let factory = published.join(&asset.asset_path);
+        fs::write(&factory, "corrupt factory").unwrap();
+        assert!(publish_react_client_build(&build, &output).is_err());
+        assert_eq!(fs::read_to_string(&factory).unwrap(), "corrupt factory");
+        fs::write(&factory, &asset.code).unwrap();
+        let map = published.join(format!("{}.map", asset.asset_path));
+        fs::write(&map, "corrupt map").unwrap();
+        assert!(publish_react_client_build(&build, &output).is_err());
+        assert_eq!(fs::read_to_string(&map).unwrap(), "corrupt map");
     }
 
     #[test]

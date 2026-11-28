@@ -3,6 +3,7 @@
 //! Validates public API, serde contracts, determinism, gate evaluation logic,
 //! batch processing, report aggregation, and rejection reason coverage.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

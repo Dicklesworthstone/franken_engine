@@ -1,5 +1,6 @@
 //! Integration tests for the catastrophe witness generator (RGC-619B).
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

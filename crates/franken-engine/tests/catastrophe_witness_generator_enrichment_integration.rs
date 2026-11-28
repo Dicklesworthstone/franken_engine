@@ -3,6 +3,8 @@
 //! Covers phase region classification, boundary detection, witness generation,
 //! minimization, brittleness report aggregation, and manifest determinism.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeSet;
 
 use frankenengine_engine::catastrophe_witness_generator::{

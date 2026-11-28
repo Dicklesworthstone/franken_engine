@@ -3,6 +3,7 @@
 //! Deep coverage of serde roundtrips, Display distinctness, configuration,
 //! blocking reason coverage, and evaluation lifecycle.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

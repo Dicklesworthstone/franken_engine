@@ -3,6 +3,7 @@
 //! Deep coverage of serde roundtrips, Display distinctness, deterministic hashing,
 //! rejection path coverage, gate configuration, and batch processing.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

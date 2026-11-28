@@ -548,7 +548,6 @@ fn supported_locale_extensions_do_not_silently_change_service_behavior() {
     let source = r#"
         const refused = [
             ['NumberFormat', 'en-US-u-nu-arab'],
-            ['DateTimeFormat', 'en-US-u-hc-h23', { hour: 'numeric', timeZone: 'UTC' }],
             ['DateTimeFormat', 'en-US-u-ca-buddhist'],
             ['DateTimeFormat', 'en-US-u-nu-arab'],
             ['Collator', 'en-US-u-kn'],
@@ -604,7 +603,6 @@ fn supported_locale_extensions_do_not_silently_change_service_behavior() {
     assert_eq!(
         output(source),
         "NumberFormat en-US-u-nu-arab TypeError\n\
-         DateTimeFormat en-US-u-hc-h23 TypeError\n\
          DateTimeFormat en-US-u-ca-buddhist TypeError\n\
          DateTimeFormat en-US-u-nu-arab TypeError\n\
          Collator en-US-u-kn TypeError\n\
@@ -619,6 +617,32 @@ fn supported_locale_extensions_do_not_silently_change_service_behavior() {
          DateTimeFormat true 12 AM h12\n\
          Collator true 1 false\n\
          Collator true 1 false"
+    );
+}
+
+#[test]
+fn date_time_format_negotiates_the_requested_hour_cycle() {
+    let source = r#"
+        const tag = 'en-US-u-ca-gregory-hc-h24-nu-latn';
+        for (const changes of [{}, { hour12: false }, { hourCycle: 'h11' }, { hour12: true }]) {
+            const f = new Intl.DateTimeFormat(tag, { hour: 'numeric', timeZone: 'UTC', ...changes });
+            const r = f.resolvedOptions();
+            console.log(r.locale, r.hourCycle, f.format(0));
+        }
+        const day = new Intl.DateTimeFormat('en-US-u-hc-h11', { timeZone: 'UTC' });
+        console.log(day.resolvedOptions().locale, typeof day.resolvedOptions().hourCycle, day.format(0));
+        const date = new Date(0);
+        console.log(date.toLocaleTimeString('en-US-u-hc-h24'),
+            date.toLocaleTimeString('en-US-u-hc-h11', { timeZone: 'UTC' }));
+    "#;
+    assert_eq!(
+        output(source),
+        "en-US-u-ca-gregory-hc-h24-nu-latn h24 24\n\
+         en-US-u-ca-gregory-hc-h24-nu-latn h24 24\n\
+         en-US-u-ca-gregory-nu-latn h11 0 AM\n\
+         en-US-u-ca-gregory-nu-latn h12 12 AM\n\
+         en-US-u-hc-h11 undefined 1/1/1970\n\
+         24:00:00 0:00:00 AM"
     );
 }
 

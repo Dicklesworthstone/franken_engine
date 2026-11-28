@@ -405,14 +405,13 @@ impl InterpreterCore {
                     .unwrap_or_default()
                     .to_string();
                 let receiver = receiver.unwrap_or(Value::Undefined);
-                // toLocale*String with options is a DateTimeFormat (intl.rs).
+                // toLocale*String with locales or options is a DateTimeFormat (intl.rs).
                 let caller = match method.as_str() {
                     "toLocaleDateString" => Some(intl::DateOptionsFor::DateString),
                     "toLocaleTimeString" => Some(intl::DateOptionsFor::TimeString),
                     "toLocaleString" => Some(intl::DateOptionsFor::String),
                     _ => None,
                 };
-                let options = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
                 let time = match &receiver {
                     Value::Object(id) => self
                         .heap
@@ -421,12 +420,13 @@ impl InterpreterCore {
                     _ => None,
                 };
                 if let (Some(caller), Some(time)) = (caller, time)
-                    && !matches!(options, Value::Undefined)
+                    && args.count != 0
                 {
                     if !time.is_finite() {
                         return Ok(Value::str("Invalid Date"));
                     }
                     let locales = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+                    let options = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
                     return self.date_to_locale_with_options(
                         module, caller, time, &locales, &options,
                     );

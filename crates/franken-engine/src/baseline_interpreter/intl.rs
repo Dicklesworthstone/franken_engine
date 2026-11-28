@@ -312,7 +312,7 @@ impl InterpreterCore {
             "NumberFormat" => self.intl_number_format_options(module, requested, &options)?,
             "DateTimeFormat" => self.intl_date_time_format_options(
                 module,
-                requested,
+                selected.as_ref(),
                 &options,
                 DateOptionsFor::Constructor,
             )?,
@@ -1148,7 +1148,7 @@ impl InterpreterCore {
     fn intl_date_time_format_options(
         &mut self,
         module: &Ir3Module,
-        requested: Option<String>,
+        selected: Option<&IntlLocaleSelection>,
         options: &Value,
         caller: DateOptionsFor,
     ) -> Result<Vec<(&'static str, Value)>, InterpreterError> {
@@ -1258,17 +1258,53 @@ impl InterpreterCore {
             );
         let default_time =
             need_defaults && matches!(caller, DateOptionsFor::TimeString | DateOptionsFor::String);
-        let locale = requested.unwrap_or_else(|| "en-US".to_string());
+        let provider = selected.map_or("en-US", |selection| selection.locale.as_str());
+        let keywords = selected.map_or(&[][..], |selection| selection.keywords.as_slice());
+        let requested_cycle = keywords
+            .iter()
+            .find(|(key, _)| *key == "hc")
+            .and_then(|(_, value)| *value)
+            .and_then(HourCycle::from_name);
         let cycle = match hour12 {
-            Some(true) => HourCycle::H12,
-            Some(false) => HourCycle::H23,
+            Some(twelve) => requested_cycle
+                .filter(|cycle| cycle.is_twelve_hour() == twelve)
+                .unwrap_or(if twelve {
+                    HourCycle::H12
+                } else {
+                    HourCycle::H23
+                }),
             None => hour_cycle
                 .as_deref()
                 .and_then(HourCycle::from_name)
-                .unwrap_or_else(|| HourCycle::locale_default(&locale)),
+                .or(requested_cycle)
+                .unwrap_or_else(|| HourCycle::locale_default(provider)),
         };
+        // Preserve supported requests in canonical key order. An explicit
+        // option that changes a keyword also removes it from the locale tag.
+        let has_hour = hour.is_some() || default_time || time_style.is_some();
+        let mut locale = provider.to_string();
+        for &(key, value) in keywords {
+            let Some(value) = value else { continue };
+            let keep = match key {
+                "hc" => {
+                    value == cycle.name() && (has_hour || (hour12.is_none() && hour_cycle.is_none()))
+                }
+                "ca" => value == "gregory",
+                "nu" => value == "latn",
+                _ => false,
+            };
+            if keep {
+                if locale.len() == provider.len() {
+                    locale.push_str("-u");
+                }
+                locale.push('-');
+                locale.push_str(key);
+                locale.push('-');
+                locale.push_str(value);
+            }
+        }
         let mut resolved = vec![
-            ("locale", Value::str(locale.clone())),
+            ("locale", Value::str(locale)),
             ("calendar", Value::str("gregory")),
             ("numberingSystem", Value::str("latn")),
             ("timeZone", Value::str("UTC")),
@@ -1327,13 +1363,32 @@ impl InterpreterCore {
         options: &Value,
     ) -> Result<Value, InterpreterError> {
         let requested = self.intl_locale_list(module, locales)?.into_iter().next();
+        let selected = if let Some(locale) = requested {
+            // Direct Date methods retain the bounded provider's existing
+            // regional layout checks. Remove extensions and private use
+            // before asking that layout to format the civil fields.
+            let base_end = locale.as_bytes().windows(3)
+                .position(|part| part[0] == b'-' && part[2] == b'-')
+                .unwrap_or(locale.len());
+            let provider = &locale[..base_end];
+            Some(IntlLocaleSelection {
+                locale: provider.to_string(),
+                keywords: intl_locale_extension_requests("DateTimeFormat", &locale),
+            })
+        } else {
+            None
+        };
         if matches!(options, Value::Null) {
             return Err(InterpreterError::TypeError {
                 expected: "an options object for Date.prototype.toLocaleString".to_string(),
                 got: "null".to_string(),
             });
         }
-        let resolved = self.intl_date_time_format_options(module, requested, options, caller)?;
+        let resolved =
+            self.intl_date_time_format_options(module, selected.as_ref(), options, caller)?;
+        if let Some(selected) = selected {
+            intl_check_locale_extensions("DateTimeFormat", &selected, &resolved)?;
+        }
         let resolved_id = self.alloc_object_with_properties(&resolved)?;
         let request = self.intl_date_request_from(resolved_id)?;
         self.intl_format_date(time, &request)
@@ -1379,10 +1434,13 @@ impl InterpreterCore {
             _ => MonthStyle::Text(TextWidth::Short),
         });
         let locale = self.intl_resolved_string(resolved, "locale");
+        let provider = locale
+            .split_once("-u-")
+            .map_or(locale.as_str(), |(base, _)| base);
         let hour_cycle = HourCycle::from_name(&self.intl_resolved_string(resolved, "hourCycle"))
-            .unwrap_or_else(|| HourCycle::locale_default(&locale));
+            .unwrap_or_else(|| HourCycle::locale_default(provider));
         Ok(IntlDateRequest {
-            locale,
+            locale: provider.to_string(),
             date_style: style(text("dateStyle")),
             time_style: style(text("timeStyle")),
             components: DateComponents {
@@ -2046,6 +2104,14 @@ fn intl_check_locale_extensions(
     resolved: &[(&'static str, Value)],
 ) -> Result<(), InterpreterError> {
     for &(key, requested) in &selected.keywords {
+        // DateTimeFormat negotiates all four supported hour cycles itself.
+        // A user-supplied hour12/hourCycle may override a locale request.
+        if service == "DateTimeFormat"
+            && key == "hc"
+            && requested.and_then(HourCycle::from_name).is_some()
+        {
+            continue;
+        }
         let property = match key {
             "ca" => "calendar",
             "hc" => "hourCycle",

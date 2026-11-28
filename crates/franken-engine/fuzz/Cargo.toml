@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 arbitrary = "1.4"
-frankenengine-engine = { path = "..", default-features = false }
+frankenengine-engine = { path = "..", default-features = false, features = ["governance-surfaces"] }
 libfuzzer-sys = "0.4"
 serde_json = "1.0"
 tempfile = "3"

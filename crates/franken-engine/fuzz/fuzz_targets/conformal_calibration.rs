@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_main]
 
 use arbitrary::{Arbitrary, Unstructured};

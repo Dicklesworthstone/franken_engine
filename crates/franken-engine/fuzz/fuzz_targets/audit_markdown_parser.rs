@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_main]
 
 use frankenengine_engine::audit_closure_matrix::AuditClosureMatrix;

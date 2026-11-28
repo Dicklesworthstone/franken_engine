@@ -1,6 +1,7 @@
+#![forbid(unsafe_code)]
 #![no_main]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use frankenengine_engine::baseline_interpreter::{
     ExecutionResult, InterpreterConfig, QuickJsLane, Value,
@@ -38,6 +39,9 @@ fn module(
         function_table,
         specialization: None,
         required_capabilities: Vec::new(),
+        function_lengths: BTreeMap::new(),
+        function_sources: BTreeMap::new(),
+        sloppy_functions: BTreeMap::new(),
     }
 }
 
@@ -48,6 +52,7 @@ fn tag_function_table(name: String, is_generator: bool) -> Vec<Ir3FunctionDesc> 
         frame_size: 1,
         name: Some(name),
         is_generator,
+        rest_param_index: None,
     }]
 }
 

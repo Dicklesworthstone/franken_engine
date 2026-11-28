@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_main]
 //! SWAR-vs-scalar lexer differential, shaped at word-width boundaries.
 //!

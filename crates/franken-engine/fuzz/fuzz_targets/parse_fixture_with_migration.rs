@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_main]
 
 use arbitrary::{Arbitrary, Unstructured};
@@ -239,7 +240,7 @@ fn test_malformed_json_patterns(data: &[u8]) {
     }
 
     // Test incomplete JSON
-    let incomplete_patterns = [
+    let incomplete_patterns: [&[u8]; 6] = [
         b"{",
         b"[",
         b"\"",
@@ -248,7 +249,7 @@ fn test_malformed_json_patterns(data: &[u8]) {
         b"{\"fixture_version\":1,\"incomplete\"",
     ];
 
-    for pattern in &incomplete_patterns {
+    for pattern in incomplete_patterns {
         let _ = parse_fixture_with_migration(pattern);
 
         // Combine with input data

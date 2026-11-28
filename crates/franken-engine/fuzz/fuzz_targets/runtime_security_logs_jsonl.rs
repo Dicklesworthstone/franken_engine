@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_main]
 
 use frankenengine_engine::runtime_observability::{
@@ -46,7 +47,7 @@ fuzz_target!(|data: &[u8]| {
                             "Outcome should be preserved in round-trip"
                         );
                         assert_eq!(
-                            original.timestamp_ms, reparsed.timestamp_ms,
+                            original.timestamp_ns, reparsed.timestamp_ns,
                             "Timestamp should be preserved in round-trip"
                         );
                     }

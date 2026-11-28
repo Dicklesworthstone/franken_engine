@@ -205,8 +205,13 @@ write_manifest() {
     dirty_worktree=true
   fi
 
-  printf '%s\n' "${commands_run[@]}" >"$commands_path"
-  commands_json="$(printf '%s\n' "${commands_run[@]}" | jq -R . | jq -s .)"
+  if (( ${#commands_run[@]} > 0 )); then
+    printf '%s\n' "${commands_run[@]}" >"$commands_path"
+    commands_json="$(printf '%s\n' "${commands_run[@]}" | jq -R . | jq -s .)"
+  else
+    : >"$commands_path"
+    commands_json='[]'
+  fi
   if [[ -n "$failed_command" ]]; then
     failed_json="$(jq -n --arg value "$failed_command" '$value')"
   else

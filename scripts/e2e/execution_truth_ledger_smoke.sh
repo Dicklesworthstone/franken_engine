@@ -336,8 +336,8 @@ if [[ "$failure_count" -ne 0 ]]; then
   verdict="fail"
 fi
 
-commands_sha="$(sha256sum "$commands_path" | awk '{print $1}')"
-events_sha="$(sha256sum "$events_path" | awk '{print $1}')"
+commands_sha="$(sha256_file "$commands_path")"
+events_sha="$(sha256_file "$events_path")"
 jq -n \
   --arg schema_version "franken-engine.execution-truth-ledger.e2e-manifest.v1" \
   --arg run_id "$run_id" \

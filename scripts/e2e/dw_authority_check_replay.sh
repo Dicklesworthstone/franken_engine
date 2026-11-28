@@ -8,6 +8,9 @@ set -euo pipefail
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$root_dir"
 
+# shellcheck source=scripts/dw/lib/dw_e2e_lib.sh
+source "$root_dir/scripts/dw/lib/dw_e2e_lib.sh"
+
 CAP="dw_authority_check"
 mode="${1:-bundle}"; shift || true
 
@@ -16,11 +19,13 @@ verify_bundle() {
   [[ -d "$dir" ]] || { echo "replay: bundle dir not found: $dir" >&2; exit 2; }
   local manifest="$dir/run_manifest.json"
   [[ -f "$manifest" ]] || { echo "replay: missing run_manifest.json in $dir" >&2; exit 2; }
+  [[ -f "$dir/commands.txt" ]] || { echo "replay: missing commands.txt in $dir" >&2; exit 2; }
+  [[ -f "$dir/events.jsonl" ]] || { echo "replay: missing events.jsonl in $dir" >&2; exit 2; }
   local claim_cmds claim_events have_cmds have_events
   claim_cmds=$(jq -r '.content_hashes.commands_txt' "$manifest")
   claim_events=$(jq -r '.content_hashes.events_jsonl' "$manifest")
-  have_cmds=$(sha256sum "$dir/commands.txt" | awk '{print $1}')
-  have_events=$(sha256sum "$dir/events.jsonl" | awk '{print $1}')
+  have_cmds=$(dw_sha256 "$dir/commands.txt")
+  have_events=$(dw_sha256 "$dir/events.jsonl")
   if [[ "$claim_cmds" != "$have_cmds" || "$claim_events" != "$have_events" ]]; then
     echo "replay: CONTENT-HASH MISMATCH - bundle tampered or corrupt" >&2
     echo "  commands.txt: manifest=$claim_cmds actual=$have_cmds" >&2

@@ -35,9 +35,9 @@ run_rch() {
     timeout_prefix=(timeout "${rch_timeout_seconds}")
   fi
   if [[ "$use_local_ci_runner" == true ]]; then
-    "${timeout_prefix[@]}" env "RUSTUP_TOOLCHAIN=$toolchain" "CARGO_TARGET_DIR=$target_dir" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" "$@"
+    ${timeout_prefix[@]+"${timeout_prefix[@]}"} env "RUSTUP_TOOLCHAIN=$toolchain" "CARGO_TARGET_DIR=$target_dir" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" "$@"
   else
-    "${timeout_prefix[@]}" "$rch_bin" exec --require-remote -- env "RUSTUP_TOOLCHAIN=$toolchain" "CARGO_TARGET_DIR=$target_dir" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" "$@"
+    ${timeout_prefix[@]+"${timeout_prefix[@]}"} "$rch_bin" exec --require-remote -- env "RUSTUP_TOOLCHAIN=$toolchain" "CARGO_TARGET_DIR=$target_dir" "CARGO_INCREMENTAL=0" "CARGO_PROFILE_DEV_DEBUG=0" "CARGO_PROFILE_TEST_DEBUG=0" "$@"
   fi
 }
 

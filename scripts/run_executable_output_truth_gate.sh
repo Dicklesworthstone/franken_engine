@@ -83,14 +83,20 @@ run_rch_cargo() {
   local subcmd="$1"
   shift
   if command -v rch >/dev/null 2>&1 && [[ "${GITHUB_ACTIONS:-false}" != "true" ]]; then
-    RCH_TOPOLOGY_PATHS_PRESENT=1 rch exec -- env \
+    RCH_TOPOLOGY_PATHS_PRESENT=1 rch exec --require-remote -- env \
       "RUSTUP_TOOLCHAIN=${toolchain}" \
       "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
       cargo "$subcmd" -j 2 "$@"
   elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
     env \
       "RUSTUP_TOOLCHAIN=${toolchain}" \
       "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
       cargo "$subcmd" "$@" # rch-cargo-allow: hosted-CI or explicit local opt-in fallback
   else
     echo "rch is required for run_executable_output_truth_gate outside GitHub Actions (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 to opt in locally)" >&2

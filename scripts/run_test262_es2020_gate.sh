@@ -33,10 +33,26 @@ canonical_hwm_path="${run_dir}/test262_hwm.json"
 mkdir -p "$logs_dir"
 
 run_rch() {
+  local -a timeout_prefix=()
+  if command -v timeout >/dev/null 2>&1; then
+    timeout_prefix=(timeout "${rch_timeout_seconds}")
+  fi
   if command -v rch >/dev/null 2>&1; then
-    timeout "${rch_timeout_seconds}" rch exec -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "$@"
-  elif [[ "${GITHUB_ACTIONS:-false}" == "true" ]]; then
-    timeout "${rch_timeout_seconds}" env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "$@"
+    ${timeout_prefix[@]+"${timeout_prefix[@]}"} rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
+  elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    ${timeout_prefix[@]+"${timeout_prefix[@]}"} env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
   else
     echo "rch is required for test262 ES2020 gate heavy commands" >&2
     return 2
@@ -65,7 +81,8 @@ run_step() {
   local command_text="$1"
   shift
   local step_index="${#commands_run[@]}"
-  local log_path="${logs_dir}/step_$(printf '%02d' "$step_index").log"
+  local log_path
+  log_path="${logs_dir}/step_$(printf '%02d' "$step_index").log"
   commands_run+=("$command_text")
   command_logs+=("$log_path")
   echo "==> $command_text"
@@ -117,7 +134,8 @@ run_test() {
   fi
 
   # Check gate result for release blocking
-  local gate_blocked="$(rg -o 'test262 blocked=.*' "$runner_log_path" | tail -n 1 | sed 's/.*test262 blocked=//')"
+  local gate_blocked
+  gate_blocked="$(rg -o 'test262 blocked=.*' "$runner_log_path" | tail -n 1 | sed 's/.*test262 blocked=//')"
   if [[ "$gate_blocked" == "true" ]]; then
     echo "==> RELEASE BLOCKED: test262 ES2020 conformance gate failed" >&2
     echo "==> See gate output in: ${runner_log_path}" >&2

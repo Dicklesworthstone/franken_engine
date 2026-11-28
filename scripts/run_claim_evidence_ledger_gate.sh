@@ -122,9 +122,19 @@ toolchain="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
 
 run_rch_cargo() {
   if command -v rch >/dev/null 2>&1 && [[ "${GITHUB_ACTIONS:-false}" != "true" ]]; then
-    rch exec -- env "RUSTUP_TOOLCHAIN=${toolchain}" "$@"
+    rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
   elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
-    env "RUSTUP_TOOLCHAIN=${toolchain}" "$@"
+    env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
   else
     echo "rch is required to build franken_claim_evidence_ledger outside GitHub Actions (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 to opt in locally)" >&2
     return 2

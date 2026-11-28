@@ -11,7 +11,7 @@ target_dir="${CARGO_TARGET_DIR:-/tmp/rch_target_franken_engine_sqlite_policy_gua
 
 use_local_ci_runner=false
 if ! command -v rch >/dev/null 2>&1; then
-  if [[ "${GITHUB_ACTIONS:-false}" == "true" ]]; then
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
     use_local_ci_runner=true
   else
     echo "rch is required for sqlite_policy_guard Cargo commands" >&2
@@ -21,9 +21,21 @@ fi
 
 run_rch() {
   if [[ "$use_local_ci_runner" == true ]]; then
-    env "RUSTUP_TOOLCHAIN=$toolchain" "CARGO_TARGET_DIR=$target_dir" "$@"
+    env \
+      "RUSTUP_TOOLCHAIN=$toolchain" \
+      "CARGO_TARGET_DIR=$target_dir" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
   else
-    rch exec -- env "RUSTUP_TOOLCHAIN=$toolchain" "CARGO_TARGET_DIR=$target_dir" "$@"
+    rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=$toolchain" \
+      "CARGO_TARGET_DIR=$target_dir" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
   fi
 }
 

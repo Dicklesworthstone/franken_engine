@@ -134,6 +134,8 @@ run_rch() {
         "RUSTUP_TOOLCHAIN=${toolchain}" \
         "CARGO_TARGET_DIR=${target_dir}" \
         "CARGO_INCREMENTAL=0" \
+        "CARGO_PROFILE_DEV_DEBUG=0" \
+        "CARGO_PROFILE_TEST_DEBUG=0" \
         "$@"
   else
     timeout "$rch_timeout_seconds" \
@@ -142,6 +144,8 @@ run_rch() {
         "RUSTUP_TOOLCHAIN=${toolchain}" \
         "CARGO_TARGET_DIR=${target_dir}" \
         "CARGO_INCREMENTAL=0" \
+        "CARGO_PROFILE_DEV_DEBUG=0" \
+        "CARGO_PROFILE_TEST_DEBUG=0" \
         "RUSTFLAGS=-C linker=cc -Clinker-features=-lld" \
         "$@"
   fi

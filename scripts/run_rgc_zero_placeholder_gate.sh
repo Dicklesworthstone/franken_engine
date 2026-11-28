@@ -21,7 +21,7 @@ staged_waivers_path=""
 
 use_local_ci_runner=false
 if ! command -v rch >/dev/null 2>&1; then
-  if [[ "${GITHUB_ACTIONS:-false}" == "true" ]]; then
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
     use_local_ci_runner=true
   else
     echo "rch is required for zero-placeholder gate execution" >&2
@@ -142,22 +142,34 @@ if [[ -n "$staged_waivers_path" ]]; then
   cmd+=(--waivers "$staged_waivers_path")
 fi
 
+timeout_prefix=()
+if command -v timeout >/dev/null 2>&1; then
+  timeout_prefix=(timeout "${rch_timeout_seconds}")
+fi
+
 set +e
 if [[ "$use_local_ci_runner" == true ]]; then
-  timeout "${rch_timeout_seconds}" \
+  ${timeout_prefix[@]+"${timeout_prefix[@]}"} \
     env \
     "RUSTUP_TOOLCHAIN=${toolchain}" \
     "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
     "CARGO_TARGET_DIR=${target_dir}" \
+    "CARGO_INCREMENTAL=0" \
+    "CARGO_PROFILE_DEV_DEBUG=0" \
+    "CARGO_PROFILE_TEST_DEBUG=0" \
     "${cmd[@]}" 2>&1 | tee "$rch_output"
   run_status="${PIPESTATUS[0]}"
   printf 'Remote command finished: exit=%s\n' "$run_status" >>"$rch_output"
 else
-  timeout "${rch_timeout_seconds}" \
+  ${timeout_prefix[@]+"${timeout_prefix[@]}"} \
+    env RCH_REQUIRE_REMOTE=1 \
     rch exec --color never -- env \
     "RUSTUP_TOOLCHAIN=${toolchain}" \
     "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
     "CARGO_TARGET_DIR=${target_dir}" \
+    "CARGO_INCREMENTAL=0" \
+    "CARGO_PROFILE_DEV_DEBUG=0" \
+    "CARGO_PROFILE_TEST_DEBUG=0" \
     "${cmd[@]}" 2>&1 | tee "$rch_output"
   run_status="${PIPESTATUS[0]}"
 fi

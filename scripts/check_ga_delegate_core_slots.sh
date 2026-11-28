@@ -29,10 +29,26 @@ if ! command -v rch >/dev/null 2>&1; then
 fi
 
 run_rch() {
+  local -a timeout_prefix=()
+  if command -v timeout >/dev/null 2>&1; then
+    timeout_prefix=(timeout "${rch_timeout_seconds}")
+  fi
   if [[ "$use_local_ci_runner" == true ]]; then
-    timeout "${rch_timeout_seconds}" env "RUSTUP_TOOLCHAIN=$toolchain" "CARGO_TARGET_DIR=$target_dir" "$@"
+    ${timeout_prefix[@]+"${timeout_prefix[@]}"} env \
+      "RUSTUP_TOOLCHAIN=$toolchain" \
+      "CARGO_TARGET_DIR=$target_dir" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
   else
-    timeout "${rch_timeout_seconds}" rch exec -- env "RUSTUP_TOOLCHAIN=$toolchain" "CARGO_TARGET_DIR=$target_dir" "$@"
+    ${timeout_prefix[@]+"${timeout_prefix[@]}"} rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=$toolchain" \
+      "CARGO_TARGET_DIR=$target_dir" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
   fi
 }
 

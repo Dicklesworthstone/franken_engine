@@ -32,9 +32,21 @@ IFS=',' read -r -a lanes <<<"$lanes_csv"
 
 run_rch() {
   if command -v rch >/dev/null 2>&1; then
-    rch exec -- env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "$@"
+    rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
   elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
-    env "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "$@"
+    env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      "CARGO_TARGET_DIR=${target_dir}" \
+      "CARGO_INCREMENTAL=0" \
+      "CARGO_PROFILE_DEV_DEBUG=0" \
+      "CARGO_PROFILE_TEST_DEBUG=0" \
+      "$@"
   else
     echo "rch is required for version-matrix lane heavy commands" >&2
     return 2
@@ -73,8 +85,6 @@ gate_required=false
 gate_reason_summary="not-evaluated"
 run_conformance_suite_here=false
 
-exemption_present=false
-exemption_valid=false
 exemption_signature_verified=false
 exemption_validation_error=""
 exemption_file_path="${SHARED_BOUNDARY_EXEMPTION_FILE:-}"
@@ -255,14 +265,12 @@ validate_exemption() {
   local now_epoch expiry_epoch approved_epoch expected_signature payload key
 
   exemption_validation_error=""
-  exemption_valid=false
   exemption_signature_verified=false
 
   if [[ -z "$exemption_file_path" || ! -f "$exemption_file_path" ]]; then
     exemption_validation_error="no exemption file provided"
     return 1
   fi
-  exemption_present=true
 
   parse_exemption_file "$exemption_file_path"
 
@@ -335,7 +343,6 @@ PY
     return 1
   fi
 
-  exemption_valid=true
   return 0
 }
 
@@ -548,7 +555,6 @@ JSONL
 }
 
 write_manifest() {
-  local exit_code="${1:-0}"
   local error_code idx comma changed_comma reason_comma
   local failed_log_json="null"
   local classification_json="null"
@@ -567,7 +573,11 @@ write_manifest() {
     error_code='"FE-SHARED-BOUNDARY-GATE-0001"'
   fi
 
-  printf '%s\n' "${commands_run[@]}" >"$commands_path"
+  if [[ "${#commands_run[@]}" -gt 0 ]]; then
+    printf '%s\n' "${commands_run[@]}" >"$commands_path"
+  else
+    : >"$commands_path"
+  fi
 
   if [[ -n "$failed_log_path" ]]; then
     failed_log_json="\"$(json_escape "$failed_log_path")\""

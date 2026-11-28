@@ -128,6 +128,22 @@ ensure_required_tools() {
   fi
 }
 
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$path" | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  else
+    echo "sha256sum, shasum, openssl, or python3 is required for parser oracle checksums" >&2
+    return 2
+  fi
+}
+
 run_rch() {
   if is_nested_rch_execution; then
     echo "parser oracle gate refused nested rch exec inside active remote rch session (bd-9vouw.470)" >&2
@@ -137,7 +153,7 @@ run_rch() {
   if command -v timeout >/dev/null 2>&1; then
     timeout_prefix=(timeout "${rch_timeout_seconds}")
   fi
-  env -u CARGO_ENCODED_RUSTFLAGS "${timeout_prefix[@]}" \
+  env -u CARGO_ENCODED_RUSTFLAGS ${timeout_prefix[@]+"${timeout_prefix[@]}"} \
     rch exec --require-remote -- env -u CARGO_ENCODED_RUSTFLAGS \
     "RUSTUP_TOOLCHAIN=${toolchain}" "CARGO_TARGET_DIR=${target_dir}" "RUSTFLAGS=${parser_oracle_flags}" "$@"
 }
@@ -846,7 +862,7 @@ EOF_NOTE
     "$drift_digest_path" \
     "$missing_artifact_receipt_path"; do
     [[ -f "$checksum_path" ]] || continue
-    checksum_value="$(sha256sum "$checksum_path" | awk '{print $1}')"
+    checksum_value="$(sha256_file "$checksum_path")"
     outputs_json="$(
       jq -c \
         --arg path "$checksum_path" \
@@ -892,7 +908,7 @@ EOF_NOTE
     "$proof_note_path" \
     "$repro_lock_path"; do
     [[ -f "$checksum_path" ]] || continue
-    checksum_value="$(sha256sum "$checksum_path" | awk '{print $1}')"
+    checksum_value="$(sha256_file "$checksum_path")"
     printf '%s  %s\n' "$checksum_value" "$checksum_path" >>"$golden_checksums_path"
   done
 }
@@ -938,7 +954,11 @@ write_manifest() {
     dirty_worktree=true
   fi
 
-  printf '%s\n' "${commands_run[@]}" >"$commands_path"
+  if [[ "${#commands_run[@]}" -gt 0 ]]; then
+    printf '%s\n' "${commands_run[@]}" >"$commands_path"
+  else
+    : >"$commands_path"
+  fi
   : >"$events_path"
   if [[ -f "$missing_artifact_receipt_path" ]]; then
     jq -c \

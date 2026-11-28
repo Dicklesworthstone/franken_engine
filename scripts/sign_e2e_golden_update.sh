@@ -61,8 +61,23 @@ for required in fixture_id previous_digest next_digest run_id signer signature r
   fi
 done
 
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  else
+    echo "sha256sum, shasum, openssl, or python3 is required" >&2
+    return 2
+  fi
+}
+
 update_material="$fixture_id:$previous_digest:$next_digest:$signer:$signature:$rationale"
-update_id="$(printf '%s' "$update_material" | sha256sum | awk '{print $1}')"
+update_id="$(printf '%s' "$update_material" | sha256_stdin)"
 
 safe_fixture_id="$(printf '%s' "$fixture_id" | tr -c '[:alnum:]_-' '-')"
 mkdir -p "$out_dir"

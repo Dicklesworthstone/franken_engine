@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
 
 # Crypto Migration End-to-End Test Script
@@ -31,7 +31,30 @@ RCH_BIN="${RCH_BIN:-rch}"
 RCH_VISIBILITY="${RCH_VISIBILITY:-verbose}"
 RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS="${RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS:-600}"
 RCH_PRIORITY="${RCH_PRIORITY:-low}"
-RCH_CARGO_ENV=(CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=1)
+DEFAULT_TOOLCHAIN="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "$PROJECT_ROOT/rust-toolchain.toml" 2>/dev/null || true)"
+TOOLCHAIN="${RUSTUP_TOOLCHAIN:-${DEFAULT_TOOLCHAIN:-nightly-2026-09-21}}"
+RCH_CARGO_ENV=(
+    "RUSTUP_TOOLCHAIN=${TOOLCHAIN}"
+    "CARGO_INCREMENTAL=0"
+    "CARGO_PROFILE_DEV_DEBUG=0"
+    "CARGO_PROFILE_TEST_DEBUG=0"
+    "CARGO_BUILD_JOBS=1"
+)
+
+sha256_stdin() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 | awk '{print $1}'
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 | awk '{print $NF}'
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+    else
+        echo "sha256sum, shasum, openssl, or python3 is required" >&2
+        return 2
+    fi
+}
 
 # Setup artifacts directory
 setup_artifacts() {
@@ -113,11 +136,19 @@ log_command() {
 
 run_rch_test() {
     local test_filter="$1"
-    local command=(
-        "$RCH_BIN" exec -- env
-        "${RCH_CARGO_ENV[@]}"
-        cargo test -p frankenengine-engine --lib "$test_filter" -- --nocapture
-    )
+    local command=()
+    if command -v "$RCH_BIN" >/dev/null 2>&1 && [[ "${GITHUB_ACTIONS:-false}" != "true" ]]; then
+        command=(
+            "$RCH_BIN" exec --require-remote -- env "${RCH_CARGO_ENV[@]}" cargo test -p frankenengine-engine --lib "$test_filter" -- --nocapture
+        )
+    elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+        command=(
+            env "${RCH_CARGO_ENV[@]}" cargo test -p frankenengine-engine --lib "$test_filter" -- --nocapture # rch-cargo-allow: CI or explicit local opt-in fallback
+        )
+    else
+        echo "rch is required for crypto migration E2E outside GitHub Actions (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 to opt in locally)" >&2
+        return 2
+    fi
 
     log_command "RCH_VISIBILITY=$RCH_VISIBILITY RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS=$RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS RCH_PRIORITY=$RCH_PRIORITY ${command[*]}"
     RCH_VISIBILITY="$RCH_VISIBILITY" \
@@ -145,7 +176,7 @@ run_test() {
     local start_time
     start_time="$(now_ms)"
     local input_hash
-    input_hash=$(echo -n "$input_data" | sha256sum | cut -d' ' -f1)
+    input_hash="$(printf '%s' "$input_data" | sha256_stdin)"
     local output_hash=""
     local status="pass"
     local error="null"
@@ -157,7 +188,7 @@ run_test() {
         echo -e "${RED}FAIL${NC}"
         TESTS_FAILED=$((TESTS_FAILED + 1))
     else
-        output_hash=$(echo -n "$output" | sha256sum | cut -d' ' -f1)
+        output_hash="$(printf '%s' "$output" | sha256_stdin)"
         echo -e "${GREEN}PASS${NC}"
         TESTS_PASSED=$((TESTS_PASSED + 1))
     fi

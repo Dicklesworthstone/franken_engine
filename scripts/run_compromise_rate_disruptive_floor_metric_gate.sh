@@ -214,7 +214,22 @@ cat > "$report_path" <<EOF
 EOF
 
 # Compute report hash
-report_hash="$(sha256sum "$report_path" | cut -d' ' -f1)"
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$path" | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  else
+    echo "Error: sha256sum, shasum, openssl, or python3 is required" >&2
+    return 2
+  fi
+}
+report_hash="$(sha256_file "$report_path")"
 
 # Create manifest for parent integrator consumption
 cat > "$manifest_path" <<EOF

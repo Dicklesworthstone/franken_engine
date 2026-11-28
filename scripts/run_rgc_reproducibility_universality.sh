@@ -73,8 +73,37 @@ mkdir -p "$run_dir" "$step_logs_dir" "$plans_dir"
 : >"$commands_path"
 
 iso_now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  else
+    echo "FE-RGC-REPRO-UNIV-0003: sha256sum, shasum, openssl, or python3 is required" >&2
+    return 2
+  fi
+}
 sha256_of() {
-  if [[ -f "$1" ]]; then sha256sum "$1" | awk '{print $1}'; else printf '' | sha256sum | awk '{print $1}'; fi
+  if [[ -f "$1" ]]; then
+    if command -v sha256sum >/dev/null 2>&1; then
+      sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+      shasum -a 256 "$1" | awk '{print $1}'
+    elif command -v openssl >/dev/null 2>&1; then
+      openssl dgst -sha256 "$1" | awk '{print $NF}'
+    elif command -v python3 >/dev/null 2>&1; then
+      python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+    else
+      echo "FE-RGC-REPRO-UNIV-0003: sha256sum, shasum, openssl, or python3 is required" >&2
+      return 2
+    fi
+  else
+    printf '' | sha256_stdin
+  fi
 }
 log_command() { printf '%s\n' "$1" >>"$commands_path"; }
 # Append one content-hashed structured event (bd-cixqu.45).

@@ -1,11 +1,10 @@
+#![forbid(unsafe_code)]
 #![no_main]
 
 use frankenengine_engine::shadow_handoff_contracts::{
-    deserialize_panel_bundle, serialize_panel_bundle, ShadowStatusPanelBundle,
-    ShadowStatusPanel, SourceFreshnessPanel, DegradedGatesPanel, ReplayDriftPanel,
-    RecommendedActionsPanel, DaemonHealth, SourceFreshnessEntry, DegradedGateEntry,
-    ReplayDriftEntry, RecommendedAction, GateDegradationSeverity, ActionPriority,
-    DriftSeverity
+    ActionPriority, DaemonHealth, DegradedGateEntry, DriftSeverity, GateDegradationSeverity,
+    RecommendedAction, ReplayDriftEntry, ShadowStatusPanelBundle, SourceFreshnessEntry,
+    deserialize_panel_bundle, serialize_panel_bundle,
 };
 use frankenengine_engine::security_epoch::SecurityEpoch;
 use std::time::{SystemTime, UNIX_EPOCH, Duration};
@@ -47,8 +46,11 @@ fuzz_target!(|data: &[u8]| {
                               "Bundle version should be preserved");
                     assert_eq!(bundle.generated_at, round_trip_bundle.generated_at,
                               "Generated timestamp should be preserved");
-                    assert_eq!(bundle.shadow_status.daemon_health, round_trip_bundle.shadow_status.daemon_health,
-                              "Daemon health status should be preserved");
+                    assert_eq!(
+                        format!("{:?}", bundle.shadow_status.daemon_health),
+                        format!("{:?}", round_trip_bundle.shadow_status.daemon_health),
+                        "Daemon health status should be preserved"
+                    );
 
                     // Additional validation: check for sensible defaults vs. wrong-result issues
                     // This catches the "missing/invalid status fields deserialize into passing defaults" issue
@@ -115,11 +117,8 @@ fn test_deep_field_access(bundle: &ShadowStatusPanelBundle) {
     // Test deep nested field access to ensure no panics
 
     // Access daemon health details
-    match &bundle.shadow_status.daemon_health {
-        DaemonHealth::Degraded { reason } => {
-            let _ = reason.len(); // Test string access
-        }
-        _ => {}
+    if let DaemonHealth::Degraded { reason } = &bundle.shadow_status.daemon_health {
+        let _ = reason.len(); // Test string access
     }
 
     // Access all source freshness entries
@@ -168,7 +167,7 @@ fn generate_synthetic_bundle(data: &[u8]) -> ShadowStatusPanelBundle {
             last_update: SecurityEpoch::from_raw(fuzz_u64(data, 11 + i * 5)),
             staleness_seconds: fuzz_u64(data, 12 + i * 5),
             threshold_seconds: fuzz_u64(data, 13 + i * 5),
-            is_stale: byte(data, 14 + i * 5) % 2 == 0,
+            is_stale: byte(data, 14 + i * 5).is_multiple_of(2),
         });
     }
     bundle.source_freshness.stale_source_count = source_count as u32;
@@ -193,7 +192,7 @@ fn generate_synthetic_bundle(data: &[u8]) -> ShadowStatusPanelBundle {
             drift_type: fuzz_string(data, 86 + i * 5, 32),
             detected_at: fuzz_system_time(data, 87 + i * 5),
             severity: fuzz_drift_severity(data, 88 + i * 5),
-            expected_migration: byte(data, 89 + i * 5) % 2 == 0,
+            expected_migration: byte(data, 89 + i * 5).is_multiple_of(2),
         });
     }
     bundle.replay_drift.total_drift_count = drift_count as u32;
@@ -206,7 +205,7 @@ fn generate_synthetic_bundle(data: &[u8]) -> ShadowStatusPanelBundle {
             description: fuzz_string(data, 116 + i * 5, 128),
             command_preview: fuzz_string(data, 117 + i * 5, 64),
             priority: fuzz_action_priority(data, 118 + i * 5),
-            estimated_duration: if byte(data, 119 + i * 5) % 2 == 0 {
+            estimated_duration: if byte(data, 119 + i * 5).is_multiple_of(2) {
                 Some(fuzz_u64(data, 119 + i * 5))
             } else {
                 None
@@ -238,18 +237,19 @@ fn test_synthetic_bundle(bundle: &ShadowStatusPanelBundle) {
 
 fn test_adversarial_patterns(data: &[u8]) {
     // Test patterns that could cause OOM or DoS
+    let long_string = format!(r#"{{"long_string":"{}"}}"#, "x".repeat(1000));
     let adversarial_patterns = [
-        "{}",                                          // Empty object
-        r#"{"source_freshness":{"sources":[]}}"#,     // Empty arrays
-        r#"{"bundle_version":""}"#,                   // Empty strings
-        r#"{"shadow_status":null}"#,                  // Null fields
-        r#"{"generated_at":18446744073709551615}"#,   // Large numbers
-        format!(r#"{{"long_string":"{}"}}"#, "x".repeat(1000)), // Long strings
+        "{}",                                                    // Empty object
+        r#"{"source_freshness":{"sources":[]}}"#,                // Empty arrays
+        r#"{"bundle_version":""}"#,                              // Empty strings
+        r#"{"shadow_status":null}"#,                             // Null fields
+        r#"{"generated_at":18446744073709551615}"#,              // Large numbers
+        long_string.as_str(),                                    // Long strings
         r#"{"deeply":{"nested":{"structure":{"value":true}}}}"#, // Deep nesting
     ];
 
     for pattern in adversarial_patterns {
-        let _result = deserialize_panel_bundle(&pattern);
+        let _result = deserialize_panel_bundle(pattern);
         // Should not panic on any adversarial pattern
     }
 
@@ -287,7 +287,7 @@ fn fuzz_daemon_health(data: &[u8], seed: usize) -> DaemonHealth {
 fn fuzz_gate_severity(data: &[u8], seed: usize) -> GateDegradationSeverity {
     match byte(data, seed) % 3 {
         0 => GateDegradationSeverity::Warning,
-        1 => GateDegradationSeverity::Error,
+        1 => GateDegradationSeverity::Blocking,
         _ => GateDegradationSeverity::Critical,
     }
 }

@@ -1,8 +1,9 @@
+#![forbid(unsafe_code)]
 #![no_main]
 
 use frankenengine_extension_host::{
-    verify_manifest_signature, ExtensionManifest, Capability, compute_content_hash,
-    ManifestValidationError, validate_manifest,
+    Capability, ExtensionManifest, ManifestValidationError, compute_content_hash,
+    validate_manifest,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use libfuzzer_sys::fuzz_target;
@@ -160,7 +161,7 @@ fn apply_attack_mutations(input: &mut FuzzInput) {
         },
         3 => {
             // Attack 4: Edge sizes - zero and maximum payloads
-            if (input.attack_mode >> 3) % 2 == 0 {
+            if (input.attack_mode >> 3).is_multiple_of(2) {
                 // Zero-size components
                 input.manifest_name = vec![b'a']; // Keep minimal valid
                 input.trust_chain_ref = vec![];
@@ -247,14 +248,14 @@ fn check_verification_oracle(manifest: &ExtensionManifest) {
     }
 
     // Oracle 3: Invalid signature lengths should fail predictably
-    if let Some(ref sig) = manifest.publisher_signature {
-        if sig.len() != 64 {
-            assert!(result1.is_err(), "Non-64-byte signature should be rejected");
-            if let Err(ManifestValidationError::InvalidPublisherSignature) = result1 {
-                // Expected error type
-            } else {
-                panic!("Wrong error type for invalid signature length");
-            }
+    if let Some(ref sig) = manifest.publisher_signature
+        && sig.len() != 64
+    {
+        assert!(result1.is_err(), "Non-64-byte signature should be rejected");
+        if let Err(ManifestValidationError::InvalidPublisherSignature) = result1 {
+            // Expected error type
+        } else {
+            panic!("Wrong error type for invalid signature length");
         }
     }
 
@@ -291,23 +292,27 @@ fuzz_target!(|data: &[u8]| {
 
     // If we have what looks like a valid signature, test round-trip property
     if let (Some(signature), Some(trust_chain)) =
-           (&manifest.publisher_signature, &manifest.trust_chain_ref) {
-        if signature.len() == 64 && trust_chain.len() == 64 {
-            // This might be a valid signature - test that verification is stable
-            let result = validate_manifest(&manifest);
+        (&manifest.publisher_signature, &manifest.trust_chain_ref)
+        && signature.len() == 64
+        && trust_chain.len() == 64
+    {
+        // This might be a valid signature - test that verification is stable
+        let result = validate_manifest(&manifest);
 
-            // Re-compute content hash and verify it's stable
-            if let Ok(recomputed_hash) = compute_content_hash(&manifest) {
-                let manifest_with_recomputed = ExtensionManifest {
-                    content_hash: recomputed_hash,
-                    ..manifest
-                };
-                let result2 = validate_manifest(&manifest_with_recomputed);
+        // Re-compute content hash and verify it's stable
+        if let Ok(recomputed_hash) = compute_content_hash(&manifest) {
+            let manifest_with_recomputed = ExtensionManifest {
+                content_hash: recomputed_hash,
+                ..manifest
+            };
+            let result2 = validate_manifest(&manifest_with_recomputed);
 
-                // Verification result should be consistent with recomputed hash
-                assert_eq!(result.is_ok(), result2.is_ok(),
-                          "Verification inconsistent with recomputed content hash");
-            }
+            // Verification result should be consistent with recomputed hash
+            assert_eq!(
+                result.is_ok(),
+                result2.is_ok(),
+                "Verification inconsistent with recomputed content hash"
+            );
         }
     }
 });

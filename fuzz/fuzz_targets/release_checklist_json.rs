@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_main]
 
 use frankenengine_engine::release_checklist_gate::parse_release_checklist_json;

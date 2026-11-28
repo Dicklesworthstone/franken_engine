@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_main]
 
 use std::hint::black_box;
@@ -42,18 +43,18 @@ fuzz_target!(|data: &[u8]| {
         // Check receipt determinism without panicking - use black_box to prevent optimization
         black_box(receipt == receipt_again);
 
-        if let Ok(verdict_json) = serde_json::to_string(&verdict) {
-            if let Ok(restored_verdict) = serde_json::from_str::<GovernanceVerdict>(&verdict_json) {
-                // Verify round-trip serialization if successful
-                if verdict != restored_verdict {
-                    return; // Skip on serialization mismatch instead of panicking
-                }
-            }
+        if let Ok(verdict_json) = serde_json::to_string(&verdict)
+            && let Ok(restored_verdict) = serde_json::from_str::<GovernanceVerdict>(&verdict_json)
+            && verdict != restored_verdict
+        {
+            return; // Skip on serialization mismatch instead of panicking
         }
 
         if let Ok(receipt_json) = serde_json::to_string(&receipt) {
             // Check receipt deserialization without panicking - use black_box to prevent optimization
-            black_box(serde_json::from_str::<frankenengine_engine::cold_start_aot_governance::DecisionReceipt>(&receipt_json));
+            let _ = black_box(serde_json::from_str::<
+                frankenengine_engine::cold_start_aot_governance::DecisionReceipt,
+            >(&receipt_json));
         }
     }
 });

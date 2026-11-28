@@ -8,7 +8,7 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
-frankenengine-engine = { path = "../crates/franken-engine" }
+frankenengine-engine = { path = "../crates/franken-engine", default-features = false, features = ["governance-surfaces"] }
 frankenengine-extension-host = { path = "../crates/franken-extension-host" }
 libfuzzer-sys = "0.4"
 serde_json = "1.0"
@@ -134,5 +134,8 @@ path = "fuzz_targets/shadow_panel_bundle.rs"
 test = false
 doc = false
 bench = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
 [workspace]

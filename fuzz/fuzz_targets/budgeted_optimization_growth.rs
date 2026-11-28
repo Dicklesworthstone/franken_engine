@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_main]
 
 use std::collections::BTreeSet;
@@ -139,11 +140,12 @@ fn candidate_snapshot(data: &[u8], baseline: &EGraphSnapshot) -> EGraphSnapshot 
 }
 
 fn outcome_from_byte(value: u8) -> SaturationOutcome {
-    match value % 4 {
+    match value % 5 {
         0 => SaturationOutcome::Saturated,
-        1 => SaturationOutcome::NodeLimitReached,
-        2 => SaturationOutcome::TimeLimitReached,
-        _ => SaturationOutcome::MemoryLimitReached,
+        1 => SaturationOutcome::BudgetExhausted,
+        2 => SaturationOutcome::NodeLimitReached,
+        3 => SaturationOutcome::IterationLimitReached,
+        _ => SaturationOutcome::PolicyStopped,
     }
 }
 

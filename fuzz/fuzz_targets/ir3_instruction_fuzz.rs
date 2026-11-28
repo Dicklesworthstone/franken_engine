@@ -1,4 +1,7 @@
+#![forbid(unsafe_code)]
 #![no_main]
+
+use std::collections::BTreeMap;
 
 use frankenengine_engine::ir_contract::{
     Ir3Instruction, Ir3Module, IrHeader, IrLevel, IrSchemaVersion, RegRange,
@@ -36,9 +39,13 @@ fn synthetic_ir3_module(data: &[u8]) -> Ir3Module {
             source_label: "fuzz-ir3-adversarial".to_string(),
         },
         instructions,
-        constant_pool,
-        entry_point: 0,
-        max_registers: MAX_REGISTERS,
+        constant_pool: constant_pool.into_iter().map(Into::into).collect(),
+        function_table: Vec::new(),
+        specialization: None,
+        required_capabilities: Vec::new(),
+        function_lengths: BTreeMap::new(),
+        function_sources: BTreeMap::new(),
+        sloppy_functions: BTreeMap::new(),
     }
 }
 
@@ -46,11 +53,7 @@ fn generate_adversarial_instructions(data: &[u8]) -> Vec<Ir3Instruction> {
     let mut instructions = Vec::new();
 
     // Focus on the new IR3 instruction variants from the expansion
-    for (index, chunk) in data
-        .chunks(4)
-        .take(MAX_INSTRUCTIONS)
-        .enumerate()
-    {
+    for chunk in data.chunks(4).take(MAX_INSTRUCTIONS) {
         let opcode = byte(chunk, 0);
         let reg1 = register_from_byte(byte(chunk, 1));
         let reg2 = register_from_byte(byte(chunk, 2));
@@ -61,7 +64,10 @@ fn generate_adversarial_instructions(data: &[u8]) -> Vec<Ir3Instruction> {
             // Load instructions for setup
             0 => Ir3Instruction::LoadInt { dst: reg1, value },
             1 => Ir3Instruction::LoadFloat { dst: reg1, bits: value as u64 },
-            2 => Ir3Instruction::LoadBool { dst: reg1, value: value % 2 == 0 },
+            2 => Ir3Instruction::LoadBool {
+                dst: reg1,
+                value: value & 1 == 0,
+            },
             3 => Ir3Instruction::LoadNull { dst: reg1 },
 
             // Adversarial focus: new arithmetic variants from IR3 expansion
@@ -100,15 +106,17 @@ fn generate_adversarial_instructions(data: &[u8]) -> Vec<Ir3Instruction> {
             // Mix in other instructions for realistic context
             23 => Ir3Instruction::Move { dst: reg1, src: reg2 },
             24 => Ir3Instruction::Add { dst: reg1, lhs: reg2, rhs: reg3 },
-            _ => Ir3Instruction::Return(Some(reg1)),
+            _ => Ir3Instruction::Return { value: reg1 },
         };
 
         instructions.push(instruction);
     }
 
     // Always end with a return instruction for valid termination
-    if instructions.is_empty() || !matches!(instructions.last(), Some(Ir3Instruction::Return(_))) {
-        instructions.push(Ir3Instruction::Return(None));
+    if instructions.is_empty()
+        || !matches!(instructions.last(), Some(Ir3Instruction::Return { .. }))
+    {
+        instructions.push(Ir3Instruction::Return { value: 0 });
     }
 
     instructions
@@ -175,7 +183,6 @@ fn test_instruction_serialization(ir3_module: &Ir3Module) {
 
 fn test_module_validation(ir3_module: &Ir3Module) {
     // Test basic module structure validation
-    assert!(ir3_module.max_registers > 0);
     assert!(!ir3_module.instructions.is_empty());
     assert_eq!(ir3_module.header.level, IrLevel::Ir3);
 
@@ -187,7 +194,7 @@ fn test_module_validation(ir3_module: &Ir3Module) {
             Ir3Instruction::LoadBool { dst, .. } |
             Ir3Instruction::LoadNull { dst } |
             Ir3Instruction::LoadUndefined { dst } => {
-                assert!(*dst < ir3_module.max_registers, "register out of bounds: {}", dst);
+                assert!(*dst < MAX_REGISTERS, "register out of bounds: {}", dst);
             },
             Ir3Instruction::Add { dst, lhs, rhs } |
             Ir3Instruction::Sub { dst, lhs, rhs } |
@@ -212,9 +219,9 @@ fn test_module_validation(ir3_module: &Ir3Module) {
             Ir3Instruction::Ushr { dst, lhs, rhs } |
             Ir3Instruction::InstanceOf { dst, lhs, rhs } |
             Ir3Instruction::InOp { dst, lhs, rhs } => {
-                assert!(*dst < ir3_module.max_registers, "dst register out of bounds: {}", dst);
-                assert!(*lhs < ir3_module.max_registers, "lhs register out of bounds: {}", lhs);
-                assert!(*rhs < ir3_module.max_registers, "rhs register out of bounds: {}", rhs);
+                assert!(*dst < MAX_REGISTERS, "dst register out of bounds: {}", dst);
+                assert!(*lhs < MAX_REGISTERS, "lhs register out of bounds: {}", lhs);
+                assert!(*rhs < MAX_REGISTERS, "rhs register out of bounds: {}", rhs);
             },
             _ => {}, // Other instructions
         }

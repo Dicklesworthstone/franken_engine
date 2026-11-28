@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_main]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -86,19 +87,19 @@ fuzz_target!(|data: &[u8]| {
 });
 
 fn fuzz_config(data: &[u8]) -> TsModuleResolutionConfig {
-    let mut config = TsModuleResolutionConfig::default();
-
-    // Fuzz project root - include potential path traversal attempts
-    config.project_root = fuzz_path(data, 0);
-
-    // Fuzz base URL
-    config.base_url = fuzz_path(data, 1);
-
-    // Fuzz resolution mode
-    config.mode = if byte(data, 2) % 2 == 0 {
-        TsModuleResolutionMode::Node
-    } else {
-        TsModuleResolutionMode::NodeNext
+    let mut config = TsModuleResolutionConfig {
+        project_root: fuzz_path(data, 0),
+        base_url: fuzz_path(data, 1),
+        mode: match byte(data, 2) % 3 {
+            0 => TsModuleResolutionMode::Node16,
+            1 => TsModuleResolutionMode::NodeNext,
+            _ => TsModuleResolutionMode::Bundler,
+        },
+        import_conditions: fuzz_string_list(data, 20, 4),
+        require_conditions: fuzz_string_list(data, 25, 4),
+        import_extensions: fuzz_extension_list(data, 30),
+        require_extensions: fuzz_extension_list(data, 35),
+        ..Default::default()
     };
 
     // Fuzz path aliases - potential for wildcard expansion attacks
@@ -109,14 +110,6 @@ fn fuzz_config(data: &[u8]) -> TsModuleResolutionConfig {
             config.paths.insert(pattern, targets);
         }
     }
-
-    // Fuzz condition lists
-    config.import_conditions = fuzz_string_list(data, 20, 4);
-    config.require_conditions = fuzz_string_list(data, 25, 4);
-
-    // Fuzz extensions
-    config.import_extensions = fuzz_extension_list(data, 30);
-    config.require_extensions = fuzz_extension_list(data, 35);
 
     config
 }
@@ -144,8 +137,10 @@ fn fuzz_packages(data: &[u8]) -> BTreeMap<String, TsPackageDefinition> {
         if !name.is_empty() {
             let package_root = fuzz_path(data, 60 + i);
             let export_key = fuzz_string(data, 55 + i, 16);
-            let mut export_target = TsPackageExportTarget::default();
-            export_target.fallback_target = Some(fuzz_path(data, 65 + i));
+            let export_target = TsPackageExportTarget {
+                fallback_target: Some(fuzz_path(data, 65 + i)),
+                ..Default::default()
+            };
 
             let package = TsPackageDefinition::new(name.clone(), package_root)
                 .with_export(export_key, export_target);
@@ -158,7 +153,7 @@ fn fuzz_packages(data: &[u8]) -> BTreeMap<String, TsPackageDefinition> {
 
 fn fuzz_request(data: &[u8]) -> TsModuleRequest {
     let specifier = fuzz_specifier(data, 70);
-    let style = if byte(data, 71) % 2 == 0 {
+    let style = if byte(data, 71).is_multiple_of(2) {
         TsRequestStyle::Import
     } else {
         TsRequestStyle::Require
@@ -167,7 +162,7 @@ fn fuzz_request(data: &[u8]) -> TsModuleRequest {
     let mut request = TsModuleRequest::new(specifier, style);
 
     // Sometimes add a referrer for relative resolution testing
-    if byte(data, 72) % 3 == 0 {
+    if byte(data, 72).is_multiple_of(3) {
         request = request.with_referrer(fuzz_path(data, 73));
     }
 
@@ -183,6 +178,7 @@ fn fuzz_context(data: &[u8]) -> TsResolutionContext {
 }
 
 fn fuzz_specifier(data: &[u8], seed: usize) -> String {
+    let long_specifier = "very-long-name".repeat(20);
     let patterns = [
         "",                          // Empty specifier
         ".",                         // Current directory
@@ -194,7 +190,7 @@ fn fuzz_specifier(data: &[u8], seed: usize) -> String {
         "@/alias",                   // Alias with scope-like syntax
         "package/subpath",           // Package subpath
         "🚀/unicode",                // Unicode in path
-        "very-long-name".repeat(20), // Long specifier
+        long_specifier.as_str(),     // Long specifier
         "with space/path",           // Space in path
         "null\x00byte",              // Null byte
         "../../..\\..\\windows",     // Mixed separators
@@ -204,11 +200,11 @@ fn fuzz_specifier(data: &[u8], seed: usize) -> String {
         "package#fragment",          // Fragment
     ];
 
-    let index = byte(data, seed) % patterns.len();
+    let index = usize::from(byte(data, seed)) % patterns.len();
     let base = patterns[index];
 
     // Sometimes append random data for novel inputs
-    if byte(data, seed + 1) % 4 == 0 {
+    if byte(data, seed + 1).is_multiple_of(4) {
         let suffix = fuzz_string(data, seed + 2, 32);
         format!("{}{}", base, suffix)
     } else {
@@ -231,7 +227,7 @@ fn fuzz_path(data: &[u8], seed: usize) -> String {
         "/🌟/unicode/path",
     ];
 
-    let index = byte(data, seed) % patterns.len();
+    let index = usize::from(byte(data, seed)) % patterns.len();
     patterns[index].to_string()
 }
 
@@ -250,7 +246,7 @@ fn fuzz_package_name(data: &[u8], seed: usize) -> String {
         "🎯unicode",
     ];
 
-    let index = byte(data, seed) % patterns.len();
+    let index = usize::from(byte(data, seed)) % patterns.len();
     patterns[index].to_string()
 }
 
@@ -278,7 +274,7 @@ fn fuzz_extension_list(data: &[u8], seed: usize) -> Vec<String> {
     let count = (byte(data, seed) as usize) % 6;
     (0..count)
         .map(|i| {
-            let idx = byte(data, seed + i + 1) % extensions.len();
+            let idx = usize::from(byte(data, seed + i + 1)) % extensions.len();
             extensions[idx].to_string()
         })
         .collect()
@@ -310,15 +306,6 @@ fn test_edge_cases(resolver: &DeterministicTsModuleResolver, context: &TsResolut
     for request in edge_cases {
         let _result = resolver.resolve(&request, context);
         // Should not panic on any edge case
-    }
-}
-
-fn normalize_path(path: &str) -> String {
-    // Simple path normalization for validation
-    if path.starts_with('/') {
-        path.to_string()
-    } else {
-        format!("/{}", path)
     }
 }
 

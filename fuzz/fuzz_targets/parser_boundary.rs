@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_main]
 
 use frankenengine_engine::parser::{
@@ -88,7 +89,7 @@ fn parser_source(data: &[u8], goal: ParseGoal) -> String {
 fn synthetic_source(data: &[u8], goal: ParseGoal) -> String {
     let mut source = String::new();
 
-    if goal == ParseGoal::Module && byte(data, 3) % 2 == 0 {
+    if goal == ParseGoal::Module && byte(data, 3).is_multiple_of(2) {
         source.push_str("import dep from \"pkg\";\n");
     }
 

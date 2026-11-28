@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_main]
 
 use frankenengine_engine::capability::RuntimeCapability;
@@ -25,11 +26,11 @@ fuzz_target!(|data: &[u8]| {
     mutate_token(&mut token, data);
 
     let presenter = PrincipalId::from_bytes(bytes32(data, 9));
-    let ctx = VerificationContext {
-        current_tick: u64::from(byte(data, 10)) + u64::from(byte(data, 11)),
-        verifier_checkpoint_seq: u64::from(byte(data, 12)),
-        verifier_revocation_seq: u64::from(byte(data, 13)),
-    };
+    let ctx = VerificationContext::new(
+        u64::from(byte(data, 10)) + u64::from(byte(data, 11)),
+        u64::from(byte(data, 12)),
+        u64::from(byte(data, 13)),
+    );
 
     let _ = verify_token(&token, &presenter, &ctx);
 
@@ -41,7 +42,7 @@ fuzz_target!(|data: &[u8]| {
 });
 
 fn build_token(data: &[u8]) -> Option<CapabilityToken> {
-    let sk = SigningKey::from_bytes(bytes32(data, 0));
+    let sk = SigningKey::from_bytes(bytes32(data, 0)).ok()?;
     let presenter = PrincipalId::from_bytes(bytes32(data, 1));
 
     let nbf = DeterministicTimestamp(u64::from(byte(data, 2)));

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -59,8 +60,11 @@ fuzz_target!(|data: &[u8]| {
         }
 
         // Test arrays with many elements
-        let large_array = format!("[{}]",
-            std::iter::repeat(&input).take(100).collect::<Vec<_>>().join(",")
+        let large_array = format!(
+            "[{}]",
+            std::iter::repeat_n(input.as_ref(), 100)
+                .collect::<Vec<&str>>()
+                .join(",")
         );
         let _ = validate_event_json_line(&large_array);
     }

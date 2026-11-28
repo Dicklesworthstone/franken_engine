@@ -220,6 +220,8 @@ run_rch_lane() {
       "CARGO_TARGET_DIR=${target_dir}" \
       "CARGO_BUILD_JOBS=${cargo_build_jobs}" \
       "CARGO_INCREMENTAL=${cargo_incremental}" \
+      "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
+      "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
       "$@" > >(tee "$log_path") 2>&1
   run_status=$?
   set -e
@@ -304,15 +306,41 @@ readonly SIBLINGS=(
   "frankenpandas"
 )
 
+validate_sibling_cargo_toml() {
+  local manifest="$1"
+  if command -v python3 >/dev/null 2>&1 && python3 -c 'import tomllib' >/dev/null 2>&1; then
+    python3 - "$manifest" <<'PY'
+import sys, tomllib
+path = sys.argv[1]
+try:
+    with open(path, "rb") as fh:
+        doc = tomllib.load(fh)
+except Exception as exc:
+    print(f"invalid TOML in {path}: {exc}", file=sys.stderr)
+    sys.exit(1)
+pkg = doc.get("package")
+ws = doc.get("workspace")
+has_pkg = isinstance(pkg, dict) and isinstance(pkg.get("name"), str) and bool(pkg["name"].strip())
+has_ws = isinstance(ws, dict) and isinstance(ws.get("members"), list) and len(ws["members"]) > 0
+if not (has_pkg or has_ws):
+    print(f"Cargo.toml at {path} declares neither a valid [package].name nor non-empty [workspace].members", file=sys.stderr)
+    sys.exit(1)
+PY
+    return $?
+  fi
+  grep -Eq '^\[(package|workspace)\]' "$manifest"
+}
+
 run_sibling_smoke() {
   local sibling="$1"
   local lane="full-integration-${sibling}"
   local sibling_path="${SIBLING_PASS_CRITERIA_BASE}/${sibling}"
   local manifest="${sibling_path}/Cargo.toml"
-  local command_text="check ${sibling_path} (presence + Cargo.toml shape)"
+  local command_text="check ${sibling_path} (presence + Cargo.toml TOML parse & package/workspace shape)"
   local log_path="${step_logs_dir}/${lane}.log"
   local status=""
   local note=""
+  local parse_err=""
 
   commands_run+=("$command_text")
   : >"$log_path"
@@ -323,12 +351,13 @@ run_sibling_smoke() {
   elif [[ ! -f "$manifest" ]]; then
     status="failed"
     note="sibling directory present but Cargo.toml missing at ${manifest}"
-  elif ! grep -Eq '^\[(package|workspace)\]' "$manifest"; then
+  elif ! parse_err="$(validate_sibling_cargo_toml "$manifest" 2>&1)"; then
     status="failed"
-    note="Cargo.toml at ${manifest} declares neither [package] nor [workspace]"
+    note="${parse_err:-Cargo.toml at ${manifest} failed TOML/shape validation}"
+    printf '%s\n' "$note" >"$log_path"
   else
     status="passed"
-    note="presence + Cargo.toml shape ok"
+    note="presence + Cargo.toml parse & shape ok"
     {
       printf -- '-- sibling: %s\n' "$sibling"
       printf -- '-- manifest: %s\n' "$manifest"
@@ -517,8 +546,11 @@ run_patch_version_consistency_lane() {
 declare -a external_dependency_paths=()
 declare -a missing_external_dependency_paths=()
 
-mapfile -t external_dependency_paths < <(discover_external_dependency_paths)
-for dep_path in "${external_dependency_paths[@]}"; do
+while IFS= read -r dep_path; do
+  [[ -z "$dep_path" ]] && continue
+  external_dependency_paths+=("$dep_path")
+done < <(discover_external_dependency_paths)
+for dep_path in ${external_dependency_paths[@]+"${external_dependency_paths[@]}"}; do
   if [[ ! -f "${dep_path}/Cargo.toml" ]]; then
     missing_external_dependency_paths+=("$dep_path")
   fi
@@ -617,7 +649,7 @@ run_mode() {
 
 run_mode
 
-printf '%s\n' "${commands_run[@]}" >"$commands_path"
+printf '%s\n' ${commands_run[@]+"${commands_run[@]}"} >"$commands_path"
 
 if [[ "${#lane_results[@]}" -eq 0 ]]; then
   lane_results_json='[]'
@@ -625,8 +657,8 @@ else
   lane_results_json="$(printf '%s\n' "${lane_results[@]}" | jq -s '.')"
 fi
 
-external_dependency_paths_json="$(json_array_from_args "${external_dependency_paths[@]}")"
-missing_external_dependency_paths_json="$(json_array_from_args "${missing_external_dependency_paths[@]}")"
+external_dependency_paths_json="$(json_array_from_args ${external_dependency_paths[@]+"${external_dependency_paths[@]}"})"
+missing_external_dependency_paths_json="$(json_array_from_args ${missing_external_dependency_paths[@]+"${missing_external_dependency_paths[@]}"})"
 generated_at_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 standalone_check_status="$(printf '%s\n' "$lane_results_json" | jq -r 'map(select(.lane == "standalone-check")) | .[0].status // "not_run"')"

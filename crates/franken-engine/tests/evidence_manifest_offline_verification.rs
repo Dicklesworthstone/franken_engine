@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Integration coverage for CEI B.1 (`bd-sde5e.2.1`): committed, content-addressed
 //! evidence manifests must let a fresh clone verify every OBSERVED claim's evidence
 //! **offline** — with no access to the git-ignored `artifacts/` tree.

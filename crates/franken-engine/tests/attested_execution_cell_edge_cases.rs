@@ -1,6 +1,7 @@
 //! Integration tests for `attested_execution_cell` — edge cases and gaps
 //! not covered by inline unit tests.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

@@ -7,6 +7,7 @@
 //! lifecycle transitions, revocation, FallbackPolicy, CellError Display,
 //! CellEvent auditing, VerificationResult, and deterministic hashing.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

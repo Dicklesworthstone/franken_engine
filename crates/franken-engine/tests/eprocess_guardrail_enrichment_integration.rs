@@ -7,6 +7,7 @@
 //! GuardrailRegistry (add/is_blocked/blocked_actions/permitted_actions/
 //! update_stream/drain_all_events/get/reset_all), and ResetReceipt.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Regression coverage for bd-fqlfw.2.11.3 — the engine heap-object budget
 //! lever (`HybridRouter::eval_with_budgets` / `--engine-memory-budget`).
 //!

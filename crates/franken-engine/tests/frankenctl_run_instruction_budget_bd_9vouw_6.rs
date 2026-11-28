@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! bd-9vouw.6: `frankenctl run --instruction-budget` lets ordinary programs run
 //! through the primary CLI while keeping budget exhaustion fail-closed and
 //! strict replay exact.

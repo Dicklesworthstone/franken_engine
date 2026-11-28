@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
 
 //! Golden file regression testing for adversarial fuzzing harnesses

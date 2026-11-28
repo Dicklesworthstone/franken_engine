@@ -48,11 +48,11 @@ add_to_manifest() {
     local description="$2"
     local file_size=""
     if [[ -f "$file_path" ]]; then
-        file_size=$(stat -c%s "$file_path" 2>/dev/null || echo "unknown")
+        file_size=$(stat -c%s "$file_path" 2>/dev/null || stat -f%z "$file_path" 2>/dev/null || echo "unknown")
     fi
 
     # Update manifest (simplified JSON manipulation)
-    log "Collected: $description ($file_path)"
+    log "Collected: $description ($file_path, ${file_size:-unknown} bytes)"
 }
 
 # 1. System State Capture
@@ -71,7 +71,7 @@ cat > "$evidence_dir/system/system_resources.txt" << EOF
 === SYSTEM RESOURCES AT $(date) ===
 
 Memory Usage:
-$(free -h)
+$(free -h 2>/dev/null || vm_stat 2>/dev/null || echo "Memory usage unavailable")
 
 Disk Usage:
 $(df -h)
@@ -164,7 +164,7 @@ fi
 # Recent cargo build logs
 if [[ -f "target/debug/build.log" ]]; then
     cp target/debug/build.log "$evidence_dir/logs/cargo_build.log"
-    add_to_manifest "$evidence_dir/logs/cargo_build.log" "Recent cargo build log"
+    add_to_manifest "$evidence_dir/logs/cargo_build.log" "Recent Cargo build log"
 fi
 
 # 5. Support Surface Contract State

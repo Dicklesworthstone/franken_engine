@@ -33,15 +33,17 @@ export LC_ALL=C
 export LANG=C
 export LANGUAGE=C
 
-readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly PROJECT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+readonly SCRIPT_DIR PROJECT_DIR
 cd "${PROJECT_DIR}"
 
 readonly DEFAULT_CATALOG_SPEC="docs/production_feature_catalog_v1.json"
 readonly DEFAULT_MATRIX_PATH="docs/claim_to_proof_matrix_v1.json"
 readonly CATALOG_BASE="artifacts/production_feature_catalog"
 readonly STALE_THRESHOLD_DAYS="${FEATURE_CATALOG_STALE_THRESHOLD_DAYS:-30}"
-readonly TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+readonly TIMESTAMP
 
 mode="${1:-audit}"
 
@@ -97,7 +99,7 @@ latest_subbundle_dir() {
 manifest_age_days() {
   local manifest_path="$1"
   local mtime
-  if ! mtime="$(stat -c %Y "${manifest_path}" 2>/dev/null)"; then
+  if ! mtime="$(stat -c %Y "${manifest_path}" 2>/dev/null || stat -f %m "${manifest_path}" 2>/dev/null)"; then
     printf -- '-1\n'
     return
   fi

@@ -695,14 +695,14 @@ write_supporting_artifacts() {
   kernel="$(uname -r)"
   os_name="$(uname -s | tr '[:upper:]' '[:lower:]')"
   arch="$(uname -m)"
-  cpu_model="$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | sed 's/.*: //')"
+  cpu_model="$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | sed 's/.*: //' || true)"
   [[ -n "$cpu_model" ]] || cpu_model="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)"
   [[ -n "$cpu_model" ]] || cpu_model="unknown"
-  cpu_feature_profile="$(grep -m1 '^flags' /proc/cpuinfo 2>/dev/null | sed 's/^[^:]*:[[:space:]]*//')"
+  cpu_feature_profile="$(grep -m1 '^flags' /proc/cpuinfo 2>/dev/null | sed 's/^[^:]*:[[:space:]]*//' || true)"
   [[ -n "$cpu_feature_profile" ]] || cpu_feature_profile="unknown"
   cores="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 0)"
   mem_kb="$(awk '/MemTotal/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
-  if [[ "$mem_kb" -gt 0 ]]; then
+  if [[ "${mem_kb:-0}" -gt 0 ]]; then
     mem_bytes="$((mem_kb * 1024))"
   else
     mem_bytes="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"

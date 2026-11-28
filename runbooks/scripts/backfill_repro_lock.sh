@@ -141,7 +141,7 @@ primary_path=""
 primary_size=0
 if [[ -f "${bundle_dir}/run_manifest.json" ]]; then
   primary_path="${bundle_dir}/run_manifest.json"
-  primary_size="$(stat -c %s "${primary_path}" 2>/dev/null || printf '0')"
+  primary_size="$(stat -c %s "${primary_path}" 2>/dev/null || stat -f %z "${primary_path}" 2>/dev/null || printf '0')"
 fi
 
 lock_json="$(jq -n \

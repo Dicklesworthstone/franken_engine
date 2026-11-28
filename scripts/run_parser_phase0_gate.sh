@@ -131,7 +131,11 @@ write_manifest() {
     dirty_worktree=true
   fi
 
-  printf '%s\n' "${commands_run[@]}" >"$commands_path"
+  if (( ${#commands_run[@]} > 0 )); then
+    printf '%s\n' "${commands_run[@]}" >"$commands_path"
+  else
+    : >"$commands_path"
+  fi
 
   {
     echo "{\"schema_version\":\"franken-engine.parser-log-event.v1\",\"trace_id\":\"${trace_id}\",\"decision_id\":\"${decision_id}\",\"policy_id\":\"${policy_id}\",\"component\":\"${component}\",\"event\":\"gate_completed\",\"outcome\":\"${outcome}\",\"error_code\":${error_code_json}}"
@@ -155,7 +159,7 @@ write_manifest() {
       echo "  \"failed_command\": \"${failed_command}\","
     fi
     echo '  "commands": ['
-    for idx in "${!commands_run[@]}"; do
+    for ((idx = 0; idx < ${#commands_run[@]}; idx++)); do
       comma=","
       if [[ "$idx" == "$(( ${#commands_run[@]} - 1 ))" ]]; then
         comma=""

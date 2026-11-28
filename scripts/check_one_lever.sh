@@ -135,7 +135,11 @@ write_manifest() {
     dirty_worktree=true
   fi
 
-  printf '%s\n' "${commands_run[@]}" >"$run_dir/commands.txt"
+  if (( ${#commands_run[@]} > 0 )); then
+    printf '%s\n' "${commands_run[@]}" >"$run_dir/commands.txt"
+  else
+    : >"$run_dir/commands.txt"
+  fi
 
   if [[ -n "$failed_log_path" ]]; then
     failed_log_json="\"$(json_escape "$failed_log_path")\""
@@ -159,7 +163,7 @@ write_manifest() {
     echo "  \"failed_log\": ${failed_log_json},"
     echo "  \"rch_exec_timeout_seconds\": ${rch_timeout_seconds},"
     echo '  "commands": ['
-    for idx in "${!commands_run[@]}"; do
+    for ((idx = 0; idx < ${#commands_run[@]}; idx++)); do
       comma=","
       if [[ "$idx" == "$(( ${#commands_run[@]} - 1 ))" ]]; then
         comma=""
@@ -168,7 +172,7 @@ write_manifest() {
     done
     echo '  ],'
     echo '  "command_logs": ['
-    for idx in "${!command_logs[@]}"; do
+    for ((idx = 0; idx < ${#command_logs[@]}; idx++)); do
       comma=","
       if [[ "$idx" == "$(( ${#command_logs[@]} - 1 ))" ]]; then
         comma=""

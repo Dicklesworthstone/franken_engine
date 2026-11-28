@@ -164,7 +164,11 @@ write_manifest() {
     dirty_worktree=true
   fi
 
-  printf '%s\n' "${commands_run[@]}" >"$run_dir/commands.txt"
+  if (( ${#commands_run[@]} > 0 )); then
+    printf '%s\n' "${commands_run[@]}" >"$run_dir/commands.txt"
+  else
+    : >"$run_dir/commands.txt"
+  fi
 
   {
     echo "{"
@@ -183,7 +187,7 @@ write_manifest() {
       echo "  \"failed_command\": \"${failed_command}\","
     fi
     echo '  "commands": ['
-    for idx in "${!commands_run[@]}"; do
+    for ((idx = 0; idx < ${#commands_run[@]}; idx++)); do
       comma=","
       if [[ "$idx" == "$(( ${#commands_run[@]} - 1 ))" ]]; then
         comma=""

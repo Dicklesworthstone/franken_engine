@@ -19,7 +19,7 @@ linker_policy_is_effective() {
   local effective_state="unset"
 
   read -r -a tokens <<<"$rustflags_value"
-  for index in "${!tokens[@]}"; do
+  for ((index = 0; index < ${#tokens[@]}; index++)); do
     case "${tokens[$index]}" in
       "$linker_policy_rustflag") effective_state="disabled" ;;
       -Clinker-features=*) effective_state="other" ;;

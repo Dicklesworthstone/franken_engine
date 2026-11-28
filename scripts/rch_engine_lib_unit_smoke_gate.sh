@@ -21,7 +21,7 @@ linker_policy_is_effective() {
   local effective_state="unset"
 
   read -r -a tokens <<<"$rustflags"
-  for index in "${!tokens[@]}"; do
+  for ((index = 0; index < ${#tokens[@]}; index++)); do
     case "${tokens[$index]}" in
       "$LINKER_POLICY_RUSTFLAG")
         effective_state="disabled"

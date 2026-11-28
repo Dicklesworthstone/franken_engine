@@ -21,7 +21,7 @@ parser_rustflags_have_linker_policy() {
   local effective_state="unset"
 
   read -r -a tokens <<<"$rustflags"
-  for index in "${!tokens[@]}"; do
+  for ((index = 0; index < ${#tokens[@]}; index++)); do
     case "${tokens[$index]}" in
       -Clinker-features=-lld) effective_state="disabled" ;;
       -Clinker-features=*) effective_state="other" ;;
@@ -391,7 +391,8 @@ record_scenario_result() {
   local expected_missing_csv="$7"
 
   local receipt_path="${scenario_dir}/parser_oracle_missing_artifact_receipt.json"
-  local scenario_log_path="${step_logs_dir}/step_$(printf '%03d' "${step_log_index}").log"
+  local scenario_log_path
+  scenario_log_path="${step_logs_dir}/step_$(printf '%03d' "${step_log_index}").log"
   local -a errors=()
   local expected_missing_json actual_missing_json
   local receipt_present legacy_baseline legacy_relation_report legacy_relation_events legacy_evidence legacy_digest
@@ -545,7 +546,8 @@ record_rejected_backfill_scenario_result() {
   local expected_rejected_csv="$3"
 
   local receipt_path="${scenario_dir}/parser_oracle_missing_artifact_receipt.json"
-  local scenario_log_path="${step_logs_dir}/step_$(printf '%03d' "${step_log_index}").log"
+  local scenario_log_path
+  scenario_log_path="${step_logs_dir}/step_$(printf '%03d' "${step_log_index}").log"
   local -a errors=()
   local receipt_present=false
   local receipt_json="null"

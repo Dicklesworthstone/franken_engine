@@ -37,7 +37,7 @@ linker_policy_is_effective() {
   local effective_state="unset"
 
   read -r -a tokens <<<"$rustflags_value"
-  for index in "${!tokens[@]}"; do
+  for ((index = 0; index < ${#tokens[@]}; index++)); do
     case "${tokens[$index]}" in
       "$required_linker_rustflag") effective_state="disabled" ;;
       -Clinker-features=*) effective_state="other" ;;
@@ -92,7 +92,7 @@ assert_shell_command_round_trip() {
     printf 'rendered command changed argv length: expected=%s actual=%s\n' "$#" "${#decoded[@]}" >&2
     return 1
   fi
-  for index in "${!decoded[@]}"; do
+  for ((index = 0; index < ${#decoded[@]}; index++)); do
     if [[ "${decoded[$index]}" != "${expected[$index]}" ]]; then
       printf 'rendered command changed argv element %s\n' "$index" >&2
       return 1

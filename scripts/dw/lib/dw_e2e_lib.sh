@@ -68,7 +68,7 @@ dw_rustflags_have_linker_policy() {
   local effective_state="unset"
 
   read -r -a tokens <<<"$rustflags"
-  for index in "${!tokens[@]}"; do
+  for ((index = 0; index < ${#tokens[@]}; index++)); do
     case "${tokens[$index]}" in
       "$DW_LINKER_POLICY_RUSTFLAG")
         effective_state="disabled"

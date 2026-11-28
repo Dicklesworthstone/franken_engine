@@ -194,7 +194,11 @@ write_manifest() {
     error_code='"FE-T262-1008"'
   fi
 
-  printf '%s\n' "${commands_run[@]}" >"$commands_path"
+  if (( ${#commands_run[@]} > 0 )); then
+    printf '%s\n' "${commands_run[@]}" >"$commands_path"
+  else
+    : >"$commands_path"
+  fi
 
   if [[ -n "$failed_log_path" ]]; then
     failed_log_json="\"$(json_escape "$failed_log_path")\""
@@ -265,7 +269,7 @@ JSONL
     echo "    \"runner_case_execution\": ${runner_case_execution_json}";
     echo '  },';
     echo '  "commands": [';
-    for idx in "${!commands_run[@]}"; do
+    for ((idx = 0; idx < ${#commands_run[@]}; idx++)); do
       comma=","
       if [[ "$idx" == "$(( ${#commands_run[@]} - 1 ))" ]]; then
         comma=""
@@ -274,7 +278,7 @@ JSONL
     done
     echo '  ],';
     echo '  "command_logs": [';
-    for idx in "${!command_logs[@]}"; do
+    for ((idx = 0; idx < ${#command_logs[@]}; idx++)); do
       comma=","
       if [[ "$idx" == "$(( ${#command_logs[@]} - 1 ))" ]]; then
         comma=""

@@ -202,7 +202,11 @@ write_manifest() {
     dirty_worktree=true
   fi
 
-  printf '%s\n' "${commands_run[@]}" >"$commands_path"
+  if (( ${#commands_run[@]} > 0 )); then
+    printf '%s\n' "${commands_run[@]}" >"$commands_path"
+  else
+    : >"$commands_path"
+  fi
   printf '%s\n' "${trace_id}" >"$trace_ids_path"
 
   cat >"$env_path" <<EOF
@@ -272,7 +276,7 @@ EOF
       echo '  "failed_command": "'"${failed_command}"'",'
     fi
     echo '  "commands": ['
-    for idx in "${!commands_run[@]}"; do
+    for ((idx = 0; idx < ${#commands_run[@]}; idx++)); do
       comma=","
       if [[ "$idx" == "$(( ${#commands_run[@]} - 1 ))" ]]; then
         comma=""

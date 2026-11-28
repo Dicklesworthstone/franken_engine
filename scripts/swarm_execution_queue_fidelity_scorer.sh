@@ -91,10 +91,24 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for swarm execution queue fidelity scoring\n' >&2
   exit 64
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for swarm execution queue fidelity scoring\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1 && ! command -v openssl >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+  printf 'a SHA-256 tool (sha256sum, shasum, openssl, or python3) is required for swarm execution queue fidelity scoring\n' >&2
   exit 64
 fi
+
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  else
+    return 127
+  fi
+}
 
 if [[ -z "$source_revision" ]]; then
   source_revision="$(git -C "$root_dir" rev-parse HEAD 2>/dev/null || printf unknown)"
@@ -114,7 +128,7 @@ evidence_ledger_normalized="${run_dir}/evidence_ledger.normalized.json"
 counterfactual_candidates_normalized="${run_dir}/counterfactual_candidates.normalized.json"
 
 printf './scripts/swarm_execution_queue_fidelity_scorer.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -317,7 +331,7 @@ jq -n \
 jq '.drift_ledger' "$bundle_path" >"$drift_ledger_path"
 jq '.fidelity_score_receipt' "$bundle_path" >"$receipt_path"
 
-receipt_id="swarm-execution-queue-fidelity-$(jq -cS 'del(.artifact_paths)' "$receipt_path" | sha256sum | awk '{print $1}' | cut -c1-16)"
+receipt_id="swarm-execution-queue-fidelity-$(jq -cS 'del(.artifact_paths)' "$receipt_path" | sha256_stdin | cut -c1-16)"
 tmp_receipt="${receipt_path}.tmp"
 jq --arg receipt_id "$receipt_id" '. + {receipt_id:$receipt_id}' "$receipt_path" >"$tmp_receipt"
 mv "$tmp_receipt" "$receipt_path"

@@ -75,10 +75,39 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for swarm control-surface catalog normalization\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for swarm control-surface catalog normalization\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1 && ! command -v openssl >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+  printf 'a SHA-256 tool (sha256sum, shasum, openssl, or python3) is required for swarm control-surface catalog normalization\n' >&2
   exit 2
 fi
+
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$path" | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  else
+    return 127
+  fi
+}
+
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  else
+    return 127
+  fi
+}
 if [[ -z "$source_manifest_json" ]]; then
   printf '--source-manifest-json is required\n' >&2
   usage
@@ -118,13 +147,13 @@ duplicate_surface_ids_path="${run_dir}/duplicate_surface_ids.txt"
 : >"$duplicate_surface_ids_path"
 
 printf './scripts/swarm_control_surface_catalog_normalizer.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
 
 jq -cS . "$source_manifest_json" >"$source_manifest_normalized"
-source_manifest_hash="$(sha256sum "$source_manifest_normalized" | awk '{print $1}')"
+source_manifest_hash="$(sha256_file "$source_manifest_normalized")"
 
 if ! jq -e '((.source_inventory // .surfaces) | type == "array")' "$source_manifest_json" >/dev/null; then
   printf 'source manifest must contain source_inventory or surfaces array\n' >&2
@@ -320,7 +349,7 @@ for ((idx = 0; idx < surface_count; idx++)); do
   else
     catalog_state="pass"
   fi
-  surface_hash="$(jq -cS . <<<"$row" | sha256sum | awk '{print $1}')"
+  surface_hash="$(jq -cS . <<<"$row" | sha256_stdin)"
   jq -cS \
     --arg catalog_state "$catalog_state" \
     --arg surface_hash "$surface_hash" \

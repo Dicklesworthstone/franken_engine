@@ -141,10 +141,24 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for swarm checkpoint restore planning\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for swarm checkpoint restore planning\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1 && ! command -v openssl >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+  printf 'a SHA-256 tool (sha256sum, shasum, openssl, or python3) is required for swarm checkpoint restore planning\n' >&2
   exit 2
 fi
+
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  else
+    return 127
+  fi
+}
 if ! is_int "$now_epoch_seconds"; then
   printf 'now epoch seconds must be a non-negative integer\n' >&2
   exit 64
@@ -180,7 +194,7 @@ current_operator_status_normalized="${run_dir}/current_swarm_operator_status_rep
 : >"$drift_findings_jsonl"
 
 printf './scripts/swarm_checkpoint_restore_planner.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -678,7 +692,7 @@ jq -n \
     ]
   }' >"$core_path"
 
-plan_hash="$(jq -cS . "$core_path" | sha256sum | awk '{print $1}')"
+plan_hash="$(jq -cS . "$core_path" | sha256_stdin)"
 plan_id="swarm-checkpoint-restore-plan-${plan_hash:0:16}"
 
 jq \

@@ -103,10 +103,39 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for adoption receipt writing\n' >&2
   exit 64
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for adoption receipt writing\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1 && ! command -v openssl >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+  printf 'a SHA-256 tool (sha256sum, shasum, openssl, or python3) is required for adoption receipt writing\n' >&2
   exit 64
 fi
+
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$path" | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  else
+    return 127
+  fi
+}
+
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  else
+    return 127
+  fi
+}
 if [[ -z "$source_revision" ]]; then
   source_revision="$(git -C "$root_dir" rev-parse HEAD 2>/dev/null || printf unknown)"
 fi
@@ -128,7 +157,7 @@ ledger_normalized="${run_dir}/canary_verdict_ledger.normalized.json"
 operator_normalized="${run_dir}/operator_decision.normalized.json"
 
 printf './scripts/swarm_execution_queue_policy_adoption_receipt_writer.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -167,12 +196,12 @@ json_input "$rollback_comparator_receipt_json" "$rollback_normalized" "rollback_
 json_input "$canary_verdict_ledger_json" "$ledger_normalized" "canary_verdict_ledger_json"
 json_input "$operator_decision_json" "$operator_normalized" "operator_decision_json"
 
-bundle_sha="$(sha256sum "$candidate_bundle_json" | awk '{print $1}')"
-guard_sha="$(sha256sum "$promotion_guard_receipt_json" | awk '{print $1}')"
-rollout_sha="$(sha256sum "$rollout_plan_json" | awk '{print $1}')"
-rollback_sha="$(sha256sum "$rollback_comparator_receipt_json" | awk '{print $1}')"
-ledger_sha="$(sha256sum "$canary_verdict_ledger_json" | awk '{print $1}')"
-operator_sha="$(sha256sum "$operator_decision_json" | awk '{print $1}')"
+bundle_sha="$(sha256_file "$candidate_bundle_json")"
+guard_sha="$(sha256_file "$promotion_guard_receipt_json")"
+rollout_sha="$(sha256_file "$rollout_plan_json")"
+rollback_sha="$(sha256_file "$rollback_comparator_receipt_json")"
+ledger_sha="$(sha256_file "$canary_verdict_ledger_json")"
+operator_sha="$(sha256_file "$operator_decision_json")"
 
 jq -n \
   --arg source_revision "$source_revision" \
@@ -370,13 +399,13 @@ jq -n \
 jq '.evidence_hashes' "$core_path" >"$evidence_hashes_path"
 jq '.adoption_receipt' "$core_path" >"$receipt_path"
 
-receipt_id="queue-policy-adoption-receipt-$(jq -cS 'del(.adoption_receipt_id)' "$receipt_path" | sha256sum | awk '{print $1}' | cut -c1-16)"
+receipt_id="queue-policy-adoption-receipt-$(jq -cS 'del(.adoption_receipt_id)' "$receipt_path" | sha256_stdin | cut -c1-16)"
 tmp_receipt="${receipt_path}.tmp"
 jq --arg receipt_id "$receipt_id" '.adoption_receipt_id = $receipt_id' "$receipt_path" >"$tmp_receipt"
 mv "$tmp_receipt" "$receipt_path"
 
 jq --arg receipt_id "$receipt_id" '.adoption_snapshot_bundle | .adoption_receipt_id = $receipt_id' "$core_path" >"$snapshot_path"
-snapshot_id="queue-policy-adoption-snapshot-$(jq -cS 'del(.snapshot_id)' "$snapshot_path" | sha256sum | awk '{print $1}' | cut -c1-16)"
+snapshot_id="queue-policy-adoption-snapshot-$(jq -cS 'del(.snapshot_id)' "$snapshot_path" | sha256_stdin | cut -c1-16)"
 tmp_snapshot="${snapshot_path}.tmp"
 jq --arg snapshot_id "$snapshot_id" '.snapshot_id = $snapshot_id' "$snapshot_path" >"$tmp_snapshot"
 mv "$tmp_snapshot" "$snapshot_path"

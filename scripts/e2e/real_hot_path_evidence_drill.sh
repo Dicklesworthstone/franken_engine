@@ -49,26 +49,47 @@ require_tool awk
 require_tool cp
 require_tool find
 require_tool jq
-require_tool realpath
 require_tool sed
 
-if command -v sha256sum >/dev/null 2>&1; then
-  sha256_cmd=(sha256sum)
-elif command -v shasum >/dev/null 2>&1; then
-  sha256_cmd=(shasum -a 256)
-else
-  sha256_cmd=(openssl dgst -sha256)
+if ! command -v sha256sum >/dev/null 2>&1 \
+  && ! command -v shasum >/dev/null 2>&1 \
+  && ! command -v openssl >/dev/null 2>&1 \
+  && ! command -v python3 >/dev/null 2>&1; then
+  printf 'a SHA-256 tool (sha256sum, shasum, openssl, or python3) is required for the real hot-path evidence drill\n' >&2
+  exit 2
 fi
 
 sha256_file() {
   local path="$1"
-  "${sha256_cmd[@]}" "$path" | awk '{print $1}'
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$path" | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  else
+    return 127
+  fi
+}
+
+canonicalize_path() {
+  local path="$1"
+  if command -v realpath >/dev/null 2>&1 && realpath -m "$path" 2>/dev/null; then
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$path"
+    return 0
+  fi
+  printf '%s\n' "$path"
 }
 
 repo_relative_path() {
   local path="$1"
   local absolute
-  absolute="$(realpath -m "$path")"
+  absolute="$(canonicalize_path "$path")"
   case "$absolute" in
     "$root_dir") printf '.\n' ;;
     "$root_dir"/*) printf '%s\n' "${absolute#"$root_dir"/}" ;;

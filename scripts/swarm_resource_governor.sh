@@ -225,7 +225,7 @@ findings_jsonl="${run_dir}/findings.jsonl"
 : >"$findings_jsonl"
 
 printf './scripts/swarm_resource_governor.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -244,9 +244,25 @@ sha256_text() {
     printf '%s' "$text" | sha256sum | awk '{print $1}'
   elif command -v shasum >/dev/null 2>&1; then
     printf '%s' "$text" | shasum -a 256 | awk '{print $1}'
-  else
+  elif command -v openssl >/dev/null 2>&1; then
     printf '%s' "$text" | openssl dgst -sha256 | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    printf '%s' "$text" | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  else
+    return 127
   fi
+}
+
+canonicalize_path() {
+  local path="$1"
+  if command -v realpath >/dev/null 2>&1 && realpath -m "$path" 2>/dev/null; then
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$path"
+    return 0
+  fi
+  printf '%s\n' "$path"
 }
 
 emit_finding() {
@@ -304,7 +320,7 @@ fi
 if [[ -z "$target_dir" ]]; then
   emit_finding "fail_closed" "target_dir" "missing_target_dir" "Set an explicit off-repo CARGO_TARGET_DIR before admitting heavy validation."
 else
-  target_dir_abs="$(realpath -m "$target_dir" 2>/dev/null || printf '%s' "$target_dir")"
+  target_dir_abs="$(canonicalize_path "$target_dir")"
   case "$target_dir_abs" in
     "$root_dir"|"$root_dir"/*)
       emit_finding "fail_closed" "target_dir" "repo_local_target_dir" "Use an off-repo CARGO_TARGET_DIR so validation cannot fill the shared workspace target directory."

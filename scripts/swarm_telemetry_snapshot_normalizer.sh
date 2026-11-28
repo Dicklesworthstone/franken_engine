@@ -531,6 +531,18 @@ if [[ "$reservations_status" == "provided" ]]; then
       ][]' >>"$contradictions_jsonl"
 fi
 
+canonicalize_path() {
+  local path="$1"
+  if command -v realpath >/dev/null 2>&1 && realpath -m "$path" 2>/dev/null; then
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$path"
+    return 0
+  fi
+  printf '%s\n' "$path"
+}
+
 check_report_artifacts() {
   local file="$1"
   local status="$2"
@@ -545,7 +557,7 @@ check_report_artifacts() {
     [[ -n "$artifact_path" ]] || continue
     resolved_path="$artifact_path"
     if [[ "$resolved_path" != /* ]]; then
-      resolved_path="$(realpath -m "${report_dir}/${resolved_path}")"
+      resolved_path="$(canonicalize_path "${report_dir}/${resolved_path}")"
     fi
     if [[ ! -e "$resolved_path" ]]; then
       append_issue "$non_replayable_jsonl" "non_replayable_artifact_reference" "$source" "$artifact_id" "$artifact_path"
@@ -575,7 +587,7 @@ resolve_artifact_path() {
   elif [[ "$candidate" == /* ]]; then
     printf '%s\n' "$candidate"
   else
-    realpath -m "${base_dir}/${candidate}"
+    canonicalize_path "${base_dir}/${candidate}"
   fi
 }
 

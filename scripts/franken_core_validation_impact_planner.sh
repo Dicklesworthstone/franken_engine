@@ -28,7 +28,14 @@ EOF
 repo_relative_path() {
   local path="$1"
   if [[ "$path" = /* ]]; then
-    realpath -m --relative-to="$root_dir" "$path"
+    if command -v realpath >/dev/null 2>&1 && realpath -m --relative-to="$root_dir" "$path" 2>/dev/null; then
+      return 0
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+      python3 -c 'import os, sys; print(os.path.relpath(os.path.normpath(sys.argv[2]), os.path.normpath(sys.argv[1])))' "$root_dir" "$path"
+      return 0
+    fi
+    printf '%s\n' "${path#"$root_dir"/}"
   else
     printf '%s\n' "${path#./}"
   fi
@@ -97,7 +104,7 @@ paths_json="${run_dir}/changed_paths.json"
 printf '%s\n' "${changed_paths[@]}" | jq -R . | jq -s 'map(select(length > 0)) | sort | unique' >"$paths_json"
 
 printf './scripts/franken_core_validation_impact_planner.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"

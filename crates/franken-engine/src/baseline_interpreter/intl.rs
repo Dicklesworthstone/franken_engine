@@ -31,7 +31,7 @@
 
 use super::*;
 
-use date_locale::{DateComponents, Digits, FormatStyle, MonthStyle, TextWidth};
+use date_locale::{DateComponents, Digits, FormatStyle, HourCycle, MonthStyle, TextWidth};
 
 /// The parts of a formatted relative time or list: each part's `type`, its
 /// text and, for a relative time's number, its `unit`.
@@ -1259,17 +1259,13 @@ impl InterpreterCore {
         let default_time =
             need_defaults && matches!(caller, DateOptionsFor::TimeString | DateOptionsFor::String);
         let locale = requested.unwrap_or_else(|| "en-US".to_string());
-        let english = locale.eq_ignore_ascii_case("en") || locale.eq_ignore_ascii_case("en-US");
-        let cycle = match (hour12, hour_cycle.as_deref()) {
-            (Some(true), _) => "h12",
-            (Some(false), _) => "h23",
-            (None, Some("h12")) => "h12",
-            (None, Some("h23")) => "h23",
-            (None, Some(other)) => {
-                return Err(Self::intl_refusal(SERVICE, format!("hourCycle {other}")));
-            }
-            (None, None) if english => "h12",
-            (None, None) => "h23",
+        let cycle = match hour12 {
+            Some(true) => HourCycle::H12,
+            Some(false) => HourCycle::H23,
+            None => hour_cycle
+                .as_deref()
+                .and_then(HourCycle::from_name)
+                .unwrap_or_else(|| HourCycle::locale_default(&locale)),
         };
         let mut resolved = vec![
             ("locale", Value::str(locale.clone())),
@@ -1289,8 +1285,8 @@ impl InterpreterCore {
             (hour, minute, second)
         };
         if hour.is_some() || time_style.is_some() {
-            resolved.push(("hourCycle", Value::str(cycle)));
-            resolved.push(("hour12", Value::Bool(cycle == "h12")));
+            resolved.push(("hourCycle", Value::str(cycle.name())));
+            resolved.push(("hour12", Value::Bool(cycle.is_twelve_hour())));
         }
         for (key, value) in [
             ("weekday", weekday),
@@ -1382,18 +1378,11 @@ impl InterpreterCore {
             "narrow" => MonthStyle::Text(TextWidth::Narrow),
             _ => MonthStyle::Text(TextWidth::Short),
         });
-        let hour12 = !matches!(
-            self.intl_resolved_value(resolved, "hour12"),
-            Some(Value::Bool(false))
-        ) && (self.intl_resolved_value(resolved, "hour12").is_some()
-            || matches!(
-                self.intl_resolved_string(resolved, "locale")
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "en" | "en-us"
-            ));
+        let locale = self.intl_resolved_string(resolved, "locale");
+        let hour_cycle = HourCycle::from_name(&self.intl_resolved_string(resolved, "hourCycle"))
+            .unwrap_or_else(|| HourCycle::locale_default(&locale));
         Ok(IntlDateRequest {
-            locale: self.intl_resolved_string(resolved, "locale"),
+            locale,
             date_style: style(text("dateStyle")),
             time_style: style(text("timeStyle")),
             components: DateComponents {
@@ -1404,7 +1393,7 @@ impl InterpreterCore {
                 hour: digits(text("hour")),
                 minute: digits(text("minute")),
                 second: digits(text("second")),
-                hour12,
+                hour_cycle,
                 time_zone_name: width(text("timeZoneName")),
             },
         })
@@ -1438,12 +1427,11 @@ impl InterpreterCore {
                 locale,
                 request.date_style,
                 request.time_style,
-                request.components.hour12,
+                request.components.hour_cycle,
             );
         }
         // The locale's default numeric date, time or both (the layouts every
         // formatted locale has), with its default hour cycle.
-        let english = matches!(request.locale.to_ascii_lowercase().as_str(), "en" | "en-us");
         let numeric = Some(Digits::Numeric);
         let date = DateComponents {
             weekday: None,
@@ -1453,7 +1441,7 @@ impl InterpreterCore {
             hour: None,
             minute: None,
             second: None,
-            hour12: english,
+            hour_cycle: HourCycle::locale_default(&request.locale),
             time_zone_name: None,
         };
         let time = DateComponents {

@@ -154,6 +154,40 @@ fn intl_services_match_node() {
     );
 }
 
+#[test]
+fn date_time_format_honors_all_four_hour_cycles() {
+    let source = r#"
+        const instants = [0, 12, 23].map(h => new Date(Date.UTC(2020, 0, 1, h, 7)));
+        for (const hourCycle of ['h11', 'h12', 'h23', 'h24']) {
+            const options = { hourCycle, timeZone: 'UTC' };
+            const clock = new Intl.DateTimeFormat('en-US', { ...options, timeStyle: 'short' });
+            const digits = new Intl.DateTimeFormat('en-US', { ...options, hour: '2-digit' });
+            const resolved = clock.resolvedOptions();
+            console.log(resolved.hourCycle, resolved.hour12, instants.map(clock.format).join('|'),
+                instants.map(d => digits.formatToParts(d)[0].value).join('|'),
+                instants[0].toLocaleTimeString('en-US', { ...options, timeStyle: 'short' }));
+        }
+        for (const hour12 of [true, false]) {
+            const f = new Intl.DateTimeFormat('en-US', {
+                hour: 'numeric', hour12, hourCycle: 'h24', timeZone: 'UTC'
+            });
+            console.log(f.resolvedOptions().hourCycle, f.format(instants[0]));
+        }
+        try { new Intl.DateTimeFormat('en', { hour12: true, hourCycle: 'h99' }); }
+        catch (error) { console.log(error.name); }
+    "#;
+    assert_eq!(
+        console_output(source).unwrap(),
+        "h11 true 0:07 AM|0:07 PM|11:07 PM 00|00|11 0:07 AM\n\
+         h12 true 12:07 AM|12:07 PM|11:07 PM 12|12|11 12:07 AM\n\
+         h23 false 00:07|12:07|23:07 00|12|23 00:07\n\
+         h24 false 24:07|12:07|23:07 24|12|23 24:07\n\
+         h12 12 AM\n\
+         h23 00\n\
+         RangeError"
+    );
+}
+
 /// Locale negotiation does not make unsupported formatting options usable.
 /// The bounded providers must still refuse patterns and time zones they lack.
 #[test]

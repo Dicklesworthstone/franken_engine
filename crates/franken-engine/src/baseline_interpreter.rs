@@ -13790,6 +13790,10 @@ pub enum ModuleResolutionFailureReason {
     PackagePathNotExported,
     /// The captured package scope has no matching private imports mapping.
     PackageImportNotDefined,
+    /// Invalid target, manifest configuration, or caller subpath selected by Node's package maps.
+    InvalidPackageTarget(String),
+    InvalidPackageConfig(String),
+    InvalidPackageSpecifier(String),
     /// The selected file is a native addon, for which this runtime has no
     /// admitted loader. Its bytes must never be parsed as JavaScript.
     NativeAddonUnsupported,
@@ -13806,6 +13810,9 @@ impl ModuleResolutionFailureReason {
             Self::PackagePathNotExported => "package subpath is not exported",
             Self::PackageImportNotDefined => "package import is not defined",
             Self::NativeAddonUnsupported => "native addons are not supported",
+            Self::InvalidPackageTarget(_) => "invalid package target",
+            Self::InvalidPackageConfig(_) => "invalid package config",
+            Self::InvalidPackageSpecifier(_) => "invalid module specifier",
             Self::Other(_) => "resolution failed",
         }
     }
@@ -13826,6 +13833,9 @@ impl ModuleResolutionFailureReason {
             Self::PackagePathNotExported => "ERR_PACKAGE_PATH_NOT_EXPORTED",
             Self::PackageImportNotDefined => "ERR_PACKAGE_IMPORT_NOT_DEFINED",
             Self::NativeAddonUnsupported => "ERR_DLOPEN_DISABLED",
+            Self::InvalidPackageTarget(_) => "ERR_INVALID_PACKAGE_TARGET",
+            Self::InvalidPackageConfig(_) => "ERR_INVALID_PACKAGE_CONFIG",
+            Self::InvalidPackageSpecifier(_) => "ERR_INVALID_MODULE_SPECIFIER",
             _ if style == ImportStyle::Import => "ERR_MODULE_NOT_FOUND",
             _ => "MODULE_NOT_FOUND",
         }
@@ -13841,6 +13851,11 @@ impl fmt::Display for ModuleResolutionFailureReason {
             Self::PackagePathNotExported => write!(f, "package subpath is not exported"),
             Self::PackageImportNotDefined => write!(f, "package import is not defined"),
             Self::NativeAddonUnsupported => write!(f, "native addons are not supported"),
+            Self::InvalidPackageTarget(detail) => write!(f, "ERR_INVALID_PACKAGE_TARGET: {detail}"),
+            Self::InvalidPackageConfig(detail) => write!(f, "ERR_INVALID_PACKAGE_CONFIG: {detail}"),
+            Self::InvalidPackageSpecifier(detail) => {
+                write!(f, "ERR_INVALID_MODULE_SPECIFIER: {detail}")
+            }
             Self::Other(reason) => write!(f, "{}", reason),
         }
     }

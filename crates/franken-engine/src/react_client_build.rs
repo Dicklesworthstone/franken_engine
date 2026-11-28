@@ -2842,12 +2842,12 @@ mod tests {
             (
                 "pkg/private",
                 r#"{"exports":{"./public":"./good.mjs"}}"#,
-                "does not export",
+                "not exported",
             ),
             (
                 "pkg/private",
                 r#"{"exports":{"./private":null,"./*":"./good.mjs"}}"#,
-                "does not export",
+                "not exported",
             ),
             (
                 "pkg",

@@ -340,7 +340,7 @@ fn unexported_self_reference_does_not_fall_back_to_an_installed_package() {
             ("private/secret.js", "module.exports = 'must not load';"),
         ],
         "app.cjs",
-        "does not export",
+        "not exported",
     );
 }
 
@@ -777,5 +777,51 @@ fn external_import_target_cannot_spoof_a_core_module_with_node_modules() {
         ],
         "app.cjs",
         "Node core module",
+    );
+}
+
+#[test]
+fn file_backed_require_and_resolve_preserve_package_failure_codes() {
+    assert_output(
+        &[
+            (
+                "package.json",
+                r##"{"name":"self-pkg","imports":{"#hidden":null,"#relay":"dep/private"},"exports":{".":"./app.cjs","./private":null}}"##,
+            ),
+            (
+                "node_modules/dep/package.json",
+                r#"{"exports":{".":"./index.cjs","./target":"../wrong.cjs","./config":{"0":"./wrong.cjs"}}}"#,
+            ),
+            (
+                "app.cjs",
+                r##"
+                function probe(request) {
+                    try { require(request); } catch (error) { console.log(error.name, error.code); }
+                    try { require.resolve(request); } catch (error) { console.log(error.name, error.code); }
+                }
+                probe("self-pkg/private");
+                probe("#hidden");
+                probe("#relay");
+                probe("dep/target");
+                probe("dep/config");
+                probe("absent");
+                "##,
+            ),
+        ],
+        "app.cjs",
+        &[
+            "Error ERR_PACKAGE_PATH_NOT_EXPORTED",
+            "Error ERR_PACKAGE_PATH_NOT_EXPORTED",
+            "TypeError ERR_PACKAGE_IMPORT_NOT_DEFINED",
+            "TypeError ERR_PACKAGE_IMPORT_NOT_DEFINED",
+            "Error ERR_PACKAGE_PATH_NOT_EXPORTED",
+            "Error ERR_PACKAGE_PATH_NOT_EXPORTED",
+            "Error ERR_INVALID_PACKAGE_TARGET",
+            "Error ERR_INVALID_PACKAGE_TARGET",
+            "Error ERR_INVALID_PACKAGE_CONFIG",
+            "Error ERR_INVALID_PACKAGE_CONFIG",
+            "Error MODULE_NOT_FOUND",
+            "Error MODULE_NOT_FOUND",
+        ],
     );
 }

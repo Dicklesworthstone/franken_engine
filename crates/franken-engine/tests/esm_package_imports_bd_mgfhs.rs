@@ -321,3 +321,36 @@ fn package_import_url_targets_stay_invalid() {
         );
     }
 }
+
+#[test]
+fn dynamic_import_and_metadata_preserve_package_failure_codes() {
+    assert_output(
+        &[
+            (
+                "package.json",
+                r##"{"type":"module","imports":{"#disabled":null,"#relay":"dep/private"}}"##,
+            ),
+            (
+                "node_modules/dep/package.json",
+                r#"{"exports":{"./bad":"../bad.mjs"}}"#,
+            ),
+            (
+                "app.mjs",
+                r##"
+                for (const request of ["#disabled", "#relay", "dep/bad"]) {
+                    try { import.meta.resolve(request); } catch (error) {
+                        console.log(error.name, error.code);
+                    }
+                }
+                import("#relay").catch(function (error) { console.log(error.name, error.code); });
+                "##,
+            ),
+        ],
+        &[
+            "TypeError ERR_PACKAGE_IMPORT_NOT_DEFINED",
+            "Error ERR_PACKAGE_PATH_NOT_EXPORTED",
+            "Error ERR_INVALID_PACKAGE_TARGET",
+            "Error ERR_PACKAGE_PATH_NOT_EXPORTED",
+        ],
+    );
+}

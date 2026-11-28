@@ -13618,6 +13618,14 @@ impl InterpreterCore {
                 "TypeError",
                 format!("Package import specifier '{specifier}' is not defined"),
             ),
+            ModuleResolutionFailureReason::InvalidPackageTarget(_)
+            | ModuleResolutionFailureReason::InvalidPackageConfig(_) => {
+                ("Error", format!("Cannot resolve '{specifier}': {reason}"))
+            }
+            ModuleResolutionFailureReason::InvalidPackageSpecifier(_) => (
+                "TypeError",
+                format!("Cannot resolve '{specifier}': {reason}"),
+            ),
             ModuleResolutionFailureReason::NativeAddonUnsupported => (
                 "Error",
                 format!("Native addon '{specifier}' cannot be loaded: {reason}"),

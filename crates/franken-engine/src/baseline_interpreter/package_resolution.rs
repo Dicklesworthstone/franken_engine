@@ -306,6 +306,16 @@ enum PackageTargetError {
     Specifier(String),
 }
 
+impl From<PackageTargetError> for ModuleResolutionFailureReason {
+    fn from(error: PackageTargetError) -> Self {
+        match error {
+            PackageTargetError::Target(detail) => Self::InvalidPackageTarget(detail),
+            PackageTargetError::Configuration(detail) => Self::InvalidPackageConfig(detail),
+            PackageTargetError::Specifier(detail) => Self::InvalidPackageSpecifier(detail),
+        }
+    }
+}
+
 impl fmt::Display for PackageTargetError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (code, detail) = match self {
@@ -430,7 +440,7 @@ fn resolve_package_exports(
     subpath: &str,
     exports: &PackageExports,
     conditions: &[&str],
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, ModuleResolutionFailureReason> {
     resolve_package_exports_with(
         package_dir,
         subpath,
@@ -446,12 +456,13 @@ fn resolve_package_exports_with<T>(
     exports: &PackageExports,
     conditions: &[&str],
     materialize: &impl Fn(&Path, &str) -> Result<T, PackageTargetError>,
-) -> Result<T, String> {
-    let not_exported = || format!("does not export subpath `{subpath}`");
+) -> Result<T, ModuleResolutionFailureReason> {
     let subpath_entries = match exports {
         PackageExports::Map(entries) if entries.iter().any(|(key, _)| key.starts_with('.')) => {
             if entries.iter().any(|(key, _)| !key.starts_with('.')) {
-                return Err("mixes subpath keys and condition keys in \"exports\"".to_string());
+                return Err(ModuleResolutionFailureReason::InvalidPackageConfig(
+                    "mixes subpath keys and condition keys in \"exports\"".to_string(),
+                ));
             }
             Some(entries)
         }
@@ -459,8 +470,9 @@ fn resolve_package_exports_with<T>(
     };
     let (target, pattern_match) = match subpath_entries {
         None if subpath == "." => (exports, None),
-        None => return Err(not_exported()),
-        Some(entries) => package_mapping_target(entries, subpath).ok_or_else(not_exported)?,
+        None => return Err(ModuleResolutionFailureReason::PackagePathNotExported),
+        Some(entries) => package_mapping_target(entries, subpath)
+            .ok_or(ModuleResolutionFailureReason::PackagePathNotExported)?,
     };
     match resolve_package_target_with(
         package_dir,
@@ -469,13 +481,13 @@ fn resolve_package_exports_with<T>(
         false,
         conditions,
         materialize,
-    )
-    .map_err(|error| error.to_string())?
-    {
+    )? {
         ExportsTargetResolution::Found(path) => Ok(path),
         ExportsTargetResolution::Package(_)
         | ExportsTargetResolution::Excluded
-        | ExportsTargetResolution::NoMatch => Err(not_exported()),
+        | ExportsTargetResolution::NoMatch => {
+            Err(ModuleResolutionFailureReason::PackagePathNotExported)
+        }
     }
 }
 
@@ -773,7 +785,7 @@ fn resolve_package_imports_target(
     specifier: &str,
     imports: &PackageExports,
     conditions: &[&str],
-) -> Result<ExportsTargetResolution, String> {
+) -> Result<ExportsTargetResolution, ModuleResolutionFailureReason> {
     resolve_package_imports_target_with(
         package_dir,
         specifier,
@@ -789,19 +801,22 @@ fn resolve_package_imports_target_with<T>(
     imports: &PackageExports,
     conditions: &[&str],
     materialize: &impl Fn(&Path, &str) -> Result<T, PackageTargetError>,
-) -> Result<ExportsTargetResolution<T>, String> {
-    let undefined = || format!("package import `{specifier}` is not defined");
+) -> Result<ExportsTargetResolution<T>, ModuleResolutionFailureReason> {
     if specifier == "#" || specifier.starts_with("#/") || specifier.ends_with('/') {
-        return Err(format!("invalid package import specifier `{specifier}`"));
+        return Err(ModuleResolutionFailureReason::InvalidPackageSpecifier(
+            format!("invalid package import specifier `{specifier}`"),
+        ));
     }
     let PackageExports::Map(entries) = imports else {
-        return Err(undefined());
+        return Err(ModuleResolutionFailureReason::PackageImportNotDefined);
     };
-    let (target, capture) = package_mapping_target(entries, specifier).ok_or_else(undefined)?;
-    match resolve_package_target_with(package_dir, target, capture, true, conditions, materialize)
-        .map_err(|error| error.to_string())?
+    let (target, capture) = package_mapping_target(entries, specifier)
+        .ok_or(ModuleResolutionFailureReason::PackageImportNotDefined)?;
+    match resolve_package_target_with(package_dir, target, capture, true, conditions, materialize)?
     {
-        ExportsTargetResolution::Excluded | ExportsTargetResolution::NoMatch => Err(undefined()),
+        ExportsTargetResolution::Excluded | ExportsTargetResolution::NoMatch => {
+            Err(ModuleResolutionFailureReason::PackageImportNotDefined)
+        }
         resolved => Ok(resolved),
     }
 }
@@ -901,11 +916,7 @@ fn resolve_named_package_from<E>(
         && let Some(exports) = manifest.exports.as_ref()
     {
         let target = resolve_package_exports(&scope, &format!(".{subpath}"), exports, conditions)
-            .map_err(|reason| {
-            failed(ModuleResolutionFailureReason::Other(format!(
-                "package `{name}` {reason}"
-            )))
-        })?;
+            .map_err(failed)?;
         return resolved_package_file(
             target,
             PackageFileSelection {
@@ -944,11 +955,7 @@ fn resolve_named_package_from<E>(
         {
             let target =
                 resolve_package_exports(&package_dir, &format!(".{subpath}"), exports, conditions)
-                    .map_err(|reason| {
-                        failed(ModuleResolutionFailureReason::Other(format!(
-                            "package `{name}` {reason}"
-                        )))
-                    })?;
+                    .map_err(failed)?;
             return resolved_package_file(
                 target,
                 PackageFileSelection {
@@ -1157,7 +1164,7 @@ pub(crate) fn resolve_browser_package<E>(
             .as_ref()
             .ok_or_else(|| failed(ModuleResolutionFailureReason::PackageImportNotDefined))?;
         match resolve_package_imports_target(&scope, specifier, imports, &conditions)
-            .map_err(|reason| failed(ModuleResolutionFailureReason::Other(reason)))?
+            .map_err(failed)?
         {
             ExportsTargetResolution::Found(path) => resolved_package_file(
                 path,
@@ -1438,11 +1445,7 @@ impl InterpreterCore {
         {
             let target =
                 resolve_package_exports(&scope, &format!(".{subpath}"), exports, &conditions)
-                    .map_err(|reason| {
-                        failed(ModuleResolutionFailureReason::Other(format!(
-                            "package `{name}` {reason}"
-                        )))
-                    })?;
+                    .map_err(failed)?;
             if !target.is_file() {
                 return Err(failed(ModuleResolutionFailureReason::ModuleNotFound));
             }
@@ -1466,11 +1469,7 @@ impl InterpreterCore {
                         exports,
                         &conditions,
                     )
-                    .map_err(|reason| {
-                        failed(ModuleResolutionFailureReason::Other(format!(
-                            "package `{name}` {reason}"
-                        )))
-                    })?;
+                    .map_err(failed)?;
                     // A selected exports entry owns the answer even if missing;
                     // another installation cannot replace the selected package.
                     if !target.is_file() {
@@ -1670,13 +1669,7 @@ impl InterpreterCore {
                 conditions,
                 &checked_package_relative_url,
             )
-            .map_err(|reason| {
-                failed(if reason.ends_with("is not defined") {
-                    ModuleResolutionFailureReason::PackageImportNotDefined
-                } else {
-                    ModuleResolutionFailureReason::Other(reason)
-                })
-            })?;
+            .map_err(failed)?;
             return match selected {
                 ExportsTargetResolution::Found(url) => Ok(url),
                 ExportsTargetResolution::Package(target) => {
@@ -1715,13 +1708,7 @@ impl InterpreterCore {
                 conditions,
                 &checked_package_relative_url,
             )
-            .map_err(|reason| {
-                failed(if reason.starts_with("does not export subpath") {
-                    ModuleResolutionFailureReason::PackagePathNotExported
-                } else {
-                    ModuleResolutionFailureReason::Other(reason)
-                })
-            })
+            .map_err(failed)
         };
         if let Some((directory, manifest)) = self.require_package_scope(specifier, start, root)?
             && manifest.name.as_ref().and_then(serde_json::Value::as_str) == Some(name)
@@ -1833,35 +1820,32 @@ impl InterpreterCore {
             && let Some(imports) = manifest.imports.as_ref()
         {
             let target = resolve_package_imports_target(&scope, specifier, imports, conditions)
-                .map_err(|reason| failed(ModuleResolutionFailureReason::Other(reason)))?;
+                .map_err(failed)?;
             return match target {
                 ExportsTargetResolution::Found(path) if path.is_file() => {
                     Ok(ModuleResolutionTarget::File(path))
                 }
-                ExportsTargetResolution::Package(target) => {
-                    self.resolve_named_require_from(
+                ExportsTargetResolution::Package(target) => self
+                    .resolve_named_require_from(
                         &target,
                         &scope,
                         &root,
                         conditions,
                         PackageLookupMode::PackageUrl,
                     )
-                    .map_err(|error| {
-                        // Keep the source-level alias in the outward diagnostic.
-                        failed(ModuleResolutionFailureReason::Other(format!(
-                            "package import `{specifier}` targeting `{target}`: {error}"
-                        )))
-                    })
-                }
+                    .map_err(|error| match error {
+                        InterpreterError::ModuleResolutionFailed { reason, .. } => failed(reason),
+                        other => other,
+                    }),
                 _ => Err(failed(ModuleResolutionFailureReason::ModuleNotFound)),
             };
         }
         // ESM private imports never fall through to node_modules/#name.
         // CommonJS retains that historical fallback without an imports map.
         if mode == PackageLookupMode::PackageUrl && specifier.starts_with('#') {
-            return Err(failed(ModuleResolutionFailureReason::Other(format!(
-                "package import `{specifier}` is not defined"
-            ))));
+            return Err(failed(
+                ModuleResolutionFailureReason::PackageImportNotDefined,
+            ));
         }
         self.resolve_named_require_from(specifier, &start, &root, conditions, mode)
     }
@@ -2469,11 +2453,13 @@ mod tests {
             let error = core
                 .resolve_bare_import_specifier("#hidden")
                 .expect_err("undefined private import");
-            assert!(
-                error
-                    .to_string()
-                    .contains("package import `#hidden` is not defined")
-            );
+            assert!(matches!(
+                error,
+                InterpreterError::ModuleResolutionFailed {
+                    reason: ModuleResolutionFailureReason::PackageImportNotDefined,
+                    ..
+                }
+            ));
         }
     }
 
@@ -2858,14 +2844,20 @@ mod tests {
                             let error = actual.expect_err(&context);
                             let expected = if expected == "excluded" {
                                 if imports {
-                                    "is not defined"
+                                    "ERR_PACKAGE_IMPORT_NOT_DEFINED"
                                 } else {
-                                    "does not export"
+                                    "ERR_PACKAGE_PATH_NOT_EXPORTED"
                                 }
                             } else {
                                 expected.as_str()
                             };
-                            assert!(error.contains(expected), "{context}: {error}");
+                            for style in [ImportStyle::Require, ImportStyle::Import] {
+                                assert_eq!(
+                                    error.guest_error_code(style),
+                                    expected,
+                                    "{context}: {error}"
+                                );
+                            }
                         }
                         _ => panic!("fixture must specify exactly one outcome: {context}"),
                     }
@@ -3080,6 +3072,7 @@ mod tests {
             &exports(json),
             REQUIRE_EXPORT_CONDITIONS,
         )
+        .map_err(|reason| reason.to_string())
     }
 
     #[test]
@@ -3177,6 +3170,7 @@ mod tests {
             &exports(json),
             REQUIRE_EXPORT_CONDITIONS,
         )
+        .map_err(|reason| reason.to_string())
     }
 
     #[test]

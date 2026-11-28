@@ -3776,15 +3776,11 @@ fn commonjs_require_refuses_unexported_and_missing_packages_bd_4dme3() {
     let root = tempfile::tempdir().expect("module root tempdir");
     write_tree(root.path(), NODE_MODULES_FIXTURE);
     let cases = [
-        (
-            "unexported-file.js",
-            "with-exports/cjs.js",
-            "does not export",
-        ),
+        ("unexported-file.js", "with-exports/cjs.js", "not exported"),
         (
             "excluded.js",
             "with-exports/internal/hidden",
-            "does not export",
+            "not exported",
         ),
         ("missing.js", "not-installed", "module not found"),
     ];

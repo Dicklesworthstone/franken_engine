@@ -4060,7 +4060,10 @@ impl InterpreterCore {
             | InterpreterError::ConstAssignment { name: key } => string(key),
             InterpreterError::ModuleResolutionFailed { specifier, reason } => string(specifier)
                 .saturating_add(match reason {
-                    ModuleResolutionFailureReason::Other(reason) => string(reason),
+                    ModuleResolutionFailureReason::InvalidPackageTarget(reason)
+                    | ModuleResolutionFailureReason::InvalidPackageConfig(reason)
+                    | ModuleResolutionFailureReason::InvalidPackageSpecifier(reason)
+                    | ModuleResolutionFailureReason::Other(reason) => string(reason),
                     ModuleResolutionFailureReason::BareSpecifiersNotSupported
                     | ModuleResolutionFailureReason::MalformedSpecifier
                     | ModuleResolutionFailureReason::ModuleNotFound

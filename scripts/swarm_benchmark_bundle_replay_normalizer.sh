@@ -74,10 +74,39 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for benchmark bundle normalization\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for benchmark bundle normalization\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1 && ! command -v openssl >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+  printf 'a SHA-256 tool (sha256sum, shasum, openssl, or python3) is required for benchmark bundle normalization\n' >&2
   exit 2
 fi
+
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$path" | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  else
+    return 127
+  fi
+}
+
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  else
+    return 127
+  fi
+}
 if [[ -z "$bundle_request_json" ]]; then
   printf '%s\n' '--bundle-request-json is required' >&2
   usage
@@ -146,7 +175,7 @@ duplicate_workload_ids_path="${run_dir}/duplicate_workload_ids.txt"
 : >"$duplicate_workload_ids_path"
 
 printf './scripts/swarm_benchmark_bundle_replay_normalizer.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -154,8 +183,8 @@ printf '\n' >>"$commands_path"
 jq -cS . "$bundle_request_json" >"$request_normalized"
 jq -cS . "$source_manifest_json" >"$source_manifest_normalized"
 jq -cS '.source_inventory' "$source_manifest_json" >"$source_inventory_json"
-request_hash="$(sha256sum "$request_normalized" | awk '{print $1}')"
-source_manifest_hash="$(sha256sum "$source_manifest_normalized" | awk '{print $1}')"
+request_hash="$(sha256_file "$request_normalized")"
+source_manifest_hash="$(sha256_file "$source_manifest_normalized")"
 jq -r '.evidence_rows[].workload_id // empty' "$bundle_request_json" | sort | uniq -d >"$duplicate_workload_ids_path"
 
 fail_closed_count=0
@@ -377,7 +406,7 @@ for ((idx = 0; idx < evidence_count; idx++)); do
     degraded_count=$((degraded_count + 1))
   fi
 
-  row_hash="$(jq -cS . <<<"$row" | sha256sum | awk '{print $1}')"
+  row_hash="$(jq -cS . <<<"$row" | sha256_stdin)"
   jq -cS \
     --arg workload_id "$workload_id" \
     --arg evidence_kind "$evidence_kind" \

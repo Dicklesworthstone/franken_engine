@@ -80,10 +80,24 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for capability-affinity routing outcome ledgers\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for capability-affinity routing outcome ledgers\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1 && ! command -v openssl >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+  printf 'a SHA-256 tool (sha256sum, shasum, openssl, or python3) is required for capability-affinity routing outcome ledgers\n' >&2
   exit 2
 fi
+
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  else
+    return 127
+  fi
+}
 
 mkdir -p "$run_dir"
 ledger_path="${run_dir}/swarm_capability_affinity_routing_outcome_ledger.json"
@@ -102,7 +116,7 @@ routing_outcome_samples_normalized="${run_dir}/routing_outcome_samples.normalize
 task_outcomes_json="${run_dir}/task_outcomes.json"
 
 printf './scripts/swarm_capability_affinity_routing_outcome_ledger.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -311,7 +325,7 @@ outcome_ledger_id="$(
     --argjson toolchain_drift_task_ids "$toolchain_drift_task_ids_json" \
     --argjson contamination_task_ids "$contamination_task_ids_json" \
     '{source_revision:$source_revision,truth_state:$truth_state,decision:$decision,reason_codes:$reason_codes,matched_task_ids:$matched_task_ids,mismatched_task_ids:$mismatched_task_ids,capability_gap_task_ids:$capability_gap_task_ids,toolchain_drift_task_ids:$toolchain_drift_task_ids,contamination_task_ids:$contamination_task_ids}' \
-    | jq -cS . | sha256sum | awk '{print "caol-" substr($1,1,16)}'
+    | jq -cS . | sha256_stdin | awk '{print "caol-" substr($1,1,16)}'
 )"
 
 jq -n \

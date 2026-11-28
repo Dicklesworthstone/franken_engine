@@ -82,10 +82,24 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for capability-affinity queue-routing planning\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for capability-affinity queue-routing planning\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1 && ! command -v openssl >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+  printf 'a SHA-256 tool (sha256sum, shasum, openssl, or python3) is required for capability-affinity queue-routing planning\n' >&2
   exit 2
 fi
+
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  else
+    return 127
+  fi
+}
 
 mkdir -p "$run_dir"
 advisory_path="${run_dir}/capability_affinity_queue_routing_advisory.json"
@@ -103,7 +117,7 @@ worker_input_normalized="${run_dir}/worker_capability_toolchain_input.normalized
 routing_outcome_samples_normalized="${run_dir}/routing_outcome_samples.normalized.json"
 
 printf './scripts/swarm_capability_affinity_queue_routing_planner.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -450,7 +464,7 @@ routing_advisory_id="$(
     --argjson required_capabilities "$required_capabilities_json" \
     --argjson required_toolchain_fingerprints "$required_toolchain_fingerprints_json" \
     '{source_revision:$source_revision,routing_mode:$routing_mode,truth_state:$truth_state,decision:$decision,advised_worker_ids:$advised_worker_ids,required_capabilities:$required_capabilities,required_toolchain_fingerprints:$required_toolchain_fingerprints}' \
-    | jq -cS . | sha256sum | awk '{print "car-" substr($1,1,16)}'
+    | jq -cS . | sha256_stdin | awk '{print "car-" substr($1,1,16)}'
 )"
 
 jq -n \

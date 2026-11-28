@@ -91,10 +91,24 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for swarm capacity forecasting\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for swarm capacity forecasting\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1 && ! command -v openssl >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+  printf 'a SHA-256 tool (sha256sum, shasum, openssl, or python3) is required for swarm capacity forecasting\n' >&2
   exit 2
 fi
+
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  else
+    return 127
+  fi
+}
 if [[ ! -f "$telemetry_snapshot_json" ]]; then
   printf 'swarm capacity forecaster missing telemetry snapshot JSON: %s\n' "$telemetry_snapshot_json" >&2
   exit 64
@@ -148,7 +162,7 @@ qos_batch_normalized="${run_dir}/build_storm_batch_plan.normalized.json"
 : >"$fail_reasons_jsonl"
 
 printf './scripts/swarm_capacity_forecaster.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -228,7 +242,14 @@ resolve_relative_path() {
     printf '%s' "$rel_path"
     return 0
   fi
-  realpath -m "${base_dir}/${rel_path}"
+  if command -v realpath >/dev/null 2>&1 && realpath -m "${base_dir}/${rel_path}" 2>/dev/null; then
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os, sys; print(os.path.normpath(os.path.join(sys.argv[1], sys.argv[2])))' "$base_dir" "$rel_path"
+    return 0
+  fi
+  printf '%s/%s\n' "$base_dir" "$rel_path"
 }
 
 json_input() {
@@ -769,7 +790,7 @@ jq -n \
     }
   ' >"$core_path"
 
-forecast_id="swarm-capacity-forecast-$(jq -cS 'del(.artifact_paths)' "$core_path" | sha256sum | awk '{print $1}' | cut -c1-16)"
+forecast_id="swarm-capacity-forecast-$(jq -cS 'del(.artifact_paths)' "$core_path" | sha256_stdin | cut -c1-16)"
 jq --arg forecast_id "$forecast_id" '. + {forecast_id: $forecast_id}' "$core_path" >"$forecast_tmp"
 mv "$forecast_tmp" "$forecast_path"
 

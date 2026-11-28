@@ -96,10 +96,6 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for benchmark responsiveness scoring\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for benchmark responsiveness scoring\n' >&2
-  exit 2
-fi
 if [[ -z "$source_revision" ]]; then
   source_revision="$(git -C "$root_dir" rev-parse HEAD 2>/dev/null || printf unknown)"
 fi
@@ -126,7 +122,7 @@ proof_cache_plan_normalized="${run_dir}/proof_cache_locality_plan.normalized.jso
 : >"$fail_closed_reasons_jsonl"
 
 printf './scripts/swarm_benchmark_responsiveness_scorer.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"

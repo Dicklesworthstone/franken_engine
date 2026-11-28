@@ -76,10 +76,39 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for swarm benchmark workload catalog normalization\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for swarm benchmark workload catalog normalization\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1 && ! command -v openssl >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+  printf 'a SHA-256 tool (sha256sum, shasum, openssl, or python3) is required for swarm benchmark workload catalog normalization\n' >&2
   exit 2
 fi
+
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$path" | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  else
+    return 127
+  fi
+}
+
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  else
+    return 127
+  fi
+}
 if [[ -z "$source_manifest_json" ]]; then
   printf '%s\n' '--source-manifest-json is required' >&2
   usage
@@ -123,13 +152,13 @@ duplicate_workload_ids_path="${run_dir}/duplicate_workload_ids.txt"
 : >"$duplicate_workload_ids_path"
 
 printf './scripts/swarm_benchmark_workload_catalog_normalizer.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
 
 jq -cS . "$source_manifest_json" >"$source_manifest_normalized"
-source_manifest_hash="$(sha256sum "$source_manifest_normalized" | awk '{print $1}')"
+source_manifest_hash="$(sha256_file "$source_manifest_normalized")"
 jq -cS '.source_inventory' "$source_manifest_json" >"$source_workloads_json"
 required_fields_json="$(jq -c '.required_workload_fields' "$source_manifest_json")"
 jq -r '.[].workload_id // empty' "$source_workloads_json" | sort | uniq -d >"$duplicate_workload_ids_path"
@@ -319,7 +348,7 @@ for ((idx = 0; idx < workload_count; idx++)); do
     workload_state="pass"
   fi
 
-  workload_hash="$(jq -cS . <<<"$row" | sha256sum | awk '{print $1}')"
+  workload_hash="$(jq -cS . <<<"$row" | sha256_stdin)"
   jq -cS \
     --arg workload_state "$workload_state" \
     --arg workload_hash "$workload_hash" \

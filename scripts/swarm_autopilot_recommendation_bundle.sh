@@ -121,10 +121,39 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for the swarm autopilot recommendation bundle\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for the swarm autopilot recommendation bundle\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1 && ! command -v openssl >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+  printf 'a SHA-256 tool (sha256sum, shasum, openssl, or python3) is required for the swarm autopilot recommendation bundle\n' >&2
   exit 2
 fi
+
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$path" | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  else
+    return 127
+  fi
+}
+
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  else
+    return 127
+  fi
+}
 if ! is_int "$now_epoch_seconds" || ! is_int "$stale_after_seconds"; then
   printf 'time arguments must be non-negative integers\n' >&2
   exit 64
@@ -149,7 +178,7 @@ receipts_normalized="${run_dir}/resource_scarcity_receipts.normalized.json"
 context_normalized="${run_dir}/control_plane_context.normalized.json"
 
 printf './scripts/swarm_autopilot_recommendation_bundle.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -418,11 +447,11 @@ if jq -e '
     "Discard contaminated local-fallback captures before building recommendations."
 fi
 
-policy_sha="$(sha256sum "$policy_normalized" | awk '{print $1}')"
-forecast_sha="$(sha256sum "$forecast_normalized" | awk '{print $1}')"
-lease_plan_sha="$(sha256sum "$lease_plan_normalized" | awk '{print $1}')"
-receipts_sha="$(sha256sum "$receipts_normalized" | awk '{print $1}')"
-context_sha="$(sha256sum "$context_normalized" | awk '{print $1}')"
+policy_sha="$(sha256_file "$policy_normalized")"
+forecast_sha="$(sha256_file "$forecast_normalized")"
+lease_plan_sha="$(sha256_file "$lease_plan_normalized")"
+receipts_sha="$(sha256_file "$receipts_normalized")"
+context_sha="$(sha256_file "$context_normalized")"
 
 decision="pass"
 truth_state="confirmed"
@@ -663,7 +692,7 @@ jq -n \
   }
 ' >"$bundle_core"
 
-bundle_hash="$(jq -cS . "$bundle_core" | sha256sum | awk '{print $1}')"
+bundle_hash="$(jq -cS . "$bundle_core" | sha256_stdin)"
 recommendation_bundle_id="recommendation-bundle-${bundle_hash:0:16}"
 
 jq \
@@ -717,7 +746,7 @@ jq -n \
   }
 ' >"$dashboard_core"
 
-dashboard_hash="$(jq -cS . "$dashboard_core" | sha256sum | awk '{print $1}')"
+dashboard_hash="$(jq -cS . "$dashboard_core" | sha256_stdin)"
 dashboard_projection_id="dashboard-projection-${dashboard_hash:0:16}"
 
 jq \

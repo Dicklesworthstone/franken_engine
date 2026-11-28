@@ -218,10 +218,39 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for the swarm autopilot operator status bundle\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for the swarm autopilot operator status bundle\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1 && ! command -v openssl >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+  printf 'a SHA-256 tool (sha256sum, shasum, openssl, or python3) is required for the swarm autopilot operator status bundle\n' >&2
   exit 2
 fi
+
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$path" | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  else
+    return 127
+  fi
+}
+
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  else
+    return 127
+  fi
+}
 if ! is_int "$now_epoch_seconds" || ! is_int "$stale_after_seconds"; then
   printf 'time arguments must be non-negative integers\n' >&2
   exit 64
@@ -260,7 +289,7 @@ forensic_hypothesis_summary_normalized="${run_dir}/forensic_hypothesis_summary.n
 forensic_hypothesis_evidence_normalized="${run_dir}/forensic_hypothesis_evidence.normalized.json"
 
 printf './scripts/swarm_autopilot_operator_status_bundle.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -757,25 +786,25 @@ for doc in \
   fi
 done
 
-policy_sha="$(sha256sum "$policy_normalized" | awk '{print $1}')"
-forecast_sha="$(sha256sum "$forecast_normalized" | awk '{print $1}')"
-lease_plan_sha="$(sha256sum "$lease_plan_normalized" | awk '{print $1}')"
-receipts_sha="$(sha256sum "$receipts_normalized" | awk '{print $1}')"
-recommendation_sha="$(sha256sum "$recommendation_normalized" | awk '{print $1}')"
-dashboard_sha="$(sha256sum "$dashboard_normalized" | awk '{print $1}')"
-chaos_scenarios_sha="$(sha256sum "$chaos_scenarios_normalized" | awk '{print $1}')"
-chaos_replay_sha="$(sha256sum "$chaos_replay_normalized" | awk '{print $1}')"
-retention_plan_sha="$(sha256sum "$retention_plan_normalized" | awk '{print $1}')"
-storage_ledger_sha="$(sha256sum "$storage_ledger_normalized" | awk '{print $1}')"
-promotion_candidates_sha="$(sha256sum "$promotion_candidates_normalized" | awk '{print $1}')"
-promotion_receipts_sha="$(sha256sum "$promotion_receipts_normalized" | awk '{print $1}')"
-anomaly_cohorts_sha="$(sha256sum "$anomaly_cohorts_normalized" | awk '{print $1}')"
-cohort_diff_receipts_sha="$(sha256sum "$cohort_diff_receipts_normalized" | awk '{print $1}')"
-fingerprint_delta_plan_sha="$(sha256sum "$fingerprint_delta_plan_normalized" | awk '{print $1}')"
-replay_recipe_bundle_sha="$(sha256sum "$replay_recipe_bundle_normalized" | awk '{print $1}')"
-replay_recipe_index_sha="$(sha256sum "$replay_recipe_index_normalized" | awk '{print $1}')"
-forensic_hypothesis_summary_sha="$(sha256sum "$forensic_hypothesis_summary_normalized" | awk '{print $1}')"
-forensic_hypothesis_evidence_sha="$(sha256sum "$forensic_hypothesis_evidence_normalized" | awk '{print $1}')"
+policy_sha="$(sha256_file "$policy_normalized")"
+forecast_sha="$(sha256_file "$forecast_normalized")"
+lease_plan_sha="$(sha256_file "$lease_plan_normalized")"
+receipts_sha="$(sha256_file "$receipts_normalized")"
+recommendation_sha="$(sha256_file "$recommendation_normalized")"
+dashboard_sha="$(sha256_file "$dashboard_normalized")"
+chaos_scenarios_sha="$(sha256_file "$chaos_scenarios_normalized")"
+chaos_replay_sha="$(sha256_file "$chaos_replay_normalized")"
+retention_plan_sha="$(sha256_file "$retention_plan_normalized")"
+storage_ledger_sha="$(sha256_file "$storage_ledger_normalized")"
+promotion_candidates_sha="$(sha256_file "$promotion_candidates_normalized")"
+promotion_receipts_sha="$(sha256_file "$promotion_receipts_normalized")"
+anomaly_cohorts_sha="$(sha256_file "$anomaly_cohorts_normalized")"
+cohort_diff_receipts_sha="$(sha256_file "$cohort_diff_receipts_normalized")"
+fingerprint_delta_plan_sha="$(sha256_file "$fingerprint_delta_plan_normalized")"
+replay_recipe_bundle_sha="$(sha256_file "$replay_recipe_bundle_normalized")"
+replay_recipe_index_sha="$(sha256_file "$replay_recipe_index_normalized")"
+forensic_hypothesis_summary_sha="$(sha256_file "$forensic_hypothesis_summary_normalized")"
+forensic_hypothesis_evidence_sha="$(sha256_file "$forensic_hypothesis_evidence_normalized")"
 
 decision="pass"
 truth_state="confirmed"
@@ -1310,7 +1339,7 @@ jq -n \
   }
 ' >"$status_core"
 
-status_hash="$(jq -cS . "$status_core" | sha256sum | awk '{print $1}')"
+status_hash="$(jq -cS . "$status_core" | sha256_stdin)"
 operator_status_id="autopilot-operator-status-${status_hash:0:16}"
 
 jq \
@@ -1361,7 +1390,7 @@ jq -n \
   }
 ' >"$panels_core"
 
-panels_hash="$(jq -cS . "$panels_core" | sha256sum | awk '{print $1}')"
+panels_hash="$(jq -cS . "$panels_core" | sha256_stdin)"
 panel_bundle_id="autopilot-panels-${panels_hash:0:16}"
 
 jq \

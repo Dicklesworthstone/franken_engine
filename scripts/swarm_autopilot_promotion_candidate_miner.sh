@@ -93,10 +93,6 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for the promotion candidate miner\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for the promotion candidate miner\n' >&2
-  exit 2
-fi
 
 mkdir -p "$run_dir"
 candidates_path="${run_dir}/swarm_autopilot_promotion_candidates.json"
@@ -111,7 +107,7 @@ hindsight_normalized="${run_dir}/hindsight_chaos_scenarios.normalized.json"
 fail_closed_reasons_jsonl="${run_dir}/fail_closed_reasons.jsonl"
 
 printf './scripts/swarm_autopilot_promotion_candidate_miner.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"

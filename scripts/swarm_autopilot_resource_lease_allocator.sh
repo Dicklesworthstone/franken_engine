@@ -121,10 +121,39 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for the swarm autopilot resource lease allocator\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for the swarm autopilot resource lease allocator\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1 && ! command -v openssl >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+  printf 'a SHA-256 tool (sha256sum, shasum, openssl, or python3) is required for the swarm autopilot resource lease allocator\n' >&2
   exit 2
 fi
+
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$path" | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  else
+    return 127
+  fi
+}
+
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  else
+    return 127
+  fi
+}
 if ! is_int "$now_epoch_seconds" || ! is_int "$stale_after_seconds" || ! is_int "$default_lease_duration_seconds"; then
   printf 'time and lease-duration arguments must be non-negative integers\n' >&2
   exit 64
@@ -148,7 +177,7 @@ queue_advisory_normalized="${run_dir}/queue_advisory_bundle.normalized.json"
 rehab_normalized="${run_dir}/rch_rehabilitation_ledger.normalized.json"
 
 printf './scripts/swarm_autopilot_resource_lease_allocator.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -389,10 +418,10 @@ if jq -e '
     "Discard contaminated local-fallback captures before allocating scarce resources."
 fi
 
-policy_sha="$(sha256sum "$policy_normalized" | awk '{print $1}')"
-forecast_sha="$(sha256sum "$forecast_normalized" | awk '{print $1}')"
-queue_sha="$(sha256sum "$queue_advisory_normalized" | awk '{print $1}')"
-rehab_sha="$(sha256sum "$rehab_normalized" | awk '{print $1}')"
+policy_sha="$(sha256_file "$policy_normalized")"
+forecast_sha="$(sha256_file "$forecast_normalized")"
+queue_sha="$(sha256_file "$queue_advisory_normalized")"
+rehab_sha="$(sha256_file "$rehab_normalized")"
 
 decision="pass"
 truth_state="confirmed"
@@ -595,7 +624,7 @@ jq -n \
   }
 ' >"$plan_core"
 
-plan_hash="$(jq -cS . "$plan_core" | sha256sum | awk '{print $1}')"
+plan_hash="$(jq -cS . "$plan_core" | sha256_stdin)"
 allocation_id="lease-plan-${plan_hash:0:16}"
 
 jq \
@@ -644,7 +673,7 @@ jq -n \
   }
 ' >"$receipts_core"
 
-receipt_hash="$(jq -cS . "$receipts_core" | sha256sum | awk '{print $1}')"
+receipt_hash="$(jq -cS . "$receipts_core" | sha256_stdin)"
 receipt_bundle_id="lease-receipts-${receipt_hash:0:16}"
 
 jq \

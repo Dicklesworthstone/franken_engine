@@ -74,10 +74,39 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for the hindsight chaos generator\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for the hindsight chaos generator\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1 && ! command -v openssl >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+  printf 'a SHA-256 tool (sha256sum, shasum, openssl, or python3) is required for the hindsight chaos generator\n' >&2
   exit 2
 fi
+
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$path" | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  else
+    return 127
+  fi
+}
+
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  else
+    return 127
+  fi
+}
 
 mkdir -p "$run_dir"
 scenarios_path="${run_dir}/swarm_autopilot_hindsight_chaos_scenarios.json"
@@ -92,7 +121,7 @@ fail_closed_reasons_jsonl="${run_dir}/fail_closed_reasons.jsonl"
 scenario_records_jsonl="${run_dir}/scenario_records.jsonl"
 
 printf './scripts/swarm_autopilot_hindsight_chaos.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -225,14 +254,14 @@ if jq -e '
     "Refresh the source bundle before generating hindsight chaos scenarios."
 fi
 
-source_sha="$(sha256sum "$source_normalized" | awk '{print $1}')"
+source_sha="$(sha256_file "$source_normalized")"
 if [[ "$source_revision" == "unknown" ]]; then
   source_revision="$(jq -r '.source_revision // "unknown"' "$source_normalized")"
 fi
 
 while IFS= read -r perturbation_json; do
   perturbation_id="$(jq -r '.perturbation_id // "unknown"' <<<"$perturbation_json")"
-  scenario_hash="$(printf '%s\n%s\n' "$source_sha" "$perturbation_json" | sha256sum | awk '{print $1}')"
+  scenario_hash="$(printf '%s\n%s\n' "$source_sha" "$perturbation_json" | sha256_stdin)"
   jq -nc \
     --slurpfile source "$source_normalized" \
     --argjson perturbation "$perturbation_json" \

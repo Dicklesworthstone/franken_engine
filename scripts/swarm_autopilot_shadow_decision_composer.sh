@@ -104,10 +104,24 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for shadow decision composer\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for shadow decision composer\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1 && ! command -v openssl >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+  printf 'a SHA-256 tool (sha256sum, shasum, openssl, or python3) is required for shadow decision composer\n' >&2
   exit 2
 fi
+
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  else
+    return 127
+  fi
+}
 if ! is_int "$now_epoch_seconds" || ! is_int "$freshness_window_seconds" || ! is_int "$max_recommendations"; then
   printf 'time and cap arguments must be non-negative integers\n' >&2
   exit 64
@@ -135,7 +149,7 @@ report_path="${run_dir}/report.md"
 existing_outputs_path="${run_dir}/existing_autopilot_outputs.json"
 
 printf './scripts/swarm_autopilot_shadow_decision_composer.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -159,7 +173,7 @@ write_event() {
 
 existing_outputs_jsonl="${run_dir}/existing_autopilot_outputs.jsonl"
 : >"$existing_outputs_jsonl"
-for input_path in "${existing_autopilot_inputs[@]}"; do
+for input_path in ${existing_autopilot_inputs[@]+"${existing_autopilot_inputs[@]}"}; do
   if [[ ! -f "$input_path" ]]; then
     printf 'missing existing autopilot JSON: %s\n' "$input_path" >&2
     exit 64
@@ -168,7 +182,7 @@ for input_path in "${existing_autopilot_inputs[@]}"; do
     printf 'malformed existing autopilot JSON: %s\n' "$input_path" >&2
     exit 64
   fi
-  hash="$(jq -cS . "$input_path" | sha256sum | awk '{print $1}')"
+  hash="$(jq -cS . "$input_path" | sha256_stdin)"
   jq -nc \
     --arg path "$input_path" \
     --arg content_hash "sha256:${hash}" \

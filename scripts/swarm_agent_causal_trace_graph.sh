@@ -85,8 +85,8 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for swarm agent causal trace graphing\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for swarm agent causal trace graphing\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1 && ! command -v openssl >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+  printf 'a SHA-256 tool (sha256sum, shasum, openssl, or python3) is required for swarm agent causal trace graphing\n' >&2
   exit 2
 fi
 if [[ ! -f "$normalized_events_json" ]]; then
@@ -118,7 +118,7 @@ raw_anomalies_jsonl="${run_dir}/anomalies.raw.jsonl"
 anomalies_jsonl="${run_dir}/anomalies.jsonl"
 
 printf './scripts/swarm_agent_causal_trace_graph.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -138,7 +138,32 @@ emit_event() {
 }
 
 hash_file() {
-  sha256sum "$1" | awk '{print $1}'
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$path" | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  else
+    return 127
+  fi
+}
+
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  else
+    return 127
+  fi
 }
 
 hash_jsonl_rows() {
@@ -149,7 +174,7 @@ hash_jsonl_rows() {
   : >"$output"
   while IFS= read -r row || [[ -n "$row" ]]; do
     [[ -n "$row" ]] || continue
-    hash="$(printf '%s' "$row" | sha256sum | awk '{print $1}')"
+    hash="$(printf '%s' "$row" | sha256_stdin)"
     jq -cS --arg field_name "$field_name" --arg hash "sha256:${hash}" \
       '. + {($field_name): $hash}' <<<"$row" >>"$output"
   done <"$input"

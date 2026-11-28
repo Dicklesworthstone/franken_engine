@@ -43,8 +43,10 @@ export LC_ALL=C
 export LANG=C
 export LANGUAGE=C
 
-readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly SCRIPT_DIR
+PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+readonly PROJECT_DIR
 cd "${PROJECT_DIR}"
 
 mode="${1:-ci}"
@@ -52,7 +54,8 @@ explicit_output_dir="${2:-}"
 
 readonly GATE_NAME="rgc_fleet_counterfactual_replay"
 readonly ARTIFACT_ROOT="${RGC_FLEET_COUNTERFACTUAL_REPLAY_ARTIFACT_ROOT:-artifacts/fleet_counterfactual_replay}"
-readonly TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+readonly TIMESTAMP
 readonly REPLAY_PIN="${RGC_FLEET_COUNTERFACTUAL_REPLAY_RUN_DIR:-}"
 
 if [[ -n "${explicit_output_dir}" ]]; then
@@ -93,8 +96,15 @@ sha256_of() {
   fi
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum "${path}" | awk '{print $1}'
-  else
+  elif command -v shasum >/dev/null 2>&1; then
     shasum -a 256 "${path}" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "${path}" | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "${path}"
+  else
+    echo "ERROR: a SHA-256 tool (sha256sum, shasum, openssl, or python3) is required" >&2
+    return 127
   fi
 }
 
@@ -216,7 +226,7 @@ run_ci_mode() {
 
   # trace_ids.json — the canonical decision trace + per-step trace ids.
   local step_trace_json
-  step_trace_json="$(printf '%s\n' "${step_trace_ids[@]}" | jq -R . | jq -s .)"
+  step_trace_json="$(printf '%s\n' ${step_trace_ids[@]+"${step_trace_ids[@]}"} | jq -R . | jq -s .)"
   jq -n \
     --arg schema "franken-engine.rgc-fleet-counterfactual-replay-gate.trace-ids.v1" \
     --arg trace_id "${TRACE_ID}" \

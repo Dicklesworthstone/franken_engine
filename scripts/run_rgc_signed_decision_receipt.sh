@@ -99,8 +99,15 @@ sha256_of() {
   fi
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum "${path}" | awk '{print $1}'
-  else
+  elif command -v shasum >/dev/null 2>&1; then
     shasum -a 256 "${path}" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "${path}" | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "${path}"
+  else
+    echo "ERROR: a SHA-256 tool (sha256sum, shasum, openssl, or python3) is required" >&2
+    return 127
   fi
 }
 
@@ -390,7 +397,7 @@ run_ci_mode() {
 
   # trace_ids.json — the canonical decision trace + per-step trace ids.
   local step_trace_json
-  step_trace_json="$(printf '%s\n' "${step_trace_ids[@]}" | jq -R . | jq -s .)"
+  step_trace_json="$(printf '%s\n' ${step_trace_ids[@]+"${step_trace_ids[@]}"} | jq -R . | jq -s .)"
   jq -n \
     --arg schema "franken-engine.rgc-signed-decision-receipt-gate.trace-ids.v1" \
     --arg trace_id "${TRACE_ID}" \

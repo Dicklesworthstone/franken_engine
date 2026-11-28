@@ -80,10 +80,25 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for swarm artifact doctor\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for artifact hash checks\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1 && ! command -v openssl >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+  printf 'a SHA-256 tool (sha256sum, shasum, openssl, or python3) is required for artifact hash checks\n' >&2
   exit 2
 fi
+
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$path" | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  else
+    return 127
+  fi
+}
 if [[ -n "$contract_json" && ! -f "$contract_json" ]]; then
   printf 'contract JSON not found: %s\n' "$contract_json" >&2
   exit 64
@@ -122,7 +137,7 @@ done
 : >"$events_path"
 : >"$diagnostics_jsonl"
 printf './scripts/swarm_artifact_doctor.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -237,7 +252,7 @@ check_hashes() {
       emit_diag "$bundle_id" "error" "hash_target_missing" "$rel_path" "manifest content_hashes references a missing file" "Restore the hashed artifact or remove the stale hash after regenerating the bundle."
       continue
     fi
-    actual_hash="$(sha256sum "$resolved_path" | awk '{print $1}')"
+    actual_hash="$(sha256_file "$resolved_path")"
     if [[ "$actual_hash" != "$expected_hash" ]]; then
       emit_diag "$bundle_id" "error" "stale_hash" "$rel_path" "content hash mismatch: expected ${expected_hash}, actual ${actual_hash}" "Regenerate the bundle manifest from current artifact contents before using this evidence."
     fi

@@ -17,8 +17,15 @@ code_revision="${REPLAY_COVERAGE_METRIC_CODE_REVISION:-$(git rev-parse HEAD 2>/d
 sha256_text() {
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum | awk '{print $1}'
-  else
+  elif command -v shasum >/dev/null 2>&1; then
     shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  else
+    echo "ERROR: a SHA-256 tool (sha256sum, shasum, openssl, or python3) is required" >&2
+    return 127
   fi
 }
 

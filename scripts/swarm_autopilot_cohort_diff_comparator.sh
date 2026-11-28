@@ -94,10 +94,6 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for the cohort diff comparator\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for the cohort diff comparator\n' >&2
-  exit 2
-fi
 
 mkdir -p "$run_dir"
 receipts_path="${run_dir}/swarm_autopilot_cohort_diff_receipts.json"
@@ -114,7 +110,7 @@ comparison_replay_normalized="${run_dir}/comparison_replay_index.normalized.json
 fail_closed_reasons_jsonl="${run_dir}/fail_closed_reasons.jsonl"
 
 printf './scripts/swarm_autopilot_cohort_diff_comparator.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"

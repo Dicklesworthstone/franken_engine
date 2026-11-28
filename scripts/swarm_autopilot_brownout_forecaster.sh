@@ -127,10 +127,39 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for the swarm autopilot brownout forecaster\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for the swarm autopilot brownout forecaster\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1 && ! command -v openssl >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+  printf 'a SHA-256 tool (sha256sum, shasum, openssl, or python3) is required for the swarm autopilot brownout forecaster\n' >&2
   exit 2
 fi
+
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$path" | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  else
+    return 127
+  fi
+}
+
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  else
+    return 127
+  fi
+}
 if ! is_int "$now_epoch_seconds" || ! is_int "$stale_after_seconds" || ! is_int "$validated_horizon_seconds"; then
   printf 'time and horizon arguments must be non-negative integers\n' >&2
   exit 64
@@ -155,7 +184,7 @@ hindsight_normalized="${run_dir}/hindsight_bundle.normalized.json"
 operator_intent_normalized="${run_dir}/operator_intent_policy.normalized.json"
 
 printf './scripts/swarm_autopilot_brownout_forecaster.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -492,12 +521,12 @@ if (( fidelity_contradiction_rate > 250000 )); then
     "Resolve queue fidelity contradictions before treating the forecast as trusted."
 fi
 
-warehouse_sha="$(sha256sum "$warehouse_normalized" | awk '{print $1}')"
-queue_signal_sha="$(sha256sum "$queue_signal_normalized" | awk '{print $1}')"
-queue_fidelity_sha="$(sha256sum "$queue_fidelity_normalized" | awk '{print $1}')"
-hindsight_sha="$(sha256sum "$hindsight_normalized" | awk '{print $1}')"
+warehouse_sha="$(sha256_file "$warehouse_normalized")"
+queue_signal_sha="$(sha256_file "$queue_signal_normalized")"
+queue_fidelity_sha="$(sha256_file "$queue_fidelity_normalized")"
+hindsight_sha="$(sha256_file "$hindsight_normalized")"
 if [[ "$operator_intent_status" == "provided" ]]; then
-  operator_intent_sha="$(sha256sum "$operator_intent_normalized" | awk '{print $1}')"
+  operator_intent_sha="$(sha256_file "$operator_intent_normalized")"
 else
   operator_intent_sha=""
 fi
@@ -849,7 +878,7 @@ jq -n \
   }
 ' >"$forecast_core"
 
-forecast_hash="$(jq -cS . "$forecast_core" | sha256sum | awk '{print $1}')"
+forecast_hash="$(jq -cS . "$forecast_core" | sha256_stdin)"
 forecast_id="brownout-forecast-${forecast_hash:0:16}"
 
 jq \
@@ -922,7 +951,7 @@ jq -n \
   }
 ' >"$comparison_core"
 
-comparison_hash="$(jq -cS . "$comparison_core" | sha256sum | awk '{print $1}')"
+comparison_hash="$(jq -cS . "$comparison_core" | sha256_stdin)"
 comparison_id="brownout-compare-${comparison_hash:0:16}"
 
 jq \

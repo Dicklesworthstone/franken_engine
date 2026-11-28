@@ -47,7 +47,7 @@ mkdir -p "$step_logs_dir"
 
 use_local_ci_runner=false
 if ! command -v rch >/dev/null 2>&1; then
-  if [[ "${GITHUB_ACTIONS:-false}" == "true" ]]; then
+  if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
     use_local_ci_runner=true
   else
     echo "rch is required for RGC CI quality gate heavy commands" >&2
@@ -424,7 +424,7 @@ run_step_rch() {
       fi
     fi
 
-    if ! rch_reject_local_fallback "$log_path"; then
+    if [[ "$use_local_ci_runner" != true ]] && ! rch_reject_local_fallback "$log_path"; then
       failed_command="${command_text} (rch-local-fallback-detected; retries=${attempt}; log=${log_path})"
       failure_lane="$lane"
       failure_owner="$(default_owner_for_lane "$lane")"

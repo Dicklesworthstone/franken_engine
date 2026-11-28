@@ -109,7 +109,8 @@ step_log_index=0
 
 run_step() {
   local command_text="$1"
-  local log_path
+  local log_path run_status tee_status
+  local -a pipeline_status=()
   shift
 
   commands_run+=("$command_text")
@@ -117,10 +118,22 @@ run_step() {
   log_path="${step_logs_dir}/step_$(printf '%03d' "${step_log_index}").log"
   step_log_index=$((step_log_index + 1))
 
-  if ! run_rch "$@" > >(tee "$log_path") 2>&1; then
+  set +e
+  run_rch "$@" 2>&1 | tee "$log_path"
+  pipeline_status=("${PIPESTATUS[@]}")
+  set -e
+  run_status="${pipeline_status[0]:-1}"
+  tee_status="${pipeline_status[1]:-1}"
+
+  if [[ "$tee_status" -ne 0 ]]; then
+    failed_command="${command_text} (tee-exit=${tee_status})"
+    return 1
+  fi
+
+  if [[ "$run_status" -ne 0 ]]; then
     local remote_exit_code
     remote_exit_code="$(rch_last_remote_exit_code "$log_path")"
-    if [[ "$remote_exit_code" == "0" ]] && rch_has_recoverable_artifact_timeout "$log_path"; then
+    if [[ "$use_local_ci_runner" != true && "$remote_exit_code" == "0" ]] && rch_has_recoverable_artifact_timeout "$log_path"; then
       echo "==> recovered: remote execution succeeded; artifact retrieval timed out" | tee -a "$log_path"
     else
       failed_command="$command_text"
@@ -128,14 +141,16 @@ run_step() {
     fi
   fi
 
-  if ! rch_reject_local_fallback "$log_path"; then
-    failed_command="${command_text} (rch-local-fallback-detected)"
-    return 1
-  fi
+  if [[ "$use_local_ci_runner" != true ]]; then
+    if ! rch_reject_local_fallback "$log_path"; then
+      failed_command="${command_text} (rch-local-fallback-detected)"
+      return 1
+    fi
 
-  if ! rch_reject_artifact_retrieval_failure "$log_path"; then
-    failed_command="${command_text} (rch-artifact-retrieval-failed)"
-    return 1
+    if ! rch_reject_artifact_retrieval_failure "$log_path"; then
+      failed_command="${command_text} (rch-artifact-retrieval-failed)"
+      return 1
+    fi
   fi
 }
 

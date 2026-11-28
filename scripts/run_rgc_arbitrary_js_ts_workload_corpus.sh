@@ -151,7 +151,7 @@ run_step() {
     while IFS= read -r line; do
       printf '%s\n' "$line"
       printf '%s\n' "$line" >>"$log_path"
-      if grep -Eiq 'Remote execution failed: .*running locally|Remote toolchain failure, falling back to local|falling back to local|fallback to local|local fallback|running locally|\[RCH\] local \(|Failed to query daemon:.*running locally|Dependency preflight blocked remote execution|RCH-E326' <<<"$line"; then
+      if [[ "$use_local_ci_runner" != true ]] && grep -Eiq 'Remote execution failed: .*running locally|Remote toolchain failure, falling back to local|falling back to local|fallback to local|local fallback|running locally|\[RCH\] local \(|Failed to query daemon:.*running locally|Dependency preflight blocked remote execution|RCH-E326' <<<"$line"; then
         printf 'fallback-detected\n' >"$fallback_flag"
         kill_descendants "$rch_pid"
         kill "$rch_pid" 2>/dev/null || true
@@ -180,13 +180,15 @@ run_step() {
   if [[ "$status" -ne 0 ]]; then
     run_rc=$status
     remote_exit_code="$(rch_last_remote_exit_code "$log_path")"
-    reported_timeout="$(rch_reported_timeout_seconds "$log_path")"
-    if [[ "$rch_build_timeout_sec" =~ ^[0-9]+$ && "$reported_timeout" =~ ^[0-9]+$ ]] &&
-      (( reported_timeout < rch_build_timeout_sec )); then
-      echo "rch reported timeout_secs=${reported_timeout} but requested build timeout is ${rch_build_timeout_sec}" | tee -a "$log_path"
-      failed_command="${command_text} (rch-timeout-mismatch-${reported_timeout}-lt-${rch_build_timeout_sec})"
-      failed_step_log_path="$log_path"
-      return 1
+    if [[ "$use_local_ci_runner" != true ]]; then
+      reported_timeout="$(rch_reported_timeout_seconds "$log_path")"
+      if [[ "$rch_build_timeout_sec" =~ ^[0-9]+$ && "$reported_timeout" =~ ^[0-9]+$ ]] &&
+        (( reported_timeout < rch_build_timeout_sec )); then
+        echo "rch reported timeout_secs=${reported_timeout} but requested build timeout is ${rch_build_timeout_sec}" | tee -a "$log_path"
+        failed_command="${command_text} (rch-timeout-mismatch-${reported_timeout}-lt-${rch_build_timeout_sec})"
+        failed_step_log_path="$log_path"
+        return 1
+      fi
     fi
     if [[ "$run_rc" -eq 124 ]]; then
       failed_command="${command_text} (timeout-${rch_exec_timeout_seconds}s)"
@@ -199,19 +201,21 @@ run_step() {
     return 1
   fi
 
-  if ! rch_reject_local_fallback "$log_path"; then
-    failed_command="${command_text} (rch-local-fallback-detected)"
-    failed_step_log_path="$log_path"
-    return 1
-  fi
+  if [[ "$use_local_ci_runner" != true ]]; then
+    if ! rch_reject_local_fallback "$log_path"; then
+      failed_command="${command_text} (rch-local-fallback-detected)"
+      failed_step_log_path="$log_path"
+      return 1
+    fi
 
-  reported_timeout="$(rch_reported_timeout_seconds "$log_path")"
-  if [[ "$rch_build_timeout_sec" =~ ^[0-9]+$ && "$reported_timeout" =~ ^[0-9]+$ ]] &&
-    (( reported_timeout < rch_build_timeout_sec )); then
-    echo "rch reported timeout_secs=${reported_timeout} but requested build timeout is ${rch_build_timeout_sec}" | tee -a "$log_path"
-    failed_command="${command_text} (rch-timeout-mismatch-${reported_timeout}-lt-${rch_build_timeout_sec})"
-    failed_step_log_path="$log_path"
-    return 1
+    reported_timeout="$(rch_reported_timeout_seconds "$log_path")"
+    if [[ "$rch_build_timeout_sec" =~ ^[0-9]+$ && "$reported_timeout" =~ ^[0-9]+$ ]] &&
+      (( reported_timeout < rch_build_timeout_sec )); then
+      echo "rch reported timeout_secs=${reported_timeout} but requested build timeout is ${rch_build_timeout_sec}" | tee -a "$log_path"
+      failed_command="${command_text} (rch-timeout-mismatch-${reported_timeout}-lt-${rch_build_timeout_sec})"
+      failed_step_log_path="$log_path"
+      return 1
+    fi
   fi
 
   remote_exit_code="$(rch_last_remote_exit_code "$log_path")"
@@ -221,7 +225,7 @@ run_step() {
     failed_step_log_path="$log_path"
     return 1
   fi
-  if rch_has_artifact_retrieval_failure "$log_path"; then
+  if [[ "$use_local_ci_runner" != true ]] && rch_has_artifact_retrieval_failure "$log_path"; then
     if [[ "$remote_exit_code" == "0" ]]; then
       echo "rch artifact retrieval failed after successful remote execution; accepting step because remote exit marker is zero" | tee -a "$log_path"
     else

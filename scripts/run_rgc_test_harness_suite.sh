@@ -30,14 +30,18 @@ replay_command="./scripts/e2e/rgc_test_harness_replay.sh ${mode}"
 
 mkdir -p "$run_dir"
 
-if ! command -v rch >/dev/null 2>&1 \
-  && [[ "${GITHUB_ACTIONS:-}" != "true" && "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" != "1" ]]; then
-  echo "rch is required for RGC test harness heavy commands" >&2
-  exit 2
+use_local_ci_runner=false
+if ! command -v rch >/dev/null 2>&1; then
+  if [[ "${GITHUB_ACTIONS:-}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    use_local_ci_runner=true
+  else
+    echo "rch is required for RGC test harness heavy commands" >&2
+    exit 2
+  fi
 fi
 
 run_rch() {
-  if command -v rch >/dev/null 2>&1; then
+  if [[ "$use_local_ci_runner" != true ]]; then
     timeout "${rch_timeout_seconds}" \
       rch exec --require-remote -- env \
       "RUSTUP_TOOLCHAIN=${toolchain}" \
@@ -89,15 +93,29 @@ manifest_written=false
 
 run_step() {
   local command_text="$1"
-  local log_path remote_exit_code
+  local log_path remote_exit_code run_status tee_status
+  local -a pipeline_status=()
   shift
 
   commands_run+=("$command_text")
   echo "==> $command_text"
   log_path="$(mktemp "${run_dir}/rch-log.XXXXXX")"
 
-  if ! run_rch "$@" > >(tee "$log_path") 2>&1; then
-    if rg -q "Remote command finished: exit=0" "$log_path"; then
+  set +e
+  run_rch "$@" 2>&1 | tee "$log_path"
+  pipeline_status=("${PIPESTATUS[@]}")
+  set -e
+  run_status="${pipeline_status[0]:-1}"
+  tee_status="${pipeline_status[1]:-1}"
+
+  if [[ "$tee_status" -ne 0 ]]; then
+    rm -f "$log_path"
+    failed_command="${command_text} (tee-exit=${tee_status})"
+    return 1
+  fi
+
+  if [[ "$run_status" -ne 0 ]]; then
+    if [[ "$use_local_ci_runner" != true ]] && rg -q "Remote command finished: exit=0" "$log_path"; then
       echo "==> recovered: remote execution succeeded; artifact retrieval timed out" \
         | tee -a "$log_path"
     else
@@ -107,17 +125,19 @@ run_step() {
     fi
   fi
 
-  if ! rch_reject_local_fallback "$log_path"; then
-    rm -f "$log_path"
-    failed_command="${command_text} (rch-local-fallback-detected)"
-    return 1
-  fi
+  if [[ "$use_local_ci_runner" != true ]]; then
+    if ! rch_reject_local_fallback "$log_path"; then
+      rm -f "$log_path"
+      failed_command="${command_text} (rch-local-fallback-detected)"
+      return 1
+    fi
 
-  remote_exit_code="$(rch_remote_exit_code "$log_path" || true)"
-  if [[ -n "$remote_exit_code" && "$remote_exit_code" != "0" ]]; then
-    rm -f "$log_path"
-    failed_command="${command_text} (remote-exit=${remote_exit_code})"
-    return 1
+    remote_exit_code="$(rch_remote_exit_code "$log_path" || true)"
+    if [[ -n "$remote_exit_code" && "$remote_exit_code" != "0" ]]; then
+      rm -f "$log_path"
+      failed_command="${command_text} (remote-exit=${remote_exit_code})"
+      return 1
+    fi
   fi
 
   rm -f "$log_path"
@@ -180,7 +200,11 @@ write_manifest() {
     dirty_worktree=true
   fi
 
-  printf '%s\n' "${commands_run[@]}" >"$commands_path"
+  if (( ${#commands_run[@]} > 0 )); then
+    printf '%s\n' "${commands_run[@]}" >"$commands_path"
+  else
+    : >"$commands_path"
+  fi
 
   {
     echo "{\"schema_version\":\"franken-engine.rgc-test-harness.gate.event.v1\",\"trace_id\":\"${trace_id}\",\"decision_id\":\"${decision_id}\",\"policy_id\":\"${policy_id}\",\"component\":\"${component}\",\"event\":\"gate_completed\",\"scenario_id\":\"${scenario_id}\",\"outcome\":\"${outcome}\",\"error_code\":${error_code_json}}"
@@ -212,7 +236,7 @@ write_manifest() {
     echo "  },"
     echo "  \"replay_command\": \"$(parser_frontier_json_escape "${replay_command}")\","
     echo '  "commands": ['
-    for idx in "${!commands_run[@]}"; do
+    for ((idx = 0; idx < ${#commands_run[@]}; idx++)); do
       comma=","
       if [[ "$idx" == "$(( ${#commands_run[@]} - 1 ))" ]]; then
         comma=""

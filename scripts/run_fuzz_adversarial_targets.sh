@@ -64,16 +64,23 @@ step_log_index=0
 run_step() {
   local command_text="$1"
   shift
-  local step_log_path
+  local step_log_path run_status tee_status
+  local -a pipeline_status=()
   step_log_path="${run_dir}/step_$(printf '%03d' "$step_log_index").log"
   step_log_index=$((step_log_index + 1))
   commands_run+=("$command_text")
   echo "==> $command_text"
-  if ! run_rch "$@" > >(tee "$step_log_path") 2>&1; then
+  set +e
+  run_rch "$@" 2>&1 | tee "$step_log_path"
+  pipeline_status=("${PIPESTATUS[@]}")
+  set -e
+  run_status="${pipeline_status[0]:-1}"
+  tee_status="${pipeline_status[1]:-1}"
+  if [[ "$tee_status" -ne 0 || "$run_status" -ne 0 ]]; then
     failed_command="$command_text"
     return 1
   fi
-  if ! rch_reject_local_fallback "$step_log_path"; then
+  if [[ "$use_local_ci_runner" != true ]] && ! rch_reject_local_fallback "$step_log_path"; then
     failed_command="${command_text} (rch-local-fallback-detected)"
     return 86
   fi
@@ -141,6 +148,16 @@ run_mode() {
   esac
 }
 
+json_escape() {
+  local value="$1"
+  value="${value//\\/\\\\}"
+  value="${value//\"/\\\"}"
+  value="${value//$'\n'/\\n}"
+  value="${value//$'\r'/\\r}"
+  value="${value//$'\t'/\\t}"
+  printf '%s' "$value"
+}
+
 write_manifest() {
   local exit_code="${1:-0}"
   local git_commit dirty_worktree idx comma outcome error_code_json
@@ -174,9 +191,9 @@ write_manifest() {
     echo "{"
     echo '  "component": "fuzz_adversarial_targets",'
     echo '  "bead_id": "bd-3mu",'
-    echo "  \"mode\": \"${mode}\","
-    echo "  \"toolchain\": \"${toolchain}\","
-    echo "  \"cargo_target_dir\": \"${target_dir}\","
+    echo "  \"mode\": \"$(json_escape "${mode}")\","
+    echo "  \"toolchain\": \"$(json_escape "${toolchain}")\","
+    echo "  \"cargo_target_dir\": \"$(json_escape "${target_dir}")\","
     echo "  \"fuzz_time_seconds\": ${fuzz_time_seconds},"
     echo "  \"rss_limit_mb\": ${rss_limit_mb},"
     echo "  \"generated_at_utc\": \"${timestamp}\","
@@ -184,7 +201,7 @@ write_manifest() {
     echo "  \"dirty_worktree\": ${dirty_worktree},"
     echo "  \"outcome\": \"${outcome}\","
     if [[ -n "$failed_command" ]]; then
-      echo "  \"failed_command\": \"${failed_command}\","
+      echo "  \"failed_command\": \"$(json_escape "${failed_command}")\","
     fi
     echo '  "commands": ['
     for ((idx = 0; idx < ${#commands_run[@]}; idx++)); do
@@ -192,20 +209,20 @@ write_manifest() {
       if [[ "$idx" == "$(( ${#commands_run[@]} - 1 ))" ]]; then
         comma=""
       fi
-      echo "    \"${commands_run[$idx]}\"${comma}"
+      echo "    \"$(json_escape "${commands_run[$idx]}")\"${comma}"
     done
     echo '  ],'
     echo '  "targets": ["decode_dos","handshake_replay","token_verification","parser_boundary","ir_lowering_fuzz","ir3_instruction_fuzz","module_loader_fuzz","benchmark_regression_fuzz","governance_verdict_fuzz"],'
     echo '  "artifacts": {'
-    echo "    \"manifest\": \"${manifest_path}\","
-    echo "    \"events\": \"${events_path}\","
-    echo "    \"command_log\": \"${run_dir}/commands.txt\""
+    echo "    \"manifest\": \"$(json_escape "${manifest_path}")\","
+    echo "    \"events\": \"$(json_escape "${events_path}")\","
+    echo "    \"command_log\": \"$(json_escape "${run_dir}/commands.txt")\""
     echo '  },'
     echo '  "operator_verification": ['
-    echo "    \"cat ${manifest_path}\","
-    echo "    \"cat ${events_path}\","
-    echo "    \"cat ${run_dir}/commands.txt\","
-    echo "    \"${0} ci\""
+    echo "    \"cat $(json_escape "${manifest_path}")\","
+    echo "    \"cat $(json_escape "${events_path}")\","
+    echo "    \"cat $(json_escape "${run_dir}/commands.txt")\","
+    echo "    \"$(json_escape "${0}") ci\""
     echo '  ]'
     echo "}"
   } >"$manifest_path"

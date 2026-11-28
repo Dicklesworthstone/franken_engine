@@ -182,7 +182,7 @@ if [[ "$run_status" -ne 0 ]]; then
     exit 1
   fi
 
-  if [[ "$remote_exit_code" == "0" ]] && rch_has_recoverable_artifact_timeout "$rch_output"; then
+  if [[ "$use_local_ci_runner" != true && "$remote_exit_code" == "0" ]] && rch_has_recoverable_artifact_timeout "$rch_output"; then
     echo "==> recovered: remote execution succeeded; artifact retrieval timed out" | tee -a "$rch_output"
   else
     if [[ -z "$remote_exit_code" ]]; then
@@ -194,7 +194,7 @@ if [[ "$run_status" -ne 0 ]]; then
   fi
 fi
 
-if ! rch_reject_local_fallback "$rch_output"; then
+if [[ "$use_local_ci_runner" != true ]] && ! rch_reject_local_fallback "$rch_output"; then
   exit 1
 fi
 

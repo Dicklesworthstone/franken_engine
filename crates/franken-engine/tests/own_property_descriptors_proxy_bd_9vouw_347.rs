@@ -1063,3 +1063,305 @@ fn is_frozen_proxy_invariant_checks_preserve_labels_and_memory_accounting() {
         }
     }
 }
+
+fn execute_js_with_labeled_marker(
+    source: &str,
+    marker_value: frankenengine_engine::baseline_interpreter::Value,
+    marker_label: frankenengine_engine::ifc_artifacts::Label,
+) -> Vec<(
+    frankenengine_engine::baseline_interpreter::Value,
+    frankenengine_engine::ifc_artifacts::Label,
+)> {
+    use frankenengine_engine::ast::ParseGoal;
+    use frankenengine_engine::baseline_interpreter::{InterpreterConfig, InterpreterCore};
+    use frankenengine_engine::capability::RuntimeCapability;
+    use frankenengine_engine::ir_contract::{Ir0Module, Ir3Instruction};
+    use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+    use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
+
+    let tree = CanonicalEs2020Parser
+        .parse_with_options(
+            ParserSource {
+                label: "ifc-error-path.js".into(),
+                text: source.into(),
+            },
+            ParseGoal::Script,
+            &ParserOptions::default(),
+        )
+        .unwrap();
+    let template = lower_ir0_to_ir3(
+        &Ir0Module::from_syntax_tree(tree, "ifc-error-path.js"),
+        &LoweringContext::new(
+            "ifc-error-path-trace",
+            "ifc-error-path-decision",
+            "ifc-error-path-policy",
+        ),
+    )
+    .unwrap()
+    .ir3;
+    let pool_index = template
+        .constant_pool
+        .iter()
+        .position(|text| text == "label-marker")
+        .expect("source must contain unique label-marker literal") as u32;
+
+    let mut outcomes = Vec::new();
+    for mut config in [
+        InterpreterConfig::quickjs_defaults(),
+        InterpreterConfig::v8_defaults(),
+    ] {
+        config.granted_capabilities = [
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+            RuntimeCapability::Builtin,
+        ]
+        .into_iter()
+        .collect();
+        let input_register = config.max_registers - 1;
+        let mut module = template.clone();
+        let mut replacements = 0usize;
+        for instruction in &mut module.instructions {
+            if let Ir3Instruction::LoadStr {
+                dst,
+                pool_index: idx,
+            } = instruction
+                && *idx == pool_index
+            {
+                *instruction = Ir3Instruction::Move {
+                    dst: *dst,
+                    src: input_register,
+                };
+                replacements += 1;
+            }
+        }
+        assert_eq!(replacements, 1, "expected exactly one label-marker literal");
+        let mut core = InterpreterCore::new(config, "ifc-error-path");
+        core.seed_register(input_register, marker_value.clone())
+            .unwrap();
+        core.set_register_label(input_register, marker_label.clone())
+            .unwrap();
+        let result = core.execute(&module).unwrap();
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+        outcomes.push((result.value, result.completion_label));
+    }
+    outcomes
+}
+
+#[test]
+fn define_property_and_descriptor_parse_error_paths_preserve_labels() {
+    use frankenengine_engine::baseline_interpreter::Value;
+    use frankenengine_engine::ifc_artifacts::Label;
+
+    let cases = [
+        (
+            "defineProperty_rejected_on_frozen",
+            "var o = Object.freeze({ x: 7 }); var out = 'ok'; \
+             try { Object.defineProperty(o, 'x', { value: 'label-marker' }); } \
+             catch (e) { out = e.name; } out;",
+            Value::Int(8),
+            Value::str("TypeError"),
+        ),
+        (
+            "descriptor_parse_invalid_getter_after_secret_enumerable",
+            "var out = 'ok'; \
+             try { Object.defineProperty({}, 'x', { enumerable: 'label-marker', get: 123 }); } \
+             catch (e) { out = e.name; } out;",
+            Value::Bool(true),
+            Value::str("TypeError"),
+        ),
+        (
+            "defineProperties_rejected_on_frozen",
+            "var o = Object.freeze({ x: 7 }); var out = 'ok'; \
+             try { Object.defineProperties(o, { x: { value: 'label-marker', enumerable: true } }); } \
+             catch (e) { out = e.name; } out;",
+            Value::Int(8),
+            Value::str("TypeError"),
+        ),
+    ];
+
+    for (name, source, marker_value, expected_value) in cases {
+        for label in [Label::Public, Label::Secret] {
+            for (value, completion_label) in
+                execute_js_with_labeled_marker(source, marker_value.clone(), label.clone())
+            {
+                assert_eq!(value, expected_value, "case={name}, label={label:?}");
+                assert_eq!(
+                    completion_label, label,
+                    "case={name} dropped label on error path"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn get_own_property_descriptors_and_proxy_entries_error_paths_preserve_labels() {
+    use frankenengine_engine::baseline_interpreter::Value;
+    use frankenengine_engine::ifc_artifacts::Label;
+
+    let cases = [
+        (
+            "getOwnPropertyDescriptors_proxy_throw_after_secret_key",
+            "var target = { a: 'label-marker', b: 1 }; \
+             var proxy = new Proxy(target, { \
+               getOwnPropertyDescriptor: function(t, k) { \
+                 if (k === 'b') throw new TypeError('probe'); \
+                 return Reflect.getOwnPropertyDescriptor(t, k); \
+               } \
+             }); \
+             var out = 'ok'; \
+             try { Object.getOwnPropertyDescriptors(proxy); } catch (e) { out = e.name; } out;",
+        ),
+        (
+            "object_entries_proxy_throw_after_secret_key",
+            "var target = { a: 'label-marker', b: 1 }; \
+             var proxy = new Proxy(target, { \
+               get: function(t, k, r) { \
+                 if (k === 'b') throw new TypeError('probe'); \
+                 return Reflect.get(t, k, r); \
+               } \
+             }); \
+             var out = 'ok'; \
+             try { Object.entries(proxy); } catch (e) { out = e.name; } out;",
+        ),
+    ];
+
+    for (name, source) in cases {
+        for label in [Label::Public, Label::Secret] {
+            for (value, completion_label) in
+                execute_js_with_labeled_marker(source, Value::Int(42), label.clone())
+            {
+                assert_eq!(value, Value::str("TypeError"), "case={name}");
+                assert_eq!(
+                    completion_label, label,
+                    "case={name} dropped label on error path"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn regexp_flags_and_resizable_array_buffer_error_paths_preserve_labels() {
+    use frankenengine_engine::baseline_interpreter::Value;
+    use frankenengine_engine::ifc_artifacts::Label;
+
+    let cases = [
+        (
+            "regexp_flags_getter_throw_after_secret_flag",
+            "var flagsGetter = Object.getOwnPropertyDescriptor(RegExp.prototype, 'flags').get; \
+             var obj = { global: 'label-marker' }; \
+             Object.defineProperty(obj, 'ignoreCase', { get: function() { throw new TypeError('probe'); } }); \
+             var out = 'ok'; \
+             try { flagsGetter.call(obj); } catch (e) { out = e.name; } out;",
+            Value::Bool(true),
+            Value::str("TypeError"),
+        ),
+        (
+            "array_buffer_ctor_range_error_on_secret_length",
+            "var out = 'ok'; \
+             try { new ArrayBuffer('label-marker', { maxByteLength: 4 }); } \
+             catch (e) { out = e.name; } out;",
+            Value::Int(8),
+            Value::str("RangeError"),
+        ),
+        (
+            "array_buffer_resize_range_error_on_secret_length",
+            "var ab = new ArrayBuffer(2, { maxByteLength: 4 }); var out = 'ok'; \
+             try { ab.resize('label-marker'); } catch (e) { out = e.name; } out;",
+            Value::Int(8),
+            Value::str("RangeError"),
+        ),
+        (
+            "array_buffer_transfer_range_error_on_secret_length",
+            "var ab = new ArrayBuffer(2, { maxByteLength: 4 }); var out = 'ok'; \
+             try { ab.transfer('label-marker'); } catch (e) { out = e.name; } out;",
+            Value::Int(8),
+            Value::str("RangeError"),
+        ),
+        (
+            "shared_array_buffer_grow_fixed_length_type_error_preserves_label",
+            "var sab = new SharedArrayBuffer('label-marker'); var out = 'ok'; \
+             try { sab.grow(8); } catch (e) { out = e.name; } out;",
+            Value::Int(4),
+            Value::str("TypeError"),
+        ),
+        (
+            "shared_array_buffer_grow_range_error_on_secret_length",
+            "var sab = new SharedArrayBuffer(2, { maxByteLength: 4 }); var out = 'ok'; \
+             try { sab.grow('label-marker'); } catch (e) { out = e.name; } out;",
+            Value::Int(8),
+            Value::str("RangeError"),
+        ),
+    ];
+
+    for (name, source, marker_value, expected_value) in cases {
+        for label in [Label::Public, Label::Secret] {
+            for (value, completion_label) in
+                execute_js_with_labeled_marker(source, marker_value.clone(), label.clone())
+            {
+                assert_eq!(value, expected_value, "case={name}, label={label:?}");
+                assert_eq!(
+                    completion_label, label,
+                    "case={name} dropped label on error path"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn error_constructor_conversion_and_array_generic_error_paths_preserve_labels() {
+    use frankenengine_engine::baseline_interpreter::Value;
+    use frankenengine_engine::ifc_artifacts::Label;
+
+    let cases = [
+        (
+            "error_ctor_symbol_conversion_throw",
+            "var s = Symbol('label-marker'); var out = 'ok'; \
+             try { new Error(s); } catch (e) { out = e.name; } out;",
+            Value::str("secret-desc"),
+        ),
+        (
+            "array_reduce_getter_throw_after_secret_element",
+            "var a = ['label-marker']; \
+             Object.defineProperty(a, 1, { enumerable: true, get: function() { throw new TypeError('probe'); } }); \
+             var out = 'ok'; \
+             try { a.reduce(function(acc, v) { return acc + v; }, 0); } catch (e) { out = e.name; } out;",
+            Value::Int(7),
+        ),
+        (
+            "array_map_getter_throw_after_secret_element",
+            "var a = ['label-marker']; \
+             Object.defineProperty(a, 1, { enumerable: true, get: function() { throw new TypeError('probe'); } }); \
+             var out = 'ok'; \
+             try { a.map(function(v) { return v; }); } catch (e) { out = e.name; } out;",
+            Value::Int(7),
+        ),
+        (
+            "array_flat_getter_throw_after_secret_element",
+            "var a = ['label-marker']; \
+             Object.defineProperty(a, 1, { enumerable: true, get: function() { throw new TypeError('probe'); } }); \
+             var out = 'ok'; \
+             try { a.flat(); } catch (e) { out = e.name; } out;",
+            Value::Int(7),
+        ),
+    ];
+
+    for (name, source, marker_value) in cases {
+        for label in [Label::Public, Label::Secret] {
+            for (value, completion_label) in
+                execute_js_with_labeled_marker(source, marker_value.clone(), label.clone())
+            {
+                assert_eq!(value, Value::str("TypeError"), "case={name}");
+                assert_eq!(
+                    completion_label, label,
+                    "case={name} dropped label on error path"
+                );
+            }
+        }
+    }
+}

@@ -929,70 +929,74 @@ impl InterpreterCore {
                 structural_label = structural_label.join(storage);
             }
         }
-        let read_field = |core: &mut Self,
-                          name: &str,
-                          target_label: &mut Label|
-         -> Result<Option<Value>, InterpreterError> {
-            core.clear_pending_hostcall_result_label();
-            let field = core.descriptor_field(module, descriptor_val, name)?;
-            if let Some(pending) = core.take_pending_hostcall_result_label() {
-                *target_label = target_label.join(&pending);
-            }
-            if field.is_some()
-                && let Value::Object(descriptor_id) = *descriptor_val
-            {
-                let key = RuntimePropertyKey::String(JsString::from(name));
-                *target_label =
-                    target_label.join(&core.runtime_property_label(descriptor_id, &key));
-            }
-            Ok(field)
-        };
-        let enumerable =
-            read_field(self, "enumerable", &mut structural_label)?.map(|value| value.is_truthy());
-        let configurable =
-            read_field(self, "configurable", &mut structural_label)?.map(|value| value.is_truthy());
-        let value = read_field(self, "value", &mut value_label)?;
-        let writable =
-            read_field(self, "writable", &mut structural_label)?.map(|value| value.is_truthy());
-        let endpoint = |core: &mut Self,
-                        name: &str,
-                        target_label: &mut Label|
-         -> Result<Option<Value>, InterpreterError> {
-            match read_field(core, name, target_label)? {
-                Some(value) if !value.is_callable() && !matches!(value, Value::Undefined) => {
-                    Err(InterpreterError::TypeError {
-                        expected: format!("callable or undefined descriptor.{name}"),
-                        got: value.type_name().to_string(),
-                    })
+        let outcome: Result<PropertyDescriptorFields, InterpreterError> = (|| {
+            let read_field = |core: &mut Self,
+                              name: &str,
+                              target_label: &mut Label|
+             -> Result<Option<Value>, InterpreterError> {
+                core.clear_pending_hostcall_result_label();
+                if let Value::Object(descriptor_id) = *descriptor_val {
+                    let key = RuntimePropertyKey::String(JsString::from(name));
+                    *target_label =
+                        target_label.join(&core.runtime_property_label(descriptor_id, &key));
                 }
-                field => Ok(field),
+                let field = core.descriptor_field(module, descriptor_val, name)?;
+                if let Some(pending) = core.take_pending_hostcall_result_label() {
+                    *target_label = target_label.join(&pending);
+                }
+                Ok(field)
+            };
+            let enumerable = read_field(self, "enumerable", &mut structural_label)?
+                .map(|value| value.is_truthy());
+            let configurable = read_field(self, "configurable", &mut structural_label)?
+                .map(|value| value.is_truthy());
+            let value = read_field(self, "value", &mut value_label)?;
+            let writable =
+                read_field(self, "writable", &mut structural_label)?.map(|value| value.is_truthy());
+            let endpoint = |core: &mut Self,
+                            name: &str,
+                            target_label: &mut Label|
+             -> Result<Option<Value>, InterpreterError> {
+                match read_field(core, name, target_label)? {
+                    Some(value) if !value.is_callable() && !matches!(value, Value::Undefined) => {
+                        Err(InterpreterError::TypeError {
+                            expected: format!("callable or undefined descriptor.{name}"),
+                            got: value.type_name().to_string(),
+                        })
+                    }
+                    field => Ok(field),
+                }
+            };
+            let get = endpoint(self, "get", &mut structural_label)?;
+            let set = endpoint(self, "set", &mut structural_label)?;
+            let descriptor = PropertyDescriptorFields {
+                value,
+                writable,
+                get,
+                set,
+                enumerable,
+                configurable,
+            };
+            if descriptor.is_accessor() && descriptor.is_data() {
+                return Err(InterpreterError::TypeError {
+                    expected: "either data or accessor property descriptor".to_string(),
+                    got: "descriptor mixes value/writable with get/set".to_string(),
+                });
             }
-        };
-        let get = endpoint(self, "get", &mut structural_label)?;
-        let set = endpoint(self, "set", &mut structural_label)?;
-        let descriptor = PropertyDescriptorFields {
-            value,
-            writable,
-            get,
-            set,
-            enumerable,
-            configurable,
-        };
-        if descriptor.is_accessor() && descriptor.is_data() {
-            return Err(InterpreterError::TypeError {
-                expected: "either data or accessor property descriptor".to_string(),
-                got: "descriptor mixes value/writable with get/set".to_string(),
-            });
-        }
+            Ok(descriptor)
+        })();
         let combined = structural_label.join(&value_label);
         let restored = match prior_pending {
             Some(prev) => prev.join(&combined),
             None => combined,
         };
         if restored != Label::Public {
-            self.replace_pending_hostcall_result_label(Some(restored))?;
+            self.join_into_pending_hostcall_result_label(Some(restored))?;
+            self.observe_scoped_callback_result()?;
+        } else if outcome.is_err() && self.pending_hostcall_result_label.is_some() {
+            self.observe_scoped_callback_result()?;
         }
-        Ok((descriptor, structural_label, value_label))
+        Ok((outcome?, structural_label, value_label))
     }
 
     /// The heap value of an accessor property with the given endpoints.
@@ -13322,95 +13326,124 @@ impl InterpreterCore {
                 // Object.defineProperty(O, P, Attributes), ES2020 19.1.2.4:
                 // TypeError unless O and Attributes are objects.
                 let prior_pending = self.take_pending_hostcall_result_label();
-                let obj_val = self.arg_or_undefined(args, 0)?;
-                let prop_val = self.arg_or_undefined(args, 1)?;
-                // Step 2, ToPropertyKey(P), runs an object key's hooks after
-                // step 1's type check (bd-9vouw.279).
-                let prop_val = if obj_val.is_object_like() {
-                    self.coerce_to_property_key(module, prop_val)?
-                } else {
-                    prop_val
-                };
-                let key_coercion_label = self
-                    .take_pending_hostcall_result_label()
-                    .unwrap_or(Label::Public);
-                let prop_name = self.executable_property_key_from_value(&prop_val);
-                let descriptor_val = self.arg_or_undefined(args, 2)?;
-                let Some(obj_id) = self.own_property_holder(module, &obj_val, true)? else {
-                    return Err(InterpreterError::TypeError {
-                        expected: "object target for Object.defineProperty".to_string(),
-                        got: obj_val.type_name().to_string(),
-                    });
-                };
-                let (mut descriptor, desc_structural_label, desc_value_label) =
-                    self.read_property_descriptor_with_split_labels(module, &descriptor_val)?;
-                let mut structural_label = self
-                    .join_arg_range_label(args)?
-                    .join(&key_coercion_label)
-                    .join(&desc_structural_label);
+                let mut error_observed = prior_pending.clone().unwrap_or(Label::Public);
+                let args_label = self.join_arg_range_label(args)?;
+                error_observed = error_observed.join(&args_label);
                 if let Some(ctx) = self.active_execution_context_label() {
-                    structural_label = structural_label.join(ctx);
+                    error_observed = error_observed.join(ctx);
                 }
-                let mut property_label = structural_label.join(&desc_value_label);
-                // A mapped arguments index writes a parameter cell as well
-                // as this property. Admit descriptor provenance before that
-                // write, including when writable:false disconnects the map.
-                let mapped_target = self.has_mapped_arguments_target(args);
-                if mapped_target {
-                    self.join_object_mutation_label(obj_id, &property_label)?;
-                }
-                // ES2020 9.4.2.4 steps 3-5 for an array's `length`:
-                // ToUint32(value), then ToNumber(value), each observable (an
-                // object's valueOf runs twice); a RangeError when they differ
-                // (bd-9vouw.279).
-                if prop_name.as_str() == Some("length")
-                    && self
-                        .heap
-                        .get(obj_id.0 as usize)
-                        .is_some_and(|object| object.is_array)
-                    && let Some(value) = descriptor.value.take()
-                {
-                    self.clear_pending_hostcall_result_label();
-                    let coerced = self.array_length_definition_value(module, value)?;
-                    if let Some(pending) = self.take_pending_hostcall_result_label() {
-                        structural_label = structural_label.join(&pending);
-                        property_label = property_label.join(&pending);
+                let mut define_pending: Option<Label> = None;
+                let outcome: Result<Value, InterpreterError> = (|| {
+                    let obj_val = self.arg_or_undefined(args, 0)?;
+                    let prop_val = self.arg_or_undefined(args, 1)?;
+                    // Step 2, ToPropertyKey(P), runs an object key's hooks after
+                    // step 1's type check (bd-9vouw.279).
+                    let prop_val = if obj_val.is_object_like() {
+                        self.coerce_to_property_key(module, prop_val)?
+                    } else {
+                        prop_val
+                    };
+                    let key_coercion_label = self
+                        .take_pending_hostcall_result_label()
+                        .unwrap_or(Label::Public);
+                    error_observed = error_observed.join(&key_coercion_label);
+                    let prop_name = self.executable_property_key_from_value(&prop_val);
+                    let descriptor_val = self.arg_or_undefined(args, 2)?;
+                    let Some(obj_id) = self.own_property_holder(module, &obj_val, true)? else {
+                        return Err(InterpreterError::TypeError {
+                            expected: "object target for Object.defineProperty".to_string(),
+                            got: obj_val.type_name().to_string(),
+                        });
+                    };
+                    error_observed = error_observed
+                        .join(&self.stream_state_label(obj_id))
+                        .join(&self.runtime_property_label(obj_id, &prop_name));
+                    let (mut descriptor, desc_structural_label, desc_value_label) =
+                        self.read_property_descriptor_with_split_labels(module, &descriptor_val)?;
+                    let mut structural_label = args_label
+                        .join(&key_coercion_label)
+                        .join(&desc_structural_label);
+                    if let Some(ctx) = self.active_execution_context_label() {
+                        structural_label = structural_label.join(ctx);
                     }
-                    descriptor.value = Some(coerced);
-                }
-                // A Proxy defines through its defineProperty trap or its
-                // target (bd-9vouw.147).
-                self.clear_pending_hostcall_result_label();
-                if !self.proxy_aware_define_own_property_with_label(
-                    module,
-                    obj_id,
-                    prop_name,
-                    descriptor,
-                    &property_label,
-                    0,
-                )? {
-                    return Err(InterpreterError::TypeError {
-                        expected: DEFINE_PROPERTY_REJECTED.to_string(),
-                        got: "non-configurable, non-writable or non-extensible target".to_string(),
-                    });
-                }
-                let define_pending = self.take_pending_hostcall_result_label();
-                if !mapped_target {
-                    self.join_object_mutation_label(obj_id, &structural_label)?;
-                }
-                let mut result_pending = prior_pending.unwrap_or(Label::Public);
-                if let Some(ctx) = self.active_execution_context_label() {
-                    result_pending = result_pending.join(ctx);
-                }
-                if let Some(define_pending) = define_pending {
-                    result_pending = result_pending.join(&define_pending);
-                }
-                if result_pending != Label::Public {
-                    self.replace_pending_hostcall_result_label(Some(result_pending))?;
-                } else {
+                    let mut property_label = structural_label.join(&desc_value_label);
+                    error_observed = error_observed.join(&property_label);
+                    // A mapped arguments index writes a parameter cell as well
+                    // as this property. Admit descriptor provenance before that
+                    // write, including when writable:false disconnects the map.
+                    let mapped_target = self.has_mapped_arguments_target(args);
+                    if mapped_target {
+                        self.join_object_mutation_label(obj_id, &property_label)?;
+                    }
+                    // ES2020 9.4.2.4 steps 3-5 for an array's `length`:
+                    // ToUint32(value), then ToNumber(value), each observable (an
+                    // object's valueOf runs twice); a RangeError when they differ
+                    // (bd-9vouw.279).
+                    if prop_name.as_str() == Some("length")
+                        && self
+                            .heap
+                            .get(obj_id.0 as usize)
+                            .is_some_and(|object| object.is_array)
+                        && let Some(value) = descriptor.value.take()
+                    {
+                        self.clear_pending_hostcall_result_label();
+                        let coerced = self.array_length_definition_value(module, value)?;
+                        if let Some(pending) = self.take_pending_hostcall_result_label() {
+                            structural_label = structural_label.join(&pending);
+                            property_label = property_label.join(&pending);
+                            error_observed = error_observed.join(&pending);
+                        }
+                        descriptor.value = Some(coerced);
+                    }
+                    // A Proxy defines through its defineProperty trap or its
+                    // target (bd-9vouw.147).
                     self.clear_pending_hostcall_result_label();
+                    if !self.proxy_aware_define_own_property_with_label(
+                        module,
+                        obj_id,
+                        prop_name,
+                        descriptor,
+                        &property_label,
+                        0,
+                    )? {
+                        return Err(InterpreterError::TypeError {
+                            expected: DEFINE_PROPERTY_REJECTED.to_string(),
+                            got: "non-configurable, non-writable or non-extensible target"
+                                .to_string(),
+                        });
+                    }
+                    define_pending = self.take_pending_hostcall_result_label();
+                    if !mapped_target {
+                        self.join_object_mutation_label(obj_id, &structural_label)?;
+                    }
+                    Ok(obj_val) // Return the original object
+                })();
+                match outcome {
+                    Ok(obj_val) => {
+                        let mut result_pending = prior_pending.unwrap_or(Label::Public);
+                        if let Some(ctx) = self.active_execution_context_label() {
+                            result_pending = result_pending.join(ctx);
+                        }
+                        if let Some(define_pending) = define_pending {
+                            result_pending = result_pending.join(&define_pending);
+                        }
+                        if result_pending != Label::Public {
+                            self.replace_pending_hostcall_result_label(Some(result_pending))?;
+                        } else {
+                            self.clear_pending_hostcall_result_label();
+                        }
+                        Ok(obj_val)
+                    }
+                    Err(err) => {
+                        if error_observed != Label::Public {
+                            self.join_into_pending_hostcall_result_label(Some(error_observed))?;
+                            self.observe_scoped_callback_result()?;
+                        } else if self.pending_hostcall_result_label.is_some() {
+                            self.observe_scoped_callback_result()?;
+                        }
+                        Err(err)
+                    }
                 }
-                Ok(obj_val) // Return the original object
             }
             "builtin:ObjectDefineProperties" => {
                 // Object.defineProperties(O, Properties), ES2020 19.1.2.3.
@@ -14888,58 +14921,73 @@ impl InterpreterCore {
                 // Guest traps run while native locals hold the result: no
                 // collection until this returns.
                 self.gc_nested_request = None;
-                let keys = self.proxy_aware_own_property_keys(module, obj_id, 0)?;
-                if let Some(keys_label) = self.take_pending_hostcall_result_label() {
-                    structural_label = structural_label.join(&keys_label);
-                }
-                let result_id = self.alloc_object_with_prototype(None)?;
-                for key in keys {
-                    let key = self.executable_property_key_from_value(&key);
-                    self.clear_pending_hostcall_result_label();
-                    let stored_label = self.runtime_property_label(obj_id, &key);
-                    let descriptor =
-                        self.proxy_aware_own_property_descriptor(module, obj_id, &key, 0)?;
-                    let trap_label = self
-                        .take_pending_hostcall_result_label()
-                        .unwrap_or(Label::Public);
-                    let desc_label = structural_label.join(&stored_label).join(&trap_label);
-                    if !matches!(descriptor, Value::Undefined) {
-                        if let Value::Object(desc_id) = descriptor
-                            && desc_label != Label::Public
-                        {
-                            let val_key = RuntimePropertyKey::String(JsString::from("value"));
-                            if self
-                                .heap
-                                .get(desc_id.0 as usize)
-                                .is_some_and(|obj| obj.contains_own_runtime_property(&val_key))
-                            {
-                                let prev =
-                                    self.own_stored_runtime_property_label(desc_id, &val_key);
-                                let next = prev.join(&desc_label);
-                                self.set_own_runtime_property_label(desc_id, &val_key, &next)?;
-                            }
-                            self.join_object_mutation_label(desc_id, &desc_label)?;
-                        }
-                        self.set_object_runtime_property(result_id, key.clone(), descriptor)?;
-                        if desc_label != Label::Public {
-                            self.set_own_runtime_property_label(result_id, &key, &desc_label)?;
-                            self.join_object_mutation_label(result_id, &desc_label)?;
-                        }
-                    } else if trap_label != Label::Public {
-                        structural_label = structural_label.join(&trap_label);
+                let mut observed_on_error = structural_label.clone();
+                let outcome: Result<Value, InterpreterError> = (|| {
+                    let keys = self.proxy_aware_own_property_keys(module, obj_id, 0)?;
+                    if let Some(keys_label) = self.take_pending_hostcall_result_label() {
+                        structural_label = structural_label.join(&keys_label);
+                        observed_on_error = observed_on_error.join(&keys_label);
                     }
-                }
-                if structural_label != Label::Public {
-                    self.join_object_mutation_label(result_id, &structural_label)?;
-                }
+                    let result_id = self.alloc_object_with_prototype(None)?;
+                    for key in keys {
+                        let key = self.executable_property_key_from_value(&key);
+                        self.clear_pending_hostcall_result_label();
+                        let stored_label = self.runtime_property_label(obj_id, &key);
+                        observed_on_error = observed_on_error.join(&stored_label);
+                        let descriptor =
+                            self.proxy_aware_own_property_descriptor(module, obj_id, &key, 0)?;
+                        let trap_label = self
+                            .take_pending_hostcall_result_label()
+                            .unwrap_or(Label::Public);
+                        let desc_label = structural_label.join(&stored_label).join(&trap_label);
+                        observed_on_error = observed_on_error.join(&desc_label);
+                        if !matches!(descriptor, Value::Undefined) {
+                            if let Value::Object(desc_id) = descriptor
+                                && desc_label != Label::Public
+                            {
+                                let val_key = RuntimePropertyKey::String(JsString::from("value"));
+                                if self
+                                    .heap
+                                    .get(desc_id.0 as usize)
+                                    .is_some_and(|obj| obj.contains_own_runtime_property(&val_key))
+                                {
+                                    let prev =
+                                        self.own_stored_runtime_property_label(desc_id, &val_key);
+                                    let next = prev.join(&desc_label);
+                                    self.set_own_runtime_property_label(desc_id, &val_key, &next)?;
+                                }
+                                self.join_object_mutation_label(desc_id, &desc_label)?;
+                            }
+                            self.set_object_runtime_property(result_id, key.clone(), descriptor)?;
+                            if desc_label != Label::Public {
+                                self.set_own_runtime_property_label(result_id, &key, &desc_label)?;
+                                self.join_object_mutation_label(result_id, &desc_label)?;
+                            }
+                        } else if trap_label != Label::Public {
+                            structural_label = structural_label.join(&trap_label);
+                        }
+                    }
+                    if structural_label != Label::Public {
+                        self.join_object_mutation_label(result_id, &structural_label)?;
+                    }
+                    Ok(Value::Object(result_id))
+                })();
+                let restored_base = if outcome.is_ok() {
+                    structural_label
+                } else {
+                    observed_on_error
+                };
                 let restored = match prior_pending {
-                    Some(prev) => prev.join(&structural_label),
-                    None => structural_label,
+                    Some(prev) => prev.join(&restored_base),
+                    None => restored_base,
                 };
                 if restored != Label::Public {
-                    self.replace_pending_hostcall_result_label(Some(restored))?;
+                    self.join_into_pending_hostcall_result_label(Some(restored))?;
+                    self.observe_scoped_callback_result()?;
+                } else if outcome.is_err() && self.pending_hostcall_result_label.is_some() {
+                    self.observe_scoped_callback_result()?;
                 }
-                Ok(Value::Object(result_id))
+                outcome
             }
 
             "builtin:ObjectGetPropertyDescriptor" => {

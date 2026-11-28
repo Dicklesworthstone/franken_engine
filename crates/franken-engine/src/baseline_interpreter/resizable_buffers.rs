@@ -114,48 +114,61 @@ impl InterpreterCore {
         args: RegRange,
         shared: bool,
     ) -> Result<ObjectId, InterpreterError> {
+        let prior_pending = self.take_pending_hostcall_result_label();
         let mut label = self.join_arg_range_label(args)?;
         if let Some(exec_ctx) = self.active_execution_context_label() {
             label = label.join(exec_ctx);
         }
-        self.clear_pending_hostcall_result_label();
-        let byte_length = self.array_buffer_byte_length_from_args(module, args)?;
-        if let Some(len_label) = self.take_pending_hostcall_result_label() {
-            label = label.join(&len_label);
+        let outcome: Result<ObjectId, InterpreterError> = (|| {
+            self.clear_pending_hostcall_result_label();
+            let byte_length = self.array_buffer_byte_length_from_args(module, args)?;
+            if let Some(len_label) = self.take_pending_hostcall_result_label() {
+                label = label.join(&len_label);
+            }
+            let max_byte_length = self.array_buffer_max_byte_length_option(module, args)?;
+            if let Some(max_label) = self.take_pending_hostcall_result_label() {
+                label = label.join(&max_label);
+            }
+            if let Some(max) = max_byte_length
+                && byte_length > max
+            {
+                return Err(InterpreterError::RangeError {
+                    message: format!("byteLength {byte_length} exceeds maxByteLength {max}"),
+                });
+            }
+            let buffer = self.alloc_buffer_object(byte_length, shared)?;
+            if max_byte_length.is_some() {
+                self.mutate_heap(|heap| {
+                    if let Some(backing) = heap
+                        .get_mut(buffer.0 as usize)
+                        .and_then(|object| object.array_buffer.as_deref_mut())
+                    {
+                        backing.max_byte_length = max_byte_length;
+                    }
+                });
+            }
+            if label != Label::Public {
+                self.join_binary_storage_label(buffer, &label)?;
+                self.join_object_mutation_label(buffer, &label)?;
+                self.set_own_runtime_property_label(
+                    buffer,
+                    &RuntimePropertyKey::String(JsString::from("byteLength")),
+                    &label,
+                )?;
+            }
+            Ok(buffer)
+        })();
+        let restored = match prior_pending {
+            Some(prev) => prev.join(&label),
+            None => label,
+        };
+        if restored != Label::Public {
+            self.join_into_pending_hostcall_result_label(Some(restored))?;
+            self.observe_scoped_callback_result()?;
+        } else if outcome.is_err() && self.pending_hostcall_result_label.is_some() {
+            self.observe_scoped_callback_result()?;
         }
-        let max_byte_length = self.array_buffer_max_byte_length_option(module, args)?;
-        if let Some(max_label) = self.take_pending_hostcall_result_label() {
-            label = label.join(&max_label);
-        }
-        if let Some(max) = max_byte_length
-            && byte_length > max
-        {
-            return Err(InterpreterError::RangeError {
-                message: format!("byteLength {byte_length} exceeds maxByteLength {max}"),
-            });
-        }
-        let buffer = self.alloc_buffer_object(byte_length, shared)?;
-        if max_byte_length.is_some() {
-            self.mutate_heap(|heap| {
-                if let Some(backing) = heap
-                    .get_mut(buffer.0 as usize)
-                    .and_then(|object| object.array_buffer.as_deref_mut())
-                {
-                    backing.max_byte_length = max_byte_length;
-                }
-            });
-        }
-        if label != Label::Public {
-            self.join_binary_storage_label(buffer, &label)?;
-            self.join_object_mutation_label(buffer, &label)?;
-            self.set_own_runtime_property_label(
-                buffer,
-                &RuntimePropertyKey::String(JsString::from("byteLength")),
-                &label,
-            )?;
-            self.join_into_pending_hostcall_result_label(Some(label))?;
-        }
-        Ok(buffer)
+        outcome
     }
 
     /// ES2024 25.1.3.7 GetArrayBufferMaxByteLengthOption(options).
@@ -170,41 +183,53 @@ impl InterpreterCore {
         if !options.is_object_like() {
             return Ok(None);
         }
+        let prior_pending = self.take_pending_hostcall_result_label();
         let key = RuntimePropertyKey::String(JsString::from("maxByteLength"));
         let mut opt_label = Label::Public;
         if let Value::Object(options_id) = options {
             opt_label = opt_label.join(&self.runtime_property_label(options_id, &key));
         }
-        self.clear_pending_hostcall_result_label();
-        let value = match (module, &options) {
-            (Some(module), _) => self.get_v(module, &options, &key)?,
-            (None, Value::Object(object_id)) => {
-                self.proxy_aware_get_runtime_property(None, *object_id, &key, options.clone(), 0)?
+        let outcome: Result<Option<usize>, InterpreterError> = (|| {
+            self.clear_pending_hostcall_result_label();
+            let value = match (module, &options) {
+                (Some(module), _) => self.get_v(module, &options, &key)?,
+                (None, Value::Object(object_id)) => self.proxy_aware_get_runtime_property(
+                    None,
+                    *object_id,
+                    &key,
+                    options.clone(),
+                    0,
+                )?,
+                (None, _) => Value::Undefined,
+            };
+            if let Some(get_label) = self.take_pending_hostcall_result_label() {
+                opt_label = opt_label.join(&get_label);
             }
-            (None, _) => Value::Undefined,
+            if matches!(value, Value::Undefined) {
+                return Ok(None);
+            }
+            let max = self.buffer_byte_index(module, value, "maxByteLength")?;
+            if let Some(coerce_label) = self.take_pending_hostcall_result_label() {
+                opt_label = opt_label.join(&coerce_label);
+            }
+            if max as u64 > MAX_RESIZABLE_BYTE_LENGTH {
+                return Err(InterpreterError::RangeError {
+                    message: format!("Array buffer allocation failed: maxByteLength {max}"),
+                });
+            }
+            Ok(Some(max))
+        })();
+        let restored = match prior_pending {
+            Some(prev) => prev.join(&opt_label),
+            None => opt_label,
         };
-        if let Some(get_label) = self.take_pending_hostcall_result_label() {
-            opt_label = opt_label.join(&get_label);
+        if restored != Label::Public {
+            self.join_into_pending_hostcall_result_label(Some(restored))?;
+            self.observe_scoped_callback_result()?;
+        } else if outcome.is_err() && self.pending_hostcall_result_label.is_some() {
+            self.observe_scoped_callback_result()?;
         }
-        if matches!(value, Value::Undefined) {
-            if opt_label != Label::Public {
-                self.join_into_pending_hostcall_result_label(Some(opt_label))?;
-            }
-            return Ok(None);
-        }
-        let max = self.buffer_byte_index(module, value, "maxByteLength")?;
-        if let Some(coerce_label) = self.take_pending_hostcall_result_label() {
-            opt_label = opt_label.join(&coerce_label);
-        }
-        if max as u64 > MAX_RESIZABLE_BYTE_LENGTH {
-            return Err(InterpreterError::RangeError {
-                message: format!("Array buffer allocation failed: maxByteLength {max}"),
-            });
-        }
-        if opt_label != Label::Public {
-            self.join_into_pending_hostcall_result_label(Some(opt_label))?;
-        }
-        Ok(Some(max))
+        outcome
     }
 
     /// ES2020 7.1.22 ToIndex of a buffer length argument.
@@ -529,102 +554,128 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         let buffer = self.plain_buffer_receiver(&receiver, false, method)?;
         let argument = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        let prior_pending = self.take_pending_hostcall_result_label();
         let mut op_label = self.join_arg_range_label(args)?;
         if let Some(exec_ctx) = self.active_execution_context_label() {
             op_label = op_label.join(exec_ctx);
         }
-        if method == "resize" {
-            let Some(max) = self.buffer_backing(buffer)?.max_byte_length else {
-                return Err(InterpreterError::TypeError {
-                    expected: "a resizable ArrayBuffer for ArrayBuffer.prototype.resize"
-                        .to_string(),
-                    got: "a fixed-length ArrayBuffer".to_string(),
-                });
-            };
+        let byte_length_key = RuntimePropertyKey::String(JsString::from("byteLength"));
+        let mut error_observed = op_label
+            .join(&self.stream_state_label(buffer))
+            .join(&self.binary_storage_label(buffer))
+            .join(&self.own_stored_runtime_property_label(buffer, &byte_length_key));
+        let outcome: Result<Value, InterpreterError> = (|| {
+            if method == "resize" {
+                let Some(max) = self.buffer_backing(buffer)?.max_byte_length else {
+                    return Err(InterpreterError::TypeError {
+                        expected: "a resizable ArrayBuffer for ArrayBuffer.prototype.resize"
+                            .to_string(),
+                        got: "a fixed-length ArrayBuffer".to_string(),
+                    });
+                };
+                self.clear_pending_hostcall_result_label();
+                let new_len = self.buffer_byte_index(Some(module), argument, "newLength")?;
+                if let Some(coerce_label) = self.take_pending_hostcall_result_label() {
+                    op_label = op_label.join(&coerce_label);
+                    error_observed = error_observed.join(&coerce_label);
+                }
+                if self.buffer_backing(buffer)?.detached {
+                    return Err(InterpreterError::TypeError {
+                        expected: "an attached ArrayBuffer for ArrayBuffer.prototype.resize"
+                            .to_string(),
+                        got: "a detached ArrayBuffer".to_string(),
+                    });
+                }
+                if new_len > max {
+                    return Err(InterpreterError::RangeError {
+                        message: format!(
+                            "ArrayBuffer.prototype.resize: {new_len} exceeds maxByteLength {max}"
+                        ),
+                    });
+                }
+                self.resize_buffer_bytes_with_label(buffer, new_len, &op_label)?;
+                return Ok(Value::Undefined);
+            }
+
+            // ES2024 25.1.3.3 ArrayBufferCopyAndDetach.
             self.clear_pending_hostcall_result_label();
-            let new_len = self.buffer_byte_index(Some(module), argument, "newLength")?;
+            let new_len = if matches!(argument, Value::Undefined) {
+                self.buffer_backing(buffer)?.bytes.len()
+            } else {
+                self.buffer_byte_index(Some(module), argument, "newLength")?
+            };
             if let Some(coerce_label) = self.take_pending_hostcall_result_label() {
                 op_label = op_label.join(&coerce_label);
+                error_observed = error_observed.join(&coerce_label);
             }
-            if self.buffer_backing(buffer)?.detached {
+            let backing = self.buffer_backing(buffer)?;
+            if backing.detached {
                 return Err(InterpreterError::TypeError {
-                    expected: "an attached ArrayBuffer for ArrayBuffer.prototype.resize"
-                        .to_string(),
+                    expected: format!("an attached ArrayBuffer for ArrayBuffer.prototype.{method}"),
                     got: "a detached ArrayBuffer".to_string(),
                 });
             }
-            if new_len > max {
+            let max_byte_length = if method == "transfer" {
+                backing.max_byte_length
+            } else {
+                None
+            };
+            if let Some(max) = max_byte_length
+                && new_len > max
+            {
                 return Err(InterpreterError::RangeError {
                     message: format!(
-                        "ArrayBuffer.prototype.resize: {new_len} exceeds maxByteLength {max}"
+                        "ArrayBuffer.prototype.transfer: {new_len} exceeds maxByteLength {max}"
                     ),
                 });
             }
-            self.resize_buffer_bytes_with_label(buffer, new_len, &op_label)?;
-            return Ok(Value::Undefined);
-        }
-
-        // ES2024 25.1.3.3 ArrayBufferCopyAndDetach.
-        self.clear_pending_hostcall_result_label();
-        let new_len = if matches!(argument, Value::Undefined) {
-            self.buffer_backing(buffer)?.bytes.len()
-        } else {
-            self.buffer_byte_index(Some(module), argument, "newLength")?
-        };
-        if let Some(coerce_label) = self.take_pending_hostcall_result_label() {
-            op_label = op_label.join(&coerce_label);
-        }
-        let backing = self.buffer_backing(buffer)?;
-        if backing.detached {
-            return Err(InterpreterError::TypeError {
-                expected: format!("an attached ArrayBuffer for ArrayBuffer.prototype.{method}"),
-                got: "a detached ArrayBuffer".to_string(),
-            });
-        }
-        let max_byte_length = if method == "transfer" {
-            backing.max_byte_length
-        } else {
-            None
-        };
-        if let Some(max) = max_byte_length
-            && new_len > max
-        {
-            return Err(InterpreterError::RangeError {
-                message: format!(
-                    "ArrayBuffer.prototype.transfer: {new_len} exceeds maxByteLength {max}"
-                ),
-            });
-        }
-        if new_len as u64 > MAX_ARRAY_BUFFER_BYTE_LENGTH {
-            return Err(InterpreterError::RangeError {
-                message: format!(
-                    "Array buffer allocation failed: byteLength {new_len} exceeds the per-buffer cap of {MAX_ARRAY_BUFFER_BYTE_LENGTH} bytes"
-                ),
-            });
-        }
-        let byte_length_key = RuntimePropertyKey::String(JsString::from("byteLength"));
-        let source_label = self
-            .stream_state_label(buffer)
-            .join(&self.binary_storage_label(buffer))
-            .join(&self.own_stored_runtime_property_label(buffer, &byte_length_key))
-            .join(&op_label);
-        if op_label != Label::Public {
-            self.join_binary_storage_label(buffer, &op_label)?;
-            self.join_object_mutation_label(buffer, &op_label)?;
-            let next_src_prop = self
-                .own_stored_runtime_property_label(buffer, &byte_length_key)
+            if new_len as u64 > MAX_ARRAY_BUFFER_BYTE_LENGTH {
+                return Err(InterpreterError::RangeError {
+                    message: format!(
+                        "Array buffer allocation failed: byteLength {new_len} exceeds the per-buffer cap of {MAX_ARRAY_BUFFER_BYTE_LENGTH} bytes"
+                    ),
+                });
+            }
+            let source_label = self
+                .stream_state_label(buffer)
+                .join(&self.binary_storage_label(buffer))
+                .join(&self.own_stored_runtime_property_label(buffer, &byte_length_key))
                 .join(&op_label);
-            self.set_own_runtime_property_label(buffer, &byte_length_key, &next_src_prop)?;
+            error_observed = error_observed.join(&source_label);
+            if op_label != Label::Public {
+                self.join_binary_storage_label(buffer, &op_label)?;
+                self.join_object_mutation_label(buffer, &op_label)?;
+                let next_src_prop = self
+                    .own_stored_runtime_property_label(buffer, &byte_length_key)
+                    .join(&op_label);
+                self.set_own_runtime_property_label(buffer, &byte_length_key, &next_src_prop)?;
+            }
+            let created =
+                self.array_buffer_copy_and_detach_storage(buffer, new_len, max_byte_length)?;
+            if source_label != Label::Public {
+                self.join_binary_storage_label(created, &source_label)?;
+                self.join_object_mutation_label(created, &source_label)?;
+                self.set_own_runtime_property_label(created, &byte_length_key, &source_label)?;
+                self.join_into_pending_hostcall_result_label(Some(source_label))?;
+            }
+            Ok(Value::Object(created))
+        })();
+        let restored_base = if outcome.is_ok() {
+            op_label
+        } else {
+            error_observed
+        };
+        let restored = match prior_pending {
+            Some(prev) => prev.join(&restored_base),
+            None => restored_base,
+        };
+        if restored != Label::Public {
+            self.join_into_pending_hostcall_result_label(Some(restored))?;
+            self.observe_scoped_callback_result()?;
+        } else if outcome.is_err() && self.pending_hostcall_result_label.is_some() {
+            self.observe_scoped_callback_result()?;
         }
-        let created =
-            self.array_buffer_copy_and_detach_storage(buffer, new_len, max_byte_length)?;
-        if source_label != Label::Public {
-            self.join_binary_storage_label(created, &source_label)?;
-            self.join_object_mutation_label(created, &source_label)?;
-            self.set_own_runtime_property_label(created, &byte_length_key, &source_label)?;
-            self.replace_pending_hostcall_result_label(Some(source_label))?;
-        }
-        Ok(Value::Object(created))
+        outcome
     }
 
     /// ES2024 25.2.5.3 SharedArrayBuffer.prototype.grow(newLength).
@@ -635,33 +686,58 @@ impl InterpreterCore {
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let buffer = self.plain_buffer_receiver(&receiver, true, "grow")?;
-        let Some(max) = self.buffer_backing(buffer)?.max_byte_length else {
-            return Err(InterpreterError::TypeError {
-                expected: "a growable SharedArrayBuffer for SharedArrayBuffer.prototype.grow"
-                    .to_string(),
-                got: "a fixed-length SharedArrayBuffer".to_string(),
-            });
-        };
+        let prior_pending = self.take_pending_hostcall_result_label();
         let mut op_label = self.join_arg_range_label(args)?;
         if let Some(exec_ctx) = self.active_execution_context_label() {
             op_label = op_label.join(exec_ctx);
         }
+        let byte_length_key = RuntimePropertyKey::String(JsString::from("byteLength"));
+        let mut error_observed = op_label
+            .join(&self.stream_state_label(buffer))
+            .join(&self.binary_storage_label(buffer))
+            .join(&self.own_stored_runtime_property_label(buffer, &byte_length_key));
         let argument = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-        self.clear_pending_hostcall_result_label();
-        let new_len = self.buffer_byte_index(Some(module), argument, "newLength")?;
-        if let Some(coerce_label) = self.take_pending_hostcall_result_label() {
-            op_label = op_label.join(&coerce_label);
+        let outcome: Result<Value, InterpreterError> = (|| {
+            let Some(max) = self.buffer_backing(buffer)?.max_byte_length else {
+                return Err(InterpreterError::TypeError {
+                    expected: "a growable SharedArrayBuffer for SharedArrayBuffer.prototype.grow"
+                        .to_string(),
+                    got: "a fixed-length SharedArrayBuffer".to_string(),
+                });
+            };
+            self.clear_pending_hostcall_result_label();
+            let new_len = self.buffer_byte_index(Some(module), argument, "newLength")?;
+            if let Some(coerce_label) = self.take_pending_hostcall_result_label() {
+                op_label = op_label.join(&coerce_label);
+                error_observed = error_observed.join(&coerce_label);
+            }
+            let current = self.buffer_backing(buffer)?.bytes.len();
+            if new_len < current || new_len > max {
+                return Err(InterpreterError::RangeError {
+                    message: format!(
+                        "SharedArrayBuffer.prototype.grow: {new_len} is outside {current}..={max}"
+                    ),
+                });
+            }
+            self.resize_buffer_bytes_with_label(buffer, new_len, &op_label)?;
+            Ok(Value::Undefined)
+        })();
+        let restored_base = if outcome.is_ok() {
+            op_label
+        } else {
+            error_observed
+        };
+        let restored = match prior_pending {
+            Some(prev) => prev.join(&restored_base),
+            None => restored_base,
+        };
+        if restored != Label::Public {
+            self.join_into_pending_hostcall_result_label(Some(restored))?;
+            self.observe_scoped_callback_result()?;
+        } else if outcome.is_err() && self.pending_hostcall_result_label.is_some() {
+            self.observe_scoped_callback_result()?;
         }
-        let current = self.buffer_backing(buffer)?.bytes.len();
-        if new_len < current || new_len > max {
-            return Err(InterpreterError::RangeError {
-                message: format!(
-                    "SharedArrayBuffer.prototype.grow: {new_len} is outside {current}..={max}"
-                ),
-            });
-        }
-        self.resize_buffer_bytes_with_label(buffer, new_len, &op_label)?;
-        Ok(Value::Undefined)
+        outcome
     }
 
     /// ES2024 23.2.4.4 ValidateTypedArray's out-of-bounds step: a TypeError

@@ -82,7 +82,7 @@ impl InterpreterCore {
                     continue;
                 }
                 let prior_pending = self.take_pending_hostcall_result_label();
-                let mut element = self.generic_get(module, from, &key)?;
+                let element_result = self.generic_get(module, from, &key);
                 let get_label = self
                     .pending_hostcall_result_label
                     .clone()
@@ -92,6 +92,7 @@ impl InterpreterCore {
                     self.replace_pending_hostcall_result_label(Some(merged))?;
                 }
                 self.observe_scoped_callback_result()?;
+                let mut element = element_result?;
                 if mapped && let Some((mapper, this_arg)) = mapper {
                     let mut element_label = self
                         .runtime_property_label(from, &key)

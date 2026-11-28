@@ -10941,14 +10941,15 @@ impl InterpreterCore {
         let arg_label = self.get_register_label(args.start)?.clone();
         label = label.join(&arg_label);
         let prior_pending = self.take_pending_hostcall_result_label();
-        let message = match self.read_reg(args.start)? {
-            Value::Undefined => None,
-            Value::Str(s) => Some(s.to_string()),
-            other => Some(
-                self.scoped_conversion(|this| this.conversion_to_string(module, other))?
-                    .to_string(),
-            ),
-        };
+        let outcome: Result<Option<String>, InterpreterError> =
+            (|| match self.read_reg(args.start)? {
+                Value::Undefined => Ok(None),
+                Value::Str(s) => Ok(Some(s.to_string())),
+                other => Ok(Some(
+                    self.scoped_conversion(|this| this.conversion_to_string(module, other))?
+                        .to_string(),
+                )),
+            })();
         if let Some(conv_label) = self.take_pending_hostcall_result_label() {
             label = label.join(&conv_label);
         }
@@ -10957,9 +10958,12 @@ impl InterpreterCore {
             None => label.clone(),
         };
         if restored != Label::Public {
-            self.replace_pending_hostcall_result_label(Some(restored))?;
+            self.join_into_pending_hostcall_result_label(Some(restored))?;
+            self.observe_scoped_callback_result()?;
+        } else if outcome.is_err() && self.pending_hostcall_result_label.is_some() {
+            self.observe_scoped_callback_result()?;
         }
-        Ok((message, label))
+        Ok((outcome?, label))
     }
 
     /// Rest-parameter binding (bd-zs4d5): if the callee declares a rest param at
@@ -12448,41 +12452,55 @@ impl InterpreterCore {
         }
         let prior_pending = self.take_pending_hostcall_result_label();
         let structural_label = self.stream_state_label(backing);
-        let keys = self
-            .heap
-            .get(backing.0 as usize)
-            .ok_or(InterpreterError::ObjectNotFound { id: backing.0 })?
-            .properties
-            .exact_keys()
-            .into_iter()
-            .filter(|key| self.ordinary_own_string_key_is_enumerable(backing, key))
-            .collect::<Vec<_>>();
-        let mut entries = Vec::with_capacity(keys.len());
-        for key in keys {
-            self.clear_pending_hostcall_result_label();
-            let property_key = RuntimePropertyKey::String(key.clone());
-            let property_value = self.proxy_aware_get_runtime_property(
-                module,
-                backing,
-                &property_key,
-                value.clone(),
-                0,
-            )?;
-            let getter_label = self
-                .take_pending_hostcall_result_label()
-                .unwrap_or(Label::Public);
-            let stored_label = self.runtime_property_label(backing, &property_key);
-            let entry_label = structural_label.join(&stored_label).join(&getter_label);
-            entries.push((key, property_value, entry_label));
-        }
+        let mut observed_on_error = structural_label.clone();
+        let outcome: Result<Vec<(JsString, Value, Label)>, InterpreterError> = (|| {
+            let keys = self
+                .heap
+                .get(backing.0 as usize)
+                .ok_or(InterpreterError::ObjectNotFound { id: backing.0 })?
+                .properties
+                .exact_keys()
+                .into_iter()
+                .filter(|key| self.ordinary_own_string_key_is_enumerable(backing, key))
+                .collect::<Vec<_>>();
+            let mut entries = Vec::with_capacity(keys.len());
+            for key in keys {
+                self.clear_pending_hostcall_result_label();
+                let property_key = RuntimePropertyKey::String(key.clone());
+                let stored_label = self.runtime_property_label(backing, &property_key);
+                observed_on_error = observed_on_error.join(&stored_label);
+                let property_value = self.proxy_aware_get_runtime_property(
+                    module,
+                    backing,
+                    &property_key,
+                    value.clone(),
+                    0,
+                )?;
+                let getter_label = self
+                    .take_pending_hostcall_result_label()
+                    .unwrap_or(Label::Public);
+                let entry_label = structural_label.join(&stored_label).join(&getter_label);
+                observed_on_error = observed_on_error.join(&entry_label);
+                entries.push((key, property_value, entry_label));
+            }
+            Ok(entries)
+        })();
+        let restored_base = if outcome.is_ok() {
+            structural_label.clone()
+        } else {
+            observed_on_error
+        };
         let restored = match prior_pending {
-            Some(prev) => prev.join(&structural_label),
-            None => structural_label.clone(),
+            Some(prev) => prev.join(&restored_base),
+            None => restored_base,
         };
         if restored != Label::Public {
-            self.replace_pending_hostcall_result_label(Some(restored))?;
+            self.join_into_pending_hostcall_result_label(Some(restored))?;
+            self.observe_scoped_callback_result()?;
+        } else if outcome.is_err() && self.pending_hostcall_result_label.is_some() {
+            self.observe_scoped_callback_result()?;
         }
-        Ok((entries, structural_label))
+        Ok((outcome?, structural_label))
     }
 
     /// bd-9vouw.17: the object that holds `value`'s own properties for the

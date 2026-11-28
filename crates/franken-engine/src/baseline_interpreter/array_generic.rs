@@ -949,7 +949,7 @@ impl InterpreterCore {
                     self.observe_scoped_callback_result()?;
                     if present {
                         let prior_pending = self.take_pending_hostcall_result_label();
-                        let element = self.generic_get(m, o, &key)?;
+                        let element_result = self.generic_get(m, o, &key);
                         let get_label = self
                             .pending_hostcall_result_label
                             .clone()
@@ -959,6 +959,7 @@ impl InterpreterCore {
                             self.replace_pending_hostcall_result_label(Some(merged))?;
                         }
                         self.observe_scoped_callback_result()?;
+                        let element = element_result?;
                         let mut elem_label = self
                             .runtime_property_label(o, &key)
                             .join(
@@ -1641,7 +1642,7 @@ impl InterpreterCore {
                 }
             }
             let prior_pending = self.take_pending_hostcall_result_label();
-            let element = self.generic_get(m, o, &key)?;
+            let element_result = self.generic_get(m, o, &key);
             let get_label = self
                 .pending_hostcall_result_label
                 .clone()
@@ -1651,6 +1652,7 @@ impl InterpreterCore {
                 self.replace_pending_hostcall_result_label(Some(merged))?;
             }
             self.observe_scoped_callback_result()?;
+            let element = element_result?;
             if let Some(result) = filter_result {
                 self.generic_filter_admit_prefix(o, result)?;
             }

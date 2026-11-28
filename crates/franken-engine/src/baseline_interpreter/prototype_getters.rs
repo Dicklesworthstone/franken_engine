@@ -311,31 +311,37 @@ impl InterpreterCore {
             if let Some(storage_label) = self.binary_storage_label_ref(id) {
                 flags_label = flags_label.join(storage_label);
             }
-            for (letter, name) in [
-                ('d', "hasIndices"),
-                ('g', "global"),
-                ('i', "ignoreCase"),
-                ('m', "multiline"),
-                ('s', "dotAll"),
-                ('u', "unicode"),
-                ('v', "unicodeSets"),
-                ('y', "sticky"),
-            ] {
-                let prop_key = RuntimePropertyKey::String(JsString::from(name));
-                flags_label = flags_label.join(&self.runtime_property_label(id, &prop_key));
-                self.clear_pending_hostcall_result_label();
-                let value = self.get_v(module, &Value::Object(id), &prop_key)?;
-                if let Some(pending) = self.take_pending_hostcall_result_label() {
-                    flags_label = flags_label.join(&pending);
+            let outcome: Result<Value, InterpreterError> = (|| {
+                for (letter, name) in [
+                    ('d', "hasIndices"),
+                    ('g', "global"),
+                    ('i', "ignoreCase"),
+                    ('m', "multiline"),
+                    ('s', "dotAll"),
+                    ('u', "unicode"),
+                    ('v', "unicodeSets"),
+                    ('y', "sticky"),
+                ] {
+                    let prop_key = RuntimePropertyKey::String(JsString::from(name));
+                    flags_label = flags_label.join(&self.runtime_property_label(id, &prop_key));
+                    self.clear_pending_hostcall_result_label();
+                    let value = self.get_v(module, &Value::Object(id), &prop_key)?;
+                    if let Some(pending) = self.take_pending_hostcall_result_label() {
+                        flags_label = flags_label.join(&pending);
+                    }
+                    if value.is_truthy() {
+                        flags.push(letter);
+                    }
                 }
-                if value.is_truthy() {
-                    flags.push(letter);
-                }
-            }
+                Ok(Value::str(flags))
+            })();
             if flags_label != Label::Public {
-                self.replace_pending_hostcall_result_label(Some(flags_label))?;
+                self.join_into_pending_hostcall_result_label(Some(flags_label))?;
+                self.observe_scoped_callback_result()?;
+            } else if outcome.is_err() && self.pending_hostcall_result_label.is_some() {
+                self.observe_scoped_callback_result()?;
             }
-            return Ok(Value::str(flags));
+            return outcome;
         }
         if unbranded {
             return Err(incompatible());

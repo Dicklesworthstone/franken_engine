@@ -8579,93 +8579,129 @@ impl InterpreterCore {
         if let Some(ctx) = self.active_execution_context_label() {
             props_structural_label = props_structural_label.join(ctx);
         }
-        let keys = self.proxy_aware_own_property_keys(module, properties_id, 0)?;
-        if let Some(keys_label) = self.take_pending_hostcall_result_label() {
-            props_structural_label = props_structural_label.join(&keys_label);
-        }
-        let mut definitions = Vec::with_capacity(keys.len());
-        for key_value in keys {
-            let prop_name = self.executable_property_key_from_value(&key_value);
-            self.clear_pending_hostcall_result_label();
-            let prop_desc =
-                self.proxy_target_descriptor_fields(module, properties_id, &prop_name, 0)?;
-            let mut entry_label = props_structural_label.clone();
-            if let Some(desc_trap_label) = self.take_pending_hostcall_result_label() {
-                entry_label = entry_label.join(&desc_trap_label);
+        let mut error_observed = props_structural_label.clone();
+        let outcome: Result<(), InterpreterError> = (|| {
+            let keys = self.proxy_aware_own_property_keys(module, properties_id, 0)?;
+            if let Some(keys_label) = self.take_pending_hostcall_result_label() {
+                props_structural_label = props_structural_label.join(&keys_label);
+                error_observed = error_observed.join(&keys_label);
             }
-            if prop_desc.is_some_and(|fields| fields.enumerable == Some(true)) {
-                entry_label =
-                    entry_label.join(&self.runtime_property_label(properties_id, &prop_name));
+            let mut definitions = Vec::with_capacity(keys.len());
+            for key_value in keys {
+                let prop_name = self.executable_property_key_from_value(&key_value);
                 self.clear_pending_hostcall_result_label();
-                let descriptor_val = self.proxy_aware_get_runtime_property(
-                    module,
-                    properties_id,
-                    &prop_name,
-                    properties_arg.clone(),
-                    0,
-                )?;
-                if let Some(get_label) = self.take_pending_hostcall_result_label() {
-                    entry_label = entry_label.join(&get_label);
+                let prop_desc =
+                    self.proxy_target_descriptor_fields(module, properties_id, &prop_name, 0)?;
+                let mut entry_label = props_structural_label.clone();
+                if let Some(desc_trap_label) = self.take_pending_hostcall_result_label() {
+                    entry_label = entry_label.join(&desc_trap_label);
                 }
-                let (descriptor, desc_structural_label, desc_value_label) =
-                    self.read_property_descriptor_with_split_labels(module, &descriptor_val)?;
-                let entry_structural_label = entry_label.join(&desc_structural_label);
-                let entry_property_label = entry_structural_label.join(&desc_value_label);
-                definitions.push((
+                error_observed = error_observed.join(&entry_label);
+                if prop_desc.is_some_and(|fields| fields.enumerable == Some(true)) {
+                    entry_label =
+                        entry_label.join(&self.runtime_property_label(properties_id, &prop_name));
+                    error_observed = error_observed.join(&entry_label);
+                    self.clear_pending_hostcall_result_label();
+                    let descriptor_val = self.proxy_aware_get_runtime_property(
+                        module,
+                        properties_id,
+                        &prop_name,
+                        properties_arg.clone(),
+                        0,
+                    )?;
+                    if let Some(get_label) = self.take_pending_hostcall_result_label() {
+                        entry_label = entry_label.join(&get_label);
+                        error_observed = error_observed.join(&get_label);
+                    }
+                    let (descriptor, desc_structural_label, desc_value_label) =
+                        self.read_property_descriptor_with_split_labels(module, &descriptor_val)?;
+                    let entry_structural_label = entry_label.join(&desc_structural_label);
+                    let entry_property_label = entry_structural_label.join(&desc_value_label);
+                    error_observed = error_observed.join(&entry_property_label);
+                    definitions.push((
+                        prop_name,
+                        descriptor,
+                        entry_structural_label,
+                        entry_property_label,
+                    ));
+                }
+            }
+            for (prop_name, mut descriptor, mut entry_structural_label, mut entry_property_label) in
+                definitions
+            {
+                error_observed = error_observed
+                    .join(&self.stream_state_label(target_id))
+                    .join(&self.runtime_property_label(target_id, &prop_name))
+                    .join(&entry_property_label);
+                // ArraySetLength converts a `length` value as defineProperty
+                // does (bd-9vouw.338).
+                if prop_name.as_str() == Some("length")
+                    && self
+                        .heap
+                        .get(target_id.0 as usize)
+                        .is_some_and(|object| object.is_array)
+                    && let Some(value) = descriptor.value.take()
+                {
+                    self.clear_pending_hostcall_result_label();
+                    let coerced = self.array_length_definition_value(module, value)?;
+                    if let Some(len_label) = self.take_pending_hostcall_result_label() {
+                        entry_structural_label = entry_structural_label.join(&len_label);
+                        entry_property_label = entry_property_label.join(&len_label);
+                        error_observed = error_observed.join(&len_label);
+                    }
+                    descriptor.value = Some(coerced);
+                }
+                self.clear_pending_hostcall_result_label();
+                if !self.proxy_aware_define_own_property_with_label(
+                    module,
+                    target_id,
                     prop_name,
                     descriptor,
-                    entry_structural_label,
-                    entry_property_label,
-                ));
-            }
-        }
-        for (prop_name, mut descriptor, mut entry_structural_label, mut entry_property_label) in
-            definitions
-        {
-            // ArraySetLength converts a `length` value as defineProperty
-            // does (bd-9vouw.338).
-            if prop_name.as_str() == Some("length")
-                && self
-                    .heap
-                    .get(target_id.0 as usize)
-                    .is_some_and(|object| object.is_array)
-                && let Some(value) = descriptor.value.take()
-            {
-                self.clear_pending_hostcall_result_label();
-                let coerced = self.array_length_definition_value(module, value)?;
-                if let Some(len_label) = self.take_pending_hostcall_result_label() {
-                    entry_structural_label = entry_structural_label.join(&len_label);
-                    entry_property_label = entry_property_label.join(&len_label);
+                    &entry_property_label,
+                    0,
+                )? {
+                    return Err(InterpreterError::TypeError {
+                        expected: format!("definable property for {caller}"),
+                        got: "non-configurable, non-writable or non-extensible target".to_string(),
+                    });
                 }
-                descriptor.value = Some(coerced);
+                if let Some(define_label) = self.take_pending_hostcall_result_label() {
+                    props_structural_label = props_structural_label.join(&define_label);
+                    error_observed = error_observed.join(&define_label);
+                }
+                if entry_structural_label != Label::Public {
+                    self.join_object_mutation_label(target_id, &entry_structural_label)?;
+                }
             }
-            if !self.proxy_aware_define_own_property_with_label(
-                module,
-                target_id,
-                prop_name,
-                descriptor,
-                &entry_property_label,
-                0,
-            )? {
-                return Err(InterpreterError::TypeError {
-                    expected: format!("definable property for {caller}"),
-                    got: "non-configurable, non-writable or non-extensible target".to_string(),
-                });
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) => {
+                let restored = match prior_pending {
+                    Some(prev) => prev.join(&props_structural_label),
+                    None => props_structural_label,
+                };
+                if restored != Label::Public {
+                    self.replace_pending_hostcall_result_label(Some(restored))?;
+                } else {
+                    self.clear_pending_hostcall_result_label();
+                }
+                Ok(())
             }
-            if entry_structural_label != Label::Public {
-                self.join_object_mutation_label(target_id, &entry_structural_label)?;
+            Err(err) => {
+                let restored = match prior_pending {
+                    Some(prev) => prev.join(&error_observed),
+                    None => error_observed,
+                };
+                if restored != Label::Public {
+                    self.join_into_pending_hostcall_result_label(Some(restored))?;
+                    self.observe_scoped_callback_result()?;
+                } else if self.pending_hostcall_result_label.is_some() {
+                    self.observe_scoped_callback_result()?;
+                }
+                Err(err)
             }
         }
-        let restored = match prior_pending {
-            Some(prev) => prev.join(&props_structural_label),
-            None => props_structural_label,
-        };
-        if restored != Label::Public {
-            self.replace_pending_hostcall_result_label(Some(restored))?;
-        } else {
-            self.clear_pending_hostcall_result_label();
-        }
-        Ok(())
     }
 
     pub(super) fn read_object_argument(
@@ -10248,45 +10284,62 @@ impl InterpreterCore {
         if let Some(storage) = self.binary_storage_label_ref(object_id) {
             structural_label = structural_label.join(storage);
         }
-        let keys = self.proxy_aware_own_property_keys(module, object_id, 0)?;
-        if let Some(keys_label) = self.take_pending_hostcall_result_label() {
-            structural_label = structural_label.join(&keys_label);
-        }
-        let mut entries = Vec::new();
-        for key_value in keys {
-            if let Value::Str(key) = key_value {
-                self.clear_pending_hostcall_result_label();
-                let enumerable = self.own_string_key_is_enumerable(module, object_id, &key, 0)?;
-                if let Some(desc_label) = self.take_pending_hostcall_result_label() {
-                    structural_label = structural_label.join(&desc_label);
-                }
-                if enumerable {
+        let mut observed_on_error = structural_label.clone();
+        let outcome: Result<Vec<(JsString, Value, Label)>, InterpreterError> = (|| {
+            let keys = self.proxy_aware_own_property_keys(module, object_id, 0)?;
+            if let Some(keys_label) = self.take_pending_hostcall_result_label() {
+                structural_label = structural_label.join(&keys_label);
+                observed_on_error = observed_on_error.join(&keys_label);
+            }
+            let mut entries = Vec::new();
+            for key_value in keys {
+                if let Value::Str(key) = key_value {
                     self.clear_pending_hostcall_result_label();
-                    let prop_key = RuntimePropertyKey::String(key.clone());
-                    let value = self.proxy_aware_get_runtime_property(
-                        module,
-                        object_id,
-                        &prop_key,
-                        receiver.clone(),
-                        0,
-                    )?;
-                    let getter_label = self
-                        .take_pending_hostcall_result_label()
-                        .unwrap_or(Label::Public);
-                    let stored_label = self.runtime_property_label(object_id, &prop_key);
-                    let entry_label = structural_label.join(&stored_label).join(&getter_label);
-                    entries.push((key, value, entry_label));
+                    let enumerable =
+                        self.own_string_key_is_enumerable(module, object_id, &key, 0)?;
+                    if let Some(desc_label) = self.take_pending_hostcall_result_label() {
+                        structural_label = structural_label.join(&desc_label);
+                        observed_on_error = observed_on_error.join(&desc_label);
+                    }
+                    if enumerable {
+                        self.clear_pending_hostcall_result_label();
+                        let prop_key = RuntimePropertyKey::String(key.clone());
+                        let stored_label = self.runtime_property_label(object_id, &prop_key);
+                        observed_on_error = observed_on_error.join(&stored_label);
+                        let value = self.proxy_aware_get_runtime_property(
+                            module,
+                            object_id,
+                            &prop_key,
+                            receiver.clone(),
+                            0,
+                        )?;
+                        let getter_label = self
+                            .take_pending_hostcall_result_label()
+                            .unwrap_or(Label::Public);
+                        let entry_label = structural_label.join(&stored_label).join(&getter_label);
+                        observed_on_error = observed_on_error.join(&entry_label);
+                        entries.push((key, value, entry_label));
+                    }
                 }
             }
-        }
+            Ok(entries)
+        })();
+        let restored_base = if outcome.is_ok() {
+            structural_label.clone()
+        } else {
+            observed_on_error
+        };
         let restored = match prior_pending {
-            Some(prev) => prev.join(&structural_label),
-            None => structural_label.clone(),
+            Some(prev) => prev.join(&restored_base),
+            None => restored_base,
         };
         if restored != Label::Public {
-            self.replace_pending_hostcall_result_label(Some(restored))?;
+            self.join_into_pending_hostcall_result_label(Some(restored))?;
+            self.observe_scoped_callback_result()?;
+        } else if outcome.is_err() && self.pending_hostcall_result_label.is_some() {
+            self.observe_scoped_callback_result()?;
         }
-        Ok((entries, structural_label))
+        Ok((outcome?, structural_label))
     }
 
     pub(super) fn proxy_own_enumerable_string_keys(
@@ -10407,16 +10460,19 @@ impl InterpreterCore {
         if let Some(storage) = self.binary_storage_label_ref(source_id) {
             structural_label = structural_label.join(storage);
         }
-        let keys = self.proxy_aware_own_property_keys(module, source_id, 0)?;
-        if let Some(keys_label) = self.take_pending_hostcall_result_label() {
-            structural_label = structural_label.join(&keys_label);
-        }
-        // Retain the key snapshot under the shared memory budget throughout
-        // nested getters/traps, not just during the initial allocation check.
-        let key_bytes = Self::estimate_value_vec_bytes(&keys);
-        self.apply_memory_component_delta(0, key_bytes)?;
         let mut accumulated_label = structural_label.clone();
-        let result = (|| {
+        let mut key_bytes = 0u64;
+        let result: Result<(), InterpreterError> = (|| {
+            let keys = self.proxy_aware_own_property_keys(module, source_id, 0)?;
+            if let Some(keys_label) = self.take_pending_hostcall_result_label() {
+                structural_label = structural_label.join(&keys_label);
+                accumulated_label = accumulated_label.join(&keys_label);
+            }
+            // Retain the key snapshot under the shared memory budget throughout
+            // nested getters/traps, not just during the initial allocation check.
+            let reserved = Self::estimate_value_vec_bytes(&keys);
+            self.apply_memory_component_delta(0, reserved)?;
+            key_bytes = reserved;
             for key_value in &keys {
                 self.charge_property_copy_work()?;
                 let key = self.executable_property_key_from_value(key_value);
@@ -10437,6 +10493,7 @@ impl InterpreterCore {
                 }
                 self.clear_pending_hostcall_result_label();
                 let stored_label = self.runtime_property_label(source_id, &key);
+                accumulated_label = accumulated_label.join(&stored_label);
                 let value = self.proxy_aware_get_runtime_property(
                     module,
                     source_id,
@@ -10463,14 +10520,16 @@ impl InterpreterCore {
             }
             Ok(())
         })();
-        drop(keys);
         self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_sub(key_bytes);
         let restored = match prior_pending {
             Some(prev) => prev.join(&accumulated_label),
             None => accumulated_label,
         };
         if restored != Label::Public {
-            self.replace_pending_hostcall_result_label(Some(restored))?;
+            self.join_into_pending_hostcall_result_label(Some(restored))?;
+            self.observe_scoped_callback_result()?;
+        } else if result.is_err() && self.pending_hostcall_result_label.is_some() {
+            self.observe_scoped_callback_result()?;
         }
         result
     }

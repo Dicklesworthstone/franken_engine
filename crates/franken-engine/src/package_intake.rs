@@ -548,6 +548,7 @@ fn collect_top_level_require(
         callee,
         arguments,
         span,
+        ..
     } = expression
     else {
         return;

@@ -9723,6 +9723,7 @@ impl InterpreterCore {
         self.arrow_derived_this.clear();
         self.derived_this_bindings.clear();
         self.next_derived_this_binding_id = 0;
+        self.suspended_caller_stacks.clear();
         self.closure_module_origins.clear();
         self.closure_generated_function_artifacts.clear();
         for generator in self.generators.iter_mut() {
@@ -17560,7 +17561,12 @@ impl InterpreterCore {
                     Some(construction.prototype),
                 )?;
             }
-            self.run_loop(&wrapper)
+            let pushed_caller_stack = self.push_suspended_caller_stack_from_snapshot(&snapshot);
+            let run_result = self.run_loop(&wrapper);
+            if pushed_caller_stack {
+                self.pop_suspended_caller_stack();
+            }
+            run_result
         })();
         self.module_reentrant_call_depth = previous_reentrant_depth;
         let result_label = if result.is_ok() {

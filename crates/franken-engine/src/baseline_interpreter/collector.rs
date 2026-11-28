@@ -2326,6 +2326,9 @@ impl InterpreterCore {
             // never reused, so reclaimed slots return `None` on lookup.
             shape_table: _,
             ic_store: _,
+            // Diagnostic stack metadata only (module specifiers, artifact handles,
+            // instruction offsets, and function indices; no heap references).
+            suspended_caller_stacks: _,
         } = self;
 
         // A queued Wait owns its child and optional exec callback even if

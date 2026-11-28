@@ -6,10 +6,11 @@
 //! - Async/await frame chain preservation
 //! - Stack truncation with "... N more frames" message
 //! - Missing information fallback handling
-//! - Source-authored names and exact module identities (bd-9vouw.502)
+//! - Source-authored names, exact module identities, V8-style `:line:column`
+//!   source positions, and cross-module caller frame stitching (bd-9vouw.502)
 //!
-//! Instruction-to-source positions are not available in IR3 yet. Frames must
-//! omit those positions instead of presenting instruction indices as lines.
+//! Handcrafted IR3 modules that do not carry `instruction_locations` omit
+//! `:line:column` positions instead of presenting instruction indices as lines.
 
 #![forbid(unsafe_code)]
 
@@ -301,7 +302,7 @@ fn real_source_names_and_callers_are_in_execution_order_bd_9vouw_502() {
     );
     assert_eq!(
         stack,
-        "Error: boom\n    at explode (app.mjs)\n    at middle (app.mjs)\n    at outer (app.mjs)\n    at <anonymous> (app.mjs)"
+        "Error: boom\n    at explode (app.mjs:1:108)\n    at middle (app.mjs:1:64)\n    at outer (app.mjs:1:27)\n    at <anonymous> (app.mjs:1:138)"
     );
 }
 
@@ -314,7 +315,20 @@ fn recursive_frames_are_preserved_and_truncation_counts_them_bd_9vouw_502() {
         )
     };
     let short = source_stack(&source(3), "recursive.js");
-    assert_eq!(short.matches("    at recur (recursive.js)").count(), 4);
+    assert_eq!(
+        short.matches("    at recur (recursive.js:1:41)").count(),
+        1,
+        "{short}"
+    );
+    assert_eq!(
+        short.matches("    at recur (recursive.js:1:72)").count(),
+        3,
+        "{short}"
+    );
+    assert!(
+        short.ends_with("    at <anonymous> (recursive.js:1:88)"),
+        "{short}"
+    );
     assert_eq!(
         short.lines().count(),
         6,
@@ -322,7 +336,16 @@ fn recursive_frames_are_preserved_and_truncation_counts_them_bd_9vouw_502() {
     );
 
     let long = source_stack(&source(55), "recursive.js");
-    assert_eq!(long.matches("    at recur (recursive.js)").count(), 50);
+    assert_eq!(
+        long.matches("    at recur (recursive.js:1:41)").count(),
+        1,
+        "{long}"
+    );
+    assert_eq!(
+        long.matches("    at recur (recursive.js:1:72)").count(),
+        49,
+        "{long}"
+    );
     assert_eq!(
         long.lines().count(),
         52,
@@ -332,7 +355,7 @@ fn recursive_frames_are_preserved_and_truncation_counts_them_bd_9vouw_502() {
 }
 
 #[test]
-fn opaque_source_labels_are_preserved_without_invented_positions_bd_9vouw_502() {
+fn opaque_source_labels_carry_parsed_positions_and_handcrafted_ir3_omits_them_bd_9vouw_502() {
     for label in [
         "example.js",
         "example.cjs",
@@ -340,8 +363,25 @@ fn opaque_source_labels_are_preserved_without_invented_positions_bd_9vouw_502() 
         "memory:entry",
         "entry",
     ] {
-        let stack = source_stack("new Error('boom').stack;", label);
-        assert_eq!(stack, format!("Error: boom\n    at <anonymous> ({label})"));
+        let parsed_stack = source_stack("new Error('boom').stack;", label);
+        assert_eq!(
+            parsed_stack,
+            format!("Error: boom\n    at <anonymous> ({label}:1:1)")
+        );
+
+        let handcrafted_module = error_property_module(label, "boom", "stack");
+        let handcrafted_stack = expect_string(
+            execute(
+                &handcrafted_module,
+                &[RuntimeCapability::Builtin, RuntimeCapability::HeapAllocate],
+            )
+            .expect("handcrafted IR3 module without instruction_locations executes"),
+            "handcrafted IR3 stack",
+        );
+        assert_eq!(
+            handcrafted_stack,
+            format!("Error: boom\n    at <anonymous> ({label})")
+        );
     }
 }
 
@@ -356,7 +396,7 @@ fn capture_stack_trace_uses_source_names_and_keeps_non_enumerable_stack_bd_9vouw
     );
     assert_eq!(
         stack,
-        "Custom: boom\n    at capture (capture.js)\n    at <anonymous> (capture.js)"
+        "Custom: boom\n    at capture (capture.js:1:78)\n    at <anonymous> (capture.js:1:213)"
     );
 }
 
@@ -394,12 +434,112 @@ fn imported_function_stack_uses_its_own_program_and_path_bd_9vouw_502() {
         assert_eq!(
             stack,
             &format!(
-                "Error: foreign\n    at nested ({})\n    at importedFactory ({})",
+                "Error: foreign\n    at nested ({}:1:28)\n    at importedFactory ({}:1:116)\n    at <anonymous> ({}:1:60)",
                 worker.display(),
-                worker.display()
+                worker.display(),
+                entry.display(),
             ),
-            "{lane:?}: imported indices must resolve against the imported function table; \
-             an isolated callback's synthetic trampoline is not a source caller"
+            "{lane:?}: imported frames must resolve against their own module and preserve suspended entry callers"
+        );
+    }
+}
+
+#[test]
+fn multiline_class_method_arrow_optional_and_computed_call_positions_match_node_bd_9vouw_502() {
+    // Pinned against Node v26.3.0:
+    //   at Box.explode (multiline.mjs:3:12)
+    //   at arrow (multiline.mjs:7:26)
+    //   at Object.run (multiline.mjs:9:28)
+    //   at outer (multiline.mjs:9:48)
+    //   at multiline.mjs:11:1
+    let source = "\
+class Box {
+  explode() {
+    return new Error(\"boom\").stack;
+  }
+}
+const box = new Box();
+const arrow = () => box?.explode();
+function outer() {
+  return ({ run() { return arrow(); } })[\"run\"]();
+}
+outer();";
+    let stack = source_stack(source, "multiline.mjs");
+    assert_eq!(
+        stack,
+        "Error: boom\n    at explode (multiline.mjs:3:12)\n    at arrow (multiline.mjs:7:26)\n    at run (multiline.mjs:9:28)\n    at outer (multiline.mjs:9:48)\n    at <anonymous> (multiline.mjs:11:1)"
+    );
+}
+
+#[test]
+fn cross_module_multiline_cjs_caller_frames_match_node_bd_9vouw_502() {
+    // Pinned against Node v26.3.0:
+    //   at boom (helper.cjs:2:9)
+    //   at Object.helperRun [as run] (helper.cjs:5:10)
+    //   at Runner.exec (main.cjs:4:19)
+    //   at invoke (main.cjs:7:35)
+    //   at outer (main.cjs:9:10)
+    //   at Object.<anonymous> (main.cjs:12:3)
+    let root = tempfile::tempdir().expect("multiline module fixture");
+    let entry = root.path().join("main.cjs");
+    let helper = root.path().join("helper.cjs");
+    let helper_source = "\
+function boom() {
+  throw new Error(\"cross\");
+}
+module.exports.run = function helperRun() {
+  return boom();
+};
+";
+    let entry_source = "\
+const helper = require(\"./helper.cjs\");
+class Runner {
+  exec() {
+    return helper.run();
+  }
+}
+const invoke = () => new Runner().exec();
+function outer() {
+  return invoke();
+}
+try {
+  outer();
+} catch (e) {
+  console.log(e.stack);
+}
+";
+    std::fs::write(&helper, helper_source).expect("write helper");
+    std::fs::write(&entry, entry_source).expect("write main");
+    let package = ExtensionPackage {
+        extension_id: "stack-multiline-cjs-regression".to_string(),
+        source: entry_source.to_string(),
+        source_file: Some(entry.display().to_string()),
+        module_root: Some(root.path().display().to_string()),
+        capabilities: vec!["module_load".to_string(), "builtin".to_string()],
+        version: "1.0.0".to_string(),
+        metadata: Default::default(),
+    };
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let result = ExecutionOrchestrator::new(OrchestratorConfig {
+            force_lane: Some(lane),
+            commonjs_entry: true,
+            ..OrchestratorConfig::default()
+        })
+        .execute(&package)
+        .expect("execute multiline cross-module stack producer");
+        let stack = &result.console_output[0].message;
+        assert_eq!(
+            stack,
+            &format!(
+                "Error: cross\n    at boom ({}:2:9)\n    at helperRun ({}:5:10)\n    at exec ({}:4:19)\n    at invoke ({}:7:35)\n    at outer ({}:9:10)\n    at <anonymous> ({}:12:3)",
+                helper.display(),
+                helper.display(),
+                entry.display(),
+                entry.display(),
+                entry.display(),
+                entry.display(),
+            ),
+            "{lane:?}: thrown multiline cross-module CommonJS stack must match Node v26.3.0 positions"
         );
     }
 }

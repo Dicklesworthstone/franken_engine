@@ -1,5 +1,12 @@
 use super::*;
 
+struct StackSegmentView<'a> {
+    module: Option<&'a Ir3Module>,
+    fallback_specifier: Option<&'a str>,
+    active_ip: usize,
+    call_frames: &'a [SuspendedCallFrame],
+}
+
 /// Regressions for the failure-atomic delegated-hostcall scratch frame
 /// (bd-z1peg.3): exact per-element label install/restore, full-lifetime
 /// charging of saved and installed storage, tight-budget refusal without
@@ -2505,24 +2512,84 @@ impl InterpreterCore {
         self.format_captured_frames(&frames, omitted)
     }
 
-    /// The function table belongs to the executing program, which can differ
-    /// from the ordinary resolution owner for a generated Function body.
-    /// Looking it up here keeps stack capture cold and does not retain another
-    /// program or copy diagnostic names on every guest call (bd-9vouw.502).
-    pub(super) fn stack_trace_module(&self) -> Option<&Ir3Module> {
-        if let Some(handle) = self.active_generated_function_artifact {
+    /// Record a suspended caller's stack segment across an isolated
+    /// cross-module, inline callback, or generated-function call (bd-9vouw.502).
+    pub(super) fn push_suspended_caller_stack_from_snapshot(
+        &mut self,
+        snapshot: &ModuleExecutionSnapshot,
+    ) -> bool {
+        // Only stitch a caller segment when a JavaScript run loop is actually
+        // suspended beneath this nested call. Top-level CommonJS/ESM host
+        // entries and post-script event-loop callbacks run at depth 0 and do
+        // not have a live JS caller frame in `snapshot`.
+        if self.native_run_loop_depth == 0 {
+            return false;
+        }
+        let module = self.resolve_stack_trace_module(
+            snapshot.current_module_specifier.as_deref(),
+            snapshot.active_generated_function_artifact,
+        );
+        // Do not push an idle/finished top-level frame (e.g. a trampoline or
+        // halted script frame).
+        if snapshot.call_stack.is_empty()
+            && module.is_none_or(|module| snapshot.ip >= module.instructions.len())
+        {
+            return false;
+        }
+        let frames = snapshot
+            .call_stack
+            .iter()
+            .map(|frame| SuspendedCallFrame {
+                function_index: frame.function_index,
+                return_ip: frame.return_ip,
+                is_async: frame.async_function_id.is_some(),
+            })
+            .collect();
+        self.suspended_caller_stacks.push(SuspendedStackSegment {
+            module_specifier: snapshot.current_module_specifier.clone(),
+            generated_artifact: snapshot.active_generated_function_artifact,
+            active_ip: snapshot.ip,
+            frames,
+        });
+        true
+    }
+
+    pub(super) fn pop_suspended_caller_stack(&mut self) {
+        self.suspended_caller_stacks.pop();
+    }
+
+    /// Resolve the executing `Ir3Module` for either the active frame or a
+    /// suspended caller segment (bd-9vouw.502).
+    pub(super) fn resolve_stack_trace_module(
+        &self,
+        module_specifier: Option<&str>,
+        generated_artifact: Option<GeneratedFunctionArtifactHandle>,
+    ) -> Option<&Ir3Module> {
+        if let Some(handle) = generated_artifact {
             return self
                 .resolve_generated_function_artifact(handle.owner_program_id, handle.artifact_id)
                 .ok()
                 .map(|artifact| artifact.compiled_module.as_ref());
         }
-        self.current_module_specifier
-            .as_ref()
+        module_specifier
             .and_then(|specifier| self.module_state.modules.get(specifier))
             .and_then(|record| record.compiled_module.as_deref())
     }
 
-    /// Capture the active frame followed by its callers, newest first.
+    /// The function table belongs to the executing program, which can differ
+    /// from the ordinary resolution owner for a generated Function body.
+    /// Looking it up here keeps stack capture cold and does not retain another
+    /// program or copy diagnostic names on every guest call (bd-9vouw.502).
+    pub(super) fn stack_trace_module(&self) -> Option<&Ir3Module> {
+        self.resolve_stack_trace_module(
+            self.current_module_specifier.as_deref(),
+            self.active_generated_function_artifact,
+        )
+    }
+
+    /// Capture the active frame followed by its callers, newest first,
+    /// including suspended cross-module and inline callback callers
+    /// (bd-9vouw.502).
     /// A CallFrame stores the *callee's* function index and the *caller's*
     /// return address. Pairing both fields as one frame used to duplicate the
     /// innermost function and report the remaining callers in reverse order.
@@ -2532,58 +2599,109 @@ impl InterpreterCore {
         &self,
         config: &StackTraceConfig,
     ) -> (Vec<StackFrameInfo>, usize) {
-        let module = self.stack_trace_module();
         let mut frames = Vec::new();
         let mut omitted = 0;
-        if config.max_frames > 0 {
-            frames.push(self.capture_current_frame(module));
-        } else {
-            omitted += 1;
+
+        let active_module = self.stack_trace_module();
+        let active_frames: Vec<SuspendedCallFrame> = self
+            .call_stack
+            .iter()
+            .map(|frame| SuspendedCallFrame {
+                function_index: frame.function_index,
+                return_ip: frame.return_ip,
+                is_async: frame.async_function_id.is_some(),
+            })
+            .collect();
+        self.append_stack_segment(
+            config,
+            StackSegmentView {
+                module: active_module,
+                fallback_specifier: self.current_module_specifier.as_deref(),
+                active_ip: self.ip,
+                call_frames: &active_frames,
+            },
+            &mut frames,
+            &mut omitted,
+        );
+
+        for segment in self.suspended_caller_stacks.iter().rev() {
+            let segment_module = self.resolve_stack_trace_module(
+                segment.module_specifier.as_deref(),
+                segment.generated_artifact,
+            );
+            self.append_stack_segment(
+                config,
+                StackSegmentView {
+                    module: segment_module,
+                    fallback_specifier: segment.module_specifier.as_deref(),
+                    active_ip: segment.active_ip,
+                    call_frames: &segment.frames,
+                },
+                &mut frames,
+                &mut omitted,
+            );
         }
 
-        for (index, call_frame) in self.call_stack.iter().enumerate().rev() {
-            if module.is_some_and(|module| call_frame.return_ip >= module.instructions.len()) {
-                continue;
-            }
-            if config.include_async_frames && call_frame.async_function_id.is_some() {
-                if frames.len() < config.max_frames {
-                    frames.push(StackFrameInfo::new("<async>".to_string()).into_async_boundary());
-                } else {
-                    omitted += 1;
-                }
-            }
-            if frames.len() < config.max_frames {
-                frames.push(self.capture_call_frame_info(module, index));
-            } else {
-                omitted += 1;
-            }
-        }
         (frames, omitted)
     }
 
-    /// Capture information about the current executing frame.
-    pub(super) fn capture_current_frame(&self, module: Option<&Ir3Module>) -> StackFrameInfo {
-        let function_name = self
-            .call_stack
-            .last()
-            .and_then(|frame| self.stack_trace_function_name(module, frame.function_index))
-            .unwrap_or_else(|| "<anonymous>".to_string());
-        self.stack_frame_with_program(function_name, module)
-    }
-
-    /// Recover the caller of this callee edge from the preceding activation.
-    /// The first edge returns to top-level code, which has no function name.
-    pub(super) fn capture_call_frame_info(
+    fn append_stack_segment(
         &self,
-        module: Option<&Ir3Module>,
-        frame_index: usize,
-    ) -> StackFrameInfo {
-        let function_name = frame_index
-            .checked_sub(1)
-            .and_then(|index| self.call_stack.get(index))
-            .and_then(|frame| self.stack_trace_function_name(module, frame.function_index))
+        config: &StackTraceConfig,
+        segment: StackSegmentView<'_>,
+        out_frames: &mut Vec<StackFrameInfo>,
+        omitted: &mut usize,
+    ) {
+        let active_name = segment
+            .call_frames
+            .last()
+            .and_then(|frame| self.stack_trace_function_name(segment.module, frame.function_index))
             .unwrap_or_else(|| "<anonymous>".to_string());
-        self.stack_frame_with_program(function_name, module)
+        if out_frames.len() < config.max_frames {
+            out_frames.push(self.stack_frame_with_program_and_ip(
+                active_name,
+                segment.module,
+                segment.fallback_specifier,
+                segment.active_ip,
+            ));
+        } else {
+            *omitted += 1;
+        }
+
+        for (index, call_frame) in segment.call_frames.iter().enumerate().rev() {
+            if segment
+                .module
+                .is_some_and(|module| call_frame.return_ip >= module.instructions.len())
+            {
+                continue;
+            }
+            if config.include_async_frames && call_frame.is_async {
+                if out_frames.len() < config.max_frames {
+                    out_frames
+                        .push(StackFrameInfo::new("<async>".to_string()).into_async_boundary());
+                } else {
+                    *omitted += 1;
+                }
+            }
+            let caller_name = index
+                .checked_sub(1)
+                .and_then(|prev| segment.call_frames.get(prev))
+                .and_then(|frame| {
+                    self.stack_trace_function_name(segment.module, frame.function_index)
+                })
+                .unwrap_or_else(|| "<anonymous>".to_string());
+            let call_ip = call_frame.return_ip.saturating_sub(1);
+            if out_frames.len() < config.max_frames {
+                out_frames.push(self.stack_frame_with_program_and_ip(
+                    caller_name,
+                    segment.module,
+                    segment.fallback_specifier,
+                    call_ip,
+                ));
+            } else {
+                *omitted += 1;
+            }
+        }
     }
 
     pub(super) fn stack_trace_function_name(
@@ -2600,22 +2718,26 @@ impl InterpreterCore {
             .cloned()
     }
 
-    pub(super) fn stack_frame_with_program(
+    pub(super) fn stack_frame_with_program_and_ip(
         &self,
         function_name: String,
         module: Option<&Ir3Module>,
+        fallback_specifier: Option<&str>,
+        ip: usize,
     ) -> StackFrameInfo {
         let source_file = module
             .map(|module| module.header.source_label.as_str())
-            .or(self.current_module_specifier.as_deref())
+            .or(fallback_specifier)
             .filter(|specifier| !specifier.is_empty())
             .unwrap_or("<unknown>")
             .to_string();
-        // IR3 has no instruction-to-source table yet. An instruction index is
-        // not a source line, and adding `.js` corrupts real .js/.mjs/.cjs paths
-        // and opaque resolver identities. Preserve the exact program label and
-        // leave positions unknown until lowering supplies actual provenance.
-        StackFrameInfo::with_location(function_name, source_file, 0, 0)
+        // Look up the lowered instruction-to-source position when present.
+        // Handcrafted IR3 modules without a location table leave positions
+        // unknown (0, 0) instead of presenting instruction indices as lines.
+        let (line, column) = module
+            .and_then(|module| module.location_at(ip))
+            .unwrap_or((0, 0));
+        StackFrameInfo::with_location(function_name, source_file, line, column)
     }
 
     /// Format captured frames into a complete stack trace string.

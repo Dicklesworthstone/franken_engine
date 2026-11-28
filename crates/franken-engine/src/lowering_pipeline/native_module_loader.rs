@@ -152,6 +152,7 @@ pub(super) fn reference(binding: &str, span: Option<SourceSpan>) -> Expression {
         callee: Box::new(Expression::Identifier(binding.to_string())),
         arguments: Vec::new(),
         span,
+        diagnostic_site: Default::default(),
     }
 }
 
@@ -165,6 +166,7 @@ mod tests {
             callee: Box::new(Expression::Identifier("%NativeModuleProbe".into())),
             arguments: vec![Expression::StringLiteral("exact payload".into())],
             span: Some(SourceSpan::new(10, 20, 2, 1, 2, 11)),
+            diagnostic_site: Default::default(),
         };
         let deferred = deferred(initializer.clone()).expect("template parses");
         let Expression::Call {
@@ -217,6 +219,7 @@ mod tests {
                 callee: Box::new(Expression::Identifier("%fs_module".into())),
                 arguments: Vec::new(),
                 span,
+                diagnostic_site: Default::default(),
             }
         );
     }
@@ -394,6 +397,7 @@ mod rewrite_tests {
             callee: Box::new(Expression::Identifier("%events_module".into())),
             arguments: vec![Expression::StringLiteral("argument".into())],
             span: None,
+            diagnostic_site: Default::default(),
         };
         let bindings = BTreeSet::from(["%events_module".to_string()]);
         ModuleReferences(&bindings)
@@ -474,6 +478,7 @@ mod cache_tests {
                     Expression::Identifier(INITIALIZER.into()),
                 ],
                 span: Some(SourceSpan::new(10, 20, 2, 1, 2, 11)),
+                diagnostic_site: Default::default(),
             };
             assert_eq!(
                 deferred(initializer.clone()).unwrap(),

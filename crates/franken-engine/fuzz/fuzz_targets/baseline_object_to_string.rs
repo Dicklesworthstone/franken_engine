@@ -42,6 +42,7 @@ fn module(
         function_lengths: BTreeMap::new(),
         function_sources: BTreeMap::new(),
         sloppy_functions: BTreeMap::new(),
+        instruction_locations: Vec::new(),
     }
 }
 

@@ -190,6 +190,7 @@ fn intrinsic(name: &str, arguments: Vec<Expression>) -> Expression {
         callee: Box::new(identifier(name)),
         arguments,
         span: None,
+        diagnostic_site: Default::default(),
     }
 }
 
@@ -480,7 +481,9 @@ pub(super) fn walk_expression<W: Walk + ?Sized>(
         | Expression::OptionalCall {
             callee, arguments, ..
         }
-        | Expression::New { callee, arguments } => {
+        | Expression::New {
+            callee, arguments, ..
+        } => {
             walker.expression(callee)?;
             arguments
                 .iter_mut()
@@ -779,7 +782,9 @@ impl Search {
                 | Expression::OptionalCall {
                     callee, arguments, ..
                 }
-                | Expression::New { callee, arguments } => {
+                | Expression::New {
+                    callee, arguments, ..
+                } => {
                     work.extend(arguments.iter().rev());
                     work.push(callee);
                 }
@@ -1247,11 +1252,13 @@ impl Rewriter<'_> {
                 callee: Box::new(object_callee),
                 arguments: arguments.clone(),
                 span,
+                diagnostic_site: Default::default(),
             }),
             alternate: Box::new(Expression::Call {
                 callee: Box::new(callee.clone()),
                 arguments: std::mem::take(arguments),
                 span,
+                diagnostic_site: Default::default(),
             }),
         })
     }
@@ -1615,6 +1622,7 @@ impl Walk for Rewriter<'_> {
                 callee,
                 arguments,
                 span,
+                ..
             } if self.member_chain_root(callee).is_some() => {
                 let Some(root) = self.member_chain_root(callee) else {
                     return Ok(());
@@ -1627,6 +1635,7 @@ impl Walk for Rewriter<'_> {
                 callee,
                 arguments,
                 span,
+                diagnostic_site,
             } if self.free_identifier(callee).is_some() => {
                 let Some(name) = self.free_identifier(callee) else {
                     return Ok(());
@@ -1640,6 +1649,7 @@ impl Walk for Rewriter<'_> {
                     callee: Box::new(member(self.reference(&name), "call")),
                     arguments: call_arguments,
                     span: *span,
+                    diagnostic_site: *diagnostic_site,
                 };
                 Ok(())
             }
@@ -1647,6 +1657,7 @@ impl Walk for Rewriter<'_> {
                 callee,
                 arguments,
                 span,
+                diagnostic_site,
             } if self.free_identifier(callee).is_some() => {
                 let Some(name) = self.free_identifier(callee) else {
                     return Ok(());
@@ -1665,6 +1676,7 @@ impl Walk for Rewriter<'_> {
                     }),
                     arguments: call_arguments,
                     span: *span,
+                    diagnostic_site: *diagnostic_site,
                 };
                 Ok(())
             }
@@ -1758,6 +1770,7 @@ mod tests {
                     callee: Box::new(expression),
                     arguments: vec![Expression::NumericLiteral(1)],
                     span: None,
+                    diagnostic_site: Default::default(),
                 },
             };
         }

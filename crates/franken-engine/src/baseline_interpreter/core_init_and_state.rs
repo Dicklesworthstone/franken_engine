@@ -1193,6 +1193,7 @@ impl InterpreterCore {
             }),
             derived_this_bindings: BTreeMap::new(),
             next_derived_this_binding_id: 0,
+            suspended_caller_stacks: Vec::new(),
             closure_module_origins: ClosureSideTable::new(|origin| {
                 Self::estimate_closure_module_origin_entry_bytes(origin)
             }),

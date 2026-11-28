@@ -74,6 +74,7 @@ fn module_with_hostcall(capability_tag: &str) -> Ir3Module {
         function_lengths: Default::default(),
         function_sources: Default::default(),
         sloppy_functions: Default::default(),
+        instruction_locations: Vec::new(),
     }
 }
 

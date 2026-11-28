@@ -11172,6 +11172,7 @@ fn lower_call_expression() {
             Expression::StringLiteral("a".into()),
         ],
         span: None,
+        diagnostic_site: Default::default(),
     });
     let result = lower_ir0_to_ir1(&ir0).expect("call should lower");
     assert!(
@@ -11309,6 +11310,7 @@ fn lower_optional_member_base_expression_is_evaluated_once() {
             callee: Box::new(Expression::Identifier("make_obj".into())),
             arguments: vec![],
             span: None,
+            diagnostic_site: Default::default(),
         }),
         property: Box::new(Expression::Identifier("value".into())),
         computed: false,
@@ -12101,6 +12103,7 @@ fn lower_new_expression_emits_construct() {
     let ir0 = expr_ir0(Expression::New {
         callee: Box::new(Expression::Identifier("Foo".into())),
         arguments: vec![Expression::NumericLiteral(1)],
+        diagnostic_site: Default::default(),
     });
     let result = lower_ir0_to_ir1(&ir0).expect("new expression should lower");
     assert!(
@@ -13491,6 +13494,7 @@ fn function_returning_react_create_element_call_lowers_without_underflow() {
             Expression::StringLiteral("React DOM Client Test".into()),
         ],
         span: None,
+        diagnostic_site: Default::default(),
     };
     let ir0 = stmt_ir0(vec![Statement::FunctionDeclaration(FunctionDeclaration {
         name: Some("App".into()),
@@ -13544,6 +13548,7 @@ fn lower_call_with_no_args() {
         callee: Box::new(Expression::Identifier("f".into())),
         arguments: vec![],
         span: None,
+        diagnostic_site: Default::default(),
     });
     let result = lower_ir0_to_ir1(&ir0).expect("0-arg call should lower");
     assert!(
@@ -14940,6 +14945,7 @@ fn optional_call_lowers_to_ir1() {
         callee: Box::new(Expression::Identifier("fn_val".to_string())),
         arguments: vec![],
         span: None,
+        diagnostic_site: Default::default(),
     });
     let result = lower_ir0_to_ir1(&ir0).expect("optional call should lower");
     assert!(
@@ -14976,6 +14982,7 @@ fn optional_call_with_args_lowers_to_ir1() {
         callee: Box::new(Expression::Identifier("maybe".to_string())),
         arguments: vec![Expression::NumericLiteral(1), Expression::NumericLiteral(2)],
         span: None,
+        diagnostic_site: Default::default(),
     });
     let result = lower_ir0_to_ir1(&ir0).expect("optional call with args should lower");
     assert!(
@@ -15033,6 +15040,7 @@ fn optional_call_lowers_through_full_pipeline() {
         callee: Box::new(Expression::Identifier("fn_val".to_string())),
         arguments: vec![Expression::NumericLiteral(42)],
         span: None,
+        diagnostic_site: Default::default(),
     });
     let ir1 = lower_ir0_to_ir1(&ir0).expect("IR0→IR1");
     let ir2 = lower_ir1_to_ir2(&ir1.module).expect("IR1→IR2");
@@ -16254,6 +16262,7 @@ fn loop_ir0() -> Ir0Module {
                     callee: Box::new(Expression::Identifier("log".to_string())),
                     arguments: vec![Expression::Identifier("i".to_string())],
                     span: None,
+                    diagnostic_site: Default::default(),
                 },
                 span: span(),
             })),

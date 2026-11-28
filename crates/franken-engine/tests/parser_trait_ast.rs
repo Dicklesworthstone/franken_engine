@@ -1061,7 +1061,10 @@ fn parser_emits_new_expression_with_args() {
         .expect("parse should succeed");
     assert_eq!(tree.body.len(), 1);
     if let Statement::Expression(expr_stmt) = &tree.body[0] {
-        if let Expression::New { callee, arguments } = &expr_stmt.expression {
+        if let Expression::New {
+            callee, arguments, ..
+        } = &expr_stmt.expression
+        {
             assert!(matches!(callee.as_ref(), Expression::Identifier(s) if s == "Foo"));
             assert_eq!(arguments.len(), 2);
         } else {
@@ -1080,7 +1083,10 @@ fn parser_emits_new_expression_no_args() {
         .expect("parse should succeed");
     assert_eq!(tree.body.len(), 1);
     if let Statement::Expression(expr_stmt) = &tree.body[0] {
-        if let Expression::New { callee, arguments } = &expr_stmt.expression {
+        if let Expression::New {
+            callee, arguments, ..
+        } = &expr_stmt.expression
+        {
             assert!(matches!(callee.as_ref(), Expression::Identifier(s) if s == "Foo"));
             assert!(arguments.is_empty());
         } else {
@@ -1099,7 +1105,10 @@ fn parser_emits_new_expression_member_callee() {
         .expect("parse should succeed");
     assert_eq!(tree.body.len(), 1);
     if let Statement::Expression(expr_stmt) = &tree.body[0] {
-        if let Expression::New { callee, arguments } = &expr_stmt.expression {
+        if let Expression::New {
+            callee, arguments, ..
+        } = &expr_stmt.expression
+        {
             assert!(matches!(callee.as_ref(), Expression::Member { .. }));
             assert!(arguments.is_empty());
         } else {

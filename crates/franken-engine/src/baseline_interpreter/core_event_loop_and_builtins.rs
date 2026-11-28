@@ -15583,7 +15583,11 @@ impl InterpreterCore {
                     previous_foreign_call_depth.saturating_add(1);
             }
             self.isolated_async_entry_pending = isolated_async_call;
+            let pushed_caller_stack = self.push_suspended_caller_stack_from_snapshot(&snapshot);
             let result = self.run_loop_with_trampoline(module, &wrapper_instructions);
+            if pushed_caller_stack {
+                self.pop_suspended_caller_stack();
+            }
             self.isolated_async_entry_pending = false;
             self.module_reentrant_call_depth = previous_reentrant_depth;
             self.active_foreign_module_call_depth = previous_foreign_call_depth;
@@ -16226,7 +16230,11 @@ impl InterpreterCore {
                     .collect::<Vec<_>>();
                 self.gc_arm_nested(&pins)
             });
+            let pushed_caller_stack = self.push_suspended_caller_stack_from_snapshot(&snapshot);
             let result = self.run_loop_with_trampoline(module, &wrapper_instructions);
+            if pushed_caller_stack {
+                self.pop_suspended_caller_stack();
+            }
             self.gc_disarm_nested(gc_arm);
             self.module_reentrant_call_depth = previous_reentrant_depth;
             self.active_foreign_module_call_depth = previous_foreign_call_depth;

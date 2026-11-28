@@ -296,6 +296,7 @@ fn new_expression_lowers_to_construct_in_ir1_and_ir3() {
     let expression = Expression::New {
         callee: Box::new(Expression::Identifier("Foo".to_string())),
         arguments: vec![Expression::NumericLiteral(1)],
+        diagnostic_site: Default::default(),
     };
 
     let ops = lower_expr_to_ir1(expression.clone()).expect("new expression should lower to IR1");

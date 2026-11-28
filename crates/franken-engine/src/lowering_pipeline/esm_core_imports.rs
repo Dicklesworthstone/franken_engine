@@ -698,6 +698,7 @@ fn require_call(import: &ImportDeclaration, specifier: Expression) -> Expression
         callee: Box::new(Expression::Identifier("require".to_string())),
         arguments: vec![specifier],
         span: Some(import.span),
+        diagnostic_site: Default::default(),
     }
 }
 

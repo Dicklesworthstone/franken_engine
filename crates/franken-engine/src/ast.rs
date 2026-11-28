@@ -117,6 +117,45 @@ impl SourceSpan {
     }
 }
 
+/// 1-based source line and column for diagnostic stack frames (bd-9vouw.502).
+///
+/// Provenance-only: excluded from `PartialEq`/`Eq`, serde, and
+/// `canonical_value` so AST/IR canonical hashes and existing span goldens
+/// remain bit-identical.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DiagnosticPosition {
+    pub line: u32,
+    pub column: u32,
+}
+
+impl DiagnosticPosition {
+    pub const fn new(line: u32, column: u32) -> Self {
+        Self { line, column }
+    }
+
+    pub const fn is_known(self) -> bool {
+        self.line > 0 && self.column > 0
+    }
+
+    pub const fn from_span(span: SourceSpan) -> Self {
+        if span.start_line == 0 || span.start_column == 0 {
+            return Self { line: 0, column: 0 };
+        }
+        Self {
+            line: span.start_line as u32,
+            column: span.start_column as u32,
+        }
+    }
+}
+
+impl PartialEq for DiagnosticPosition {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for DiagnosticPosition {}
+
 /// The source text of a function, arrow, method or class, as
 /// Function.prototype.toString returns it (ES2024 20.2.3.5: the source
 /// text matched by its definition, comments included): a byte range of
@@ -445,7 +484,9 @@ fn expression_has_top_level_await(expression: &Expression) -> bool {
                 || expression_has_top_level_await(consequent)
                 || expression_has_top_level_await(alternate)
         }
-        Expression::New { callee, arguments } => {
+        Expression::New {
+            callee, arguments, ..
+        } => {
             expression_has_top_level_await(callee)
                 || arguments.iter().any(expression_has_top_level_await)
         }
@@ -2189,6 +2230,10 @@ pub enum Expression {
         /// unaffected; populated by the parser, `None` at desugar/test sites.
         #[serde(default)]
         span: Option<SourceSpan>,
+        /// Exact 1-based V8-style call-site `(line, column)` for stack traces
+        /// (bd-9vouw.502). Provenance-only: ignored by equality/serde/hashing.
+        #[serde(skip)]
+        diagnostic_site: DiagnosticPosition,
     },
     Member {
         object: Box<Expression>,
@@ -2204,6 +2249,10 @@ pub enum Expression {
         /// Source-span provenance for the optional call (bd-fqlfw.1.1).
         #[serde(default)]
         span: Option<SourceSpan>,
+        /// Exact 1-based V8-style call-site `(line, column)` for stack traces
+        /// (bd-9vouw.502). Provenance-only: ignored by equality/serde/hashing.
+        #[serde(skip)]
+        diagnostic_site: DiagnosticPosition,
     },
     OptionalMember {
         object: Box<Expression>,
@@ -2237,6 +2286,10 @@ pub enum Expression {
     New {
         callee: Box<Expression>,
         arguments: Vec<Expression>,
+        /// Exact 1-based `new` keyword `(line, column)` for stack traces
+        /// (bd-9vouw.502). Provenance-only: ignored by equality/serde/hashing.
+        #[serde(skip)]
+        diagnostic_site: DiagnosticPosition,
     },
     TemplateLiteral {
         quasis: Vec<String>,
@@ -2554,7 +2607,9 @@ impl Expression {
                 ("body", body.canonical_value()),
                 ("is_async", CanonicalValue::Bool(*is_async)),
             ]),
-            Self::New { callee, arguments } => CanonicalValue::map_from_entries([
+            Self::New {
+                callee, arguments, ..
+            } => CanonicalValue::map_from_entries([
                 ("kind", CanonicalValue::str("new")),
                 ("callee", callee.canonical_value()),
                 (
@@ -4236,6 +4291,7 @@ mod tests {
                 Expression::StringLiteral("a".into()),
             ],
             span: None,
+            diagnostic_site: DiagnosticPosition::default(),
         };
         match expr.canonical_value() {
             CanonicalValue::Map(map) => {
@@ -4295,6 +4351,7 @@ mod tests {
             callee: Box::new(Expression::Identifier("maybe_fn".to_string())),
             arguments: vec![Expression::NumericLiteral(1)],
             span: None,
+            diagnostic_site: DiagnosticPosition::default(),
         };
         match expr.canonical_value() {
             CanonicalValue::Map(map) => {
@@ -4511,6 +4568,7 @@ mod tests {
         let expr = Expression::New {
             callee: Box::new(Expression::Identifier("Foo".to_string())),
             arguments: vec![Expression::NumericLiteral(1)],
+            diagnostic_site: DiagnosticPosition::default(),
         };
         match expr.canonical_value() {
             CanonicalValue::Map(map) => {
@@ -4583,6 +4641,7 @@ mod tests {
                 callee: Box::new(Expression::Identifier("f".to_string())),
                 arguments: vec![],
                 span: None,
+                diagnostic_site: DiagnosticPosition::default(),
             },
             Expression::Member {
                 object: Box::new(Expression::Identifier("o".to_string())),
@@ -4594,6 +4653,7 @@ mod tests {
                 callee: Box::new(Expression::Identifier("maybe".to_string())),
                 arguments: vec![Expression::NullLiteral],
                 span: None,
+                diagnostic_site: DiagnosticPosition::default(),
             },
             Expression::OptionalMember {
                 object: Box::new(Expression::Identifier("cfg".to_string())),
@@ -4607,6 +4667,7 @@ mod tests {
             Expression::New {
                 callee: Box::new(Expression::Identifier("C".to_string())),
                 arguments: vec![],
+                diagnostic_site: DiagnosticPosition::default(),
             },
             Expression::TemplateLiteral {
                 quasis: vec!["a".to_string(), "b".to_string()],
@@ -4849,6 +4910,7 @@ mod tests {
             argument: Expression::New {
                 callee: Box::new(Expression::Identifier("Error".to_string())),
                 arguments: vec![Expression::StringLiteral("oops".into())],
+                diagnostic_site: DiagnosticPosition::default(),
             },
             span: make_span(),
         });
@@ -5634,6 +5696,7 @@ mod tests {
                 callee: Box::new(Expression::Identifier("f".to_string())),
                 arguments: vec![],
                 span: None,
+                diagnostic_site: DiagnosticPosition::default(),
             },
             Expression::Member {
                 object: Box::new(Expression::Identifier("o".to_string())),
@@ -5653,6 +5716,7 @@ mod tests {
             Expression::New {
                 callee: Box::new(Expression::Identifier("C".to_string())),
                 arguments: vec![],
+                diagnostic_site: DiagnosticPosition::default(),
             },
             Expression::TemplateLiteral {
                 quasis: vec!["a".to_string()],
@@ -5952,6 +6016,7 @@ mod tests {
             callee: Box::new(Expression::Identifier("f".to_string())),
             arguments: vec![],
             span: None,
+            diagnostic_site: DiagnosticPosition::default(),
         };
         if let CanonicalValue::Map(map) = expr.canonical_value() {
             if let CanonicalValue::Array(args) = &map["arguments"] {

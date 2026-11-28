@@ -42,6 +42,7 @@ fn test_module_with_pool(instructions: Vec<Ir3Instruction>, pool: Vec<String>) -
         function_lengths: Default::default(),
         function_sources: Default::default(),
         sloppy_functions: Default::default(),
+        instruction_locations: Vec::new(),
     }
 }
 

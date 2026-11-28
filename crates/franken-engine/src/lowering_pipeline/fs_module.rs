@@ -427,6 +427,7 @@ fn inline_fs_require(module: DirectFsModule) -> Expression {
             .into(),
         )],
         span: None,
+        diagnostic_site: Default::default(),
     }
 }
 
@@ -1735,6 +1736,7 @@ mod tests {
                     callee,
                     arguments,
                     span,
+                    ..
                 } = &statement.expression
                 else {
                     panic!("call");
@@ -1822,6 +1824,7 @@ mod tests {
                             )),
                             arguments: native_arguments,
                             span: *span,
+                            diagnostic_site: Default::default(),
                         }
                     );
                 }
@@ -2447,6 +2450,7 @@ mod tests {
                         callee,
                         arguments,
                         span,
+                        ..
                     } = &statement.expression
                     else {
                         panic!("call");

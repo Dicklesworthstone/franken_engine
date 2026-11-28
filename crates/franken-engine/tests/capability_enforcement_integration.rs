@@ -56,6 +56,7 @@ fn create_test_module(instructions: Vec<Ir3Instruction>) -> Ir3Module {
         literal_table: Vec::new(),
         identifier_table: Vec::new(),
         exception_table: Vec::new(),
+        instruction_locations: Vec::new(),
     }
 }
 

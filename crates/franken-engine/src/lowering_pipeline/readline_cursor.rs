@@ -84,6 +84,7 @@ pub(super) fn compose(tree: &mut SyntaxTree, bindings: &BTreeSet<String>) -> Out
             callee: Box::new(installer),
             arguments: vec![original],
             span: Some(declarator.span),
+            diagnostic_site: Default::default(),
         });
         return Ok(());
     }

@@ -1283,6 +1283,107 @@ pub struct Ir1OpSpanEntry {
     pub span: crate::ast::SourceSpan,
 }
 
+/// Diagnostic `(line, column)` range for IR1 ops (bd-9vouw.502).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ir1OpLocationEntry {
+    /// First IR1 op index covered by this call/construct/statement (inclusive).
+    pub op_start: usize,
+    /// One past the last IR1 op index covered (exclusive).
+    pub op_end: usize,
+    /// 1-based source line.
+    pub line: u32,
+    /// 1-based UTF-16 source column.
+    pub column: u32,
+}
+
+/// Recursive diagnostic location tree for an IR1/IR2 module and its nested
+/// function bodies (bd-9vouw.502). Provenance-only: excluded from serde,
+/// `PartialEq`, and `canonical_value`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ir1DiagnosticLocations {
+    pub op_locations: Vec<Ir1OpLocationEntry>,
+    pub nested_functions: std::collections::BTreeMap<usize, Ir1DiagnosticLocations>,
+}
+
+impl Ir1DiagnosticLocations {
+    pub fn is_empty(&self) -> bool {
+        self.op_locations.is_empty() && self.nested_functions.is_empty()
+    }
+
+    pub fn shift(&mut self, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        for entry in &mut self.op_locations {
+            entry.op_start += delta;
+            entry.op_end += delta;
+        }
+        if !self.nested_functions.is_empty() {
+            let previous = std::mem::take(&mut self.nested_functions);
+            for (index, child) in previous {
+                self.nested_functions.insert(index + delta, child);
+            }
+        }
+    }
+
+    /// Remap op indices after a 1-to-N rewrite (such as unresolved-global
+    /// `ReferenceError` expansion in a function body).
+    pub fn remap(&mut self, index_map: &[(usize, usize)]) {
+        if self.is_empty() || index_map.is_empty() {
+            return;
+        }
+        let total_old = index_map.len();
+        let total_new = index_map.last().map_or(0, |(_, end)| *end);
+        self.op_locations.retain_mut(|entry| {
+            let old_start = entry.op_start.min(total_old);
+            let old_end = entry.op_end.min(total_old);
+            if old_start >= old_end {
+                return false;
+            }
+            let new_start = index_map[old_start].0;
+            let new_end = index_map[old_end - 1].1.min(total_new);
+            if new_start >= new_end {
+                return false;
+            }
+            entry.op_start = new_start;
+            entry.op_end = new_end;
+            true
+        });
+        if !self.nested_functions.is_empty() {
+            let previous = std::mem::take(&mut self.nested_functions);
+            for (old_index, child) in previous {
+                if let Some(&(new_start, _)) = index_map.get(old_index) {
+                    self.nested_functions.insert(new_start, child);
+                }
+            }
+        }
+    }
+
+    /// Resolve per-op `(line, column)` using narrowest-range-wins.
+    pub fn resolve_ops(&self, op_count: usize) -> Vec<Option<(u32, u32)>> {
+        if self.op_locations.is_empty() || op_count == 0 {
+            return Vec::new();
+        }
+        let mut resolved = vec![None; op_count];
+        let mut best_len = vec![usize::MAX; op_count];
+        for entry in &self.op_locations {
+            let end = entry.op_end.min(op_count);
+            let start = entry.op_start.min(end);
+            let len = end - start;
+            if len == 0 || entry.line == 0 || entry.column == 0 {
+                continue;
+            }
+            for i in start..end {
+                if len < best_len[i] {
+                    best_len[i] = len;
+                    resolved[i] = Some((entry.line, entry.column));
+                }
+            }
+        }
+        resolved
+    }
+}
+
 /// IR1 module: scope-resolved, position-independent spec-level representation.
 #[derive(Debug, Clone, Eq, Serialize, Deserialize)]
 pub struct Ir1Module {
@@ -1301,6 +1402,11 @@ pub struct Ir1Module {
     /// was deserialized or hand-constructed.
     #[serde(skip)]
     pub op_spans: Vec<Ir1OpSpanEntry>,
+    /// In-memory diagnostic `(line, column)` table for call/construct sites
+    /// including nested function bodies (bd-9vouw.502). Excluded from serde,
+    /// `PartialEq`, and `canonical_value`.
+    #[serde(skip)]
+    pub diagnostic_locations: Ir1DiagnosticLocations,
 }
 
 /// `op_spans` is diagnostic provenance, not module identity — two modules
@@ -1333,6 +1439,7 @@ impl Ir1Module {
             scopes: Vec::new(),
             ops: Vec::with_capacity(ops_capacity),
             op_spans: Vec::new(),
+            diagnostic_locations: Ir1DiagnosticLocations::default(),
         }
     }
 
@@ -1498,7 +1605,7 @@ impl Ir2Op {
 }
 
 /// IR2 module: capability-annotated, IFC-labeled semantic representation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, Serialize, Deserialize)]
 pub struct Ir2Module {
     pub header: IrHeader,
     /// Scope tree (inherited from IR1).
@@ -1507,6 +1614,19 @@ pub struct Ir2Module {
     pub ops: Vec<Ir2Op>,
     /// Aggregate set of capabilities required by this module.
     pub required_capabilities: Vec<CapabilityTag>,
+    /// Diagnostic `(line, column)` table inherited from IR1 (bd-9vouw.502).
+    /// Excluded from serde, `PartialEq`, and `canonical_value`.
+    #[serde(skip)]
+    pub diagnostic_locations: Ir1DiagnosticLocations,
+}
+
+impl PartialEq for Ir2Module {
+    fn eq(&self, other: &Self) -> bool {
+        self.header == other.header
+            && self.scopes == other.scopes
+            && self.ops == other.ops
+            && self.required_capabilities == other.required_capabilities
+    }
 }
 
 impl Ir2Module {
@@ -1521,6 +1641,7 @@ impl Ir2Module {
             scopes: Vec::new(),
             ops: Vec::new(),
             required_capabilities: Vec::new(),
+            diagnostic_locations: Ir1DiagnosticLocations::default(),
         }
     }
 
@@ -2833,8 +2954,19 @@ impl SpecializationLinkage {
     }
 }
 
+/// Compact instruction-range to source `(line, column)` entry for stack trace
+/// formatting (`bd-9vouw.502`). Ranges are half-open `[instruction_start,
+/// instruction_end)` and strictly sorted/non-overlapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ir3InstructionLocation {
+    pub instruction_start: u32,
+    pub instruction_end: u32,
+    pub line: u32,
+    pub column: u32,
+}
+
 /// IR3 module: flat, indexed instruction stream ready for execution.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, Serialize, Deserialize)]
 pub struct Ir3Module {
     pub header: IrHeader,
     /// Flat instruction array.
@@ -2874,6 +3006,25 @@ pub struct Ir3Module {
     /// only when present.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub sloppy_functions: std::collections::BTreeMap<u32, bool>,
+    /// Compact sorted instruction-to-source `(line, column)` table for
+    /// `Error.stack` and `console.trace` (bd-9vouw.502). Provenance-only:
+    /// excluded from serde, `PartialEq`, and `canonical_value`.
+    #[serde(skip)]
+    pub instruction_locations: Vec<Ir3InstructionLocation>,
+}
+
+impl PartialEq for Ir3Module {
+    fn eq(&self, other: &Self) -> bool {
+        self.header == other.header
+            && self.instructions == other.instructions
+            && self.constant_pool == other.constant_pool
+            && self.function_table == other.function_table
+            && self.specialization == other.specialization
+            && self.required_capabilities == other.required_capabilities
+            && self.function_lengths == other.function_lengths
+            && self.function_sources == other.function_sources
+            && self.sloppy_functions == other.sloppy_functions
+    }
 }
 
 impl Ir3Module {
@@ -2893,7 +3044,53 @@ impl Ir3Module {
             function_lengths: std::collections::BTreeMap::new(),
             function_sources: std::collections::BTreeMap::new(),
             sloppy_functions: std::collections::BTreeMap::new(),
+            instruction_locations: Vec::new(),
         }
+    }
+
+    /// Append a source `(line, column)` mapping for newly emitted instructions
+    /// in `[start, end)`, coalescing adjacent identical positions.
+    pub fn record_instruction_location(
+        &mut self,
+        start: usize,
+        end: usize,
+        line: u32,
+        column: u32,
+    ) {
+        if start >= end || line == 0 || column == 0 {
+            return;
+        }
+        let Ok(instruction_start) = u32::try_from(start) else {
+            return;
+        };
+        let Ok(instruction_end) = u32::try_from(end) else {
+            return;
+        };
+        if let Some(last) = self.instruction_locations.last_mut()
+            && last.instruction_end == instruction_start
+            && last.line == line
+            && last.column == column
+        {
+            last.instruction_end = instruction_end;
+            return;
+        }
+        self.instruction_locations.push(Ir3InstructionLocation {
+            instruction_start,
+            instruction_end,
+            line,
+            column,
+        });
+    }
+
+    /// Look up the 1-based `(line, column)` of instruction `ip`, if recorded.
+    pub fn location_at(&self, ip: usize) -> Option<(u32, u32)> {
+        let ip = u32::try_from(ip).ok()?;
+        let index = self
+            .instruction_locations
+            .partition_point(|entry| entry.instruction_end <= ip);
+        let entry = self.instruction_locations.get(index)?;
+        (ip >= entry.instruction_start && ip < entry.instruction_end)
+            .then_some((entry.line, entry.column))
     }
 
     pub fn canonical_value(&self) -> CanonicalValue {
@@ -5917,6 +6114,7 @@ mod tests {
             scopes: Vec::new(),
             ops: Vec::new(),
             op_spans: Vec::new(),
+            diagnostic_locations: Ir1DiagnosticLocations::default(),
         };
         let ir0_hash = ContentHash::compute(b"ir0");
         let err = verify_ir1_source(&ir1, &ir0_hash).unwrap_err();

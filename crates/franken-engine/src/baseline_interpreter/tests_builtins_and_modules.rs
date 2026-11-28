@@ -542,6 +542,7 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
             function_lengths: Default::default(),
             function_sources: Default::default(),
             sloppy_functions: Default::default(),
+            instruction_locations: Vec::new(),
         }
     }
 

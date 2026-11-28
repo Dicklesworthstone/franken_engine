@@ -15,11 +15,10 @@
 //! Maps and Sets. NODE_TABLE_STDOUT is Node's stdout for TABLE.
 //!
 //! No-claim: console.table does not preview Map or Set iterators (Node does);
-//! cell widths count code points, not East Asian display width; trace omits
-//! source positions until IR3 carries source maps; elapsed times come from the engine's deterministic
-//! instruction-tick clock (performance.now()), not wall time; Node's
-//! process-warning prefix "(node:PID)" for unknown count/time labels is not
-//! reproduced.
+//! cell widths count code points, not East Asian display width; elapsed times
+//! come from the engine's deterministic instruction-tick clock (performance.now()),
+//! not wall time; Node's process-warning prefix "(node:PID)" for unknown
+//! count/time labels is not reproduced.
 
 #![forbid(unsafe_code)]
 
@@ -270,10 +269,11 @@ console.log('continued');
         assert_eq!(stderr.len(), 1, "{stderr:?}");
         let lines: Vec<_> = stderr[0].lines().collect();
         assert_eq!(lines[0], "Trace: where 7");
-        assert_eq!(lines[1], "    at inner (console-methods.js)");
-        assert_eq!(lines[2], "    at middle (console-methods.js)");
-        assert_eq!(lines[3], "    at outer (console-methods.js)");
-        assert!(lines.len() >= 5, "entry frame is retained: {lines:?}");
+        assert_eq!(lines[1], "    at inner (console-methods.js:4:28)");
+        assert_eq!(lines[2], "    at middle (console-methods.js:3:21)");
+        assert_eq!(lines[3], "    at outer (console-methods.js:2:20)");
+        assert_eq!(lines[4], "    at <anonymous> (console-methods.js:5:1)");
+        assert_eq!(lines.len(), 5, "entry frame is retained: {lines:?}");
         assert_eq!(
             run_with_config(source, config),
             (stdout, stderr),
@@ -299,7 +299,8 @@ console.groupEnd();
         assert_eq!(stderr.len(), 1, "{stderr:?}");
         let lines: Vec<_> = stderr[0].lines().collect();
         assert_eq!(lines[0], "  Trace");
-        assert_eq!(lines[1], "      at traceHere (console-methods.js)");
+        assert_eq!(lines[1], "      at traceHere (console-methods.js:2:32)");
+        assert_eq!(lines[2], "      at <anonymous> (console-methods.js:4:1)");
         assert!(
             lines[1..].iter().all(|line| line.starts_with("      at ")),
             "group indentation applies to every stack frame: {lines:?}"

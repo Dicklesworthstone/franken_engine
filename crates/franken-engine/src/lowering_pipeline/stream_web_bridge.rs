@@ -121,6 +121,7 @@ pub(super) fn compose_with_runtime_sources(
             callee: Box::new(installer),
             arguments: vec![original, dependency],
             span: Some(declarator.span),
+            diagnostic_site: Default::default(),
         });
         return Ok(());
     }

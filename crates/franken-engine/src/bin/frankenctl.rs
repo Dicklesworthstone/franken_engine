@@ -16574,7 +16574,9 @@ impl ReactDoctorSourceAnalysis {
                     }
                     work.push((callee, context));
                 }
-                Expression::New { callee, arguments } => {
+                Expression::New {
+                    callee, arguments, ..
+                } => {
                     for argument in arguments.iter().rev() {
                         work.push((argument, context));
                     }

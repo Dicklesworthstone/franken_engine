@@ -150,6 +150,7 @@ fn test_nested_optional_chaining() {
         }),
         arguments: vec![],
         span: None,
+        diagnostic_site: Default::default(),
     };
 
     let func_decl = create_function_with_expression(nested_optional);

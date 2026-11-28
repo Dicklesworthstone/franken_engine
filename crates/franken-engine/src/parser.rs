@@ -18,14 +18,14 @@ pub use crate::ast::ParseGoal;
 use crate::ast::{
     ANNEX_B_FUNCTION_VAR_PREFIX, ArrowBody, AssignmentOperator, AssignmentStrictness,
     BinaryOperator, BindingPattern, BlockStatement, BreakStatement, CatchClause, ClassDeclaration,
-    ContinueStatement, DoWhileStatement, ExportDeclaration, ExportKind, Expression,
-    ExpressionStatement, ForInStatement, ForOfStatement, ForStatement, FunctionDeclaration,
-    FunctionParam, FunctionSourceText, IfStatement, ImportClause, ImportDeclaration,
-    ImportSpecifier, LabeledStatement, MethodDefinition, MethodKind, NamedExportClause,
-    ObjectPatternProperty, ObjectProperty, ObjectPropertyKind, ReturnStatement, SourceSpan,
-    Statement, SwitchCase, SwitchStatement, SyntaxTree, ThrowStatement, TryCatchStatement,
-    UnaryOperator, VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
-    WhileStatement, WithStatement,
+    ContinueStatement, DiagnosticPosition, DoWhileStatement, ExportDeclaration, ExportKind,
+    Expression, ExpressionStatement, ForInStatement, ForOfStatement, ForStatement,
+    FunctionDeclaration, FunctionParam, FunctionSourceText, IfStatement, ImportClause,
+    ImportDeclaration, ImportSpecifier, LabeledStatement, MethodDefinition, MethodKind,
+    NamedExportClause, ObjectPatternProperty, ObjectProperty, ObjectPropertyKind, ReturnStatement,
+    SourceSpan, Statement, SwitchCase, SwitchStatement, SyntaxTree, ThrowStatement,
+    TryCatchStatement, UnaryOperator, VariableDeclaration, VariableDeclarationKind,
+    VariableDeclarator, WhileStatement, WithStatement,
 };
 use crate::deterministic_serde::{self, CanonicalValue};
 use crate::import_attributes::{
@@ -2227,6 +2227,9 @@ struct FunctionSourceMap {
     original: Option<std::sync::Arc<str>>,
     /// Address and length of the comment-blanked copy of `original`.
     blanked: Option<(usize, usize)>,
+    /// Cached line-terminator ranges for `original`, populated once per parse
+    /// so diagnostic stack positions resolve in O(log L) (bd-9vouw.502).
+    line_terminators: Vec<(usize, usize)>,
     /// The logical lines being parsed, outermost first.
     frames: Vec<SourceFrame>,
 }
@@ -2318,9 +2321,15 @@ impl FunctionSourceMap {
         let start_offset = self.offset_of(start)?;
         let end_offset = self.offset_of(last_address)? + last_char.len_utf8();
         original.get(start_offset..end_offset)?;
-        let line_terminators = source_line_terminator_ranges(original);
-        let (start_line, start_column) = source_position_at_offset(start_offset, &line_terminators);
-        let (end_line, end_column) = source_position_at_offset(end_offset, &line_terminators);
+        let computed_terminators;
+        let line_terminators = if self.line_terminators.is_empty() && !original.is_empty() {
+            computed_terminators = source_line_terminator_ranges(original);
+            &computed_terminators
+        } else {
+            &self.line_terminators
+        };
+        let (start_line, start_column) = source_position_at_offset(start_offset, line_terminators);
+        let (end_line, end_column) = source_position_at_offset(end_offset, line_terminators);
         Some(SourceSpan::new(
             start_offset as u64,
             end_offset as u64,
@@ -2329,6 +2338,39 @@ impl FunctionSourceMap {
             end_line,
             end_column,
         ))
+    }
+
+    /// Resolve the exact 1-based `(line, column)` (UTF-16 code-unit column)
+    /// of the first non-whitespace token of `slice` in the original source
+    /// (`bd-9vouw.502`).
+    fn position_of_slice(&self, slice: &str) -> DiagnosticPosition {
+        let Some(original) = self.original.as_ref() else {
+            return DiagnosticPosition::default();
+        };
+        let trimmed = slice.trim_start();
+        if trimmed.is_empty() {
+            return DiagnosticPosition::default();
+        }
+        let Some(start_offset) = self.offset_of(trimmed.as_ptr() as usize) else {
+            return DiagnosticPosition::default();
+        };
+        if start_offset > original.len() || !original.is_char_boundary(start_offset) {
+            return DiagnosticPosition::default();
+        }
+        let completed_lines = self
+            .line_terminators
+            .partition_point(|(_, end)| *end <= start_offset);
+        let line_start = completed_lines
+            .checked_sub(1)
+            .map_or(0, |previous| self.line_terminators[previous].1);
+        let column = original[line_start..start_offset]
+            .encode_utf16()
+            .count()
+            .saturating_add(1);
+        DiagnosticPosition::new(
+            u32::try_from(completed_lines.saturating_add(1)).unwrap_or(u32::MAX),
+            u32::try_from(column).unwrap_or(u32::MAX),
+        )
     }
 }
 
@@ -4399,6 +4441,7 @@ fn parse_source_with_native_sources(
     if retain_native_sources || !source_label.starts_with("franken:") {
         context.function_sources.original = Some(std::sync::Arc::from(text));
         context.function_sources.blanked = Some((stripped.as_ptr() as usize, stripped.len()));
+        context.function_sources.line_terminators = source_line_terminators.clone();
     }
 
     for logical_line in &mut logical_lines {
@@ -7379,7 +7422,7 @@ fn parse_primary_expression(
     if let Some(rest) = expression.strip_prefix("new").filter(|rest| {
         rest.starts_with(|ch: char| ch == '(' || ch == '\u{feff}' || ch.is_whitespace())
     }) {
-        return parse_new_expression(rest.trim(), span, context, recursion_depth);
+        return parse_new_expression(expression, rest.trim(), span, context, recursion_depth);
     }
 
     // Async function expression: `async function (...) {...}` (bd-xbv99). No
@@ -8312,12 +8355,14 @@ fn find_top_level_arrow(s: &str) -> Option<usize> {
 // ---------------------------------------------------------------------------
 
 fn parse_new_expression(
+    full_expr: &str,
     rest: &str,
     span: &SourceSpan,
     context: &mut ParseExecutionContext<'_>,
     recursion_depth: u64,
 ) -> ParseResult<Expression> {
-    // `rest` is everything after `new `, e.g. `Foo(a, b)` or `Foo` or `Foo.Bar()`
+    // `full_expr` starts at `new`; `rest` is everything after `new `, e.g. `Foo(a, b)` or `Foo` or `Foo.Bar()`
+    let diagnostic_site = context.function_sources.position_of_slice(full_expr);
     //
     // An ImportCall is not a constructor target (`new import('')`).
     if let Some(after) = rest.trim_start().strip_prefix("import")
@@ -8355,8 +8400,31 @@ fn parse_new_expression(
             && !trailing.is_empty()
             && (trailing.starts_with('.') || trailing.starts_with('[') || trailing.starts_with('('))
         {
+            let rest_in_full = (rest.as_ptr() as usize).saturating_sub(full_expr.as_ptr() as usize);
+            let trailing_in_full =
+                (trailing.as_ptr() as usize).saturating_sub(full_expr.as_ptr() as usize);
             let grouped = format!("(new {}){}", &rest[..=close], trailing);
-            return parse_expression(&grouped, span, context, recursion_depth + 1);
+            let mut boundaries = Vec::with_capacity(grouped.len() + 1);
+            boundaries.push(0);
+            for idx in 0..4 {
+                boundaries.push(idx.min(rest_in_full));
+            }
+            for idx in 0..=close {
+                boundaries.push(rest_in_full + idx);
+            }
+            boundaries.push(rest_in_full + close + 1);
+            for idx in 0..=trailing.len() {
+                boundaries.push(trailing_in_full + idx);
+            }
+            debug_assert_eq!(boundaries.len(), grouped.len() + 1);
+            context.function_sources.frames.push(SourceFrame {
+                text: (grouped.as_ptr() as usize, grouped.len()),
+                input: full_expr.as_ptr() as usize,
+                boundaries,
+            });
+            let parsed = parse_expression(&grouped, span, context, recursion_depth + 1);
+            context.function_sources.frames.pop();
+            return parsed;
         }
     }
 
@@ -8387,6 +8455,7 @@ fn parse_new_expression(
         return Ok(Expression::New {
             callee: Box::new(callee),
             arguments,
+            diagnostic_site,
         });
     }
     // `new Foo` without arguments.
@@ -8402,6 +8471,7 @@ fn parse_new_expression(
     Ok(Expression::New {
         callee: Box::new(callee),
         arguments: Vec::new(),
+        diagnostic_site,
     })
 }
 
@@ -10383,6 +10453,7 @@ fn try_parse_postfix(
         },
         Call {
             args_src: &'a str,
+            open_paren_slice: &'a str,
             optional: bool,
         },
         ComputedMember {
@@ -10391,6 +10462,7 @@ fn try_parse_postfix(
         },
         PrivateMember {
             name: String,
+            property_src: &'a str,
             optional: bool,
         },
         DotMember {
@@ -10505,7 +10577,12 @@ fn try_parse_postfix(
                 )));
             }
             bounds.paren_pairs.pop();
-            links.push(PeeledLink::Call { args_src, optional });
+            let open_paren_slice = &cur[open_paren..open_paren + 1];
+            links.push(PeeledLink::Call {
+                args_src,
+                open_paren_slice,
+                optional,
+            });
             end = callee_src.len();
             if callee_src == "super" && !optional {
                 base_kind = PostfixBase::SuperCall;
@@ -10600,7 +10677,11 @@ fn try_parse_postfix(
                     )));
                 }
                 bounds.dots.pop();
-                links.push(PeeledLink::PrivateMember { name, optional });
+                links.push(PeeledLink::PrivateMember {
+                    name,
+                    property_src,
+                    optional,
+                });
                 end = object_src.len();
                 continue;
             }
@@ -10696,11 +10777,16 @@ fn try_parse_postfix(
     };
 
     let mut is_first_link = true;
+    let mut prev_call_site_slice: Option<&str> = Some(base_src);
     for link in links.into_iter().rev() {
         let first_link = is_first_link;
         is_first_link = false;
         match link {
             PeeledLink::TaggedTemplate { template_src } => {
+                let diagnostic_site = context
+                    .function_sources
+                    .position_of_slice(prev_call_site_slice.unwrap_or(template_src));
+                prev_call_site_slice = None;
                 let template = match parse_template_literal(
                     template_src,
                     span,
@@ -10758,6 +10844,7 @@ fn try_parse_postfix(
                         Expression::ArrayLiteral(raw_strings),
                     ],
                     span: None,
+                    diagnostic_site: DiagnosticPosition::default(),
                 };
                 let mut arguments = Vec::with_capacity(expressions.len() + 1);
                 arguments.push(strings_with_raw);
@@ -10766,9 +10853,18 @@ fn try_parse_postfix(
                     callee: Box::new(current),
                     arguments,
                     span: Some(*span),
+                    diagnostic_site,
                 };
             }
-            PeeledLink::Call { args_src, optional } => {
+            PeeledLink::Call {
+                args_src,
+                open_paren_slice,
+                optional,
+            } => {
+                let diagnostic_site = context
+                    .function_sources
+                    .position_of_slice(prev_call_site_slice.unwrap_or(open_paren_slice));
+                prev_call_site_slice = None;
                 let arguments =
                     match parse_comma_separated_exprs(args_src, span, context, operand_depth) {
                         Ok(a) => a,
@@ -10796,16 +10892,19 @@ fn try_parse_postfix(
                         callee: Box::new(current),
                         arguments,
                         span: Some(*span),
+                        diagnostic_site,
                     }
                 } else {
                     Expression::Call {
                         callee: Box::new(current),
                         arguments,
                         span: Some(*span),
+                        diagnostic_site,
                     }
                 };
             }
             PeeledLink::ComputedMember { prop_src, optional } => {
+                prev_call_site_slice = None;
                 if first_link && matches!(base_kind, PostfixBase::Normal) {
                     current = parenthesized_chain_boundary(base_src, current);
                 }
@@ -10834,7 +10933,12 @@ fn try_parse_postfix(
                     }
                 };
             }
-            PeeledLink::PrivateMember { name, optional } => {
+            PeeledLink::PrivateMember {
+                name,
+                property_src,
+                optional,
+            } => {
+                prev_call_site_slice = Some(property_src);
                 if first_link && matches!(base_kind, PostfixBase::Normal) {
                     current = parenthesized_chain_boundary(base_src, current);
                 }
@@ -10862,6 +10966,7 @@ fn try_parse_postfix(
                 property_src,
                 optional,
             } => {
+                prev_call_site_slice = Some(property_src);
                 if first_link && matches!(base_kind, PostfixBase::Normal) {
                     current = parenthesized_chain_boundary(base_src, current);
                 }
@@ -15043,6 +15148,7 @@ fn sequence_call(operands: Vec<Expression>, span: &SourceSpan) -> Expression {
         }),
         arguments: operands,
         span: Some(*span),
+        diagnostic_site: DiagnosticPosition::default(),
     }
 }
 
@@ -15651,6 +15757,7 @@ fn authenticate_for_await_intrinsics(
                 callee: Box::new(Expression::Identifier(intrinsic.to_string())),
                 arguments: Vec::new(),
                 span: None,
+                diagnostic_site: DiagnosticPosition::default(),
             };
         }
     }
@@ -17687,9 +17794,9 @@ fn field_initializer_forbidden(expression: &Expression) -> Option<&'static str> 
     fn in_expression(expr: &Expression) -> Option<&'static str> {
         match expr {
             Expression::Identifier(name) if name == "arguments" => Some("arguments"),
-            Expression::New { callee, arguments } => {
-                in_expression(callee).or_else(|| arguments.iter().find_map(in_expression))
-            }
+            Expression::New {
+                callee, arguments, ..
+            } => in_expression(callee).or_else(|| arguments.iter().find_map(in_expression)),
             Expression::Call { .. }
             | Expression::OptionalCall { .. }
             | Expression::Member { .. }

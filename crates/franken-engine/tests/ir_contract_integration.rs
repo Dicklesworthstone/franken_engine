@@ -1810,6 +1810,7 @@ fn verify_ir1_source_fails_for_missing_source_hash() {
         scopes: vec![],
         ops: vec![],
         op_spans: vec![],
+        diagnostic_locations: Default::default(),
     };
     let expected = ContentHash::compute(b"something");
     let err = verify_ir1_source(&ir1, &expected).unwrap_err();

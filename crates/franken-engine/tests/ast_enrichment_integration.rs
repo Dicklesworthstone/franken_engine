@@ -114,6 +114,7 @@ fn enrichment_full_program_hash_deterministic_across_constructions() {
                             callee: Box::new(id("h")),
                             arguments: vec![str_lit("div"), id("props")],
                             span: None,
+                            diagnostic_site: Default::default(),
                         }),
                         span: s0(),
                     })],
@@ -219,6 +220,7 @@ fn enrichment_nested_function_declarations_hash_determinism() {
                     callee: Box::new(id("inner")),
                     arguments: vec![id("x")],
                     span: None,
+                    diagnostic_site: Default::default(),
                 }),
                 span: s0(),
             }),
@@ -727,6 +729,7 @@ fn enrichment_try_catch_finally_full_serde() {
             callee: Box::new(id("riskyOp")),
             arguments: vec![],
             span: None,
+            diagnostic_site: Default::default(),
         })]),
         handler: Some(CatchClause {
             parameter: Some("err".to_string()),
@@ -739,6 +742,7 @@ fn enrichment_try_catch_finally_full_serde() {
                 }),
                 arguments: vec![id("err")],
                 span: None,
+                diagnostic_site: Default::default(),
             })]),
             span: s0(),
         }),
@@ -746,6 +750,7 @@ fn enrichment_try_catch_finally_full_serde() {
             callee: Box::new(id("cleanup")),
             arguments: vec![],
             span: None,
+            diagnostic_site: Default::default(),
         })])),
         span: s0(),
     });
@@ -779,6 +784,7 @@ fn enrichment_switch_with_default_and_fallthrough_serde() {
                         callee: Box::new(id("begin")),
                         arguments: vec![],
                         span: None,
+                        diagnostic_site: Default::default(),
                     }),
                     Statement::Break(BreakStatement {
                         label: None,
@@ -798,6 +804,7 @@ fn enrichment_switch_with_default_and_fallthrough_serde() {
                     argument: Expression::New {
                         callee: Box::new(id("Error")),
                         arguments: vec![str_lit("unknown")],
+                        diagnostic_site: Default::default(),
                     },
                     span: s0(),
                 })],
@@ -827,6 +834,7 @@ fn enrichment_for_in_with_const_binding() {
             }),
             arguments: vec![id("key")],
             span: None,
+            diagnostic_site: Default::default(),
         })),
         span: s0(),
     };
@@ -853,6 +861,7 @@ fn enrichment_for_of_without_binding_kind() {
             }),
             arguments: vec![],
             span: None,
+            diagnostic_site: Default::default(),
         },
         body: Box::new(Statement::Block(block(vec![]))),
         span: s0(),
@@ -921,6 +930,7 @@ fn enrichment_optional_chaining_member_and_call() {
         }),
         arguments: vec![num(1), num(2)],
         span: None,
+        diagnostic_site: Default::default(),
     };
     let json = serde_json::to_string(&expr).unwrap();
     let restored: Expression = serde_json::from_str(&json).unwrap();
@@ -971,6 +981,7 @@ fn enrichment_new_expression_with_no_args() {
     let expr = Expression::New {
         callee: Box::new(id("Map")),
         arguments: vec![],
+        diagnostic_site: Default::default(),
     };
     let json = serde_json::to_string(&expr).unwrap();
     let restored: Expression = serde_json::from_str(&json).unwrap();
@@ -992,6 +1003,7 @@ fn enrichment_object_literal_computed_key() {
             callee: Box::new(id("Symbol")),
             arguments: vec![str_lit("key")],
             span: None,
+            diagnostic_site: Default::default(),
         },
         value: num(42),
         computed: true,
@@ -1103,6 +1115,7 @@ fn enrichment_realistic_module_round_trip() {
                         callee: Box::new(id("useState")),
                         arguments: vec![num(0)],
                         span: None,
+                        diagnostic_site: Default::default(),
                     }),
                     span: span(61, 95),
                 }],
@@ -1120,6 +1133,7 @@ fn enrichment_realistic_module_round_trip() {
                         right: Box::new(num(1)),
                     }],
                     span: None,
+                    diagnostic_site: Default::default(),
                 })],
             )),
             // export default increment;
@@ -1520,6 +1534,7 @@ fn enrichment_conditional_with_call_chains() {
             callee: Box::new(id("x")),
             arguments: vec![],
             span: None,
+            diagnostic_site: Default::default(),
         }),
         alternate: Box::new(Expression::Identifier("x".to_string())),
     };
@@ -1539,6 +1554,7 @@ fn enrichment_object_pattern_property_computed_vs_shorthand() {
             callee: Box::new(id("Symbol")),
             arguments: vec![str_lit("key")],
             span: None,
+            diagnostic_site: Default::default(),
         },
         value: BindingPattern::Identifier("val".to_string()),
         computed: true,
@@ -1568,6 +1584,7 @@ fn enrichment_await_deeply_nested() {
             callee: Box::new(id("fetch")),
             arguments: vec![str_lit("https://example.com")],
             span: None,
+            diagnostic_site: Default::default(),
         }),
     )))));
     let json = serde_json::to_string(&expr).unwrap();
@@ -1635,6 +1652,7 @@ fn enrichment_all_expression_canonical_kinds_unique() {
             callee: Box::new(id("f")),
             arguments: vec![],
             span: None,
+            diagnostic_site: Default::default(),
         },
         Expression::Member {
             object: Box::new(id("o")),
@@ -1646,6 +1664,7 @@ fn enrichment_all_expression_canonical_kinds_unique() {
             callee: Box::new(id("f")),
             arguments: vec![],
             span: None,
+            diagnostic_site: Default::default(),
         },
         Expression::OptionalMember {
             object: Box::new(id("o")),
@@ -1665,6 +1684,7 @@ fn enrichment_all_expression_canonical_kinds_unique() {
         Expression::New {
             callee: Box::new(id("C")),
             arguments: vec![],
+            diagnostic_site: Default::default(),
         },
         Expression::TemplateLiteral {
             quasis: vec!["".to_string()],

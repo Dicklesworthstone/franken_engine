@@ -107,6 +107,7 @@ fn no_halt_used_for_optional_call() {
         callee: Box::new(Expression::Identifier("fn_maybe".into())),
         arguments: vec![Expression::NumericLiteral(1)],
         span: None,
+        diagnostic_site: Default::default(),
     });
     let halt_count = instructions
         .iter()
@@ -166,6 +167,7 @@ fn optional_call_emits_call_or_hostcall_on_non_nullish_path() {
         callee: Box::new(Expression::Identifier("fn_maybe".into())),
         arguments: vec![Expression::NumericLiteral(1)],
         span: None,
+        diagnostic_site: Default::default(),
     });
     let has_call = instructions.iter().any(|i| {
         matches!(
@@ -190,6 +192,7 @@ fn optional_call_emits_load_undefined_on_nullish_path() {
         callee: Box::new(Expression::Identifier("fn_maybe".into())),
         arguments: vec![],
         span: None,
+        diagnostic_site: Default::default(),
     });
     assert!(
         instructions
@@ -251,6 +254,7 @@ fn optional_call_ir3_is_deterministic() {
         callee: Box::new(Expression::Identifier("f".into())),
         arguments: vec![Expression::NumericLiteral(42)],
         span: None,
+        diagnostic_site: Default::default(),
     };
     let a = expr_to_ir3(expr());
     let b = expr_to_ir3(expr());
@@ -288,6 +292,7 @@ fn support_matrix_all_optional_chain_variants_lower_successfully() {
                 callee: Box::new(Expression::Identifier("fn_val".into())),
                 arguments: vec![],
                 span: None,
+                diagnostic_site: Default::default(),
             },
         ),
         (
@@ -299,6 +304,7 @@ fn support_matrix_all_optional_chain_variants_lower_successfully() {
                     Expression::Identifier("b".into()),
                 ],
                 span: None,
+                diagnostic_site: Default::default(),
             },
         ),
         (

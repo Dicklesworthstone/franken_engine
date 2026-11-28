@@ -59,6 +59,7 @@ fn test_simple_constructor_in_function() {
     let constructor_call = Expression::New {
         callee: Box::new(Expression::Identifier("Foo".to_string())),
         arguments: vec![],
+        diagnostic_site: Default::default(),
     };
 
     let func_decl = create_function_with_constructor(constructor_call);
@@ -90,6 +91,7 @@ fn test_constructor_with_arguments() {
                 kind: ObjectPropertyKind::Data,
             }]),
         ],
+        diagnostic_site: Default::default(),
     };
 
     let func_decl = create_function_with_constructor(constructor_call);
@@ -113,11 +115,13 @@ fn test_nested_constructor_calls() {
     let inner_constructor = Expression::New {
         callee: Box::new(Expression::Identifier("Inner".to_string())),
         arguments: vec![],
+        diagnostic_site: Default::default(),
     };
 
     let outer_constructor = Expression::New {
         callee: Box::new(Expression::Identifier("Outer".to_string())),
         arguments: vec![inner_constructor],
+        diagnostic_site: Default::default(),
     };
 
     let func_decl = create_function_with_constructor(outer_constructor);
@@ -142,6 +146,7 @@ fn test_constructor_stored_to_local() {
     let constructor_call = Expression::New {
         callee: Box::new(Expression::Identifier("Foo".to_string())),
         arguments: vec![],
+        diagnostic_site: Default::default(),
     };
 
     // Use assignment to simulate storing to local
@@ -170,6 +175,7 @@ fn test_constructor_as_method_argument() {
     let constructor_call = Expression::New {
         callee: Box::new(Expression::Identifier("Foo".to_string())),
         arguments: vec![],
+        diagnostic_site: Default::default(),
     };
 
     let method_call = Expression::Call {
@@ -181,6 +187,7 @@ fn test_constructor_as_method_argument() {
         }),
         arguments: vec![constructor_call],
         span: None,
+        diagnostic_site: Default::default(),
     };
 
     let func_decl = create_function_with_constructor(method_call);
@@ -208,6 +215,7 @@ fn test_constructor_chain_with_property_access() {
     let constructor_call = Expression::New {
         callee: Box::new(Expression::Identifier("Foo".to_string())),
         arguments: vec![],
+        diagnostic_site: Default::default(),
     };
 
     let property_chain = Expression::Member {
@@ -249,6 +257,7 @@ fn test_constructor_deterministic_lowering() {
             Expression::NumericLiteral(42),
             Expression::StringLiteral("test".to_string().into()),
         ],
+        diagnostic_site: Default::default(),
     };
 
     let func_decl = create_function_with_constructor(constructor_call.clone());

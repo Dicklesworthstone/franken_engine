@@ -16417,6 +16417,21 @@ enum TraceHandoff {
 
 // ExecutionSeed moved to line 2266 as an enum for lazy materialization (PERF-H2.2)
 
+#[derive(Debug, Clone, Copy)]
+struct SuspendedCallFrame {
+    function_index: Option<u32>,
+    return_ip: usize,
+    is_async: bool,
+}
+
+#[derive(Debug, Clone)]
+struct SuspendedStackSegment {
+    module_specifier: Option<String>,
+    generated_artifact: Option<GeneratedFunctionArtifactHandle>,
+    active_ip: usize,
+    frames: Vec<SuspendedCallFrame>,
+}
+
 #[derive(Debug, Clone)]
 struct ModuleExecutionSnapshot {
     accounted_bytes: u64,
@@ -18432,6 +18447,9 @@ pub struct InterpreterCore {
     derived_this_bindings: BTreeMap<u64, DerivedThisBinding>,
     /// Monotonic id allocator for `derived_this_bindings`.
     next_derived_this_binding_id: u64,
+    /// Caller-side stack segments suspended across isolated cross-module,
+    /// inline callback, or generated-function calls (bd-9vouw.502).
+    suspended_caller_stacks: Vec<SuspendedStackSegment>,
     /// Program provenance for closures created by the live interpreter. Test
     /// fixtures that seed the private closure table directly intentionally
     /// have no entry and retain same-module behavior.

@@ -1112,7 +1112,10 @@ fn new_with_a_parenthesised_callee_and_no_argument_list() {
     else {
         panic!("expected an assignment");
     };
-    let Expression::New { callee, arguments } = *right else {
+    let Expression::New {
+        callee, arguments, ..
+    } = *right
+    else {
         panic!("expected a new expression");
     };
     assert!(arguments.is_empty());

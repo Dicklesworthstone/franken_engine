@@ -69,6 +69,7 @@ fn test_module(instructions: Vec<Ir3Instruction>) -> Ir3Module {
         function_lengths: Default::default(),
         function_sources: Default::default(),
         sloppy_functions: Default::default(),
+        instruction_locations: Vec::new(),
     }
 }
 
@@ -87,6 +88,7 @@ fn test_module_with_pool_and_functions(
         function_lengths: Default::default(),
         function_sources: Default::default(),
         sloppy_functions: Default::default(),
+        instruction_locations: Vec::new(),
     }
 }
 

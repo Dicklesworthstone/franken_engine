@@ -1026,6 +1026,7 @@ fn mixed_var_and_expression_statements() {
                 callee: Box::new(Expression::Identifier("String".to_string())),
                 arguments: vec![Expression::Identifier("b".to_string())],
                 span: None,
+                diagnostic_site: Default::default(),
             }),
         ],
     );
@@ -1884,6 +1885,7 @@ fn lowering_call_expression() {
             callee: Box::new(Expression::Identifier("console".to_string())),
             arguments: vec![Expression::StringLiteral("hello".to_string().into())],
             span: None,
+            diagnostic_site: Default::default(),
         })],
     );
     let output = run_full(&ir0);
@@ -1908,6 +1910,7 @@ fn lowering_call_expression_no_args() {
             callee: Box::new(Expression::Identifier("fn".to_string())),
             arguments: vec![],
             span: None,
+            diagnostic_site: Default::default(),
         })],
     );
     let output = run_full(&ir0);
@@ -1926,6 +1929,7 @@ fn lowering_call_expression_multiple_args() {
                 Expression::NumericLiteral(3),
             ],
             span: None,
+            diagnostic_site: Default::default(),
         })],
     );
     let ir1 = lower_ir0_to_ir1(&ir0).unwrap();
@@ -2373,6 +2377,7 @@ fn determinism_for_with_complex_body() {
                 callee: Box::new(Expression::Identifier("log".to_string())),
                 arguments: vec![Expression::Identifier("i".to_string())],
                 span: None,
+                diagnostic_site: Default::default(),
             })]),
         )],
     );
@@ -2772,6 +2777,7 @@ fn witness_invariants_pass_for_expressions() {
                 callee: Box::new(Expression::Identifier("f".to_string())),
                 arguments: vec![Expression::NumericLiteral(1)],
                 span: None,
+                diagnostic_site: Default::default(),
             },
         ),
         (

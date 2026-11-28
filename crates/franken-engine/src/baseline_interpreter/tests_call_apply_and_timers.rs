@@ -30,6 +30,7 @@ mod function_prototype_call_apply_tests_current {
             function_lengths: Default::default(),
             function_sources: Default::default(),
             sloppy_functions: Default::default(),
+            instruction_locations: Vec::new(),
         }
     }
 
@@ -7583,6 +7584,7 @@ mod event_loop_timer_microtask_tests {
             function_lengths: Default::default(),
             function_sources: Default::default(),
             sloppy_functions: Default::default(),
+            instruction_locations: Vec::new(),
         }
     }
 

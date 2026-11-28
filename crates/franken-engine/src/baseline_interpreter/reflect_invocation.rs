@@ -1765,6 +1765,7 @@ mod constructor_property_tests {
                 function_lengths: Default::default(),
                 function_sources: Default::default(),
                 sloppy_functions: Default::default(),
+                instruction_locations: Vec::new(),
             };
             let mut config = InterpreterConfig::quickjs_defaults();
             config.granted_capabilities = [

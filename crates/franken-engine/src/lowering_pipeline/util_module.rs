@@ -817,6 +817,7 @@ pub(crate) fn native_runtime_module_tree(
                         callee: Box::new(Expression::Identifier(intrinsic.into())),
                         arguments: Vec::new(),
                         span: Some(declarator.span),
+                        diagnostic_site: Default::default(),
                     });
                     replaced = true;
                 }
@@ -863,6 +864,7 @@ pub(crate) fn native_runtime_module_tree(
                         callee: Box::new(Expression::Identifier("%NativeStreamModule".into())),
                         arguments: Vec::new(),
                         span: None,
+                        diagnostic_site: Default::default(),
                     };
                     return Ok(());
                 }
@@ -888,6 +890,7 @@ pub(crate) fn native_runtime_module_tree(
             callee: Box::new(Expression::Identifier("%NativeWebStreamsModule".into())),
             arguments: Vec::new(),
             span: Some(span),
+            diagnostic_site: Default::default(),
         };
         let mut replaced = false;
         for statement in &mut rewritten.body {
@@ -1072,6 +1075,7 @@ fn rewrite_module_objects_with_options(
                         callee: Box::new(Expression::Identifier(intrinsic.to_string())),
                         arguments: Vec::new(),
                         span: Some(span),
+                        diagnostic_site: Default::default(),
                     }
                 } else if retain_runtime_sources {
                     module_source_with_runtime_sources(&root, module, true)?
@@ -1744,6 +1748,7 @@ impl Walk for NativeBufferPlatform {
                 callee: Box::new(Expression::Identifier("%NativeBufferPlatform".into())),
                 arguments: Vec::new(),
                 span,
+                diagnostic_site: Default::default(),
             };
             self.0 += 1;
             return Ok(());

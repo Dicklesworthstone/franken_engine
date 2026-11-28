@@ -1917,7 +1917,9 @@ fn walk_expression(state: &mut AnalyzerState, expr: &Expression, span: &SourceSp
             state.await_allowed = prev_await_allowed;
             state.in_concise_method_fn = prev_concise;
         }
-        Expression::New { callee, arguments } => {
+        Expression::New {
+            callee, arguments, ..
+        } => {
             walk_expression(state, callee, span);
             for arg in arguments {
                 walk_expression(state, arg, span);
@@ -2040,12 +2042,13 @@ fn initializer_self_reference(expr: &Expression, targets: &BTreeSet<&str>) -> Op
         } => initializer_self_reference(test, targets)
             .or_else(|| initializer_self_reference(consequent, targets))
             .or_else(|| initializer_self_reference(alternate, targets)),
-        Expression::New { callee, arguments } => initializer_self_reference(callee, targets)
-            .or_else(|| {
-                arguments
-                    .iter()
-                    .find_map(|a| initializer_self_reference(a, targets))
-            }),
+        Expression::New {
+            callee, arguments, ..
+        } => initializer_self_reference(callee, targets).or_else(|| {
+            arguments
+                .iter()
+                .find_map(|a| initializer_self_reference(a, targets))
+        }),
         Expression::Call { .. }
         | Expression::OptionalCall { .. }
         | Expression::Member { .. }
@@ -2215,7 +2218,9 @@ fn collect_identifier_refs(expr: &Expression, out: &mut Vec<String>) {
                 collect_identifier_refs(inner, out);
             }
         }
-        Expression::New { callee, arguments } => {
+        Expression::New {
+            callee, arguments, ..
+        } => {
             collect_identifier_refs(callee, out);
             for arg in arguments {
                 collect_identifier_refs(arg, out);
@@ -4331,6 +4336,7 @@ mod tests {
                         "p".to_string(),
                     )))],
                     span: None,
+                    diagnostic_site: Default::default(),
                 },
                 1,
             )],
@@ -4457,6 +4463,7 @@ mod tests {
                         callee: Box::new(Expression::Identifier("foo".to_string())),
                         arguments: vec![Expression::Identifier("x".to_string())],
                         span: None,
+                        diagnostic_site: Default::default(),
                     },
                     1,
                 ),
@@ -4665,6 +4672,7 @@ mod tests {
                 Expression::NumericLiteral(1),
             ],
             span: None,
+            diagnostic_site: Default::default(),
         };
         let mut refs = Vec::new();
         collect_identifier_refs(&expr, &mut refs);
@@ -4932,6 +4940,7 @@ mod tests {
                 Expression::New {
                     callee: Box::new(Expression::Identifier("Foo".to_string())),
                     arguments: vec![Expression::NumericLiteral(1)],
+                    diagnostic_site: Default::default(),
                 },
                 1,
             )],
@@ -4948,6 +4957,7 @@ mod tests {
                 Expression::New {
                     callee: Box::new(Expression::Identifier("Foo".to_string())),
                     arguments: Vec::new(),
+                    diagnostic_site: Default::default(),
                 },
                 1,
             )],
@@ -5452,6 +5462,7 @@ mod tests {
         let expr = Expression::New {
             callee: Box::new(Expression::Identifier("Cls".to_string())),
             arguments: vec![Expression::Identifier("arg".to_string())],
+            diagnostic_site: Default::default(),
         };
         let mut refs = Vec::new();
         collect_identifier_refs(&expr, &mut refs);
@@ -5496,6 +5507,7 @@ mod tests {
                     arguments: vec![Expression::Await(Box::new(Expression::Identifier(
                         "p".to_string(),
                     )))],
+                    diagnostic_site: Default::default(),
                 },
                 1,
             )],

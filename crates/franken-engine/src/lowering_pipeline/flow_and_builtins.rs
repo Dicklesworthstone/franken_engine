@@ -493,7 +493,9 @@ pub(super) fn expr_contains_matching_member<F: Fn(&Expression) -> bool>(
                     .rev()
                     .any(|node| expr_contains_matching_member(node, is_target))
         }
-        Expression::New { callee, arguments } => {
+        Expression::New {
+            callee, arguments, ..
+        } => {
             expr_contains_matching_member(callee, is_target)
                 || arguments
                     .iter()
@@ -2810,7 +2812,9 @@ pub(super) fn timers_scan_expr_deep<F: Fn(&Expression) -> bool>(
                     .rev()
                     .any(|node| timers_scan_expr_deep(node, base))
         }
-        Expression::New { callee, arguments } => {
+        Expression::New {
+            callee, arguments, ..
+        } => {
             timers_scan_expr_deep(callee, base)
                 || arguments.iter().any(|a| timers_scan_expr_deep(a, base))
         }
@@ -3656,7 +3660,9 @@ pub(super) fn module_alias_expr_contains_unshadowed_usage(
                     .rev()
                     .any(|node| module_alias_expr_contains_unshadowed_usage(node, alias, surface))
         }
-        Expression::New { callee, arguments } => {
+        Expression::New {
+            callee, arguments, ..
+        } => {
             module_alias_expr_contains_unshadowed_usage(callee, alias, surface)
                 || arguments.iter().any(|argument| {
                     module_alias_expr_contains_unshadowed_usage(argument, alias, surface)
@@ -3942,25 +3948,28 @@ pub(super) fn module_alias_expr_has_rejected_use(
                     .iter()
                     .any(|argument| module_alias_expr_has_rejected_use(argument, alias, surface))
         }
-        Expression::New { callee, arguments }
-            if surface == LoweringOnlyModuleAliasSurface::Net
-                && net_alias_member_name(callee, alias) == Some("Socket") =>
+        Expression::New {
+            callee, arguments, ..
+        } if surface == LoweringOnlyModuleAliasSurface::Net
+            && net_alias_member_name(callee, alias) == Some("Socket") =>
         {
             arguments
                 .iter()
                 .any(|argument| module_alias_expr_has_rejected_use(argument, alias, surface))
         }
-        Expression::New { callee, arguments }
-            if surface == LoweringOnlyModuleAliasSurface::Http
-                && module_alias_member_name(callee, alias) == Some("Agent") =>
+        Expression::New {
+            callee, arguments, ..
+        } if surface == LoweringOnlyModuleAliasSurface::Http
+            && module_alias_member_name(callee, alias) == Some("Agent") =>
         {
             arguments
                 .iter()
                 .any(|argument| module_alias_expr_has_rejected_use(argument, alias, surface))
         }
-        Expression::New { callee, arguments }
-            if surface == LoweringOnlyModuleAliasSurface::StreamConstructor
-                && matches!(callee.as_ref(), Expression::Identifier(name) if name == alias) =>
+        Expression::New {
+            callee, arguments, ..
+        } if surface == LoweringOnlyModuleAliasSurface::StreamConstructor
+            && matches!(callee.as_ref(), Expression::Identifier(name) if name == alias) =>
         {
             arguments
                 .iter()
@@ -4228,7 +4237,9 @@ pub(super) fn module_alias_expr_has_rejected_use(
                     .rev()
                     .any(|node| module_alias_expr_has_rejected_use(node, alias, surface))
         }
-        Expression::New { callee, arguments } => {
+        Expression::New {
+            callee, arguments, ..
+        } => {
             module_alias_expr_has_rejected_use(callee, alias, surface)
                 || arguments
                     .iter()
@@ -8830,7 +8841,7 @@ pub(super) fn lower_member_property_key_to_ir1(
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
     label_counter: &mut u32,
-    span_table: &mut Vec<Ir1OpSpanEntry>,
+    span_table: &mut Ir1SpanCollector,
 ) -> Result<Ir1PropertyKey, LoweringPipelineError> {
     if computed {
         lower_expression_to_ir1(

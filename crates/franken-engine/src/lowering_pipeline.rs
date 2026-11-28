@@ -44,9 +44,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::ast::{
     ArrowBody, AssignmentOperator, AssignmentStrictness, BinaryOperator, BindingPattern,
-    BlockStatement, ExportDeclaration, ExportKind, Expression, FunctionParam, ImportClause,
-    MethodDefinition, MethodKind, ObjectPatternProperty, ObjectPropertyKind, ParseGoal, SourceSpan,
-    Statement, UnaryOperator, VariableDeclarationKind, annex_b_function_var_copy,
+    BlockStatement, DiagnosticPosition, ExportDeclaration, ExportKind, Expression, FunctionParam,
+    ImportClause, MethodDefinition, MethodKind, ObjectPatternProperty, ObjectPropertyKind,
+    ParseGoal, SourceSpan, Statement, UnaryOperator, VariableDeclarationKind,
+    annex_b_function_var_copy,
 };
 use crate::capability::{APPLY_HOSTCALL_TARGET_PREFIX, hostcall_result_contract};
 use crate::effect_set::{EffectKind, EffectSet};
@@ -58,15 +59,15 @@ use crate::hash_tiers::ContentHash;
 use crate::ifc_artifacts::{Label, ProofMethod};
 use crate::ir_contract::{
     AccessorKind, BindingId, BindingKind, CapabilityTag, EffectBoundary, FlowAnnotation,
-    GLOBAL_FUNCTION_BINDING_KIND, GLOBAL_VAR_BINDING_KIND, Ir0Module, Ir1Literal, Ir1Module, Ir1Op,
-    Ir1OpSpanEntry, Ir1PropertyKey, Ir2Module, Ir2Op, Ir3FunctionDesc, Ir3Instruction, Ir3Module,
-    IrError, IrLevel, IteratorCloseReason, Reg, RegRange, ResolvedBinding, ScopeId, ScopeKind,
-    ScopeNode, verify_ir0_import_attributes_schema, verify_ir0_script_global_schema,
-    verify_ir1_derived_constructor_schema, verify_ir1_import_attributes_schema,
-    verify_ir1_object_method_schema, verify_ir1_script_global_schema, verify_ir1_source,
-    verify_ir2_derived_constructor_schema, verify_ir2_import_attributes_schema,
-    verify_ir2_object_method_schema, verify_ir2_script_global_schema, verify_ir3_specialization,
-    verify_schema_version,
+    GLOBAL_FUNCTION_BINDING_KIND, GLOBAL_VAR_BINDING_KIND, Ir0Module, Ir1DiagnosticLocations,
+    Ir1Literal, Ir1Module, Ir1Op, Ir1OpLocationEntry, Ir1OpSpanEntry, Ir1PropertyKey, Ir2Module,
+    Ir2Op, Ir3FunctionDesc, Ir3Instruction, Ir3Module, IrError, IrLevel, IteratorCloseReason, Reg,
+    RegRange, ResolvedBinding, ScopeId, ScopeKind, ScopeNode, verify_ir0_import_attributes_schema,
+    verify_ir0_script_global_schema, verify_ir1_derived_constructor_schema,
+    verify_ir1_import_attributes_schema, verify_ir1_object_method_schema,
+    verify_ir1_script_global_schema, verify_ir1_source, verify_ir2_derived_constructor_schema,
+    verify_ir2_import_attributes_schema, verify_ir2_object_method_schema,
+    verify_ir2_script_global_schema, verify_ir3_specialization, verify_schema_version,
 };
 use crate::js_string::JsString;
 use crate::parser::{
@@ -396,7 +397,9 @@ fn collect_lexical_typed_hostcalls(
 
         fn visit_expression(&mut self, expr: &Expression) {
             match expr {
-                Expression::New { callee, arguments } => {
+                Expression::New {
+                    callee, arguments, ..
+                } => {
                     self.visit_expression(callee);
                     for arg in arguments {
                         self.visit_expression(arg);
@@ -2289,12 +2292,18 @@ fn lower_ir0_to_ir1_on_current_stack(
     let mut local_exports: Vec<(String, BindingId)> = Vec::new();
     let mut synthetic_import_index = 0u32;
     let mut label_counter = 0u32;
-    // bd-fqlfw.1.5: expression-span side-table for the module-level op
-    // stream; attached to `ir1.op_spans` below so `lower_ir1_to_ir2` can
-    // stamp `Ir2Op::span`.
-    let mut op_spans: Vec<Ir1OpSpanEntry> = Vec::new();
+    // bd-fqlfw.1.5 + bd-9vouw.502: expression-span and diagnostic-position
+    // side-tables for the module-level op stream; attached to `ir1.op_spans`
+    // and `ir1.diagnostic_locations` below.
+    let mut op_spans = Ir1SpanCollector::default();
 
     for statement in module_statement_order(&ir0.tree.body) {
+        let statement_op_start = ir1.ops.len();
+        let statement_fallback_site = (!matches!(
+            statement,
+            Statement::FunctionDeclaration(_) | Statement::ClassDeclaration(_)
+        ))
+        .then(|| DiagnosticPosition::from_span(*statement.span()));
         match statement {
             Statement::Import(import) => {
                 let specifier = import.source.clone();
@@ -3161,6 +3170,9 @@ fn lower_ir0_to_ir1_on_current_stack(
                 )?;
             }
         }
+        if let Some(site) = statement_fallback_site {
+            op_spans.record_diagnostic_site(statement_op_start, ir1.ops.len(), site);
+        }
     }
 
     // bd-9vouw.222: an export is a binding, not the value it had where the
@@ -3207,14 +3219,16 @@ fn lower_ir0_to_ir1_on_current_stack(
                 arg_count: 0,
             },
         );
-        for entry in &mut op_spans {
+        for entry in &mut op_spans.op_spans {
             entry.op_start += 2;
             entry.op_end += 2;
         }
+        op_spans.diagnostic_locations.shift(2);
     }
     // Diagnostic provenance only: excluded from canonical_value /
     // content_hash / serde, so attaching it never perturbs IR identity.
-    ir1.op_spans = op_spans;
+    ir1.op_spans = op_spans.op_spans;
+    ir1.diagnostic_locations = op_spans.diagnostic_locations;
 
     verify_ir1_source(&ir1, &ir0_hash).map_err(lowering_error_from_ir_error)?;
 
@@ -4318,7 +4332,9 @@ impl<'a> MentionedNames<'a> {
                 self.expression(consequent);
                 self.expression(alternate);
             }
-            Expression::New { callee, arguments } => {
+            Expression::New {
+                callee, arguments, ..
+            } => {
                 self.expression(callee);
                 for argument in arguments {
                     self.expression(argument);
@@ -4920,7 +4936,7 @@ fn lower_destructuring_to_ir1(
     binding_index: &mut BindingId,
     scope_id: ScopeId,
     label_counter: &mut u32,
-    span_table: &mut Vec<Ir1OpSpanEntry>,
+    span_table: &mut Ir1SpanCollector,
     target_store: DestructuringTargetStore,
     prepared_status: Option<PreparedDynamicNameStatus>,
 ) -> Result<(), LoweringPipelineError> {
@@ -5364,7 +5380,7 @@ fn lower_destructuring_assignment_element_to_ir1(
     binding_index: &mut BindingId,
     scope_id: ScopeId,
     label_counter: &mut u32,
-    span_table: &mut Vec<Ir1OpSpanEntry>,
+    span_table: &mut Ir1SpanCollector,
 ) -> Result<(), LoweringPipelineError> {
     let (target, default) = match element {
         Expression::Assignment {
@@ -5593,7 +5609,7 @@ fn lower_array_assignment_pattern_to_ir1(
     binding_index: &mut BindingId,
     scope_id: ScopeId,
     label_counter: &mut u32,
-    span_table: &mut Vec<Ir1OpSpanEntry>,
+    span_table: &mut Ir1SpanCollector,
 ) -> Result<(), LoweringPipelineError> {
     let iterator = DestructuringIteratorScope::begin(
         source_bid,
@@ -5669,7 +5685,7 @@ fn lower_object_assignment_pattern_to_ir1(
     binding_index: &mut BindingId,
     scope_id: ScopeId,
     label_counter: &mut u32,
-    span_table: &mut Vec<Ir1OpSpanEntry>,
+    span_table: &mut Ir1SpanCollector,
 ) -> Result<(), LoweringPipelineError> {
     ops.push(Ir1Op::LoadBinding {
         binding_id: source_bid,
@@ -5901,6 +5917,27 @@ fn push_generator_prologue_end(body_ops: &mut Vec<Ir1Op>) {
     body_ops.push(Ir1Op::Discard);
 }
 
+#[derive(Default)]
+struct Ir1SpanCollector {
+    op_spans: Vec<Ir1OpSpanEntry>,
+    diagnostic_locations: Ir1DiagnosticLocations,
+}
+
+impl Ir1SpanCollector {
+    fn record_diagnostic_site(&mut self, op_start: usize, op_end: usize, site: DiagnosticPosition) {
+        if op_end > op_start && site.is_known() {
+            self.diagnostic_locations
+                .op_locations
+                .push(Ir1OpLocationEntry {
+                    op_start,
+                    op_end,
+                    line: site.line,
+                    column: site.column,
+                });
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lower_function_parameter_prologue(
     destructure_params: &[(String, &BindingPattern)],
@@ -5913,6 +5950,7 @@ fn lower_function_parameter_prologue(
     body_binding_index: &mut BindingId,
     body_scope: ScopeId,
     body_label_counter: &mut u32,
+    span_table: &mut Ir1SpanCollector,
 ) -> Result<ParameterPrologueState, LoweringPipelineError> {
     if destructure_params.is_empty() {
         return Ok(ParameterPrologueState::default());
@@ -5953,7 +5991,7 @@ fn lower_function_parameter_prologue(
             body_binding_index,
             body_scope,
             body_label_counter,
-            &mut Vec::new(),
+            span_table,
             DestructuringTargetStore::Assign,
             None,
         )?;
@@ -6030,7 +6068,7 @@ fn lower_statement_to_ir1(
     binding_index: &mut BindingId,
     scope_id: ScopeId,
     label_counter: &mut u32,
-    span_table: &mut Vec<Ir1OpSpanEntry>,
+    span_table: &mut Ir1SpanCollector,
 ) -> Result<(), LoweringPipelineError> {
     lower_statement_to_ir1_with_flow(
         statement,
@@ -6179,7 +6217,7 @@ fn lower_finalizer_body_isolated(
     binding_index: &mut BindingId,
     scope_id: ScopeId,
     label_counter: &mut u32,
-    span_table: &mut Vec<Ir1OpSpanEntry>,
+    span_table: &mut Ir1SpanCollector,
     control_flow: ControlFlowTargets,
     label_ctx: &LabelContext,
 ) -> Result<(), LoweringPipelineError> {
@@ -6217,7 +6255,7 @@ fn lower_statement_to_ir1_with_flow(
     binding_index: &mut BindingId,
     scope_id: ScopeId,
     label_counter: &mut u32,
-    span_table: &mut Vec<Ir1OpSpanEntry>,
+    span_table: &mut Ir1SpanCollector,
     control_flow: ControlFlowTargets,
     label_ctx: &LabelContext,
 ) -> Result<(), LoweringPipelineError> {
@@ -8368,6 +8406,7 @@ fn lower_statement_to_ir1_with_flow(
                 &mut body_binding_index,
                 body_scope,
             )?;
+            let mut body_spans = Ir1SpanCollector::default();
             let parameter_prologue = lower_function_parameter_prologue(
                 &destructure_params,
                 None,
@@ -8379,6 +8418,7 @@ fn lower_statement_to_ir1_with_flow(
                 &mut body_binding_index,
                 body_scope,
                 &mut body_label_counter,
+                &mut body_spans,
             )?;
             let pre_lower_names = prepare_function_body_bindings(
                 Some(&func.body.body),
@@ -8402,7 +8442,7 @@ fn lower_statement_to_ir1_with_flow(
                     &mut body_binding_index,
                     body_scope,
                     &mut body_label_counter,
-                    &mut Vec::new(),
+                    &mut body_spans,
                 )?;
             }
             // Ensure body ends with a return.
@@ -8441,6 +8481,7 @@ fn lower_statement_to_ir1_with_flow(
                 binding_lookup,
                 &parameter_prologue,
                 None,
+                &mut body_spans.diagnostic_locations,
             );
             let child_captured_locals =
                 collect_child_captured_locals(&body_lookup, &free_vars, &free_var_ids);
@@ -8467,6 +8508,12 @@ fn lower_statement_to_ir1_with_flow(
                 source_text: func.source_text.clone(),
                 sloppy: !func.strict,
             });
+            if !body_spans.diagnostic_locations.is_empty() {
+                span_table
+                    .diagnostic_locations
+                    .nested_functions
+                    .insert(ops.len() - 1, body_spans.diagnostic_locations);
+            }
             ops.push(Ir1Op::Pop);
         }
         Statement::ClassDeclaration(cls) => {
@@ -8547,6 +8594,7 @@ fn lower_statement_to_ir1_with_flow(
                 body_scope,
             )?;
             emit_class_call_check(&mut body_ops, &class_name, &mut body_label_counter);
+            let mut body_spans = Ir1SpanCollector::default();
             let parameter_prologue = lower_function_parameter_prologue(
                 &destructure_params,
                 Some(&class_name),
@@ -8558,6 +8606,7 @@ fn lower_statement_to_ir1_with_flow(
                 &mut body_binding_index,
                 body_scope,
                 &mut body_label_counter,
+                &mut body_spans,
             )?;
             let class_mentions = MentionedNames::of_class(
                 cls.name.as_deref(),
@@ -8585,7 +8634,7 @@ fn lower_statement_to_ir1_with_flow(
                         &mut body_binding_index,
                         body_scope,
                         &mut body_label_counter,
-                        &mut Vec::new(),
+                        &mut body_spans,
                     )?;
                 }
             }
@@ -8629,6 +8678,7 @@ fn lower_statement_to_ir1_with_flow(
                 binding_lookup,
                 &parameter_prologue,
                 Some(&class_name),
+                &mut body_spans.diagnostic_locations,
             );
             let ctor_child_captured_locals =
                 collect_child_captured_locals(&body_lookup, &ctor_free_vars, &ctor_free_var_ids);
@@ -8654,6 +8704,12 @@ fn lower_statement_to_ir1_with_flow(
                 source_text: cls.source_text.clone(),
                 sloppy: false,
             });
+            if !body_spans.diagnostic_locations.is_empty() {
+                span_table
+                    .diagnostic_locations
+                    .nested_functions
+                    .insert(ops.len() - 1, body_spans.diagnostic_locations);
+            }
             // Discard (not Pop): the class binding is in r0 when the class is the
             // first top-level binding, but a SECOND class's DeclareFunction Pop
             // would emit the completion Move dst:0 and clobber the first binding
@@ -8810,6 +8866,7 @@ fn lower_statement_to_ir1_with_flow(
                     &mut m_binding_index,
                     m_scope,
                 )?;
+                let mut m_spans = Ir1SpanCollector::default();
                 let parameter_prologue = lower_function_parameter_prologue(
                     &m_destructure_params,
                     None,
@@ -8821,6 +8878,7 @@ fn lower_statement_to_ir1_with_flow(
                     &mut m_binding_index,
                     m_scope,
                     &mut m_label_counter,
+                    &mut m_spans,
                 )?;
                 // The member's own mentions with the class-level ones: the
                 // whole class's set cost each member the size of the class,
@@ -8852,7 +8910,7 @@ fn lower_statement_to_ir1_with_flow(
                         &mut m_binding_index,
                         m_scope,
                         &mut m_label_counter,
-                        &mut Vec::new(),
+                        &mut m_spans,
                     )?;
                 }
                 name_class_field_initializer(method, &mut m_body_ops, &method_name);
@@ -8931,6 +8989,7 @@ fn lower_statement_to_ir1_with_flow(
                     binding_lookup,
                     &parameter_prologue,
                     None,
+                    &mut m_spans.diagnostic_locations,
                 );
                 let m_child_captured_locals = collect_child_captured_locals(
                     &m_lookup,
@@ -8959,6 +9018,12 @@ fn lower_statement_to_ir1_with_flow(
                     source_text: method.source_text.clone(),
                     sloppy: false,
                 });
+                if !m_spans.diagnostic_locations.is_empty() {
+                    span_table
+                        .diagnostic_locations
+                        .nested_functions
+                        .insert(ops.len() - 1, m_spans.diagnostic_locations);
+                }
 
                 match (class_element_record_kind(method), method.kind) {
                     // [target, key, function, kind]: fields, static blocks
@@ -9007,7 +9072,7 @@ fn lower_switch_to_ir1(
     binding_index: &mut BindingId,
     scope_id: ScopeId,
     label_counter: &mut u32,
-    span_table: &mut Vec<Ir1OpSpanEntry>,
+    span_table: &mut Ir1SpanCollector,
     control_flow: ControlFlowTargets,
     label_ctx: &LabelContext,
 ) -> Result<(), LoweringPipelineError> {
@@ -9236,6 +9301,7 @@ fn lower_ir1_to_ir2_with_input_hash(
         .into_iter()
         .map(CapabilityTag)
         .collect();
+    ir2.diagnostic_locations = ir1.diagnostic_locations.clone();
     let flow_metrics = infer_ir2_flow_annotations(&mut ir2, host_io_exception_provenance)?;
 
     let source_hash_matches = ir2.header.source_hash.as_ref() == Some(&ir1_hash);
@@ -9744,6 +9810,8 @@ fn lower_ir2_to_ir3_with_input_hash(
         /// A named function expression whose own name the body mentions:
         /// that name is the closure's immutable self binding (bd-9vouw.331).
         self_capture: bool,
+        /// Diagnostic `(line, column)` table for ops in this body (bd-9vouw.502).
+        diagnostic_locations: Option<&'a Ir1DiagnosticLocations>,
     }
     let mut deferred_functions = Vec::<DeferredFunction<'_>>::new();
 
@@ -10257,7 +10325,12 @@ fn lower_ir2_to_ir3_with_input_hash(
     let mut next_loop_hoist = 0usize;
     let mut hoisted_constants: Vec<(Ir1Literal, Reg)> = Vec::new();
     let mut hoisted_until = 0usize;
+    let top_diagnostic_locations = ir2.diagnostic_locations.resolve_ops(ir2.ops.len());
+    let mut pending_top_location: Option<(usize, u32, u32)> = None;
     for (op_index, op) in ir2.ops.iter().enumerate() {
+        if let Some((start, line, col)) = pending_top_location.take() {
+            ir3.record_instruction_location(start, ir3.instructions.len(), line, col);
+        }
         prune_iterator_anchors(&mut iterator_anchors, &value_stack);
         // A short-lived temporary's register is free once its last
         // reference (the previous op) has been lowered.
@@ -10327,6 +10400,9 @@ fn lower_ir2_to_ir3_with_input_hash(
             // Loaded before the loop (bd-9vouw.496).
             value_stack.push(register);
             continue;
+        }
+        if let Some((line, col)) = top_diagnostic_locations.get(op_index).copied().flatten() {
+            pending_top_location = Some((ir3.instructions.len(), line, col));
         }
         if matches!(op.effect, EffectBoundary::HostcallEffect) {
             let capability = op
@@ -11914,6 +11990,10 @@ fn lower_ir2_to_ir3_with_input_hash(
                         source_text: source_text.as_ref(),
                         sloppy: *sloppy,
                         self_capture: false,
+                        diagnostic_locations: ir2
+                            .diagnostic_locations
+                            .nested_functions
+                            .get(&op_index),
                     });
                     if *is_generator && *is_async {
                         ir3.instructions.push(Ir3Instruction::CreateAsyncGenerator {
@@ -12060,6 +12140,7 @@ fn lower_ir2_to_ir3_with_input_hash(
                     source_text: source_text.as_ref(),
                     sloppy: *sloppy,
                     self_capture: self_capture_name.is_some(),
+                    diagnostic_locations: ir2.diagnostic_locations.nested_functions.get(&op_index),
                 });
                 if *is_generator && *is_async {
                     ir3.instructions.push(Ir3Instruction::CreateAsyncGenerator {
@@ -12360,6 +12441,9 @@ fn lower_ir2_to_ir3_with_input_hash(
             }
         }
     }
+    if let Some((start, line, col)) = pending_top_location.take() {
+        ir3.record_instruction_location(start, ir3.instructions.len(), line, col);
+    }
 
     for pending_jump in pending_jumps {
         match pending_jump {
@@ -12518,6 +12602,7 @@ fn lower_ir2_to_ir3_with_input_hash(
             source_text: fn_source_text,
             sloppy: fn_sloppy,
             self_capture: fn_self_capture,
+            diagnostic_locations: fn_diagnostic_locations,
         } = deferred_functions[deferred_idx];
         // The queue entry is Copy because it contains only immutable views and
         // scalar metadata. Releasing the vector borrow here lets nested bodies
@@ -13041,7 +13126,14 @@ fn lower_ir2_to_ir3_with_input_hash(
         let mut fn_next_loop_hoist = 0usize;
         let mut fn_hoisted_constants: Vec<(Ir1Literal, Reg)> = Vec::new();
         let mut fn_hoisted_until = 0usize;
+        let fn_resolved_locations = fn_diagnostic_locations
+            .map(|locs| locs.resolve_ops(body_ops.len()))
+            .unwrap_or_default();
+        let mut pending_fn_location: Option<(usize, u32, u32)> = None;
         for (op_index, ir2_op) in annotated_body_ops.iter().enumerate() {
+            if let Some((start, line, col)) = pending_fn_location.take() {
+                ir3.record_instruction_location(start, ir3.instructions.len(), line, col);
+            }
             prune_iterator_anchors(&mut fn_iterator_anchors, &fn_value_stack);
             // A short-lived local's register is free once its last reference
             // (the previous op) has been lowered.
@@ -13105,6 +13197,9 @@ fn lower_ir2_to_ir3_with_input_hash(
                 // Loaded before the loop (bd-9vouw.496).
                 fn_value_stack.push(register);
                 continue;
+            }
+            if let Some((line, col)) = fn_resolved_locations.get(op_index).copied().flatten() {
+                pending_fn_location = Some((ir3.instructions.len(), line, col));
             }
             // Borrow the immutable `'a` op slice for pattern destructuring so
             // nested `DeclareFunction` / `CreateFunction` views pushed onto
@@ -14393,6 +14488,8 @@ fn lower_ir2_to_ir3_with_input_hash(
                         source_text: inner_source_text.as_ref(),
                         sloppy: *inner_sloppy,
                         self_capture: false,
+                        diagnostic_locations: fn_diagnostic_locations
+                            .and_then(|locs| locs.nested_functions.get(&op_index)),
                     });
                     if *inner_gen && *inner_async {
                         ir3.instructions.push(Ir3Instruction::CreateAsyncGenerator {
@@ -14532,6 +14629,8 @@ fn lower_ir2_to_ir3_with_input_hash(
                         source_text: inner_source_text.as_ref(),
                         sloppy: *inner_sloppy,
                         self_capture: self_capture_name.is_some(),
+                        diagnostic_locations: fn_diagnostic_locations
+                            .and_then(|locs| locs.nested_functions.get(&op_index)),
                     });
                     if *inner_gen && *inner_async {
                         ir3.instructions.push(Ir3Instruction::CreateAsyncGenerator {
@@ -14969,6 +15068,9 @@ fn lower_ir2_to_ir3_with_input_hash(
                     fn_value_stack.push(dst);
                 }
             }
+        }
+        if let Some((start, line, col)) = pending_fn_location.take() {
+            ir3.record_instruction_location(start, ir3.instructions.len(), line, col);
         }
 
         // Ensure function body ends with Return.
@@ -15987,7 +16089,7 @@ fn lower_super_member_assignment(
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
     label_counter: &mut u32,
-    span_table: &mut Vec<Ir1OpSpanEntry>,
+    span_table: &mut Ir1SpanCollector,
 ) -> Result<(), LoweringPipelineError> {
     let temporary = |purpose: &str,
                      bindings: &mut Vec<ResolvedBinding>,
@@ -16296,6 +16398,7 @@ fn rewrite_unresolved_function_body_loads(
     outer_lookup: &BTreeMap<String, BindingId>,
     parameter_prologue: &ParameterPrologueState,
     self_name: Option<&str>,
+    diagnostic_locations: &mut Ir1DiagnosticLocations,
 ) -> Vec<(String, BindingId)> {
     let mut locally_defined_ids = BTreeSet::new();
     for op in body_ops.iter() {
@@ -16413,7 +16516,13 @@ fn rewrite_unresolved_function_body_loads(
         .collect();
 
     let mut rewritten = Vec::with_capacity(body_ops.len());
+    let mut index_map = if diagnostic_locations.is_empty() {
+        Vec::new()
+    } else {
+        Vec::with_capacity(body_ops.len())
+    };
     for index in 0..body_ops.len() {
+        let new_start = rewritten.len();
         if let Ir1Op::LoadBinding { binding_id } = &body_ops[index]
             && let Some(name) = unresolved_by_id.get(binding_id)
             && !runtime_global_ids.contains(binding_id)
@@ -16426,11 +16535,20 @@ fn rewrite_unresolved_function_body_loads(
             )
         {
             emit_reference_error_throw(&mut rewritten, name);
+            if !diagnostic_locations.is_empty() {
+                index_map.push((new_start, rewritten.len()));
+            }
             continue;
         }
         rewritten.push(body_ops[index].clone());
+        if !diagnostic_locations.is_empty() {
+            index_map.push((new_start, rewritten.len()));
+        }
     }
     *body_ops = rewritten;
+    if !index_map.is_empty() {
+        diagnostic_locations.remap(&index_map);
+    }
     runtime_global_loads.extend(commonjs_wrapper_loads);
     runtime_global_loads
 }
@@ -16562,7 +16680,7 @@ fn lower_typeof_operand_suppressing_ambient(
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
     label_counter: &mut u32,
-    span_table: &mut Vec<Ir1OpSpanEntry>,
+    span_table: &mut Ir1SpanCollector,
 ) -> Result<bool, LoweringPipelineError> {
     if is_process_next_tick_read(argument, binding_lookup) {
         ops.push(Ir1Op::HostCall {
@@ -16753,7 +16871,7 @@ fn lower_spread_apply_hostcall_to_ir1(
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
     label_counter: &mut u32,
-    span_table: &mut Vec<Ir1OpSpanEntry>,
+    span_table: &mut Ir1SpanCollector,
 ) -> Result<(), LoweringPipelineError> {
     ops.push(Ir1Op::LoadLiteral {
         value: Ir1Literal::String(capability.into()),
@@ -17142,7 +17260,7 @@ fn lower_member_call_to_ir1(
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
     label_counter: &mut u32,
-    span_table: &mut Vec<Ir1OpSpanEntry>,
+    span_table: &mut Ir1SpanCollector,
 ) -> Result<(), LoweringPipelineError> {
     check_member_ambient_authority_violation(
         object,
@@ -17237,7 +17355,7 @@ fn lower_member_spread_call_to_reflect_apply(
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
     label_counter: &mut u32,
-    span_table: &mut Vec<Ir1OpSpanEntry>,
+    span_table: &mut Ir1SpanCollector,
 ) -> Result<(), LoweringPipelineError> {
     let receiver_binding = alloc_internal_binding(
         bindings,
@@ -17309,7 +17427,7 @@ fn lower_optional_member_spread_call_to_reflect_apply(
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
     label_counter: &mut u32,
-    span_table: &mut Vec<Ir1OpSpanEntry>,
+    span_table: &mut Ir1SpanCollector,
 ) -> Result<(), LoweringPipelineError> {
     let temp_obj = alloc_internal_binding(
         bindings,
@@ -17420,6 +17538,7 @@ enum OptionalChainLink<'a> {
         callee: &'a Expression,
         arguments: &'a [Expression],
         optional: bool,
+        diagnostic_site: DiagnosticPosition,
     },
 }
 
@@ -17463,7 +17582,7 @@ fn try_lower_optional_chain_to_ir1(
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
     label_counter: &mut u32,
-    span_table: &mut Vec<Ir1OpSpanEntry>,
+    span_table: &mut Ir1SpanCollector,
 ) -> Result<bool, LoweringPipelineError> {
     let mut links = Vec::new();
     let mut node = expression;
@@ -17498,22 +17617,30 @@ fn try_lower_optional_chain_to_ir1(
                 node = object.as_ref();
             }
             Expression::Call {
-                callee, arguments, ..
+                callee,
+                arguments,
+                diagnostic_site,
+                ..
             } => {
                 links.push(OptionalChainLink::Call {
                     callee,
                     arguments,
                     optional: false,
+                    diagnostic_site: *diagnostic_site,
                 });
                 node = callee.as_ref();
             }
             Expression::OptionalCall {
-                callee, arguments, ..
+                callee,
+                arguments,
+                diagnostic_site,
+                ..
             } => {
                 links.push(OptionalChainLink::Call {
                     callee,
                     arguments,
                     optional: true,
+                    diagnostic_site: *diagnostic_site,
                 });
                 node = callee.as_ref();
             }
@@ -17653,7 +17780,12 @@ fn try_lower_optional_chain_to_ir1(
                     ops.push(Ir1Op::GetProperty { key });
                 }
             }
-            OptionalChainLink::Call { arguments, .. } => {
+            OptionalChainLink::Call {
+                arguments,
+                diagnostic_site,
+                ..
+            } => {
+                let call_op_start = ops.len();
                 let method_receiver = receiver.take();
                 if let Some(receiver_binding) = method_receiver {
                     ops.push(Ir1Op::LoadBinding {
@@ -17685,6 +17817,7 @@ fn try_lower_optional_chain_to_ir1(
                         capability: "builtin:ReflectApply".to_string(),
                         arg_count: 3,
                     });
+                    span_table.record_diagnostic_site(call_op_start, ops.len(), diagnostic_site);
                     continue;
                 }
                 for argument in arguments {
@@ -17710,6 +17843,7 @@ fn try_lower_optional_chain_to_ir1(
                 } else {
                     Ir1Op::Call { arg_count }
                 });
+                span_table.record_diagnostic_site(call_op_start, ops.len(), diagnostic_site);
             }
         }
     }
@@ -17746,7 +17880,7 @@ struct PostfixChainLowerCtx<'a> {
     binding_index: &'a mut BindingId,
     root_scope_id: ScopeId,
     label_counter: &'a mut u32,
-    span_table: &'a mut Vec<Ir1OpSpanEntry>,
+    span_table: &'a mut Ir1SpanCollector,
 }
 
 /// Iteratively lower long plain member/call chains (`o.add(0,0).add(1,1)...`,
@@ -17782,6 +17916,7 @@ fn try_lower_postfix_chain_to_ir1(
             expr: &'a Expression,
             arguments: &'a [Expression],
             span: Option<crate::ast::SourceSpan>,
+            diagnostic_site: DiagnosticPosition,
         },
     }
 
@@ -17816,6 +17951,7 @@ fn try_lower_postfix_chain_to_ir1(
                 callee,
                 arguments,
                 span,
+                diagnostic_site,
             } => {
                 if sequence_iife_operands(node).is_some() {
                     break;
@@ -17824,6 +17960,7 @@ fn try_lower_postfix_chain_to_ir1(
                     expr: node,
                     arguments: arguments.as_slice(),
                     span: *span,
+                    diagnostic_site: *diagnostic_site,
                 });
                 node = callee.as_ref();
             }
@@ -17872,6 +18009,7 @@ fn try_lower_postfix_chain_to_ir1(
                 Some(PlainPostfixLink::Call {
                     arguments,
                     span: call_span,
+                    diagnostic_site: call_diagnostic_site,
                     ..
                 }),
             ) => {
@@ -18066,12 +18204,13 @@ fn try_lower_postfix_chain_to_ir1(
                 if let Some(span) = *call_span
                     && ops.len() > call_op_start
                 {
-                    span_table.push(Ir1OpSpanEntry {
+                    span_table.op_spans.push(Ir1OpSpanEntry {
                         op_start: call_op_start,
                         op_end: ops.len(),
                         span,
                     });
                 }
+                span_table.record_diagnostic_site(call_op_start, ops.len(), *call_diagnostic_site);
                 i += 2;
             }
             (
@@ -18111,7 +18250,7 @@ fn try_lower_postfix_chain_to_ir1(
                 if let Some(span) = *member_span
                     && ops.len() > member_op_start
                 {
-                    span_table.push(Ir1OpSpanEntry {
+                    span_table.op_spans.push(Ir1OpSpanEntry {
                         op_start: member_op_start,
                         op_end: ops.len(),
                         span,
@@ -18123,6 +18262,7 @@ fn try_lower_postfix_chain_to_ir1(
                 PlainPostfixLink::Call {
                     arguments,
                     span: call_span,
+                    diagnostic_site: call_diagnostic_site,
                     ..
                 },
                 _,
@@ -18174,12 +18314,13 @@ fn try_lower_postfix_chain_to_ir1(
                 if let Some(span) = *call_span
                     && ops.len() > call_op_start
                 {
-                    span_table.push(Ir1OpSpanEntry {
+                    span_table.op_spans.push(Ir1OpSpanEntry {
                         op_start: call_op_start,
                         op_end: ops.len(),
                         span,
                     });
                 }
+                span_table.record_diagnostic_site(call_op_start, ops.len(), *call_diagnostic_site);
                 i += 1;
             }
         }
@@ -18209,7 +18350,7 @@ fn lower_expression_to_ir1(
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
     label_counter: &mut u32,
-    span_table: &mut Vec<Ir1OpSpanEntry>,
+    span_table: &mut Ir1SpanCollector,
 ) -> Result<(), LoweringPipelineError> {
     let expression_span = match expression {
         Expression::Call { span, .. }
@@ -18217,6 +18358,18 @@ fn lower_expression_to_ir1(
         | Expression::Member { span, .. }
         | Expression::OptionalMember { span, .. } => *span,
         _ => None,
+    };
+    let diagnostic_site = match expression {
+        Expression::Call {
+            diagnostic_site, ..
+        }
+        | Expression::OptionalCall {
+            diagnostic_site, ..
+        }
+        | Expression::New {
+            diagnostic_site, ..
+        } => *diagnostic_site,
+        _ => DiagnosticPosition::default(),
     };
     let op_start = ops.len();
     let lowered_by_stack_bounded_helper =
@@ -18248,6 +18401,7 @@ fn lower_expression_to_ir1(
                 binding_lookup,
                 binding_index,
                 root_scope_id,
+                span_table,
             )?
             || try_lower_simple_binary_expression_to_ir1(
                 expression,
@@ -18304,16 +18458,17 @@ fn lower_expression_to_ir1(
             span_table,
         )?;
     }
-    if let Some(span) = expression_span {
-        let op_end = ops.len();
-        if op_end > op_start {
-            span_table.push(Ir1OpSpanEntry {
-                op_start,
-                op_end,
-                span,
-            });
-        }
+    let op_end = ops.len();
+    if let Some(span) = expression_span
+        && op_end > op_start
+    {
+        span_table.op_spans.push(Ir1OpSpanEntry {
+            op_start,
+            op_end,
+            span,
+        });
     }
+    span_table.record_diagnostic_site(op_start, op_end, diagnostic_site);
     Ok(())
 }
 
@@ -18479,6 +18634,7 @@ fn try_lower_arrow_expression_to_ir1(
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
+    span_table: &mut Ir1SpanCollector,
 ) -> Result<bool, LoweringPipelineError> {
     let Expression::ArrowFunction {
         params,
@@ -18535,6 +18691,7 @@ fn try_lower_arrow_expression_to_ir1(
         &mut body_binding_index,
         body_scope,
     )?;
+    let mut body_spans = Ir1SpanCollector::default();
     let parameter_prologue = lower_function_parameter_prologue(
         &destructure_params,
         None,
@@ -18546,6 +18703,7 @@ fn try_lower_arrow_expression_to_ir1(
         &mut body_binding_index,
         body_scope,
         &mut body_label_counter,
+        &mut body_spans,
     )?;
     let body_statements = match body {
         ArrowBody::Block(block) => Some(block.body.as_slice()),
@@ -18570,7 +18728,7 @@ fn try_lower_arrow_expression_to_ir1(
             &mut body_binding_index,
             body_scope,
             &mut body_label_counter,
-            &mut Vec::new(),
+            &mut body_spans,
         )?,
         ArrowBody::Block(block) => {
             // Function declarations are hoisted (ES2020 14.1.22
@@ -18585,7 +18743,7 @@ fn try_lower_arrow_expression_to_ir1(
                     &mut body_binding_index,
                     body_scope,
                     &mut body_label_counter,
-                    &mut Vec::new(),
+                    &mut body_spans,
                 )?;
             }
         }
@@ -18623,6 +18781,7 @@ fn try_lower_arrow_expression_to_ir1(
         binding_lookup,
         &parameter_prologue,
         None,
+        &mut body_spans.diagnostic_locations,
     );
     let arrow_child_captured_locals =
         collect_child_captured_locals(&body_lookup, &arrow_free_vars, &arrow_free_var_ids);
@@ -18648,6 +18807,12 @@ fn try_lower_arrow_expression_to_ir1(
         source_text: source_text.clone(),
         sloppy: false,
     });
+    if !body_spans.diagnostic_locations.is_empty() {
+        span_table
+            .diagnostic_locations
+            .nested_functions
+            .insert(ops.len() - 1, body_spans.diagnostic_locations);
+    }
     Ok(true)
 }
 
@@ -18727,7 +18892,7 @@ fn try_lower_sequence_iife_to_ir1(
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
     label_counter: &mut u32,
-    span_table: &mut Vec<Ir1OpSpanEntry>,
+    span_table: &mut Ir1SpanCollector,
 ) -> Result<bool, LoweringPipelineError> {
     if sequence_iife_operands(expression).is_none() {
         return Ok(false);
@@ -18776,7 +18941,7 @@ fn try_lower_simple_binary_expression_to_ir1(
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
     label_counter: &mut u32,
-    span_table: &mut Vec<Ir1OpSpanEntry>,
+    span_table: &mut Ir1SpanCollector,
 ) -> Result<bool, LoweringPipelineError> {
     let Expression::Binary { operator, .. } = expression else {
         return Ok(false);
@@ -18858,7 +19023,7 @@ fn try_lower_net_expression_to_ir1(
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
     label_counter: &mut u32,
-    span_table: &mut Vec<Ir1OpSpanEntry>,
+    span_table: &mut Ir1SpanCollector,
 ) -> Result<bool, LoweringPipelineError> {
     let (arguments, capability) = match expression {
         Expression::Call {
@@ -18883,14 +19048,14 @@ fn try_lower_net_expression_to_ir1(
             };
             (arguments.as_slice(), capability)
         }
-        Expression::New { callee, arguments }
-            if net_socket_constructor_capability(callee, binding_lookup).is_some() =>
-        {
+        Expression::New {
+            callee, arguments, ..
+        } if net_socket_constructor_capability(callee, binding_lookup).is_some() => {
             (arguments.as_slice(), "builtin:NetSocket")
         }
-        Expression::New { callee, arguments }
-            if http_agent_constructor_capability(callee, binding_lookup).is_some() =>
-        {
+        Expression::New {
+            callee, arguments, ..
+        } if http_agent_constructor_capability(callee, binding_lookup).is_some() => {
             (arguments.as_slice(), "builtin:HttpAgent")
         }
         _ => return Ok(false),
@@ -18939,7 +19104,7 @@ fn try_lower_logical_expression_to_ir1(
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
     label_counter: &mut u32,
-    span_table: &mut Vec<Ir1OpSpanEntry>,
+    span_table: &mut Ir1SpanCollector,
 ) -> Result<bool, LoweringPipelineError> {
     let Expression::Binary { operator, .. } = expression else {
         return Ok(false);
@@ -19056,7 +19221,7 @@ fn lower_expression_to_ir1_inner(
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
     label_counter: &mut u32,
-    span_table: &mut Vec<Ir1OpSpanEntry>,
+    span_table: &mut Ir1SpanCollector,
 ) -> Result<(), LoweringPipelineError> {
     match expression {
         Expression::Identifier(name) => {
@@ -20516,6 +20681,7 @@ fn lower_expression_to_ir1_inner(
             callee,
             arguments,
             span,
+            ..
         } => {
             if matches!(callee.as_ref(), Expression::Super) {
                 // `super(...args)`: ConstructSuper takes a fixed argument
@@ -23390,6 +23556,7 @@ fn lower_expression_to_ir1_inner(
                 binding_lookup,
                 binding_index,
                 root_scope_id,
+                span_table,
             )?;
             debug_assert!(
                 lowered,
@@ -23468,6 +23635,7 @@ fn lower_expression_to_ir1_inner(
                 &mut body_binding_index,
                 body_scope,
             )?;
+            let mut body_spans = Ir1SpanCollector::default();
             let parameter_prologue = lower_function_parameter_prologue(
                 &destructure_params,
                 name.as_deref(),
@@ -23479,6 +23647,7 @@ fn lower_expression_to_ir1_inner(
                 &mut body_binding_index,
                 body_scope,
                 &mut body_label_counter,
+                &mut body_spans,
             )?;
             let pre_lower_names = prepare_function_body_bindings(
                 Some(&body.body),
@@ -23502,7 +23671,7 @@ fn lower_expression_to_ir1_inner(
                     &mut body_binding_index,
                     body_scope,
                     &mut body_label_counter,
-                    &mut Vec::new(),
+                    &mut body_spans,
                 )?;
             }
             if !matches!(body_ops.last(), Some(Ir1Op::Return)) {
@@ -23540,6 +23709,7 @@ fn lower_expression_to_ir1_inner(
                 binding_lookup,
                 &parameter_prologue,
                 name.as_deref(),
+                &mut body_spans.diagnostic_locations,
             );
             // bd-g8blf: a NAMED function expression may reference its own name
             // inside its body (`let f = function g(n){ ... g(n-1) }`). Unlike a
@@ -23596,8 +23766,16 @@ fn lower_expression_to_ir1_inner(
                 source_text: source_text.clone(),
                 sloppy: !*strict,
             });
+            if !body_spans.diagnostic_locations.is_empty() {
+                span_table
+                    .diagnostic_locations
+                    .nested_functions
+                    .insert(ops.len() - 1, body_spans.diagnostic_locations);
+            }
         }
-        Expression::New { callee, arguments } => {
+        Expression::New {
+            callee, arguments, ..
+        } => {
             if binding_lookup.contains_key(FORBID_DYNAMIC_CODEGEN_SENTINEL)
                 && is_unshadowed_dynamic_function_callee(callee, binding_lookup)
                 && let Err(caller_profile) =
@@ -24063,6 +24241,7 @@ fn lower_expression_to_ir1_inner(
                 body_scope,
             )?;
             emit_class_call_check(&mut body_ops, &class_name, &mut body_label_counter);
+            let mut body_spans = Ir1SpanCollector::default();
             let parameter_prologue = lower_function_parameter_prologue(
                 &destructure_params,
                 name.as_deref(),
@@ -24074,6 +24253,7 @@ fn lower_expression_to_ir1_inner(
                 &mut body_binding_index,
                 body_scope,
                 &mut body_label_counter,
+                &mut body_spans,
             )?;
             let class_mentions =
                 MentionedNames::of_class(name.as_deref(), super_class.as_deref(), body);
@@ -24098,7 +24278,7 @@ fn lower_expression_to_ir1_inner(
                         &mut body_binding_index,
                         body_scope,
                         &mut body_label_counter,
-                        &mut Vec::new(),
+                        &mut body_spans,
                     )?;
                 }
             }
@@ -24134,6 +24314,7 @@ fn lower_expression_to_ir1_inner(
                 binding_lookup,
                 &parameter_prologue,
                 name.as_deref(),
+                &mut body_spans.diagnostic_locations,
             );
             if let Some(self_name) = name.as_deref()
                 && let Some(self_binding) = parameter_prologue
@@ -24181,6 +24362,12 @@ fn lower_expression_to_ir1_inner(
                 source_text: class_source_text.clone(),
                 sloppy: false,
             });
+            if !body_spans.diagnostic_locations.is_empty() {
+                span_table
+                    .diagnostic_locations
+                    .nested_functions
+                    .insert(ops.len() - 1, body_spans.diagnostic_locations);
+            }
             // Discard (not Pop): the class binding is in r0 when the class is the
             // first top-level binding, but a SECOND class's DeclareFunction Pop
             // would emit the completion Move dst:0 and clobber the first binding
@@ -24331,6 +24518,7 @@ fn lower_expression_to_ir1_inner(
                     &mut m_binding_index,
                     m_scope,
                 )?;
+                let mut m_spans = Ir1SpanCollector::default();
                 let parameter_prologue = lower_function_parameter_prologue(
                     &m_destructure_params,
                     name.as_deref(),
@@ -24342,6 +24530,7 @@ fn lower_expression_to_ir1_inner(
                     &mut m_binding_index,
                     m_scope,
                     &mut m_label_counter,
+                    &mut m_spans,
                 )?;
                 // The member's own mentions with the class-level ones (see
                 // the class declaration path).
@@ -24372,7 +24561,7 @@ fn lower_expression_to_ir1_inner(
                         &mut m_binding_index,
                         m_scope,
                         &mut m_label_counter,
-                        &mut Vec::new(),
+                        &mut m_spans,
                     )?;
                 }
                 name_class_field_initializer(method, &mut m_body_ops, &method_name);
@@ -24447,6 +24636,7 @@ fn lower_expression_to_ir1_inner(
                     binding_lookup,
                     &parameter_prologue,
                     name.as_deref(),
+                    &mut m_spans.diagnostic_locations,
                 );
                 if let Some(self_name) = name.as_deref()
                     && let Some(self_binding) = parameter_prologue
@@ -24497,6 +24687,12 @@ fn lower_expression_to_ir1_inner(
                     source_text: method.source_text.clone(),
                     sloppy: false,
                 });
+                if !m_spans.diagnostic_locations.is_empty() {
+                    span_table
+                        .diagnostic_locations
+                        .nested_functions
+                        .insert(ops.len() - 1, m_spans.diagnostic_locations);
+                }
                 match (class_element_record_kind(method), method.kind) {
                     (Some(element), _) => push_class_element_record(ops, element),
                     (None, MethodKind::Get) => ops.push(Ir1Op::DefineAccessor {
@@ -25361,7 +25557,9 @@ fn expr_contains_matching_call<F: Fn(&Expression) -> bool>(
     is_target: &F,
 ) -> bool {
     match expr {
-        Expression::New { callee, arguments } => {
+        Expression::New {
+            callee, arguments, ..
+        } => {
             expr_contains_matching_call(callee, is_target)
                 || arguments
                     .iter()

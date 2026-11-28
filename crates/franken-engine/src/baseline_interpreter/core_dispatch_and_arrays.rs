@@ -5720,7 +5720,11 @@ impl InterpreterCore {
             self.restore_module_execution(snapshot, false);
             return Err(err);
         }
+        let pushed_caller_stack = self.push_suspended_caller_stack_from_snapshot(&snapshot);
         let result = self.run_nested_module_execution(module, true);
+        if pushed_caller_stack {
+            self.pop_suspended_caller_stack();
+        }
         let suspended = result.is_ok()
             && self
                 .top_level_await_resumption_contexts
@@ -5812,7 +5816,11 @@ impl InterpreterCore {
         // can consume its pending throw or re-import its still-loading record,
         // just like a failed ESM evaluation. Export-accessor faults below also
         // need materialization while this module's provenance remains active.
+        let pushed_caller_stack = self.push_suspended_caller_stack_from_snapshot(&snapshot);
         let eval_outcome = self.run_nested_module_execution(module, materialize_guest_errors);
+        if pushed_caller_stack {
+            self.pop_suspended_caller_stack();
+        }
         if let Some(previous) = gc_armed {
             self.gc_restore_safe_depth(previous);
         }

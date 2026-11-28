@@ -5,7 +5,9 @@
 //! observe the partially initialized exports object. Only explicitly strict
 //! CommonJS is accepted; embedding sloppy code in an ESM factory would change
 //! its semantics. No eval, Function constructor, host environment, or runtime
-//! filesystem resolver is introduced.
+//! filesystem resolver is introduced. The browser module record has a null
+//! prototype and no Node loader. Metadata feature probes can observe missing
+//! properties and take their original JavaScript fallback paths.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -150,6 +152,35 @@ fn member(value: &Value) -> Option<(&Value, &str)> {
     Some((value.get("object")?, key))
 }
 
+fn browser_module_access(value: &Value) -> Option<&Value> {
+    let access = value
+        .get("Member")
+        .or_else(|| value.get("OptionalMember"))?;
+    (identifier(access.get("object")?) == Some("module")).then_some(access)
+}
+
+fn supported_module_property(value: &Value) -> bool {
+    member(value).is_some_and(|(object, key)| {
+        identifier(object) == Some("module")
+            && matches!(key, "exports" | "id" | "filename" | "loaded")
+    })
+}
+
+/// A .call receiver is admitted only for a function read from this same
+/// browser record, optionally guarded by its known truthiness.
+fn browser_module_method(value: &Value) -> bool {
+    if browser_module_access(value).is_some() {
+        return true;
+    }
+    value.get("Binary").is_some_and(|binary| {
+        binary.get("operator").and_then(Value::as_str) == Some("LogicalAnd")
+            && binary.get("left").and_then(identifier) == Some("module")
+            && binary
+                .get("right")
+                .is_some_and(|right| browser_module_access(right).is_some())
+    })
+}
+
 fn module_exports(value: &Value) -> bool {
     member(value)
         .is_some_and(|(object, key)| identifier(object) == Some("module") && key == "exports")
@@ -289,6 +320,11 @@ fn known_string<'a>(value: &'a Value, node_env: &'a str) -> Option<&'a str> {
 }
 
 fn known_condition(value: &Value, node_env: &str) -> Option<bool> {
+    // Every factory supplies this object. The full-tree integrity pass rejects
+    // shadowing/reassignment before any condition can use this fact.
+    if identifier(value) == Some("module") {
+        return Some(true);
+    }
     if let Some(unary) = value.get("Unary")
         && unary.get("operator").and_then(Value::as_str) == Some("LogicalNot")
     {
@@ -326,6 +362,7 @@ fn process_target(value: &Value) -> bool {
 fn protected_assignment_target(value: &Value) -> bool {
     if process_target(value)
         || identifier(value).is_some_and(|id| matches!(id, "require" | "module"))
+        || (browser_module_access(value).is_some() && !supported_module_property(value))
     {
         return true;
     }
@@ -402,7 +439,7 @@ fn validate_environment_integrity(value: &Value, name: &str) -> Result<()> {
             {
                 return Err(unsupported(
                     name,
-                    "the captured require binding and build environment cannot be reassigned",
+                    "loader bindings, the build environment, and unsupported module properties cannot be assigned",
                 ));
             }
             if let Some(unary) = fields.get("Unary")
@@ -410,9 +447,14 @@ fn validate_environment_integrity(value: &Value, name: &str) -> Result<()> {
                     unary.get("operator").and_then(Value::as_str),
                     Some("Delete" | "StrictDelete")
                 )
-                && unary.get("argument").is_some_and(process_target)
+                && unary
+                    .get("argument")
+                    .is_some_and(protected_assignment_target)
             {
-                return Err(unsupported(name, "the build environment cannot be deleted"));
+                return Err(unsupported(
+                    name,
+                    "loader bindings, the build environment, and unsupported module properties cannot be deleted",
+                ));
             }
             for (key, child) in fields {
                 if matches!(key.as_str(), "span" | "source_text")
@@ -565,6 +607,20 @@ fn inspect(
                 return Ok(());
             }
             if let Some(call) = fields.get("Call") {
+                if let Some((object, "call")) = call.get("callee").and_then(member)
+                    && browser_module_method(object)
+                    && let Some(arguments) = call.get("arguments").and_then(Value::as_array)
+                    && arguments.first().and_then(identifier) == Some("module")
+                {
+                    // Evaluate/capture the member's computed key and every
+                    // actual argument. Only the exact wrapper-object receiver
+                    // is exempt from the ordinary module-alias prohibition.
+                    inspect(object, name, node_env, analysis)?;
+                    for argument in arguments.iter().skip(1) {
+                        inspect(argument, name, node_env, analysis)?;
+                    }
+                    return Ok(());
+                }
                 if let Some((object, method)) = call.get("callee").and_then(member)
                     && identifier(object) == Some("Object")
                     && let Some(arguments) = call.get("arguments").and_then(Value::as_array)
@@ -582,16 +638,16 @@ fn inspect(
                     }
                 }
             }
-            if let Some((object, key)) = member(value)
-                && identifier(object) == Some("module")
-            {
-                if matches!(key, "exports" | "id" | "filename" | "loaded") {
-                    return Ok(());
+            if let Some(access) = browser_module_access(value) {
+                // The record has no prototype or Node host methods. Reading
+                // an absent property is an ordinary undefined result; source
+                // try/catch and browser fallbacks remain untouched.
+                if access.get("computed") == Some(&Value::Bool(true))
+                    && let Some(property) = access.get("property")
+                {
+                    inspect(property, name, node_env, analysis)?;
                 }
-                return Err(unsupported(
-                    name,
-                    "only module.exports/id/filename/loaded are available in a browser factory",
-                ));
+                return Ok(());
             }
             if let Some(id) = identifier(value) {
                 if id.starts_with(HELPER_PREFIX) || id == "__require" {
@@ -680,7 +736,7 @@ pub fn emit_commonjs_factory(
             },
         );
     code.push_str(&format!(
-        "var {HELPER_PREFIX}cache;\nexport function __require() {{\n  if ({HELPER_PREFIX}cache !== undefined) return {HELPER_PREFIX}cache.exports;\n  var {HELPER_PREFIX}module = {{ exports: {{}}, id: {}, filename: {}, loaded: false }};\n  {HELPER_PREFIX}cache = {HELPER_PREFIX}module;\n  function {HELPER_PREFIX}require(specifier) {{\n    switch (specifier) {{\n",
+        "var {HELPER_PREFIX}cache;\nexport function __require() {{\n  if ({HELPER_PREFIX}cache !== undefined) return {HELPER_PREFIX}cache.exports;\n  var {HELPER_PREFIX}module = {{ __proto__: null, exports: {{}}, id: {}, filename: {}, loaded: false }};\n  {HELPER_PREFIX}cache = {HELPER_PREFIX}module;\n  function {HELPER_PREFIX}require(specifier) {{\n    switch (specifier) {{\n",
         json(&filename)?, json(&filename)?
     ));
     for (index, specifier) in dependencies.keys().enumerate() {
@@ -768,7 +824,7 @@ mod tests {
             "require(name);",
             "const load = require; load('./x');",
             "require.resolve('./x');",
-            "module.require('./x');",
+            "Object.defineProperty(module, 'require', {value: load});",
             "require = other;",
             "process.env.SECRET;",
             "process.env;",
@@ -899,6 +955,122 @@ mod tests {
         let analysis = analyze_commonjs(source, "reads.cjs", "production")
             .expect("computed keys and default expressions only read the fixed environment");
         assert_eq!(analysis.named_exports, BTreeSet::from(["target".into()]));
+    }
+
+    #[test]
+    fn captures_browser_module_probes_without_inventing_require_edges() {
+        let source = r#"'use strict';
+var method = ("require" + Math.random()).slice(0, 7);
+try {
+  require('./before.cjs');
+  exports.task = (module && module[method]).call(module, 'timers').setImmediate;
+} catch (error) {
+  exports.task = function () { return require('./fallback.cjs'); };
+}
+try { module.require('timers'); } catch (error) { exports.directFallback = true; }
+exports.filename = module['filename'];
+exports.prototype = Object.getPrototypeOf(arguments[2]);
+"#;
+        let analysis = analyze_commonjs(source, "probes.cjs", "development").unwrap();
+        assert_eq!(
+            analysis.requires,
+            BTreeSet::from(["./before.cjs".into(), "./fallback.cjs".into()])
+        );
+        assert_eq!(
+            analysis.named_exports,
+            BTreeSet::from([
+                "directFallback".into(),
+                "filename".into(),
+                "prototype".into(),
+                "task".into()
+            ])
+        );
+        let dependencies = BTreeMap::from([
+            ("./before.cjs".into(), "./before.factory.mjs".into()),
+            ("./fallback.cjs".into(), "./fallback.factory.mjs".into()),
+        ]);
+        let factory = emit_commonjs_factory(source, "probes.cjs", &dependencies, "development")
+            .expect("the absent browser loader has no timers dependency");
+        assert!(
+            factory
+                .split_once(COMMONJS_SOURCE_MARKER)
+                .unwrap()
+                .1
+                .starts_with(source),
+            "try/catch, computed keys, calls, and fallback code must remain unchanged"
+        );
+        CanonicalEs2020Parser
+            .parse(factory.as_str(), ParseGoal::Module)
+            .unwrap();
+    }
+
+    #[test]
+    fn inspects_keys_and_non_receiver_arguments_in_module_probes() {
+        let source = "'use strict'; (module && module[require('./key.cjs')]).call(module, require('./argument.cjs'));";
+        let analysis = analyze_commonjs(source, "arguments.cjs", "development").unwrap();
+        assert_eq!(
+            analysis.requires,
+            BTreeSet::from(["./argument.cjs".into(), "./key.cjs".into()])
+        );
+        for body in [
+            "module[require(name)];",
+            "module[require];",
+            "(module && module[require(name)]).call(module, 'timers');",
+            "(module && module[method]).call(module, require(name));",
+            "(module && module[method]).call(module, require);",
+            "(module && other[method]).call(module, 'timers');",
+            "(module && module[method]).call((sideEffect(), module), 'timers');",
+            "(module && module[method]).call(module, module);",
+            "const alias = module;",
+        ] {
+            let source = format!("'use strict'; {body}");
+            let wrapped = format!("function fixture() {{ {source} }}");
+            CanonicalEs2020Parser
+                .parse(wrapped.as_str(), ParseGoal::Script)
+                .unwrap_or_else(|error| panic!("invalid probe regression {body}: {error}"));
+            assert!(
+                analyze_commonjs(&source, "unsafe-probe.cjs", "development").is_err(),
+                "accepted uncaptured key/argument or escaped receiver: {body}",
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_mutating_browser_loader_metadata_in_every_branch() {
+        for body in [
+            "module.require = load;",
+            "module['require'] = load;",
+            "module[method] = load;",
+            "module.require++;",
+            "delete module.require;",
+            "delete module[method];",
+            "({value: module[method]} = source);",
+            "module['__proto__'] = prototype;",
+            "Object.setPrototypeOf(module, prototype);",
+            "Object.defineProperty(module, 'require', {value: load});",
+            "if (process.env.NODE_ENV !== 'production') { module[method] = load; }",
+            "if (module) {} else { module = null; }",
+        ] {
+            let source = format!("'use strict'; {body}");
+            let wrapped = format!("function fixture() {{ {source} }}");
+            CanonicalEs2020Parser
+                .parse(wrapped.as_str(), ParseGoal::Script)
+                .unwrap_or_else(|error| panic!("invalid write regression {body}: {error}"));
+            assert!(
+                analyze_commonjs(&source, "module-write.cjs", "production").is_err(),
+                "accepted unsupported browser module mutation: {body}",
+            );
+        }
+        let source = "'use strict'; module['exports'] = {answer: 42}; module.id = 'custom'; module.filename = 'custom.cjs'; module.loaded = false;";
+        let analysis = analyze_commonjs(source, "metadata.cjs", "production").unwrap();
+        assert_eq!(analysis.named_exports, BTreeSet::from(["answer".into()]));
+        let truthy = "'use strict'; if (module) require('./present.cjs'); else require(dynamic);";
+        assert_eq!(
+            analyze_commonjs(truthy, "truthy.cjs", "production")
+                .unwrap()
+                .requires,
+            BTreeSet::from(["./present.cjs".into()])
+        );
     }
 
     #[test]

@@ -821,13 +821,25 @@ frankenctl react build --entry ./app/main.tsx --root . --target client \
 
 CommonJS source must declare `"use strict"` and use literal `require` requests.
 The build selects browser/require package conditions, captures reachable
-production branches, and emits separate lazy factories and ESM facades.
+branches for the selected build mode, and emits separate lazy factories and ESM
+facades.
 Dependencies initialize on their first `require`, share cached exports, and
 expose partial exports during cycles. The facade's default is the actual
 `module.exports`; named exports snapshot statically identified own data
 properties. Factories and their source maps are included in `supporting_assets`
-in the JSON report and published alongside the public module assets. The CLI
-uses production mode; it does not read `NODE_ENV` from the build host.
+in the JSON report and published alongside the public module assets.
+
+Use `--mode development` to select development JSX output and development
+provider branches together; `--mode production` selects production output.
+The default is production, except that `--runtime jsx-dev` selects development
+when no explicit mode is supplied. The selected mode is part of the build's
+configuration identity and never comes from the build host's `NODE_ENV`.
+
+Browser CommonJS module records have no prototype or Node module loader.
+A guarded probe for a missing module method can therefore reach the provider's
+original catch fallback, including React's development scheduling fallback
+when the selected browser runtime supplies `MessageChannel`. Direct literal
+`require` calls still resolve only to captured dependencies.
 
 Source discovery stays inside `--root` (the entry directory by default), including
 symlink targets. Missing or ambiguous local files, undeclared bare dependencies,
@@ -1684,7 +1696,7 @@ These seven cover binary checks, compile/run artifacts, strict replay, and diagn
 | `frankenctl oracle run <input.js> [--engines franken,node,bun,core] [--bundle <dir>] [--case-id <id>] [--timeout-ms <u64>] [--out <report.json>] [--json]` | Operator-facing differential oracle that emits a content-addressed evidence bundle (`0` consensus, `3` divergence, `4` degraded). |
 | `frankenctl oracle report <bundle-dir\|manifest.json> [--json]` | Validate a differential oracle bundle's SHA-256 content addresses and render its recorded verdict. |
 | `frankenctl react compile --input <path> --source-form jsx\|tsx\|jsx-fragment --runtime classic\|automatic [--out …] …` | Compile a React component source under a specific runtime. |
-| `frankenctl react build --entry <path> --target ssr\|client\|hydration [--out …] …` | Build a React target through the FRX pipeline. |
+| `frankenctl react build --entry <path> --target ssr\|client\|hydration [--mode development\|production] [--out …] …` | Build a React target through the FRX pipeline. |
 | `frankenctl react doctor --catalog <path> [--summary] [--current-epoch …] [--min-severity …] [--target …] [--include-resolved] …` | Diagnose a React component catalog. |
 | `frankenctl react contract [--out …]` | Emit the React compile/build contract artifact. |
 | `frankenctl gates zero-placeholder --out-dir <dir> [--waivers <path>]` | Enforce release-time placeholder/mock/stub absence. |

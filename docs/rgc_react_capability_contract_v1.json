@@ -337,7 +337,7 @@
       "user_visible_diagnostic": {
         "error_code": "FE-RGC-016A-CAP-0008",
         "diagnostic_surface": "frankenctl react build",
-        "message_template": "The client-build preview compiles bounded JS/JSX/TS/TSX ESM graphs and installed explicitly strict CommonJS providers with literal require calls, source maps, and optional external ESM providers. CommonJS factories preserve lazy loading, cycles, and shared exports using fixed production mode. ESM JSON imports require type: 'json'; captured JSON require calls share the same default data value. Sloppy CommonJS, computed or aliased loading, synchronous requires of ESM or external providers, unsupported host APIs, other non-code assets, SSR, and hydration remain outside this preview.",
+        "message_template": "The client-build preview compiles bounded JS/JSX/TS/TSX ESM graphs and installed explicitly strict CommonJS providers with literal require calls, source maps, and optional external ESM providers. CommonJS factories preserve lazy loading, cycles, and shared exports using a build-selected development or production mode. Browser module records supply no Node loader and preserve original guarded browser fallbacks. ESM JSON imports require type: 'json'; captured JSON require calls share the same default data value. Sloppy CommonJS, computed or aliased loading, synchronous requires of ESM or external providers, unsupported host APIs, other non-code assets, SSR, and hydration remain outside this preview.",
         "remediation_bead": "bd-1lsy.10.11.2"
       },
       "unsupported_surface_policy": {

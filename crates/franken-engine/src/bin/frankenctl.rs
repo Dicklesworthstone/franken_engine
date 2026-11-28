@@ -906,6 +906,7 @@ struct ReactBuildArgs {
     root: Option<PathBuf>,
     out_dir: Option<PathBuf>,
     runtime_mode: ReactRuntimeMode,
+    build_mode: Option<ReactBuildMode>,
     externals: BTreeMap<String, String>,
     out: Option<PathBuf>,
     trace_id: String,
@@ -4555,6 +4556,7 @@ fn parse_react_build_command(args: &[String]) -> Result<CommandSpec, String> {
     let mut root = None;
     let mut out_dir = None;
     let mut runtime_mode = ReactRuntimeMode::Automatic;
+    let mut build_mode = None;
     let mut externals = BTreeMap::new();
     let mut out: Option<PathBuf> = None;
     let mut trace_id = "trace-frankenctl-react-build".to_string();
@@ -4576,6 +4578,11 @@ fn parse_react_build_command(args: &[String]) -> Result<CommandSpec, String> {
             }
             "--runtime" => {
                 runtime_mode = parse_react_runtime_mode(&next_arg(args, &mut index, "--runtime")?)?;
+            }
+            "--mode" => {
+                build_mode = Some(parse_react_build_mode(&next_arg(
+                    args, &mut index, "--mode",
+                )?)?);
             }
             "--external" => {
                 let mapping = next_arg(args, &mut index, "--external")?;
@@ -4610,6 +4617,7 @@ fn parse_react_build_command(args: &[String]) -> Result<CommandSpec, String> {
         root,
         out_dir,
         runtime_mode,
+        build_mode,
         externals,
         out,
         trace_id,
@@ -14922,9 +14930,17 @@ fn execute_react_build(args: ReactBuildArgs) -> Result<i32, String> {
         if args.target != ReactBuildTarget::Client {
             return Err("React build target has no executable producer".to_string());
         }
-        let mut compile =
-            react_compile_config(ReactSourceForm::Jsx, Some(args.runtime_mode), None, true);
+        let mut compile = react_compile_config(
+            ReactSourceForm::Jsx,
+            Some(args.runtime_mode),
+            args.build_mode,
+            true,
+        );
         compile.generate_source_maps = true;
+        let build_mode = match compile.lowering_config.build_mode {
+            ReactBuildMode::Development => "development",
+            ReactBuildMode::Production => "production",
+        };
         let config = ReactClientBuildConfig {
             project_root: args.root.unwrap_or_else(|| {
                 args.entry
@@ -14955,7 +14971,7 @@ fn execute_react_build(args: ReactBuildArgs) -> Result<i32, String> {
         output.diagnostic.waiver_required = false;
         output.diagnostic.max_waiver_age_hours = 0;
         output.diagnostic.message = format!(
-            "Built {} source modules and {} strict CommonJS factories; entry `{}`. This is the bounded client-build preview; external runtime providers are declared in the import map.",
+            "Built {} source modules and {} strict CommonJS factories in {build_mode} mode; entry `{}`. This is the bounded client-build preview; external runtime providers are declared in the import map.",
             build.modules.len(),
             build.supporting_assets.len(),
             build.entry_asset,
@@ -16425,7 +16441,7 @@ fn execute_react_contract(args: ReactContractArgs) -> Result<i32, String> {
                 name: "react build".to_string(),
                 output_schema_version: REACT_CLI_REPORT_SCHEMA_VERSION.to_string(),
                 behavior: "build_closed_esm_client_graph_else_fail_closed".to_string(),
-                usage: "frankenctl react build --entry <path> --target <ssr|client|hydration> [--root <project>] [--runtime <classic|automatic>] [--external <specifier>=<URL>] [--out-dir <assets>] [--out <report.json>]".to_string(),
+                usage: "frankenctl react build --entry <path> --target <ssr|client|hydration> [--root <project>] [--runtime <classic|automatic|jsx-dev>] [--mode <development|production>] [--external <specifier>=<URL>] [--out-dir <assets>] [--out <report.json>]".to_string(),
             },
             ReactCliCommandContract {
                 name: "react doctor".to_string(),
@@ -17362,7 +17378,7 @@ fn parse_react_build_mode(value: &str) -> Result<ReactBuildMode, String> {
         "development" | "dev" => Ok(ReactBuildMode::Development),
         "production" | "prod" => Ok(ReactBuildMode::Production),
         other => Err(format!(
-            "invalid react compile --mode `{other}` (expected development|production)"
+            "invalid React build mode `{other}` (expected development|production)"
         )),
     }
 }
@@ -18687,8 +18703,8 @@ fn react_usage() -> String {
         "      [--runtime <classic|automatic>] [--out <report.json>]",
         "      [--trace-id <id>] [--decision-id <id>] [--policy-id <id>]",
         "  frankenctl react build --entry <path> --target <ssr|client|hydration>",
-        "      [--root <project>] [--runtime <classic|automatic>] [--external <specifier>=<URL>]",
-        "      [--out-dir <assets>]",
+        "      [--root <project>] [--runtime <classic|automatic|jsx-dev>]",
+        "      [--mode <development|production>] [--external <specifier>=<URL>] [--out-dir <assets>]",
         "      [--out <report.json>] [--trace-id <id>] [--decision-id <id>] [--policy-id <id>]",
         "  frankenctl react doctor --catalog <react_mismatch_catalog.json> [--summary]",
         "      [--min-severity <info|warning|error|critical>] [--include-resolved]",
@@ -18728,14 +18744,16 @@ fn react_build_usage() -> String {
     [
         "react build usage:",
         "  frankenctl react build --entry <path> --target <ssr|client|hydration>",
-        "      [--root <project>] [--runtime <classic|automatic>] [--external <specifier>=<URL>]",
-        "      [--out-dir <assets>]",
+        "      [--root <project>] [--runtime <classic|automatic|jsx-dev>]",
+        "      [--mode <development|production>] [--external <specifier>=<URL>] [--out-dir <assets>]",
         "      [--out <report.json>] [--trace-id <id>] [--decision-id <id>] [--policy-id <id>]",
         "",
         "behavior:",
         "  client preview: compiles local JS/JSX/TS/TSX ES modules with source maps and preserved imports.",
         "  Installed strict CommonJS providers with literal require calls become lazy ESM factories.",
-        "  CommonJS uses fixed production mode, browser/require conditions, cycles and shared exports.",
+        "  --mode selects JSX and CommonJS development/production branches without reading host NODE_ENV.",
+        "  Default mode is production, or development for --runtime jsx-dev; explicit --mode takes precedence.",
+        "  CommonJS uses browser/require conditions, cycles and shared exports.",
         "  --root bounds source access (default: entry directory); --external is repeatable.",
         "  --out-dir publishes index.html, import-map.json and modules under the graph hash.",
         "  Without --out-dir, the JSON report contains all generated assets.",
@@ -20844,6 +20862,80 @@ mod tests {
     }
 
     #[test]
+    fn react_build_mode_controls_jsx_and_provider_configuration() {
+        for (runtime, mode, expected) in [
+            ("automatic", None, ReactBuildMode::Production),
+            ("jsx-dev", None, ReactBuildMode::Development),
+            (
+                "automatic",
+                Some("development"),
+                ReactBuildMode::Development,
+            ),
+            ("classic", Some("dev"), ReactBuildMode::Development),
+            ("jsx-dev", Some("production"), ReactBuildMode::Production),
+            ("automatic", Some("prod"), ReactBuildMode::Production),
+        ] {
+            let mut args: Vec<String> = [
+                "--entry",
+                "app.tsx",
+                "--target",
+                "client",
+                "--runtime",
+                runtime,
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+            if let Some(mode) = mode {
+                args.extend(["--mode".to_string(), mode.to_string()]);
+            }
+            let CommandSpec::React(ReactArgs::Build(spec)) =
+                super::parse_react_build_command(&args).expect("client build flags should parse")
+            else {
+                panic!("expected a React client build");
+            };
+            let config = react_compile_config(
+                ReactSourceForm::Tsx,
+                Some(spec.runtime_mode),
+                spec.build_mode,
+                true,
+            );
+            assert_eq!(config.lowering_config.build_mode, expected);
+            assert_eq!(
+                config.lowering_config.runtime_mode,
+                if runtime == "classic" {
+                    JsxRuntimeMode::Classic
+                } else {
+                    JsxRuntimeMode::Automatic
+                }
+            );
+            assert_eq!(
+                config.lowering_config.emit_source,
+                expected == ReactBuildMode::Development
+            );
+            assert_eq!(
+                config.lowering_config.emit_self,
+                expected == ReactBuildMode::Development
+            );
+        }
+    }
+
+    #[test]
+    fn react_build_rejects_invalid_or_missing_mode() {
+        let args: Vec<String> = ["--entry", "app.tsx", "--target", "client", "--mode"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert!(super::parse_react_build_command(&args).is_err());
+        let mut invalid = args;
+        invalid.push("staging".to_string());
+        let error = super::parse_react_build_command(&invalid)
+            .expect_err("unknown build mode must be refused");
+        assert!(error.contains("staging"));
+        assert!(error.contains("development|production"));
+    }
+
+    #[test]
     fn parse_react_doctor_command() {
         let args = vec![
             "react".to_string(),
@@ -22896,6 +22988,7 @@ mod tests {
             root: None,
             out_dir: None,
             runtime_mode: ReactRuntimeMode::Automatic,
+            build_mode: None,
             externals: BTreeMap::new(),
             out: Some(out.clone()),
             trace_id: "trace-react-build".to_string(),

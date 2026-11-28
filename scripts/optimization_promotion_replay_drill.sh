@@ -94,10 +94,25 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for optimization promotion replay drill\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for optimization promotion replay drill\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 \
+  && ! command -v shasum >/dev/null 2>&1 \
+  && ! command -v openssl >/dev/null 2>&1 \
+  && ! command -v python3 >/dev/null 2>&1; then
+  printf 'sha256sum, shasum, openssl, or python3 is required for optimization promotion replay drill\n' >&2
   exit 2
 fi
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$path" | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  fi
+}
 if [[ "$source_revision" == "unknown" ]]; then
   source_revision="$(git -C "$root_dir" rev-parse HEAD 2>/dev/null || printf unknown)"
 fi
@@ -114,7 +129,7 @@ mkdir -p "$stages_dir" "$inputs_dir"
 : >"$events_path"
 
 printf './scripts/optimization_promotion_replay_drill.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -186,7 +201,7 @@ stage_result_json() {
   exit_code="$(cat "${stages_dir}/${stage_name}/exit_code.txt")"
   if [[ -f "$output_path" ]]; then
     local output_hash
-    output_hash="$(sha256sum "$output_path" | awk '{print $1}')"
+    output_hash="$(sha256_file "$output_path")"
     jq -n \
       --arg stage "$stage_name" \
       --arg output_path "$output_path" \
@@ -348,7 +363,7 @@ replay_mode() {
       failures=$((failures + 1))
       continue
     fi
-    actual_sha="$(sha256sum "$output_path" | awk '{print $1}')"
+    actual_sha="$(sha256_file "$output_path")"
     if [[ "$actual_sha" != "$output_sha" ]]; then
       printf 'hash mismatch for %s: %s != %s\n' "$stage" "$actual_sha" "$output_sha" >&2
       failures=$((failures + 1))

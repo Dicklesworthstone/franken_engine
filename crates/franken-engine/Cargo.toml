@@ -4847,6 +4847,7 @@ serde_json = { version = "1.0", features = ["unbounded_depth", "float_roundtrip"
 proc-macro2 = { version = "1.0", features = ["span-locations"], optional = true }
 proptest = { version = "1.6", optional = true }
 regex = "1.0"
+regex-syntax = "0.8"
 ryu-js = "1.0"
 # BigInt arithmetic (bd-9vouw.54). Already locked (0.4.6) as a transitive
 # dependency; the engine keeps its decimal BigInt representation and uses this

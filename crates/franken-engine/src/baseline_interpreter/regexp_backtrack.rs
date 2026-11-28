@@ -36,8 +36,9 @@
 //!   [`MAX_GLOBAL_MATCH_RETAINED_BYTES`]) and stops with
 //!   [`GlobalMatchError::Retention`] when the next match would exceed it.
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use regex::Regex;
 
@@ -451,9 +452,8 @@ impl BacktrackRegExp {
 
     fn class_matches(&self, class: &CharClass, c: char) -> bool {
         let found = if self.ignore_case {
-            let target = self.canonicalize(c);
             class.contains(c)
-                || case_equivalents(target, self.unicode)
+                || case_equivalents(c, self.unicode)
                     .iter()
                     .any(|&candidate| candidate != c && class.contains(candidate))
         } else {
@@ -463,22 +463,24 @@ impl BacktrackRegExp {
     }
 }
 
-fn case_equivalents(target: char, unicode: bool) -> &'static [char] {
+fn case_equivalents(c: char, unicode: bool) -> &'static [char] {
     type CaseTable = Box<[(char, Box<[char]>)]>;
-    static TABLES: OnceLock<(CaseTable, CaseTable)> = OnceLock::new();
-    let (legacy, unicode_table) =
-        TABLES.get_or_init(|| (build_case_equivalents(false), build_case_equivalents(true)));
-    let table = if unicode { unicode_table } else { legacy };
+    if unicode {
+        return unicode_case_equivalents(c);
+    }
+    static LEGACY: OnceLock<CaseTable> = OnceLock::new();
+    let table = LEGACY.get_or_init(build_legacy_case_equivalents);
+    let target = canonicalize(c, false);
     match table.binary_search_by_key(&target, |&(key, _)| key) {
         Ok(index) => &table[index].1,
         Err(_) => &[],
     }
 }
 
-fn build_case_equivalents(unicode: bool) -> Box<[(char, Box<[char]>)]> {
-    let mut pairs: Vec<(char, char)> = ('\0'..='\u{10FFFF}')
+fn build_legacy_case_equivalents() -> Box<[(char, Box<[char]>)]> {
+    let mut pairs: Vec<(char, char)> = ('\0'..='\u{FFFF}')
         .filter_map(|c| {
-            let folded = canonicalize(c, unicode);
+            let folded = canonicalize(c, false);
             (folded != c).then_some((folded, c))
         })
         .collect();
@@ -488,7 +490,7 @@ fn build_case_equivalents(unicode: bool) -> Box<[(char, Box<[char]>)]> {
     while index < pairs.len() {
         let target = pairs[index].0;
         let mut members = Vec::new();
-        if canonicalize(target, unicode) == target {
+        if canonicalize(target, false) == target {
             members.push(target);
         }
         while index < pairs.len() && pairs[index].0 == target {
@@ -502,12 +504,55 @@ fn build_case_equivalents(unicode: bool) -> Box<[(char, Box<[char]>)]> {
     groups.into_boxed_slice()
 }
 
+/// Simple-fold equivalence classes, from the same Unicode tables the native
+/// automaton uses. Only cased scalars can belong to a nontrivial class.
+fn unicode_case_equivalents(c: char) -> &'static [char] {
+    use regex_syntax::hir::{Class, ClassUnicode, ClassUnicodeRange, HirKind};
+
+    static GROUPS: OnceLock<BTreeMap<char, Arc<[char]>>> = OnceLock::new();
+    let groups = GROUPS.get_or_init(|| {
+        let cased = regex_syntax::Parser::new()
+            .parse(r"\p{Cased}")
+            .expect("regex-syntax provides the Unicode Cased property");
+        let HirKind::Class(Class::Unicode(cased)) = cased.kind() else {
+            unreachable!("Cased is a Unicode scalar class");
+        };
+        let mut groups = BTreeMap::new();
+        for range in cased.ranges() {
+            for c in range.start()..=range.end() {
+                if groups.contains_key(&c) {
+                    continue;
+                }
+                let mut class = ClassUnicode::new([ClassUnicodeRange::new(c, c)]);
+                class.case_fold_simple();
+                let ranges = class.ranges();
+                if ranges.len() == 1 && ranges[0].start() == ranges[0].end() {
+                    continue;
+                }
+                let members: Arc<[char]> = ranges
+                    .iter()
+                    .flat_map(|range| range.start()..=range.end())
+                    .collect();
+                for &member in members.iter() {
+                    groups.insert(member, Arc::clone(&members));
+                }
+            }
+        }
+        groups
+    });
+    groups.get(&c).map_or(&[], Arc::as_ref)
+}
+
 /// ES2020 21.2.2.8.2 Canonicalize. Without `u`: the single-character upper
 /// case, except that a non-ASCII character never maps to ASCII. With `u`:
-/// simple case folding, approximated by lower(upper(c)).
+/// use the first member of the Unicode simple-fold class as its identity.
 fn canonicalize(c: char, unicode: bool) -> char {
     if unicode {
-        single_lower(single_upper(c))
+        if c.is_ascii() {
+            c.to_ascii_uppercase()
+        } else {
+            unicode_case_equivalents(c).first().copied().unwrap_or(c)
+        }
     } else {
         let upper = single_upper(c);
         if !c.is_ascii() && upper.is_ascii() {
@@ -521,14 +566,6 @@ fn canonicalize(c: char, unicode: bool) -> char {
 fn single_upper(c: char) -> char {
     let mut upper = c.to_uppercase();
     match (upper.next(), upper.next()) {
-        (Some(single), None) => single,
-        _ => c,
-    }
-}
-
-fn single_lower(c: char) -> char {
-    let mut lower = c.to_lowercase();
-    match (lower.next(), lower.next()) {
         (Some(single), None) => single,
         _ => c,
     }

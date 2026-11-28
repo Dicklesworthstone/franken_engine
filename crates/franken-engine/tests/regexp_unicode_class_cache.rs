@@ -89,3 +89,29 @@ console.log(result.map(function (c) { return c.codePointAt(0); }).join(','));
         ],
     );
 }
+
+#[test]
+fn unicode_literals_classes_and_backreferences_use_simple_case_folding() {
+    let source = r#"
+var pairs = [['i', 'ı'], ['i', 'İ'], ['k', 'K'], ['s', 'ſ'], ['Σ', 'ς'],
+             ['µ', 'Μ'], ['ß', 'ẞ'], ['\uFB05', '\uFB06'], ['A', 'a']];
+for (var flags of ['i', 'iu']) {
+    var rows = [];
+    for (var pair of pairs) {
+        var a = pair[0], b = pair[1];
+        var literal = new RegExp('(?=)' + a, flags);
+        var cls = new RegExp('(?=)[' + a + ']', flags);
+        var ref = new RegExp('^(.)\\1$', flags);
+        rows.push([literal.test(b), cls.test(b), ref.test(a + b)].map(Number).join(''));
+    }
+    console.log(rows.join('|'));
+}
+"#;
+    check(
+        source,
+        &[
+            "000|000|000|000|111|111|000|000|111",
+            "000|000|111|111|111|111|111|111|111",
+        ],
+    );
+}

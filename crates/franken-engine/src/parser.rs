@@ -2244,7 +2244,7 @@ struct FunctionSourceMap {
 struct SourceFrame {
     text: (usize, usize),
     input: usize,
-    boundaries: Vec<usize>,
+    boundaries: SourceBoundaryMap,
 }
 
 impl fmt::Debug for FunctionSourceMap {
@@ -2268,7 +2268,7 @@ impl FunctionSourceMap {
         for frame in self.frames.iter().rev() {
             let (start, length) = frame.text;
             if address >= start && address <= start + length {
-                address = frame.input + *frame.boundaries.get(address - start)?;
+                address = frame.input + frame.boundaries.source_offset_at(address - start);
             }
         }
         let (start, length) = self.blanked?;
@@ -2430,14 +2430,47 @@ impl<'a> ParseExecutionContext<'a> {
     }
 }
 
+/// Source offsets advance one byte for each byte of copied text. Only a
+/// normalized separator whose physical width differs from one needs an entry.
+/// Its end boundary starts the next run, including when that boundary is EOF.
+#[derive(Default)]
+struct SourceBoundaryMap {
+    source_start: usize,
+    /// (logical offset, source offset) in increasing logical-offset order.
+    jumps: Vec<(usize, usize)>,
+}
+
+impl SourceBoundaryMap {
+    fn source_offset_at(&self, offset: usize) -> usize {
+        let end = self
+            .jumps
+            .partition_point(|&(logical, _)| logical <= offset);
+        let (logical, source) = self.jumps[..end]
+            .last()
+            .copied()
+            .unwrap_or((0, self.source_start));
+        source + (offset - logical)
+    }
+
+    /// Rebase to a trimmed slice of the logical text, retaining its end boundary.
+    fn trim(&mut self, start: usize, end: usize) {
+        let last = self.jumps.partition_point(|&(logical, _)| logical <= end);
+        self.jumps.truncate(last);
+        if start != 0 {
+            self.source_start = self.source_offset_at(start);
+            let first = self.jumps.partition_point(|&(logical, _)| logical <= start);
+            self.jumps.drain(..first);
+            for (logical, _) in &mut self.jumps {
+                *logical -= start;
+            }
+        }
+    }
+}
+
 /// A logical line that may span multiple physical lines (for block statements).
 struct LogicalLine {
     text: String,
-    /// Maps every byte boundary in `text` back to the corresponding byte
-    /// boundary in the physical source. Normalized separator spaces can span
-    /// an arbitrary physical gap, so offsets cannot be reconstructed from
-    /// `byte_offset` alone.
-    source_boundaries: Vec<usize>,
+    source_boundaries: SourceBoundaryMap,
     byte_offset: u64,
     start_line: u64,
     end_line: u64,
@@ -2445,37 +2478,25 @@ struct LogicalLine {
 
 impl LogicalLine {
     fn source_offset_at(&self, logical_offset: usize) -> usize {
-        *self
-            .source_boundaries
-            .get(logical_offset)
-            .expect("logical-line boundary map covers normalized text")
+        debug_assert!(logical_offset <= self.text.len());
+        self.source_boundaries.source_offset_at(logical_offset)
     }
 }
 
 fn append_source_fragment(
     logical_text: &mut String,
-    source_boundaries: &mut Vec<usize>,
+    source_boundaries: &mut SourceBoundaryMap,
     fragment: &str,
     source_start: usize,
 ) {
-    if source_boundaries.is_empty() {
-        debug_assert!(logical_text.is_empty());
-        source_boundaries.push(source_start);
-    } else {
-        debug_assert_eq!(
-            source_boundaries.len(),
-            logical_text.len().saturating_add(1)
-        );
-        debug_assert_eq!(source_boundaries.last().copied(), Some(source_start));
+    if logical_text.is_empty() {
+        source_boundaries.source_start = source_start;
     }
-
-    logical_text.push_str(fragment);
-    source_boundaries
-        .extend((1..=fragment.len()).map(|length| source_start.saturating_add(length)));
     debug_assert_eq!(
-        source_boundaries.len(),
-        logical_text.len().saturating_add(1)
+        source_boundaries.source_offset_at(logical_text.len()),
+        source_start
     );
+    logical_text.push_str(fragment);
 }
 
 /// Join the next physical line onto a logical line with one separator
@@ -2483,22 +2504,23 @@ fn append_source_fragment(
 /// `merge_logical_lines`).
 fn append_normalized_separator(
     logical_text: &mut String,
-    source_boundaries: &mut Vec<usize>,
+    source_boundaries: &mut SourceBoundaryMap,
     following_source_offset: usize,
     separator: char,
 ) {
-    debug_assert_eq!(
-        source_boundaries.len(),
-        logical_text.len().saturating_add(1)
-    );
-    debug_assert!(
-        source_boundaries
-            .last()
-            .is_some_and(|offset| *offset <= following_source_offset)
-    );
     debug_assert!(matches!(separator, ' ' | '\n'));
     logical_text.push(separator);
-    source_boundaries.push(following_source_offset);
+    let logical = logical_text.len();
+    let (last_logical, last_source) = source_boundaries
+        .jumps
+        .last()
+        .copied()
+        .unwrap_or((0, source_boundaries.source_start));
+    if following_source_offset - last_source != logical - last_logical {
+        source_boundaries
+            .jumps
+            .push((logical, following_source_offset));
+    }
 }
 
 /// A logical line holding only a one-line comment.
@@ -2682,22 +2704,25 @@ fn ends_with_statement_position_let(text: &str) -> bool {
 }
 
 fn logical_line_from_buffer(
-    text: &str,
-    source_boundaries: &[usize],
+    buffer: &mut String,
+    boundaries: &mut SourceBoundaryMap,
     start_line: u64,
     end_line: u64,
 ) -> Option<LogicalLine> {
-    debug_assert_eq!(source_boundaries.len(), text.len().saturating_add(1));
-    let leading = text.len().saturating_sub(text.trim_start().len());
-    let trimmed_end = text.trim_end().len();
+    let leading = buffer.len() - buffer.trim_start().len();
+    let trimmed_end = buffer.trim_end().len();
     if trimmed_end <= leading {
         return None;
     }
 
-    let text = text[leading..trimmed_end].to_string();
-    let source_boundaries = source_boundaries[leading..=trimmed_end].to_vec();
-    let byte_offset = source_boundaries[0] as u64;
-    debug_assert_eq!(source_boundaries.len(), text.len().saturating_add(1));
+    let mut text = std::mem::take(buffer);
+    let mut source_boundaries = std::mem::take(boundaries);
+    text.truncate(trimmed_end);
+    if leading != 0 {
+        text.drain(..leading);
+    }
+    source_boundaries.trim(leading, trimmed_end);
+    let byte_offset = source_boundaries.source_start as u64;
     Some(LogicalLine {
         text,
         source_boundaries,
@@ -3855,7 +3880,7 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
     let physical_lines = physical_line_segments(text);
     let mut result = Vec::with_capacity(16);
     let mut current_text = String::new();
-    let mut current_source_boundaries = Vec::new();
+    let mut current_source_boundaries = SourceBoundaryMap::default();
     let mut current_start_line: u64 = 0;
     let mut byte_offset: usize = 0;
     let mut brace_depth: i64 = 0;
@@ -4052,7 +4077,7 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
                 trailing_identifier.clear();
             } else {
                 current_text.clear();
-                current_source_boundaries.clear();
+                current_source_boundaries.jumps.clear();
                 current_start_line = line_no;
                 last_significant = None;
                 trailing_identifier.clear();
@@ -4288,8 +4313,8 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
                     && ends_with_statement_position_let(&current_text)))
         {
             if let Some(logical_line) = logical_line_from_buffer(
-                &current_text,
-                &current_source_boundaries,
+                &mut current_text,
+                &mut current_source_boundaries,
                 current_start_line,
                 line_no,
             ) {
@@ -4312,8 +4337,8 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
 
     if accumulating
         && let Some(logical_line) = logical_line_from_buffer(
-            &current_text,
-            &current_source_boundaries,
+            &mut current_text,
+            &mut current_source_boundaries,
             current_start_line,
             line_count(text),
         )

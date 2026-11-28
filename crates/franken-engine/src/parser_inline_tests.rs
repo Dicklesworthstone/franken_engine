@@ -4488,20 +4488,51 @@ fn quoted_multiline_spans_and_boundary_maps_remain_exact_bd_crph5() {
 
         let stripped = strip_comments_to_whitespace(&source);
         for logical_line in merge_logical_lines(&stripped) {
-            assert_eq!(
-                logical_line.source_boundaries.len(),
-                logical_line.text.len() + 1,
-                "{source:?}"
-            );
+            let offsets =
+                (0..=logical_line.text.len()).map(|logical| logical_line.source_offset_at(logical));
+            assert!(offsets.is_sorted(), "{source:?}");
             assert!(
-                logical_line
-                    .source_boundaries
-                    .windows(2)
-                    .all(|window| window[0] <= window[1]),
+                logical_line.source_offset_at(logical_line.text.len()) <= source.len(),
                 "{source:?}"
             );
         }
     }
+}
+
+#[test]
+fn compact_source_boundaries_match_every_byte_after_trimming_and_joining() {
+    let mut text = String::new();
+    let mut map = SourceBoundaryMap::default();
+    append_source_fragment(&mut text, &mut map, "  名", 10);
+    append_normalized_separator(&mut text, &mut map, 19, ' ');
+    append_source_fragment(&mut text, &mut map, "β", 19);
+    append_normalized_separator(&mut text, &mut map, 22, '\n');
+    append_source_fragment(&mut text, &mut map, "end  ", 22);
+    let line = logical_line_from_buffer(&mut text, &mut map, 1, 3).unwrap();
+    assert_eq!(line.text, "名 β\nend");
+    assert_eq!(line.source_boundaries.jumps, [(4, 19)]);
+    let offsets: Vec<_> = (0..=line.text.len())
+        .map(|i| line.source_offset_at(i))
+        .collect();
+    assert_eq!(offsets, [12, 13, 14, 15, 19, 20, 21, 22, 23, 24, 25]);
+
+    // A retained jump exactly at the end still maps EOF, and trimming
+    // exactly at a jump makes it the new origin.
+    let mut map = line.source_boundaries;
+    map.trim(1, 4);
+    assert_eq!(map.source_offset_at(3), 19);
+    map.trim(3, 3);
+    assert_eq!(map.source_offset_at(0), 19);
+    assert!(map.jumps.is_empty());
+}
+
+#[test]
+fn long_contiguous_source_needs_no_heap_entries_for_offset_mapping() {
+    let source = format!("const s = '{}';", "x".repeat(100_000));
+    let lines = merge_logical_lines(&source);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].source_boundaries.jumps.capacity(), 0);
+    assert_eq!(lines[0].source_offset_at(source.len()), source.len());
 }
 
 #[test]

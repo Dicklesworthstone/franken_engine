@@ -32,6 +32,15 @@ cd "$script_dir/.."
 source "$script_dir/dw/lib/dw_e2e_lib.sh"
 
 mode="${1:-ci}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${script_dir}/../rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
+if [[ "${DW_RUN_LOCAL:-0}" != "1" ]] && ! command -v rch >/dev/null 2>&1; then
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    DW_RUN_LOCAL=1
+  else
+    echo "error: rch is required for dw_conformance_frontier cargo runs (set DW_RUN_LOCAL=1 to opt in locally)" >&2
+    exit 2
+  fi
+fi
 dw_begin "dw_conformance_frontier" "$mode"
 
 dw_rustflags="$(dw_compose_linker_policy_rustflags "${RUSTFLAGS:--C linker=cc}")"
@@ -39,36 +48,45 @@ printf -v dw_rustflags_shell '%q' "$dw_rustflags"
 
 dw_cargo() {
   if [[ "${DW_RUN_LOCAL:-0}" == "1" ]]; then
-    env -u CARGO_ENCODED_RUSTFLAGS \
-      RCH_CARGO_WRAPPER_BYPASS=1 CARGO_INCREMENTAL=0 RUSTFLAGS="$dw_rustflags" "$@"
+    env -u CARGO_ENCODED_RUSTFLAGS RCH_CARGO_WRAPPER_BYPASS=1 \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+      ${DW_CARGO_TARGET_DIR:+CARGO_TARGET_DIR="$DW_CARGO_TARGET_DIR"} \
+      RUSTFLAGS="$dw_rustflags" "$@"
   else
     env -u CARGO_ENCODED_RUSTFLAGS \
-      rch exec -- env -u CARGO_ENCODED_RUSTFLAGS \
-      CARGO_INCREMENTAL=0 RUSTFLAGS="$dw_rustflags" "$@"
+      rch exec --require-remote -- env -u CARGO_ENCODED_RUSTFLAGS \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+      RUSTFLAGS="$dw_rustflags" "$@"
   fi
 }
 
 dw_cargo_label() {
   if [[ "${DW_RUN_LOCAL:-0}" == "1" ]]; then
-    printf 'DW_RUN_LOCAL=1 env -u CARGO_ENCODED_RUSTFLAGS RCH_CARGO_WRAPPER_BYPASS=1 RUSTFLAGS=%s %s' "$dw_rustflags_shell" "$*"
+    printf 'DW_RUN_LOCAL=1 env -u CARGO_ENCODED_RUSTFLAGS RCH_CARGO_WRAPPER_BYPASS=1 RUSTUP_TOOLCHAIN=%s RUSTFLAGS=%s %s' "$toolchain" "$dw_rustflags_shell" "$*"
   else
-    printf 'env -u CARGO_ENCODED_RUSTFLAGS rch exec -- env -u CARGO_ENCODED_RUSTFLAGS CARGO_INCREMENTAL=0 RUSTFLAGS=%s %s' "$dw_rustflags_shell" "$*"
+    printf 'env -u CARGO_ENCODED_RUSTFLAGS rch exec --require-remote -- env -u CARGO_ENCODED_RUSTFLAGS RUSTUP_TOOLCHAIN=%s CARGO_INCREMENTAL=0 RUSTFLAGS=%s %s' "$toolchain" "$dw_rustflags_shell" "$*"
   fi
 }
 
 rch_test() {
   local test_name="$1"
-  dw_run_step "$(dw_cargo_label cargo test -p frankenengine-engine --test "$test_name" -- --nocapture)" \
+  local label
+  label="$(dw_cargo_label cargo test -p frankenengine-engine --test "$test_name" -- --nocapture)" # rch-cargo-allow: label only
+  dw_run_step "$label" \
     dw_cargo_results dw_cargo \
-      cargo test -p frankenengine-engine --test "$test_name" -- --nocapture
+      cargo test -p frankenengine-engine --test "$test_name" -- --nocapture # rch-cargo-allow: delegated to dw_cargo
 }
 
 # The per-rung in-module unit tests across the whole E7 chain (T1..T5).
 rch_lib_test() {
   local filter="$1"
-  dw_run_step "$(dw_cargo_label cargo test -p frankenengine-engine --lib "$filter" -- --nocapture)" \
+  local label
+  label="$(dw_cargo_label cargo test -p frankenengine-engine --lib "$filter" -- --nocapture)" # rch-cargo-allow: label only
+  dw_run_step "$label" \
     dw_cargo_results dw_cargo \
-      cargo test -p frankenengine-engine --lib "$filter" -- --nocapture
+      cargo test -p frankenengine-engine --lib "$filter" -- --nocapture # rch-cargo-allow: delegated to dw_cargo
 }
 
 run_tests() {
@@ -89,13 +107,14 @@ run_tests() {
 # reject them. In ci/test mode the capstone test step already built target/debug,
 # so this build is a cheap cache hit.
 run_live_corpus() {
-  local bin
+  local bin build_label target_root="${DW_CARGO_TARGET_DIR:-target}"
   if [[ -n "${DW_FRONTIER_BIN:-}" && -x "${DW_FRONTIER_BIN}" ]]; then
     bin="${DW_FRONTIER_BIN}"
   else
-    dw_run_step "$(dw_cargo_label cargo build -p frankenengine-engine --bin franken_coverage_frontier)" \
-      dw_cargo cargo build -p frankenengine-engine --bin franken_coverage_frontier
-    bin="target/debug/franken_coverage_frontier"
+    build_label="$(dw_cargo_label cargo build -p frankenengine-engine --bin franken_coverage_frontier)" # rch-cargo-allow: label only
+    dw_run_step "$build_label" \
+      dw_cargo cargo build -p frankenengine-engine --bin franken_coverage_frontier # rch-cargo-allow: delegated to dw_cargo
+    bin="${target_root}/debug/franken_coverage_frontier"
   fi
   if [[ ! -x "$bin" ]]; then
     dw_log_event "live_corpus" "skip" \
@@ -130,9 +149,10 @@ run_live_corpus() {
 
 case "$mode" in
   check)
-    dw_run_step "$(dw_cargo_label cargo check -p frankenengine-engine --bin franken_coverage_frontier --test dw_conformance_frontier_capstone)" \
+    check_label="$(dw_cargo_label cargo check -p frankenengine-engine --bin franken_coverage_frontier --test dw_conformance_frontier_capstone)" # rch-cargo-allow: label only
+    dw_run_step "$check_label" \
       dw_cargo \
-        cargo check -p frankenengine-engine --bin franken_coverage_frontier --test dw_conformance_frontier_capstone
+        cargo check -p frankenengine-engine --bin franken_coverage_frontier --test dw_conformance_frontier_capstone # rch-cargo-allow: delegated to dw_cargo
     ;;
   test|ci)
     run_tests

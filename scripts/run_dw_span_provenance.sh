@@ -29,24 +29,58 @@ cd "$script_dir/.."
 source "$script_dir/dw/lib/dw_e2e_lib.sh"
 
 mode="${1:-ci}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${script_dir}/../rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
+if [[ "${DW_RUN_LOCAL:-0}" != "1" ]] && ! command -v rch >/dev/null 2>&1; then
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    DW_RUN_LOCAL=1
+  else
+    echo "error: rch is required for dw_span_provenance cargo runs (set DW_RUN_LOCAL=1 to opt in locally)" >&2
+    exit 2
+  fi
+fi
 dw_begin "dw_span_provenance" "$mode"
 
-# Judge hook-routed cargo tests by delivered test-result evidence; the shared
-# helper logs wrapper-exit anomalies without turning green test output red.
-dw_run_step "cargo test -p frankenengine-engine --test span_provenance_goldens" \
-  dw_cargo_results cargo test -p frankenengine-engine --test span_provenance_goldens
+dw_rustflags="$(dw_compose_linker_policy_rustflags "${RUSTFLAGS:--C linker=cc}")"
+printf -v dw_rustflags_shell '%q' "$dw_rustflags"
 
-dw_run_step "cargo test -p frankenengine-engine --test ambient_authority_lowering_rejection_integration" \
-  dw_cargo_results cargo test -p frankenengine-engine --test ambient_authority_lowering_rejection_integration
+dw_cargo() {
+  if [[ "${DW_RUN_LOCAL:-0}" == "1" ]]; then
+    env -u CARGO_ENCODED_RUSTFLAGS RCH_CARGO_WRAPPER_BYPASS=1 \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+      ${DW_CARGO_TARGET_DIR:+CARGO_TARGET_DIR="$DW_CARGO_TARGET_DIR"} \
+      RUSTFLAGS="$dw_rustflags" "$@"
+  else
+    env -u CARGO_ENCODED_RUSTFLAGS \
+      rch exec --require-remote -- env -u CARGO_ENCODED_RUSTFLAGS \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+      RUSTFLAGS="$dw_rustflags" "$@"
+  fi
+}
 
-dw_run_step "stale span doctrine stays removed from lowering_pipeline.rs" \
-  bash -c '! grep -q "Currently always \`None\`" crates/franken-engine/src/lowering_pipeline.rs'
+dw_cargo_label() {
+  if [[ "${DW_RUN_LOCAL:-0}" == "1" ]]; then
+    printf 'DW_RUN_LOCAL=1 env -u CARGO_ENCODED_RUSTFLAGS RCH_CARGO_WRAPPER_BYPASS=1 RUSTUP_TOOLCHAIN=%s RUSTFLAGS=%s %s' "$toolchain" "$dw_rustflags_shell" "$*"
+  else
+    printf 'env -u CARGO_ENCODED_RUSTFLAGS rch exec --require-remote -- env -u CARGO_ENCODED_RUSTFLAGS RUSTUP_TOOLCHAIN=%s CARGO_INCREMENTAL=0 RUSTFLAGS=%s %s' "$toolchain" "$dw_rustflags_shell" "$*"
+  fi
+}
 
 # Span-coverage tally by node kind, derived from the golden run's own log
 # (steps/01_*.log) rather than hardcoded numbers.
 tally_coverage() {
-  local log
-  log="$(ls "$DW_STEPS_DIR"/01_*.log)"
+  local log="" candidate
+  for candidate in "$DW_STEPS_DIR"/01_*.log; do
+    if [[ -f "$candidate" ]]; then
+      log="$candidate"
+      break
+    fi
+  done
+  if [[ -z "$log" ]]; then
+    echo "missing golden test log under $DW_STEPS_DIR/01_*.log" >&2
+    return 1
+  fi
   local spanned_ok spanned_expected bare_ok bare_expected
   # Spanned-kind goldens assert Some(span) with exact values.
   spanned_expected=$(grep -c '^fn golden_' crates/franken-engine/tests/span_provenance_goldens.rs || true)
@@ -73,7 +107,35 @@ tally_coverage() {
   fi
 }
 
-dw_run_step "span-coverage tally by node kind (fail-closed at 100% of spanned kinds)" \
-  tally_coverage
+run_suite() {
+  local label
+  # Judge hook-routed cargo tests by delivered test-result evidence; the shared
+  # helper logs wrapper-exit anomalies without turning green test output red.
+  label="$(dw_cargo_label cargo test -p frankenengine-engine --test span_provenance_goldens)" # rch-cargo-allow: label only
+  dw_run_step "$label" \
+    dw_cargo_results dw_cargo cargo test -p frankenengine-engine --test span_provenance_goldens # rch-cargo-allow: delegated to dw_cargo
+
+  label="$(dw_cargo_label cargo test -p frankenengine-engine --test ambient_authority_lowering_rejection_integration)" # rch-cargo-allow: label only
+  dw_run_step "$label" \
+    dw_cargo_results dw_cargo cargo test -p frankenengine-engine --test ambient_authority_lowering_rejection_integration # rch-cargo-allow: delegated to dw_cargo
+
+  dw_run_step "stale span doctrine stays removed from lowering_pipeline.rs" \
+    bash -c '! grep -q "Currently always \`None\`" crates/franken-engine/src/lowering_pipeline.rs'
+
+  dw_run_step "span-coverage tally by node kind (fail-closed at 100% of spanned kinds)" \
+    tally_coverage
+}
+
+case "$mode" in
+  check)
+    check_label="$(dw_cargo_label cargo check -p frankenengine-engine --test span_provenance_goldens --test ambient_authority_lowering_rejection_integration)" # rch-cargo-allow: label only
+    dw_run_step "$check_label" \
+      dw_cargo cargo check -p frankenengine-engine --test span_provenance_goldens --test ambient_authority_lowering_rejection_integration # rch-cargo-allow: delegated to dw_cargo
+    ;;
+  test|ci)
+    run_suite
+    ;;
+  *) echo "usage: $0 [check|test|ci]" >&2; exit 2 ;;
+esac
 
 dw_finish

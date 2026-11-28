@@ -32,6 +32,15 @@ cd "$script_dir/.."
 source "$script_dir/dw/lib/dw_e2e_lib.sh"
 
 mode="${1:-ci}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${script_dir}/../rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
+if [[ "${DW_RUN_LOCAL:-0}" != "1" ]] && ! command -v rch >/dev/null 2>&1; then
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    DW_RUN_LOCAL=1
+  else
+    echo "error: rch is required for dw_non_use_certificate cargo runs (set DW_RUN_LOCAL=1 to opt in locally)" >&2
+    exit 2
+  fi
+fi
 dw_begin "dw_non_use_certificate" "$mode"
 
 dw_jobs="${DW_CARGO_JOBS:-2}"
@@ -42,6 +51,7 @@ dw_cargo() {
   if [[ "${DW_RUN_LOCAL:-0}" == "1" ]]; then
     env -u CARGO_ENCODED_RUSTFLAGS \
       RCH_CARGO_WRAPPER_BYPASS=1 \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
       CARGO_BUILD_JOBS="$dw_jobs" \
       CARGO_INCREMENTAL=0 \
       CARGO_PROFILE_TEST_INCREMENTAL=false \
@@ -56,7 +66,8 @@ dw_cargo() {
       worker_args=(--worker "$RCH_WORKER")
     fi
     env -u CARGO_ENCODED_RUSTFLAGS \
-      rch exec "${worker_args[@]}" -- env -u CARGO_ENCODED_RUSTFLAGS \
+      rch exec --require-remote ${worker_args[@]+"${worker_args[@]}"} -- env -u CARGO_ENCODED_RUSTFLAGS \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
       CARGO_BUILD_JOBS="$dw_jobs" \
       CARGO_INCREMENTAL=0 \
       CARGO_PROFILE_TEST_INCREMENTAL=false \
@@ -68,26 +79,30 @@ dw_cargo() {
 
 dw_cargo_label() {
   if [[ "${DW_RUN_LOCAL:-0}" == "1" ]]; then
-    printf 'DW_RUN_LOCAL=1 env -u CARGO_ENCODED_RUSTFLAGS RCH_CARGO_WRAPPER_BYPASS=1 CARGO_BUILD_JOBS=%s CARGO_INCREMENTAL=0 RUSTFLAGS=%s %s' \
-      "$dw_jobs" "$dw_rustflags_shell" "$*"
+    printf 'DW_RUN_LOCAL=1 env -u CARGO_ENCODED_RUSTFLAGS RCH_CARGO_WRAPPER_BYPASS=1 RUSTUP_TOOLCHAIN=%s CARGO_BUILD_JOBS=%s CARGO_INCREMENTAL=0 RUSTFLAGS=%s %s' \
+      "$toolchain" "$dw_jobs" "$dw_rustflags_shell" "$*"
   else
-    printf 'env -u CARGO_ENCODED_RUSTFLAGS rch exec -- env -u CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_JOBS=%s CARGO_INCREMENTAL=0 RUSTFLAGS=%s %s' \
-      "$dw_jobs" "$dw_rustflags_shell" "$*"
+    printf 'env -u CARGO_ENCODED_RUSTFLAGS rch exec --require-remote -- env -u CARGO_ENCODED_RUSTFLAGS RUSTUP_TOOLCHAIN=%s CARGO_BUILD_JOBS=%s CARGO_INCREMENTAL=0 RUSTFLAGS=%s %s' \
+      "$toolchain" "$dw_jobs" "$dw_rustflags_shell" "$*"
   fi
 }
 
 rch_lib_test() {
   local filter="$1"
-  dw_run_step "$(dw_cargo_label cargo test -j "$dw_jobs" -p frankenengine-engine --lib "$filter" -- --test-threads=2)" \
+  local label
+  label="$(dw_cargo_label cargo test -j "$dw_jobs" -p frankenengine-engine --lib "$filter" -- --test-threads=2)" # rch-cargo-allow: label only
+  dw_run_step "$label" \
     dw_cargo_results dw_cargo \
-      cargo test -j "$dw_jobs" -p frankenengine-engine --lib "$filter" -- --test-threads=2
+      cargo test -j "$dw_jobs" -p frankenengine-engine --lib "$filter" -- --test-threads=2 # rch-cargo-allow: delegated to dw_cargo
 }
 
 rch_test() {
   local test_name="$1"
-  dw_run_step "$(dw_cargo_label cargo test -j "$dw_jobs" -p frankenengine-engine --test "$test_name" -- --test-threads=2 --nocapture)" \
+  local label
+  label="$(dw_cargo_label cargo test -j "$dw_jobs" -p frankenengine-engine --test "$test_name" -- --test-threads=2 --nocapture)" # rch-cargo-allow: label only
+  dw_run_step "$label" \
     dw_cargo_results dw_cargo \
-      cargo test -j "$dw_jobs" -p frankenengine-engine --test "$test_name" -- --test-threads=2 --nocapture
+      cargo test -j "$dw_jobs" -p frankenengine-engine --test "$test_name" -- --test-threads=2 --nocapture # rch-cargo-allow: delegated to dw_cargo
 }
 
 dw_locate_frankenctl() {
@@ -117,11 +132,12 @@ run_tests() {
 }
 
 run_live_e2e() {
-  local bin=""
+  local bin="" build_label
   if ! bin="$(dw_locate_frankenctl)"; then
     if [[ "${DW_RUN_LOCAL:-0}" == "1" ]]; then
-      dw_run_step "$(dw_cargo_label cargo build -j "$dw_jobs" -p frankenengine-engine --bin frankenctl)" \
-        dw_cargo cargo build -j "$dw_jobs" -p frankenengine-engine --bin frankenctl
+      build_label="$(dw_cargo_label cargo build -j "$dw_jobs" -p frankenengine-engine --bin frankenctl)" # rch-cargo-allow: label only
+      dw_run_step "$build_label" \
+        dw_cargo cargo build -j "$dw_jobs" -p frankenengine-engine --bin frankenctl # rch-cargo-allow: delegated to dw_cargo
       bin="$(dw_locate_frankenctl || true)"
     fi
   fi
@@ -151,9 +167,10 @@ run_doc_drift() {
 
 case "$mode" in
   check)
-    dw_run_step "$(dw_cargo_label cargo check -j "$dw_jobs" -p frankenengine-engine --bin frankenctl --test non_use_certificate_integration --test e8_trusted_surface_red_team --test agent_sandbox_integration)" \
+    check_label="$(dw_cargo_label cargo check -j "$dw_jobs" -p frankenengine-engine --bin frankenctl --test non_use_certificate_integration --test e8_trusted_surface_red_team --test agent_sandbox_integration)" # rch-cargo-allow: label only
+    dw_run_step "$check_label" \
       dw_cargo \
-        cargo check -j "$dw_jobs" -p frankenengine-engine --bin frankenctl --test non_use_certificate_integration --test e8_trusted_surface_red_team --test agent_sandbox_integration
+        cargo check -j "$dw_jobs" -p frankenengine-engine --bin frankenctl --test non_use_certificate_integration --test e8_trusted_surface_red_team --test agent_sandbox_integration # rch-cargo-allow: delegated to dw_cargo
     run_doc_drift
     ;;
   test|ci)

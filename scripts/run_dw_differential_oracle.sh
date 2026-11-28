@@ -32,6 +32,15 @@ cd "$script_dir/.."
 source "$script_dir/dw/lib/dw_e2e_lib.sh"
 
 mode="${1:-ci}"
+toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${script_dir}/../rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
+if [[ "${DW_RUN_LOCAL:-0}" != "1" ]] && ! command -v rch >/dev/null 2>&1; then
+  if [[ -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    DW_RUN_LOCAL=1
+  else
+    echo "error: rch is required for dw_differential_oracle cargo runs (set DW_RUN_LOCAL=1 to opt in locally)" >&2
+    exit 2
+  fi
+fi
 dw_begin "dw_differential_oracle" "$mode"
 
 dw_rustflags="$(dw_compose_linker_policy_rustflags "${RUSTFLAGS:--C linker=cc}")"
@@ -39,36 +48,45 @@ printf -v dw_rustflags_shell '%q' "$dw_rustflags"
 
 dw_cargo() {
   if [[ "${DW_RUN_LOCAL:-0}" == "1" ]]; then
-    env -u CARGO_ENCODED_RUSTFLAGS \
-      RCH_CARGO_WRAPPER_BYPASS=1 CARGO_INCREMENTAL=0 RUSTFLAGS="$dw_rustflags" "$@"
+    env -u CARGO_ENCODED_RUSTFLAGS RCH_CARGO_WRAPPER_BYPASS=1 \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+      ${DW_CARGO_TARGET_DIR:+CARGO_TARGET_DIR="$DW_CARGO_TARGET_DIR"} \
+      RUSTFLAGS="$dw_rustflags" "$@"
   else
     env -u CARGO_ENCODED_RUSTFLAGS \
-      rch exec -- env -u CARGO_ENCODED_RUSTFLAGS \
-      CARGO_INCREMENTAL=0 RUSTFLAGS="$dw_rustflags" "$@"
+      rch exec --require-remote -- env -u CARGO_ENCODED_RUSTFLAGS \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+      RUSTFLAGS="$dw_rustflags" "$@"
   fi
 }
 
 dw_cargo_label() {
   if [[ "${DW_RUN_LOCAL:-0}" == "1" ]]; then
-    printf 'DW_RUN_LOCAL=1 env -u CARGO_ENCODED_RUSTFLAGS RCH_CARGO_WRAPPER_BYPASS=1 RUSTFLAGS=%s %s' "$dw_rustflags_shell" "$*"
+    printf 'DW_RUN_LOCAL=1 env -u CARGO_ENCODED_RUSTFLAGS RCH_CARGO_WRAPPER_BYPASS=1 RUSTUP_TOOLCHAIN=%s RUSTFLAGS=%s %s' "$toolchain" "$dw_rustflags_shell" "$*"
   else
-    printf 'env -u CARGO_ENCODED_RUSTFLAGS rch exec -- env -u CARGO_ENCODED_RUSTFLAGS CARGO_INCREMENTAL=0 RUSTFLAGS=%s %s' "$dw_rustflags_shell" "$*"
+    printf 'env -u CARGO_ENCODED_RUSTFLAGS rch exec --require-remote -- env -u CARGO_ENCODED_RUSTFLAGS RUSTUP_TOOLCHAIN=%s CARGO_INCREMENTAL=0 RUSTFLAGS=%s %s' "$toolchain" "$dw_rustflags_shell" "$*"
   fi
 }
 
 rch_test() {
   local test_name="$1"
-  dw_run_step "$(dw_cargo_label cargo test -p frankenengine-engine --test "$test_name" -- --nocapture)" \
+  local label
+  label="$(dw_cargo_label cargo test -p frankenengine-engine --test "$test_name" -- --nocapture)" # rch-cargo-allow: label only
+  dw_run_step "$label" \
     dw_cargo_results dw_cargo \
-      cargo test -p frankenengine-engine --test "$test_name" -- --nocapture
+      cargo test -p frankenengine-engine --test "$test_name" -- --nocapture # rch-cargo-allow: delegated to dw_cargo
 }
 
 # The in-module unit tests (canonicalization correctness, divergence-taxonomy
 # classification, divergence-preserving minimizer, engine<->core internal twin).
 rch_lib_test() {
-  dw_run_step "$(dw_cargo_label cargo test -p frankenengine-engine --lib differential_oracle::tests:: -- --nocapture)" \
+  local label
+  label="$(dw_cargo_label cargo test -p frankenengine-engine --lib differential_oracle::tests:: -- --nocapture)" # rch-cargo-allow: label only
+  dw_run_step "$label" \
     dw_cargo_results dw_cargo \
-      cargo test -p frankenengine-engine --lib differential_oracle::tests:: -- --nocapture
+      cargo test -p frankenengine-engine --lib differential_oracle::tests:: -- --nocapture # rch-cargo-allow: delegated to dw_cargo
 }
 
 run_tests() {
@@ -80,14 +98,14 @@ run_tests() {
 }
 
 # Locate a frankenctl binary for the live corpus step. Preference order:
-#   $DW_FRANKENCTL_BIN -> target/release/frankenctl -> target/debug/frankenctl.
+#   $DW_FRANKENCTL_BIN -> <target>/release/frankenctl -> <target>/debug/frankenctl.
 # Echoes the path on success; empty string (and rc=1) when none is available.
 dw_locate_frankenctl() {
-  local candidate
+  local candidate target_root="${DW_CARGO_TARGET_DIR:-target}"
   if [[ -n "${DW_FRANKENCTL_BIN:-}" && -x "${DW_FRANKENCTL_BIN}" ]]; then
     printf '%s' "${DW_FRANKENCTL_BIN}"; return 0
   fi
-  for candidate in target/release/frankenctl target/debug/frankenctl; do
+  for candidate in "$target_root/release/frankenctl" "$target_root/debug/frankenctl"; do
     if [[ -x "$candidate" ]]; then printf '%s' "$candidate"; return 0; fi
   done
   return 1
@@ -99,7 +117,7 @@ run_live_corpus() {
   local bin
   if ! bin="$(dw_locate_frankenctl)"; then
     dw_log_event "live_corpus" "skip" \
-      '{"reason":"no frankenctl binary found (build with cargo build --release -p frankenengine-engine --bin frankenctl, or set DW_FRANKENCTL_BIN); test steps already prove the CLI path"}'
+      '{"reason":"no frankenctl binary found (build with cargo build --release -p frankenengine-engine --bin frankenctl, or set DW_FRANKENCTL_BIN); test steps already prove the CLI path"}' # rch-cargo-allow: skip-reason documentation string
     return 0
   fi
   dw_log_event "live_corpus" "info" "$(printf '{"frankenctl":"%s"}' "$(dw__json_escape "$bin")")"
@@ -133,9 +151,10 @@ run_live_corpus() {
 
 case "$mode" in
   check)
-    dw_run_step "$(dw_cargo_label cargo check -p frankenengine-engine --bin frankenctl --test dw_differential_oracle_capstone --test oracle_cli_integration)" \
+    check_label="$(dw_cargo_label cargo check -p frankenengine-engine --bin frankenctl --test dw_differential_oracle_capstone --test oracle_cli_integration)" # rch-cargo-allow: label only
+    dw_run_step "$check_label" \
       dw_cargo \
-        cargo check -p frankenengine-engine --bin frankenctl --test dw_differential_oracle_capstone --test oracle_cli_integration
+        cargo check -p frankenengine-engine --bin frankenctl --test dw_differential_oracle_capstone --test oracle_cli_integration # rch-cargo-allow: delegated to dw_cargo
     ;;
   test|ci)
     run_tests

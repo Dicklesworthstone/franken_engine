@@ -93,10 +93,24 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for remote proof archive export\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for remote proof archive export\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 \
+  && ! command -v shasum >/dev/null 2>&1 \
+  && ! command -v openssl >/dev/null 2>&1 \
+  && ! command -v python3 >/dev/null 2>&1; then
+  printf 'sha256sum, shasum, openssl, or python3 is required for remote proof archive export\n' >&2
   exit 2
 fi
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  fi
+}
 
 mkdir -p "$run_dir"
 pack_path="${run_dir}/archive_pack.json"
@@ -117,7 +131,7 @@ report_core="${run_dir}/restore_verification.core.json"
 : >"$events_path"
 
 printf './scripts/remote_proof_archive_exporter.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -497,7 +511,7 @@ if [[ -z "$archive_pack_json" ]]; then
         required_replay_paths: .required_replay_paths,
         blocked_compaction_groups: .blocked_compaction_groups,
         archive_artifact_count: .archive_artifact_count
-      }' "$pack_normalized" | sha256sum | awk '{print $1}'
+      }' "$pack_normalized" | sha256_stdin
   )"
   jq \
     --arg archive_manifest_hash "$archive_manifest_hash" '
@@ -516,7 +530,7 @@ archive_manifest_hash_actual="$(
       required_replay_paths: .required_replay_paths,
       blocked_compaction_groups: .blocked_compaction_groups,
       archive_artifact_count: .archive_artifact_count
-    }' "$pack_normalized" | sha256sum | awk '{print $1}'
+    }' "$pack_normalized" | sha256_stdin
 )"
 
 jq -n \
@@ -582,7 +596,7 @@ jq -n \
     }
 ' >"$report_core"
 
-verification_hash="$(jq -cS . "$report_core" | sha256sum | awk '{print $1}')"
+verification_hash="$(jq -cS . "$report_core" | sha256_stdin)"
 jq \
   --arg verification_hash "$verification_hash" \
   --arg report_path "$report_path" \

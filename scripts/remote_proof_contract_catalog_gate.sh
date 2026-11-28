@@ -82,10 +82,24 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for remote proof contract catalog gating\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for remote proof contract catalog gating\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 \
+  && ! command -v shasum >/dev/null 2>&1 \
+  && ! command -v openssl >/dev/null 2>&1 \
+  && ! command -v python3 >/dev/null 2>&1; then
+  printf 'sha256sum, shasum, openssl, or python3 is required for remote proof contract catalog gating\n' >&2
   exit 2
 fi
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  fi
+}
 if ! jq empty "$surface_manifest_json" >/dev/null 2>&1; then
   printf 'remote proof contract catalog gate invalid surface manifest JSON: %s\n' "$surface_manifest_json" >&2
   exit 64
@@ -108,7 +122,7 @@ commands_path="${run_dir}/commands.txt"
 : >"$events_path"
 
 printf './scripts/remote_proof_contract_catalog_gate.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -381,12 +395,12 @@ else
   exit_code=42
 fi
 
-catalog_hash="$(jq -cS \
+catalog_hash="$(jq -ncS \
   --slurpfile manifest "$manifest_normalized" \
   --slurpfile entries "$entries_array_path" \
   --slurpfile findings "$findings_array_path" \
   '{manifest: $manifest[0], entries: $entries[0], findings: $findings[0]}' \
-  | sha256sum | awk '{print $1}')"
+  | sha256_stdin)"
 catalog_id="contract-catalog-${catalog_hash:0:16}"
 
 jq -n \

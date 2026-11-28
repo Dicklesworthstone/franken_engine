@@ -81,10 +81,25 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for native dependency ABI cache ledger\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for native dependency ABI cache ledger\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 \
+  && ! command -v shasum >/dev/null 2>&1 \
+  && ! command -v openssl >/dev/null 2>&1 \
+  && ! command -v python3 >/dev/null 2>&1; then
+  printf 'sha256sum, shasum, openssl, or python3 is required for native dependency ABI cache ledger\n' >&2
   exit 2
 fi
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$path" | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  fi
+}
 
 mkdir -p "$run_dir"
 ledger_path="${run_dir}/native_dependency_abi_cache_ledger.json"
@@ -98,7 +113,7 @@ input_normalized="${run_dir}/abi_cache_input.normalized.json"
 contract_normalized="${run_dir}/abi_cache_contract.normalized.json"
 
 printf './scripts/swarm_native_dependency_abi_cache_ledger.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -163,7 +178,7 @@ jq -cS '
   }
 ' "$input_normalized" >"$canonical_path"
 
-current_fingerprint="$(sha256sum "$canonical_path" | awk '{print $1}')"
+current_fingerprint="$(sha256_file "$canonical_path")"
 
 jq -n \
   --arg source_revision "$source_revision" \

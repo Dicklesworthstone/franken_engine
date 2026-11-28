@@ -105,8 +105,11 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for native dependency requirement inference\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for native dependency requirement inference\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 \
+  && ! command -v shasum >/dev/null 2>&1 \
+  && ! command -v openssl >/dev/null 2>&1 \
+  && ! command -v python3 >/dev/null 2>&1; then
+  printf 'sha256sum, shasum, openssl, or python3 is required for native dependency requirement inference\n' >&2
   exit 2
 fi
 
@@ -125,7 +128,7 @@ diagnostics_normalized="${run_dir}/build_script_diagnostics.normalized.json"
 map_normalized="${run_dir}/requirement_map.normalized.json"
 
 printf './scripts/swarm_native_dependency_requirement_infer.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"

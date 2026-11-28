@@ -124,10 +124,24 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for the high-core chaos conformance gate\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for the high-core chaos conformance gate\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 \
+  && ! command -v shasum >/dev/null 2>&1 \
+  && ! command -v openssl >/dev/null 2>&1 \
+  && ! command -v python3 >/dev/null 2>&1; then
+  printf 'sha256sum, shasum, openssl, or python3 is required for the high-core chaos conformance gate\n' >&2
   exit 2
 fi
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  fi
+}
 if ! is_int "$now_epoch_seconds" || ! is_int "$stale_after_seconds"; then
   printf 'now/stale thresholds must be non-negative integers\n' >&2
   exit 64
@@ -153,7 +167,7 @@ forecast_normalized="${run_dir}/capacity_forecast.normalized.json"
 : >"$gate_failures_jsonl"
 
 printf './scripts/swarm_high_core_chaos_conformance_gate.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -187,9 +201,9 @@ append_gate_failure() {
     '{code:$code, detail:$detail}' >>"$gate_failures_jsonl"
 }
 
-matrix_hash="$(jq -cS . "$matrix_normalized" | sha256sum | awk '{print $1}')"
-receipt_hash="$(jq -cS . "$receipt_normalized" | sha256sum | awk '{print $1}')"
-forecast_hash="$(jq -cS . "$forecast_normalized" | sha256sum | awk '{print $1}')"
+matrix_hash="$(jq -cS . "$matrix_normalized" | sha256_stdin)"
+receipt_hash="$(jq -cS . "$receipt_normalized" | sha256_stdin)"
+forecast_hash="$(jq -cS . "$forecast_normalized" | sha256_stdin)"
 
 matrix_root="$(cd "$(dirname "$scenario_matrix_report_json")" && pwd)"
 forecast_epoch="$(jq -r '.generated_epoch_seconds' "$forecast_normalized")"
@@ -445,7 +459,7 @@ jq -n \
   }
   ' >"$core_path"
 
-report_hash="$(jq -cS . "$core_path" | sha256sum | awk '{print $1}')"
+report_hash="$(jq -cS . "$core_path" | sha256_stdin)"
 report_id="high-core-chaos-conformance-${report_hash:0:16}"
 
 jq \

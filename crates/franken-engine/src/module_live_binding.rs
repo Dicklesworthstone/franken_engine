@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::ops::Bound;
 
 use serde::{Deserialize, Serialize};
 
@@ -646,10 +645,10 @@ fn collect_module_export_names(
     graph: &ModuleGraph,
     module_specifier: &str,
     include_default: bool,
-    visiting: &mut BTreeSet<String>,
+    visited: &mut BTreeSet<String>,
     export_names: &mut BTreeSet<String>,
 ) -> Result<(), LiveBindingError> {
-    if !visiting.insert(module_specifier.to_string()) {
+    if !visited.insert(module_specifier.to_string()) {
         return Ok(());
     }
 
@@ -663,7 +662,7 @@ fn collect_module_export_names(
     for export in &module.exports {
         if export.export_name == "*" {
             if let Some(target_module) = export.module_request.as_deref() {
-                collect_module_export_names(graph, target_module, false, visiting, export_names)?;
+                collect_module_export_names(graph, target_module, false, visited, export_names)?;
             }
             continue;
         }
@@ -675,7 +674,6 @@ fn collect_module_export_names(
         export_names.insert(export.export_name.clone());
     }
 
-    visiting.remove(module_specifier);
     Ok(())
 }
 
@@ -683,59 +681,16 @@ fn module_export_names(
     graph: &ModuleGraph,
     module_specifier: &str,
 ) -> Result<BTreeSet<String>, LiveBindingError> {
-    let mut visiting = BTreeSet::new();
+    let mut visited = BTreeSet::new();
     let mut export_names = BTreeSet::new();
     collect_module_export_names(
         graph,
         module_specifier,
         true,
-        &mut visiting,
+        &mut visited,
         &mut export_names,
     )?;
     Ok(export_names)
-}
-
-fn remove_star_re_export_surface(map: &mut LiveBindingMap, binding_id: &BindingId) {
-    map.cells.remove(binding_id);
-    map.aliases.remove(binding_id);
-}
-
-fn ensure_re_export_surface(
-    map: &mut LiveBindingMap,
-    module_specifier: &str,
-    export_name: &str,
-    import_name: &str,
-) -> bool {
-    let re_export_id = BindingId::new(module_specifier, export_name);
-    match map.cells.get(&re_export_id) {
-        Some(cell)
-            if cell.binding_type == BindingType::ReExport && cell.local_name == import_name =>
-        {
-            false
-        }
-        Some(cell) if cell.binding_type == BindingType::StarReExport => {
-            map.cells.insert(
-                re_export_id,
-                BindingCell::new(
-                    module_specifier,
-                    export_name,
-                    import_name,
-                    BindingType::ReExport,
-                ),
-            );
-            true
-        }
-        Some(_) => false,
-        None => {
-            map.register_cell(BindingCell::new(
-                module_specifier,
-                export_name,
-                import_name,
-                BindingType::ReExport,
-            ));
-            true
-        }
-    }
 }
 
 /// Build a complete live-binding map from a linked module graph.
@@ -745,6 +700,10 @@ fn ensure_re_export_surface(
 /// import bindings.
 pub fn build_live_bindings(graph: &ModuleGraph) -> Result<LiveBindingMap, LiveBindingError> {
     let mut map = LiveBindingMap::new();
+
+    // ResolveExport identifies storage by (defining module, local name).
+    // Several public names can refer to the same local.
+    let mut local_cells = BTreeMap::new();
 
     // Phase 1: Create binding cells for all direct exports
     for module in graph.modules() {
@@ -775,186 +734,85 @@ pub fn build_live_bindings(graph: &ModuleGraph) -> Result<LiveBindingMap, LiveBi
                 BindingType::Direct,
             );
             map.register_cell(cell);
-        }
-    }
-
-    // Phase 2: Resolve re-export surfaces and create additional cells.
-    // Iterate until alias chains stabilize so order in the deterministic
-    // `BTreeMap` does not drop later-created source aliases.
-    let module_specifiers: Vec<String> = graph.modules().map(|m| m.specifier.clone()).collect();
-    let max_passes = module_specifiers
-        .len()
-        .saturating_mul(module_specifiers.len().max(1));
-    for _ in 0..max_passes {
-        let mut progressed = false;
-
-        for module_specifier in &module_specifiers {
-            let module = graph.get_module(module_specifier).ok_or_else(|| {
-                LiveBindingError::NamespaceNotFound {
-                    module: module_specifier.clone(),
+            let id = BindingId::new(&module.specifier, &export.export_name);
+            match local_cells.entry((module.specifier.as_str(), local_name)) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(id);
                 }
-            })?;
-
-            for export in &module.exports {
-                let Some(target_module) = export.module_request.as_deref() else {
-                    continue;
-                };
-
-                if export.export_name == "*" {
-                    let star_export_names = module_export_names(graph, target_module)?;
-                    for export_name in star_export_names {
-                        let alias_id = BindingId::new(module_specifier, &export_name);
-                        if map
-                            .cells
-                            .get(&alias_id)
-                            .is_some_and(|cell| cell.binding_type != BindingType::StarReExport)
-                        {
-                            // Explicit exports shadow star re-exports.
-                            continue;
-                        }
-
-                        let source_surface_id =
-                            match graph.resolve_export(module_specifier, &export_name) {
-                                Ok(_) => {
-                                    // Star re-exports alias the target module's exported surface,
-                                    // not the canonical source module's requested name. This keeps
-                                    // renamed upstream re-exports (for example `bar as foo`)
-                                    // addressable across later passes.
-                                    BindingId::new(target_module, &export_name)
-                                }
-                                Err(
-                                    EsmLoaderError::AmbiguousExport { .. }
-                                    | EsmLoaderError::ExportNotFound { .. },
-                                ) => {
-                                    if map.cells.get(&alias_id).is_some_and(|cell| {
-                                        cell.binding_type == BindingType::StarReExport
-                                    }) {
-                                        remove_star_re_export_surface(&mut map, &alias_id);
-                                        progressed = true;
-                                    }
-                                    continue;
-                                }
-                                Err(EsmLoaderError::ModuleNotFound(_)) => {
-                                    return Err(LiveBindingError::NamespaceNotFound {
-                                        module: target_module.to_string(),
-                                    });
-                                }
-                                Err(EsmLoaderError::DuplicateExport { .. }) => {
-                                    return Err(LiveBindingError::DuplicateExport {
-                                        module: module_specifier.clone(),
-                                        export_name: export_name.clone(),
-                                    });
-                                }
-                                Err(_) => {
-                                    return Err(LiveBindingError::NamespaceNotFound {
-                                        module: module_specifier.clone(),
-                                    });
-                                }
-                            };
-
-                        if !map.cells.contains_key(&source_surface_id) {
-                            continue;
-                        }
-
-                        if !map.cells.contains_key(&alias_id) {
-                            let cell = BindingCell::new(
-                                module_specifier,
-                                &export_name,
-                                &export_name,
-                                BindingType::StarReExport,
-                            );
-                            map.register_cell(cell);
-                            progressed = true;
-                        }
-
-                        let previous_source = map.aliases.get(&alias_id).cloned();
-                        if previous_source.as_ref() != Some(&source_surface_id) {
-                            map.register_alias(alias_id, source_surface_id);
-                            progressed = true;
-                        }
-                    }
-                    continue;
-                }
-
-                let import_name = export.import_name.as_deref().unwrap_or(&export.export_name);
-                match graph.resolve_export(module_specifier, &export.export_name) {
-                    Ok(_) => {}
-                    Err(EsmLoaderError::ExportNotFound { .. }) => {
-                        return Err(LiveBindingError::BindingNotFound {
-                            module: module_specifier.clone(),
-                            export_name: export.export_name.clone(),
-                        });
-                    }
-                    Err(EsmLoaderError::AmbiguousExport { .. }) => {
-                        return Err(LiveBindingError::AmbiguousExport {
-                            module: module_specifier.clone(),
-                            export_name: export.export_name.clone(),
-                        });
-                    }
-                    Err(EsmLoaderError::ModuleNotFound(_)) => {
-                        return Err(LiveBindingError::NamespaceNotFound {
-                            module: target_module.to_string(),
-                        });
-                    }
-                    Err(EsmLoaderError::DuplicateExport { .. }) => {
-                        return Err(LiveBindingError::DuplicateExport {
-                            module: module_specifier.clone(),
-                            export_name: export.export_name.clone(),
-                        });
-                    }
-                    Err(_) => {
-                        return Err(LiveBindingError::NamespaceNotFound {
-                            module: module_specifier.clone(),
-                        });
-                    }
-                }
-
-                let source_id = BindingId::new(target_module, import_name);
-                if !map.cells.contains_key(&source_id) {
-                    continue;
-                }
-
-                let re_export_id = BindingId::new(module_specifier, &export.export_name);
-                if ensure_re_export_surface(
-                    &mut map,
-                    module_specifier,
-                    &export.export_name,
-                    import_name,
-                ) {
-                    progressed = true;
-                }
-
-                let previous_source = map.aliases.get(&re_export_id).cloned();
-                if previous_source.as_ref() != Some(&source_id) {
-                    map.register_alias(re_export_id, source_id);
-                    progressed = true;
+                std::collections::btree_map::Entry::Occupied(entry) => {
+                    map.register_alias(id, entry.get().clone());
                 }
             }
         }
-
-        if !progressed {
-            break;
-        }
     }
 
-    /// Helper to create the next string for range bounds (increment last character)
-    fn increment_string(s: &str) -> String {
-        if s.is_empty() {
-            return "\u{1}".to_string(); // Smallest non-empty string
-        }
-
-        let mut bytes = s.as_bytes().to_vec();
-        // Try to increment the last byte; if it overflows, extend with a null byte
-        if let Some(last) = bytes.last_mut() {
-            if *last == 255 {
-                bytes.push(0); // Extend for overflow case
-            } else {
-                *last += 1;
+    // Wire each indirect export directly to its defining local cell. A valid
+    // star-export cycle has no unique intermediate surface to follow.
+    for module in graph.modules() {
+        for name in module_export_names(graph, &module.specifier)? {
+            let id = BindingId::new(&module.specifier, &name);
+            if map.cells.contains_key(&id) {
+                continue;
             }
+            let explicit = module
+                .exports
+                .iter()
+                .find(|entry| entry.export_name == name);
+            let binding = match graph.resolve_export(&module.specifier, &name) {
+                Ok(binding) => binding,
+                Err(
+                    EsmLoaderError::ExportNotFound { .. } | EsmLoaderError::AmbiguousExport { .. },
+                ) if explicit.is_none() => {
+                    // Neither ambiguous nor unresolved stars contribute a namespace entry.
+                    continue;
+                }
+                Err(EsmLoaderError::ExportNotFound { .. }) => {
+                    return Err(LiveBindingError::BindingNotFound {
+                        module: module.specifier.clone(),
+                        export_name: name,
+                    });
+                }
+                Err(EsmLoaderError::AmbiguousExport { .. }) => {
+                    return Err(LiveBindingError::AmbiguousExport {
+                        module: module.specifier.clone(),
+                        export_name: name,
+                    });
+                }
+                Err(EsmLoaderError::DuplicateExport { .. }) => {
+                    return Err(LiveBindingError::DuplicateExport {
+                        module: module.specifier.clone(),
+                        export_name: name,
+                    });
+                }
+                Err(EsmLoaderError::ModuleNotFound(target)) => {
+                    return Err(LiveBindingError::NamespaceNotFound { module: target });
+                }
+                Err(_) => {
+                    return Err(LiveBindingError::NamespaceNotFound {
+                        module: module.specifier.clone(),
+                    });
+                }
+            };
+            let source = local_cells
+                .get(&(
+                    binding.module_specifier.as_str(),
+                    binding.local_name.as_str(),
+                ))
+                .ok_or_else(|| LiveBindingError::BindingNotFound {
+                    module: binding.module_specifier.clone(),
+                    export_name: binding.local_name.clone(),
+                })?;
+            let import_name = explicit
+                .and_then(|entry| entry.import_name.as_deref())
+                .unwrap_or(&name);
+            map.register_cell(BindingCell::new(
+                &module.specifier,
+                &name,
+                import_name,
+                binding.binding_type,
+            ));
+            map.register_alias(id, source.clone());
         }
-
-        // Convert back to string, handling invalid UTF-8 by falling back to append strategy
-        String::from_utf8(bytes).unwrap_or_else(|_| format!("{}\u{0}", s))
     }
 
     // Phase 3: Build namespace objects for all modules
@@ -962,18 +820,18 @@ pub fn build_live_bindings(graph: &ModuleGraph) -> Result<LiveBindingMap, LiveBi
         let mut export_names = Vec::new();
         let mut bindings = BTreeMap::new();
 
-        // Use range query to efficiently iterate only bindings for this module
-        // Since BindingId is ordered by (module_specifier, export_name), we can use range bounds
-        let start_bound = Bound::Included(BindingId::new(&module.specifier, ""));
-        let end_bound = Bound::Excluded(BindingId::new(&increment_string(&module.specifier), ""));
-
-        for binding_id in map.cells.range((start_bound, end_bound)).map(|(id, _)| id) {
-            export_names.push(binding_id.export_name.clone());
-            bindings.insert(binding_id.export_name.clone(), binding_id.clone());
+        let first = BindingId::new(&module.specifier, "");
+        for (id, _) in map
+            .cells
+            .range(first..)
+            .take_while(|(id, _)| id.module_specifier == module.specifier)
+        {
+            export_names.push(id.export_name.clone());
+            bindings.insert(id.export_name.clone(), id.clone());
         }
 
-        // ES2020 §10.4.6.11: export names are sorted
-        export_names.sort();
+        // Module namespace own keys use ECMAScript's UTF-16 code-unit order.
+        export_names.sort_by(|left, right| left.encode_utf16().cmp(right.encode_utf16()));
 
         let ns = NamespaceObject {
             schema_version: NAMESPACE_OBJECT_SCHEMA_VERSION.to_string(),

@@ -698,6 +698,7 @@ pub mod rch_validation_telemetry;
 #[cfg(feature = "governance-surfaces")]
 pub mod rch_worker_registry;
 pub mod react_client_build;
+pub mod react_commonjs;
 pub mod react_compilation_pipeline;
 #[cfg(feature = "governance-surfaces")]
 pub mod react_compile_operator_surface;

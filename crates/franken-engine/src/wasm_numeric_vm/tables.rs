@@ -47,6 +47,22 @@ impl TablePlan {
         self.records
     }
 
+    /// Element payloads are shared with the compiled module. Each instance
+    /// allocates its own table vectors, nullable slots, and segment handles.
+    pub(super) fn instance_bytes(&self) -> u64 {
+        let table_headers = (self.types.len() as u64)
+            .saturating_mul(std::mem::size_of::<Vec<Option<u32>>>() as u64);
+        let handles = (self.elements.len() as u64)
+            .saturating_mul(std::mem::size_of::<Option<ElementEntries>>() as u64);
+        self.types
+            .iter()
+            .fold(table_headers.saturating_add(handles), |bytes, ty| {
+                bytes.saturating_add(
+                    u64::from(ty.minimum) * std::mem::size_of::<Option<u32>>() as u64,
+                )
+            })
+    }
+
     fn admit(
         &mut self,
         count: usize,
@@ -116,6 +132,7 @@ impl TablePlan {
         reader: &mut ByteReader<'_>,
         limits: &WasmNumericLimits,
         other: usize,
+        globals: &[Global],
     ) -> Result<(), WasmNumericVmError> {
         let count = reader.read_u32_leb()? as usize;
         self.admit(count, other, limits)?;
@@ -131,12 +148,9 @@ impl TablePlan {
                     0
                 };
                 self.validate_table(table)?;
-                let WasmBoundaryValue::I32(offset) = numeric_constant(reader)? else {
-                    return Err(invalid("element offset must be i32.const"));
-                };
                 ElementMode::Active {
                     table,
-                    offset: offset as u32,
+                    offset: constant_offset(reader, limits, globals)?,
                 }
             } else if mode & 2 == 0 {
                 ElementMode::Passive
@@ -473,13 +487,11 @@ impl InstanceTables {
             .map_or(&[][..], |entries| entries.as_slice());
         let end = u64::from(source) + u64::from(length);
         if end > entries.len() as u64 {
-            // This is the source segment's extent, NOT the destination table
-            // extent or the embedding's allocation ceiling. Retain both bounds
-            // in the existing structured state-limit error channel.
-            return Err(WasmStateError::LimitExceeded {
-                resource: format!("element segment {element} source range"),
-                actual: end,
-                max: entries.len() as u64,
+            return Err(WasmStateError::ElementSourceOutOfBounds {
+                element,
+                offset: source,
+                length,
+                element_count: entries.len() as u64,
             }
             .into());
         }

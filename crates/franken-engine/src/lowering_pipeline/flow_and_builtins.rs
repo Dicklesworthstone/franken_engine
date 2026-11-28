@@ -1168,7 +1168,7 @@ pub(super) fn is_require_zlib_module_initializer(
 /// The methods backed by the engine's bounded codec implementation. Both the
 /// legacy direct-call lowering and ordinary runtime module objects use this
 /// inventory; exporting a function never grants its invocation authority.
-pub(crate) const ZLIB_METHOD_NAMES: [&str; 13] = [
+pub(crate) const ZLIB_METHOD_NAMES: [&str; 18] = [
     "gzipSync",
     "gunzipSync",
     "deflateSync",
@@ -1182,6 +1182,11 @@ pub(crate) const ZLIB_METHOD_NAMES: [&str; 13] = [
     "inflate",
     "brotliCompressSync",
     "brotliDecompressSync",
+    "deflateRaw",
+    "inflateRaw",
+    "unzip",
+    "brotliCompress",
+    "brotliDecompress",
 ];
 
 pub(crate) fn zlib_method_capability(method: &str) -> Option<&'static str> {
@@ -1197,6 +1202,11 @@ pub(crate) fn zlib_method_capability(method: &str) -> Option<&'static str> {
         "gunzip" => Some("builtin:ZlibGunzip"),
         "deflate" => Some("builtin:ZlibDeflate"),
         "inflate" => Some("builtin:ZlibInflate"),
+        "deflateRaw" => Some("builtin:ZlibDeflateRaw"),
+        "inflateRaw" => Some("builtin:ZlibInflateRaw"),
+        "unzip" => Some("builtin:ZlibUnzip"),
+        "brotliCompress" => Some("builtin:ZlibBrotliCompress"),
+        "brotliDecompress" => Some("builtin:ZlibBrotliDecompress"),
         "brotliCompressSync" => Some("builtin:ZlibBrotliCompressSync"),
         "brotliDecompressSync" => Some("builtin:ZlibBrotliDecompressSync"),
         _ => None,
@@ -1424,6 +1434,8 @@ pub(crate) const CRYPTO_METHOD_NAMES: [&str; 19] = [
     "generateKeyPairSync",
     "sign",
     "verify",
+    "createSign",
+    "createVerify",
     "randomBytes",
     "randomUUID",
     "randomInt",
@@ -1453,6 +1465,8 @@ pub(crate) fn crypto_method_capability(method: &str) -> Option<&'static str> {
         // handles; Ed25519-only in this slice.
         "sign" => Some("builtin:CryptoSign"),
         "verify" => Some("builtin:CryptoVerify"),
+        "createSign" => Some("builtin:CryptoCreateSign"),
+        "createVerify" => Some("builtin:CryptoCreateVerify"),
         "randomBytes" => Some("builtin:CryptoRandomBytes"),
         "randomUUID" => Some("builtin:CryptoRandomUUID"),
         "randomInt" => Some("builtin:CryptoRandomInt"),
@@ -1569,6 +1583,10 @@ pub(super) fn crypto_object_factory_surface(
     match crypto_builtin_call_capability(callee, arguments, binding_lookup) {
         Some("builtin:CryptoCreateHash") => Some(LoweringOnlyModuleAliasSurface::CryptoHashObject),
         Some("builtin:CryptoCreateHmac") => Some(LoweringOnlyModuleAliasSurface::CryptoHmacObject),
+        Some("builtin:CryptoCreateSign") => Some(LoweringOnlyModuleAliasSurface::CryptoSignObject),
+        Some("builtin:CryptoCreateVerify") => {
+            Some(LoweringOnlyModuleAliasSurface::CryptoVerifyObject)
+        }
         Some("builtin:CryptoCreateCipheriv" | "builtin:CryptoCreateDecipheriv") => {
             Some(LoweringOnlyModuleAliasSurface::CryptoCipherObject)
         }
@@ -7172,7 +7190,7 @@ pub(super) fn fetch_builtin_call_capability(
         return None;
     }
     match name.as_str() {
-        "fetch" => Some("net:request"),
+        "fetch" => Some("net:fetch"),
         _ => None,
     }
 }
@@ -8231,7 +8249,7 @@ pub(super) fn is_mutable_static_builtin_receiver(
 }
 
 /// Bare global functions that read as first-class values.
-pub(crate) const GLOBAL_FUNCTION_VALUE_NAMES: [&str; 13] = [
+pub(crate) const GLOBAL_FUNCTION_VALUE_NAMES: [&str; 14] = [
     "parseInt",
     "parseFloat",
     "isNaN",
@@ -8245,6 +8263,7 @@ pub(crate) const GLOBAL_FUNCTION_VALUE_NAMES: [&str; 13] = [
     "encodeURI",
     "decodeURI",
     "structuredClone",
+    "fetch",
 ];
 
 pub(super) fn static_member_value_capability(
@@ -8284,6 +8303,7 @@ pub(super) fn global_function_value_capability(name: &str) -> Option<String> {
 /// function values (bd-9vouw.17).
 pub(crate) fn global_function_capability(name: &str) -> Option<&'static str> {
     match name {
+        "fetch" => Some("net:fetch"),
         "parseInt" => Some("builtin:parseInt"),
         "parseFloat" => Some("builtin:parseFloat"),
         "isNaN" => Some("builtin:isNaN"),
@@ -9869,6 +9889,14 @@ pub(super) fn crypto_flow_kind_supports_capability(
         CryptoFlowObjectKind::Hmac => matches!(
             capability,
             "builtin:CryptoObjectUpdate" | "builtin:CryptoObjectDigest"
+        ),
+        CryptoFlowObjectKind::Sign => matches!(
+            capability,
+            "builtin:CryptoObjectUpdate" | "builtin:CryptoObjectSign"
+        ),
+        CryptoFlowObjectKind::Verify => matches!(
+            capability,
+            "builtin:CryptoObjectUpdate" | "builtin:CryptoObjectVerify"
         ),
         CryptoFlowObjectKind::Cipher => matches!(
             capability,
@@ -12931,6 +12959,8 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 let constructor_kind = match capability.as_str() {
                     "builtin:CryptoCreateHash" => Some(CryptoFlowObjectKind::Hash),
                     "builtin:CryptoCreateHmac" => Some(CryptoFlowObjectKind::Hmac),
+                    "builtin:CryptoCreateSign" => Some(CryptoFlowObjectKind::Sign),
+                    "builtin:CryptoCreateVerify" => Some(CryptoFlowObjectKind::Verify),
                     "builtin:CryptoCreateCipheriv" | "builtin:CryptoCreateDecipheriv" => {
                         Some(CryptoFlowObjectKind::Cipher)
                     }
@@ -12972,6 +13002,16 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                         })
                     {
                         result_label = prior.lifecycle_label.join(&operation_data_label);
+                        if matches!(
+                            prior.kind,
+                            CryptoFlowObjectKind::Sign | CryptoFlowObjectKind::Verify
+                        ) {
+                            // The original context binding predates secret
+                            // key/message ingress. A later lifecycle error
+                            // observes retained state even with public direct
+                            // operands (for example update after sign).
+                            operation_exception_label_override = Some(result_label.clone());
+                        }
                         match capability.as_str() {
                             "builtin:CryptoObjectUpdate" | "builtin:CryptoObjectEnd" => {
                                 if capability == "builtin:CryptoObjectUpdate"
@@ -13103,6 +13143,31 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                                     },
                                 );
                                 result_shape = FlowValueShape::BufferObject;
+                            }
+                            "builtin:CryptoObjectSign" | "builtin:CryptoObjectVerify" => {
+                                crypto_flow_states.insert(
+                                    origin,
+                                    CryptoFlowObjectState {
+                                        kind: prior.kind,
+                                        lifecycle_label: result_label.clone(),
+                                    },
+                                );
+                                // Inputs are popped in reverse argument order.
+                                // Final signatures and verdicts retain the key
+                                // and every previously supplied message label.
+                                let arguments = &inputs[..inputs.len() - 1];
+                                result_shape = if capability == "builtin:CryptoObjectVerify" {
+                                    FlowValueShape::Primitive
+                                } else {
+                                    match arguments {
+                                        [_key] => FlowValueShape::BufferObject,
+                                        // A falsy optional encoding returns a
+                                        // Buffer, while a nonempty encoding
+                                        // returns text. Primitive shape alone
+                                        // cannot distinguish those cases.
+                                        _ => FlowValueShape::ClosedResult,
+                                    }
+                                };
                             }
                             "builtin:CryptoObjectSetAuthTag" => {
                                 crypto_flow_states.insert(
@@ -15152,8 +15217,12 @@ pub(super) fn push_constant_optimized(
 /// instantiated before any of its statements run, so they lower first (in
 /// source order), then every other statement in source order (bd-9vouw.43).
 pub(super) fn hoisted_statement_order(body: &[Statement]) -> impl Iterator<Item = &Statement> {
-    let is_function_declaration =
-        |statement: &&Statement| matches!(statement, Statement::FunctionDeclaration(_));
+    let is_function_declaration = |statement: &&Statement| {
+        matches!(
+            statement_without_labels(statement),
+            Statement::FunctionDeclaration(_)
+        )
+    };
     body.iter().filter(is_function_declaration).chain(
         body.iter()
             .filter(move |statement| !is_function_declaration(statement)),
@@ -15172,7 +15241,7 @@ pub(super) fn hoisted_statement_order(body: &[Statement]) -> impl Iterator<Item 
 pub(super) fn module_statement_order(body: &[Statement]) -> std::vec::IntoIter<&Statement> {
     let function_names: BTreeSet<&str> = body
         .iter()
-        .filter_map(|statement| match statement {
+        .filter_map(|statement| match statement_without_labels(statement) {
             Statement::FunctionDeclaration(function) => function.name.as_deref(),
             _ => None,
         })
@@ -15197,7 +15266,7 @@ pub(super) fn module_statement_order(body: &[Statement]) -> std::vec::IntoIter<&
             _ => None,
         })
         .collect();
-    let rank = |statement: &Statement| match statement {
+    let rank = |statement: &Statement| match statement_without_labels(statement) {
         Statement::FunctionDeclaration(_) => 0u8,
         // `export default function () {}` (also a generator or async
         // function) is a hoistable declaration whose binding is *default*

@@ -2388,6 +2388,72 @@ fn minified_import_declarations_parse_bd_goh5q() {
 }
 
 #[test]
+fn module_linkage_uses_identifier_string_values() {
+    let parse = |source: &str| {
+        CanonicalEs2020Parser
+            .parse(source, ParseGoal::Module)
+            .unwrap_or_else(|error| panic!("{source}: {error:?}"))
+            .body
+    };
+
+    let body = parse(r#"import \u0061, { \u{62} as \u0063, "" as empty } from 'pkg'"#);
+    let Statement::Import(import) = &body[0] else {
+        panic!("expected import");
+    };
+    let ImportClause::DefaultAndNamed {
+        default,
+        specifiers,
+    } = &import.clause
+    else {
+        panic!("expected default and named imports");
+    };
+    assert_eq!(default, "a");
+    assert_eq!(specifiers[0].import_name, "b");
+    assert_eq!(specifiers[0].local_name, "c");
+    assert_eq!(specifiers[1].import_name, "");
+    assert_eq!(specifiers[1].local_name, "empty");
+
+    let body = parse(r"import * as \u0061 from 'pkg'");
+    assert!(matches!(&body[0], Statement::Import(import)
+        if matches!(&import.clause, ImportClause::Namespace { local } if local == "a")));
+
+    for (source, expected) in [
+        (r"export { \u{61} as \u0062 } from 'pkg'", "{ a as b }"),
+        (r"export * as \u{61} from 'pkg'", "* as a"),
+    ] {
+        let body = parse(source);
+        assert!(matches!(&body[0], Statement::Export(export)
+            if matches!(&export.kind, ExportKind::NamedClause(clause) if clause.canonical_head() == expected)));
+    }
+
+    // A string-valued export whose value contains a literal backslash
+    // remains distinct from an escaped IdentifierName.
+    let body = parse(r#"export { a as "\\u0061", a as \u0061 } from 'pkg'"#);
+    let Statement::Export(export) = &body[0] else {
+        panic!("expected re-export");
+    };
+    assert_eq!(exported_names(&export.kind), [r"\u0061", "a"]);
+}
+
+#[test]
+fn module_early_errors_compare_decoded_bindings_and_exports() {
+    for source in [
+        r"import { a, b as \u0061 } from 'pkg'",
+        r"import { a as \u0061wait } from 'pkg'",
+        r"import \u0065val from 'pkg'",
+        r"import * as \u0061rguments from 'pkg'",
+        r"export { a, b as \u{61} } from 'pkg'",
+        r"export * as a from 'pkg'; export * as \u0061 from 'other'",
+        "import * asname from 'pkg'",
+    ] {
+        let error = CanonicalEs2020Parser
+            .parse(source, ParseGoal::Module)
+            .expect_err(source);
+        assert_eq!(error.code, ParseErrorCode::InvalidSyntax, "{source}");
+    }
+}
+
+#[test]
 fn minified_export_declarations_parse_bd_goh5q() {
     let parse_export = |source: &str| {
         let tree = CanonicalEs2020Parser
@@ -4422,20 +4488,51 @@ fn quoted_multiline_spans_and_boundary_maps_remain_exact_bd_crph5() {
 
         let stripped = strip_comments_to_whitespace(&source);
         for logical_line in merge_logical_lines(&stripped) {
-            assert_eq!(
-                logical_line.source_boundaries.len(),
-                logical_line.text.len() + 1,
-                "{source:?}"
-            );
+            let offsets =
+                (0..=logical_line.text.len()).map(|logical| logical_line.source_offset_at(logical));
+            assert!(offsets.is_sorted(), "{source:?}");
             assert!(
-                logical_line
-                    .source_boundaries
-                    .windows(2)
-                    .all(|window| window[0] <= window[1]),
+                logical_line.source_offset_at(logical_line.text.len()) <= source.len(),
                 "{source:?}"
             );
         }
     }
+}
+
+#[test]
+fn compact_source_boundaries_match_every_byte_after_trimming_and_joining() {
+    let mut text = String::new();
+    let mut map = SourceBoundaryMap::default();
+    append_source_fragment(&mut text, &mut map, "  名", 10);
+    append_normalized_separator(&mut text, &mut map, 19, ' ');
+    append_source_fragment(&mut text, &mut map, "β", 19);
+    append_normalized_separator(&mut text, &mut map, 22, '\n');
+    append_source_fragment(&mut text, &mut map, "end  ", 22);
+    let line = logical_line_from_buffer(&mut text, &mut map, 1, 3).unwrap();
+    assert_eq!(line.text, "名 β\nend");
+    assert_eq!(line.source_boundaries.jumps, [(4, 19)]);
+    let offsets: Vec<_> = (0..=line.text.len())
+        .map(|i| line.source_offset_at(i))
+        .collect();
+    assert_eq!(offsets, [12, 13, 14, 15, 19, 20, 21, 22, 23, 24, 25]);
+
+    // A retained jump exactly at the end still maps EOF, and trimming
+    // exactly at a jump makes it the new origin.
+    let mut map = line.source_boundaries;
+    map.trim(1, 4);
+    assert_eq!(map.source_offset_at(3), 19);
+    map.trim(3, 3);
+    assert_eq!(map.source_offset_at(0), 19);
+    assert!(map.jumps.is_empty());
+}
+
+#[test]
+fn long_contiguous_source_needs_no_heap_entries_for_offset_mapping() {
+    let source = format!("const s = '{}';", "x".repeat(100_000));
+    let lines = merge_logical_lines(&source);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].source_boundaries.jumps.capacity(), 0);
+    assert_eq!(lines[0].source_offset_at(source.len()), source.len());
 }
 
 #[test]
@@ -5746,7 +5843,7 @@ fn parse_single_script_statement(source: &str) -> ParseResult<Statement> {
         statement_depth: 0,
         pattern_depth: 0,
         strict_mode: false,
-        script_this: true,
+        this_environment: ThisEnvironment::Script,
         module_goal: false,
         super_property_allowed: false,
         await_context: false,
@@ -8012,6 +8109,42 @@ fn new_expression_member_callee() {
             }
         }
         other => panic!("expected Expression, got {other:?}"),
+    }
+}
+
+#[test]
+fn constructor_arguments_bind_inside_out_and_precede_result_chains() {
+    let tree = parse_script("new new (Factory)(1).Item(2)?.value");
+    let Expression::OptionalMember {
+        object,
+        computed: false,
+        ..
+    } = first_expr(&tree)
+    else {
+        panic!("expected an optional property on the constructed result");
+    };
+    let Expression::New { callee, arguments } = object.as_ref() else {
+        panic!("expected outer construction");
+    };
+    assert!(matches!(
+        arguments.as_slice(),
+        [Expression::NumericLiteral(2)]
+    ));
+    assert!(matches!(callee.as_ref(), Expression::Member { object, .. }
+        if matches!(object.as_ref(), Expression::New { arguments, .. }
+            if matches!(arguments.as_slice(), [Expression::NumericLiteral(1)]))));
+
+    for source in ["new C?.()", "new C?.x()", "new C?.[key]()", "new C()?.x`tag`"] {
+        assert!(
+            CanonicalEs2020Parser.parse(source, ParseGoal::Script).is_err(),
+            "{source}"
+        );
+    }
+    for source in ["new (C?.x)()", "new C(\"a)b\")?.x", r"new C(/\)/)?.x"] {
+        assert!(
+            CanonicalEs2020Parser.parse(source, ParseGoal::Script).is_ok(),
+            "{source}"
+        );
     }
 }
 

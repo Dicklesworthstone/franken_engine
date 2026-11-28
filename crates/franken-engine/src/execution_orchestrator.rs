@@ -1452,9 +1452,9 @@ pub struct OrchestratorResult {
     // emitted no host effects. This is the source bd-5r99w.12 renders as a
     // signed effect ledger in `franken-node run`.
     pub host_effect_transcript: Vec<(HostIoRequest, HostIoOutcome)>,
-    /// Globally ordered filesystem/network/process effects. This is the
-    /// receipt-bearing source for executions that install process authority;
-    /// unlike independent family transcripts it preserves interleaving.
+    /// Globally ordered effects from the installed bounded journal. Ordinary
+    /// host-I/O runs may install it without process authority; process-authorized
+    /// runs share the same journal to preserve interleaving across families.
     pub host_effect_journal: Vec<HostEffectJournalEntry>,
 
     /// Hashes of the exact filesystem source and package-manifest bytes read
@@ -2337,6 +2337,9 @@ pub struct ExecutionOrchestrator {
     /// (bd-f5b04.2.7). `None` keeps the fail-closed baseline (no host effects).
     host_io: Option<Arc<dyn HostIoProvider>>,
     host_io_recorder: Option<Arc<dyn HostIoRecorder>>,
+    /// Bounded journal for ordinary host I/O, independent of process authority.
+    /// An admitted process attempt supplies its own execution-wide journal.
+    host_io_journal: Option<Arc<InMemoryHostEffectJournal>>,
     process_spawn_attempt: Option<InstalledProcessSpawnAttempt>,
     last_failed_host_effect_journal: Vec<HostEffectJournalEntry>,
     last_failed_host_effect_journal_records: Vec<HostEffectJournalAttemptRecord>,
@@ -2703,6 +2706,7 @@ impl ExecutionOrchestrator {
             profiling_session: None,
             host_io: None,
             host_io_recorder: None,
+            host_io_journal: None,
             process_spawn_attempt: None,
             last_failed_host_effect_journal: Vec::new(),
             last_failed_host_effect_journal_records: Vec::new(),
@@ -3062,6 +3066,25 @@ impl ExecutionOrchestrator {
     ) {
         self.host_io = Some(provider);
         self.host_io_recorder = recorder;
+        self.host_io_journal = None;
+    }
+
+    /// Install host I/O with a bounded, globally ordered effect journal without
+    /// granting process authority. Each live crossing reserves journal capacity
+    /// before calling its provider; exhausted capacity therefore fails closed.
+    /// The host-I/O projection remains available in the compatibility transcript.
+    /// A separately admitted process attempt takes precedence with its own shared
+    /// journal, so ordinary and process effects retain one total order.
+    /// Recording journals keep their retained-evidence budget across executions;
+    /// replaying journals are consumed by one execution and cannot be reset.
+    pub fn set_host_io_with_journal(
+        &mut self,
+        provider: Arc<dyn HostIoProvider>,
+        journal: Arc<InMemoryHostEffectJournal>,
+    ) {
+        self.host_io = Some(provider);
+        self.host_io_recorder = None;
+        self.host_io_journal = Some(journal);
     }
 
     /// Install a signed product-authorized process provider together with the
@@ -3533,7 +3556,8 @@ impl ExecutionOrchestrator {
             .map(|attempt| Arc::clone(&attempt.provider));
         let host_effect_journal = process_spawn_attempt
             .as_ref()
-            .map(|attempt| Arc::clone(&attempt.journal));
+            .map(|attempt| Arc::clone(&attempt.journal))
+            .or_else(|| self.host_io_journal.clone());
         let process_spawn_authority = process_spawn_attempt
             .as_ref()
             .map(|attempt| attempt.authority.clone());
@@ -3831,13 +3855,9 @@ impl ExecutionOrchestrator {
             // succeeds. Any later cancellation, evidence, or containment failure
             // must not erase already-performed effects from product receipts.
             //
-            // Only process-authority runs own a journal; the ordinary run installs
-            // a recorder alone, and for it `host_effect_journal_entries` is empty
-            // by construction. Retaining that empty vec silently discarded every
-            // ordinary filesystem/network effect an aborted attempt had already
-            // performed or been denied, which is exactly the evidence a failure
-            // receipt needs. Retain whichever source actually finalized this
-            // attempt, preserving its global order.
+            // Legacy recorder installations have no journal entries. Preserve
+            // their transcript too, so failure receipts retain every completed
+            // or denied crossing regardless of which effect source was installed.
             self.last_failed_host_effect_journal = if host_effect_journal.is_some() {
                 host_effect_journal_entries.clone()
             } else {
@@ -4019,22 +4039,17 @@ impl ExecutionOrchestrator {
             let action_decision = self.loss_selector.select(&posterior);
             let (stopping_decision, optimal_stopping_certificate) =
                 self.observe_optimal_stopping(&update_result, package, attempt_index);
-            let mut containment_action = action_decision.action;
-            if stopping_decision == StoppingDecision::Stop
-                && containment_action == ContainmentAction::Allow
-            {
-                containment_action = ContainmentAction::Sandbox;
-            }
-            if let Some(requested) = exec_result.requested_hook_action.as_ref() {
-                containment_action = more_severe_containment_action(
-                    containment_action,
-                    containment_action_for_hook(requested),
-                );
-            }
+            let containment_action = containment_action_for_execution(
+                action_decision.action,
+                risk_state,
+                stopping_decision,
+                &exec_result,
+            );
             #[cfg(test)]
-            if let Some(action) = self.containment_action_override.take() {
-                containment_action = action;
-            }
+            let containment_action = self
+                .containment_action_override
+                .take()
+                .unwrap_or(containment_action);
             // Report the expected loss of the action actually taken, not the
             // selector's optimum: when an override diverges the two, labelling
             // the effective action with the optimum's loss misstates the
@@ -4674,7 +4689,8 @@ impl ExecutionOrchestrator {
             decision_id,
             self.process_spawn_attempt
                 .as_ref()
-                .map(|attempt| attempt.journal.as_ref()),
+                .map(|attempt| attempt.journal.as_ref())
+                .or(self.host_io_journal.as_deref()),
         )
     }
 
@@ -5141,7 +5157,11 @@ impl ExecutionOrchestrator {
         // into whichever lane runs, so authorized `fs:` hostcalls perform and record
         // real host effects through the algebraic-effects stack.
         if let Some(provider) = host_io {
-            lane_router.set_host_io(provider, self.host_io_recorder.clone());
+            if let Some(journal) = &host_effect_journal {
+                lane_router.set_host_io_with_journal(provider, Arc::clone(journal));
+            } else {
+                lane_router.set_host_io(provider, self.host_io_recorder.clone());
+            }
         }
         if let (Some(provider), Some(journal)) = (process_spawn, host_effect_journal) {
             lane_router.set_process_spawn(provider, journal);
@@ -7162,12 +7182,12 @@ impl ExecutionOrchestrator {
         // instructions: every ordinary program crossed it once budgets moved
         // to the hundreds of millions, and a benign run read as resource
         // abuse (bd-pgzo7). A zero budget counts as fully consumed.
-        let resource_score_millionths = exec
-            .instructions_executed
-            .saturating_mul(1_000_000)
-            .checked_div(instruction_budget)
+        // Widen before multiplication: saturating u64 multiplication would
+        // underreport usage when both the budget and consumption are large.
+        let resource_score_millionths = (u128::from(exec.instructions_executed) * 1_000_000)
+            .checked_div(u128::from(instruction_budget))
             .unwrap_or(1_000_000)
-            .min(1_000_000);
+            .min(1_000_000) as i64;
 
         let denied = exec
             .hostcall_decisions
@@ -7183,7 +7203,7 @@ impl ExecutionOrchestrator {
             extension_id: package.extension_id.clone(),
             hostcall_rate_millionths: i64::try_from(hostcall_rate_millionths).unwrap_or(i64::MAX),
             distinct_capabilities: capability_summary.canonical_distinct,
-            resource_score_millionths: i64::try_from(resource_score_millionths).unwrap_or(i64::MAX),
+            resource_score_millionths,
             timing_anomaly_millionths: 0,
             denial_rate_millionths: i64::try_from(denial_rate_millionths).unwrap_or(i64::MAX),
             epoch,
@@ -7337,6 +7357,37 @@ fn guardplane_operation_witness_value(operation: &GuardplaneOperation) -> String
             format!("hostcall capability={capability} allowed={allowed}")
         }
     }
+}
+
+fn containment_action_for_execution(
+    selected_action: ContainmentAction,
+    risk_state: RiskState,
+    stopping_decision: StoppingDecision,
+    exec: &ExecutionResult,
+) -> ContainmentAction {
+    let has_denial = exec
+        .hostcall_decisions
+        .iter()
+        .any(|decision| !decision.allowed);
+    let has_hook_request = exec
+        .requested_hook_action
+        .as_ref()
+        .is_some_and(|action| !matches!(action, HookAction::Allow));
+    let mut action = selected_action;
+    // A change-point crossing (including a latched earlier crossing) is not
+    // itself a threat verdict for an otherwise benign, allowed completion.
+    // Preserve every selector escalation, observed denial, non-benign Stop,
+    // and explicit hook request; this is not a benign-posterior downgrade.
+    if stopping_decision == StoppingDecision::Stop
+        && action == ContainmentAction::Allow
+        && (risk_state != RiskState::Benign || has_denial || has_hook_request)
+    {
+        action = ContainmentAction::Sandbox;
+    }
+    if let Some(requested) = exec.requested_hook_action.as_ref() {
+        action = more_severe_containment_action(action, containment_action_for_hook(requested));
+    }
+    action
 }
 
 fn containment_action_for_hook(action: &HookAction) -> ContainmentAction {
@@ -12983,6 +13034,158 @@ mod tests {
         );
     }
 
+    #[test]
+    fn stopping_boundary_preserves_security_signals() {
+        use crate::baseline_interpreter::{ChallengeToken, Value};
+        use crate::ir_contract::{CapabilityTag, HostcallDecisionRecord};
+
+        let mut exec = ExecutionResult {
+            value: Value::Undefined,
+            completion_label: Label::Public,
+            instructions_executed: 1,
+            tier_i_instructions_executed: 0,
+            tier_i_specialized_instructions_executed: 0,
+            requested_hook_action: None,
+            witness_events: Vec::new(),
+            hostcall_decisions: Vec::new(),
+            folded_hostcall_decisions: 0,
+            events: Vec::new(),
+            console_output: Vec::new(),
+            dropped_console_entries: 0,
+            iteration_traces: Vec::new(),
+            nondeterminism_trace: NondeterminismTrace::new("stopping-boundary-policy"),
+            generated_code_audit: Vec::new(),
+            exit_code: None,
+        };
+        for risk in [
+            RiskState::Anomalous,
+            RiskState::Malicious,
+            RiskState::Unknown,
+        ] {
+            assert_eq!(
+                containment_action_for_execution(
+                    ContainmentAction::Allow,
+                    risk,
+                    StoppingDecision::Stop,
+                    &exec,
+                ),
+                ContainmentAction::Sandbox,
+                "a non-benign stopping verdict must still contain: {risk:?}",
+            );
+        }
+        for selected in ContainmentAction::ALL.into_iter().skip(1) {
+            assert_eq!(
+                containment_action_for_execution(
+                    selected,
+                    RiskState::Benign,
+                    StoppingDecision::Stop,
+                    &exec,
+                ),
+                selected,
+                "a benign MAP estimate must never downgrade the loss selector",
+            );
+        }
+        for (hook, expected) in [
+            (HookAction::Allow, ContainmentAction::Allow),
+            (
+                HookAction::Challenge(ChallengeToken {
+                    token: "review".to_string(),
+                }),
+                ContainmentAction::Sandbox,
+            ),
+            (HookAction::Sandbox, ContainmentAction::Sandbox),
+            (HookAction::Suspend, ContainmentAction::Suspend),
+            (
+                HookAction::Terminate("denied".to_string()),
+                ContainmentAction::Terminate,
+            ),
+            (
+                HookAction::Quarantine("denied".to_string()),
+                ContainmentAction::Quarantine,
+            ),
+        ] {
+            exec.requested_hook_action = Some(hook);
+            assert_eq!(
+                containment_action_for_execution(
+                    ContainmentAction::Allow,
+                    RiskState::Benign,
+                    StoppingDecision::Stop,
+                    &exec,
+                ),
+                expected,
+            );
+        }
+        exec.requested_hook_action = None;
+        exec.hostcall_decisions.push(HostcallDecisionRecord {
+            seq: 0,
+            capability: CapabilityTag("net.write".to_string()),
+            allowed: false,
+            instruction_index: 0,
+        });
+        assert_eq!(
+            containment_action_for_execution(
+                ContainmentAction::Allow,
+                RiskState::Benign,
+                StoppingDecision::Stop,
+                &exec,
+            ),
+            ContainmentAction::Sandbox,
+            "an observed denied effect must preserve stopping containment",
+        );
+    }
+
+    #[test]
+    fn stopping_boundary_guardplane_override_reports_effective_loss() {
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            let mut runtime = RuntimeConfig::default();
+            runtime.orchestrator.stopping_cusum_threshold_millionths = 100_000;
+            runtime.orchestrator.stopping_cusum_reference_millionths = 100_000;
+            let mut orch = ExecutionOrchestrator::new_with_runtime_config(
+                OrchestratorConfig {
+                    force_lane: Some(lane),
+                    loss_matrix_preset: LossMatrixPreset::Permissive,
+                    ..OrchestratorConfig::default()
+                },
+                runtime,
+            );
+            let mut package = guardplane_package("stopping-hook-control");
+            package.capabilities = broad_risk_package("stopping-hook-control").capabilities;
+            let result = orch
+                .execute(&package)
+                .expect("native guardplane containment");
+            assert_eq!(result.risk_state, RiskState::Benign);
+            assert_eq!(result.action_decision.action, ContainmentAction::Allow);
+            assert_eq!(
+                result
+                    .optimal_stopping_certificate
+                    .as_ref()
+                    .unwrap()
+                    .algorithm,
+                "cusum"
+            );
+            let entry = &result.evidence_entries[0];
+            let hook = entry
+                .metadata
+                .get("hook_requested_action")
+                .expect("actual hook request");
+            assert_ne!(hook, "allow");
+            assert!(result.containment_action.severity() >= ContainmentAction::Sandbox.severity());
+            assert!(result.containment_receipt.is_some());
+            let effective_loss = result.action_decision.explanation.all_expected_losses
+                [&result.containment_action.to_string()];
+            assert_eq!(result.expected_loss_millionths, effective_loss);
+            assert_eq!(entry.chosen_action.expected_loss_millionths, effective_loss);
+            let candidate = entry
+                .candidates
+                .iter()
+                .find(|candidate| {
+                    candidate.action_name == format!("{:?}", result.containment_action)
+                })
+                .expect("effective action candidate");
+            assert_eq!(candidate.expected_loss_millionths, effective_loss);
+        }
+    }
+
     // -- Enrichment: build_evidence edge cases --
 
     #[test]
@@ -13024,9 +13227,9 @@ mod tests {
     }
 
     #[test]
-    fn build_evidence_resource_score_saturates() {
+    fn build_evidence_resource_score_uses_exact_budget_fraction() {
         let pkg = simple_package();
-        let exec = ExecutionResult {
+        let mut exec = ExecutionResult {
             value: crate::baseline_interpreter::Value::Null,
             completion_label: crate::ifc_artifacts::Label::Public,
             hostcall_decisions: Vec::new(),
@@ -13048,14 +13251,28 @@ mod tests {
         };
         let capability_summary =
             ExecutionOrchestrator::capability_multiset_summary(&pkg.capabilities);
-        let ev = ExecutionOrchestrator::build_evidence(
-            &pkg,
-            &exec,
-            capability_summary,
-            SecurityEpoch::from_raw(1),
-            1_000_000,
-        );
-        assert_eq!(ev.resource_score_millionths, 1_000_000);
+        for (executed, budget, expected) in [
+            (0, 0, 1_000_000),
+            (0, u64::MAX, 0),
+            (1, 4, 250_000),
+            (u64::MAX, 1_000_000, 1_000_000),
+            (u64::MAX, u64::MAX, 1_000_000),
+            (u64::MAX / 2, u64::MAX, 499_999),
+            (u64::MAX, u64::MAX / 2, 1_000_000),
+        ] {
+            exec.instructions_executed = executed;
+            let ev = ExecutionOrchestrator::build_evidence(
+                &pkg,
+                &exec,
+                capability_summary,
+                SecurityEpoch::from_raw(1),
+                budget,
+            );
+            assert_eq!(
+                ev.resource_score_millionths, expected,
+                "{executed}/{budget}"
+            );
+        }
     }
 
     #[test]

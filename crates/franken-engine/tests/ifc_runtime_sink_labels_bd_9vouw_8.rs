@@ -1137,3 +1137,92 @@ fn ordinary_network_policy_and_transport_failures_preserve_guest_continuation() 
         }
     }
 }
+
+#[test]
+#[cfg(unix)]
+fn fetch_policy_denial_is_fatal_and_transport_failure_rejects() {
+    use frankenengine_extension_host::host_io::SandboxedHostIo;
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let root = tempfile::Builder::new()
+        .prefix("franken-network-ordinary-failure-")
+        .tempdir()
+        .expect("sandbox root")
+        .keep();
+    for policy_denial in [true, false] {
+        // An open listener that never replies provides a real, bounded
+        // transport timeout without relying on a free port staying unbound.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let url = format!("http://{}/ordinary", listener.local_addr().unwrap());
+        let provider = SandboxedHostIo::with_root(&root)
+            .expect("native provider")
+            .with_network_timeout(Duration::from_millis(100))
+            .expect("bounded timeout");
+        let provider = if policy_denial {
+            provider.with_public_egress_only()
+        } else {
+            provider
+        };
+        let transcript = Arc::new(InMemoryHostIoTranscript::recording());
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.granted_capabilities = [
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+            RuntimeCapability::Builtin,
+            RuntimeCapability::Console,
+            RuntimeCapability::NetworkEgress,
+        ]
+        .into_iter()
+        .collect();
+        let mut core = InterpreterCore::new(config, "ordinary-network-failure");
+        core.set_host_io(Arc::new(provider), Some(transcript.clone()));
+        let outcome = core.execute(&lower(&format!(
+            "const response = fetch('{url}'); \
+             response.catch(error => console.log(error.name)); \
+             console.log(typeof response); console.log('continued');"
+        )));
+        if policy_denial {
+            assert!(
+                matches!(&outcome, Err(InterpreterError::CapabilityDenied { capability })
+                if capability == "net:request"),
+                "{outcome:?}"
+            );
+            assert!(core.console_output().is_empty());
+        } else {
+            let result = outcome.expect("ordinary transport failure is a rejected Fetch Promise");
+            let messages: Vec<_> = result
+                .console_output
+                .iter()
+                .map(|entry| entry.message.as_str())
+                .collect();
+            assert_eq!(messages, ["object", "continued", "TypeError"]);
+        }
+        let entries = transcript.recorded_entries();
+        assert_eq!(
+            entries.len(),
+            1,
+            "ordinary network failure remains recorded"
+        );
+        assert!(matches!(
+            &entries[0].0,
+            HostIoRequest::NetworkRequest { .. }
+        ));
+        if policy_denial {
+            assert!(matches!(&entries[0].1, Err(HostIoError::Denied { .. })));
+            assert_eq!(
+                listener
+                    .accept()
+                    .expect_err("policy denies loopback")
+                    .kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        } else {
+            assert!(matches!(&entries[0].1, Err(HostIoError::Io { .. })));
+            listener.accept().expect("transport reached native socket");
+        }
+    }
+}

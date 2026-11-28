@@ -270,7 +270,7 @@ fn canonical_ast_contract_metadata_is_versioned_and_stable() {
     );
     assert_eq!(
         CANONICAL_AST_SCHEMA_VERSION,
-        "franken-engine.parser-ast.schema.v7"
+        "franken-engine.parser-ast.schema.v9"
     );
     assert_eq!(CANONICAL_AST_HASH_ALGORITHM, "sha256");
     assert_eq!(CANONICAL_AST_HASH_PREFIX, "sha256:");
@@ -739,6 +739,62 @@ fn parser_emits_do_while_statement() {
         .expect("script parse should succeed");
     assert_eq!(tree.body.len(), 1);
     assert!(matches!(&tree.body[0], Statement::DoWhile(_)));
+}
+
+#[test]
+fn do_while_accepts_keyword_trivia_and_unbraced_sequence_bodies() {
+    for trivia in [
+        "\n",
+        "\r\n",
+        "\t",
+        "\u{2028}",
+        "\u{FEFF}",
+        "/**/",
+        "// body\n",
+    ] {
+        let source = format!("do{trivia}(node = fiber), (fiber = node.parent); while (fiber);");
+        let tree = CanonicalEs2020Parser
+            .parse(source.as_str(), ParseGoal::Script)
+            .unwrap_or_else(|error| panic!("{source:?}: {error}"));
+        assert_eq!(tree.body.len(), 1, "{source:?}");
+        assert!(matches!(&tree.body[0], Statement::DoWhile(_)), "{source:?}");
+    }
+    for name in ["double", "do$", "do_", "do0", "do\u{200C}", "do\\u0061"] {
+        let source = format!("{name}();");
+        let tree = CanonicalEs2020Parser
+            .parse(source.as_str(), ParseGoal::Script)
+            .unwrap_or_else(|error| panic!("{source:?}: {error}"));
+        assert!(
+            matches!(&tree.body[0], Statement::Expression(_)),
+            "{source:?}"
+        );
+    }
+}
+
+#[test]
+fn do_while_rejects_next_line_as_trivia_but_preserves_literal_and_comment_contents() {
+    for source in [
+        "do\u{0085}{}while(false);",
+        "do \u{0085}value++;while(false);",
+        "do/**/\u{0085}value++;while(false);",
+    ] {
+        assert!(
+            CanonicalEs2020Parser
+                .parse(source, ParseGoal::Script)
+                .is_err(),
+            "non-ECMAScript whitespace must be rejected: {source:?}"
+        );
+    }
+    for source in [
+        "do/*\u{0085}*/{}while(false);",
+        "do {'\u{0085}';}while(false);",
+    ] {
+        CanonicalEs2020Parser
+            .parse(source, ParseGoal::Script)
+            .unwrap_or_else(|error| {
+                panic!("literal/comment content must survive: {source:?}: {error}")
+            });
+    }
 }
 
 #[test]
@@ -1870,5 +1926,83 @@ fn parser_control_flow_canonical_hashes_are_deterministic() {
             tree2.canonical_bytes(),
             "canonical bytes should be deterministic for: {source}"
         );
+    }
+}
+
+#[test]
+fn parsed_function_and_class_identity_prevents_ir0_source_substitution() {
+    use frankenengine_engine::ir_contract::{Ir0Module, Ir1Module, verify_ir1_source};
+
+    let parser = CanonicalEs2020Parser;
+    let pairs = [
+        (
+            "const f = function () { return 1; };",
+            "const f = function () { return 2; };",
+        ),
+        (
+            "const f = function (a) { return 0; };",
+            "const f = function (b) { return 0; };",
+        ),
+        (
+            "const f = function (a = 1) { return a; };",
+            "const f = function (a = 2) { return a; };",
+        ),
+        (
+            "const C = class { m() { return 1; } };",
+            "const C = class { m() { return 2; } };",
+        ),
+        (
+            "class C { m() { return 1; } }",
+            "class C { m() { return 2; } }",
+        ),
+        (
+            "class C extends A { m() { return 0; } }",
+            "class C extends B { m() { return 0; } }",
+        ),
+        (
+            "const C = class extends A { m() { return 0; } };",
+            "const C = class extends B { m() { return 0; } };",
+        ),
+        (
+            "class C { get value() { return 1; } }",
+            "class C { get value() { return 2; } }",
+        ),
+        (
+            "class C { m(a) { return 0; } }",
+            "class C { m(b) { return 0; } }",
+        ),
+        (
+            "class C { m() { return function () { return 1; }; } }",
+            "class C { m() { return function () { return 2; }; } }",
+        ),
+    ];
+    for goal in [ParseGoal::Script, ParseGoal::Module] {
+        for (first, second) in pairs {
+            assert_eq!(
+                first.len(),
+                second.len(),
+                "span changes must not disguise collisions"
+            );
+            let original = parser.parse(first, goal).expect("valid identity fixture");
+            let changed = parser.parse(second, goal).expect("valid identity fixture");
+            assert_eq!(original.span, changed.span);
+            assert_ne!(
+                original, changed,
+                "the parser must retain the semantic difference"
+            );
+            assert_ne!(
+                original.canonical_hash(),
+                changed.canonical_hash(),
+                "semantic collision for {first:?} and {second:?}"
+            );
+            let original_ir0 = Ir0Module::from_syntax_tree(original, "identity.js");
+            let changed_ir0 = Ir0Module::from_syntax_tree(changed, "identity.js");
+            assert_ne!(original_ir0.content_hash(), changed_ir0.content_hash());
+            let bound_ir1 = Ir1Module::new(original_ir0.content_hash(), "identity.js");
+            verify_ir1_source(&bound_ir1, &original_ir0.content_hash())
+                .expect("the original source identity is valid");
+            verify_ir1_source(&bound_ir1, &changed_ir0.content_hash())
+                .expect_err("changing executable syntax must invalidate source linkage");
+        }
     }
 }

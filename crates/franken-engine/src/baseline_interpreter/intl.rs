@@ -8,25 +8,35 @@
 //! RelativeTimeFormat and ListFormat over pattern tables generated from Node
 //! v22.2.0's ICU (en, de, ja, zh, ko; bd-9vouw.171), and
 //! getCanonicalLocales. A service object reads its options once, at
-//! construction, into the object `resolvedOptions()` copies; its `format` /
-//! `compare` / `select` are bound to it, so `values.map(nf.format)` works.
+//! construction, into the object `resolvedOptions()` copies. Methods live
+//! on realm-owned intrinsic prototypes. NumberFormat / DateTimeFormat
+//! `format` and Collator `compare` accessors return stable bound functions,
+//! so `values.map(nf.format)` works; other methods use their actual receiver.
 //!
-//! A locale, option or combination the formatters do not cover is a typed
-//! refusal at construction, never output that differs from Node's.
+//! Each constructor and its `supportedLocalesOf` method use the same
+//! provider inventory and deterministic locale lookup. Constructors choose
+//! the first matching provider, falling back to en-US, and report the
+//! selected locale in `resolvedOptions`. This is provider selection, not
+//! full ResolveLocale: relevant Unicode extension modes that do not match
+//! the applied options remain typed refusals, as do unsupported options
+//! and formatter combinations.
 //!
-//! No-claim: no ICU and no locale negotiation (an unsupported locale throws
-//! instead of falling back, except a five-to-eight-letter language such as
-//! `generic`, which falls back to en-US as in Node); DateTimeFormat has
-//! formatToParts (the pieces `format` joins), NumberFormat does not; no
-//! formatRange, BigInt formatting, DisplayNames or Locale, and no
-//! supportedLocalesOf. Segmenter is UAX #29 (see `intl_segmenter`). Service
+//! No-claim: no ICU, CLDR aliases or locale-specific best-fit matcher;
+//! best fit uses lookup. NumberFormat and DateTimeFormat have formatToParts
+//! over their shared exact Number/BigInt formatters; no formatRange,
+//! DisplayNames or Locale. Constructors and `supportedLocalesOf` share one
+//! provider inventory. Segmenter exposes the en/en-US root provider over
+//! UAX #29, without new locale tailoring (see `intl_segmenter`). Service
 //! constructors materialize lazily on `Intl` and expose canonical prototypes
 //! with bound `format`/`compare` getters and brand-checked prototype methods
-//! (`bd-9vouw.142`).
+//! (`bd-9vouw.142`). The optional legacy constructor mode that initializes
+//! an existing receiver is not implemented. Direct locale methods still
+//! treat a five-to-eight-letter language such as `generic` as an en-US
+//! request.
 
 use super::*;
 
-use date_locale::{DateComponents, Digits, FormatStyle, MonthStyle, TextWidth};
+use date_locale::{DateComponents, Digits, FormatStyle, HourCycle, MonthStyle, TextWidth};
 
 /// The parts of a formatted relative time or list: each part's `type`, its
 /// text and, for a relative time's number, its `unit`.
@@ -55,9 +65,68 @@ const SERVICES: [&str; 7] = [
     "Segmenter",
 ];
 
+pub(super) fn service_name(name: &str) -> Option<&'static str> {
+    SERVICES.iter().copied().find(|service| *service == name)
+}
+
+fn service_constructor(service: &str) -> Value {
+    Value::BuiltinFunction(BuiltinFunction {
+        kind: BuiltinFunctionKind::IntlConstructor,
+        module_specifier: BuiltinModuleSpecifier::from_nonempty(service),
+        iterator_handle: None,
+        bound_object: None,
+    })
+}
+
+fn service_method(service: &str, method: &str, bound: Option<ObjectId>) -> Value {
+    Value::BuiltinFunction(BuiltinFunction {
+        kind: BuiltinFunctionKind::IntlMethod,
+        module_specifier: BuiltinModuleSpecifier::from_nonempty(&format!("{service}.{method}")),
+        iterator_handle: None,
+        bound_object: bound.map(|object| object.0),
+    })
+}
+
+pub(super) fn supported_locales_method(service: &str) -> Value {
+    service_method(service, "supportedLocalesOf", None)
+}
+
+fn bound_service_method(service: &str, method: &str) -> bool {
+    matches!(
+        (service, method),
+        ("NumberFormat" | "DateTimeFormat", "format") | ("Collator", "compare")
+    )
+}
+
 /// The languages RelativeTimeFormat and ListFormat have patterns for (and
 /// whose numbers number_locale formats).
 const PATTERN_LANGUAGES: [&str; 5] = ["en", "de", "ja", "zh", "ko"];
+
+/// Languages whose collation uses the root order implemented by collation.
+const COLLATION_LANGUAGES: [&str; 6] = ["en", "de", "fr", "it", "nl", "pt"];
+
+/// Only provider locales belong to AvailableLocales; the default fallback
+/// does not make an arbitrary requested locale supported. Root-only tables
+/// register their language and the explicit en-US default, rather than
+/// echoing regions or extensions for which they have no separate data.
+fn intl_has_locale(service: &str, locale: &str) -> bool {
+    match service {
+        "NumberFormat" => number_locale::AVAILABLE_LOCALES.contains(&locale),
+        "DateTimeFormat" => date_locale::AVAILABLE_LOCALES.contains(&locale),
+        "Collator" => locale == "en-US" || COLLATION_LANGUAGES.contains(&locale),
+        "PluralRules" => {
+            locale == "en-US"
+                || (!locale.contains('-') && intl_plural_categories(locale, false).is_some())
+        }
+        "RelativeTimeFormat" => {
+            intl_pattern_language(locale).is_some()
+                && number_locale::AVAILABLE_LOCALES.contains(&locale)
+        }
+        "ListFormat" => locale == "en-US" || PATTERN_LANGUAGES.contains(&locale),
+        "Segmenter" => matches!(locale, "en" | "en-US"),
+        _ => false,
+    }
+}
 
 /// RelativeTimeFormat units, singular (ECMA-402 SingularRelativeTimeUnit).
 const RELATIVE_TIME_UNITS: [&str; 8] = [
@@ -200,7 +269,11 @@ impl InterpreterCore {
                         ..PropertyDescriptorFields::default()
                     },
                 )?;
-                self.install_intl_prototype_methods(proto, service, &["resolvedOptions"])?;
+                self.install_intl_prototype_methods(
+                    proto,
+                    service,
+                    &["formatToParts", "resolvedOptions"],
+                )?;
             }
             "DateTimeFormat" => {
                 let _ = self.define_own_property_from_descriptor(
@@ -505,6 +578,115 @@ impl InterpreterCore {
         }
     }
 
+    /// Install one intrinsic's actual property descriptors in the existing
+    /// realm prototype registry. These objects participate in ordinary
+    /// mutation, GC and execution-seed restoration like the other intrinsics.
+    pub(super) fn install_intl_prototype_members(
+        &mut self,
+        service: &str,
+        prototype: ObjectId,
+    ) -> Result<(), InterpreterError> {
+        if service_name(service).is_none() {
+            return Ok(());
+        }
+        self.install_prototype_constructor(prototype, service_constructor(service))?;
+        let methods: &[&str] = match service {
+            "NumberFormat" | "DateTimeFormat" => &["format", "formatToParts", "resolvedOptions"],
+            "Collator" => &["compare", "resolvedOptions"],
+            "RelativeTimeFormat" | "ListFormat" => &["format", "formatToParts", "resolvedOptions"],
+            "Segmenter" => &["segment", "resolvedOptions"],
+            _ => &["select", "resolvedOptions"],
+        };
+        for method in methods {
+            let key = RuntimePropertyKey::String(JsString::from(*method));
+            if bound_service_method(service, method) {
+                self.define_accessor_property(
+                    prototype,
+                    key.clone(),
+                    Value::BuiltinFunction(BuiltinFunction::prototype_getter(service, method)),
+                    AccessorKind::Get,
+                )?;
+                self.set_own_property_attributes(
+                    prototype,
+                    &key,
+                    PropertyAttributes {
+                        writable: false,
+                        enumerable: false,
+                        configurable: true,
+                    },
+                )?;
+            } else {
+                self.set_object_runtime_property(
+                    prototype,
+                    key.clone(),
+                    service_method(service, method, None),
+                )?;
+                self.set_own_property_attributes(prototype, &key, NON_ENUMERABLE_DATA_ATTRIBUTES)?;
+            }
+        }
+        self.intl_to_string_tag(prototype, &format!("Intl.{service}"))
+    }
+
+    /// The initialized internal slots, rather than a prototype or public
+    /// @@toStringTag, authenticate each service. A Proxy does not acquire its
+    /// target's Intl slots; a different Intl service is also incompatible.
+    fn intl_service_receiver(
+        &mut self,
+        service: &str,
+        receiver: &Value,
+    ) -> Result<(ObjectId, ObjectId), InterpreterError> {
+        let Value::Object(object) = receiver else {
+            return Err(InterpreterError::TypeError {
+                expected: format!("an initialized Intl.{service} receiver"),
+                got: receiver.type_name().to_string(),
+            });
+        };
+        let brand = format!("Intl.{service}");
+        let resolved = self
+            .heap
+            .get(object.0 as usize)
+            .filter(|object| object.brand.as_deref().and_then(JsString::as_str) == Some(&brand))
+            .and_then(HeapObject::intl_resolved_id)
+            .ok_or_else(|| InterpreterError::TypeError {
+                expected: format!("an initialized {brand} receiver"),
+                got: "an object without matching Intl internal slots".to_string(),
+            })?;
+        if let Some(label) = self.object_mutation_labels.get(object).cloned() {
+            self.join_into_pending_hostcall_result_label(Some(label))?;
+        }
+        Ok((*object, resolved))
+    }
+
+    pub(super) fn intl_bound_method_getter(
+        &mut self,
+        service: &str,
+        method: &str,
+        receiver: &Value,
+    ) -> Result<Value, InterpreterError> {
+        let (object, _) = self.intl_service_receiver(service, receiver)?;
+        // Builtin identity includes the immutable private object handle. The
+        // same receiver therefore returns the same callable identity, whose
+        // mutable own properties use the ordinary builtin backing registry.
+        Ok(service_method(service, method, Some(object)))
+    }
+
+    /// ECMA-402 preserves callable construction only for these three legacy
+    /// services. The others require [[Construct]] before reading arguments.
+    pub(super) fn call_intl_constructor(
+        &mut self,
+        module: &Ir3Module,
+        service: &str,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        if !matches!(service, "NumberFormat" | "DateTimeFormat" | "Collator") {
+            return Err(InterpreterError::TypeError {
+                expected: format!("new Intl.{service}(...)"),
+                got: format!("Intl.{service} called without new"),
+            });
+        }
+        self.construct_intl_service(module, service, args)
+    }
+
     fn intl_to_string_tag(&mut self, object: ObjectId, tag: &str) -> Result<(), InterpreterError> {
         let key = RuntimePropertyKey::Symbol(WellKnownSymbol::ToStringTag.id());
         self.set_object_runtime_property(object, key.clone(), Value::str(tag))?;
@@ -519,8 +701,9 @@ impl InterpreterCore {
         )
     }
 
-    /// `new Intl.<service>(locales, options)`; calling one without `new`
-    /// constructs too.
+    /// `new Intl.<service>(locales, options)` with its intrinsic prototype.
+    /// The ordinary builtin construction boundary replaces that prototype
+    /// when an explicit new.target chooses a subclass or custom object.
     pub(super) fn construct_intl_service(
         &mut self,
         module: &Ir3Module,
@@ -529,6 +712,8 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         let locales = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         let options = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
+        let selected = self.intl_resolved_locale(module, service, &locales)?;
+        let requested = selected.as_ref().map(|selected| selected.locale.clone());
         if matches!(options, Value::Null) {
             return Err(InterpreterError::TypeError {
                 expected: format!("an options object for Intl.{service}"),
@@ -551,12 +736,11 @@ impl InterpreterCore {
         if observed != Label::Public {
             self.replace_pending_hostcall_result_label(Some(observed.clone()))?;
         }
-        let requested = self.intl_requested_locale(&locales)?;
         let resolved = match service {
             "NumberFormat" => self.intl_number_format_options(module, requested, &options)?,
             "DateTimeFormat" => self.intl_date_time_format_options(
                 module,
-                requested,
+                selected.as_ref(),
                 &options,
                 DateOptionsFor::Constructor,
             )?,
@@ -577,7 +761,18 @@ impl InterpreterCore {
         if let Some(pending) = self.take_pending_hostcall_result_label() {
             observed = observed.join(&pending);
         }
+        if observed != Label::Public {
+            self.replace_pending_hostcall_result_label(Some(observed.clone()))?;
+        }
+        if let Some(selected) = &selected {
+            intl_check_locale_extensions(service, selected, &resolved)?;
+        }
         let resolved_id = self.alloc_object_with_properties(&resolved)?;
+        // Short-name intrinsics (`NumberFormat.prototype`) carry the realm
+        // accessor table. Instances follow the lazy `Intl.<Service>` prototype
+        // that `IntlConstructor`'s `.prototype` already returns, including
+        // formatToParts and the labeled bound getters.
+        self.ensure_builtin_prototype(service)?;
         let prototype = self.ensure_intl_service_prototype(service)?;
         let object = self.alloc_object_with_prototype(Some(prototype))?;
         self.set_object_brand(object, &format!("Intl.{service}"))?;
@@ -590,12 +785,13 @@ impl InterpreterCore {
         Ok(Value::Object(object))
     }
 
-    /// A bound service method: `format`, `compare`, `select` or
-    /// `resolvedOptions`.
+    /// Service methods use the actual receiver. Only the three legacy
+    /// accessor-created functions retain an initialized receiver privately.
     pub(super) fn intl_method(
         &mut self,
         module: &Ir3Module,
         builtin: &BuiltinFunction,
+        receiver: Value,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let name = builtin
@@ -608,13 +804,18 @@ impl InterpreterCore {
         if service == "Segments" {
             return self.intl_segments_method(module, builtin, method, args);
         }
-        let Some(bound_id) = builtin.bound_object.map(ObjectId) else {
-            return Err(InterpreterError::TypeError {
-                expected: format!("an Intl.{service} object"),
-                got: "an object without Intl state".to_string(),
-            });
+        if method == "supportedLocalesOf" && service_name(service).is_some() {
+            return self.intl_supported_locales(module, service, args);
+        }
+        let receiver = if bound_service_method(service, method) {
+            builtin
+                .bound_object
+                .map(|object| Value::Object(ObjectId(object)))
+                .unwrap_or(receiver)
+        } else {
+            receiver
         };
-        let resolved = self.intl_checked_resolved_id(bound_id, service)?;
+        let (bound_id, resolved) = self.intl_service_receiver(service, &receiver)?;
         self.intl_method_on_receiver(module, service, method, bound_id, resolved, args)
     }
 
@@ -693,24 +894,44 @@ impl InterpreterCore {
                 }
                 self.intl_segment(resolved, input)
             }
-            "format" if service == "NumberFormat" => {
+            "format" | "formatToParts" if service == "NumberFormat" => {
                 let value = arg(self, 0)?;
-                if matches!(value, Value::BigInt(_)) {
-                    return Err(InterpreterError::TypeError {
-                        expected: "a Number Intl.NumberFormat formats".to_string(),
-                        got: "BigInt".to_string(),
-                    });
-                }
-                let number = self.intl_to_number(module, value)?;
+                // ToNumeric starts with ToPrimitive(number), including for
+                // wrappers and custom @@toPrimitive/valueOf hooks. Preserve a
+                // resulting BigInt instead of passing it through ToNumber.
+                let primitive = if value.is_object_like() {
+                    self.coerce_runtime_primitive(Some(module), value, false)?
+                } else {
+                    value
+                };
                 if let Some(pending) = self.take_pending_hostcall_result_label() {
                     observed = observed.join(&pending);
                 }
+                let number = match &primitive {
+                    Value::BigInt(digits) => number_locale::NumberLocaleValue::BigInt(digits),
+                    other => number_locale::NumberLocaleValue::Number(
+                        Self::coerce_to_float(other).ok_or_else(|| {
+                            InterpreterError::TypeError {
+                                expected: "a value convertible to a number".to_string(),
+                                got: other.type_name().to_string(),
+                            }
+                        })?,
+                    ),
+                };
                 let (locale, options) = self.intl_number_options_from(resolved)?;
                 let formatted =
-                    number_locale::format_number_locale(number, Some(&locale), &options)
-                        .map(Value::str)
-                        .map_err(Self::intl_number_error)?;
+                    self.intl_format_numeric_result(number, &locale, &options, method)?;
                 if observed != Label::Public {
+                    if let Value::Object(array_id) = &formatted {
+                        let array_id = *array_id;
+                        let elements = self.array_like_values(array_id)?;
+                        for element in elements {
+                            if let Value::Object(part) = element {
+                                self.taint_intl_object_properties(part, &observed)?;
+                            }
+                        }
+                        self.taint_intl_object_properties(array_id, &observed)?;
+                    }
                     self.replace_pending_hostcall_result_label(Some(observed))?;
                 }
                 Ok(formatted)
@@ -836,6 +1057,7 @@ impl InterpreterCore {
     /// `Intl.getCanonicalLocales(locales)` (ECMA-402 8.3.1).
     pub(super) fn intl_get_canonical_locales(
         &mut self,
+        module: &Ir3Module,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let locales = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
@@ -848,7 +1070,7 @@ impl InterpreterCore {
             observed = observed.join(exec_ctx);
         }
         let list: Vec<Value> = self
-            .intl_locale_list(&locales)?
+            .intl_locale_list(module, &locales)?
             .into_iter()
             .map(Value::str)
             .collect();
@@ -903,45 +1125,232 @@ impl InterpreterCore {
         observed
     }
 
-    /// CanonicalizeLocaleList (ECMA-402 9.2.1): the canonical, unique tags.
-    fn intl_locale_list(&self, locales: &Value) -> Result<Vec<String>, InterpreterError> {
-        let tags = match locales {
-            Value::Undefined => return Ok(Vec::new()),
-            Value::Str(tag) => vec![tag.to_string()],
-            Value::Object(list) => {
-                let values = self.array_like_values(*list)?;
-                let mut tags = Vec::with_capacity(values.len());
-                for value in values {
-                    match value {
-                        Value::Str(tag) => tags.push(tag.to_string()),
-                        other => {
-                            return Err(InterpreterError::TypeError {
-                                expected: "a string locale tag".to_string(),
-                                got: other.type_name().to_string(),
-                            });
-                        }
+    /// SupportedLocales (ECMA-402 9.2.8-10). This static method uses its
+    /// intrinsic service's inventory, independently of the call receiver.
+    fn intl_supported_locales(
+        &mut self,
+        module: &Ir3Module,
+        service: &str,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        let locales = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        let options = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
+        let saved = self.begin_property_observation([])?;
+        let mut retained_bytes = 0u64;
+        let outcome = (|| {
+            // Canonicalize the entire list before touching options, even
+            // when no requested locale can match this service.
+            let requested = self.intl_locale_list(module, &locales)?;
+            let bytes = requested.iter().fold(0u64, |bytes, locale| {
+                bytes.saturating_add((locale.len() as u64).saturating_mul(3).saturating_add(256))
+            });
+            self.json_reserve_temporary(bytes)?;
+            retained_bytes = bytes;
+            if !matches!(options, Value::Undefined) {
+                if matches!(options, Value::Null) {
+                    return Err(InterpreterError::TypeError {
+                        expected: format!(
+                            "an options object for Intl.{service}.supportedLocalesOf"
+                        ),
+                        got: "null".to_string(),
+                    });
+                }
+                // ToObject must box primitives before Get, so an inherited
+                // getter receives the wrapper. Callable objects retain
+                // their own properties and their original receiver.
+                let options = if options.is_object_like() {
+                    options
+                } else {
+                    Value::Object(self.alloc_primitive_wrapper(options)?)
+                };
+                let matcher = self.get_v(
+                    module,
+                    &options,
+                    &RuntimePropertyKey::String(JsString::from("localeMatcher")),
+                )?;
+                self.observe_scoped_callback_result()?;
+                if !matches!(matcher, Value::Undefined) {
+                    let matcher = self.intl_to_string(module, matcher)?;
+                    self.observe_scoped_callback_result()?;
+                    if !matches!(matcher.as_str(), "lookup" | "best fit") {
+                        return Err(InterpreterError::RangeError {
+                            message: format!(
+                                "Value {matcher} out of range for Intl.{service} options property localeMatcher"
+                            ),
+                        });
                     }
                 }
-                tags
             }
-            other => {
-                return Err(InterpreterError::TypeError {
-                    expected: "a locale tag or a list of them".to_string(),
-                    got: other.type_name().to_string(),
-                });
+            // The implementation-defined best-fit matcher uses the same
+            // deterministic lookup as the explicit lookup matcher.
+            let mut supported = Vec::new();
+            for locale in requested {
+                if self.intl_lookup_locale(service, &locale)?.is_some() {
+                    // Keep the canonical request, including extensions;
+                    // only constructor resolution returns the provider tag.
+                    supported.push(Value::str(locale));
+                }
             }
-        };
-        let mut canonical: Vec<String> = Vec::with_capacity(tags.len());
-        for tag in tags {
-            let tag =
-                canonicalize_locale_tag(&tag).ok_or_else(|| InterpreterError::RangeError {
-                    message: format!("Incorrect locale information provided: {tag}"),
-                })?;
-            if !canonical.contains(&tag) {
-                canonical.push(tag);
+            Ok(Value::Object(self.alloc_array_from_values(&supported)?))
+        })();
+        self.json_release_temporary(retained_bytes);
+        self.finish_property_read_observation(saved, outcome)
+    }
+
+    /// BestAvailableLocale. No provider tag contains an extension, so
+    /// right-to-left truncation also removes Unicode locale extensions
+    /// before any provider can match, as LookupSupportedLocales requires.
+    fn intl_lookup_locale<'a>(
+        &mut self,
+        service: &str,
+        locale: &'a str,
+    ) -> Result<Option<&'a str>, InterpreterError> {
+        let mut candidate = locale;
+        loop {
+            self.json_charge_work()?;
+            if intl_has_locale(service, candidate) {
+                return Ok(Some(candidate));
+            }
+            let Some(mut position) = candidate.rfind('-') else {
+                return Ok(None);
+            };
+            // Remove a singleton together with its last remaining subtag.
+            if position >= 2 && candidate.as_bytes()[position - 2] == b'-' {
+                position -= 2;
+            }
+            candidate = &candidate[..position];
+        }
+    }
+
+    fn intl_resolved_locale(
+        &mut self,
+        module: &Ir3Module,
+        service: &str,
+        locales: &Value,
+    ) -> Result<Option<IntlLocaleSelection>, InterpreterError> {
+        let requested = self.intl_locale_list(module, locales)?;
+        for locale in requested {
+            if let Some(provider) = self.intl_lookup_locale(service, &locale)? {
+                return Ok(Some(IntlLocaleSelection {
+                    locale: provider.to_string(),
+                    keywords: intl_locale_extension_requests(service, &locale),
+                }));
             }
         }
-        Ok(canonical)
+        // Each service explicitly registers the en-US default. Fallback
+        // is for construction only; it never adds supportedLocalesOf tags.
+        Ok(None)
+    }
+
+    /// CanonicalizeLocaleList (ECMA-402 9.2.1). Capture length once, then
+    /// interleave HasProperty, Get and ToString. Copying element storage first
+    /// loses holes, inherited indices, getters, Proxy traps and their order.
+    fn intl_locale_list(
+        &mut self,
+        module: &Ir3Module,
+        locales: &Value,
+    ) -> Result<Vec<String>, InterpreterError> {
+        let saved = self.begin_property_observation([])?;
+        let mut retained_bytes = 0u64;
+        let outcome = (|| {
+            if matches!(locales, Value::Undefined) {
+                return Ok(Vec::new());
+            }
+            let mut canonical = Vec::new();
+            let mut seen = BTreeSet::new();
+            if let Value::Str(_) = locales {
+                self.intl_append_locale(
+                    module,
+                    locales.clone(),
+                    &mut canonical,
+                    &mut seen,
+                    &mut retained_bytes,
+                )?;
+                return Ok(canonical);
+            }
+            if matches!(locales, Value::Null) {
+                return Err(InterpreterError::TypeError {
+                    expected: "an object-coercible locale list".to_string(),
+                    got: "null".to_string(),
+                });
+            }
+            let (object, receiver) = if locales.is_object_like() {
+                let Some(object) = self.own_property_holder(Some(module), locales, true)? else {
+                    return Ok(canonical);
+                };
+                (object, locales.clone())
+            } else {
+                // ToObject also applies to numbers, booleans, symbols and
+                // BigInts. Usually their length is absent, but inherited
+                // accessors must see the wrapper as their receiver.
+                let object = self.alloc_primitive_wrapper(locales.clone())?;
+                (object, Value::Object(object))
+            };
+            let length = self.json_reviver_array_length(Some(module), object, receiver.clone())?;
+            for index in 0..length {
+                // Even an all-hole array-like is guest-controlled native
+                // work. Keep cancellation and the instruction limit active.
+                self.json_charge_work()?;
+                let key = Self::generic_index_key(index);
+                let present =
+                    self.proxy_aware_has_runtime_property(Some(module), object, &key, 0)?;
+                self.observe_scoped_callback_result()?;
+                if !present {
+                    continue;
+                }
+                let value =
+                    self.iterator_protocol_property(Some(module), object, &key, receiver.clone())?;
+                self.intl_append_locale(
+                    module,
+                    value,
+                    &mut canonical,
+                    &mut seen,
+                    &mut retained_bytes,
+                )?;
+            }
+            Ok(canonical)
+        })();
+        // Retained tags are charged across guest callbacks and released on
+        // every exit, including a getter/conversion throw or budget refusal.
+        self.json_release_temporary(retained_bytes);
+        self.finish_property_read_observation(saved, outcome)
+    }
+
+    fn intl_append_locale(
+        &mut self,
+        module: &Ir3Module,
+        value: Value,
+        canonical: &mut Vec<String>,
+        seen: &mut BTreeSet<String>,
+        retained_bytes: &mut u64,
+    ) -> Result<(), InterpreterError> {
+        if !matches!(value, Value::Str(_)) && !value.is_object_like() {
+            return Err(InterpreterError::TypeError {
+                expected: "a string or object locale tag".to_string(),
+                got: value.type_name().to_string(),
+            });
+        }
+        let text = self.conversion_to_string(Some(module), value)?;
+        self.observe_scoped_callback_result()?;
+        // Structural validation retains subtag slices and the set of
+        // variants as well as the canonical string.
+        let scratch = (text.len() as u64).saturating_mul(32).saturating_add(256);
+        self.json_reserve_temporary(scratch)?;
+        let tag = text.to_string();
+        let result = canonicalize_locale_tag(&tag).ok_or_else(|| InterpreterError::RangeError {
+            message: format!("Incorrect locale information provided: {tag}"),
+        });
+        self.json_release_temporary(scratch);
+        let tag = result?;
+        if !seen.contains(&tag) {
+            // Covers both owned strings, vector growth and tree bookkeeping.
+            let bytes = (tag.len() as u64).saturating_mul(2).saturating_add(256);
+            self.json_reserve_temporary(bytes)?;
+            *retained_bytes = retained_bytes.saturating_add(bytes);
+            seen.insert(tag.clone());
+            canonical.push(tag);
+        }
+        Ok(())
     }
 
     fn intl_option(
@@ -1240,31 +1649,32 @@ impl InterpreterCore {
 
     /// The service locale a `locales` argument requests: its first tag. A
     /// well-formed tag whose language subtag has five to eight letters
-    /// (`new Intl.Collator('generic')`, fast-levenshtein; temporal-polyfill's
-    /// `toLocaleString('fullwide')`) names no locale ICU has data for: Node
-    /// falls back to its default locale, en-US, as the services do here
-    /// (`None`). A real language the formatters do not cover still refuses.
+    /// (`toLocaleString('fullwide')`) falls back to en-US (`None`). This
+    /// legacy selection is retained for direct locale convenience methods;
+    /// Intl constructors use the service-specific provider lookup above.
     pub(super) fn intl_requested_locale(
-        &self,
+        &mut self,
+        module: &Ir3Module,
         locales: &Value,
     ) -> Result<Option<String>, InterpreterError> {
         Ok(self
-            .intl_locale_list(locales)?
+            .intl_locale_list(module, locales)?
             .into_iter()
             .next()
             .filter(|tag| !(5..=8).contains(&tag.split('-').next().unwrap_or_default().len())))
     }
 
-    /// ECMA-402 15.4.1 Number.prototype.toLocaleString(locales, options):
-    /// format as `new Intl.NumberFormat(locales, options).format(x)` would,
-    /// with the same option reading and refusals (no service object).
+    /// Number/BigInt.prototype.toLocaleString(locales, options): reuse
+    /// NumberFormat option reading and formatting without a service object.
+    /// Direct locale selection retains its existing typed refusals.
     pub(super) fn intl_format_number(
         &mut self,
         module: &Ir3Module,
-        number: f64,
+        number: number_locale::NumberLocaleValue<'_>,
         locales: &Value,
         options: &Value,
     ) -> Result<Value, InterpreterError> {
+        let requested = self.intl_requested_locale(module, locales)?;
         if matches!(options, Value::Null) {
             return Err(InterpreterError::TypeError {
                 expected: "an options object for toLocaleString".to_string(),
@@ -1286,7 +1696,6 @@ impl InterpreterCore {
         if observed != Label::Public {
             self.replace_pending_hostcall_result_label(Some(observed.clone()))?;
         }
-        let requested = self.intl_requested_locale(locales)?;
         let resolved = self.intl_number_format_options(module, requested, options)?;
         if let Some(pending) = self.take_pending_hostcall_result_label() {
             observed = observed.join(&pending);
@@ -1297,19 +1706,85 @@ impl InterpreterCore {
                 .find(|(name, _)| *name == key)
                 .map(|(_, value)| value.clone())
         });
-        let formatted = number_locale::format_number_locale(number, Some(&locale), &options)
-            .map(Value::str)
-            .map_err(Self::intl_number_error)?;
+        let formatted = self.intl_format_numeric_result(number, &locale, &options, "format")?;
         if observed != Label::Public {
             self.replace_pending_hostcall_result_label(Some(observed))?;
         }
         Ok(formatted)
     }
 
+    /// Both public numeric entry points use the same decimal formatter and
+    /// resource admission. A BigInt can be much wider than a finite Number;
+    /// admit its linear formatting scratch before materializing any digits or
+    /// parts. The shared string/JSON scratch ledger keeps the allowance live
+    /// while parts become guest objects; normal heap admission then counts the
+    /// actual objects alongside that scratch instead of losing the temporary
+    /// ownership during an allocation or memory reconciliation.
+    fn intl_format_numeric_result(
+        &mut self,
+        number: number_locale::NumberLocaleValue<'_>,
+        locale: &str,
+        options: &number_locale::NumberLocaleOptions,
+        method: &str,
+    ) -> Result<Value, InterpreterError> {
+        let temporary_bytes = if let number_locale::NumberLocaleValue::BigInt(digits) = number {
+            // Sixteen bytes per digit cover rounding, grouping, final string
+            // copies and their geometric capacity. Up to 100 fraction digits,
+            // a percent shift, carry, sign and currency fit the fixed margin.
+            let mut bytes_per_digit = 16u64;
+            if method != "format" {
+                // Indian grouping yields at most one part per integer digit.
+                // Both Rust parts vectors and the guest-value vector may be
+                // live together, plus short type/value string allocations.
+                bytes_per_digit = bytes_per_digit
+                    .saturating_add(2 * std::mem::size_of::<(&str, String, Option<&str>)>() as u64)
+                    .saturating_add(std::mem::size_of::<Value>() as u64)
+                    .saturating_add(2 * MEMORY_ESTIMATE_STRING_BASE_BYTES);
+            }
+            (digits.len() as u64)
+                .saturating_add(128)
+                .saturating_mul(bytes_per_digit)
+        } else {
+            0
+        };
+        self.json_reserve_temporary(temporary_bytes)?;
+        let outcome = (|| {
+            if let number_locale::NumberLocaleValue::BigInt(digits) = number {
+                // Match the shared string builders' bounded native-work unit.
+                for _ in 0..digits.len().div_ceil(256) {
+                    self.json_charge_work()?;
+                }
+            }
+            if method == "format" {
+                let text = number_locale::format_number_locale(number, Some(locale), options)
+                    .map_err(Self::intl_number_error)?;
+                self.check_string_limit(text.len())?;
+                return Ok(Value::str(text));
+            }
+            let parts = number_locale::format_number_locale_parts(number, Some(locale), options)
+                .map_err(Self::intl_number_error)?;
+            // Parts allocate separate strings; their concatenation is not a
+            // guest string and must not acquire an artificial size limit.
+            for (_, text) in &parts {
+                self.check_string_limit(text.len())?;
+            }
+            self.intl_parts_result_with_label(
+                method,
+                parts
+                    .into_iter()
+                    .map(|(kind, text)| (kind, text, None))
+                    .collect(),
+                &Label::Public,
+            )
+        })();
+        self.json_release_temporary(temporary_bytes);
+        outcome
+    }
+
     fn intl_date_time_format_options(
         &mut self,
         module: &Ir3Module,
-        requested: Option<String>,
+        selected: Option<&IntlLocaleSelection>,
         options: &Value,
         caller: DateOptionsFor,
     ) -> Result<Vec<(&'static str, Value)>, InterpreterError> {
@@ -1419,21 +1894,53 @@ impl InterpreterCore {
             );
         let default_time =
             need_defaults && matches!(caller, DateOptionsFor::TimeString | DateOptionsFor::String);
-        let locale = requested.unwrap_or_else(|| "en-US".to_string());
-        let english = locale.eq_ignore_ascii_case("en") || locale.eq_ignore_ascii_case("en-US");
-        let cycle = match (hour12, hour_cycle.as_deref()) {
-            (Some(true), _) => "h12",
-            (Some(false), _) => "h23",
-            (None, Some("h12")) => "h12",
-            (None, Some("h23")) => "h23",
-            (None, Some(other)) => {
-                return Err(Self::intl_refusal(SERVICE, format!("hourCycle {other}")));
-            }
-            (None, None) if english => "h12",
-            (None, None) => "h23",
+        let provider = selected.map_or("en-US", |selection| selection.locale.as_str());
+        let keywords = selected.map_or(&[][..], |selection| selection.keywords.as_slice());
+        let requested_cycle = keywords
+            .iter()
+            .find(|(key, _)| *key == "hc")
+            .and_then(|(_, value)| *value)
+            .and_then(HourCycle::from_name);
+        let cycle = match hour12 {
+            Some(twelve) => requested_cycle
+                .filter(|cycle| cycle.is_twelve_hour() == twelve)
+                .unwrap_or(if twelve {
+                    HourCycle::H12
+                } else {
+                    HourCycle::H23
+                }),
+            None => hour_cycle
+                .as_deref()
+                .and_then(HourCycle::from_name)
+                .or(requested_cycle)
+                .unwrap_or_else(|| HourCycle::locale_default(provider)),
         };
+        // Preserve supported requests in canonical key order. An explicit
+        // option that changes a keyword also removes it from the locale tag.
+        let has_hour = hour.is_some() || default_time || time_style.is_some();
+        let mut locale = provider.to_string();
+        for &(key, value) in keywords {
+            let Some(value) = value else { continue };
+            let keep = match key {
+                "hc" => {
+                    value == cycle.name() && (has_hour || (hour12.is_none() && hour_cycle.is_none()))
+                }
+                "ca" => value == "gregory",
+                "nu" => value == "latn",
+                _ => false,
+            };
+            if keep {
+                if locale.len() == provider.len() {
+                    locale.push_str("-u");
+                }
+                locale.push('-');
+                locale.push_str(key);
+                locale.push('-');
+                locale.push_str(value);
+            }
+        }
         let mut resolved = vec![
-            ("locale", Value::str(locale.clone())),
+            ("locale", Value::str(locale)),
             ("calendar", Value::str("gregory")),
             ("numberingSystem", Value::str("latn")),
             ("timeZone", Value::str("UTC")),
@@ -1450,8 +1957,8 @@ impl InterpreterCore {
             (hour, minute, second)
         };
         if hour.is_some() || time_style.is_some() {
-            resolved.push(("hourCycle", Value::str(cycle)));
-            resolved.push(("hour12", Value::Bool(cycle == "h12")));
+            resolved.push(("hourCycle", Value::str(cycle.name())));
+            resolved.push(("hour12", Value::Bool(cycle.is_twelve_hour())));
         }
         for (key, value) in [
             ("weekday", weekday),
@@ -1491,6 +1998,22 @@ impl InterpreterCore {
         locales: &Value,
         options: &Value,
     ) -> Result<Value, InterpreterError> {
+        let requested = self.intl_locale_list(module, locales)?.into_iter().next();
+        let selected = if let Some(locale) = requested {
+            // Direct Date methods retain the bounded provider's existing
+            // regional layout checks. Remove extensions and private use
+            // before asking that layout to format the civil fields.
+            let base_end = locale.as_bytes().windows(3)
+                .position(|part| part[0] == b'-' && part[2] == b'-')
+                .unwrap_or(locale.len());
+            let provider = &locale[..base_end];
+            Some(IntlLocaleSelection {
+                locale: provider.to_string(),
+                keywords: intl_locale_extension_requests("DateTimeFormat", &locale),
+            })
+        } else {
+            None
+        };
         if matches!(options, Value::Null) {
             return Err(InterpreterError::TypeError {
                 expected: "an options object for Date.prototype.toLocaleString".to_string(),
@@ -1512,10 +2035,16 @@ impl InterpreterCore {
         if observed != Label::Public {
             self.replace_pending_hostcall_result_label(Some(observed.clone()))?;
         }
-        let requested = self.intl_locale_list(locales)?.into_iter().next();
-        let resolved = self.intl_date_time_format_options(module, requested, options, caller)?;
+        let resolved =
+            self.intl_date_time_format_options(module, selected.as_ref(), options, caller)?;
         if let Some(pending) = self.take_pending_hostcall_result_label() {
             observed = observed.join(&pending);
+        }
+        if observed != Label::Public {
+            self.replace_pending_hostcall_result_label(Some(observed.clone()))?;
+        }
+        if let Some(selected) = &selected {
+            intl_check_locale_extensions("DateTimeFormat", selected, &resolved)?;
         }
         let resolved_id = self.alloc_object_with_properties(&resolved)?;
         let request = self.intl_date_request_from(resolved_id)?;
@@ -1566,18 +2095,14 @@ impl InterpreterCore {
             "narrow" => MonthStyle::Text(TextWidth::Narrow),
             _ => MonthStyle::Text(TextWidth::Short),
         });
-        let hour12 = !matches!(
-            self.intl_resolved_value(resolved, "hour12"),
-            Some(Value::Bool(false))
-        ) && (self.intl_resolved_value(resolved, "hour12").is_some()
-            || matches!(
-                self.intl_resolved_string(resolved, "locale")
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "en" | "en-us"
-            ));
+        let locale = self.intl_resolved_string(resolved, "locale");
+        let provider = locale
+            .split_once("-u-")
+            .map_or(locale.as_str(), |(base, _)| base);
+        let hour_cycle = HourCycle::from_name(&self.intl_resolved_string(resolved, "hourCycle"))
+            .unwrap_or_else(|| HourCycle::locale_default(provider));
         Ok(IntlDateRequest {
-            locale: self.intl_resolved_string(resolved, "locale"),
+            locale: provider.to_string(),
             date_style: style(text("dateStyle")),
             time_style: style(text("timeStyle")),
             components: DateComponents {
@@ -1588,7 +2113,7 @@ impl InterpreterCore {
                 hour: digits(text("hour")),
                 minute: digits(text("minute")),
                 second: digits(text("second")),
-                hour12,
+                hour_cycle,
                 time_zone_name: width(text("timeZoneName")),
             },
         })
@@ -1622,12 +2147,11 @@ impl InterpreterCore {
                 locale,
                 request.date_style,
                 request.time_style,
-                request.components.hour12,
+                request.components.hour_cycle,
             );
         }
         // The locale's default numeric date, time or both (the layouts every
         // formatted locale has), with its default hour cycle.
-        let english = matches!(request.locale.to_ascii_lowercase().as_str(), "en" | "en-us");
         let numeric = Some(Digits::Numeric);
         let date = DateComponents {
             weekday: None,
@@ -1637,7 +2161,7 @@ impl InterpreterCore {
             hour: None,
             minute: None,
             second: None,
-            hour12: english,
+            hour_cycle: HourCycle::locale_default(&request.locale),
             time_zone_name: None,
         };
         let time = DateComponents {
@@ -1729,7 +2253,7 @@ impl InterpreterCore {
         let locale = requested.unwrap_or_else(|| "en-US".to_string());
         let language = locale.split('-').next().unwrap_or_default();
         // Languages whose collation is the root order the engine implements.
-        if !["en", "de", "fr", "it", "nl", "pt"].contains(&language) {
+        if !COLLATION_LANGUAGES.contains(&language) {
             return Err(Self::intl_refusal(
                 SERVICE,
                 format!("locale {locale:?} (root-order locales: en, de, fr, it, nl, pt)"),
@@ -2213,6 +2737,119 @@ struct IntlDateRequest {
     components: DateComponents,
 }
 
+/// Keep only bounded, static keyword modes across guest option getters,
+/// rather than retaining a potentially large requested locale string.
+struct IntlLocaleSelection {
+    locale: String,
+    keywords: Vec<(&'static str, Option<&'static str>)>,
+}
+
+/// The first value for `key` in the Unicode extension. A bare boolean key
+/// has an empty value; private-use content is never a Unicode extension.
+fn intl_unicode_extension_type<'a>(locale: &'a str, key: &str) -> Option<&'a str> {
+    let mut subtags = locale.split('-');
+    let mut offset = 0usize;
+    let mut in_unicode = false;
+    while let Some(subtag) = subtags.next() {
+        offset = offset.saturating_add(subtag.len() + 1).min(locale.len());
+        if subtag.len() == 1 {
+            if subtag == "x" {
+                return None;
+            }
+            in_unicode = subtag == "u";
+        } else if in_unicode && subtag == key {
+            let start = offset;
+            let mut end = start;
+            for part in subtags {
+                if part.len() < 3 {
+                    break;
+                }
+                if end != start {
+                    end += 1;
+                }
+                end += part.len();
+            }
+            return Some(&locale[start..end]);
+        }
+    }
+    None
+}
+
+fn intl_locale_extension_requests(
+    service: &str,
+    locale: &str,
+) -> Vec<(&'static str, Option<&'static str>)> {
+    let keys: &[&'static str] = match service {
+        "NumberFormat" | "RelativeTimeFormat" => &["nu"],
+        "DateTimeFormat" => &["ca", "hc", "nu"],
+        "Collator" => &["co", "kf", "kn"],
+        _ => &[],
+    };
+    let mut requests = Vec::new();
+    for &key in keys {
+        if let Some(value) = intl_unicode_extension_type(locale, key) {
+            let value = if key == "kn" && value.is_empty() {
+                "true"
+            } else {
+                value
+            };
+            let known = [
+                "latn", "gregory", "h11", "h12", "h23", "h24", "true", "false", "default",
+            ]
+            .into_iter()
+            .find(|known| *known == value);
+            requests.push((key, known));
+        }
+    }
+    requests
+}
+
+/// Until ResolveLocale applies these keyword modes, accept one only when
+/// the resolved options prove it is actually in effect. This conservative
+/// check runs after option reads and also rejects conflicting overrides.
+fn intl_check_locale_extensions(
+    service: &str,
+    selected: &IntlLocaleSelection,
+    resolved: &[(&'static str, Value)],
+) -> Result<(), InterpreterError> {
+    for &(key, requested) in &selected.keywords {
+        // DateTimeFormat negotiates all four supported hour cycles itself.
+        // A user-supplied hour12/hourCycle may override a locale request.
+        if service == "DateTimeFormat"
+            && key == "hc"
+            && requested.and_then(HourCycle::from_name).is_some()
+        {
+            continue;
+        }
+        let property = match key {
+            "ca" => "calendar",
+            "hc" => "hourCycle",
+            "nu" => "numberingSystem",
+            "co" => "collation",
+            "kf" => "caseFirst",
+            "kn" => "numeric",
+            _ => unreachable!("only relevant Intl Unicode keys are retained"),
+        };
+        let applied = requested.is_some_and(|requested| {
+            resolved
+                .iter()
+                .find(|(name, _)| *name == property)
+                .is_some_and(|(_, value)| match value {
+                    Value::Str(value) => value.to_string() == requested,
+                    Value::Bool(value) => requested == if *value { "true" } else { "false" },
+                    _ => false,
+                })
+        });
+        if !applied {
+            return Err(InterpreterCore::intl_refusal(
+                service,
+                format!("Unicode locale extension {key} is not applied by the selected options"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// A BCP 47 tag in canonical case (language lower, script title, region
 /// upper), or `None` when it is not well formed.
 /// The locale and formatter options of resolved NumberFormat options read
@@ -2249,7 +2886,226 @@ fn intl_number_options_from_lookup(
     )
 }
 
+/// Unicode language identifier without extensions. Callers supply lower
+/// case ASCII subtags, so repeated variants compare case-insensitively.
+fn intl_language_id_is_valid(subtags: &[&str]) -> bool {
+    let Some(language) = subtags.first() else {
+        return false;
+    };
+    if !matches!(language.len(), 2..=3 | 5..=8)
+        || !language.bytes().all(|byte| byte.is_ascii_alphabetic())
+    {
+        return false;
+    }
+    let mut position = 1;
+    if subtags.get(position).is_some_and(|subtag| {
+        subtag.len() == 4 && subtag.bytes().all(|byte| byte.is_ascii_alphabetic())
+    }) {
+        position += 1;
+    }
+    if subtags.get(position).is_some_and(|subtag| {
+        (subtag.len() == 2 && subtag.bytes().all(|byte| byte.is_ascii_alphabetic()))
+            || (subtag.len() == 3 && subtag.bytes().all(|byte| byte.is_ascii_digit()))
+    }) {
+        position += 1;
+    }
+    let mut variants = BTreeSet::new();
+    for subtag in &subtags[position..] {
+        if !((5..=8).contains(&subtag.len())
+            || (subtag.len() == 4 && subtag.as_bytes()[0].is_ascii_digit()))
+            || !variants.insert(*subtag)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validate the extension productions in the Unicode locale identifier
+/// grammar used by ECMA-402. In particular, `u` keys and `t` field keys
+/// have different shapes, and a transformed field must have a value.
+fn intl_locale_extension_is_valid(singleton: &str, subtags: &[&str]) -> bool {
+    if subtags.is_empty() {
+        return false;
+    }
+    match singleton {
+        "u" => {
+            let mut position = 0;
+            // Attributes precede keyword pairs. Repeated attributes and
+            // keys are structurally valid under ECMA-402 2020.
+            while subtags
+                .get(position)
+                .is_some_and(|subtag| subtag.len() >= 3)
+            {
+                position += 1;
+            }
+            while let Some(key) = subtags.get(position) {
+                if key.len() != 2 || !key.as_bytes()[1].is_ascii_alphabetic() {
+                    return false;
+                }
+                position += 1;
+                while subtags
+                    .get(position)
+                    .is_some_and(|subtag| subtag.len() >= 3)
+                {
+                    position += 1;
+                }
+            }
+            true
+        }
+        "t" => {
+            let field_key = |subtag: &str| {
+                subtag.len() == 2
+                    && subtag.as_bytes()[0].is_ascii_alphabetic()
+                    && subtag.as_bytes()[1].is_ascii_digit()
+            };
+            let mut position = subtags
+                .iter()
+                .position(|subtag| field_key(subtag))
+                .unwrap_or(subtags.len());
+            if position != 0 && !intl_language_id_is_valid(&subtags[..position]) {
+                return false;
+            }
+            while let Some(key) = subtags.get(position) {
+                if !field_key(key) {
+                    return false;
+                }
+                position += 1;
+                let start = position;
+                while subtags
+                    .get(position)
+                    .is_some_and(|subtag| subtag.len() >= 3)
+                {
+                    position += 1;
+                }
+                if position == start {
+                    return false;
+                }
+            }
+            true
+        }
+        "x" => true,
+        _ => subtags.iter().all(|subtag| subtag.len() >= 2),
+    }
+}
+
+fn intl_locale_tag_is_valid(tag: &str) -> bool {
+    let lower = tag.to_ascii_lowercase();
+    let subtags: Vec<&str> = lower.split('-').collect();
+    if subtags.iter().any(|subtag| {
+        subtag.is_empty()
+            || subtag.len() > 8
+            || !subtag.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    }) {
+        return false;
+    }
+    let mut position = subtags
+        .iter()
+        .position(|subtag| subtag.len() == 1)
+        .unwrap_or(subtags.len());
+    if !intl_language_id_is_valid(&subtags[..position]) {
+        return false;
+    }
+    let mut seen = 0u64;
+    while position < subtags.len() {
+        let singleton = subtags[position];
+        let byte = singleton.as_bytes()[0];
+        let index = if byte.is_ascii_digit() {
+            byte - b'0'
+        } else {
+            byte - b'a' + 10
+        };
+        let bit = 1u64 << index;
+        if seen & bit != 0 {
+            return false;
+        }
+        seen |= bit;
+        let start = position + 1;
+        // A private-use tail may contain one-character subtags; they are
+        // payload, not additional singleton extensions.
+        let end = if singleton == "x" {
+            subtags.len()
+        } else {
+            subtags[start..]
+                .iter()
+                .position(|subtag| subtag.len() == 1)
+                .map_or(subtags.len(), |offset| start + offset)
+        };
+        if !intl_locale_extension_is_valid(singleton, &subtags[start..end]) {
+            return false;
+        }
+        position = end;
+    }
+    true
+}
+
+/// Normalize Unicode extension syntax without CLDR alias data. Keep the
+/// first occurrence of each keyword, sort attributes and keys, and spell
+/// a boolean true type as the key alone (ECMA-402 2020 6.2.3).
+fn intl_canonical_unicode_extension(tag: String) -> String {
+    let subtags: Vec<&str> = tag.split('-').collect();
+    let Some(start) = subtags
+        .iter()
+        .take_while(|subtag| **subtag != "x")
+        .position(|subtag| *subtag == "u")
+    else {
+        return tag;
+    };
+    let end = subtags[start + 1..]
+        .iter()
+        .position(|subtag| subtag.len() == 1)
+        .map_or(subtags.len(), |offset| start + 1 + offset);
+    let unicode = &subtags[start + 1..end];
+    let mut attributes = BTreeSet::new();
+    let mut keywords = BTreeMap::new();
+    let mut position = 0;
+    while unicode
+        .get(position)
+        .is_some_and(|subtag| subtag.len() >= 3)
+    {
+        attributes.insert(unicode[position]);
+        position += 1;
+    }
+    while let Some(&key) = unicode.get(position) {
+        position += 1;
+        let value_start = position;
+        while unicode
+            .get(position)
+            .is_some_and(|subtag| subtag.len() >= 3)
+        {
+            position += 1;
+        }
+        keywords
+            .entry(key)
+            .or_insert(&unicode[value_start..position]);
+    }
+    let mut canonical = subtags[..start].join("-");
+    canonical.push_str("-u");
+    for attribute in attributes {
+        canonical.push('-');
+        canonical.push_str(attribute);
+    }
+    for (key, value) in keywords {
+        canonical.push('-');
+        canonical.push_str(key);
+        if value != ["true"] {
+            for subtag in value {
+                canonical.push('-');
+                canonical.push_str(subtag);
+            }
+        }
+    }
+    for subtag in &subtags[end..] {
+        canonical.push('-');
+        canonical.push_str(subtag);
+    }
+    canonical
+}
+
 fn canonicalize_locale_tag(tag: &str) -> Option<String> {
+    if !intl_locale_tag_is_valid(tag) {
+        return None;
+    }
     let mut subtags = tag.split('-');
     let language = subtags.next()?;
     let language_ok = matches!(language.len(), 2..=3 | 5..=8)
@@ -2286,7 +3142,212 @@ fn canonicalize_locale_tag(tag: &str) -> Option<String> {
             out.push_str(&subtag.to_ascii_lowercase());
         }
     }
-    Some(out)
+    Some(intl_canonical_unicode_extension(out))
+}
+
+#[cfg(test)]
+mod numeric_format_budget_tests {
+    use super::*;
+
+    #[test]
+    fn bigint_formatting_admits_scratch_before_allocation() {
+        let mut core = InterpreterCore::new(InterpreterConfig::quickjs_defaults(), "intl-memory");
+        let before = core.estimated_memory_bytes();
+        core.config.max_total_memory_bytes = before + 1_024;
+        let digits = "9".repeat(400);
+        for method in ["format", "formatToParts"] {
+            assert!(matches!(
+                core.intl_format_numeric_result(
+                    number_locale::NumberLocaleValue::BigInt(&digits),
+                    "en-US",
+                    &number_locale::NumberLocaleOptions::default(),
+                    method,
+                ),
+                Err(InterpreterError::MemoryBudgetExceeded { .. })
+            ));
+            assert_eq!(core.json_parse_temporary_bytes, 0);
+            assert_eq!(core.estimated_memory_bytes(), before);
+        }
+    }
+
+    #[test]
+    fn bigint_formatting_charges_work_and_releases_scratch_on_exhaustion() {
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.instruction_budget = 1;
+        let mut core = InterpreterCore::new(config, "intl-work");
+        let digits = "9".repeat(400);
+        assert!(matches!(
+            core.intl_format_numeric_result(
+                number_locale::NumberLocaleValue::BigInt(&digits),
+                "en-US",
+                &number_locale::NumberLocaleOptions::default(),
+                "format",
+            ),
+            Err(InterpreterError::BudgetExhausted { .. })
+        ));
+        assert_eq!(core.instructions_executed, 1);
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+    }
+
+    #[test]
+    fn bigint_formatting_releases_scratch_after_string_limit_and_success() {
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.max_string_size = 2;
+        let mut core = InterpreterCore::new(config, "intl-string");
+        let options = number_locale::NumberLocaleOptions::default();
+        assert!(matches!(
+            core.intl_format_numeric_result(
+                number_locale::NumberLocaleValue::BigInt("999"),
+                "en-US",
+                &options,
+                "format",
+            ),
+            Err(InterpreterError::StringLimitExceeded { .. })
+        ));
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+        assert_eq!(
+            core.intl_format_numeric_result(
+                number_locale::NumberLocaleValue::BigInt("12"),
+                "en-US",
+                &options,
+                "format",
+            )
+            .unwrap(),
+            Value::str("12")
+        );
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+    }
+
+    #[test]
+    fn bigint_currency_preserves_the_existing_utf8_byte_ceiling() {
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.max_string_size = "€1".len();
+        let mut core = InterpreterCore::new(config, "intl-string-bytes");
+        let options = number_locale::NumberLocaleOptions {
+            style: number_locale::NumberLocaleStyle::Currency("EUR".to_string()),
+            maximum_fraction_digits: Some(0),
+            ..number_locale::NumberLocaleOptions::default()
+        };
+        assert_eq!(
+            core.intl_format_numeric_result(
+                number_locale::NumberLocaleValue::BigInt("1"),
+                "en-US",
+                &options,
+                "format",
+            )
+            .unwrap(),
+            Value::str("€1")
+        );
+        core.config.max_string_size -= 1;
+        assert!(matches!(
+            core.intl_format_numeric_result(
+                number_locale::NumberLocaleValue::BigInt("1"),
+                "en-US",
+                &options,
+                "format",
+            ),
+            Err(InterpreterError::StringLimitExceeded { length: 4, max: 3 })
+        ));
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+    }
+}
+
+#[cfg(test)]
+mod locale_identifier_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_locale_structure_is_rejected_before_lookup() {
+        for locale in [
+            "en-u",
+            "en-a",
+            "en-x",
+            "en-u-12",
+            "en-u-ca-12",
+            "en-t-h0",
+            "en-t-en-h0",
+            "en-t-12",
+            "en-a-foo-a-bar",
+            "en-u-ca-gregory-u-nu-latn",
+            "sl-rozaj-ROZAJ",
+            "de-1901-1901",
+            "en-US-GB",
+            "en-US-Latn",
+            "en--US",
+        ] {
+            assert!(canonicalize_locale_tag(locale).is_none(), "{locale}");
+        }
+    }
+
+    #[test]
+    fn valid_unicode_transformed_and_private_use_extensions_survive() {
+        for locale in [
+            "en-u-ca",
+            "en-u-abc",
+            "en-u-foo-foo-ca-gregory-ca-buddhist",
+            "en-t-en",
+            "en-t-h0-hybrid",
+            "en-t-en-us-h0-hybrid",
+            "en-a-foo-b-bar",
+            "en-x-a-u",
+        ] {
+            assert!(canonicalize_locale_tag(locale).is_some(), "{locale}");
+        }
+        assert_eq!(
+            canonicalize_locale_tag("EN-latn-us-1901-u-CA-gregory-x-U-HC"),
+            Some("en-Latn-US-1901-u-ca-gregory-x-u-hc".to_string())
+        );
+    }
+
+    #[test]
+    fn unicode_extension_canonicalization_merges_equivalent_locale_requests() {
+        for (requested, expected) in [
+            ("en-u-nu-latn-nu-arab", "en-u-nu-latn"),
+            (
+                "en-u-foo-bar-foo-nu-latn-ca-gregory",
+                "en-u-bar-foo-ca-gregory-nu-latn",
+            ),
+            ("en-u-kn-true", "en-u-kn"),
+            ("en-u-kn-true-co-phonebk", "en-u-co-phonebk-kn"),
+            (
+                "en-t-en-u-nu-latn-ca-gregory-x-u-ca-buddhist",
+                "en-t-en-u-ca-gregory-nu-latn-x-u-ca-buddhist",
+            ),
+            ("en-x-u-kn-true", "en-x-u-kn-true"),
+        ] {
+            assert_eq!(
+                canonicalize_locale_tag(requested).as_deref(),
+                Some(expected),
+                "{requested}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_relevant_unicode_keyword_modes_are_retained() {
+        assert_eq!(
+            intl_locale_extension_requests("DateTimeFormat", "en-u-ca-gregory-hc-h23-nu-latn"),
+            vec![
+                ("ca", Some("gregory")),
+                ("hc", Some("h23")),
+                ("nu", Some("latn")),
+            ]
+        );
+        assert_eq!(
+            intl_locale_extension_requests("Collator", "en-u-kn"),
+            vec![("kn", Some("true"))]
+        );
+        assert_eq!(
+            intl_locale_extension_requests("NumberFormat", "en-u-nu-arab"),
+            vec![("nu", None)]
+        );
+        assert_eq!(
+            intl_locale_extension_requests("NumberFormat", "en-u-nu-latn-nu-arab"),
+            vec![("nu", Some("latn"))]
+        );
+        assert!(intl_locale_extension_requests("DateTimeFormat", "en-x-u-hc-h23").is_empty());
+        assert!(intl_locale_extension_requests("ListFormat", "en-u-nu-arab").is_empty());
+    }
 }
 
 /// The pattern-table language of `locale`, if the tables cover it.

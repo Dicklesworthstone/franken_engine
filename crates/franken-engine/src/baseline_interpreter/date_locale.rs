@@ -46,6 +46,11 @@ enum Layout {
 /// French's layout, so they are refused rather than formatted as fr
 /// (bd-9vouw.462). Every German region Node v22.2.0 was checked with shares
 /// one layout.
+pub(super) const AVAILABLE_LOCALES: &[&str] = &[
+    "de", "de-AT", "de-BE", "de-CH", "de-DE", "de-LI", "de-LU", "en", "en-GB", "en-PH", "en-US",
+    "fr", "fr-BE", "fr-FR", "fr-LU", "fr-MA", "fr-SN", "ja", "ja-JP",
+];
+
 fn layout(locale: Option<&str>) -> Result<Layout, String> {
     let tag = locale.unwrap_or("en-US");
     let lower = tag.to_ascii_lowercase().replace('_', "-");
@@ -285,6 +290,56 @@ pub(super) enum FormatStyle {
     Short,
 }
 
+/// ECMA-402 hour cycles, distinguished at both noon and midnight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HourCycle {
+    H11,
+    H12,
+    H23,
+    H24,
+}
+
+impl HourCycle {
+    pub(super) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "h11" => Some(Self::H11),
+            "h12" => Some(Self::H12),
+            "h23" => Some(Self::H23),
+            "h24" => Some(Self::H24),
+            _ => None,
+        }
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::H11 => "h11",
+            Self::H12 => "h12",
+            Self::H23 => "h23",
+            Self::H24 => "h24",
+        }
+    }
+
+    pub(super) fn is_twelve_hour(self) -> bool {
+        matches!(self, Self::H11 | Self::H12)
+    }
+
+    pub(super) fn locale_default(locale: &str) -> Self {
+        match locale {
+            "en" | "en-US" | "en-PH" => Self::H12,
+            _ => Self::H23,
+        }
+    }
+
+    fn display_hour(self, hour: u32) -> u32 {
+        match self {
+            Self::H11 => hour % 12,
+            Self::H12 => (hour + 11) % 12 + 1,
+            Self::H24 if hour == 0 => 24,
+            Self::H23 | Self::H24 => hour,
+        }
+    }
+}
+
 /// The Intl.DateTimeFormat components the engine lays out (en-US, the UTC
 /// time zone).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,8 +351,7 @@ pub(super) struct DateComponents {
     pub(super) hour: Option<Digits>,
     pub(super) minute: Option<Digits>,
     pub(super) second: Option<Digits>,
-    /// The twelve-hour clock (en-US's; `hour12: false` or `h23` clears it).
-    pub(super) hour12: bool,
+    pub(super) hour_cycle: HourCycle,
     pub(super) time_zone_name: Option<TextWidth>,
 }
 
@@ -394,7 +448,7 @@ pub(super) fn format_date_styles_parts(
     locale: Option<&str>,
     date_style: Option<FormatStyle>,
     time_style: Option<FormatStyle>,
-    hour12: bool,
+    hour_cycle: HourCycle,
 ) -> Result<DateParts, String> {
     use PartType::{Day, Month, Weekday, Year};
     en_us_only(locale)?;
@@ -448,7 +502,7 @@ pub(super) fn format_date_styles_parts(
             Some(Digits::Numeric),
             Some(Digits::TwoDigit),
             second.then_some(Digits::TwoDigit),
-            hour12,
+            hour_cycle,
         );
         push_time_zone_name(&mut time, zone);
         time
@@ -477,20 +531,19 @@ fn clock(
     hour: Option<Digits>,
     minute: Option<Digits>,
     second: Option<Digits>,
-    hour12: bool,
+    hour_cycle: HourCycle,
 ) -> DateParts {
     let mut out = DateParts::default();
-    match hour {
-        Some(width) if hour12 => {
-            let twelve = match fields.hour % 12 {
-                0 => 12,
-                other => other,
-            };
-            out.push(PartType::Hour, number(i64::from(twelve), width));
-        }
-        // A 24-hour hour is always two digits in en-US ("00:07", "15").
-        Some(_) => out.push(PartType::Hour, format!("{:02}", fields.hour)),
-        None => {}
+    if let Some(width) = hour {
+        let width = if hour_cycle.is_twelve_hour() {
+            width
+        } else {
+            Digits::TwoDigit
+        };
+        out.push(
+            PartType::Hour,
+            number(i64::from(hour_cycle.display_hour(fields.hour)), width),
+        );
     }
     if minute.is_some() {
         if hour.is_some() {
@@ -511,7 +564,7 @@ fn clock(
             out.push(PartType::Second, fields.second.to_string());
         }
     }
-    if hour.is_some() && hour12 {
+    if hour.is_some() && hour_cycle.is_twelve_hour() {
         out.literal(DAY_PERIOD_SEPARATOR);
         out.push(
             PartType::DayPeriod,
@@ -605,7 +658,7 @@ pub(super) fn format_date_components_parts(
             components.hour,
             components.minute,
             components.second,
-            components.hour12,
+            components.hour_cycle,
         );
         push_time_zone_name(&mut time, components.time_zone_name);
         time
@@ -656,6 +709,23 @@ mod tests {
             DateLocaleKind::Time,
         ]
         .map(|kind| format_date_locale(fields, locale, kind).expect("format"))
+    }
+
+    #[test]
+    fn available_locales_have_real_default_date_data() {
+        for locale in AVAILABLE_LOCALES {
+            assert!(
+                format_date_locale(EARLY, Some(locale), DateLocaleKind::Date).is_ok(),
+                "advertised locale {locale} must have formatter data"
+            );
+        }
+        for locale in ["fr-CA", "en-AU", "ja-US", "en-US-u-hc-h23"] {
+            assert!(!AVAILABLE_LOCALES.contains(&locale));
+            assert!(
+                format_date_locale(EARLY, Some(locale), DateLocaleKind::Date).is_err(),
+                "raw provider refusal for {locale} must remain intact"
+            );
+        }
     }
 
     #[test]

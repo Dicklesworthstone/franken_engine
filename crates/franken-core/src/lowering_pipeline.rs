@@ -414,6 +414,241 @@ fn unsupported_frontier_expression_error(
     }))
 }
 
+fn raw_expression_lowering_error(span: Option<SourceSpan>) -> LoweringPipelineError {
+    unsupported_frontier_expression_error(
+        "raw_expression",
+        "FE-LOWER-RAW-EXPRESSION-0001",
+        "lowering.expression.raw",
+        "unrecognized expression must be parsed before lowering",
+        span,
+    )
+}
+
+/// IR0 is public and deserializable. Inspect the entire tree before lowering
+/// can discard unreachable syntax or defer a function body. A borrowed
+/// worklist avoids cloning, serializing, or recursing on untrusted AST depth.
+/// Exhaustive matches make new expression-bearing variants an explicit part
+/// of this admission boundary.
+fn raw_expression_statement_span(statements: &[Statement]) -> Option<SourceSpan> {
+    enum Node<'a> {
+        Statement(&'a Statement),
+        Expression(&'a Expression),
+        Pattern(&'a BindingPattern),
+        Method(&'a MethodDefinition),
+    }
+
+    let mut pending = Vec::new();
+    for statement in statements {
+        pending.push(Node::Statement(statement));
+        while let Some(node) = pending.pop() {
+            match node {
+                Node::Statement(statement_node) => match statement_node {
+                    Statement::Import(_) | Statement::Break(_) | Statement::Continue(_) => {}
+                    Statement::Export(export) => match &export.kind {
+                        ExportKind::Default(expression) => {
+                            pending.push(Node::Expression(expression));
+                        }
+                        ExportKind::NamedClause(_) => {}
+                    },
+                    Statement::VariableDeclaration(declaration) => {
+                        for declarator in &declaration.declarations {
+                            pending.push(Node::Pattern(&declarator.pattern));
+                            pending.extend(declarator.initializer.iter().map(Node::Expression));
+                        }
+                    }
+                    Statement::Expression(expression) => {
+                        pending.push(Node::Expression(&expression.expression));
+                    }
+                    Statement::Block(block) => {
+                        pending.extend(block.body.iter().map(Node::Statement));
+                    }
+                    Statement::If(conditional) => {
+                        pending.push(Node::Expression(&conditional.condition));
+                        pending.push(Node::Statement(&conditional.consequent));
+                        pending.extend(conditional.alternate.as_deref().map(Node::Statement));
+                    }
+                    Statement::For(iteration) => {
+                        pending.extend(iteration.init.as_deref().map(Node::Statement));
+                        pending.extend(iteration.condition.iter().map(Node::Expression));
+                        pending.extend(iteration.update.iter().map(Node::Expression));
+                        pending.push(Node::Statement(&iteration.body));
+                    }
+                    Statement::ForIn(iteration) => {
+                        pending.push(Node::Pattern(&iteration.binding));
+                        pending.extend(iteration.pre_loop_initializer.iter().map(Node::Expression));
+                        pending.push(Node::Expression(&iteration.object));
+                        pending.push(Node::Statement(&iteration.body));
+                    }
+                    Statement::ForOf(iteration) => {
+                        pending.push(Node::Pattern(&iteration.binding));
+                        pending.push(Node::Expression(&iteration.iterable));
+                        pending.push(Node::Statement(&iteration.body));
+                    }
+                    Statement::While(iteration) => {
+                        pending.push(Node::Expression(&iteration.condition));
+                        pending.push(Node::Statement(&iteration.body));
+                    }
+                    Statement::DoWhile(iteration) => {
+                        pending.push(Node::Expression(&iteration.condition));
+                        pending.push(Node::Statement(&iteration.body));
+                    }
+                    Statement::Labeled(labeled) => {
+                        pending.push(Node::Statement(&labeled.body));
+                    }
+                    Statement::Return(completion) => {
+                        pending.extend(completion.argument.iter().map(Node::Expression));
+                    }
+                    Statement::Throw(completion) => {
+                        pending.push(Node::Expression(&completion.argument));
+                    }
+                    Statement::TryCatch(guarded) => {
+                        pending.extend(guarded.block.body.iter().map(Node::Statement));
+                        if let Some(handler) = &guarded.handler {
+                            pending.extend(handler.body.body.iter().map(Node::Statement));
+                        }
+                        if let Some(finalizer) = &guarded.finalizer {
+                            pending.extend(finalizer.body.iter().map(Node::Statement));
+                        }
+                    }
+                    Statement::Switch(selection) => {
+                        pending.push(Node::Expression(&selection.discriminant));
+                        for case in &selection.cases {
+                            pending.extend(case.test.iter().map(Node::Expression));
+                            pending.extend(case.consequent.iter().map(Node::Statement));
+                        }
+                    }
+                    Statement::FunctionDeclaration(function) => {
+                        pending.extend(
+                            function
+                                .params
+                                .iter()
+                                .map(|param| Node::Pattern(&param.pattern)),
+                        );
+                        pending.extend(function.body.body.iter().map(Node::Statement));
+                    }
+                    Statement::ClassDeclaration(class) => {
+                        pending.extend(class.super_class.as_deref().map(Node::Expression));
+                        pending.extend(class.body.iter().map(Node::Method));
+                    }
+                },
+                Node::Expression(expression) => match expression {
+                    Expression::Raw(_) => return Some(statement.span().clone()),
+                    Expression::Identifier(_)
+                    | Expression::StringLiteral(_)
+                    | Expression::NumericLiteral(_)
+                    | Expression::FloatLiteral(_)
+                    | Expression::BooleanLiteral(_)
+                    | Expression::NullLiteral
+                    | Expression::UndefinedLiteral
+                    | Expression::This
+                    | Expression::NewTarget
+                    | Expression::RegExpLiteral { .. }
+                    | Expression::Super => {}
+                    Expression::Await(argument)
+                    | Expression::SpreadElement(argument)
+                    | Expression::Unary { argument, .. }
+                    | Expression::Update { argument, .. } => {
+                        pending.push(Node::Expression(argument));
+                    }
+                    Expression::Yield { argument, .. } => {
+                        pending.extend(argument.as_deref().map(Node::Expression));
+                    }
+                    Expression::Binary { left, right, .. }
+                    | Expression::Assignment { left, right, .. } => {
+                        pending.push(Node::Expression(left));
+                        pending.push(Node::Expression(right));
+                    }
+                    Expression::Conditional {
+                        test,
+                        consequent,
+                        alternate,
+                    } => {
+                        pending.push(Node::Expression(test));
+                        pending.push(Node::Expression(consequent));
+                        pending.push(Node::Expression(alternate));
+                    }
+                    Expression::Call { callee, arguments }
+                    | Expression::OptionalCall { callee, arguments }
+                    | Expression::New { callee, arguments } => {
+                        pending.push(Node::Expression(callee));
+                        pending.extend(arguments.iter().map(Node::Expression));
+                    }
+                    Expression::Member {
+                        object, property, ..
+                    }
+                    | Expression::OptionalMember {
+                        object, property, ..
+                    } => {
+                        pending.push(Node::Expression(object));
+                        pending.push(Node::Expression(property));
+                    }
+                    Expression::ArrayLiteral(elements) => {
+                        pending.extend(elements.iter().flatten().map(Node::Expression));
+                    }
+                    Expression::ObjectLiteral(properties) => {
+                        for property in properties {
+                            pending.push(Node::Expression(&property.key));
+                            pending.push(Node::Expression(&property.value));
+                        }
+                    }
+                    Expression::ArrowFunction { params, body, .. } => {
+                        pending.extend(params.iter().map(|param| Node::Pattern(&param.pattern)));
+                        match body {
+                            ArrowBody::Expression(expression) => {
+                                pending.push(Node::Expression(expression));
+                            }
+                            ArrowBody::Block(block) => {
+                                pending.extend(block.body.iter().map(Node::Statement));
+                            }
+                        }
+                    }
+                    Expression::Function { params, body, .. } => {
+                        pending.extend(params.iter().map(|param| Node::Pattern(&param.pattern)));
+                        pending.extend(body.body.iter().map(Node::Statement));
+                    }
+                    Expression::ClassExpression {
+                        super_class, body, ..
+                    } => {
+                        pending.extend(super_class.as_deref().map(Node::Expression));
+                        pending.extend(body.iter().map(Node::Method));
+                    }
+                    Expression::TemplateLiteral { expressions, .. } => {
+                        pending.extend(expressions.iter().map(Node::Expression));
+                    }
+                },
+                Node::Pattern(pattern) => match pattern {
+                    BindingPattern::Identifier(_) => {}
+                    BindingPattern::ObjectPattern(properties) => {
+                        for property in properties {
+                            pending.push(Node::Expression(&property.key));
+                            pending.push(Node::Pattern(&property.value));
+                        }
+                    }
+                    BindingPattern::ArrayPattern(elements) => {
+                        pending.extend(elements.iter().flatten().map(Node::Pattern));
+                    }
+                    BindingPattern::Rest(pattern) => pending.push(Node::Pattern(pattern)),
+                    BindingPattern::AssignmentPattern { left, right } => {
+                        pending.push(Node::Pattern(left));
+                        pending.push(Node::Expression(right));
+                    }
+                },
+                Node::Method(method) => {
+                    pending.push(Node::Expression(&method.key));
+                    pending.extend(
+                        method
+                            .params
+                            .iter()
+                            .map(|param| Node::Pattern(&param.pattern)),
+                    );
+                    pending.extend(method.body.body.iter().map(Node::Statement));
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn lower_ir0_to_ir3(
     ir0: &Ir0Module,
     context: &LoweringContext,
@@ -500,6 +735,37 @@ pub fn lower_ir0_to_ir3(
     })
 }
 
+fn duplicate_export_errors(
+    export: &crate::ast::ExportDeclaration,
+    seen_exports: &mut BTreeSet<String>,
+) -> Vec<SemanticError> {
+    let names = match &export.kind {
+        ExportKind::Default(_) => vec!["default".to_string()],
+        ExportKind::NamedClause(clause) => {
+            if let Some(name) = clause.canonical_head().strip_prefix("* as ") {
+                vec![name.to_string()]
+            } else {
+                parse_named_export_clause_bindings(clause.canonical_head())
+                    .into_iter()
+                    .map(|(_, exported)| exported)
+                    .collect()
+            }
+        }
+    };
+    let mut errors = Vec::new();
+    for name in names {
+        if !seen_exports.insert(name.clone()) {
+            let (code, name) = if name == "default" {
+                (SemanticErrorCode::DuplicateDefaultExport, None)
+            } else {
+                (SemanticErrorCode::DuplicateNamedExport, Some(name))
+            };
+            errors.push(SemanticError::new(code, name, Some(export.span.clone())));
+        }
+    }
+    errors
+}
+
 /// Validate static semantics of an IR0 module without performing full lowering.
 ///
 /// This catches early errors specified by ES2020:
@@ -513,7 +779,7 @@ pub fn validate_ir0_static_semantics(ir0: &Ir0Module) -> SemanticValidationResul
     let mut result = SemanticValidationResult::new();
 
     let mut seen_bindings = BTreeMap::<String, BindingKind>::new();
-    let mut default_export_count = 0u32;
+    let mut seen_exports = BTreeSet::<String>::new();
 
     for statement in &ir0.tree.body {
         match statement {
@@ -533,15 +799,8 @@ pub fn validate_ir0_static_semantics(ir0: &Ir0Module) -> SemanticValidationResul
                 }
             }
             Statement::Export(export) => {
-                if matches!(export.kind, ExportKind::Default(_)) {
-                    default_export_count += 1;
-                    if default_export_count > 1 {
-                        result.add_error(SemanticError::new(
-                            SemanticErrorCode::DuplicateDefaultExport,
-                            None,
-                            Some(export.span.clone()),
-                        ));
-                    }
+                for error in duplicate_export_errors(export, &mut seen_exports) {
+                    result.add_error(error);
                 }
             }
             Statement::VariableDeclaration(variable_declaration) => {
@@ -1718,6 +1977,19 @@ fn lower_ir0_to_ir1_internal(
     if ir0.tree.body.is_empty() {
         return Err(LoweringPipelineError::EmptyIr0Body);
     }
+    if let Some(span) = raw_expression_statement_span(&ir0.tree.body) {
+        return Err(raw_expression_lowering_error(Some(span)));
+    }
+    let mut seen_exports = BTreeSet::new();
+    for statement in &ir0.tree.body {
+        if let Statement::Export(export) = statement
+            && let Some(error) = duplicate_export_errors(export, &mut seen_exports)
+                .into_iter()
+                .next()
+        {
+            return Err(LoweringPipelineError::SemanticViolation(error));
+        }
+    }
 
     let ir0_hash = ir0.content_hash();
     let mut ir1 = Ir1Module::new(ir0_hash, ir0.header.source_label.clone());
@@ -2015,6 +2287,33 @@ fn lower_ir0_to_ir1_internal(
                     ir1.ops.push(Ir1Op::StoreBinding { binding_id });
                     ir1.ops.push(Ir1Op::ExportBinding {
                         name: "default".to_string(),
+                        binding_id,
+                    });
+                    ir1.ops.push(Ir1Op::Pop);
+                }
+                ExportKind::NamedClause(clause)
+                    if clause.canonical_head().starts_with("* as ")
+                        && clause.source().is_some() =>
+                {
+                    let exported_name = &clause.canonical_head()["* as ".len()..];
+                    let binding_name =
+                        make_internal_binding_name("reexport_namespace", synthetic_export_index);
+                    synthetic_export_index = synthetic_export_index.saturating_add(1);
+                    let binding_id = alloc_binding(
+                        &mut bindings,
+                        &mut binding_lookup,
+                        &mut binding_index,
+                        root_scope_id,
+                        &binding_name,
+                        BindingKind::Const,
+                    )
+                    .map_err(LoweringPipelineError::SemanticViolation)?;
+                    ir1.ops.push(Ir1Op::ImportModule {
+                        specifier: clause.source().cloned().expect("guarded above"),
+                    });
+                    ir1.ops.push(Ir1Op::StoreBinding { binding_id });
+                    ir1.ops.push(Ir1Op::ExportBinding {
+                        name: exported_name.to_string(),
                         binding_id,
                     });
                     ir1.ops.push(Ir1Op::Pop);
@@ -3339,9 +3638,273 @@ fn emit_destructuring_target_write(
     }
 }
 
+/// One array pattern owns one iterator record and one close obligation.
+/// Suspend that obligation while IteratorStep/IteratorValue run: their abrupt
+/// completions mark the record done, whereas default and target failures close
+/// the still-open iterator. All state is in bindings so await/yield can suspend.
+struct DestructuringIteratorScope {
+    iterator_bid: BindingId,
+    done_bid: BindingId,
+    value_bid: BindingId,
+    throw_label: u32,
+    return_label: u32,
+    end_label: u32,
+}
+
+impl DestructuringIteratorScope {
+    fn begin(
+        source_bid: BindingId,
+        ops: &mut Vec<Ir1Op>,
+        bindings: &mut Vec<ResolvedBinding>,
+        binding_lookup: &mut BTreeMap<String, BindingId>,
+        binding_index: &mut BindingId,
+        scope_id: ScopeId,
+        label_counter: &mut u32,
+    ) -> Result<Self, LoweringPipelineError> {
+        let iterator_bid = alloc_internal_binding(
+            bindings,
+            binding_lookup,
+            binding_index,
+            scope_id,
+            "destructure_iterator",
+        )?;
+        let done_bid = alloc_internal_binding(
+            bindings,
+            binding_lookup,
+            binding_index,
+            scope_id,
+            "destructure_iterator_done",
+        )?;
+        let value_bid = alloc_internal_binding(
+            bindings,
+            binding_lookup,
+            binding_index,
+            scope_id,
+            "destructure_iterator_value",
+        )?;
+        let scope = Self {
+            iterator_bid,
+            done_bid,
+            value_bid,
+            throw_label: alloc_label(label_counter),
+            return_label: alloc_label(label_counter),
+            end_label: alloc_label(label_counter),
+        };
+        // Acquisition is outside this pattern's protected region. An enclosing
+        // pattern still owns its independent close obligation if acquisition fails.
+        ops.extend([
+            Ir1Op::LoadBinding {
+                binding_id: source_bid,
+            },
+            Ir1Op::HostCall {
+                capability: "builtin:DestructureIteratorInit".to_string(),
+                arg_count: 1,
+            },
+            Ir1Op::StoreBinding {
+                binding_id: iterator_bid,
+            },
+            Ir1Op::Pop,
+            Ir1Op::LoadLiteral {
+                value: Ir1Literal::Boolean(false),
+            },
+            Ir1Op::StoreBinding {
+                binding_id: done_bid,
+            },
+            Ir1Op::Pop,
+            Ir1Op::BeginTry {
+                catch_label: scope.throw_label,
+                finally_label: Some(scope.return_label),
+            },
+        ]);
+        Ok(scope)
+    }
+
+    /// Leave the next value (or undefined for an elision/exhaustion) on the
+    /// operand stack without re-entering an exhausted iterator.
+    fn step(&self, ops: &mut Vec<Ir1Op>, label_counter: &mut u32, read_value: bool) {
+        let exhausted_label = alloc_label(label_counter);
+        let value_label = alloc_label(label_counter);
+        ops.extend([
+            Ir1Op::LoadBinding {
+                binding_id: self.done_bid,
+            },
+            Ir1Op::JumpIfTruthy {
+                label_id: exhausted_label,
+            },
+            Ir1Op::LoadLiteral {
+                value: Ir1Literal::Boolean(true),
+            },
+            Ir1Op::StoreBinding {
+                binding_id: self.done_bid,
+            },
+            Ir1Op::Pop,
+            Ir1Op::LoadBinding {
+                binding_id: self.iterator_bid,
+            },
+            Ir1Op::HostCall {
+                capability: if read_value {
+                    "builtin:DestructureIteratorNext"
+                } else {
+                    "builtin:DestructureIteratorElide"
+                }
+                .to_string(),
+                arg_count: 1,
+            },
+            Ir1Op::StoreBinding {
+                binding_id: self.value_bid,
+            },
+            Ir1Op::Pop,
+            Ir1Op::LoadBinding {
+                binding_id: self.iterator_bid,
+            },
+            Ir1Op::LoadBinding {
+                binding_id: self.value_bid,
+            },
+            Ir1Op::HostCall {
+                capability: "builtin:DestructureIteratorDone".to_string(),
+                arg_count: 2,
+            },
+            Ir1Op::StoreBinding {
+                binding_id: self.done_bid,
+            },
+            Ir1Op::Pop,
+            Ir1Op::Jump {
+                label_id: value_label,
+            },
+            Ir1Op::Label {
+                id: exhausted_label,
+            },
+            Ir1Op::LoadBinding {
+                binding_id: self.done_bid,
+            },
+            // The exhausted record's done provenance controls later defaults.
+            Ir1Op::UnaryOp {
+                operator: UnaryOperator::Void,
+            },
+            Ir1Op::StoreBinding {
+                binding_id: self.value_bid,
+            },
+            Ir1Op::Pop,
+            Ir1Op::Label { id: value_label },
+            Ir1Op::LoadBinding {
+                binding_id: self.value_bid,
+            },
+        ]);
+    }
+
+    /// Rest uses the ordinary budgeted ArrayPush path, then retains the final
+    /// done label even when no values were produced.
+    fn rest(
+        &self,
+        ops: &mut Vec<Ir1Op>,
+        bindings: &mut Vec<ResolvedBinding>,
+        binding_lookup: &mut BTreeMap<String, BindingId>,
+        binding_index: &mut BindingId,
+        scope_id: ScopeId,
+        label_counter: &mut u32,
+    ) -> Result<(), LoweringPipelineError> {
+        let rest_bid = alloc_internal_binding(
+            bindings,
+            binding_lookup,
+            binding_index,
+            scope_id,
+            "destructure_iterator_rest",
+        )?;
+        let loop_label = alloc_label(label_counter);
+        let done_label = alloc_label(label_counter);
+        ops.extend([
+            Ir1Op::NewArray { count: 0 },
+            Ir1Op::StoreBinding {
+                binding_id: rest_bid,
+            },
+            Ir1Op::Pop,
+            Ir1Op::Label { id: loop_label },
+        ]);
+        self.step(ops, label_counter, true);
+        ops.extend([
+            Ir1Op::Pop,
+            Ir1Op::LoadBinding {
+                binding_id: self.done_bid,
+            },
+            Ir1Op::JumpIfTruthy {
+                label_id: done_label,
+            },
+            Ir1Op::LoadBinding {
+                binding_id: rest_bid,
+            },
+            Ir1Op::LoadBinding {
+                binding_id: self.value_bid,
+            },
+            Ir1Op::ArrayPush,
+            Ir1Op::Pop,
+            Ir1Op::Jump {
+                label_id: loop_label,
+            },
+            Ir1Op::Label { id: done_label },
+            Ir1Op::LoadBinding {
+                binding_id: rest_bid,
+            },
+            Ir1Op::LoadBinding {
+                binding_id: self.done_bid,
+            },
+            Ir1Op::HostCall {
+                capability: "builtin:DestructureValue".to_string(),
+                arg_count: 2,
+            },
+        ]);
+        Ok(())
+    }
+
+    fn finish(self, ops: &mut Vec<Ir1Op>, label_counter: &mut u32) {
+        ops.extend([
+            Ir1Op::EndTry,
+            Ir1Op::LoadBinding {
+                binding_id: self.done_bid,
+            },
+            Ir1Op::JumpIfTruthy {
+                label_id: self.end_label,
+            },
+            Ir1Op::LoadBinding {
+                binding_id: self.iterator_bid,
+            },
+            Ir1Op::IteratorClose {
+                reason: IteratorCloseReason::Break,
+            },
+            Ir1Op::Jump {
+                label_id: self.end_label,
+            },
+        ]);
+        for (entry, reason) in [
+            (self.return_label, IteratorCloseReason::Return),
+            (self.throw_label, IteratorCloseReason::Throw),
+        ] {
+            let resume_label = alloc_label(label_counter);
+            ops.extend([
+                Ir1Op::Label { id: entry },
+                // Claim the selected completion before branching, so nested
+                // finally blocks cannot consume an outer pattern's exception.
+                Ir1Op::EnterFinally,
+                Ir1Op::LoadBinding {
+                    binding_id: self.done_bid,
+                },
+                Ir1Op::JumpIfTruthy {
+                    label_id: resume_label,
+                },
+                Ir1Op::LoadBinding {
+                    binding_id: self.iterator_bid,
+                },
+                Ir1Op::IteratorClose { reason },
+                Ir1Op::Label { id: resume_label },
+                Ir1Op::EndFinally,
+            ]);
+        }
+        ops.push(Ir1Op::Label { id: self.end_label });
+    }
+}
+
 /// Emit IR1 ops to destructure a value (already stored in `source_bid`) into
-/// the individual bindings declared by `pattern`. Array patterns use numeric
-/// index strings.
+/// the individual bindings declared by `pattern`. Array patterns consume the
+/// iterator protocol lazily and close any remaining iterator on completion.
 #[allow(clippy::only_used_in_recursion)]
 #[allow(clippy::too_many_arguments)]
 fn lower_destructuring_to_ir1(
@@ -3579,127 +4142,77 @@ fn lower_destructuring_to_ir1_with_parameter_tdz(
             }
         }
         BindingPattern::ArrayPattern(elements) => {
-            for (index, element) in elements.iter().enumerate() {
-                let element = match element {
-                    Some(el) => el,
-                    None => continue, // hole: `[, b]`
-                };
-
-                // Handle rest element: `[a, ...rest]`
-                if let BindingPattern::Rest(inner) = element {
-                    let (rest_bid, target_name) = match inner.as_ref() {
-                        BindingPattern::Identifier(name) => {
-                            let Some(binding_id) = binding_lookup.get(name) else {
-                                continue;
-                            };
-                            (*binding_id, Some(name.as_str()))
-                        }
-                        _ => (
-                            alloc_internal_binding(
-                                bindings,
-                                binding_lookup,
-                                binding_index,
-                                scope_id,
-                                "destructure_rest",
-                            )?,
-                            None,
-                        ),
-                    };
-
-                    // Rest collects remaining elements by slicing the source array
-                    // from the current index to the end.
-                    ops.push(Ir1Op::LoadBinding {
-                        binding_id: source_bid,
-                    });
-                    ops.push(Ir1Op::LoadLiteral {
-                        value: Ir1Literal::Integer(index as i64),
-                    });
-                    ops.push(Ir1Op::ArraySlice);
-                    if target_name.is_some() {
-                        emit_destructuring_target_write(ops, rest_bid, write_mode);
-                    } else {
-                        ops.push(Ir1Op::StoreBinding {
-                            binding_id: rest_bid,
-                        });
-                    }
+            let iterator = DestructuringIteratorScope::begin(
+                source_bid,
+                ops,
+                bindings,
+                binding_lookup,
+                binding_index,
+                scope_id,
+                label_counter,
+            )?;
+            for element in elements {
+                let Some(element) = element else {
+                    iterator.step(ops, label_counter, false);
                     ops.push(Ir1Op::Pop);
-
-                    if let Some(target_name) = target_name {
-                        if let Some(state) = parameter_tdz.as_deref_mut() {
-                            state.mark_binding_initialized(target_name, binding_lookup);
-                        }
-                    } else {
-                        lower_destructuring_to_ir1_with_parameter_tdz(
-                            inner,
-                            rest_bid,
-                            ops,
-                            bindings,
-                            binding_lookup,
-                            binding_index,
-                            scope_id,
-                            label_counter,
-                            write_mode,
-                            parameter_tdz.as_deref_mut(),
-                        )?;
-                    }
                     continue;
-                }
-
-                let target_names = element.binding_names();
-                let target_name = match target_names.first() {
-                    Some(n) => *n,
-                    None => continue,
                 };
-                let target_bid = match binding_lookup.get(target_name) {
-                    Some(bid) => *bid,
-                    None => continue,
+                let (target, rest) = match element {
+                    BindingPattern::Rest(inner) => (inner.as_ref(), true),
+                    _ => (element, false),
                 };
-
-                // Load source array, get element by index string.
-                ops.push(Ir1Op::LoadBinding {
-                    binding_id: source_bid,
-                });
-                ops.push(Ir1Op::GetProperty {
-                    key: Ir1PropertyKey::Static(index.to_string().into()),
-                });
-                match element {
-                    BindingPattern::Identifier(_) => {
-                        emit_destructuring_target_write(ops, target_bid, write_mode);
-                        ops.push(Ir1Op::Pop);
-                        if let Some(state) = parameter_tdz.as_deref_mut() {
-                            state.mark_binding_initialized(target_name, binding_lookup);
-                        }
-                    }
-                    _ => {
-                        let temp_binding = alloc_internal_binding(
-                            bindings,
-                            binding_lookup,
-                            binding_index,
-                            scope_id,
-                            "destructure_elem",
-                        )?;
-                        ops.push(Ir1Op::StoreBinding {
-                            binding_id: temp_binding,
-                        });
-                        ops.push(Ir1Op::Pop);
-                        lower_destructuring_to_ir1_with_parameter_tdz(
-                            element,
-                            temp_binding,
-                            ops,
-                            bindings,
-                            binding_lookup,
-                            binding_index,
-                            scope_id,
-                            label_counter,
-                            write_mode,
-                            parameter_tdz.as_deref_mut(),
-                        )?;
-                    }
+                if rest {
+                    iterator.rest(
+                        ops,
+                        bindings,
+                        binding_lookup,
+                        binding_index,
+                        scope_id,
+                        label_counter,
+                    )?;
+                } else {
+                    iterator.step(ops, label_counter, true);
                 }
-
-                // Nested array destructuring uses temp bindings to avoid
-                // source-overwrite bugs.
+                if let BindingPattern::Identifier(name) = target {
+                    let target_bid = *binding_lookup.get(name).ok_or(
+                        LoweringPipelineError::InvariantViolation {
+                            detail: "Array-pattern target binding must be allocated before lowering",
+                        },
+                    )?;
+                    emit_destructuring_target_write(ops, target_bid, write_mode);
+                    ops.push(Ir1Op::Pop);
+                    if let Some(state) = parameter_tdz.as_deref_mut() {
+                        state.mark_binding_initialized(name, binding_lookup);
+                    }
+                } else {
+                    // Empty nested patterns still acquire/close their iterator
+                    // or require object coercibility, even without any names.
+                    let value_bid = alloc_internal_binding(
+                        bindings,
+                        binding_lookup,
+                        binding_index,
+                        scope_id,
+                        "destructure_element",
+                    )?;
+                    ops.push(Ir1Op::StoreBinding {
+                        binding_id: value_bid,
+                    });
+                    ops.push(Ir1Op::Pop);
+                    lower_destructuring_to_ir1_with_parameter_tdz(
+                        target,
+                        value_bid,
+                        ops,
+                        bindings,
+                        binding_lookup,
+                        binding_index,
+                        scope_id,
+                        label_counter,
+                        write_mode,
+                        parameter_tdz.as_deref_mut(),
+                    )?;
+                }
             }
+            iterator.finish(ops, label_counter);
         }
         BindingPattern::AssignmentPattern { left, right } => {
             // The outer assignment pattern with default value. The value has
@@ -3769,6 +4282,15 @@ fn lower_destructuring_to_ir1_with_parameter_tdz(
             if let Some(state) = parameter_tdz_before_branch.as_ref() {
                 rewrite_parameter_tdz_accesses(ops, default_expression_start, state);
             }
+            // Selecting the initializer depends on the supplied undefined
+            // value (including iterator exhaustion), even for a public literal.
+            ops.push(Ir1Op::LoadBinding {
+                binding_id: source_bid,
+            });
+            ops.push(Ir1Op::HostCall {
+                capability: "builtin:DestructureValue".to_string(),
+                arg_count: 2,
+            });
             ops.push(Ir1Op::StoreBinding {
                 binding_id: source_bid,
             });
@@ -4431,9 +4953,11 @@ fn lower_statement_to_ir1_with_flow(
             });
             // IteratorStep/IteratorValue failures do not close the iterator.
             // Protect only the loop-head assignment once a value exists.
+            // A default can suspend; an injected Return still has Return
+            // precedence when closing the enclosing loop's iterator.
             ops.push(Ir1Op::BeginTry {
                 catch_label: throw_close_label,
-                finally_label: Some(throw_close_label),
+                finally_label: Some(return_close_label),
             });
 
             let immutable_global_target = if matches!(
@@ -5629,7 +6153,7 @@ fn lower_statement_to_ir1_with_flow(
                 let method_name = property_key_function_display_name(&method_property_key);
 
                 // Lower method body with its own scope.
-                let mut m_body_ops = if method.kind == MethodKind::AsyncMethod {
+                let mut m_body_ops = if method.kind.is_async() {
                     vec![Ir1Op::AsyncFunctionStart]
                 } else {
                     Vec::new()
@@ -5772,7 +6296,7 @@ fn lower_statement_to_ir1_with_flow(
                     free_var_ids: method_free_var_ids,
                     free_var_outer_ids: method_free_var_outer_ids,
                     local_lexical_bindings: method_local_lexical_bindings,
-                    is_generator: false,
+                    is_generator: method.kind.is_generator(),
                     is_arrow: false,
                     rest_param_index: m_rest_param_index,
                 });
@@ -10793,7 +11317,7 @@ fn lower_class_expression_to_ir1(
         // Function names remain a display/debug carrier. Property identity
         // is kept separately in exact UTF-16 below.
         let method_name = property_key_function_display_name(&method_property_key);
-        let mut method_body_ops = if method.kind == MethodKind::AsyncMethod {
+        let mut method_body_ops = if method.kind.is_async() {
             vec![Ir1Op::AsyncFunctionStart]
         } else {
             Vec::new()
@@ -10953,7 +11477,7 @@ fn lower_class_expression_to_ir1(
             free_var_ids: method_free_var_ids,
             free_var_outer_ids: method_free_var_outer_ids,
             local_lexical_bindings: method_local_lexical_bindings,
-            is_generator: false,
+            is_generator: method.kind.is_generator(),
             is_arrow: false,
             rest_param_index: method_rest_param_index,
         });
@@ -11212,14 +11736,7 @@ fn lower_expression_to_ir1(
                 delegate: *delegate,
             });
         }
-        Expression::Raw(raw) => {
-            ops.push(Ir1Op::LoadLiteral {
-                value: Ir1Literal::String(raw.clone().into()),
-            });
-            if raw.contains('(') {
-                ops.push(Ir1Op::Call { arg_count: 0 });
-            }
-        }
+        Expression::Raw(_) => return Err(raw_expression_lowering_error(None)),
         Expression::SpreadElement(inner) => {
             // Spread in expression position: lower the inner expression.
             // The actual spreading (iteration into array/object/call) is
@@ -12286,7 +12803,7 @@ fn lower_expression_to_ir1(
                     .iter()
                     .any(|argument| matches!(argument, Expression::SpreadElement(_)))
                 {
-                    let arg_count = lower_super_argument_array_to_ir1(
+                    let arg_count = lower_spread_argument_array_to_ir1(
                         arguments,
                         ops,
                         bindings,
@@ -12316,6 +12833,22 @@ fn lower_expression_to_ir1(
                     arg_count: arguments.len() as u32,
                 });
                 return Ok(());
+            }
+            if arguments
+                .iter()
+                .any(|argument| matches!(argument, Expression::SpreadElement(_)))
+            {
+                return lower_spread_call_to_ir1(
+                    callee,
+                    arguments,
+                    false,
+                    ops,
+                    bindings,
+                    binding_lookup,
+                    binding_index,
+                    root_scope_id,
+                    label_counter,
+                );
             }
             if let Expression::Member {
                 object,
@@ -12745,13 +13278,25 @@ fn lower_expression_to_ir1(
             });
         }
         Expression::OptionalCall { callee, arguments } => {
-            // Desugar `fn?.()` / `obj.m?.()` into:
-            //   temp_callee = <callee>
-            //   if (temp_callee == null || temp_callee == undefined) goto skip
-            //   result = temp_callee(<args...>)
-            //   goto end
-            //   skip: result = undefined
-            //   end: push result
+            if arguments
+                .iter()
+                .any(|argument| matches!(argument, Expression::SpreadElement(_)))
+            {
+                return lower_spread_call_to_ir1(
+                    callee,
+                    arguments,
+                    true,
+                    ops,
+                    bindings,
+                    binding_lookup,
+                    binding_index,
+                    root_scope_id,
+                    label_counter,
+                );
+            }
+            // Retain a member reference's receiver while checking its callable
+            // value. Property lookup precedes arguments, and neither the base
+            // nor the key/getter may be evaluated again when invoking it.
             let temp_callee = alloc_internal_binding(
                 bindings,
                 binding_lookup,
@@ -12769,33 +13314,121 @@ fn lower_expression_to_ir1(
             let skip_label = alloc_label(label_counter);
             let end_label = alloc_label(label_counter);
 
-            // Evaluate the callee and store into temp.
-            lower_expression_to_ir1(
-                callee,
-                ops,
-                bindings,
-                binding_lookup,
-                binding_index,
-                root_scope_id,
-                label_counter,
-            )?;
+            let member = match callee.as_ref() {
+                Expression::Member {
+                    object,
+                    property,
+                    computed,
+                } if static_builtin_member_factory_capability(
+                    object,
+                    property,
+                    *computed,
+                    binding_lookup,
+                )
+                .is_none() =>
+                {
+                    Some((object.as_ref(), property.as_ref(), *computed, false))
+                }
+                Expression::OptionalMember {
+                    object,
+                    property,
+                    computed,
+                } => Some((object.as_ref(), property.as_ref(), *computed, true)),
+                _ => None,
+            };
+            let receiver_binding = if let Some((object, property, computed, optional)) = member {
+                if matches!(object, Expression::Super) {
+                    ops.push(Ir1Op::LoadSuper);
+                    let key = lower_member_property_key_to_ir1(
+                        property,
+                        computed,
+                        ops,
+                        bindings,
+                        binding_lookup,
+                        binding_index,
+                        root_scope_id,
+                        label_counter,
+                    )?;
+                    push_member_get(ops, object, key);
+                    None
+                } else {
+                    let receiver = alloc_internal_binding(
+                        bindings,
+                        binding_lookup,
+                        binding_index,
+                        root_scope_id,
+                        "opt_call_receiver",
+                    )?;
+                    lower_expression_to_ir1(
+                        object,
+                        ops,
+                        bindings,
+                        binding_lookup,
+                        binding_index,
+                        root_scope_id,
+                        label_counter,
+                    )?;
+                    ops.push(Ir1Op::StoreBinding {
+                        binding_id: receiver,
+                    });
+                    if optional {
+                        // Keep the selected guard's provenance for the
+                        // undefined result; skip keys and arguments together.
+                        ops.push(Ir1Op::StoreBinding {
+                            binding_id: result_binding,
+                        });
+                        ops.push(Ir1Op::JumpIfNullish {
+                            label_id: skip_label,
+                        });
+                        ops.push(Ir1Op::LoadBinding {
+                            binding_id: receiver,
+                        });
+                    }
+                    let key = lower_member_property_key_to_ir1(
+                        property,
+                        computed,
+                        ops,
+                        bindings,
+                        binding_lookup,
+                        binding_index,
+                        root_scope_id,
+                        label_counter,
+                    )?;
+                    push_member_get(ops, object, key);
+                    Some(receiver)
+                }
+            } else {
+                // Preserve first-class intrinsic member factories, such as
+                // Array.isArray, in the core's existing global representation.
+                lower_expression_to_ir1(
+                    callee,
+                    ops,
+                    bindings,
+                    binding_lookup,
+                    binding_index,
+                    root_scope_id,
+                    label_counter,
+                )?;
+                None
+            };
             ops.push(Ir1Op::StoreBinding {
                 binding_id: temp_callee,
             });
-            ops.push(Ir1Op::Pop);
-
-            // Nullish check: if callee is null/undefined, short-circuit.
-            ops.push(Ir1Op::LoadBinding {
-                binding_id: temp_callee,
+            ops.push(Ir1Op::StoreBinding {
+                binding_id: result_binding,
             });
             ops.push(Ir1Op::JumpIfNullish {
                 label_id: skip_label,
             });
 
-            // Not-nullish path: perform the call.
             ops.push(Ir1Op::LoadBinding {
                 binding_id: temp_callee,
             });
+            if let Some(binding_id) = receiver_binding {
+                ops.push(Ir1Op::LoadBinding { binding_id });
+            } else if member.is_some_and(|(object, _, _, _)| matches!(object, Expression::Super)) {
+                ops.push(Ir1Op::LoadThis);
+            }
             for arg in arguments {
                 lower_expression_to_ir1(
                     arg,
@@ -12807,9 +13440,15 @@ fn lower_expression_to_ir1(
                     label_counter,
                 )?;
             }
-            ops.push(Ir1Op::Call {
-                arg_count: arguments.len() as u32,
-            });
+            if member.is_some() {
+                ops.push(Ir1Op::CallMethod {
+                    arg_count: arguments.len() as u32,
+                });
+            } else {
+                ops.push(Ir1Op::Call {
+                    arg_count: arguments.len() as u32,
+                });
+            }
             ops.push(Ir1Op::StoreBinding {
                 binding_id: result_binding,
             });
@@ -12818,17 +13457,18 @@ fn lower_expression_to_ir1(
                 label_id: end_label,
             });
 
-            // Nullish path: produce undefined.
             ops.push(Ir1Op::Label { id: skip_label });
-            ops.push(Ir1Op::LoadLiteral {
-                value: Ir1Literal::Undefined,
+            ops.push(Ir1Op::LoadBinding {
+                binding_id: result_binding,
+            });
+            ops.push(Ir1Op::UnaryOp {
+                operator: UnaryOperator::Void,
             });
             ops.push(Ir1Op::StoreBinding {
                 binding_id: result_binding,
             });
             ops.push(Ir1Op::Pop);
 
-            // End: load the result.
             ops.push(Ir1Op::Label { id: end_label });
             ops.push(Ir1Op::LoadBinding {
                 binding_id: result_binding,
@@ -13386,6 +14026,46 @@ fn lower_expression_to_ir1(
             });
         }
         Expression::New { callee, arguments } => {
+            if arguments
+                .iter()
+                .any(|argument| matches!(argument, Expression::SpreadElement(_)))
+            {
+                let promise_constructor = matches!(callee.as_ref(), Expression::Identifier(name)
+                    if name == "Promise" && !binding_lookup.contains_key(name));
+                if !promise_constructor {
+                    // Evaluate the constructor before expanding the argument
+                    // list. IsConstructor is checked after iteration, just as
+                    // it is for the ordinary Construct instruction.
+                    lower_expression_to_ir1(
+                        callee,
+                        ops,
+                        bindings,
+                        binding_lookup,
+                        binding_index,
+                        root_scope_id,
+                        label_counter,
+                    )?;
+                }
+                let arg_count = lower_spread_argument_array_to_ir1(
+                    arguments,
+                    ops,
+                    bindings,
+                    binding_lookup,
+                    binding_index,
+                    root_scope_id,
+                    label_counter,
+                )?;
+                ops.push(Ir1Op::HostCall {
+                    capability: if promise_constructor {
+                        "spread:promise:constructor"
+                    } else {
+                        "builtin:ConstructSpread"
+                    }
+                    .to_string(),
+                    arg_count: arg_count + u32::from(!promise_constructor),
+                });
+                return Ok(());
+            }
             if matches!(callee.as_ref(), Expression::Identifier(name)
                 if name == "Promise" && !binding_lookup.contains_key(name))
             {
@@ -13483,13 +14163,233 @@ fn lower_expression_to_ir1(
     Ok(())
 }
 
-/// Expand a super-call argument list using the actual iterator protocol.
+/// Static-only intrinsics keep their original effect identity when their
+/// arguments are dynamic. The interpreter unwraps `spread:` only for its
+/// closed set of executable hostcalls and runs that same checked hostcall.
+fn spread_call_hostcall_capability(
+    callee: &Expression,
+    binding_lookup: &BTreeMap<String, BindingId>,
+) -> Option<&'static str> {
+    if matches!(callee, Expression::Identifier(name)
+        if name == "require" && !binding_lookup.contains_key(name))
+    {
+        return Some("module:require");
+    }
+    path_builtin_call_capability(callee, binding_lookup)
+        .or_else(|| querystring_builtin_call_capability(callee, binding_lookup))
+        .or_else(|| os_builtin_call_capability(callee, binding_lookup))
+        .or_else(|| console_builtin_call_capability(callee, binding_lookup))
+        .or_else(|| timer_builtin_call_capability(callee, binding_lookup))
+        .or_else(|| static_builtin_call_capability(callee, binding_lookup))
+}
+
+/// Keep the reference (callee and receiver) separate from its argument list.
+/// A member getter runs once before any iterator, optional calls skip argument
+/// evaluation, and guest `.apply`/`.call` replacements cannot intercept spread.
+#[allow(clippy::too_many_arguments)]
+fn lower_spread_call_to_ir1(
+    callee: &Expression,
+    arguments: &[Expression],
+    optional_call: bool,
+    ops: &mut Vec<Ir1Op>,
+    bindings: &mut Vec<ResolvedBinding>,
+    binding_lookup: &mut BTreeMap<String, BindingId>,
+    binding_index: &mut BindingId,
+    root_scope_id: ScopeId,
+    label_counter: &mut u32,
+) -> Result<(), LoweringPipelineError> {
+    if let Some(capability) = spread_call_hostcall_capability(callee, binding_lookup) {
+        let arg_count = lower_spread_argument_array_to_ir1(
+            arguments,
+            ops,
+            bindings,
+            binding_lookup,
+            binding_index,
+            root_scope_id,
+            label_counter,
+        )?;
+        ops.push(Ir1Op::HostCall {
+            capability: format!("spread:{capability}"),
+            arg_count,
+        });
+        return Ok(());
+    }
+
+    let member = match callee {
+        Expression::Member {
+            object,
+            property,
+            computed,
+        } => Some((object.as_ref(), property.as_ref(), *computed, false)),
+        Expression::OptionalMember {
+            object,
+            property,
+            computed,
+        } => Some((object.as_ref(), property.as_ref(), *computed, true)),
+        _ => None,
+    };
+    let has_optional_member = member.is_some_and(|(_, _, _, optional)| optional);
+    let guarded = optional_call || has_optional_member;
+    let skip_label = guarded.then(|| alloc_label(label_counter));
+    let end_label = guarded.then(|| alloc_label(label_counter));
+    let result_binding = if guarded {
+        Some(alloc_internal_binding(
+            bindings,
+            binding_lookup,
+            binding_index,
+            root_scope_id,
+            "spread_call_result",
+        )?)
+    } else {
+        None
+    };
+
+    let receiver_binding = if let Some((object, property, computed, optional)) = member {
+        if matches!(object, Expression::Super) {
+            ops.push(Ir1Op::LoadSuper);
+            let key = lower_member_property_key_to_ir1(
+                property,
+                computed,
+                ops,
+                bindings,
+                binding_lookup,
+                binding_index,
+                root_scope_id,
+                label_counter,
+            )?;
+            push_member_get(ops, object, key);
+            None
+        } else {
+            let receiver = alloc_internal_binding(
+                bindings,
+                binding_lookup,
+                binding_index,
+                root_scope_id,
+                "spread_call_receiver",
+            )?;
+            lower_expression_to_ir1(
+                object,
+                ops,
+                bindings,
+                binding_lookup,
+                binding_index,
+                root_scope_id,
+                label_counter,
+            )?;
+            ops.push(Ir1Op::StoreBinding {
+                binding_id: receiver,
+            });
+            if optional {
+                // The nullish check consumes the stored receiver. Reload it
+                // only on the path that will actually evaluate the key/getter.
+                ops.push(Ir1Op::StoreBinding {
+                    binding_id: result_binding.expect("optional member has a result binding"),
+                });
+                ops.push(Ir1Op::JumpIfNullish {
+                    label_id: skip_label.expect("optional member has a skip label"),
+                });
+                ops.push(Ir1Op::LoadBinding {
+                    binding_id: receiver,
+                });
+            }
+            let key = lower_member_property_key_to_ir1(
+                property,
+                computed,
+                ops,
+                bindings,
+                binding_lookup,
+                binding_index,
+                root_scope_id,
+                label_counter,
+            )?;
+            push_member_get(ops, object, key);
+            Some(receiver)
+        }
+    } else {
+        lower_expression_to_ir1(
+            callee,
+            ops,
+            bindings,
+            binding_lookup,
+            binding_index,
+            root_scope_id,
+            label_counter,
+        )?;
+        None
+    };
+    if optional_call {
+        let callee_binding = alloc_internal_binding(
+            bindings,
+            binding_lookup,
+            binding_index,
+            root_scope_id,
+            "spread_call_callee",
+        )?;
+        ops.push(Ir1Op::StoreBinding {
+            binding_id: callee_binding,
+        });
+        ops.push(Ir1Op::StoreBinding {
+            binding_id: result_binding.expect("optional call has a result binding"),
+        });
+        ops.push(Ir1Op::JumpIfNullish {
+            label_id: skip_label.expect("optional call has a skip label"),
+        });
+        ops.push(Ir1Op::LoadBinding {
+            binding_id: callee_binding,
+        });
+    }
+    if let Some(binding_id) = receiver_binding {
+        ops.push(Ir1Op::LoadBinding { binding_id });
+    } else if member.is_some_and(|(object, _, _, _)| matches!(object, Expression::Super)) {
+        ops.push(Ir1Op::LoadThis);
+    } else {
+        ops.push(Ir1Op::LoadLiteral {
+            value: Ir1Literal::Undefined,
+        });
+    }
+    let arg_count = lower_spread_argument_array_to_ir1(
+        arguments,
+        ops,
+        bindings,
+        binding_lookup,
+        binding_index,
+        root_scope_id,
+        label_counter,
+    )?;
+    ops.push(Ir1Op::HostCall {
+        capability: "builtin:CallSpread".to_string(),
+        arg_count: arg_count + 2,
+    });
+    if let (Some(result), Some(skip_label), Some(end_label)) =
+        (result_binding, skip_label, end_label)
+    {
+        ops.push(Ir1Op::StoreBinding { binding_id: result });
+        ops.push(Ir1Op::Pop);
+        ops.push(Ir1Op::Jump {
+            label_id: end_label,
+        });
+        ops.push(Ir1Op::Label { id: skip_label });
+        // Preserve the selected nullish guard's provenance even though no
+        // argument list (and therefore no spread adapter) is evaluated.
+        ops.push(Ir1Op::LoadBinding { binding_id: result });
+        ops.push(Ir1Op::UnaryOp {
+            operator: UnaryOperator::Void,
+        });
+        ops.push(Ir1Op::StoreBinding { binding_id: result });
+        ops.push(Ir1Op::Pop);
+        ops.push(Ir1Op::Label { id: end_label });
+        ops.push(Ir1Op::LoadBinding { binding_id: result });
+    }
+    Ok(())
+}
+
+/// Expand a call argument list using the actual iterator protocol.
 /// Keep the fresh array in an inaccessible binding so each loop has a fixed
 /// register footprint, regardless of the number of values it produces. The
 /// ordinary ForOf instructions retain getter/iterator throws and labels and
 /// charge every iteration against the execution budget.
 #[allow(clippy::too_many_arguments)]
-fn lower_super_argument_array_to_ir1(
+fn lower_spread_argument_array_to_ir1(
     arguments: &[Expression],
     ops: &mut Vec<Ir1Op>,
     bindings: &mut Vec<ResolvedBinding>,
@@ -13887,9 +14787,22 @@ fn infer_sink_clearance(
     data_label: &Label,
 ) -> Label {
     if let Some(capability) = required_capability {
+        // A spread adapter invokes the same static hostcall with a dynamic
+        // argument list; it must inherit that hostcall's original clearance.
+        let capability = capability
+            .0
+            .strip_prefix("spread:")
+            .unwrap_or(&capability.0);
         if matches!(
-            capability.0.as_str(),
+            capability,
             "builtin:ConstructSuperSpread"
+                | "builtin:CallSpread"
+                | "builtin:ConstructSpread"
+                | "builtin:DestructureIteratorInit"
+                | "builtin:DestructureIteratorNext"
+                | "builtin:DestructureIteratorElide"
+                | "builtin:DestructureIteratorDone"
+                | "builtin:DestructureValue"
                 | "builtin:ObjectLiteralSetPrototype"
                 | "builtin:ObjectDefineProperty"
                 | "builtin:ObjectGetOwnPropertyDescriptor"
@@ -13901,7 +14814,7 @@ fn infer_sink_clearance(
             // clearance check; similarly named capabilities are not exempt.
             return data_label.clone();
         }
-        return sink_clearance_from_capability(&capability.0);
+        return sink_clearance_from_capability(capability);
     }
 
     match effect {
@@ -16453,14 +17366,13 @@ mod tests {
             span: span(),
         };
         let ir0 = Ir0Module::from_syntax_tree(tree, "raw_call.js");
-        let result = lower_ir0_to_ir1(&ir0).expect("should succeed");
-
-        let has_call = result
-            .module
-            .ops
-            .iter()
-            .any(|op| matches!(op, Ir1Op::Call { .. }));
-        assert!(has_call);
+        let error = lower_ir0_to_ir1(&ir0)
+            .expect_err("opaque source cannot become a string and fabricated call");
+        let LoweringPipelineError::UnsupportedSyntax(diagnostic) = error else {
+            panic!("expected unsupported syntax, got {error:?}");
+        };
+        assert_eq!(diagnostic.diagnostic_code, "FE-LOWER-RAW-EXPRESSION-0001");
+        assert_eq!(diagnostic.span, Some(span()));
     }
 
     #[test]
@@ -16475,14 +17387,148 @@ mod tests {
             span: span(),
         };
         let ir0 = Ir0Module::from_syntax_tree(tree, "raw_no_call.js");
-        let result = lower_ir0_to_ir1(&ir0).expect("should succeed");
+        let error = lower_ir0_to_ir1(&ir0)
+            .expect_err("an opaque identifier must also be parsed before lowering");
+        let LoweringPipelineError::UnsupportedSyntax(diagnostic) = error else {
+            panic!("expected unsupported syntax, got {error:?}");
+        };
+        assert_eq!(diagnostic.diagnostic_code, "FE-LOWER-RAW-EXPRESSION-0001");
+        assert_eq!(diagnostic.span, Some(span()));
+    }
 
-        let has_call = result
-            .module
-            .ops
-            .iter()
-            .any(|op| matches!(op, Ir1Op::Call { .. }));
-        assert!(!has_call);
+    #[test]
+    fn raw_nodes_in_deserialized_deferred_and_discarded_syntax_are_rejected() {
+        use crate::parser::{CanonicalEs2020Parser, Es2020Parser};
+
+        fn replace_marker(
+            value: &mut serde_json::Value,
+            marker: &serde_json::Value,
+            raw: &serde_json::Value,
+        ) -> usize {
+            if value == marker {
+                *value = raw.clone();
+                return 1;
+            }
+            match value {
+                serde_json::Value::Array(values) => values
+                    .iter_mut()
+                    .map(|value| replace_marker(value, marker, raw))
+                    .sum(),
+                serde_json::Value::Object(fields) => fields
+                    .values_mut()
+                    .map(|value| replace_marker(value, marker, raw))
+                    .sum(),
+                _ => 0,
+            }
+        }
+
+        let marker = serde_json::to_value(Expression::StringLiteral("opaque-marker".into()))
+            .expect("serialize marker");
+        let raw = serde_json::to_value(Expression::Raw("a::b".into()))
+            .expect("opaque AST nodes remain deserializable");
+        let context = LoweringContext::new("raw-trace", "raw-decision", "raw-policy");
+        for source in [
+            "if (false) { 'opaque-marker'; }",
+            "if (true) {} else { 'opaque-marker'; }",
+            "function never() { return 'opaque-marker'; }",
+            "function never(value = 'opaque-marker') { return value; }",
+            "const never = function(value = 'opaque-marker') { return value; };",
+            "const never = () => 'opaque-marker';",
+            "const never = () => { return 'opaque-marker'; };",
+            "const object = { get value() { return 'opaque-marker'; } };",
+            "const object = { ['opaque-marker']: 1 };",
+            "class Never { ['opaque-marker']() {} }",
+            "class Never { method(value = 'opaque-marker') {} }",
+            "class Never extends 'opaque-marker' {}",
+            "const Never = class { method() { return 'opaque-marker'; } };",
+            "const { ['opaque-marker']: value } = {};",
+            "const [value = 'opaque-marker'] = [];",
+            "try { 'opaque-marker'; } catch (error) {}",
+            "try { 1; } catch (error) { 'opaque-marker'; }",
+            "try { 1; } finally { 'opaque-marker'; }",
+            "false && 'opaque-marker';",
+            "true ? 1 : 'opaque-marker';",
+            "while (false) { 'opaque-marker'; }",
+            "do { 'opaque-marker'; } while (false);",
+            "for (let index = 0; false; index++) { 'opaque-marker'; }",
+            "for (let value of []) { 'opaque-marker'; }",
+            "for (let value in {}) { 'opaque-marker'; }",
+            "label: { break label; 'opaque-marker'; }",
+            "switch (1) { case 2: 'opaque-marker'; }",
+            "function* never() { yield 'opaque-marker'; }",
+            "async function never() { await 'opaque-marker'; }",
+            "null?.['opaque-marker'];",
+            "null?.('opaque-marker');",
+            "['opaque-marker'];",
+        ] {
+            let tree = CanonicalEs2020Parser
+                .parse(source, ParseGoal::Script)
+                .unwrap_or_else(|error| panic!("{source}: {error}"));
+            let mut wire = serde_json::to_value(tree).expect("serialize source tree");
+            assert_eq!(replace_marker(&mut wire, &marker, &raw), 1, "{source}");
+            let tree = serde_json::from_value(wire).expect("deserialize opaque source tree");
+            let ir0 = Ir0Module::from_syntax_tree(tree, "opaque-input.js");
+            let error = lower_ir0_to_ir1(&ir0).expect_err(source);
+            let LoweringPipelineError::UnsupportedSyntax(diagnostic) = &error else {
+                panic!("{source}: expected unsupported syntax, got {error:?}");
+            };
+            assert_eq!(diagnostic.diagnostic_code, "FE-LOWER-RAW-EXPRESSION-0001");
+            assert!(
+                diagnostic.span.is_some(),
+                "{source}: missing statement span"
+            );
+            assert_eq!(
+                lower_ir0_to_ir3(&ir0, &context).expect_err(source),
+                error,
+                "{source}: the complete pipeline must preserve admission refusal",
+            );
+        }
+    }
+
+    #[test]
+    fn parsed_unsupported_source_is_rejected_before_executable_ir() {
+        use crate::parser::{CanonicalEs2020Parser, Es2020Parser};
+
+        for goal in [ParseGoal::Script, ParseGoal::Module] {
+            for source in ["a::b;", "const value = a::b;", "function never() { a::b; }"] {
+                // The legacy parser may retain an opaque node or reject the
+                // source itself. Neither route may produce executable IR.
+                match CanonicalEs2020Parser.parse(source, goal) {
+                    Ok(tree) => {
+                        let ir0 = Ir0Module::from_syntax_tree(tree, "unsupported-source.js");
+                        let error = lower_ir0_to_ir1(&ir0).expect_err(source);
+                        assert!(
+                            matches!(error, LoweringPipelineError::UnsupportedSyntax(_)),
+                            "{source}: {error:?}",
+                        );
+                    }
+                    Err(error) => assert_eq!(
+                        error.code,
+                        ParseErrorCode::UnsupportedSyntax,
+                        "{source}: rejection must identify unsupported syntax",
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raw_default_exports_are_rejected_at_module_admission() {
+        let tree = SyntaxTree {
+            goal: ParseGoal::Module,
+            body: vec![Statement::Export(ExportDeclaration {
+                kind: ExportKind::Default(Expression::Raw("a::b".into())),
+                span: span(),
+            })],
+            span: span(),
+        };
+        let ir0 = Ir0Module::from_syntax_tree(tree, "opaque-export.mjs");
+        let error = lower_ir0_to_ir1(&ir0).expect_err("opaque export cannot be executable");
+        let LoweringPipelineError::UnsupportedSyntax(diagnostic) = error else {
+            panic!("expected unsupported syntax, got {error:?}");
+        };
+        assert_eq!(diagnostic.diagnostic_code, "FE-LOWER-RAW-EXPRESSION-0001");
+        assert_eq!(diagnostic.span, Some(span()));
     }
 
     // -- Full pipeline with imports/exports --
@@ -18359,9 +19405,8 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(begin_tries.len(), 2, "head and body guards");
-        assert_eq!(begin_tries[0].1, Some(begin_tries[0].0));
-        assert_eq!(begin_tries[1].0, begin_tries[0].0);
-        assert_ne!(begin_tries[1].1, Some(begin_tries[1].0));
+        assert_eq!(begin_tries[0], begin_tries[1]);
+        assert_ne!(begin_tries[0].1, Some(begin_tries[0].0));
         assert!(ops.windows(2).any(|pair| matches!(
             pair,
             [

@@ -1,6 +1,7 @@
 use super::*;
 
 const CONSOLE_MODULE_KEY: &str = "\0franken-engine/native-console";
+const READABLE_STREAM_BRAND_KEY: &str = "\0franken-engine/readable-stream-brand";
 
 impl InterpreterCore {
     pub(super) fn allocate_readable_with_state(
@@ -7397,6 +7398,75 @@ impl InterpreterCore {
         Ok(())
     }
 
+    fn builtin_collection_mutation_brand(builtin: &BuiltinFunction) -> Option<&'static str> {
+        use BuiltinFunctionKind as Kind;
+
+        match builtin.kind {
+            Kind::MapSet | Kind::MapDelete | Kind::MapClear => Some("Map"),
+            Kind::SetAdd | Kind::SetDelete | Kind::SetClear => Some("Set"),
+            Kind::WeakMapMethod
+                if matches!(
+                    builtin.module_specifier.0.as_deref(),
+                    Some("set" | "delete")
+                ) =>
+            {
+                Some("WeakMap")
+            }
+            _ => None,
+        }
+    }
+
+    /// Admit retained collection provenance before changing private entries.
+    /// Both receiver-aware calls and legacy static hostcalls use the existing
+    /// mutation propagation hook; a resource refusal cannot leave a new entry
+    /// reachable through an older, public alias without its label.
+    pub(super) fn prepare_builtin_collection_mutation(
+        &mut self,
+        builtin: &BuiltinFunction,
+        receiver: &Value,
+        args: RegRange,
+        callee_register: Option<u32>,
+        receiver_register: Option<u32>,
+    ) -> Result<(), InterpreterError> {
+        let Some(brand) = Self::builtin_collection_mutation_brand(builtin) else {
+            return Ok(());
+        };
+        let Value::Object(object_id) = receiver else {
+            return Ok(());
+        };
+        if self
+            .heap
+            .get(object_id.0 as usize)
+            .and_then(|object| object.brand())
+            != Some(brand)
+        {
+            return Ok(());
+        }
+        let mut label = self.join_arg_range_label(args)?;
+        for register in callee_register.into_iter().chain(receiver_register) {
+            label = self.join_owned_label_with_temporary_budget(
+                label,
+                self.get_register_label(register)?,
+            )?;
+        }
+        let temporary_bytes = Self::estimate_label_bytes(&label);
+        self.json_reserve_temporary(temporary_bytes)?;
+        let outcome = (|| {
+            // The propagation helper retains a separate winner clone. Admit
+            // its peak while the input label is still owned by this frame.
+            let retained_label = self
+                .object_mutation_labels
+                .get(object_id)
+                .filter(|current| *current > &label)
+                .unwrap_or(&label);
+            self.check_temporary_memory_budget(Self::estimate_label_bytes(retained_label))?;
+            self.propagate_builtin_binary_mutation_label(builtin, receiver, args, &label)
+        })();
+        drop(label);
+        self.json_release_temporary(temporary_bytes);
+        outcome
+    }
+
     pub(super) fn propagate_builtin_binary_mutation_label(
         &mut self,
         builtin: &BuiltinFunction,
@@ -7462,7 +7532,10 @@ impl InterpreterCore {
         {
             self.join_url_search_params_lifecycle_label(*object_id, label)?;
         }
-        if matches!(
+        // Collection entries live in private storage, so labeling only the
+        // returned receiver register leaves older aliases unclassified. The
+        // ordinary and call/apply invocation paths both finish through here.
+        let mutates_ordinary_or_collection = matches!(
             builtin.kind,
             Kind::ArrayPush
                 | Kind::ArrayPop
@@ -7473,8 +7546,9 @@ impl InterpreterCore {
                 | Kind::ArraySplice
                 | Kind::ArrayFill
                 | Kind::ArrayCopyWithin
-        ) && let Value::Object(object_id) = receiver
-        {
+        ) || Self::builtin_collection_mutation_brand(builtin)
+            .is_some();
+        if mutates_ordinary_or_collection && let Value::Object(object_id) = receiver {
             self.join_object_mutation_label(*object_id, label)?;
         }
         Ok(())
@@ -9300,6 +9374,29 @@ impl InterpreterCore {
                                 &mut queued,
                             );
                         }
+                        HostObjectSlots::FetchResponse(response) => {
+                            Self::queue_object_id_from_value(
+                                &Value::Object(response.headers),
+                                &mut frontier,
+                                &mut queued,
+                            );
+                        }
+                        HostObjectSlots::FetchRequest(request) => {
+                            for id in [request.headers, request.signal] {
+                                Self::queue_object_id_from_value(
+                                    &Value::Object(id),
+                                    &mut frontier,
+                                    &mut queued,
+                                );
+                            }
+                        }
+                        HostObjectSlots::FetchHeadersIterator(iterator) => {
+                            Self::queue_object_id_from_value(
+                                &Value::Object(iterator.headers),
+                                &mut frontier,
+                                &mut queued,
+                            );
+                        }
                         HostObjectSlots::TimersPromisesInterval(interval) => {
                             Self::queue_object_id_from_value(
                                 &interval.value,
@@ -9383,11 +9480,13 @@ impl InterpreterCore {
                             );
                         }
                         HostObjectSlots::TextDecoder(_)
+                        | HostObjectSlots::FetchHeaders(_)
                         | HostObjectSlots::FsEntryKind(_)
                         | HostObjectSlots::TimerHandle(_)
                         // This projection follows ordinary object values;
-                        // callable internals retain their existing IFC rules.
-                        | HostObjectSlots::CallableIdentity(_) => {}
+                        // callable and exotic internals keep their IFC rules.
+                        | HostObjectSlots::CallableIdentity(_)
+                        | HostObjectSlots::ExoticIdentity(_) => {}
                     }
                 }
                 if let Some(prototype) = object.prototype {
@@ -9768,6 +9867,9 @@ impl InterpreterCore {
         self.gc_remembered_set.clear();
         self.module_state.modules.clear();
         self.module_state.retained_program_bytes = 0;
+        self.module_state.wasm_modules.clear();
+        self.module_state.retained_wasm_bytes = 0;
+        self.module_state.wasm_work_pool = None;
         for entry in self.module_state.live_exports.drain(..) {
             self.closures.cold_cells.release_cell(&entry.cell);
         }
@@ -10328,6 +10430,7 @@ impl InterpreterCore {
         self.install_register_labels(
             snapshot.register_labels,
             Some(snapshot.register_label_bytes),
+            snapshot.register_dirty_end,
         );
         // No one writes the files while they are parked (bd-9vouw.499).
         self.register_dirty_end = snapshot.register_dirty_end;
@@ -10393,7 +10496,7 @@ impl InterpreterCore {
             r.clear();
             r.resize(max_regs, Value::Undefined);
         });
-        self.install_register_labels(vec![Label::Public; max_regs], Some(0));
+        self.install_register_labels(vec![Label::Public; max_regs], Some(0), 0);
         self.call_stack.clear(&mut self.closures.cold_cells);
         self.ip = 0;
         self.register_base = 0;
@@ -11014,11 +11117,15 @@ impl InterpreterCore {
         let released_bytes = self
             .module_state
             .retained_generated_function_bytes
+            .saturating_add(self.module_state.retained_wasm_bytes)
             .saturating_add(self.generated_function_realm_globals_memory_bytes())
             .saturating_add(self.realm_dynamic_globals_memory_bytes());
 
         self.module_state.generated_function_stores.clear();
         self.module_state.retained_generated_function_bytes = 0;
+        self.module_state.wasm_modules.clear();
+        self.module_state.retained_wasm_bytes = 0;
+        self.module_state.wasm_work_pool = None;
         self.generated_function_realm_globals = None;
         // Heap-backed realm values are recreated after the authoritative seed
         // reset. Keeping their binding cells here would retain stale ObjectIds.
@@ -12071,12 +12178,6 @@ impl InterpreterCore {
                     .to_string(),
             });
         }
-        if record.syntax == ModuleSyntax::Wasm {
-            return Err(InterpreterError::ModuleLoweringFailed {
-                specifier: specifier.to_string(),
-                error: "Wasm source requires a separately admitted runtime provider".to_string(),
-            });
-        }
         if let Some(missing) = record
             .required_capabilities
             .difference(&self.config.granted_capabilities)
@@ -12824,6 +12925,11 @@ impl InterpreterCore {
         let syntax = delivered.as_ref().map_or(
             if is_json {
                 ModuleSyntax::Json
+            } else if Path::new(resolved)
+                .extension()
+                .is_some_and(|extension| extension == "wasm")
+            {
+                ModuleSyntax::Wasm
             } else {
                 ModuleSyntax::EsModule
             },
@@ -12835,6 +12941,9 @@ impl InterpreterCore {
             Self::check_dynamic_import_attributes(resolved, syntax, attributes)?;
         } else {
             Self::check_module_import_attributes(resolved, style, syntax, attributes)?;
+        }
+        if syntax == ModuleSyntax::Wasm {
+            self.authorize_wasm_namespace(resolved, style)?;
         }
         let source_hash = delivered.as_ref().map(|source| source.content_hash);
         if let Some(record) = self.module_state.modules.get(resolved) {
@@ -12932,6 +13041,24 @@ impl InterpreterCore {
         let namespace_object = self.ensure_module_record(module, resolved)?;
         if let Some(record) = self.module_state.modules.get_mut(resolved) {
             record.resolved_source_hash = source_hash;
+        }
+
+        if syntax == ModuleSyntax::Wasm {
+            let outcome = self.load_wasm_module(
+                module,
+                resolved,
+                style,
+                attributes,
+                delivered.as_ref(),
+                import_bound,
+            );
+            if let Err(error) = &outcome {
+                self.fail_module_record(resolved, &error.to_string());
+                if matches!(error, InterpreterError::UncaughtException { .. }) {
+                    self.cache_pending_module_exception(resolved)?;
+                }
+            }
+            return outcome;
         }
 
         if is_json {
@@ -14706,7 +14833,8 @@ impl InterpreterCore {
                 .properties
                 .exact_len()
                 .saturating_add(object.properties.baseline_symbol_key_order().len())
-                .saturating_add(usize::from(object.callable_identity().is_some()));
+                .saturating_add(usize::from(object.callable_identity().is_some()))
+                .saturating_add(usize::from(object.exotic_identity().is_some()));
             let work = u64::try_from(edges).unwrap_or(u64::MAX).saturating_mul(3);
             if work
                 > self
@@ -14794,6 +14922,16 @@ impl InterpreterCore {
                         &mut pending,
                     )?;
                 }
+            }
+            if let Some(identity) = object.exotic_identity() {
+                // Retaining an exotic through a prototype has the same
+                // opaque state policy as retaining the original value.
+                opaque |= self.queue_native_builtin_value(
+                    module,
+                    identity,
+                    !snapshot_lookup,
+                    &mut pending,
+                )?;
             }
             for value in object.properties.values_unordered() {
                 opaque |=
@@ -15560,6 +15698,34 @@ impl InterpreterCore {
         }))
     }
 
+    /// Consult only the already-loaded, private stream factory carrier.
+    /// Public constructors, prototypes and tags cannot replace this predicate.
+    pub(super) fn cached_readable_stream_brand_predicate(
+        &mut self,
+    ) -> Result<Option<Value>, InterpreterError> {
+        let Some(carrier) = self
+            .builtin_prototypes
+            .get("\0franken-engine/native-stream/web")
+            .copied()
+        else {
+            return Ok(None);
+        };
+        let key = RuntimePropertyKey::String(JsString::from(READABLE_STREAM_BRAND_KEY));
+        let predicate = self
+            .heap
+            .get(carrier.0 as usize)
+            .and_then(|object| object.own_runtime_property_value(&key))
+            .filter(Value::is_callable)
+            .ok_or_else(|| InterpreterError::InternalError {
+                details: "cached stream factory lost its private brand predicate".to_string(),
+            })?;
+        // The factory can have been initialized under classified control.
+        // Preserve the cached reference label without invoking a public Get.
+        let label = self.own_stored_runtime_property_label(carrier, &key);
+        self.json_observe_label(label)?;
+        Ok(Some(predicate))
+    }
+
     /// Execute the existing engine-owned factories as retained CommonJS
     /// modules. Their closures keep their defining module across captured
     /// package boundaries; aliases and submodules share the parent instance.
@@ -15719,6 +15885,45 @@ impl InterpreterCore {
                 self.run_pre_allocation_hook(module, AllocKind::Object, 0)?;
                 let carrier = self.alloc_object_with_prototype(None)?;
                 self.json_store_parsed_property(carrier, JsString::from("exports"), value.clone())?;
+                if matches!(factory, NativeBuiltinModule::StreamWeb) {
+                    let Value::Object(exports) = &value else {
+                        return Err(InterpreterError::InternalError {
+                            details: "native stream factory exported a non-object".to_string(),
+                        });
+                    };
+                    let key = RuntimePropertyKey::String(JsString::from(READABLE_STREAM_BRAND_KEY));
+                    let predicate = match self
+                        .heap
+                        .get(exports.0 as usize)
+                        .and_then(|object| object.own_runtime_property_descriptor(&key))
+                    {
+                        Some(BaselineSymbolProperty::Data(predicate))
+                            if predicate.is_callable() =>
+                        {
+                            predicate
+                        }
+                        _ => {
+                            return Err(InterpreterError::InternalError {
+                                details:
+                                    "native stream factory omitted its private brand predicate"
+                                        .to_string(),
+                            });
+                        }
+                    };
+                    // Retain the authenticated closure before removing its
+                    // temporary factory export. The carrier is never public.
+                    self.json_store_parsed_property(
+                        carrier,
+                        JsString::from(READABLE_STREAM_BRAND_KEY),
+                        predicate,
+                    )?;
+                    if !self.remove_object_property(*exports, READABLE_STREAM_BRAND_KEY)? {
+                        return Err(InterpreterError::InternalError {
+                            details: "native stream brand predicate could not be hidden"
+                                .to_string(),
+                        });
+                    }
+                }
                 // These submodules retain their original objects even when
                 // a package replaces the parent's property before the first
                 // submodule load. Capture only during factory initialization;
@@ -15786,10 +15991,19 @@ impl InterpreterCore {
         self.iterator_protocol_property(Some(module), carrier, &key, Value::Object(carrier))
     }
 
-    /// Read a dependency once and charge its raw bytes before decoding or
-    /// syntax detection. Reading at most limit + 1 also bounds files that grow
-    /// after they were selected by the resolver.
     pub(super) fn read_module_source(&self, resolved: &str) -> Result<String, InterpreterError> {
+        let bytes = self.read_module_bytes(resolved)?;
+        String::from_utf8(bytes).map_err(|error| InterpreterError::ModuleReadFailed {
+            specifier: resolved.to_string(),
+            error: error.to_string(),
+        })
+    }
+
+    /// Read a dependency once and charge its exact bytes before text decoding
+    /// or binary validation. The same read-boundary hash covers JS, JSON and
+    /// Wasm replay inputs. At most limit + 1 bounds files that grow after
+    /// selection by the resolver.
+    pub(super) fn read_module_bytes(&self, resolved: &str) -> Result<Vec<u8>, InterpreterError> {
         let failed = |error: std::io::Error| InterpreterError::ModuleReadFailed {
             specifier: resolved.to_string(),
             error: error.to_string(),
@@ -15813,10 +16027,7 @@ impl InterpreterCore {
                 specifier: resolved.to_string(),
                 error,
             })?;
-        String::from_utf8(bytes).map_err(|error| InterpreterError::ModuleReadFailed {
-            specifier: resolved.to_string(),
-            error: error.to_string(),
-        })
+        Ok(bytes)
     }
 
     pub(super) fn observe_module_input(&self, path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -17754,6 +17965,8 @@ impl InterpreterCore {
             BuiltinFunctionKind::CryptoObjectSign => "builtin:CryptoObjectSign",
             BuiltinFunctionKind::CryptoObjectVerify => "builtin:CryptoObjectVerify",
             BuiltinFunctionKind::CryptoObjectEnd => "builtin:CryptoObjectEnd",
+            BuiltinFunctionKind::CryptoSignFinal => "builtin:CryptoObjectSign",
+            BuiltinFunctionKind::CryptoVerifyFinal => "builtin:CryptoObjectVerify",
             // StaticHostcall already gates its exact tag. Direct HostCall
             // dispatch does not enter this function and keeps its own gate.
             _ => return None,

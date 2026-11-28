@@ -750,8 +750,14 @@ impl GcMarker {
                     trace_index: _,
                 } = state;
                 values.iter().for_each(|value| self.value(value));
-                if let Some(array) = array {
-                    self.object(array.object_id);
+                // Exhausted and closed native iterators never read their
+                // source again. Keeping the iterator alive must not retain the
+                // source graph after the iterator has reached that state.
+                if let Some(array) = array
+                    && !state.done
+                    && !state.closed
+                {
+                    self.value(&array.receiver);
                 }
                 if let Some(collection) = collection {
                     self.object(collection.collection);
@@ -1887,6 +1893,16 @@ impl InterpreterCore {
                     HostObjectSlots::IntlResolved(resolved) => {
                         marker.object(*resolved);
                     }
+                    HostObjectSlots::FetchResponse(response) => {
+                        marker.object(response.headers);
+                    }
+                    HostObjectSlots::FetchRequest(request) => {
+                        marker.object(request.headers);
+                        marker.object(request.signal);
+                    }
+                    HostObjectSlots::FetchHeadersIterator(iterator) => {
+                        marker.object(iterator.headers);
+                    }
                     HostObjectSlots::TimersPromisesInterval(interval) => {
                         marker.value(&interval.value);
                     }
@@ -1905,6 +1921,11 @@ impl InterpreterCore {
                         // A prototype link can be the only remaining root
                         // of a closure, bound function, or native callable.
                         marker.value(&identity.value);
+                    }
+                    HostObjectSlots::ExoticIdentity(value) => {
+                        // An ordinary prototype link can be the only root
+                        // retaining the runtime state behind this backing.
+                        marker.value(value);
                     }
                     HostObjectSlots::EventTarget(target) => {
                         if let Some(listeners) = target.listeners {
@@ -1938,6 +1959,7 @@ impl InterpreterCore {
                         }
                     }
                     HostObjectSlots::TextDecoder(_)
+                    | HostObjectSlots::FetchHeaders(_)
                     | HostObjectSlots::FsEntryKind(_)
                     | HostObjectSlots::TimerHandle(_) => {}
                 }
@@ -2591,7 +2613,7 @@ impl InterpreterCore {
                 }
                 PendingTimerTaskKind::PromiseResolve { promise, value, .. } => {
                     m.promise(promise.0);
-                    m.js_value(value);
+                    m.value(value);
                 }
             }
         }
@@ -2768,6 +2790,55 @@ mod tests {
         .into_iter()
         .collect();
         InterpreterCore::new(config, "gc-carriers")
+    }
+
+    #[test]
+    fn native_array_iterator_releases_source_only_after_exhaustion() {
+        for kind in ["values", "keys", "entries"] {
+            let mut core = carrier_core();
+            let payload = core.alloc_object_with_prototype(None).expect("payload");
+            let source = core
+                .alloc_array_from_values(&[Value::Object(payload)])
+                .expect("source array");
+            let iterator = core
+                .array_prototype_iterator_for_receiver(Value::Object(source), kind)
+                .expect("array iterator");
+            core.set_reg(0, iterator.clone());
+
+            core.collect_garbage();
+            assert!(core.heap.get(source.0 as usize).is_some(), "{kind}");
+            assert!(core.heap.get(payload.0 as usize).is_some(), "{kind}");
+            assert!(
+                core.advance_for_of_iterator(None, iterator.clone())
+                    .expect("first value")
+                    .is_some(),
+                "{kind}"
+            );
+
+            // Yielding the last element has not yet observed exhaustion.
+            core.collect_garbage();
+            assert!(core.heap.get(source.0 as usize).is_some(), "{kind}");
+            assert!(core.heap.get(payload.0 as usize).is_some(), "{kind}");
+            assert_eq!(
+                core.advance_for_of_iterator(None, iterator.clone()),
+                Ok(None),
+                "{kind}"
+            );
+
+            core.collect_garbage();
+            assert!(core.heap.is_reclaimed(source.0 as usize), "{kind}");
+            assert!(core.heap.is_reclaimed(payload.0 as usize), "{kind}");
+            assert_eq!(
+                core.advance_for_of_iterator(None, iterator),
+                Ok(None),
+                "exhausted {kind} must not revisit reclaimed storage"
+            );
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes(),
+                "{kind}"
+            );
+        }
     }
 
     #[test]
@@ -3334,6 +3405,100 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn exotic_prototype_identity_survives_collection_serialization_and_seeds() {
+        for force_scanning in [false, true] {
+            let module = carrier_module(
+                "(() => { const payload = { answer: 42 }; \
+                 function* make() { yield payload.answer; } \
+                 make.prototype = { obsolete: true }; \
+                 const target = make(); make.prototype = Object.prototype; \
+                 return [target, payload]; })()",
+            );
+            let mut core = carrier_core();
+            let Value::Object(result) = core
+                .execute(&module)
+                .expect("exotic identity fixture")
+                .value
+            else {
+                panic!("fixture returns witnesses");
+            };
+            let values = core.read_array_like_values(result);
+            let target = values[0].clone();
+            let Value::Generator(generator_id) = target else {
+                panic!("generator target");
+            };
+            let Value::Object(payload) = values[1] else {
+                panic!("captured payload");
+            };
+            let obsolete = core.generators[generator_id as usize]
+                .prototype
+                .expect("captured initial prototype");
+            let backing = core
+                .own_property_holder(Some(&module), &target, true)
+                .expect("materialize exotic backing")
+                .expect("generator backing");
+            assert!(
+                core.object_set_prototype(Some(&module), backing, None, 0)
+                    .unwrap()
+            );
+            let holder = core.alloc_object_with_prototype(Some(backing)).unwrap();
+            let encoded = serde_json::to_value(&core.heap[backing.0 as usize]).unwrap();
+            let decoded: HeapObject = serde_json::from_value(encoded.clone()).unwrap();
+            assert_eq!(decoded.exotic_identity(), Some(&target));
+            assert!(decoded.callable_identity().is_none());
+            for invalid_value in [Value::Int(1), Value::Object(holder), Value::Function(0)] {
+                let mut invalid = encoded.clone();
+                invalid["host_slots"]["ExoticIdentity"] =
+                    serde_json::to_value(invalid_value).unwrap();
+                assert!(serde_json::from_value::<HeapObject>(invalid).is_err());
+            }
+            core.clear_current_register_frame();
+            core.set_reg(0, Value::Object(holder));
+            let seed = core
+                .capture_execution_seed()
+                .expect("capture exotic identity");
+            let memory_limit = core.config.max_total_memory_bytes;
+            if force_scanning {
+                core.config.max_total_memory_bytes = core.estimated_memory_bytes();
+            }
+            core.collect_garbage();
+            core.config.max_total_memory_bytes = memory_limit;
+            assert!(core.generators.get(generator_id as usize).is_some());
+            assert!(core.heap.get(payload.0 as usize).is_some());
+            assert!(core.heap.is_reclaimed(obsolete.0 as usize));
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+            core.reset_execution_state_from_seed(&seed)
+                .expect("restore exotic identity");
+            let recovered = core.prototype_value_for_link(Some(&module), Some(backing));
+            assert_eq!(recovered, target);
+            let Value::Object(step) = core
+                .invoke_inline_method_call(
+                    Some(&module),
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(
+                        BuiltinFunctionKind::GeneratorNext,
+                    )),
+                    recovered,
+                    Vec::new(),
+                )
+                .expect("resume prototype-retained generator")
+            else {
+                panic!("generator step");
+            };
+            assert_eq!(
+                core.heap[step.0 as usize].properties.get("value"),
+                Some(&Value::Int(42))
+            );
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
         }
     }
 

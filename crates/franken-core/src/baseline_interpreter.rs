@@ -66,13 +66,16 @@ use crate::runtime_config::ExecutionConfig;
 
 mod array_methods;
 mod async_generator;
+mod destructuring;
 mod function_methods;
+mod generator;
 mod property_descriptors;
 mod string_methods;
 use async_generator::{
     AsyncGeneratorAwaitKind, AsyncGeneratorContinuation, AsyncGeneratorObject,
     AsyncGeneratorResumeKind,
 };
+use generator::{GeneratorDelegation, GeneratorResumeKind};
 use property_descriptors::{PropertyAttributes, PropertyAttributesWire};
 
 // ---------------------------------------------------------------------------
@@ -185,6 +188,13 @@ const KNOWN_INTERNAL_HOSTCALLS: &[&str] = &[
     "builtin:ReferenceError",
     "builtin:TypeError",
     "builtin:ConstructSuperSpread",
+    "builtin:CallSpread",
+    "builtin:ConstructSpread",
+    "builtin:DestructureIteratorInit",
+    "builtin:DestructureIteratorNext",
+    "builtin:DestructureIteratorElide",
+    "builtin:DestructureIteratorDone",
+    "builtin:DestructureValue",
     "builtin:ObjectLiteralSetPrototype",
     "builtin:ArrayPrototypePush",
     "builtin:ArrayPrototypePop",
@@ -315,9 +325,37 @@ fn recordable_capability_tag(tag: &str) -> std::borrow::Cow<'_, str> {
 /// Canonical evidence and gate identity for the module-loading aliases still
 /// accepted at IR and package boundaries.
 fn capability_gate_key(tag: &str) -> &str {
+    let tag = spread_hostcall_target(tag).unwrap_or(tag);
     match tag {
         "module:require" | "module:import" | "module.import" | "module_load" => "module_load",
         _ => tag,
+    }
+}
+
+/// Dynamic argument lists do not introduce an authority class. Only an exact
+/// existing executable hostcall can be wrapped, and its own tag remains the
+/// gate and evidence identity. Language-private spread adapters cannot wrap
+/// each other, including when IR is supplied directly by an untrusted caller.
+fn spread_hostcall_target(tag: &str) -> Option<&str> {
+    let target = tag.strip_prefix("spread:")?;
+    if target == "module:require"
+        || (KNOWN_INTERNAL_HOSTCALLS.contains(&target)
+            && !matches!(
+                target,
+                "ifc.check_flow"
+                    | "builtin:CallSpread"
+                    | "builtin:ConstructSpread"
+                    | "builtin:ConstructSuperSpread"
+                    | "builtin:DestructureIteratorInit"
+                    | "builtin:DestructureIteratorNext"
+                    | "builtin:DestructureIteratorElide"
+                    | "builtin:DestructureIteratorDone"
+                    | "builtin:DestructureValue"
+            ))
+    {
+        Some(target)
+    } else {
+        None
     }
 }
 
@@ -986,6 +1024,14 @@ impl BuiltinFunction {
     fn generator_next() -> Self {
         Self {
             kind: BuiltinFunctionKind::GeneratorPrototypeNext,
+            module_specifier: String::new(),
+            bound_object: None,
+        }
+    }
+
+    fn generator_return() -> Self {
+        Self {
+            kind: BuiltinFunctionKind::GeneratorPrototypeReturn,
             module_specifier: String::new(),
             bound_object: None,
         }
@@ -2236,6 +2282,12 @@ enum InlineCallCompletion {
     Throw(LabeledException),
 }
 
+enum InlineInvocation {
+    Call,
+    Construct,
+    HostCall(crate::ir_contract::CapabilityTag),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RuntimeIteratorState {
     ForIn(RuntimeForInState),
@@ -2316,6 +2368,12 @@ struct GeneratorObject {
     resume_dst: Option<u32>,
     /// Current phase of the generator.
     phase: GeneratorPhase,
+    /// A delegated iterator remains live across next/throw/return requests.
+    delegation: Option<GeneratorDelegation>,
+    /// Function indices and saved instruction pointers belong to this program.
+    owner_module: Option<Rc<Ir3Module>>,
+    /// Only raw IR needs its own copy; registered modules own their shared copy.
+    retained_program_bytes: u64,
 }
 
 /// Execution phases for async function objects.
@@ -3883,6 +3941,11 @@ enum RunLoopExit {
         label: crate::ifc_artifacts::Label,
         resume_dst: u32,
     },
+    GeneratorDelegate {
+        value: Value,
+        label: crate::ifc_artifacts::Label,
+        resume_dst: u32,
+    },
     GeneratorReturn {
         value: Value,
         label: crate::ifc_artifacts::Label,
@@ -5394,7 +5457,10 @@ impl InterpreterCore {
             | BuiltinFunctionKind::ArrayPrototypeFind
             | BuiltinFunctionKind::ArrayPrototypeFindIndex
             | BuiltinFunctionKind::ArrayPrototypeReduce
-            | BuiltinFunctionKind::ArrayPrototypeReduceRight => {
+            | BuiltinFunctionKind::ArrayPrototypeReduceRight
+            | BuiltinFunctionKind::ArrayPrototypeIndexOf
+            | BuiltinFunctionKind::ArrayPrototypeLastIndexOf
+            | BuiltinFunctionKind::ArrayPrototypeIncludes => {
                 return self.dispatch_array_method(
                     module,
                     builtin.kind,
@@ -5479,7 +5545,9 @@ impl InterpreterCore {
                 };
                 Ok(Value::Str(self.symbol_to_string(*symbol)))
             }
-            BuiltinFunctionKind::GeneratorPrototypeNext => {
+            BuiltinFunctionKind::GeneratorPrototypeNext
+            | BuiltinFunctionKind::GeneratorPrototypeReturn
+            | BuiltinFunctionKind::GeneratorPrototypeThrow => {
                 let Some(Value::Generator(generator_id)) = receiver else {
                     return Err(InterpreterError::TypeError {
                         expected: "Generator receiver".to_string(),
@@ -5496,7 +5564,17 @@ impl InterpreterCore {
                 } else {
                     crate::ifc_artifacts::Label::Public
                 };
-                return self.generator_next(module, *generator_id, argument, argument_label);
+                let label = receiver_label.join(&argument_label);
+                let kind = match builtin.kind {
+                    BuiltinFunctionKind::GeneratorPrototypeReturn => GeneratorResumeKind::Return,
+                    BuiltinFunctionKind::GeneratorPrototypeThrow => GeneratorResumeKind::Throw,
+                    _ => GeneratorResumeKind::Next,
+                };
+                return if kind == GeneratorResumeKind::Next {
+                    self.generator_next(module, *generator_id, argument, label)
+                } else {
+                    self.resume_generator(module, *generator_id, argument, label, kind)
+                };
             }
             BuiltinFunctionKind::AsyncGeneratorPrototypeNext
             | BuiltinFunctionKind::AsyncGeneratorPrototypeReturn
@@ -5535,7 +5613,8 @@ impl InterpreterCore {
                 };
                 return Ok((value, label));
             }
-            BuiltinFunctionKind::AsyncIteratorPrototypeAsyncIterator => {
+            BuiltinFunctionKind::AsyncIteratorPrototypeAsyncIterator
+            | BuiltinFunctionKind::IteratorPrototypeIterator => {
                 return Ok((
                     receiver.cloned().unwrap_or(Value::Undefined),
                     receiver_label,
@@ -5648,6 +5727,9 @@ impl InterpreterCore {
                     | BuiltinFunctionKind::SymbolKeyFor
                     | BuiltinFunctionKind::SymbolPrototypeToString
                     | BuiltinFunctionKind::GeneratorPrototypeNext
+                    | BuiltinFunctionKind::GeneratorPrototypeReturn
+                    | BuiltinFunctionKind::GeneratorPrototypeThrow
+                    | BuiltinFunctionKind::IteratorPrototypeIterator
                     | BuiltinFunctionKind::PromiseCapabilityResolve
                     | BuiltinFunctionKind::PromiseCapabilityReject
                     | BuiltinFunctionKind::PromisePrototypeThen
@@ -5671,6 +5753,9 @@ impl InterpreterCore {
                     | BuiltinFunctionKind::ArrayPrototypeFindIndex
                     | BuiltinFunctionKind::ArrayPrototypeReduce
                     | BuiltinFunctionKind::ArrayPrototypeReduceRight
+                    | BuiltinFunctionKind::ArrayPrototypeIndexOf
+                    | BuiltinFunctionKind::ArrayPrototypeLastIndexOf
+                    | BuiltinFunctionKind::ArrayPrototypeIncludes
                     | BuiltinFunctionKind::StringPrototypeIndexOf
                     | BuiltinFunctionKind::StringPrototypeLastIndexOf
                     | BuiltinFunctionKind::StringPrototypeIncludes
@@ -7881,44 +7966,8 @@ impl InterpreterCore {
         args: RegRange,
         dst: u32,
     ) -> Result<(), InterpreterError> {
-        if args.count == 0 {
-            return Err(InterpreterError::TypeError {
-                expected: "internal superclass argument array and iterator provenance".into(),
-                got: format!("{} operands", args.count),
-            });
-        }
-        let value = self.read_reg(args.start)?;
-        let object = self.expect_object(value, "internal superclass argument array")?;
-        if !self.heap[object.0 as usize].is_array {
-            return Err(InterpreterError::TypeError {
-                expected: "internal superclass argument array".into(),
-                got: "non-array object".into(),
-            });
-        }
-        let count = self.array_like_length(object)?;
-        let mut label =
-            self.read_reg_label(args.start)?
-                .join(&self.own_stored_runtime_property_label(
-                    object,
-                    &RuntimePropertyKey::String(JsString::from("length")),
-                ));
-        for offset in 1..args.count {
-            self.charge_array_method_step()?;
-            let (iterator, iterator_label) = self.promise_hostcall_argument(args, offset)?;
-            let handle = self.expect_iterator_handle(iterator)?;
-            label = label
-                .join(&iterator_label)
-                .join(&self.for_of_iterator_label(handle)?);
-        }
-        self.enter_super_constructor_call(
-            module,
-            ConstructorArguments::Array {
-                object,
-                count,
-                label,
-            },
-            dst,
-        )
+        let arguments = self.read_spread_argument_array(args)?;
+        self.enter_super_constructor_call(module, arguments, dst)
     }
 
     fn run_pre_allocation_hook(
@@ -8107,6 +8156,9 @@ impl InterpreterCore {
                 execution: Some(activation),
                 resume_dst: None,
                 phase: GeneratorPhase::SuspendedStart,
+                delegation: None,
+                owner_module: None,
+                retained_program_bytes: 0,
             }),
             Ok(RunLoopExit::GeneratorThrow {
                 exception,
@@ -8126,6 +8178,7 @@ impl InterpreterCore {
             Ok(
                 RunLoopExit::GeneratorReturn { .. }
                 | RunLoopExit::GeneratorYield { .. }
+                | RunLoopExit::GeneratorDelegate { .. }
                 | RunLoopExit::AsyncAwait
                 | RunLoopExit::AsyncGeneratorAwait { .. }
                 | RunLoopExit::AsyncThrow { .. }
@@ -8140,14 +8193,30 @@ impl InterpreterCore {
 
     fn publish_generator(
         &mut self,
+        module: &Ir3Module,
         dst: u32,
-        generator: GeneratorObject,
+        mut generator: GeneratorObject,
     ) -> Result<u32, InterpreterError> {
         let generator_id =
             u32::try_from(self.generators.len()).map_err(|_| InterpreterError::TypeError {
                 expected: "generator table capacity".into(),
                 got: format!("exceeded u32::MAX ({})", self.generators.len()),
             })?;
+        let retained_owner = self
+            .module_state
+            .modules
+            .get(&module.header.source_label)
+            .and_then(|record| record.compiled_module.clone());
+        let retained_bytes = if retained_owner.is_some() {
+            0
+        } else {
+            Self::retained_module_program_bytes(module)
+        };
+        self.check_temporary_memory_budget(
+            Self::estimate_generator_bytes(&generator).saturating_add(retained_bytes),
+        )?;
+        generator.owner_module = Some(retained_owner.unwrap_or_else(|| Rc::new(module.clone())));
+        generator.retained_program_bytes = retained_bytes;
         self.generators.push(generator);
         if let Err(error) = self.sync_estimated_memory_bytes() {
             self.generators.pop();
@@ -8196,7 +8265,13 @@ impl InterpreterCore {
         argument: Value,
         argument_label: crate::ifc_artifacts::Label,
     ) -> Result<(Value, crate::ifc_artifacts::Label), InterpreterError> {
-        self.resume_generator(module, gen_id, argument, argument_label, false)
+        self.resume_generator(
+            module,
+            gen_id,
+            argument,
+            argument_label,
+            GeneratorResumeKind::Next,
+        )
     }
 
     fn resume_generator(
@@ -8205,7 +8280,7 @@ impl InterpreterCore {
         gen_id: u32,
         argument: Value,
         argument_label: crate::ifc_artifacts::Label,
-        is_return: bool,
+        kind: GeneratorResumeKind,
     ) -> Result<(Value, crate::ifc_artifacts::Label), InterpreterError> {
         let phase = {
             let generator = self.generators.get(gen_id as usize).ok_or_else(|| {
@@ -8216,16 +8291,22 @@ impl InterpreterCore {
             })?;
             match generator.phase {
                 GeneratorPhase::Completed => {
+                    if kind == GeneratorResumeKind::Throw {
+                        return Err(self.rearm_inline_throw(LabeledException {
+                            value: argument,
+                            label: argument_label,
+                        }));
+                    }
                     return Ok((
                         self.generator_result_object(
-                            if is_return {
+                            if kind == GeneratorResumeKind::Return {
                                 argument
                             } else {
                                 Value::Undefined
                             },
                             true,
                         )?,
-                        if is_return {
+                        if kind == GeneratorResumeKind::Return {
                             argument_label
                         } else {
                             crate::ifc_artifacts::Label::Public
@@ -8243,12 +8324,14 @@ impl InterpreterCore {
             generator.phase
         };
 
-        if is_return && phase == GeneratorPhase::SuspendedStart {
-            let generator = &mut self.generators[gen_id as usize];
-            generator.execution = None;
-            generator.resume_dst = None;
-            generator.phase = GeneratorPhase::Completed;
-            self.estimated_memory_bytes = self.recompute_estimated_memory_bytes();
+        if kind != GeneratorResumeKind::Next && phase == GeneratorPhase::SuspendedStart {
+            self.complete_sync_generator(gen_id);
+            if kind == GeneratorResumeKind::Throw {
+                return Err(self.rearm_inline_throw(LabeledException {
+                    value: argument,
+                    label: argument_label,
+                }));
+            }
             return Ok((
                 self.generator_result_object(argument, true)?,
                 argument_label,
@@ -8277,7 +8360,30 @@ impl InterpreterCore {
             });
         }
 
-        let (resume_dst, activation) = {
+        // An abrupt resume selected through private data governs the cleanup it
+        // resumes. Admit the replacement context before cloning a Custom label.
+        let return_context_label = if kind != GeneratorResumeKind::Next {
+            let context = &self.generators[gen_id as usize]
+                .execution
+                .as_ref()
+                .expect("validated generator activation")
+                .call_stack
+                .first()
+                .ok_or_else(|| InterpreterError::TypeError {
+                    expected: "generator activation with a root frame".into(),
+                    got: "empty generator call stack".into(),
+                })?
+                .accessor_context_label;
+            self.check_temporary_memory_budget(
+                Self::estimate_label_bytes(context)
+                    .saturating_add(Self::estimate_label_bytes(&argument_label)),
+            )?;
+            Some(context.join(&argument_label))
+        } else {
+            None
+        };
+
+        let (resume_dst, activation, owner_module) = {
             let generator = &mut self.generators[gen_id as usize];
             let activation =
                 generator
@@ -8289,8 +8395,9 @@ impl InterpreterCore {
                     })?;
             let resume_dst = generator.resume_dst.take();
             generator.phase = GeneratorPhase::Executing;
-            (resume_dst, activation)
+            (resume_dst, activation, generator.owner_module.clone())
         };
+        let module = owner_module.as_deref().unwrap_or(module);
 
         let caller_execution = self.take_module_execution();
         let caller_bytes = Self::estimate_module_execution_bytes(&caller_execution);
@@ -8302,7 +8409,13 @@ impl InterpreterCore {
             previous_suspended_call_depth.saturating_add(caller_execution.call_stack.len());
         self.install_module_execution(activation);
 
+        let previous_context_label = return_context_label
+            .map(|label| std::mem::replace(&mut self.call_stack[0].accessor_context_label, label));
+
         if let Err(error) = self.sync_estimated_memory_bytes() {
+            if let Some(label) = previous_context_label {
+                self.call_stack[0].accessor_context_label = label;
+            }
             let activation = self.take_module_execution();
             self.temporarily_suspended_execution_bytes = previous_suspended_bytes;
             self.temporarily_suspended_call_depth = previous_suspended_call_depth;
@@ -8313,10 +8426,12 @@ impl InterpreterCore {
             generator.phase = phase;
             return Err(error);
         }
+        drop(previous_context_label);
 
         let mut argument = Some((argument, argument_label));
-        if !is_return
+        if kind == GeneratorResumeKind::Next
             && phase == GeneratorPhase::SuspendedYield
+            && self.generators[gen_id as usize].delegation.is_none()
             && let Some(resume_dst) = resume_dst
             && let Err(error) = {
                 let (value, label) = argument.take().expect("unconsumed generator argument");
@@ -8335,34 +8450,17 @@ impl InterpreterCore {
             return Err(error);
         }
 
-        let outcome = if is_return {
-            // IteratorClose injects Return at the suspension point. Run the
-            // saved finally frames instead of discarding guest cleanup.
-            let (value, label) = argument.take().expect("generator return argument");
-            self.suspend_current_abrupt_completion();
-            self.pending_exception = None;
-            self.pending_return = Some(LabeledReturn {
-                value: value.clone(),
-                label: label.clone(),
-            });
-            if let Some(target) = self.pop_current_finally_target() {
-                self.pending_finally_entry = Some(PendingFinallyEntry {
-                    target,
-                    mode: FinallyMode::Return,
-                });
-                self.ip = target;
-                self.run_loop_with_mode(module, RunLoopMode::Generator)
-            } else {
-                Ok(RunLoopExit::GeneratorReturn { value, label })
-            }
-        } else {
-            self.run_loop_with_mode(module, RunLoopMode::Generator)
-        };
+        let saved_cjs_context = self.active_cjs_context.take();
+        let (value, label) =
+            argument.unwrap_or((Value::Undefined, crate::ifc_artifacts::Label::Public));
+        let outcome = self.run_generator_resume(module, gen_id, kind, value, label, None);
         let activation = self.take_module_execution();
         let escaped_exception = activation.pending_exception.clone();
+        self.active_cjs_context = saved_cjs_context;
         self.temporarily_suspended_execution_bytes = previous_suspended_bytes;
         self.temporarily_suspended_call_depth = previous_suspended_call_depth;
         self.restore_module_execution(caller_execution);
+        drop(owner_module);
 
         match outcome {
             Ok(RunLoopExit::GeneratorYield {
@@ -8375,29 +8473,17 @@ impl InterpreterCore {
                 generator.resume_dst = Some(resume_dst);
                 generator.phase = GeneratorPhase::SuspendedYield;
                 if let Err(error) = self.sync_estimated_memory_bytes() {
-                    let generator = &mut self.generators[gen_id as usize];
-                    generator.execution = None;
-                    generator.resume_dst = None;
-                    generator.phase = GeneratorPhase::Completed;
-                    self.estimated_memory_bytes = self.recompute_estimated_memory_bytes();
+                    self.complete_sync_generator(gen_id);
                     return Err(error);
                 }
                 Ok((result, label))
             }
             Ok(RunLoopExit::GeneratorReturn { value, label }) => {
-                let generator = &mut self.generators[gen_id as usize];
-                generator.execution = None;
-                generator.resume_dst = None;
-                generator.phase = GeneratorPhase::Completed;
-                self.estimated_memory_bytes = self.recompute_estimated_memory_bytes();
+                self.complete_sync_generator(gen_id);
                 Ok((self.generator_result_object(value, true)?, label))
             }
             Ok(RunLoopExit::Value(completion)) => {
-                let generator = &mut self.generators[gen_id as usize];
-                generator.execution = None;
-                generator.resume_dst = None;
-                generator.phase = GeneratorPhase::Completed;
-                self.estimated_memory_bytes = self.recompute_estimated_memory_bytes();
+                self.complete_sync_generator(gen_id);
                 Ok((
                     self.generator_result_object(completion.value, true)?,
                     completion.label,
@@ -8407,46 +8493,33 @@ impl InterpreterCore {
                 exception,
                 description,
             }) => {
-                let generator = &mut self.generators[gen_id as usize];
-                generator.execution = None;
-                generator.resume_dst = None;
-                generator.phase = GeneratorPhase::Completed;
+                self.complete_sync_generator(gen_id);
                 self.pending_exception = Some(exception);
                 self.estimated_memory_bytes = self.recompute_estimated_memory_bytes();
                 Err(InterpreterError::UncaughtException { value: description })
             }
             Ok(
                 RunLoopExit::GeneratorBodyStart
+                | RunLoopExit::GeneratorDelegate { .. }
                 | RunLoopExit::AsyncAwait
                 | RunLoopExit::AsyncGeneratorAwait { .. }
                 | RunLoopExit::AsyncThrow { .. },
             ) => {
-                let generator = &mut self.generators[gen_id as usize];
-                generator.execution = None;
-                generator.resume_dst = None;
-                generator.phase = GeneratorPhase::Completed;
-                self.estimated_memory_bytes = self.recompute_estimated_memory_bytes();
+                self.complete_sync_generator(gen_id);
                 Err(InterpreterError::TypeError {
                     expected: "generator body without a second initialization boundary".into(),
                     got: "generator_body_start reached while resuming generator".into(),
                 })
             }
             Err(InterpreterError::Halted) => {
-                let generator = &mut self.generators[gen_id as usize];
-                generator.execution = None;
-                generator.resume_dst = None;
-                generator.phase = GeneratorPhase::Completed;
-                self.estimated_memory_bytes = self.recompute_estimated_memory_bytes();
+                self.complete_sync_generator(gen_id);
                 Ok((
                     self.generator_result_object(Value::Undefined, true)?,
                     crate::ifc_artifacts::Label::Public,
                 ))
             }
             Err(error) => {
-                let generator = &mut self.generators[gen_id as usize];
-                generator.execution = None;
-                generator.resume_dst = None;
-                generator.phase = GeneratorPhase::Completed;
+                self.complete_sync_generator(gen_id);
                 if matches!(error, InterpreterError::UncaughtException { .. })
                     && let Some(exception) = escaped_exception
                 {
@@ -8473,6 +8546,7 @@ impl InterpreterCore {
                 Err(InterpreterError::UncaughtException { value: description })
             }
             RunLoopExit::GeneratorBodyStart
+            | RunLoopExit::GeneratorDelegate { .. }
             | RunLoopExit::AsyncAwait
             | RunLoopExit::AsyncGeneratorAwait { .. } => Err(InterpreterError::TypeError {
                 expected: "generator activation".to_string(),
@@ -8743,8 +8817,9 @@ impl InterpreterCore {
                     }
                 }
                 Ir3Instruction::IteratorClose { iterator, reason } => {
+                    let label = self.read_reg_label(iterator)?;
                     let iterator = self.read_reg(iterator)?;
-                    match self.close_iterator(module, iterator, reason) {
+                    match self.close_iterator(module, iterator, reason, label) {
                         Ok(()) => self.ip += 1,
                         Err(error) => {
                             match self.route_run_loop_javascript_error(module, error, mode)? {
@@ -8985,8 +9060,19 @@ impl InterpreterCore {
                             self.restore_call_setup(setup_snapshot);
                             return Err(error);
                         }
-                        let super_value =
-                            self.function_super_value(&callee_val, IR_SUPER_PROTOTYPE_PROPERTY)?;
+                        let (super_value, super_label) = if let Some(binding) =
+                            self.concise_method_super_binding(&callee_val)?
+                        {
+                            binding
+                        } else {
+                            (
+                                self.function_super_value(
+                                    &callee_val,
+                                    IR_SUPER_PROTOTYPE_PROPERTY,
+                                )?,
+                                callee_label.clone(),
+                            )
+                        };
                         let generator = match self.prepare_generator_activation_inner(
                             module,
                             GeneratorCallSetup {
@@ -9000,7 +9086,7 @@ impl InterpreterCore {
                                 this_value: Value::Undefined,
                                 this_label: crate::ifc_artifacts::Label::Public,
                                 super_value,
-                                super_label: callee_label.clone(),
+                                super_label,
                             },
                             Some(setup_snapshot),
                         ) {
@@ -9012,7 +9098,7 @@ impl InterpreterCore {
                                 }
                             }
                         };
-                        if let Err(error) = self.publish_generator(dst, generator) {
+                        if let Err(error) = self.publish_generator(module, dst, generator) {
                             match self.route_run_loop_javascript_error(module, error, mode)? {
                                 None => continue,
                                 Some(error) => return Err(error),
@@ -9437,7 +9523,16 @@ impl InterpreterCore {
                             self.restore_call_setup(setup_snapshot);
                             return Err(error);
                         }
-                        let super_value = self.method_super_value(&callee_val, &receiver_val)?;
+                        let (super_value, super_label) = if let Some(binding) =
+                            self.concise_method_super_binding(&callee_val)?
+                        {
+                            binding
+                        } else {
+                            (
+                                self.method_super_value(&callee_val, &receiver_val)?,
+                                callee_label.clone(),
+                            )
+                        };
                         let generator = match self.prepare_generator_activation_inner(
                             module,
                             GeneratorCallSetup {
@@ -9451,7 +9546,7 @@ impl InterpreterCore {
                                 this_value: receiver_val.clone(),
                                 this_label: receiver_label.clone(),
                                 super_value,
-                                super_label: callee_label.clone(),
+                                super_label,
                             },
                             Some(setup_snapshot),
                         ) {
@@ -9463,7 +9558,7 @@ impl InterpreterCore {
                                 }
                             }
                         };
-                        if let Err(error) = self.publish_generator(dst, generator) {
+                        if let Err(error) = self.publish_generator(module, dst, generator) {
                             match self.route_run_loop_javascript_error(module, error, mode)? {
                                 None => continue,
                                 Some(error) => return Err(error),
@@ -9820,6 +9915,59 @@ impl InterpreterCore {
                         });
                     }
 
+                    if matches!(
+                        capability.0.as_str(),
+                        "builtin:DestructureIteratorInit"
+                            | "builtin:DestructureIteratorNext"
+                            | "builtin:DestructureIteratorElide"
+                            | "builtin:DestructureIteratorDone"
+                            | "builtin:DestructureValue"
+                    ) {
+                        match self.dispatch_destructuring(module, args, &capability.0) {
+                            Ok((result, label)) => {
+                                self.write_reg_with_label(dst, result, label)?;
+                                self.ip += 1;
+                            }
+                            Err(error) => {
+                                if let Some(error) =
+                                    self.route_run_loop_javascript_error(module, error, mode)?
+                                {
+                                    return Err(error);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    if capability.0 == "builtin:CallSpread"
+                        || spread_hostcall_target(&capability.0).is_some()
+                    {
+                        let target = spread_hostcall_target(&capability.0);
+                        match self.dispatch_spread_call(module, args, target) {
+                            Ok((result, label)) => {
+                                self.write_reg_with_label(dst, result, label)?;
+                                self.ip += 1;
+                            }
+                            Err(error) => {
+                                if let Some(error) =
+                                    self.route_run_loop_javascript_error(module, error, mode)?
+                                {
+                                    return Err(error);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if capability.0 == "builtin:ConstructSpread" {
+                        if let Err(error) = self.enter_spread_constructor_call(module, args, dst)
+                            && let Some(error) =
+                                self.route_run_loop_javascript_error(module, error, mode)?
+                        {
+                            return Err(error);
+                        }
+                        continue;
+                    }
+
                     if capability.0 == "builtin:ObjectLiteralSetPrototype" {
                         match self.initialize_object_literal_prototype(args) {
                             Ok((result, label)) => {
@@ -10085,15 +10233,9 @@ impl InterpreterCore {
                         }
                         Value::Generator(_) => {
                             self.preflight_legacy_property_key_for_hook(&property_key)?;
-                            let value = match &property_key {
-                                RuntimePropertyKey::String(key) if key.as_str() == Some("next") => {
-                                    Value::BuiltinFunction(BuiltinFunction::generator_next())
-                                }
-                                RuntimePropertyKey::String(_) | RuntimePropertyKey::Symbol(_) => {
-                                    Value::Undefined
-                                }
-                            };
-                            self.write_reg(dst, value)?;
+                            let value =
+                                Self::generator_property(&property_key).unwrap_or(Value::Undefined);
+                            self.write_reg_with_label(dst, value, read_label.clone())?;
                             false
                         }
                         Value::AsyncGeneratorObject(_) => {
@@ -10662,7 +10804,8 @@ impl InterpreterCore {
                 }
                 Ir3Instruction::Void { dst, src } => {
                     let _ = self.read_reg(src)?;
-                    self.write_reg(dst, Value::Undefined)?;
+                    let label = self.read_reg_label(src)?;
+                    self.write_reg_with_label(dst, Value::Undefined, label)?;
                     self.ip += 1;
                 }
                 Ir3Instruction::Lt { dst, lhs, rhs } => {
@@ -11639,6 +11782,14 @@ impl InterpreterCore {
                             kind: AsyncGeneratorAwaitKind::Yield { resume_dst },
                         });
                     }
+                    if delegate && mode == RunLoopMode::Generator {
+                        self.ip += 1;
+                        return Ok(RunLoopExit::GeneratorDelegate {
+                            value: yielded,
+                            label: yielded_label,
+                            resume_dst,
+                        });
+                    }
                     let result_id = self.alloc_object_with_prototype(None)?;
                     {
                         self.set_object_property(result_id, "value".to_string(), yielded)?;
@@ -12312,6 +12463,7 @@ impl InterpreterCore {
             }
             function_like if Self::function_object_key(&function_like).is_some() => {
                 if let Value::Closure(closure_id)
+                | Value::GeneratorFunction(closure_id)
                 | Value::AsyncFunction(closure_id)
                 | Value::AsyncGeneratorFunction(closure_id) = &function_like
                     && self.closure_method_metadata.contains_key(closure_id)
@@ -12588,12 +12740,9 @@ impl InterpreterCore {
                                 &RuntimePropertyKey::String(JsString::from("next")),
                                 label,
                             )?;
-                            if !Self::is_sync_callable(&next) {
-                                return Err(InterpreterError::TypeError {
-                                    expected: "callable iterator.next".to_string(),
-                                    got: next.type_name().to_string(),
-                                });
-                            }
+                            // GetIterator captures next without calling it.
+                            // In particular an empty binding pattern closes the
+                            // iterator without requiring next to be callable.
                             iterator_object = backing;
                             iterator_receiver = Some(iterator);
                             next_method = Some(next);
@@ -12625,6 +12774,19 @@ impl InterpreterCore {
         module: &Ir3Module,
         iterator: Value,
         label: &mut crate::ifc_artifacts::Label,
+    ) -> Result<Option<Value>, InterpreterError> {
+        self.advance_for_of_iterator_with_value_read(module, iterator, label, true)
+    }
+
+    /// Elisions perform IteratorStep but omit IteratorValue. The native array
+    /// fast path still reads its indexed property because ArrayIterator.next
+    /// itself performs that Get, before an iterator-result value is observed.
+    fn advance_for_of_iterator_with_value_read(
+        &mut self,
+        module: &Ir3Module,
+        iterator: Value,
+        label: &mut crate::ifc_artifacts::Label,
+        read_value: bool,
     ) -> Result<Option<Value>, InterpreterError> {
         let handle = self.expect_iterator_handle(iterator)?;
         *label = label.join(&self.for_of_iterator_label(handle)?);
@@ -12733,12 +12895,16 @@ impl InterpreterCore {
             self.set_for_of_iterator_label(handle, label.clone())?;
             return Ok(None);
         }
-        let value = self.read_iterator_property(
-            module,
-            &result,
-            &RuntimePropertyKey::String(JsString::from("value")),
-            label,
-        )?;
+        let value = if read_value {
+            self.read_iterator_property(
+                module,
+                &result,
+                &RuntimePropertyKey::String(JsString::from("value")),
+                label,
+            )?
+        } else {
+            Value::Undefined
+        };
         self.set_for_of_iterator_label(handle, label.clone())?;
         Ok(Some(value))
     }
@@ -12750,6 +12916,9 @@ impl InterpreterCore {
         key: &RuntimePropertyKey,
         label: &mut crate::ifc_artifacts::Label,
     ) -> Result<Value, InterpreterError> {
+        if matches!(receiver, Value::Generator(_)) {
+            return Ok(Self::generator_property(key).unwrap_or(Value::Undefined));
+        }
         let Some(backing) =
             self.iterator_carrier_backing_id(receiver, "iterator protocol object")?
         else {
@@ -12822,112 +12991,159 @@ impl InterpreterCore {
         module: &Ir3Module,
         iterator: Value,
         reason: IteratorCloseReason,
+        mut label: crate::ifc_artifacts::Label,
+    ) -> Result<(), InterpreterError> {
+        // Cleanup must not replace an incoming throw with a return getter or
+        // method failure. Preserve the shared core's existing precedence,
+        // including its later-edition GetMethod behavior.
+        let original_exception = if reason == IteratorCloseReason::Throw {
+            Some(self.pending_exception.take())
+        } else {
+            None
+        };
+        let result = self.close_iterator_with_label(module, iterator, reason, &mut label);
+        if let Some(original_exception) = original_exception {
+            self.pending_exception = original_exception;
+        }
+        self.finish_native_builtin_call(result.map(|()| Value::Undefined), label)
+            .map(|_| ())
+    }
+
+    fn close_iterator_with_label(
+        &mut self,
+        module: &Ir3Module,
+        iterator: Value,
+        reason: IteratorCloseReason,
+        label: &mut crate::ifc_artifacts::Label,
     ) -> Result<(), InterpreterError> {
         let handle = self.expect_iterator_handle(iterator)?;
-        let iterator_receiver = match self.iterator_state_mut(handle)? {
-            RuntimeIteratorState::ForIn(state) => {
-                state.closed = true;
-                state.done = true;
-                None
-            }
+        let input_label_bytes = Self::estimate_label_bytes(label);
+        let retained_bytes = match self
+            .iterators
+            .get(handle as usize)
+            .ok_or(InterpreterError::IteratorNotFound { handle })?
+        {
+            RuntimeIteratorState::ForIn(_) => input_label_bytes,
             RuntimeIteratorState::ForOf(state) => {
-                state.closed = true;
-                state.done = true;
-                if state.return_called {
-                    return Ok(());
-                }
-                state
+                // Admit both the old and joined label before join can clone a
+                // Custom name, and admit the receiver before cloning it.
+                let joined_label_bytes =
+                    input_label_bytes.max(Self::estimate_label_bytes(&state.label));
+                let receiver_bytes = state
                     .iterator_receiver
-                    .clone()
-                    .or_else(|| state.iterator_object.map(Value::Object))
+                    .as_ref()
+                    .map(Self::estimate_timer_value_bytes)
+                    .or_else(|| {
+                        state
+                            .iterator_object
+                            .map(|object| Self::estimate_timer_value_bytes(&Value::Object(object)))
+                    })
+                    .unwrap_or(0);
+                input_label_bytes
+                    .saturating_add(joined_label_bytes)
+                    .saturating_add(receiver_bytes)
             }
         };
-
-        let Some(iterator_receiver) = iterator_receiver else {
-            return Ok(());
-        };
-        if let Value::Generator(generator_id) = &iterator_receiver {
-            if let RuntimeIteratorState::ForOf(state) = self.iterator_state_mut(handle)? {
-                state.return_called = true;
-            }
-            let original_exception = if reason == IteratorCloseReason::Throw {
-                self.pending_exception.take()
-            } else {
-                None
+        self.with_array_method_temporary(retained_bytes, |core| {
+            let iterator_receiver = match core.iterator_state_mut(handle)? {
+                RuntimeIteratorState::ForIn(state) => {
+                    state.closed = true;
+                    state.done = true;
+                    None
+                }
+                RuntimeIteratorState::ForOf(state) => {
+                    *label = label.join(&state.label);
+                    state.closed = true;
+                    state.done = true;
+                    if state.return_called {
+                        return Ok(());
+                    }
+                    state
+                        .iterator_receiver
+                        .clone()
+                        .or_else(|| state.iterator_object.map(Value::Object))
+                }
             };
-            let outcome = self.resume_generator(
-                module,
-                *generator_id,
-                Value::Undefined,
-                crate::ifc_artifacts::Label::Public,
-                true,
-            );
-            if reason == IteratorCloseReason::Throw {
-                self.pending_exception = original_exception;
+            let Some(iterator_receiver) = iterator_receiver else {
+                return Ok(());
+            };
+            if let Value::Generator(generator_id) = &iterator_receiver {
+                if let RuntimeIteratorState::ForOf(state) = core.iterator_state_mut(handle)? {
+                    state.return_called = true;
+                }
+                return match core.resume_generator(
+                    module,
+                    *generator_id,
+                    Value::Undefined,
+                    label.clone(),
+                    GeneratorResumeKind::Return,
+                ) {
+                    Ok((_, completion_label)) => {
+                        *label = label.join(&completion_label);
+                        Ok(())
+                    }
+                    Err(error)
+                        if reason == IteratorCloseReason::Throw
+                            && Self::is_js_catchable_error(&error) =>
+                    {
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                };
             }
-            return match outcome {
-                Ok(_) => Ok(()),
+            let return_method = match core.read_iterator_property(
+                module,
+                &iterator_receiver,
+                &RuntimePropertyKey::String(JsString::from("return")),
+                label,
+            ) {
+                Ok(value) => value,
                 Err(error)
                     if reason == IteratorCloseReason::Throw
                         && Self::is_js_catchable_error(&error) =>
                 {
-                    Ok(())
+                    return Ok(());
                 }
-                Err(error) => Err(error),
+                Err(error) => return Err(error),
             };
-        }
-        let Some(iterator_object) =
-            self.iterator_carrier_backing_id(&iterator_receiver, "iterator object")?
-        else {
-            return Ok(());
-        };
-        let return_property = self.prototype_chain_lookup_runtime_property(
-            iterator_object,
-            &RuntimePropertyKey::String(JsString::from("return")),
-        )?;
-        let return_method = match self.read_runtime_property_inline(
-            module,
-            iterator_receiver.clone(),
-            return_property,
-        ) {
-            Ok(InlineCallCompletion::Value(value)) => value,
-            Ok(InlineCallCompletion::Throw(thrown)) => {
+            if return_method.is_nullish() {
+                return Ok(());
+            }
+            if !Self::is_sync_callable(&return_method) {
                 if reason == IteratorCloseReason::Throw {
                     return Ok(());
                 }
-                return Err(self.rearm_inline_throw(thrown));
+                return Err(InterpreterError::TypeError {
+                    expected: "callable iterator.return".to_string(),
+                    got: return_method.type_name().to_string(),
+                });
             }
-            Err(error)
-                if reason == IteratorCloseReason::Throw && Self::is_js_catchable_error(&error) =>
-            {
-                return Ok(());
+            if let RuntimeIteratorState::ForOf(state) = core.iterator_state_mut(handle)? {
+                state.return_called = true;
             }
-            Err(error) => return Err(error),
-        };
-        if return_method.is_nullish() {
-            return Ok(());
-        }
-        if !Self::is_sync_callable(&return_method) {
-            if reason == IteratorCloseReason::Throw {
-                return Ok(());
-            }
-            return Err(InterpreterError::TypeError {
-                expected: "callable iterator.return".to_string(),
-                got: return_method.type_name().to_string(),
-            });
-        }
-        if let RuntimeIteratorState::ForOf(state) = self.iterator_state_mut(handle)? {
-            state.return_called = true;
-        }
 
-        let close_value =
-            match self.invoke_inline_method_call(module, return_method, iterator_receiver, &[]) {
-                Ok(InlineCallCompletion::Value(value)) => value,
-                Ok(InlineCallCompletion::Throw(thrown)) => {
-                    if reason == IteratorCloseReason::Throw {
-                        return Ok(());
+            let outcome =
+                core.with_array_method_temporary(Self::estimate_label_bytes(label), |core| {
+                    core.invoke_inline_method_call_with_receiver_label(
+                        module,
+                        return_method,
+                        iterator_receiver,
+                        label.clone(),
+                        &[],
+                    )
+                });
+            let close_value = match outcome {
+                Ok((completion, completion_label)) => {
+                    *label = label.join(&completion_label);
+                    match completion {
+                        InlineCallCompletion::Value(value) => value,
+                        InlineCallCompletion::Throw(thrown) => {
+                            if reason == IteratorCloseReason::Throw {
+                                return Ok(());
+                            }
+                            return Err(core.rearm_inline_throw(thrown));
+                        }
                     }
-                    return Err(self.rearm_inline_throw(thrown));
                 }
                 Err(error)
                     if reason == IteratorCloseReason::Throw
@@ -12937,16 +13153,17 @@ impl InterpreterCore {
                 }
                 Err(error) => return Err(error),
             };
-        if !close_value.is_object_like() {
-            if reason == IteratorCloseReason::Throw {
-                return Ok(());
+            if !close_value.is_object_like() {
+                if reason == IteratorCloseReason::Throw {
+                    return Ok(());
+                }
+                return Err(InterpreterError::TypeError {
+                    expected: "iterator return method to return an object".to_string(),
+                    got: close_value.type_name().to_string(),
+                });
             }
-            return Err(InterpreterError::TypeError {
-                expected: "iterator return method to return an object".to_string(),
-                got: close_value.type_name().to_string(),
-            });
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn is_sync_callable(value: &Value) -> bool {
@@ -12970,22 +13187,6 @@ impl InterpreterCore {
                 | InterpreterError::ConstAssignment { .. }
                 | InterpreterError::UncaughtException { .. }
         )
-    }
-
-    fn read_runtime_property_inline(
-        &mut self,
-        module: &Ir3Module,
-        receiver: Value,
-        property: Option<RuntimeProperty>,
-    ) -> Result<InlineCallCompletion, InterpreterError> {
-        match property {
-            Some(RuntimeProperty::Data(value)) => Ok(InlineCallCompletion::Value(value)),
-            Some(RuntimeProperty::Accessor(accessor)) => match accessor.get {
-                Some(getter) => self.invoke_inline_method_call(module, getter, receiver, &[]),
-                None => Ok(InlineCallCompletion::Value(Value::Undefined)),
-            },
-            None => Ok(InlineCallCompletion::Value(Value::Undefined)),
-        }
     }
 
     fn complete_inline_call(
@@ -13016,28 +13217,10 @@ impl InterpreterCore {
         }
     }
 
-    /// Execute a no-argument method without disturbing the caller's active
-    /// abrupt-completion/finally state. A synthetic catch records explicit
-    /// JavaScript throws as data so their exact value can be re-armed after
-    /// restoring the caller snapshot.
-    fn invoke_inline_method_call(
-        &mut self,
-        module: &Ir3Module,
-        callee: Value,
-        receiver: Value,
-        extra_args: &[Value],
-    ) -> Result<InlineCallCompletion, InterpreterError> {
-        let arguments = extra_args
-            .iter()
-            .cloned()
-            .map(|value| (value, crate::ifc_artifacts::Label::Public))
-            .collect::<Vec<_>>();
-        self.invoke_inline_method_call_labeled(module, callee, receiver, &arguments)
-            .map(|(completion, _)| completion)
-    }
-
     /// Run a guest callback without discarding argument or completion
-    /// provenance at the isolated activation boundary.
+    /// provenance or disturbing the caller's abrupt-completion/finally state.
+    /// A synthetic catch preserves exact thrown values for restoration after
+    /// the caller snapshot has been restored.
     fn invoke_inline_method_call_labeled(
         &mut self,
         module: &Ir3Module,
@@ -13096,6 +13279,34 @@ impl InterpreterCore {
         extra_args: &[(Value, crate::ifc_artifacts::Label)],
         construct: bool,
     ) -> Result<(InlineCallCompletion, crate::ifc_artifacts::Label), InterpreterError> {
+        let callee_label = if construct {
+            receiver_label.clone()
+        } else {
+            crate::ifc_artifacts::Label::Public
+        };
+        self.invoke_inline_labeled_call(
+            module,
+            (callee, callee_label),
+            (receiver, receiver_label),
+            extra_args,
+            if construct {
+                InlineInvocation::Construct
+            } else {
+                InlineInvocation::Call
+            },
+        )
+    }
+
+    fn invoke_inline_labeled_call(
+        &mut self,
+        module: &Ir3Module,
+        callee: (Value, crate::ifc_artifacts::Label),
+        receiver: (Value, crate::ifc_artifacts::Label),
+        extra_args: &[(Value, crate::ifc_artifacts::Label)],
+        invocation: InlineInvocation,
+    ) -> Result<(InlineCallCompletion, crate::ifc_artifacts::Label), InterpreterError> {
+        let (callee, callee_label) = callee;
+        let (receiver, receiver_label) = receiver;
         self.ensure_call_depth_available()?;
         let owner_program = self.callable_module(&callee)?;
         let module = owner_program.as_deref().unwrap_or(module);
@@ -13134,19 +13345,23 @@ impl InterpreterCore {
             start: 3,
             count: arg_count,
         };
-        wrapper.instructions.push(if construct {
-            Ir3Instruction::Construct {
+        wrapper.instructions.push(match invocation {
+            InlineInvocation::Construct => Ir3Instruction::Construct {
                 callee: 1,
                 args,
                 dst: 0,
-            }
-        } else {
-            Ir3Instruction::CallMethod {
+            },
+            InlineInvocation::Call => Ir3Instruction::CallMethod {
                 receiver: 0,
                 callee: 1,
                 args,
                 dst: 0,
-            }
+            },
+            InlineInvocation::HostCall(capability) => Ir3Instruction::HostCall {
+                capability,
+                args,
+                dst: 0,
+            },
         });
         wrapper.instructions.push(Ir3Instruction::EndTry);
         wrapper.instructions.push(Ir3Instruction::LoadBool {
@@ -13193,12 +13408,8 @@ impl InterpreterCore {
             self.scope_chain = snapshot.scope_chain.clone();
             self.current_module_specifier = Some(module.header.source_label.clone());
             self.sync_estimated_memory_bytes()?;
-            self.write_reg_with_label(0, receiver, receiver_label.clone())?;
-            self.write_reg_with_label(1, callee, if construct {
-                receiver_label
-            } else {
-                crate::ifc_artifacts::Label::Public
-            })?;
+            self.write_reg_with_label(0, receiver, receiver_label)?;
+            self.write_reg_with_label(1, callee, callee_label)?;
             for (offset, (arg, label)) in extra_args.iter().enumerate() {
                 let reg = 3u32
                     .checked_add(u32::try_from(offset).unwrap_or(u32::MAX))
@@ -13956,6 +14167,7 @@ impl InterpreterCore {
 
         let method_name = if matches!(key, RuntimePropertyKey::String(key) if key.as_str() == Some("name"))
             && let Value::Closure(closure_id)
+            | Value::GeneratorFunction(closure_id)
             | Value::AsyncFunction(closure_id)
             | Value::AsyncGeneratorFunction(closure_id) = &receiver
         {
@@ -15582,9 +15794,12 @@ impl InterpreterCore {
                 let thrown = self.pending_exception.take();
                 let close = if close_on_error {
                     match active_iterator {
-                        Some(iterator) => {
-                            self.close_iterator(module, iterator, IteratorCloseReason::Throw)
-                        }
+                        Some(iterator) => self.close_iterator(
+                            module,
+                            iterator,
+                            IteratorCloseReason::Throw,
+                            accumulated_label.clone(),
+                        ),
                         None => Ok(()),
                     }
                 } else {
@@ -15983,7 +16198,7 @@ impl InterpreterCore {
         // The same isolated call boundary serves accessors, Promise jobs, and
         // timers. In particular a foreign callback must return to its own
         // trampoline, never to an instruction offset in the importing module.
-        let completion = self.invoke_inline_method_call(
+        let (completion, _) = self.invoke_inline_method_call_labeled(
             module,
             Value::Closure(closure_id),
             Value::Undefined,
@@ -17026,6 +17241,7 @@ impl InterpreterCore {
             "builtin:ObjectGetOwnPropertyNames" => {
                 let this = self.required_arg(args, 0, "object")?;
                 if let Value::Closure(closure_id)
+                | Value::GeneratorFunction(closure_id)
                 | Value::AsyncFunction(closure_id)
                 | Value::AsyncGeneratorFunction(closure_id) = &this
                     && self.closure_method_metadata.contains_key(closure_id)
@@ -17077,6 +17293,7 @@ impl InterpreterCore {
             "builtin:ReflectOwnKeys" => {
                 let this = self.required_arg(args, 0, "object")?;
                 let has_virtual_name = if let Value::Closure(closure_id)
+                | Value::GeneratorFunction(closure_id)
                 | Value::AsyncFunction(closure_id)
                 | Value::AsyncGeneratorFunction(closure_id) = &this
                     && self.closure_method_metadata.contains_key(closure_id)
@@ -19259,13 +19476,18 @@ impl InterpreterCore {
     }
 
     fn estimate_generator_bytes(generator: &GeneratorObject) -> u64 {
-        MEMORY_ESTIMATE_GENERATOR_BASE_BYTES.saturating_add(
-            generator
-                .execution
-                .as_ref()
-                .map(Self::estimate_module_execution_bytes)
-                .unwrap_or(0),
-        )
+        MEMORY_ESTIMATE_GENERATOR_BASE_BYTES
+            .saturating_add(std::mem::size_of::<Option<GeneratorDelegation>>() as u64)
+            .saturating_add(std::mem::size_of::<Option<Rc<Ir3Module>>>() as u64)
+            .saturating_add(std::mem::size_of::<u64>() as u64)
+            .saturating_add(generator.retained_program_bytes)
+            .saturating_add(
+                generator
+                    .execution
+                    .as_ref()
+                    .map(Self::estimate_module_execution_bytes)
+                    .unwrap_or(0),
+            )
     }
 
     fn heap_object_count_u32(&self) -> u32 {
@@ -19916,9 +20138,10 @@ impl InterpreterCore {
     ) -> Result<(), InterpreterError> {
         self.validate_executable_property_key(&key)?;
         let closure_id = match &function {
-            Value::Closure(id) | Value::AsyncFunction(id) | Value::AsyncGeneratorFunction(id) => {
-                *id
-            }
+            Value::Closure(id)
+            | Value::GeneratorFunction(id)
+            | Value::AsyncFunction(id)
+            | Value::AsyncGeneratorFunction(id) => *id,
             _ => {
                 return Err(InterpreterError::TypeError {
                     expected: "fresh closure for concise method definition".to_string(),
@@ -20610,6 +20833,7 @@ impl InterpreterCore {
         callee: &Value,
     ) -> Result<Option<(Value, crate::ifc_artifacts::Label)>, InterpreterError> {
         let (Value::Closure(closure_id)
+        | Value::GeneratorFunction(closure_id)
         | Value::AsyncFunction(closure_id)
         | Value::AsyncGeneratorFunction(closure_id)) = callee
         else {

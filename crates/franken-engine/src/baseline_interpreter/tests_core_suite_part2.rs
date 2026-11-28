@@ -3716,6 +3716,44 @@ fn closure_captures_correctly_at_deep_scope_chain() {
 }
 
 #[test]
+fn empty_scope_instructions_charge_one_slot_and_roll_back_at_the_limit() {
+    let push = test_module(vec![Ir3Instruction::PushScope, Ir3Instruction::Halt]);
+    let pop = test_module(vec![Ir3Instruction::PopScope, Ir3Instruction::Halt]);
+    let mut core = quickjs_test_core();
+    core.write_reg_with_label(0, Value::Int(17), Label::Secret)
+        .expect("outer value fits");
+    let initial = core.estimated_memory_bytes();
+    let with_frame = initial + MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES;
+
+    core.config.max_total_memory_bytes = with_frame - 1;
+    assert!(matches!(
+        core.run_loop_labeled_with_compact_tier1(&push, None),
+        Err(InterpreterError::MemoryBudgetExceeded { requested_bytes, .. })
+            if requested_bytes == with_frame
+    ));
+    assert_eq!(core.scope_chain.depth(), 1);
+    assert_eq!(core.estimated_memory_bytes(), initial);
+    assert_eq!(core.recompute_estimated_memory_bytes(), initial);
+
+    core.config.max_total_memory_bytes = with_frame;
+    for (module, depth, expected_bytes) in [(&push, 2, with_frame), (&pop, 1, initial)] {
+        core.ip = 0;
+        assert!(matches!(
+            core.run_loop_labeled_with_compact_tier1(module, None),
+            Err(InterpreterError::Halted)
+        ));
+        assert_eq!(core.scope_chain.depth(), depth);
+        assert_eq!(core.estimated_memory_bytes(), expected_bytes);
+        assert_eq!(core.recompute_estimated_memory_bytes(), expected_bytes);
+        assert_eq!(core.read_reg(0).expect("outer value"), Value::Int(17));
+        assert_eq!(
+            core.get_register_label(0).expect("outer label"),
+            &Label::Secret
+        );
+    }
+}
+
+#[test]
 fn push_scope_instruction_respects_max_scope_depth() {
     let mut config = test_quickjs_config();
     config.max_scope_depth = 2;
@@ -7660,12 +7698,10 @@ fn date_value_provenance_survives_conversion_formatting_and_copying() {
             panic!("Intl constructor must return an object");
         };
         let format = core
-            .proxy_aware_get_property(
-                Some(&empty_module),
-                formatter,
-                "format",
-                Value::Object(formatter),
-                0,
+            .get_v(
+                &empty_module,
+                &Value::Object(formatter),
+                &RuntimePropertyKey::String(JsString::from("format")),
             )
             .unwrap();
         assert_eq!(
@@ -11530,4 +11566,94 @@ fn write_reg_burst_does_not_drift_against_full_recompute() {
         interp.estimated_memory_bytes,
         "burst writes must not introduce drift"
     );
+}
+
+#[test]
+fn iterator_close_secret_primitive_return_taints_type_error() {
+    use crate::ir_contract::Ir0Module;
+    use crate::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+    use crate::parser_api_stability::parse_script;
+
+    let tree = parse_script(
+        r#"({
+            payload: { result: 17 },
+            next: function() { return {value: 1, done: false}; },
+            return: function() { return this.payload.result; }
+        });"#,
+    )
+    .expect("iterator close fixture parses");
+    let module = lower_ir0_to_ir3(
+        &Ir0Module::from_syntax_tree(tree, "iterator-close-result-label.js"),
+        &LoweringContext::new("iterator-close", "result-label", "builtin-only"),
+    )
+    .expect("iterator close fixture lowers")
+    .ir3;
+
+    for mut config in [
+        InterpreterConfig::quickjs_defaults(),
+        InterpreterConfig::v8_defaults(),
+    ] {
+        config.granted_capabilities = [
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+            RuntimeCapability::Builtin,
+        ]
+        .into_iter()
+        .collect();
+        let mut core = InterpreterCore::new(config, "iterator-close-result-label");
+        let receiver = core.execute(&module).expect("iterator is created").value;
+        let Value::Object(receiver_id) = receiver else {
+            panic!("fixture must produce an ordinary iterator object");
+        };
+        let Some(Value::Object(payload_id)) = core.heap[receiver_id.0 as usize]
+            .properties
+            .get("payload")
+            .cloned()
+        else {
+            panic!("fixture must retain its result payload");
+        };
+        let return_key = RuntimePropertyKey::String(JsString::from("return"));
+        let result_key = RuntimePropertyKey::String(JsString::from("result"));
+        core.set_own_runtime_property_label(payload_id, &result_key, &Label::Secret)
+            .expect("result provenance fits");
+        assert_eq!(
+            core.runtime_property_label(receiver_id, &return_key),
+            Label::Public,
+            "the hook selection itself must not supply the secret label"
+        );
+        core.replace_pending_hostcall_result_label(None).unwrap();
+        let receiver = Value::Object(receiver_id);
+        let init = core
+            .prepare_custom_iterator_result(&module, receiver.clone())
+            .expect("public next method is acquired");
+        let iterator = core
+            .init_iterator_from_state(receiver, init, IterationKind::ForOf)
+            .expect("iterator record fits");
+        assert_eq!(
+            core.pending_hostcall_result_label
+                .as_ref()
+                .unwrap_or(&Label::Public),
+            &Label::Public,
+            "acquisition must not already taint the close"
+        );
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+
+        let error = core
+            .close_iterator(&module, iterator, IteratorCloseReason::Break)
+            .expect_err("return's primitive result must be rejected");
+        assert!(matches!(error, InterpreterError::TypeError { .. }));
+        assert_eq!(
+            core.pending_hostcall_result_label,
+            Some(Label::Secret),
+            "classifying the callback result must preserve its provenance"
+        );
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes(),
+            "propagating the callback result label must remain memory exact"
+        );
+    }
 }

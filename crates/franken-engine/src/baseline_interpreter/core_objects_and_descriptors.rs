@@ -1,3 +1,6 @@
+mod brotli_codec;
+
+use super::core_math_and_registers::PreparedDataView;
 use super::*;
 
 impl InterpreterCore {
@@ -842,8 +845,9 @@ impl InterpreterCore {
 
     /// `Get(descriptor, name)` when `HasProperty(descriptor, name)`, so
     /// inherited fields and getter-backed fields count (ES2020 6.2.5.5).
-    /// A function descriptor is an object too (bd-9vouw.235): its own and
-    /// inherited properties are read as `in` and member reads see them.
+    /// Functions and native exotic carriers are objects too: their own and
+    /// inherited properties are read as `in` and member reads see them, with
+    /// the original descriptor identity preserved as the getter receiver.
     pub(super) fn descriptor_field(
         &mut self,
         module: Option<&Ir3Module>,
@@ -855,7 +859,12 @@ impl InterpreterCore {
             let Some(module) = module else {
                 return Ok(None);
             };
-            if !self.function_has_property(module, descriptor, &key)? {
+            let present = if descriptor.is_callable() {
+                self.function_has_property(module, descriptor, &key)?
+            } else {
+                self.exotic_has_property(module, descriptor, &key)?
+            };
+            if !present {
                 return Ok(None);
             }
             let has_label = self.pending_hostcall_result_label.clone();
@@ -914,7 +923,7 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
         descriptor_val: &Value,
     ) -> Result<(PropertyDescriptorFields, Label, Label), InterpreterError> {
-        if !matches!(descriptor_val, Value::Object(_)) && !descriptor_val.is_callable() {
+        if !descriptor_val.is_object_like() {
             return Err(InterpreterError::TypeError {
                 expected: "object property descriptor".to_string(),
                 got: descriptor_val.type_name().to_string(),
@@ -3430,7 +3439,7 @@ impl InterpreterCore {
             ZlibFormat::Auto if input.starts_with(&[0x1f, 0x8b]) => self.zlib_gunzip_bytes(input),
             ZlibFormat::Auto => self.zlib_inflate_stream(input, dictionary, true),
             // Brotli never reaches the shared flate paths: dispatch_zlib_hostcall
-            // routes it through brotli_decompress_bytes before this helper.
+            // routes it through brotli_codec before this helper.
             ZlibFormat::Brotli => Err(ZlibOperationFailure::data(
                 "brotli inflate must use the dedicated brotli codec",
             )),
@@ -3578,6 +3587,11 @@ impl InterpreterCore {
             "builtin:ZlibGunzip" => (false, ZlibFormat::Gzip, true),
             "builtin:ZlibDeflate" => (true, ZlibFormat::Zlib, true),
             "builtin:ZlibInflate" => (false, ZlibFormat::Zlib, true),
+            "builtin:ZlibDeflateRaw" => (true, ZlibFormat::Raw, true),
+            "builtin:ZlibInflateRaw" => (false, ZlibFormat::Raw, true),
+            "builtin:ZlibUnzip" => (false, ZlibFormat::Auto, true),
+            "builtin:ZlibBrotliCompress" => (true, ZlibFormat::Brotli, true),
+            "builtin:ZlibBrotliDecompress" => (false, ZlibFormat::Brotli, true),
             _ => {
                 return Err(InterpreterError::InternalError {
                     details: format!("unknown zlib builtin {cap}"),
@@ -3683,9 +3697,14 @@ impl InterpreterCore {
             // own codec; it never shares the deflate dictionary/level path.
             let (quality, lgwin) = self.zlib_brotli_params(options.as_ref())?;
             if compress {
-                Self::brotli_compress_bytes(&input, quality, lgwin)
+                brotli_codec::compress(
+                    &input,
+                    quality,
+                    lgwin,
+                    MAX_ARRAY_BUFFER_BYTE_LENGTH as usize,
+                )
             } else {
-                Self::brotli_decompress_bytes(&input)
+                brotli_codec::decompress(&input, MAX_ARRAY_BUFFER_BYTE_LENGTH as usize)
             }
         } else if compress {
             self.zlib_deflate_bytes(format, &input, dictionary.as_deref(), level)
@@ -3812,51 +3831,6 @@ impl InterpreterCore {
         Ok((quality, lgwin))
     }
 
-    /// One-shot Brotli compression with explicit (quality, lgwin) parameters.
-    pub(super) fn brotli_compress_bytes(
-        input: &[u8],
-        quality: u32,
-        lgwin: u32,
-    ) -> Result<Vec<u8>, ZlibOperationFailure> {
-        // brotli 8.x stores both knobs as i32; the parser above already
-        // range-checked quality into 0..=11 and lgwin into 10..=24.
-        let params = brotli::enc::backward_references::BrotliEncoderParams {
-            quality: quality as i32,
-            lgwin: lgwin as i32,
-            ..brotli::enc::backward_references::BrotliEncoderParams::default()
-        };
-        let mut output = Vec::new();
-        let mut writer = brotli::CompressorWriter::with_params(&mut output, 4096, &params);
-        use std::io::Write as _;
-        writer
-            .write_all(input)
-            .map_err(|_| ZlibOperationFailure::OutputLimit)?;
-        writer
-            .flush()
-            .map_err(|_| ZlibOperationFailure::OutputLimit)?;
-        drop(writer);
-        Ok(output)
-    }
-
-    /// One-shot Brotli decompression via the pull-based reader so decoder
-    /// faults actually surface: the push-style DecompressorWriter buffers
-    /// internally and its write/flush pair can return Ok while swallowing a
-    /// corrupt stream, which would hand guests a silent empty Buffer where
-    /// Node throws. Corrupt or truncated input must always fail as a data
-    /// error (fixture 0009 semantics).
-    pub(super) fn brotli_decompress_bytes(input: &[u8]) -> Result<Vec<u8>, ZlibOperationFailure> {
-        use std::io::Read as _;
-        if input.is_empty() {
-            // A valid Brotli stream is never zero bytes; Node rejects this.
-            return Err(ZlibOperationFailure::data("unexpected end of brotli input"));
-        }
-        let mut reader = brotli::Decompressor::new(input, 4096);
-        let mut output = Vec::new();
-        reader
-            .read_to_end(&mut output)
-            .map_err(|error| ZlibOperationFailure::data(error.to_string()))?;
-        Ok(output)
-    }
     // ---------------------------------------------------------------------
     // Deterministic Node crypto builtins (bd-2z157)
     // ---------------------------------------------------------------------
@@ -4379,6 +4353,32 @@ impl InterpreterCore {
                 ("verify", BuiltinFunctionKind::CryptoObjectVerify),
             ],
             Some(
+                CryptoObjectState::SignatureActive {
+                    direction: CryptoSignatureDirection::Sign,
+                    ..
+                }
+                | CryptoObjectState::SignatureFinalized {
+                    direction: CryptoSignatureDirection::Sign,
+                    ..
+                },
+            ) => &[
+                ("update", BuiltinFunctionKind::CryptoUpdate),
+                ("sign", BuiltinFunctionKind::CryptoSignFinal),
+            ],
+            Some(
+                CryptoObjectState::SignatureActive {
+                    direction: CryptoSignatureDirection::Verify,
+                    ..
+                }
+                | CryptoObjectState::SignatureFinalized {
+                    direction: CryptoSignatureDirection::Verify,
+                    ..
+                },
+            ) => &[
+                ("update", BuiltinFunctionKind::CryptoUpdate),
+                ("verify", BuiltinFunctionKind::CryptoVerifyFinal),
+            ],
+            Some(
                 CryptoObjectState::CipherActive {
                     algorithm: CryptoCipherAlgorithm::Aes256Gcm,
                     direction: CryptoCipherDirection::Encrypt,
@@ -4758,6 +4758,34 @@ impl InterpreterCore {
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let object_id = self.crypto_receiver_id(receiver, builtin, "update")?;
+        let result = self.crypto_update_inner(object_id, args);
+        match result {
+            Err(error)
+                if matches!(
+                    self.crypto_objects.get(&object_id),
+                    Some(
+                        CryptoObjectState::SignatureActive { .. }
+                            | CryptoObjectState::SignatureFinalized { .. }
+                    )
+                ) && !matches!(error, InterpreterError::UncaughtException { .. })
+                    && Self::js_catchable_error_name(&error).is_some() =>
+            {
+                Err(self.crypto_rethrow_lifecycle_error(
+                    &error,
+                    object_id,
+                    "builtin:CryptoObjectUpdate",
+                    args,
+                )?)
+            }
+            result => result,
+        }
+    }
+
+    fn crypto_update_inner(
+        &mut self,
+        object_id: ObjectId,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
         let invocation_label = self.crypto_invocation_label(args)?;
         if self.crypto_objects.get(&object_id).is_some_and(|state| {
             matches!(
@@ -4771,7 +4799,19 @@ impl InterpreterCore {
             )?;
         }
         let value = self.crypto_required_arg(args, 0, "crypto update input")?;
-        let encoding = self.builtin_arg(args, 1)?;
+        let mut encoding = self.builtin_arg(args, 1)?;
+        // Node's Sign/Verify update treats an unrecognized string encoding as
+        // UTF-8. Binary views ignore the encoding argument entirely.
+        if matches!(
+            self.crypto_objects.get(&object_id),
+            Some(
+                CryptoObjectState::SignatureActive { .. }
+                    | CryptoObjectState::SignatureFinalized { .. }
+            )
+        ) && !matches!(&encoding, Some(Value::Str(name)) if Self::crypto_canonical_buffer_encoding(name).is_some())
+        {
+            encoding = None;
+        }
         let retained_state_bytes = self
             .crypto_objects
             .get(&object_id)
@@ -4804,7 +4844,9 @@ impl InterpreterCore {
         }
         if matches!(
             previous,
-            CryptoObjectState::HashFinalized { .. } | CryptoObjectState::HmacFinalized { .. }
+            CryptoObjectState::HashFinalized { .. }
+                | CryptoObjectState::HmacFinalized { .. }
+                | CryptoObjectState::SignatureFinalized { .. }
         ) {
             let label = self.clone_dominant_label_with_temporary_budget(
                 previous.lifecycle_label(),
@@ -4812,10 +4854,16 @@ impl InterpreterCore {
                 Self::estimate_crypto_object_state_bytes(&previous)
                     .saturating_add(Self::estimate_label_bytes(&invocation_label)),
             )?;
+            let (code, message) =
+                if matches!(previous, CryptoObjectState::SignatureFinalized { .. }) {
+                    ("ERR_CRYPTO_INVALID_STATE", "Not initialised")
+                } else {
+                    ("ERR_CRYPTO_HASH_FINALIZED", "Digest already called")
+                };
             return Err(self.crypto_throw_node_error_with_temporary_budget(
                 "Error",
-                "ERR_CRYPTO_HASH_FINALIZED",
-                "Digest already called".to_string(),
+                code,
+                message.to_string(),
                 &label,
                 retained_state_bytes.saturating_add(Self::estimate_label_bytes(&invocation_label)),
             ));
@@ -4825,10 +4873,11 @@ impl InterpreterCore {
             CryptoObjectState::HashActive { input, .. }
             | CryptoObjectState::HmacActive { input, .. }
             | CryptoObjectState::SignActive { input, .. }
-            | CryptoObjectState::VerifyActive { input, .. } => input.len(),
+            | CryptoObjectState::VerifyActive { input, .. }
+            | CryptoObjectState::SignatureActive { input, .. } => input.len(),
             _ => {
                 return Err(InterpreterError::TypeError {
-                    expected: "hash, HMAC, sign, or verify receiver".to_string(),
+                    expected: "hash, HMAC, sign, verify, or signature receiver".to_string(),
                     got: "incompatible crypto receiver".to_string(),
                 });
             }
@@ -4845,7 +4894,15 @@ impl InterpreterCore {
                 ),
             });
         }
-        self.charge_crypto_work(Self::crypto_byte_work(bytes.len()))?;
+        let work_bytes = if matches!(previous, CryptoObjectState::SignatureActive { .. }) {
+            // These bounded contexts retain the message until finalization.
+            // A tiny chunk still copies its accumulated prefix; charge that
+            // work so repeated one-byte updates cannot evade CPU budgeting.
+            previous_input_len.saturating_add(bytes.len())
+        } else {
+            bytes.len()
+        };
+        self.charge_crypto_work(Self::crypto_byte_work(work_bytes))?;
         self.check_temporary_memory_budget(
             Self::estimate_crypto_object_state_bytes(&previous)
                 .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
@@ -4921,7 +4978,19 @@ impl InterpreterCore {
                     lifecycle_label: next_lifecycle_label,
                 }
             }
-            _ => unreachable!("active hash/HMAC/sign/verify state was checked"),
+            CryptoObjectState::SignatureActive {
+                direction, input, ..
+            } => {
+                let mut next_input = Zeroizing::new(Vec::with_capacity(next_input_len));
+                next_input.extend_from_slice(input);
+                next_input.extend_from_slice(&bytes);
+                CryptoObjectState::SignatureActive {
+                    direction: *direction,
+                    input: next_input,
+                    lifecycle_label: next_lifecycle_label,
+                }
+            }
+            _ => unreachable!("active hash/HMAC/sign/verify/signature state was checked"),
         };
         let previous_bytes = Self::estimate_crypto_object_state_bytes(&previous);
         let next_bytes = Self::estimate_crypto_object_state_bytes(&next);
@@ -4970,6 +5039,8 @@ impl InterpreterCore {
             | CryptoObjectState::HashFinalized { .. }
             | CryptoObjectState::CipherActive { .. }
             | CryptoObjectState::CipherFinalized { .. }
+            | CryptoObjectState::SignatureActive { .. }
+            | CryptoObjectState::SignatureFinalized { .. }
             // bd-53l89: key pair and sign/verify handles expose no digest lifecycle.
             | CryptoObjectState::PrivateKey { .. }
             | CryptoObjectState::PublicKey { .. }
@@ -5039,7 +5110,10 @@ impl InterpreterCore {
                     lifecycle_label: lifecycle_label.clone(),
                 },
             ),
-            CryptoObjectState::CipherActive { .. } | CryptoObjectState::CipherFinalized { .. } => {
+            CryptoObjectState::CipherActive { .. }
+            | CryptoObjectState::CipherFinalized { .. }
+            | CryptoObjectState::SignatureActive { .. }
+            | CryptoObjectState::SignatureFinalized { .. } => {
                 return Err(InterpreterError::TypeError {
                     expected: "hash or HMAC receiver".to_string(),
                     got: "cipher receiver".to_string(),
@@ -8176,7 +8250,7 @@ impl InterpreterCore {
             // the two peaks cannot pass independent non-reserving checks.
             let thrown = self.native_error_to_thrown_value(error)?;
             let invocation_label = self.crypto_invocation_label(method_args)?;
-            let error_label = match self.crypto_objects.get(&object_id) {
+            let mut error_label = match self.crypto_objects.get(&object_id) {
                 Some(state) if state.supports_lifecycle_capability(capability) => self
                     .join_owned_label_with_temporary_budget(
                         invocation_label,
@@ -8184,6 +8258,20 @@ impl InterpreterCore {
                     )?,
                 _ => Label::TopSecret,
             };
+            // Key-type validation can fail before the key helper returns its
+            // private label. Even a register carrying a lower label cannot
+            // declassify which authenticated key kind was supplied.
+            if matches!(
+                capability,
+                "builtin:CryptoObjectSign" | "builtin:CryptoObjectVerify"
+            ) && let Some(Value::Object(key_id)) = self.builtin_arg(method_args, 0)?
+                && let Some(key_state) = self.crypto_objects.get(&key_id)
+            {
+                error_label = self.join_owned_label_with_temporary_budget(
+                    error_label,
+                    key_state.lifecycle_label(),
+                )?;
+            }
             self.replace_pending_abrupt_slots(Some((thrown.clone(), error_label)), None)?;
             Ok(InterpreterError::UncaughtException {
                 value: self.uncaught_exception_description(&thrown),
@@ -8245,7 +8333,9 @@ impl InterpreterCore {
                 | CryptoObjectState::SignActive { .. }
                 | CryptoObjectState::SignFinalized { .. }
                 | CryptoObjectState::VerifyActive { .. }
-                | CryptoObjectState::VerifyFinalized { .. } => BuiltinFunctionKind::CryptoUpdate,
+                | CryptoObjectState::VerifyFinalized { .. }
+                | CryptoObjectState::SignatureActive { .. }
+                | CryptoObjectState::SignatureFinalized { .. } => BuiltinFunctionKind::CryptoUpdate,
                 CryptoObjectState::CipherActive { .. }
                 | CryptoObjectState::CipherFinalized { .. } => {
                     BuiltinFunctionKind::CryptoCipherUpdate
@@ -8263,8 +8353,28 @@ impl InterpreterCore {
             "builtin:CryptoObjectFinal" => BuiltinFunctionKind::CryptoCipherFinal,
             "builtin:CryptoObjectGetAuthTag" => BuiltinFunctionKind::CryptoGetAuthTag,
             "builtin:CryptoObjectSetAuthTag" => BuiltinFunctionKind::CryptoSetAuthTag,
-            "builtin:CryptoObjectSign" => BuiltinFunctionKind::CryptoObjectSign,
-            "builtin:CryptoObjectVerify" => BuiltinFunctionKind::CryptoObjectVerify,
+            "builtin:CryptoObjectSign" => match state {
+                CryptoObjectState::SignatureActive {
+                    direction: CryptoSignatureDirection::Sign,
+                    ..
+                }
+                | CryptoObjectState::SignatureFinalized {
+                    direction: CryptoSignatureDirection::Sign,
+                    ..
+                } => BuiltinFunctionKind::CryptoSignFinal,
+                _ => BuiltinFunctionKind::CryptoObjectSign,
+            },
+            "builtin:CryptoObjectVerify" => match state {
+                CryptoObjectState::SignatureActive {
+                    direction: CryptoSignatureDirection::Verify,
+                    ..
+                }
+                | CryptoObjectState::SignatureFinalized {
+                    direction: CryptoSignatureDirection::Verify,
+                    ..
+                } => BuiltinFunctionKind::CryptoVerifyFinal,
+                _ => BuiltinFunctionKind::CryptoObjectVerify,
+            },
             "builtin:CryptoObjectEnd" => BuiltinFunctionKind::CryptoObjectEnd,
             _ => {
                 return Err(InterpreterError::InternalError {
@@ -8316,6 +8426,18 @@ impl InterpreterCore {
             BuiltinFunctionKind::CryptoObjectEnd => {
                 self.crypto_object_end(receiver, &builtin, method_args)
             }
+            BuiltinFunctionKind::CryptoSignFinal => self.crypto_signature_final(
+                receiver,
+                &builtin,
+                method_args,
+                CryptoSignatureDirection::Sign,
+            ),
+            BuiltinFunctionKind::CryptoVerifyFinal => self.crypto_signature_final(
+                receiver,
+                &builtin,
+                method_args,
+                CryptoSignatureDirection::Verify,
+            ),
             _ => unreachable!("finite crypto lifecycle capability selected a crypto method"),
         };
         match result {
@@ -8426,6 +8548,32 @@ impl InterpreterCore {
         args: RegRange,
         module: Option<&Ir3Module>,
     ) -> Result<Value, InterpreterError> {
+        self.dispatch_builtin_hostcall_with_prepared_data_view(cap, args, module, None)
+    }
+
+    /// DataView's arguments have already been converted before its
+    /// newTarget.prototype read. Keep normal GC, labels and telemetry while
+    /// completing construction without repeating those observable conversions.
+    pub(super) fn dispatch_prepared_data_view_hostcall(
+        &mut self,
+        args: RegRange,
+        prepared: PreparedDataView,
+    ) -> Result<Value, InterpreterError> {
+        self.dispatch_builtin_hostcall_with_prepared_data_view(
+            "builtin:DataView",
+            args,
+            None,
+            Some(prepared),
+        )
+    }
+
+    fn dispatch_builtin_hostcall_with_prepared_data_view(
+        &mut self,
+        cap: &str,
+        args: RegRange,
+        module: Option<&Ir3Module>,
+        prepared_data_view: Option<PreparedDataView>,
+    ) -> Result<Value, InterpreterError> {
         // Each dispatch owns exactly one optional callback-derived label. A
         // previous failed or test-only direct dispatch must never taint the
         // next, unrelated hostcall.
@@ -8449,34 +8597,58 @@ impl InterpreterCore {
             }
         }
         self.gc_enter_builtin();
-        let outcome = match cap {
-            "builtin:ObjectDefineProperty"
-            | "builtin:ObjectDefineProperties"
-            | "builtin:ReflectDefineProperty"
-                if self.has_mapped_arguments_target(args) =>
-            {
-                self.dispatch_mapped_arguments_definition(cap, args, module)
-            }
-            // These already have narrow helpers and can invoke nested guest
-            // callbacks. Avoid reserving the broad handler's stack frame at
-            // every Reflect reentry; keep GC and telemetry in this wrapper.
-            "builtin:ReflectApply" => self.reflect_invocation_builtin(module, args, false),
-            "builtin:ReflectConstruct" => self.reflect_invocation_builtin(module, args, true),
-            "builtin:Date"
-            | "builtin:DatePrototypeGetTime"
-            | "builtin:DatePrototypeToString"
-            | "builtin:DatePrototypeToLocaleString"
-            | "builtin:DatePrototypeToLocaleDateString"
-            | "builtin:DatePrototypeToLocaleTimeString" => {
-                self.dispatch_date_hostcall(cap, args, module)
-            }
-            "builtin:DestructureIteratorInit"
-            | "builtin:DestructureIteratorNext"
-            | "builtin:DestructureIteratorElide"
-            | "builtin:DestructureIteratorDone" => {
-                self.dispatch_destructure_iterator_hostcall(cap, args, module)
-            }
-            _ => self.dispatch_builtin_hostcall_inner(cap, args, module),
+        let outcome = match prepared_data_view {
+            Some(prepared) => self
+                .construct_prepared_data_view(prepared)
+                .map(Value::Object),
+            None => match cap {
+                "builtin:ObjectDefineProperty"
+                | "builtin:ObjectDefineProperties"
+                | "builtin:ReflectDefineProperty"
+                    if self.has_mapped_arguments_target(args) =>
+                {
+                    self.dispatch_mapped_arguments_definition(cap, args, module)
+                }
+                // These already have narrow helpers and can invoke nested guest
+                // callbacks. Avoid reserving the broad handler's stack frame at
+                // every Reflect reentry; keep GC and telemetry in this wrapper.
+                "builtin:ReflectApply" => self.reflect_invocation_builtin(module, args, false),
+                "builtin:ReflectConstruct" => self.reflect_invocation_builtin(module, args, true),
+                // Input provenance must be active before getters, setters,
+                // Proxy traps or iterator/adder callbacks, including on an abrupt exit.
+                "builtin:Map"
+                | "builtin:Set"
+                | "builtin:WeakMap"
+                | "builtin:WeakSet"
+                | "builtin:ObjectFromEntries"
+                | "builtin:ObjectAssign" => self.observe_collection_seed(|core| {
+                    let end =
+                        args.start
+                            .checked_add(args.count)
+                            .ok_or(InterpreterError::RegisterOutOfBounds {
+                                register: args.start,
+                                max: core.config.max_registers,
+                            })?;
+                    let observation = core.begin_property_observation(args.start..end)?;
+                    let outcome = core.dispatch_builtin_hostcall_inner(cap, args, module);
+                    core.finish_property_read_observation(observation, outcome)
+                }),
+                "builtin:Date"
+                | "builtin:DatePrototypeGetTime"
+                | "builtin:DatePrototypeToString"
+                | "builtin:DatePrototypeToLocaleString"
+                | "builtin:DatePrototypeToLocaleDateString"
+                | "builtin:DatePrototypeToLocaleTimeString" => {
+                    self.dispatch_date_hostcall(cap, args, module)
+                }
+                "builtin:DestructureIteratorInit"
+                | "builtin:DestructureIteratorNext"
+                | "builtin:DestructureIteratorElide"
+                | "builtin:DestructureIteratorDone" => {
+                    self.dispatch_destructure_iterator_hostcall(cap, args, module)
+                }
+                _ => self.dispatch_builtin_hostcall_inner(cap, args, module),
+            },
         };
         self.gc_exit_builtin();
         // ApplyHostCall and callback-running builtins can complete nested
@@ -8579,6 +8751,49 @@ impl InterpreterCore {
         ))
     }
 
+    /// A captured graph owns its source metadata even if an opaque id happens
+    /// to name a file. A filesystem execution may expose only a regular file
+    /// inside its module root, with the execution's module-load authority.
+    pub(super) fn module_source_location(
+        &self,
+        id: &str,
+    ) -> Option<Cow<'_, crate::module_resolver::ModuleSourceLocation>> {
+        if let Some(installed) = &self.module_resolver {
+            return installed.resolver.source_location(id).map(Cow::Borrowed);
+        }
+        if id.is_empty()
+            || !self
+                .config
+                .granted_capabilities
+                .contains(&RuntimeCapability::ModuleLoad)
+        {
+            return None;
+        }
+        let root = self.canonical_module_root_path()?;
+        let label = Path::new(id);
+        let filename = if label.is_absolute() {
+            self.canonicalize_module_candidate(id, label).ok()?
+        } else {
+            // The CLI supplies invocation-relative entry labels. Embedders
+            // may supply a module-root-relative label. If both identify real
+            // but distinct files, neither is a trusted base for this module.
+            let rooted = self
+                .canonicalize_module_candidate(id, &root.join(label))
+                .ok();
+            let invoked = self.canonicalize_module_candidate(id, label).ok();
+            match (rooted, invoked) {
+                (Some(a), Some(b)) if a != b => return None,
+                (Some(path), _) | (_, Some(path)) => path,
+                _ => return None,
+            }
+        };
+        let url = Url::from_file_path(&filename).ok()?.to_string();
+        Some(Cow::Owned(crate::module_resolver::ModuleSourceLocation {
+            filename,
+            url,
+        }))
+    }
+
     pub(super) fn alloc_import_meta_object(&mut self) -> Result<Value, InterpreterError> {
         let origin = self
             .current_module_specifier
@@ -8600,10 +8815,8 @@ impl InterpreterCore {
         }
         self.check_temporary_memory_budget(Self::estimate_string_bytes(origin).saturating_mul(2))?;
         let origin = origin.to_string();
-        let location = self
-            .module_resolver
-            .as_ref()
-            .and_then(|installed| installed.resolver.source_location(&origin));
+        let location = self.module_source_location(&origin);
+        let location = location.as_deref();
         let url = location.map_or(IMPORT_META_URL_VALUE, |location| location.url.as_str());
         let dirname = location
             .and_then(|location| location.filename.parent())
@@ -8666,13 +8879,6 @@ impl InterpreterCore {
         match key {
             "url" | "dirname" => {
                 self.record_import_meta_contract_access(key, true);
-                if self.module_resolver.is_none() {
-                    return Ok(Value::str(if key == "url" {
-                        IMPORT_META_URL_VALUE
-                    } else {
-                        IMPORT_META_DIRNAME_VALUE
-                    }));
-                }
                 self.heap
                     .get(object_id.0 as usize)
                     .and_then(|object| object.properties.get(key))
@@ -8841,6 +9047,8 @@ impl InterpreterCore {
                 .and_then(|()| {
                     if cap == crate::capability::FS_READ_PROMISE_CAPABILITY {
                         self.dispatch_fs_promise_read(delegated_args)
+                    } else if matches!(cap, "net:fetch" | "net.fetch") {
+                        self.dispatch_fetch_hostcall(module, delegated_args)
                     } else {
                         self.dispatch_host_io_hostcall(cap, delegated_args)
                     }
@@ -10603,10 +10811,35 @@ impl InterpreterCore {
             "builtin:ZlibGunzip" => self.dispatch_zlib_hostcall(cap, args),
             "builtin:ZlibDeflate" => self.dispatch_zlib_hostcall(cap, args),
             "builtin:ZlibInflate" => self.dispatch_zlib_hostcall(cap, args),
+            "builtin:ZlibDeflateRaw" => self.dispatch_zlib_hostcall(cap, args),
+            "builtin:ZlibInflateRaw" => self.dispatch_zlib_hostcall(cap, args),
+            "builtin:ZlibUnzip" => self.dispatch_zlib_hostcall(cap, args),
+            "builtin:ZlibBrotliCompress" => self.dispatch_zlib_hostcall(cap, args),
+            "builtin:ZlibBrotliDecompress" => self.dispatch_zlib_hostcall(cap, args),
             "builtin:CryptoCreateHash" => self.crypto_create_hash(args),
             "builtin:CryptoCreateHmac" => self.crypto_create_hmac(args),
-            "builtin:CryptoCreateSign" => self.crypto_create_sign(args),
-            "builtin:CryptoCreateVerify" => self.crypto_create_verify(args),
+            "builtin:CryptoCreateSign" => match self.builtin_arg(args, 0)? {
+                // `rsa-sha256` is accepted only by the SignatureActive constructor.
+                // Digests SignActive parses, including sha256, stay SignActive.
+                Some(Value::Str(algorithm))
+                    if algorithm
+                        .as_str()
+                        .is_some_and(|name| name.eq_ignore_ascii_case("rsa-sha256")) =>
+                {
+                    self.crypto_create_signature(args, CryptoSignatureDirection::Sign)
+                }
+                _ => self.crypto_create_sign(args),
+            },
+            "builtin:CryptoCreateVerify" => match self.builtin_arg(args, 0)? {
+                Some(Value::Str(algorithm))
+                    if algorithm
+                        .as_str()
+                        .is_some_and(|name| name.eq_ignore_ascii_case("rsa-sha256")) =>
+                {
+                    self.crypto_create_signature(args, CryptoSignatureDirection::Verify)
+                }
+                _ => self.crypto_create_verify(args),
+            },
             "builtin:CryptoTimingSafeEqual" => self.crypto_timing_safe_equal(args),
             "builtin:CryptoPbkdf2Sync" => self.crypto_pbkdf2(args, false),
             "builtin:CryptoPbkdf2" => self.crypto_pbkdf2(args, true),
@@ -11690,21 +11923,14 @@ impl InterpreterCore {
                             got: target_val.type_name().to_string(),
                         });
                     }
-                    // A function's own properties live on its backing object,
-                    // where `f.x = 1` stores them: `Object.assign(fn, {...})`
-                    // (chroma's statics) copied nothing.
-                    // Promises and generator objects keep theirs on a
-                    // backing object too (`Object.assign(promise, { a: 1 })`).
+                    // Resolve the shared holder so callable Proxies retain
+                    // their records and [[Set]] traps, while functions and
+                    // native object carriers reuse their own-property backing.
                     function
                         if function.is_callable() || Self::has_exotic_backing_object(function) =>
                     {
-                        let backing = match module {
-                            Some(module) => {
-                                self.ensure_function_own_property_object(module, function)?
-                            }
-                            None => None,
-                        };
-                        let Some(backing) = backing else {
+                        let Some(backing) = self.own_property_holder(module, function, true)?
+                        else {
                             return Ok(target_val);
                         };
                         backing
@@ -11746,7 +11972,8 @@ impl InterpreterCore {
                     other => other,
                 };
 
-                // Copy properties from each source object to target
+                // Use one ordered copy path for objects and UTF-16 string
+                // indices, including per-write provenance and abrupt completion.
                 for i in 1..args.count {
                     let source_reg = args.start + i;
                     let source_val = self.read_reg(source_reg)?;
@@ -11789,29 +12016,22 @@ impl InterpreterCore {
                         }
                         continue;
                     }
-                    let source_obj_id = match &source_val {
-                        Value::Object(source_obj_id) => Some(*source_obj_id),
-                        // A function source's own enumerable properties, and
-                        // a promise's, generator's or iterator's.
-                        holder
-                            if holder.is_callable() || Self::has_exotic_backing_object(holder) =>
-                        {
-                            self.own_property_holder(module, holder, false)?
-                        }
-                        // Skip non-object sources (null, undefined, primitives)
-                        _ => None,
-                    };
-                    if let Some(source_obj_id) = source_obj_id {
+                    // Any object-like source, not only ordinary objects: the
+                    // remote holder lookup, then the labeled copy (which also
+                    // covers exotic holders the plain copy used).
+                    if let Some(source_obj_id) =
+                        self.own_property_holder(module, &source_val, false)?
+                    {
                         self.join_pending_hostcall_stream_label(source_obj_id)?;
-                        self.copy_data_properties_with_label(
-                            module,
-                            target_obj_id,
-                            source_val,
-                            &BTreeSet::new(),
-                            true,
-                            &source_label,
-                        )?;
                     }
+                    self.copy_data_properties_with_label(
+                        module,
+                        target_obj_id,
+                        source_val,
+                        &BTreeSet::new(),
+                        true,
+                        &source_label,
+                    )?;
                 }
                 let mutation_label = self.join_arg_range_with_object_mutation_label(args)?;
                 self.join_object_mutation_label(target_obj_id, &mutation_label)?;
@@ -14036,6 +14256,11 @@ impl InterpreterCore {
                     }
                     let mut property_label = structural_label.join(&desc_value_label);
                     error_observed = error_observed.join(&property_label);
+                    let dynamic_mutation =
+                        self.join_arg_range_with_object_mutation_label(args)?;
+                    structural_label = structural_label.join(&dynamic_mutation);
+                    property_label = property_label.join(&dynamic_mutation);
+                    error_observed = error_observed.join(&dynamic_mutation);
                     // A mapped arguments index writes a parameter cell as well
                     // as this property. Admit descriptor provenance before that
                     // write, including when writable:false disconnects the map.
@@ -14143,15 +14368,14 @@ impl InterpreterCore {
             "builtin:Proxy" => {
                 let (target, call_target) =
                     self.read_proxy_target_argument(module, args, "Proxy target object")?;
-                let handler = self.read_object_argument(args, 1, "Proxy handler object")?;
+                let handler = self.arg_or_undefined(args, 1)?;
                 let proxy_id = self.create_proxy_object(target, handler)?;
                 self.proxy_value(proxy_id, call_target)
             }
             "builtin:ProxyRevocable" => {
                 let (target, call_target) =
                     self.read_proxy_target_argument(module, args, "Proxy.revocable target object")?;
-                let handler =
-                    self.read_object_argument(args, 1, "Proxy.revocable handler object")?;
+                let handler = self.arg_or_undefined(args, 1)?;
                 let proxy_id = self.create_proxy_object(target, handler)?;
                 let proxy = self.proxy_value(proxy_id, call_target)?;
                 let result_id = self.alloc_object_with_properties(&[
@@ -14244,7 +14468,9 @@ impl InterpreterCore {
                 if !matches!(iterable, Value::Undefined | Value::Null) {
                     match self.collection_seed_adder(module, map_id, "Map")? {
                         None => {
-                            self.seed_map_entries_from_iterable(module, entries_id, iterable)?
+                            self.seed_map_entries_from_iterable(
+                                module, map_id, entries_id, iterable,
+                            )?
                         }
                         Some(adder) => {
                             self.seed_collection_with_adder(module, map_id, adder, true, iterable)?
@@ -14279,7 +14505,9 @@ impl InterpreterCore {
                 let iterable = self.arg_or_undefined(args, 0)?;
                 if !matches!(iterable, Value::Undefined | Value::Null) {
                     match self.collection_seed_adder(module, set_id, "Set")? {
-                        None => self.seed_set_values_from_iterable(module, values_id, iterable)?,
+                        None => {
+                            self.seed_set_values_from_iterable(module, set_id, values_id, iterable)?
+                        }
                         Some(adder) => {
                             self.seed_collection_with_adder(module, set_id, adder, false, iterable)?
                         }
@@ -14308,7 +14536,7 @@ impl InterpreterCore {
                 // Seeding runs after that rollback boundary: it can run guest
                 // code (a user iterator, an entry getter) whose allocations
                 // the program may keep, so a seeding error must not roll the
-                // heap back. The seed's own application is atomic.
+                // heap back. Each entry is applied before reading the next.
                 let iterable = self.arg_or_undefined(args, 0)?;
                 if !matches!(iterable, Value::Undefined | Value::Null) {
                     match self.collection_seed_adder(module, weakmap_id, "WeakMap")? {
@@ -14379,7 +14607,13 @@ impl InterpreterCore {
 
                 let key = self.read_reg(args.start + 1)?;
                 let value = self.read_reg(args.start + 2)?;
-                self.record_collection_mutation_label(map_id, None, args)?;
+                self.prepare_builtin_collection_mutation(
+                    &BuiltinFunction::new_kind(BuiltinFunctionKind::MapSet),
+                    &Value::Object(map_id),
+                    args,
+                    None,
+                    None,
+                )?;
                 self.publish_collection_read_label(map_id)?;
                 self.map_collection_set(map_id, key, value)
             }
@@ -14405,6 +14639,7 @@ impl InterpreterCore {
                 let key = self.read_reg(args.start + 1)?;
                 self.publish_collection_read_label(map_id)?;
 
+                self.observe_collection_state_label(map_id)?;
                 Ok(self.collection_get(map_id, "Map", &key))
             }
             "builtin:SetPrototypeAdd" => {
@@ -14427,7 +14662,13 @@ impl InterpreterCore {
                 }
 
                 let value = self.read_reg(args.start + 1)?;
-                self.record_collection_mutation_label(set_id, None, args)?;
+                self.prepare_builtin_collection_mutation(
+                    &BuiltinFunction::new_kind(BuiltinFunctionKind::SetAdd),
+                    &Value::Object(set_id),
+                    args,
+                    None,
+                    None,
+                )?;
                 self.publish_collection_read_label(set_id)?;
                 self.set_collection_add(set_id, value)
             }
@@ -14453,6 +14694,7 @@ impl InterpreterCore {
                 let value = self.read_reg(args.start + 1)?;
                 self.publish_collection_read_label(set_id)?;
 
+                self.observe_collection_state_label(set_id)?;
                 Ok(Value::Bool(self.collection_has(set_id, "Set", &value)))
             }
 
@@ -14478,6 +14720,7 @@ impl InterpreterCore {
                 let key = self.read_reg(args.start + 1)?;
                 self.publish_collection_read_label(map_id)?;
 
+                self.observe_collection_state_label(map_id)?;
                 Ok(Value::Bool(self.collection_has(map_id, "Map", &key)))
             }
 
@@ -14503,7 +14746,14 @@ impl InterpreterCore {
                 }
 
                 let key = self.read_reg(args.start + 1)?;
-                self.record_collection_mutation_label(map_id, None, args)?;
+                self.observe_collection_state_label(map_id)?;
+                self.prepare_builtin_collection_mutation(
+                    &BuiltinFunction::new_kind(BuiltinFunctionKind::MapDelete),
+                    &Value::Object(map_id),
+                    args,
+                    None,
+                    None,
+                )?;
                 self.publish_collection_read_label(map_id)?;
                 Ok(Value::Bool(self.collection_delete(map_id, "Map", &key)?))
             }
@@ -14530,7 +14780,14 @@ impl InterpreterCore {
                 }
 
                 let value = self.read_reg(args.start + 1)?;
-                self.record_collection_mutation_label(set_id, None, args)?;
+                self.observe_collection_state_label(set_id)?;
+                self.prepare_builtin_collection_mutation(
+                    &BuiltinFunction::new_kind(BuiltinFunctionKind::SetDelete),
+                    &Value::Object(set_id),
+                    args,
+                    None,
+                    None,
+                )?;
                 self.publish_collection_read_label(set_id)?;
                 Ok(Value::Bool(self.collection_delete(set_id, "Set", &value)?))
             }
@@ -14552,7 +14809,13 @@ impl InterpreterCore {
                     return Ok(Value::Undefined);
                 }
 
-                self.record_collection_mutation_label(set_id, None, args)?;
+                self.prepare_builtin_collection_mutation(
+                    &BuiltinFunction::new_kind(BuiltinFunctionKind::SetClear),
+                    &Value::Object(set_id),
+                    args,
+                    None,
+                    None,
+                )?;
                 self.collection_clear(set_id, "Set")
             }
 
@@ -15453,11 +15716,7 @@ impl InterpreterCore {
             // Removed duplicate StringPrototypeAt - implementation at line ~13959 is more complete
             "builtin:ObjectGetOwnPropertyDescriptor" => {
                 // Object.getOwnPropertyDescriptor(obj, prop) implementation
-                if args.count < 2 {
-                    return Ok(Value::Undefined);
-                }
-
-                let obj_val = self.read_reg(args.start)?;
+                let obj_val = self.arg_or_undefined(args, 0)?;
                 // ES2020 19.1.2.8: ToObject(O), a TypeError for undefined and
                 // null, then ToPropertyKey(P), whose object hooks run
                 // (bd-9vouw.279).
@@ -15467,7 +15726,7 @@ impl InterpreterCore {
                         got: obj_val.type_name().to_string(),
                     });
                 }
-                let prop_val = self.read_reg(args.start + 1)?;
+                let prop_val = self.arg_or_undefined(args, 1)?;
                 let prop_val = self.coerce_to_property_key(module, prop_val)?;
                 let prop_name = self.executable_property_key_from_value(&prop_val);
                 // bd-9vouw.17: a function's own properties (its `length` and
@@ -15523,14 +15782,15 @@ impl InterpreterCore {
             // only the rejected definition itself answers false.
             "builtin:ReflectDefineProperty" => {
                 let target = self.arg_or_undefined(args, 0)?;
-                let attributes = self.arg_or_undefined(args, 2)?;
-                if !target.is_object_like() || !attributes.is_object_like() {
+                if !target.is_object_like() {
                     return Err(InterpreterError::TypeError {
-                        expected: "object target and attributes for Reflect.defineProperty"
-                            .to_string(),
-                        got: format!("{}, {}", target.type_name(), attributes.type_name()),
+                        expected: "object target for Reflect.defineProperty".to_string(),
+                        got: target.type_name().to_string(),
                     });
                 }
+                // ToPropertyKey precedes ToPropertyDescriptor even when
+                // Attributes is primitive. The shared Object path preserves
+                // that order and rejects invalid descriptors before mutation.
                 match self.dispatch_builtin_hostcall_inner(
                     "builtin:ObjectDefineProperty",
                     args,
@@ -17302,7 +17562,7 @@ impl InterpreterCore {
                     Value::Undefined
                 };
                 let weakmap_id = self.validate_weakmap_receiver(this_val)?;
-                self.publish_collection_read_label(weakmap_id)?;
+                self.observe_collection_state_label(weakmap_id)?;
                 let key = if args.count > 1 {
                     self.read_reg(args.start + 1)?
                 } else {
@@ -17377,7 +17637,7 @@ impl InterpreterCore {
                     Value::Undefined
                 };
                 let weakmap_id = self.validate_weakmap_receiver(this_val)?;
-                self.publish_collection_read_label(weakmap_id)?;
+                self.observe_collection_state_label(weakmap_id)?;
                 let key = if args.count > 1 {
                     self.read_reg(args.start + 1)?
                 } else {
@@ -17940,7 +18200,7 @@ impl InterpreterCore {
                     Value::Undefined
                 };
                 let label = self.join_arg_range_label(args)?;
-                self.timers_promises_schedule_from_values(delay_val, &value, false, label)
+                self.timers_promises_schedule_from_values(delay_val, value, false, label)
             }
 
             "builtin:TimersPromisesSetImmediate" => {
@@ -17951,7 +18211,7 @@ impl InterpreterCore {
                     Value::Undefined
                 };
                 let label = self.join_arg_range_label(args)?;
-                self.timers_promises_schedule_from_values(None, &value, true, label)
+                self.timers_promises_schedule_from_values(None, value, true, label)
             }
 
             "builtin:TimersPromisesSetInterval" => {

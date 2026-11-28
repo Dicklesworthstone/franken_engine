@@ -112,17 +112,24 @@ jobs:
           rustfmt --edition 2024 --config skip_children=true --check \
             crates/franken-engine/src/baseline_interpreter.rs \
             crates/franken-engine/src/baseline_interpreter/core_math_and_registers.rs \
+            crates/franken-engine/src/baseline_interpreter/collector.rs \
             crates/franken-engine/src/baseline_interpreter/array_generic.rs \
+            crates/franken-engine/src/baseline_interpreter/blob.rs \
+            crates/franken-engine/src/baseline_interpreter/fetch.rs \
+            crates/franken-engine/src/baseline_interpreter/builtin_function_lengths.rs \
             crates/franken-engine/src/baseline_interpreter/tests_builtins_and_modules.rs \
             crates/franken-engine/src/baseline_interpreter/core_init_and_state.rs \
             crates/franken-engine/src/baseline_interpreter/core_objects_and_descriptors.rs \
             crates/franken-engine/src/baseline_interpreter/core_dispatch_and_arrays.rs \
+            crates/franken-engine/src/baseline_interpreter/core_event_loop_and_builtins.rs \
             crates/franken-engine/src/baseline_interpreter/core_compact_and_promises.rs \
             crates/franken-engine/src/baseline_interpreter/core_streams_and_ifc.rs \
             crates/franken-engine/src/baseline_interpreter/package_resolution.rs \
             crates/franken-engine/src/baseline_interpreter/tests_core_suite.rs \
             crates/franken-engine/src/module_resolver.rs \
             crates/franken-engine/tests/crypto_builtin_bd_2z157.rs \
+            crates/franken-engine/tests/blob_builtin_bd_9vouw_226.rs \
+            crates/franken-engine/tests/fetch_buffered.rs \
             crates/franken-engine/tests/runtime_module_resolver_execution.rs \
             crates/franken-engine/tests/fs_callbacks.rs \
             crates/franken-extension-host/src/host_io.rs \
@@ -132,6 +139,8 @@ jobs:
             crates/franken-engine/src/lowering_pipeline.rs \
             crates/franken-engine/tests/builtin_prototype_own_methods.rs \
             crates/franken-engine/tests/arguments_object_bd_9vouw_25.rs \
+            crates/franken-engine/tests/array_iterator_live.rs \
+            crates/franken-engine/tests/buffer_builtin_bd_ys3f4.rs \
             crates/franken-engine/tests/builtin_brands_bd_9vouw_150.rs \
             crates/franken-engine/tests/script_global_declarations.rs \
             crates/franken-engine/tests/ir_contract_integration.rs \
@@ -156,6 +165,33 @@ jobs:
           set -euo pipefail
           cargo check --locked --no-default-features -p frankenengine-engine --lib
 
+      - name: Execute native Blob and buffered Fetch regressions
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --no-default-features -p frankenengine-engine --no-fail-fast \
+            --test blob_builtin_bd_9vouw_226 \
+            --test blob_borrowed_reads \
+            --test fetch_buffered \
+            -- --nocapture --test-threads=1
+
+      - name: Verify Blob conversion memory and provenance
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --no-default-features -p frankenengine-engine --lib \
+            baseline_interpreter::blob::tests:: -- --nocapture --test-threads=1
+
+      - name: Verify Fetch body memory and provenance
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --no-default-features -p frankenengine-engine --lib \
+            baseline_interpreter::fetch::tests:: -- --nocapture --test-threads=1
+
       - name: Execute builtin, global binding, and property lookup regressions
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         shell: bash
@@ -177,7 +213,25 @@ jobs:
             --test cyclic_array_join_stack_bd_9vouw_481 \
             --test array_conversion_hooks_bd_9vouw_481 \
             --test array_callback_accessors_bd_9vouw_182 \
+            --test array_iterator_live \
+            --test buffer_builtin_bd_ys3f4 \
             -- --nocapture --test-threads=1
+
+      - name: Verify Buffer numeric conversion provenance and rollback
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --no-default-features -p frankenengine-engine --lib \
+            buffer_numeric_conversion_ -- --nocapture --test-threads=1
+
+      - name: Verify array iterator source reclamation and provenance
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --no-default-features -p frankenengine-engine --lib \
+            array_iterator_ -- --nocapture --test-threads=1
 
       - name: Verify array join work and allocation admission
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}

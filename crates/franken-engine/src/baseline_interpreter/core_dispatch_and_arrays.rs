@@ -262,6 +262,7 @@ impl InterpreterCore {
             }
         }
         match builtin.kind {
+            BuiltinFunctionKind::WasmExport => self.dispatch_wasm_export(module, builtin, args),
             BuiltinFunctionKind::FunctionPrototype => Ok(Value::Undefined),
             BuiltinFunctionKind::NativeTimerPromisesGetter => {
                 let holder = builtin
@@ -557,14 +558,13 @@ impl InterpreterCore {
                     .unwrap_or_default()
                     .to_string();
                 let receiver = receiver.unwrap_or(Value::Undefined);
-                // toLocale*String with options is a DateTimeFormat (intl.rs).
+                // toLocale*String with locales or options is a DateTimeFormat (intl.rs).
                 let caller = match method.as_str() {
                     "toLocaleDateString" => Some(intl::DateOptionsFor::DateString),
                     "toLocaleTimeString" => Some(intl::DateOptionsFor::TimeString),
                     "toLocaleString" => Some(intl::DateOptionsFor::String),
                     _ => None,
                 };
-                let options = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
                 let time = match &receiver {
                     Value::Object(id) => self
                         .heap
@@ -573,12 +573,13 @@ impl InterpreterCore {
                     _ => None,
                 };
                 if let (Some(caller), Some(time)) = (caller, time)
-                    && !matches!(options, Value::Undefined)
+                    && args.count != 0
                 {
                     if !time.is_finite() {
                         return Ok(Value::str("Invalid Date"));
                     }
                     let locales = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+                    let options = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
                     return self.date_to_locale_with_options(
                         module, caller, time, &locales, &options,
                     );
@@ -755,7 +756,7 @@ impl InterpreterCore {
                     (_, None) => {
                         return Err(self.throw_js_error(
                             "TypeError",
-                            incompatible(ARRAY_ITERATOR_PROTOTYPE),
+                            incompatible(&builtin.module_specifier),
                         ));
                     }
                 };
@@ -1080,7 +1081,7 @@ impl InterpreterCore {
                 let num = self.this_number_value(&receiver)?;
                 let locales = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
                 let options = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
-                self.intl_format_number(module, num, &locales, &options)
+                self.intl_format_number(module, num.into(), &locales, &options)
             }
             BuiltinFunctionKind::NumberToString => {
                 // ES2020 20.1.3.6: string form, optional radix, default 10.
@@ -1967,6 +1968,7 @@ impl InterpreterCore {
                 let separator = match self.builtin_arg(args, 0)? {
                     None | Some(Value::Undefined) => JsString::from(","),
                     Some(Value::Str(text)) => text,
+                    Some(Value::Symbol(_)) => return Err(Self::symbol_to_string_error()),
                     Some(value) => {
                         self.observe_date_value_label(&value)?;
                         JsString::from(self.value_to_string(&value))
@@ -1979,49 +1981,7 @@ impl InterpreterCore {
                 )?))
             }
             BuiltinFunctionKind::ArrayToString => {
-                // ES2020 23.1.3.30: Array.prototype.toString invokes the
-                // receiver's `join` if callable (an own override wins), else
-                // the default "," join; arguments are ignored. A typed array
-                // inherits %TypedArray%.prototype.join, the same "," join
-                // (22.2.3.29). Any other receiver keeps the ordinary object tag.
-                let receiver = receiver.unwrap_or(Value::Undefined);
-                match receiver {
-                    Value::Object(arr_id) => {
-                        let own_join = self
-                            .heap
-                            .get(arr_id.0 as usize)
-                            .and_then(|object| object.properties.get("join"))
-                            .cloned();
-                        if let Some(
-                            callable @ (Value::Closure(_)
-                            | Value::Function(_)
-                            | Value::BuiltinFunction(_)),
-                        ) = own_join
-                        {
-                            return self.invoke_inline_method_call(
-                                Some(module),
-                                callable,
-                                Value::Object(arr_id),
-                                Vec::new(),
-                            );
-                        }
-                        if self.heap.get(arr_id.0 as usize).is_some_and(|object| {
-                            object.is_array
-                                || object
-                                    .brand()
-                                    .is_some_and(|tag| TypedArrayKind::from_type_name(tag).is_some())
-                        }) {
-                            Ok(Value::Str(self.array_join_observable(
-                                module,
-                                arr_id,
-                                &JsString::from(","),
-                            )?))
-                        } else {
-                            Ok(self.object_prototype_to_string_value(&Value::Object(arr_id)))
-                        }
-                    }
-                    other => Ok(self.object_prototype_to_string_value(&other)),
-                }
+                self.array_to_string(module, receiver.unwrap_or(Value::Undefined))
             }
             BuiltinFunctionKind::ArrayEntries => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
@@ -3491,6 +3451,7 @@ impl InterpreterCore {
             BuiltinFunctionKind::MapGet => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
                 let map_id = self.collection_receiver(&receiver, "Map", "get")?;
+                self.observe_collection_state_label(map_id)?;
                 let key = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
                 self.publish_collection_read_label(map_id)?;
                 Ok(self.collection_get(map_id, "Map", &key))
@@ -3498,6 +3459,7 @@ impl InterpreterCore {
             BuiltinFunctionKind::MapHas => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
                 let map_id = self.collection_receiver(&receiver, "Map", "has")?;
+                self.observe_collection_state_label(map_id)?;
                 let key = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
                 self.publish_collection_read_label(map_id)?;
                 Ok(Value::Bool(self.collection_has(
@@ -3509,6 +3471,7 @@ impl InterpreterCore {
             BuiltinFunctionKind::MapDelete => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
                 let map_id = self.collection_receiver(&receiver, "Map", "delete")?;
+                self.observe_collection_state_label(map_id)?;
                 let key = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
                 self.record_collection_mutation_label(map_id, receiver_register, args)?;
                 self.publish_collection_read_label(map_id)?;
@@ -3529,6 +3492,7 @@ impl InterpreterCore {
             BuiltinFunctionKind::SetHas => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
                 let set_id = self.collection_receiver(&receiver, "Set", "has")?;
+                self.observe_collection_state_label(set_id)?;
                 let value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
                 self.publish_collection_read_label(set_id)?;
                 Ok(Value::Bool(
@@ -3538,6 +3502,7 @@ impl InterpreterCore {
             BuiltinFunctionKind::SetDelete => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
                 let set_id = self.collection_receiver(&receiver, "Set", "delete")?;
+                self.observe_collection_state_label(set_id)?;
                 let value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
                 self.record_collection_mutation_label(set_id, receiver_register, args)?;
                 self.publish_collection_read_label(set_id)?;
@@ -3720,11 +3685,13 @@ impl InterpreterCore {
                     .as_deref()
                     .unwrap_or_default()
                     .to_string();
-                self.construct_intl_service(module, &service, args)
+                self.call_intl_constructor(module, &service, args)
             }
-            BuiltinFunctionKind::IntlMethod => self.intl_method(module, builtin, args),
+            BuiltinFunctionKind::IntlMethod => {
+                self.intl_method(module, builtin, receiver.unwrap_or(Value::Undefined), args)
+            }
             BuiltinFunctionKind::IntlGetCanonicalLocales => {
-                self.intl_get_canonical_locales(args)
+                self.intl_get_canonical_locales(module, args)
             }
             BuiltinFunctionKind::FinalizationRegistryMethod => {
                 let method = builtin
@@ -4982,6 +4949,7 @@ impl InterpreterCore {
                 true,
             ),
             BuiltinFunctionKind::BufferWriteUInt8 => self.buffer_write_integer(
+                module,
                 receiver.unwrap_or(Value::Undefined),
                 args,
                 BufferIntegerKind::UInt8,
@@ -5000,12 +4968,14 @@ impl InterpreterCore {
                 false,
             ),
             BuiltinFunctionKind::BufferWriteUInt16Le => self.buffer_write_integer(
+                module,
                 receiver.unwrap_or(Value::Undefined),
                 args,
                 BufferIntegerKind::UInt16,
                 true,
             ),
             BuiltinFunctionKind::BufferWriteUInt16Be => self.buffer_write_integer(
+                module,
                 receiver.unwrap_or(Value::Undefined),
                 args,
                 BufferIntegerKind::UInt16,
@@ -5024,12 +4994,14 @@ impl InterpreterCore {
                 false,
             ),
             BuiltinFunctionKind::BufferWriteInt32Le => self.buffer_write_integer(
+                module,
                 receiver.unwrap_or(Value::Undefined),
                 args,
                 BufferIntegerKind::Int32,
                 true,
             ),
             BuiltinFunctionKind::BufferWriteInt32Be => self.buffer_write_integer(
+                module,
                 receiver.unwrap_or(Value::Undefined),
                 args,
                 BufferIntegerKind::Int32,
@@ -5048,12 +5020,14 @@ impl InterpreterCore {
                 false,
             ),
             BuiltinFunctionKind::BufferWriteUInt32Le => self.buffer_write_integer(
+                module,
                 receiver.unwrap_or(Value::Undefined),
                 args,
                 BufferIntegerKind::UInt32,
                 true,
             ),
             BuiltinFunctionKind::BufferWriteUInt32Be => self.buffer_write_integer(
+                module,
                 receiver.unwrap_or(Value::Undefined),
                 args,
                 BufferIntegerKind::UInt32,
@@ -5081,7 +5055,12 @@ impl InterpreterCore {
                     .as_deref()
                     .unwrap_or_default()
                     .to_string();
-                self.buffer_numeric_method(receiver.unwrap_or(Value::Undefined), args, &name)
+                self.buffer_numeric_method(
+                    module,
+                    receiver.unwrap_or(Value::Undefined),
+                    args,
+                    &name,
+                )
             }
             BuiltinFunctionKind::PromiseResolve => {
                 if let Some(handle_id) = builtin.bound_object {
@@ -5239,6 +5218,22 @@ impl InterpreterCore {
                 }
                 let last_index = self.regexp_coerced_last_index(module, &receiver)?;
                 self.regexp_test_value_from(&receiver, &input, last_index)
+            }
+            BuiltinFunctionKind::BigIntToLocaleString => {
+                let Some(Value::BigInt(digits)) = receiver else {
+                    return Err(InterpreterError::TypeError {
+                        expected: "BigInt receiver".to_string(),
+                        got: receiver.as_ref().map_or("undefined", Value::type_name).to_string(),
+                    });
+                };
+                let locales = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+                let options = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
+                self.intl_format_number(
+                    module,
+                    number_locale::NumberLocaleValue::BigInt(&digits),
+                    &locales,
+                    &options,
+                )
             }
             BuiltinFunctionKind::BigIntToString => {
                 // ES2020 20.2.3.3: thisBigIntValue, then a radix in 2..=36.
@@ -5434,6 +5429,27 @@ impl InterpreterCore {
             BuiltinFunctionKind::BlobMethod => {
                 self.blob_method(module, builtin, args, receiver, receiver_register)
             }
+            BuiltinFunctionKind::FetchResponseMethod => {
+                self.dispatch_fetch_response_method(module, builtin, args, receiver, receiver_register)
+            }
+            BuiltinFunctionKind::FetchRequestMethod => {
+                self.dispatch_fetch_request_method(module, builtin, args, receiver, receiver_register)
+            }
+            BuiltinFunctionKind::FetchHeadersMethod => {
+                self.dispatch_public_fetch_headers_method(
+                    module,
+                    builtin,
+                    args,
+                    receiver,
+                    receiver_register,
+                )
+            }
+            BuiltinFunctionKind::FetchResponseStatic => {
+                self.dispatch_fetch_response_static(module, builtin, args)
+            }
+            BuiltinFunctionKind::FetchHeadersIteratorNext => {
+                self.dispatch_fetch_headers_iterator_next(args, receiver, receiver_register)
+            }
             // thisSymbolValue (ES2020 19.4.3.4): a wrapper object arrives here
             // already unwrapped (`this_primitive_receiver`).
             BuiltinFunctionKind::SymbolPrototypeValueOf
@@ -5492,11 +5508,7 @@ impl InterpreterCore {
                     Value::Object(object_id) => {
                         self.ordinary_to_primitive(Some(module), *object_id, &receiver, prefer_string)
                     }
-                    _ => self.coerce_runtime_primitive_with_hint(
-                        Some(module),
-                        receiver,
-                        if prefer_string { "string" } else { "number" },
-                    ),
+                    _ => self.ordinary_value_to_primitive(module, &receiver, prefer_string),
                 }
             }
             // String.prototype[@@iterator] (ES2020 21.1.3.29) iterates
@@ -5561,6 +5573,12 @@ impl InterpreterCore {
             BuiltinFunctionKind::CryptoObjectEnd => {
                 self.crypto_object_end(receiver, builtin, args)
             }
+            BuiltinFunctionKind::CryptoSignFinal => self.crypto_signature_final(
+                receiver, builtin, args, CryptoSignatureDirection::Sign,
+            ),
+            BuiltinFunctionKind::CryptoVerifyFinal => self.crypto_signature_final(
+                receiver, builtin, args, CryptoSignatureDirection::Verify,
+            ),
             BuiltinFunctionKind::ConsoleLog => self.dispatch_console_hostcall("console:log", args, Some(module)),
             BuiltinFunctionKind::ConsoleError => {
                 self.dispatch_console_hostcall("console:error", args, Some(module))
@@ -10085,7 +10103,7 @@ impl InterpreterCore {
                 None => result_label,
             };
             let result_label = if matches!(&active_callee, Value::BuiltinFunction(builtin)
-                if builtin.kind.observes_host_effect_selection())
+                if Self::builtin_constructor_observes_callback_labels(builtin))
             {
                 let observed = self
                     .take_pending_hostcall_result_label()
@@ -10534,7 +10552,7 @@ impl InterpreterCore {
         } else {
             None
         };
-        let (arguments, argument_labels) = self.materialize_generator_arguments(
+        let (mut registers, mut register_labels) = self.materialize_generator_arguments(
             &func,
             invocation.arguments,
             invocation.argument_labels,
@@ -10562,21 +10580,11 @@ impl InterpreterCore {
         scope_chain.push(self.config.max_scope_depth)?;
 
         let max_registers = self.config.max_registers as usize;
-        let mut registers = vec![Value::Undefined; max_registers];
-        let mut register_labels = vec![Label::Public; max_registers];
-        // Only materialized parameters are written below. Starting at the
-        // physical window's end would make every later park scan that whole
-        // cleared tail even when the generator only uses a few registers.
-        let register_dirty_end = arguments.len().min(max_registers);
-        for (index, (value, label)) in arguments
-            .into_iter()
-            .zip(argument_labels)
-            .enumerate()
-            .take(max_registers)
-        {
-            registers[index] = value;
-            register_labels[index] = label;
-        }
+        // The parked activation owns only its materialized parameters. Install
+        // supplies the cleared tail when this generator first runs.
+        registers.truncate(max_registers);
+        register_labels.truncate(max_registers);
+        let register_dirty_end = registers.len();
 
         // A generator method's body reads `super` through its [[HomeObject]]
         // (LoadSuper takes the home object's prototype when the read runs).
@@ -11178,6 +11186,7 @@ impl InterpreterCore {
             execution.register_len,
             Value::Undefined,
         );
+        let label_prefix_len = execution.register_labels.len();
         refill_cleared_file(
             &mut register_labels,
             execution.register_labels,
@@ -11187,7 +11196,11 @@ impl InterpreterCore {
         self.registers.value = registers;
         self.registers_value_bytes
             .set(execution.registers_value_bytes);
-        self.install_register_labels(register_labels, execution.register_labels_bytes);
+        self.install_register_labels(
+            register_labels,
+            execution.register_labels_bytes,
+            label_prefix_len,
+        );
         self.register_dirty_end = execution.register_dirty_end;
         self.generator_delegation = execution.delegation;
         self.active_inline_callback_context_label = execution.active_inline_callback_context_label;
@@ -11332,29 +11345,18 @@ impl InterpreterCore {
             cached_next
         } else {
             match &receiver {
-                Some(Value::Generator(_)) => Some(Value::BuiltinFunction(
-                    BuiltinFunction::new_kind(if kind == GeneratorResumeKind::Return {
-                        BuiltinFunctionKind::GeneratorReturn
-                    } else {
-                        BuiltinFunctionKind::GeneratorThrow
-                    }),
-                )),
-                Some(Value::Iterator(_)) | None => None,
-                Some(receiver) => {
-                    match self.iterator_carrier_backing_id(receiver, "iterator receiver")? {
-                        Some(object_id) => self.optional_callable_property(
-                            Some(module),
-                            object_id,
-                            if kind == GeneratorResumeKind::Return {
-                                "return"
-                            } else {
-                                "throw"
-                            },
-                            receiver.clone(),
-                        )?,
-                        None => None,
-                    }
-                }
+                Some(receiver) => self.iterator_protocol_method(
+                    module,
+                    receiver.clone(),
+                    &RuntimePropertyKey::String(JsString::from(
+                        if kind == GeneratorResumeKind::Return {
+                            "return"
+                        } else {
+                            "throw"
+                        },
+                    )),
+                )?,
+                None => None,
             }
         };
 
@@ -12139,6 +12141,13 @@ impl InterpreterCore {
             // must be catchable by an enclosing try/catch in this
             // frame (bd-8enww.4.7).
             self.clear_pending_hostcall_result_label();
+            self.prepare_builtin_collection_mutation(
+                &builtin,
+                &receiver_val,
+                args,
+                Some(callee),
+                Some(receiver),
+            )?;
             self.mark_inline_callback_started();
             let receiver_state_label = |core: &Self| -> Label {
                 match &receiver_val {
@@ -12377,8 +12386,16 @@ impl InterpreterCore {
             Ir3Instruction::ForOfInit { src, dst } => {
                 let result_label = self.unary_operation_label(src)?;
                 let value = self.read_reg(src)?;
+                self.replace_pending_hostcall_result_label(Some(result_label.clone()))?;
                 let iterator = self.init_for_of_iterator(Some(module), value)?;
-                // Carry the iterable's IFC label onto the iterator register.
+                // Iterator acquisition observes @@iterator and caches next.
+                // Their selection/getter labels belong to every later step,
+                // even when the iterable itself is public.
+                let result_label = result_label.join(
+                    &self
+                        .take_pending_hostcall_result_label()
+                        .unwrap_or(Label::Public),
+                );
                 self.write_reg_with_label(dst, iterator, result_label)?;
                 self.ip += 1;
             }
@@ -12712,6 +12729,8 @@ impl InterpreterCore {
                         self.check_host_io_confidentiality(&capability.0, args)?;
                         if capability.0 == crate::capability::FS_READ_PROMISE_CAPABILITY {
                             self.dispatch_fs_promise_read(args)?
+                        } else if matches!(capability.0.as_str(), "net:fetch" | "net.fetch") {
+                            self.dispatch_fetch_hostcall(Some(module), args)?
                         } else {
                             self.dispatch_host_io_hostcall(&capability.0, args)?
                         }
@@ -15243,9 +15262,9 @@ impl InterpreterCore {
                         }
                         _ => None,
                     };
-                    // A function, generator object or iterator whose own
-                    // properties lack the key continues its [[Get]] on its
-                    // intrinsic prototype (after the match).
+                    // An unmaterialized callable continues its [[Get]] on
+                    // its intrinsic prototype after the match. Exotic
+                    // carriers use their complete ordinary chain directly.
                     // A callable proxy's [[Get]] is its trap's (or its
                     // target's) answer, never continued here.
                     let inherited_base = if function_backing.is_none()
@@ -15255,9 +15274,6 @@ impl InterpreterCore {
                                     | BuiltinFunctionKind::FunctionPrototype))
                     {
                         Self::function_intrinsic_prototype_name(&obj_val)
-                            .or(self
-                                .exotic_intrinsic_prototype_name(&obj_val)
-                                .filter(|name| *name != "Promise"))
                             .map(|prototype| (prototype, obj_val.clone()))
                     } else {
                         None
@@ -15266,7 +15282,13 @@ impl InterpreterCore {
                     // The prototype object a primitive base's property came
                     // from, for the stored-label join below.
                     let mut primitive_owner = None;
-                    let prop = if let Some(backing) = function_backing {
+                    let prop = if Self::has_exotic_backing_object(&obj_val) {
+                        self.iterator_protocol_value_property(
+                            Some(module),
+                            obj_val.clone(),
+                            &property_key,
+                        )?
+                    } else if let Some(backing) = function_backing {
                         self.run_pre_runtime_property_access_hook(module, backing, &property_key)?;
                         if authoritative_standard_backing.is_some() {
                             self.get_v(module, &obj_val, &property_key)?
@@ -15336,23 +15358,6 @@ impl InterpreterCore {
                                         Value::Object(oid),
                                         0,
                                     )?
-                                }
-                            }
-                            Value::Iterator(iterator_handle) => {
-                                match self.exotic_own_property_get(
-                                    module,
-                                    &Value::Iterator(iterator_handle),
-                                    &property_key,
-                                )? {
-                                    // IFC: the backing object owns the stored label.
-                                    Some((own, backing)) => {
-                                        primitive_owner = Some(backing);
-                                        own
-                                    }
-                                    None => self.iterator_runtime_property_value(
-                                        iterator_handle,
-                                        &property_key,
-                                    ),
                                 }
                             }
                             Value::Str(s) => {
@@ -15484,6 +15489,10 @@ impl InterpreterCore {
                                     && property_key.as_str() == Some("paths")
                                 {
                                     self.require_resolve_paths_property(module, &builtin)?
+                                } else if builtin.kind == BuiltinFunctionKind::IntlConstructor
+                                    && property_key.as_str() == Some("supportedLocalesOf")
+                                {
+                                    intl::supported_locales_method(&builtin.module_specifier)
                                 } else if let Some(property_object) =
                                     Self::builtin_function_property_object(&builtin)
                                 {
@@ -15573,133 +15582,6 @@ impl InterpreterCore {
                                         .unwrap_or(Value::Undefined),
                                 }
                             }
-                            ref exotic @ (Value::Generator(_) | Value::AsyncGeneratorObject(_))
-                                if self.exotic_has_own_property(
-                                    module,
-                                    exotic,
-                                    &property_key,
-                                )? =>
-                            {
-                                match self.exotic_own_property_get(module, exotic, &property_key)? {
-                                    // IFC: the backing object owns the stored label.
-                                    Some((own, backing)) => {
-                                        primitive_owner = Some(backing);
-                                        own
-                                    }
-                                    None => Value::Undefined,
-                                }
-                            }
-                            Value::Generator(_) => match property_key {
-                                RuntimePropertyKey::String(ref key) => match key.as_str() {
-                                    Some("next") => {
-                                        Value::BuiltinFunction(BuiltinFunction::new_kind(
-                                            BuiltinFunctionKind::GeneratorNext,
-                                        ))
-                                    }
-                                    Some("return") => {
-                                        Value::BuiltinFunction(BuiltinFunction::new_kind(
-                                            BuiltinFunctionKind::GeneratorReturn,
-                                        ))
-                                    }
-                                    Some("throw") => {
-                                        Value::BuiltinFunction(BuiltinFunction::new_kind(
-                                            BuiltinFunctionKind::GeneratorThrow,
-                                        ))
-                                    }
-                                    _ => Value::Undefined,
-                                },
-                                RuntimePropertyKey::Symbol(symbol)
-                                    if symbol == WellKnownSymbol::Iterator.id() =>
-                                {
-                                    Value::BuiltinFunction(
-                                        BuiltinFunction::generator_iterator_self(),
-                                    )
-                                }
-                                _ => Value::Undefined,
-                            },
-                            Value::AsyncGeneratorObject(_) => match property_key {
-                                RuntimePropertyKey::String(ref key) => match key.as_str() {
-                                    Some("next") => {
-                                        Value::BuiltinFunction(BuiltinFunction::new_kind(
-                                            BuiltinFunctionKind::AsyncGeneratorNext,
-                                        ))
-                                    }
-                                    Some("return") => {
-                                        Value::BuiltinFunction(BuiltinFunction::new_kind(
-                                            BuiltinFunctionKind::AsyncGeneratorReturn,
-                                        ))
-                                    }
-                                    Some("throw") => {
-                                        Value::BuiltinFunction(BuiltinFunction::new_kind(
-                                            BuiltinFunctionKind::AsyncGeneratorThrow,
-                                        ))
-                                    }
-                                    _ => Value::Undefined,
-                                },
-                                RuntimePropertyKey::Symbol(symbol)
-                                    if symbol == WellKnownSymbol::AsyncIterator.id() =>
-                                {
-                                    Value::BuiltinFunction(BuiltinFunction::new_kind(
-                                        BuiltinFunctionKind::AsyncGeneratorIteratorSelf,
-                                    ))
-                                }
-                                _ => Value::Undefined,
-                            },
-                            // [[Get]] of a promise walks %Promise.prototype%
-                            // (members a program adds, `constructor`, then
-                            // Object.prototype), as for a primitive base.
-                            // @@toStringTag is "Promise" (ES2020 25.6.5.5).
-                            Value::Promise(promise) => {
-                                if let Some((own, backing)) = self.exotic_own_property_get(
-                                    module,
-                                    &Value::Promise(promise),
-                                    &property_key,
-                                )? {
-                                    // IFC: the backing object owns the stored label.
-                                    primitive_owner = Some(backing);
-                                    own
-                                } else if let Some(prototype) = self
-                                    .promise_prototype_override(module, &Value::Promise(promise))?
-                                {
-                                    // bd-9vouw.137: a subclass instance reads
-                                    // through its subclass prototype, which
-                                    // reaches %Promise.prototype%.
-                                    primitive_owner = Some(prototype);
-                                    let found = self.proxy_aware_get_runtime_property(
-                                        Some(module),
-                                        prototype,
-                                        &property_key,
-                                        Value::Promise(promise),
-                                        0,
-                                    )?;
-                                    if matches!(found, Value::Undefined)
-                                        && matches!(
-                                            &property_key,
-                                            RuntimePropertyKey::Symbol(symbol)
-                                                if *symbol == WellKnownSymbol::ToStringTag.id()
-                                        )
-                                    {
-                                        Value::str("Promise")
-                                    } else {
-                                        found
-                                    }
-                                } else if matches!(
-                                    &property_key,
-                                    RuntimePropertyKey::Symbol(symbol)
-                                        if *symbol == WellKnownSymbol::ToStringTag.id()
-                                ) {
-                                    Value::str("Promise")
-                                } else {
-                                    let (value, owner) = self.primitive_prototype_get(
-                                        module,
-                                        "Promise",
-                                        &property_key,
-                                        Value::Promise(promise),
-                                    )?;
-                                    primitive_owner = owner;
-                                    value
-                                }
-                            }
                             Value::Symbol(symbol) => match property_key.as_str() {
                                 Some("description") => self
                                     .symbol_description(symbol)
@@ -15737,30 +15619,13 @@ impl InterpreterCore {
                     // Function (`g.constructor` GeneratorFunction), and
                     // `valueOf`, `__proto__` and members a program adds
                     // (`Function.prototype.method = ...`) reach every
-                    // function. They read undefined. Generator objects and
-                    // iterators reach %GeneratorPrototype% /
-                    // %ArrayIteratorPrototype%, then Object.prototype, after
-                    // their own methods (`it.toString`, `it[Symbol.toStringTag]`).
+                    // function. They read undefined.
                     let prop = match inherited_base {
                         Some((prototype, base))
                             if matches!(prop, Value::Undefined) && primitive_owner.is_none() =>
                         {
                             if property_key.as_str() == Some("__proto__") && base.is_callable() {
                                 self.function_value_prototype(Some(module), &base)?
-                            } else if let Some(function_prototype) =
-                                self.exotic_prototype_override(module, &base)?
-                            {
-                                // bd-9vouw.120: a generator inherits from its
-                                // function's `prototype` (members a program
-                                // adds there, then %GeneratorPrototype%).
-                                primitive_owner = Some(function_prototype);
-                                self.proxy_aware_get_runtime_property(
-                                    Some(module),
-                                    function_prototype,
-                                    &property_key,
-                                    base,
-                                    0,
-                                )?
                             } else {
                                 // The kind prototypes exist once read, so
                                 // Function.prototype's members are behind them.
@@ -15958,27 +15823,6 @@ impl InterpreterCore {
                             _ => None,
                         };
                         let set_val = self.read_reg(val)?;
-                        // An Array's writable `length` set to an object runs
-                        // ArraySetLength's ToUint32 / ToNumber (its valueOf
-                        // twice) before the write (bd-9vouw.338); a read-only
-                        // `length` rejects the write without converting.
-                        let set_val = match &obj_val {
-                            Value::Object(oid)
-                                if set_val.is_object_like()
-                                    && property_key.as_str() == Some("length")
-                                    && self.heap.get(oid.0 as usize).is_some_and(|object| {
-                                        object.is_array
-                                            && !object.is_frozen
-                                            && object
-                                                .own_property_attributes(&property_key)
-                                                .writable
-                                    }) =>
-                            {
-                                self.array_length_definition_value(Some(module), set_val)?
-                            }
-                            _ => set_val,
-                        };
-
                         match obj_val {
                             Value::Object(oid) => {
                                 self.run_pre_runtime_property_access_hook(
@@ -16907,6 +16751,7 @@ impl InterpreterCore {
                     self.ip += 1;
                 }
                 Ir3Instruction::InstanceOf { dst, lhs, rhs } => {
+                    self.clear_pending_hostcall_result_label();
                     let mut result_label = self.binary_operation_label(lhs, rhs)?;
                     let constructor = self.read_reg(rhs)?;
                     if let Some((_, prototype_label)) =
@@ -16922,11 +16767,16 @@ impl InterpreterCore {
                         result_label = self
                             .join_owned_label_with_temporary_budget(result_label, &handler_label)?;
                     }
+                    if let Some(observed) = self.take_pending_hostcall_result_label() {
+                        result_label =
+                            self.join_owned_label_with_temporary_budget(result_label, &observed)?;
+                    }
                     self.write_reg_with_label(dst, result, result_label)?;
                     self.ip += 1;
                 }
                 Ir3Instruction::InOp { dst, lhs, rhs } => {
-                    let result_label = self.binary_operation_label(lhs, rhs)?;
+                    self.clear_pending_hostcall_result_label();
+                    let mut result_label = self.binary_operation_label(lhs, rhs)?;
                     // ES2022 `#x in o`: a brand check, not a property lookup.
                     let result = match self.class_private_name_key(&self.read_reg(lhs)?) {
                         Some(name) => {
@@ -16935,6 +16785,10 @@ impl InterpreterCore {
                         }
                         None => self.eval_in_operator(module, lhs, rhs)?,
                     };
+                    if let Some(observed) = self.take_pending_hostcall_result_label() {
+                        result_label =
+                            self.join_owned_label_with_temporary_budget(result_label, &observed)?;
+                    }
                     self.write_reg_with_label(dst, result, result_label)?;
                     self.ip += 1;
                 }
@@ -17197,14 +17051,18 @@ impl InterpreterCore {
                             result_label,
                             &new_target_label,
                         )?;
-                        let result_label = if builtin.kind.observes_host_effect_selection() {
-                            let observed = self
-                                .take_pending_hostcall_result_label()
-                                .unwrap_or(Label::Public);
-                            self.join_owned_label_with_temporary_budget(observed, &result_label)?
-                        } else {
-                            result_label
-                        };
+                        let result_label =
+                            if Self::builtin_constructor_observes_callback_labels(builtin) {
+                                let observed = self
+                                    .take_pending_hostcall_result_label()
+                                    .unwrap_or(Label::Public);
+                                self.join_owned_label_with_temporary_budget(
+                                    observed,
+                                    &result_label,
+                                )?
+                            } else {
+                                result_label
+                            };
                         self.write_reg_with_label(dst, constructed, result_label)?;
                         self.ip += 1;
                         continue;
@@ -17339,10 +17197,12 @@ impl InterpreterCore {
                         if standard_name == Some("Iterator") {
                             return Err(self.abstract_iterator_construction_error());
                         }
-                        if builtin.kind.observes_host_effect_selection() {
+                        if Self::builtin_constructor_observes_callback_labels(builtin) {
                             self.clear_pending_hostcall_result_label();
                         }
                         let mut result = match standard_name {
+                            _ if builtin.kind == BuiltinFunctionKind::IntlConstructor => self
+                                .construct_intl_service(module, &builtin.module_specifier, args)?,
                             _ if matches!(
                                 builtin.kind,
                                 BuiltinFunctionKind::NativeChildProcessFunction
@@ -17372,6 +17232,9 @@ impl InterpreterCore {
                                 self.construct_event_target_family(module, name, args)?
                             }
                             Some("Blob") => self.construct_blob(module, args)?,
+                            Some("Headers") => self.construct_fetch_headers(module, args)?,
+                            Some("Response") => self.construct_fetch_response(module, args)?,
+                            Some("Request") => self.construct_fetch_request(module, args)?,
                             Some("SharedArrayBuffer") => self.dispatch_builtin_hostcall(
                                 "builtin:SharedArrayBuffer",
                                 args,
@@ -17408,22 +17271,24 @@ impl InterpreterCore {
                         {
                             result = Value::Object(self.alloc_primitive_wrapper(result)?);
                         }
-                        // IFC: a `new Builtin(...)` result derives entirely from
-                        // its argument registers, so the dst label is the join
-                        // of the arg labels — same contract as the `Call`
+                        // IFC: a `new Builtin(...)` result derives from its
+                        // argument registers and any observed constructor
+                        // callbacks, including DataView's ToIndex conversions.
+                        // The dst joins these labels, as does the `Call`
                         // builtin arm. Without this, `new Array(secretLen)` /
                         // `new String(secret)` would read as Public and leak via
                         // a later egress hostcall (same under-tainting family as
                         // bd-n2mjy / bd-0zybl / bd-ooaka.1).
                         let args_label = self.join_arg_range_label(args)?;
-                        let result_label = if builtin.kind.observes_host_effect_selection() {
-                            let observed = self
-                                .take_pending_hostcall_result_label()
-                                .unwrap_or(Label::Public);
-                            self.join_owned_label_with_temporary_budget(observed, &args_label)?
-                        } else {
-                            args_label
-                        };
+                        let result_label =
+                            if Self::builtin_constructor_observes_callback_labels(builtin) {
+                                let observed = self
+                                    .take_pending_hostcall_result_label()
+                                    .unwrap_or(Label::Public);
+                                self.join_owned_label_with_temporary_budget(observed, &args_label)?
+                            } else {
+                                args_label
+                            };
                         self.write_reg_with_label(dst, result, result_label.join(&callee_label))?;
                         self.ip += 1;
                         continue;
@@ -18620,22 +18485,19 @@ impl InterpreterCore {
                     self.ip += 1;
                 }
                 Ir3Instruction::PushScope => {
-                    // bd-9vouw.31: an empty frame changes only structural
-                    // bytes.
-                    let previous_scope_bytes = self.scope_chain_structural_bytes();
+                    // A fresh frame has no binding keys or cells. Adding its
+                    // slot cannot change ownership of any other frame's map.
                     #[cfg(debug_assertions)]
                     let walked_scope_before = self.scope_chain_memory_bytes();
                     self.scope_chain.push(self.config.max_scope_depth)?;
                     #[cfg(debug_assertions)]
-                    self.debug_assert_scope_swap_delta(
-                        walked_scope_before,
-                        previous_scope_bytes,
-                        0,
+                    debug_assert_eq!(
+                        self.scope_chain_memory_bytes(),
+                        walked_scope_before.saturating_add(MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES),
                     );
-                    if let Err(err) = self.apply_memory_component_delta(
-                        previous_scope_bytes,
-                        self.scope_chain_structural_bytes(),
-                    ) {
+                    if let Err(err) =
+                        self.apply_memory_component_delta(0, MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES)
+                    {
                         self.scope_chain.pop();
                         return Err(err);
                     }
@@ -18648,26 +18510,36 @@ impl InterpreterCore {
                     self.ip += 1;
                 }
                 Ir3Instruction::PopScope => {
-                    // bd-9vouw.31: structural bytes plus the popped frame's
-                    // own cells, which nothing else reaches unless captured
-                    // (cold).
-                    let previous_scope_bytes = self.scope_chain_structural_bytes();
+                    // An empty frame only releases its slot even when a
+                    // closure or caller shares its empty map. A populated
+                    // frame needs the full map/cell ownership calculation.
+                    let populated = self
+                        .scope_chain
+                        .frames
+                        .last()
+                        .is_some_and(|frame| !frame.bindings.is_empty());
+                    let structural_before = populated.then(|| self.scope_chain_structural_bytes());
                     #[cfg(debug_assertions)]
                     let walked_scope_before = self.scope_chain_memory_bytes();
                     let popped = self.scope_chain.pop();
                     if let Some(frame) = &popped {
-                        let released_cell_bytes =
-                            self.released_frame_cell_payload_bytes(std::slice::from_ref(frame));
+                        let (before, after) = if let Some(structural) = structural_before {
+                            let released =
+                                self.released_frame_cell_payload_bytes(std::slice::from_ref(frame));
+                            (
+                                structural.saturating_add(released),
+                                self.scope_chain_structural_bytes(),
+                            )
+                        } else {
+                            (MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES, 0)
+                        };
                         #[cfg(debug_assertions)]
-                        self.debug_assert_scope_swap_delta(
-                            walked_scope_before,
-                            previous_scope_bytes,
-                            released_cell_bytes,
+                        debug_assert_eq!(
+                            i128::from(self.scope_chain_memory_bytes())
+                                - i128::from(walked_scope_before),
+                            i128::from(after) - i128::from(before),
                         );
-                        self.apply_memory_component_delta(
-                            previous_scope_bytes.saturating_add(released_cell_bytes),
-                            self.scope_chain_structural_bytes(),
-                        )?;
+                        self.apply_memory_component_delta(before, after)?;
                     }
                     debug_assert!(popped.is_some() || self.scope_chain.depth() == 1);
                     self.ip += 1;

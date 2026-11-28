@@ -1094,6 +1094,42 @@ fn public_exact_property_insertion_roundtrips_heap_bd_b12xs_4() {
 }
 
 #[test]
+fn iterator_close_admits_custom_provenance_before_mutating_the_record() {
+    let mut core = quickjs_test_core();
+    let object = core.alloc_object_with_prototype(None).unwrap();
+    let iterator = custom_for_of_handle_for_close(&mut core, object);
+    let handle = core.expect_iterator_handle(iterator.clone()).unwrap();
+    core.set_for_of_iterator_label(
+        handle,
+        crate::ifc_artifacts::Label::Custom {
+            name: "private-close-context".repeat(64),
+            level: 4,
+        },
+    )
+    .unwrap();
+    let resident_bytes = core.estimated_memory_bytes;
+    core.config.max_total_memory_bytes = resident_bytes;
+    let error = core
+        .close_iterator(
+            &test_module(Vec::new()),
+            iterator,
+            IteratorCloseReason::Break,
+            crate::ifc_artifacts::Label::Public,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        InterpreterError::MemoryBudgetExceeded { .. }
+    ));
+    let RuntimeIteratorState::ForOf(state) = core.iterator_state_mut(handle).unwrap() else {
+        panic!("expected for-of record");
+    };
+    assert!(!state.closed && !state.done && !state.return_called);
+    assert_eq!(core.estimated_memory_bytes, resident_bytes);
+    assert_eq!(core.array_method_temporary_bytes, 0);
+}
+
+#[test]
 fn iterator_close_calls_object_return_once_and_preserves_heap_effects_bd_t9n3s() {
     let module = test_module_with_pool_and_functions(
         vec![
@@ -1140,10 +1176,20 @@ fn iterator_close_calls_object_return_once_and_preserves_heap_effects_bd_t9n3s()
         .unwrap();
     let iterator = custom_for_of_handle_for_close(&mut core, iterable);
 
-    core.close_iterator(&module, iterator.clone(), IteratorCloseReason::Break)
-        .unwrap();
-    core.close_iterator(&module, iterator, IteratorCloseReason::Return)
-        .unwrap();
+    core.close_iterator(
+        &module,
+        iterator.clone(),
+        IteratorCloseReason::Break,
+        crate::ifc_artifacts::Label::Public,
+    )
+    .unwrap();
+    core.close_iterator(
+        &module,
+        iterator,
+        IteratorCloseReason::Return,
+        crate::ifc_artifacts::Label::Public,
+    )
+    .unwrap();
 
     assert_eq!(
         core.prototype_chain_get(iterable, "closeCount").unwrap(),
@@ -1182,7 +1228,12 @@ fn iterator_close_validates_return_result_except_for_throw_bd_t9n3s() {
             .unwrap();
         let iterator = custom_for_of_handle_for_close(&mut core, iterable);
 
-        let result = core.close_iterator(&module, iterator, reason);
+        let result = core.close_iterator(
+            &module,
+            iterator,
+            reason,
+            crate::ifc_artifacts::Label::Public,
+        );
         if should_fail {
             assert!(matches!(result, Err(InterpreterError::TypeError { .. })));
         } else {
@@ -1222,7 +1273,12 @@ fn iterator_close_throw_precedence_restores_original_completion_bd_t9n3s() {
         .unwrap();
     let break_iterator = custom_for_of_handle_for_close(&mut break_core, break_iterable);
     assert!(matches!(
-        break_core.close_iterator(&module, break_iterator, IteratorCloseReason::Break),
+        break_core.close_iterator(
+            &module,
+            break_iterator,
+            IteratorCloseReason::Break,
+            crate::ifc_artifacts::Label::Public,
+        ),
         Err(InterpreterError::UncaughtException { value }) if value == "close failure"
     ));
 
@@ -1242,7 +1298,12 @@ fn iterator_close_throw_precedence_restores_original_completion_bd_t9n3s() {
     throw_core.pending_exception = Some(original.clone());
 
     throw_core
-        .close_iterator(&module, throw_iterator, IteratorCloseReason::Throw)
+        .close_iterator(
+            &module,
+            throw_iterator,
+            IteratorCloseReason::Throw,
+            crate::ifc_artifacts::Label::Public,
+        )
         .expect("an in-flight throw must outrank a failing close hook");
     assert_eq!(throw_core.pending_exception, Some(original));
 }
@@ -10805,6 +10866,68 @@ fn generator_rejects_mismatched_value_and_label_snapshot_bd_ur3tk_5() {
     ));
     assert_eq!(core.generators[0].phase, GeneratorPhase::SuspendedStart);
     assert!(core.generators[0].execution.is_some());
+}
+
+#[test]
+fn generator_delegated_protocol_errors_retain_private_iterator_provenance() {
+    let module = test_module(vec![
+        Ir3Instruction::GeneratorBodyStart,
+        Ir3Instruction::Yield {
+            value: 0,
+            delegate: true,
+            resume_dst: 1,
+        },
+        Ir3Instruction::Return { value: 1 },
+    ]);
+    let mut core = InterpreterCore::new(test_quickjs_config(), "generator-delegate-label");
+    let array = core.alloc_array_from_values(&[Value::Int(7)]).unwrap();
+    let generator = core
+        .prepare_generator_activation(
+            &module,
+            GeneratorCallSetup {
+                function_index: 0,
+                function_entry: 0,
+                captured_env: core.scope_chain.snapshot(),
+                arguments: vec![(Value::Object(array), crate::ifc_artifacts::Label::Secret)],
+                this_value: Value::Undefined,
+                this_label: crate::ifc_artifacts::Label::Public,
+                super_value: Value::Undefined,
+                super_label: crate::ifc_artifacts::Label::Public,
+            },
+        )
+        .unwrap();
+    core.generators.push(generator);
+    core.sync_estimated_memory_bytes().unwrap();
+
+    let (_, yield_label) = core
+        .generator_next(
+            &module,
+            0,
+            Value::Undefined,
+            crate::ifc_artifacts::Label::Public,
+        )
+        .unwrap();
+    assert_eq!(yield_label, crate::ifc_artifacts::Label::Secret);
+    let error = core
+        .resume_generator(
+            &module,
+            0,
+            Value::Int(99),
+            crate::ifc_artifacts::Label::Public,
+            GeneratorResumeKind::Throw,
+        )
+        .expect_err("an array delegate has no throw method");
+    assert!(matches!(error, InterpreterError::UncaughtException { .. }));
+    assert_eq!(
+        core.pending_exception.as_ref().unwrap().label,
+        crate::ifc_artifacts::Label::Secret,
+        "the generated TypeError must retain the iterator's private provenance",
+    );
+    assert_eq!(core.generators[0].phase, GeneratorPhase::Completed);
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes(),
+    );
 }
 
 #[test]

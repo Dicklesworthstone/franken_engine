@@ -72,6 +72,44 @@ fn conditions_use_the_final_operand_on_every_evaluation() {
 }
 
 #[test]
+fn do_while_keyword_trivia_preserves_sequence_order_and_completion() {
+    for trivia in [
+        "\n",
+        "\r\n",
+        "\t",
+        "\u{2028}",
+        "\u{FEFF}",
+        "/**/",
+        "// body\n",
+    ] {
+        let source = format!(
+            "let i = 0, sum = 0; do{trivia}(i += 1), (sum += i); while (i < 3); console.log(i, sum);"
+        );
+        assert_output(&source, &["3 6"]);
+    }
+}
+
+#[test]
+fn do_while_rejects_next_line_outside_comments_and_literals() {
+    for source in [
+        "do\u{0085}{}while(false);",
+        "do \u{0085}value++;while(false);",
+        "do/**/\u{0085}value++;while(false);",
+    ] {
+        assert!(
+            CanonicalEs2020Parser
+                .parse(source, ParseGoal::Script)
+                .is_err(),
+            "non-ECMAScript whitespace must be rejected: {source:?}"
+        );
+    }
+    assert_output(
+        "do/*\u{0085}*/{console.log('\u{0085}');}while(false);",
+        &["\u{0085}"],
+    );
+}
+
+#[test]
 fn all_three_for_clauses_preserve_sequence_effects() {
     assert_output(
         r#"

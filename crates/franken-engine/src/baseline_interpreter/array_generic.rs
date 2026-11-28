@@ -63,7 +63,6 @@ impl InterpreterCore {
                 | K::ArrayLastIndexOf
                 | K::ArrayIncludes
                 | K::ArrayJoin
-                | K::ArrayToString
                 | K::ArrayReverse
                 | K::ArrayFill
                 | K::ArrayCopyWithin
@@ -737,19 +736,22 @@ impl InterpreterCore {
                 if len == 0 {
                     return Ok(Some(Value::Bool(false)));
                 }
-                let mut k = self
+                let start = self
                     .generic_from_index(m, arg(self, 1)?, len, 0.0)?
                     .max(0.0) as u64;
                 self.observe_scoped_callback_result()?;
+                // Get on a proven ordinary hole returns undefined. Such a
+                // hole can match only an undefined search, which must visit it.
+                let mut indices =
+                    LiveArrayCursor::new(start, len, false, matches!(search, Value::Undefined));
                 let mut found = false;
-                while k < len {
+                while let Some(k) = indices.next(self, o)? {
                     let element = self.generic_get(m, o, &Self::generic_index_key(k))?;
                     self.observe_scoped_callback_result()?;
                     if Self::generic_same_value_zero(&element, &search) {
                         found = true;
                         break;
                     }
-                    k += 1;
                 }
                 Value::Bool(found)
             }
@@ -764,6 +766,15 @@ impl InterpreterCore {
                         sep
                     }
                 };
+                self.observe_scoped_callback_result()?;
+                // Reentrant join still reads length and coerces its separator.
+                // Its element walk shares the ordinary Array join's ancestor
+                // set, including when a getter switches between dispatch paths.
+                if len == 0 || self.array_join_stack.contains(&o.0) {
+                    return Ok(Some(Value::str("")));
+                }
+                self.json_reserve_temporary(MEMORY_ESTIMATE_MAP_ENTRY_BYTES)?;
+                self.array_join_stack.insert(o.0);
                 let mut out = StringOutputBuffer::default();
                 let outcome = (|| {
                     for k in 0..len {
@@ -782,6 +793,8 @@ impl InterpreterCore {
                     out.finish(self)
                 })();
                 out.release(self);
+                self.array_join_stack.remove(&o.0);
+                self.json_release_temporary(MEMORY_ESTIMATE_MAP_ENTRY_BYTES);
                 Value::Str(outcome?)
             }
             K::ArrayToString => {
@@ -2228,6 +2241,40 @@ impl InterpreterCore {
         Ok(match primitive {
             Value::Str(text) => text,
             other => JsString::from(self.value_to_string(&other)),
+        })
+    }
+
+    /// ES2020 22.1.3.30: ToObject, Get("join"), then Call with the
+    /// original object as receiver and no arguments. A non-callable join
+    /// selects the intrinsic Object.prototype.toString, including its
+    /// observable @@toStringTag lookup.
+    pub(super) fn array_to_string(
+        &mut self,
+        module: &Ir3Module,
+        receiver: Value,
+    ) -> Result<Value, InterpreterError> {
+        // Keep the boxed receiver and getter result alive across guest calls,
+        // as in the other generic array conversion algorithms.
+        self.gc_nested_request = None;
+        self.generic_species_scope(|core| {
+            let object = match receiver {
+                Value::Undefined | Value::Null => {
+                    return Err(InterpreterError::TypeError {
+                        expected: "object-coercible this for Array.prototype.toString".to_string(),
+                        got: receiver.type_name().to_string(),
+                    });
+                }
+                other if other.is_object_like() => other,
+                primitive => Value::Object(core.alloc_primitive_wrapper(primitive)?),
+            };
+            let key = RuntimePropertyKey::String(JsString::from("join"));
+            let join = core.get_v(module, &object, &key)?;
+            core.observe_scoped_callback_result()?;
+            if join.is_callable() {
+                core.call_conversion_method(module, join, &object, Vec::new())
+            } else {
+                core.object_prototype_to_string_with_getters(module, &object)
+            }
         })
     }
 

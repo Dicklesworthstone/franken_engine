@@ -272,18 +272,48 @@ fn intl_services_match_node() {
     );
 }
 
-/// A locale or option the formatters do not cover is a TypeError at
-/// construction (Node would format `es-ES` in Spanish; the engine must not
-/// print an English string instead).
 #[test]
-fn unsupported_locales_and_options_are_refused() {
+fn date_time_format_honors_all_four_hour_cycles() {
+    let source = r#"
+        const instants = [0, 12, 23].map(h => new Date(Date.UTC(2020, 0, 1, h, 7)));
+        for (const hourCycle of ['h11', 'h12', 'h23', 'h24']) {
+            const options = { hourCycle, timeZone: 'UTC' };
+            const clock = new Intl.DateTimeFormat('en-US', { ...options, timeStyle: 'short' });
+            const digits = new Intl.DateTimeFormat('en-US', { ...options, hour: '2-digit' });
+            const resolved = clock.resolvedOptions();
+            console.log(resolved.hourCycle, resolved.hour12, instants.map(clock.format).join('|'),
+                instants.map(d => digits.formatToParts(d)[0].value).join('|'),
+                instants[0].toLocaleTimeString('en-US', { ...options, timeStyle: 'short' }));
+        }
+        for (const hour12 of [true, false]) {
+            const f = new Intl.DateTimeFormat('en-US', {
+                hour: 'numeric', hour12, hourCycle: 'h24', timeZone: 'UTC'
+            });
+            console.log(f.resolvedOptions().hourCycle, f.format(instants[0]));
+        }
+        try { new Intl.DateTimeFormat('en', { hour12: true, hourCycle: 'h99' }); }
+        catch (error) { console.log(error.name); }
+    "#;
+    assert_eq!(
+        console_output(source).unwrap(),
+        "h11 true 0:07 AM|0:07 PM|11:07 PM 00|00|11 0:07 AM\n\
+         h12 true 12:07 AM|12:07 PM|11:07 PM 12|12|11 12:07 AM\n\
+         h23 false 00:07|12:07|23:07 00|12|23 00:07\n\
+         h24 false 24:07|12:07|23:07 24|12|23 24:07\n\
+         h12 12 AM\n\
+         h23 00\n\
+         RangeError"
+    );
+}
+
+/// Locale negotiation does not make unsupported formatting options usable.
+/// The bounded providers must still refuse patterns and time zones they lack.
+#[test]
+fn unsupported_formatting_options_are_refused() {
     for source in [
-        "new Intl.NumberFormat('es-ES').format(1);",
         "new Intl.NumberFormat('en', { notation: 'compact' });",
         "new Intl.DateTimeFormat('de', { month: 'long' });",
         "new Intl.DateTimeFormat('en', { timeZone: 'America/New_York' });",
-        "new Intl.Collator('sv');",
-        "new Intl.PluralRules('ru');",
     ] {
         let program = format!(
             "try {{ {source} console.log('none'); }} catch (e) {{ console.log(e.constructor.name); }}"
@@ -294,4 +324,462 @@ fn unsupported_locales_and_options_are_refused() {
             "`{source}` must be refused"
         );
     }
+}
+
+/// ECMA-402 constructor fallback selects the default provider while the
+/// discovery API continues to report the requested locale as unsupported.
+#[test]
+fn unsupported_requested_locales_use_reported_default_locale() {
+    let source = r#"
+        const number = new Intl.NumberFormat('es-ES');
+        console.log(Intl.NumberFormat.supportedLocalesOf('es-ES').length,
+            number.resolvedOptions().locale, number.format(1234.5));
+        const collator = new Intl.Collator('sv');
+        console.log(Intl.Collator.supportedLocalesOf('sv').length,
+            collator.resolvedOptions().locale, collator.compare('a', 'b'));
+        const plural = new Intl.PluralRules('ru');
+        console.log(Intl.PluralRules.supportedLocalesOf('ru').length,
+            plural.resolvedOptions().locale, plural.select(2));
+    "#;
+    assert_eq!(
+        console_output(source).unwrap(),
+        "0 en-US 1,234.5\n0 en-US -1\n0 en-US other"
+    );
+}
+
+#[test]
+fn intl_services_use_shared_intrinsic_prototypes() {
+    let source = r#"
+        for (const name of ['NumberFormat', 'DateTimeFormat', 'Collator', 'PluralRules', 'RelativeTimeFormat', 'ListFormat', 'Segmenter']) {
+            const C = Intl[name], p = C.prototype, value = new C('en');
+            const descriptor = Object.getOwnPropertyDescriptor(C, 'prototype');
+            console.log(name, value instanceof C, Object.getPrototypeOf(value) === p,
+                Object.getPrototypeOf(p) === Object.prototype, p.constructor === C,
+                Object.getOwnPropertyNames(value).length, Object.getOwnPropertySymbols(value).length,
+                Object.prototype.toString.call(p), descriptor.writable,
+                descriptor.enumerable, descriptor.configurable);
+        }
+    "#;
+    let expected = [
+        "NumberFormat true true true true 0 0 [object Intl.NumberFormat] false false false",
+        "DateTimeFormat true true true true 0 0 [object Intl.DateTimeFormat] false false false",
+        "Collator true true true true 0 0 [object Intl.Collator] false false false",
+        "PluralRules true true true true 0 0 [object Intl.PluralRules] false false false",
+        "RelativeTimeFormat true true true true 0 0 [object Intl.RelativeTimeFormat] false false false",
+        "ListFormat true true true true 0 0 [object Intl.ListFormat] false false false",
+        "Segmenter true true true true 0 0 [object Intl.Segmenter] false false false",
+    ].join("\n");
+    assert_eq!(console_output(source).unwrap(), expected);
+}
+
+#[test]
+fn intl_bound_accessors_preserve_identity_and_receiver() {
+    let source = r#"
+        for (const entry of [['NumberFormat', 'format', 1], ['DateTimeFormat', 'format', 1], ['Collator', 'compare', 2]]) {
+            const C = Intl[entry[0]], key = entry[1], a = new C('en'), b = new C('en');
+            const descriptor = Object.getOwnPropertyDescriptor(C.prototype, key), f = a[key];
+            f.marker = 23;
+            console.log(entry[0], f === a[key], f !== b[key], descriptor.get.call(a) === f,
+                a[key].marker, f.name === '', f.length === entry[2],
+                descriptor.get.name, descriptor.get.length, descriptor.set === undefined,
+                descriptor.enumerable, descriptor.configurable, a.hasOwnProperty(key),
+                f.hasOwnProperty('prototype'));
+        }
+        const nf = new Intl.NumberFormat('en-US'), format = nf.format;
+        console.log(format.call(new Intl.NumberFormat('de-DE'), 1234.5));
+        const dtf = new Intl.DateTimeFormat('en-US', { timeZone: 'UTC' }), dateFormat = dtf.format;
+        console.log(dateFormat.call(new Intl.DateTimeFormat('de-DE'), 0));
+        const collator = new Intl.Collator('en', { sensitivity: 'base' }), compare = collator.compare;
+        console.log(compare.call(new Intl.Collator('en', { sensitivity: 'variant' }), 'a', 'A'));
+    "#;
+    assert_eq!(
+        console_output(source).unwrap(),
+        "NumberFormat true true true 23 true true get format 0 true false true false false\n\
+         DateTimeFormat true true true 23 true true get format 0 true false true false false\n\
+         Collator true true true 23 true true get compare 0 true false true false false\n\
+         1,234.5\n1/1/1970\n0"
+    );
+}
+
+#[test]
+fn intl_prototype_methods_require_authentic_matching_receivers() {
+    let source = r#"
+        function attempt(f) { try { f(); return 'accepted'; } catch (e) { return e.name; } }
+        for (const name of ['NumberFormat', 'DateTimeFormat', 'Collator', 'PluralRules', 'RelativeTimeFormat', 'ListFormat', 'Segmenter']) {
+            const C = Intl[name], a = new C('en'), method = C.prototype.resolvedOptions;
+            console.log(name, method === a.resolvedOptions,
+                method.call(a).locale === a.resolvedOptions().locale, method.length,
+                attempt(() => method()), attempt(() => method.call(C.prototype)),
+                attempt(() => method.call(Object.create(C.prototype))),
+                attempt(() => method.call(new Proxy(a, {}))),
+                attempt(() => method.call({ [Symbol.toStringTag]: 'Intl.' + name })));
+        }
+        const dtf = new Intl.DateTimeFormat('en-US', { timeZone: 'UTC' });
+        console.log(Intl.DateTimeFormat.prototype.formatToParts.call(dtf, 0).map(p => p.value).join(''));
+        console.log(Intl.PluralRules.prototype.select.call(new Intl.PluralRules('en'), 1));
+        console.log(Intl.RelativeTimeFormat.prototype.format.call(new Intl.RelativeTimeFormat('en'), -1, 'day'));
+        console.log(Intl.ListFormat.prototype.format.call(new Intl.ListFormat('en'), ['a', 'b']));
+        console.log([...Intl.Segmenter.prototype.segment.call(new Intl.Segmenter('en'), 'ab')].length);
+        let conversions = 0;
+        const value = { valueOf() { conversions++; return 0; } };
+        console.log(attempt(() => Intl.DateTimeFormat.prototype.formatToParts.call(new Intl.NumberFormat('en'), value)), conversions);
+        console.log(attempt(() => Object.getOwnPropertyDescriptor(Intl.Collator.prototype, 'compare').get.call(dtf)));
+    "#;
+    let mut expected = Vec::new();
+    for name in [
+        "NumberFormat",
+        "DateTimeFormat",
+        "Collator",
+        "PluralRules",
+        "RelativeTimeFormat",
+        "ListFormat",
+        "Segmenter",
+    ] {
+        expected.push(format!(
+            "{name} true true 0 TypeError TypeError TypeError TypeError TypeError"
+        ));
+    }
+    expected.extend(
+        [
+            "1/1/1970",
+            "one",
+            "1 day ago",
+            "a and b",
+            "2",
+            "TypeError 0",
+            "TypeError",
+        ]
+        .map(str::to_string),
+    );
+    assert_eq!(console_output(source).unwrap(), expected.join("\n"));
+}
+
+#[test]
+fn intl_construction_preserves_new_target_prototypes_and_order() {
+    let source = r#"
+        for (const name of ['NumberFormat', 'DateTimeFormat', 'Collator', 'PluralRules', 'RelativeTimeFormat', 'ListFormat', 'Segmenter']) {
+            const C = Intl[name];
+            class Derived extends C {}
+            const derived = new Derived('en');
+            function Target() {}
+            Target.prototype = { marker: name };
+            const replacement = Reflect.construct(C, ['en'], Target);
+            Target.prototype = 7;
+            const fallback = Reflect.construct(C, ['en'], Target);
+            console.log(name, derived instanceof Derived, derived instanceof C,
+                derived.constructor === Derived, replacement.marker === name,
+                typeof C.prototype.resolvedOptions.call(replacement).locale,
+                Object.getPrototypeOf(fallback) === C.prototype);
+        }
+        const order = [];
+        const target = new Proxy(function () {}, { get(target, key) { order.push(key); return target[key]; } });
+        const options = { get localeMatcher() { order.push('options'); return 'lookup'; } };
+        Reflect.construct(Intl.NumberFormat, ['en', options], target);
+        console.log(order.join(','));
+    "#;
+    let expected = [
+        "NumberFormat",
+        "DateTimeFormat",
+        "Collator",
+        "PluralRules",
+        "RelativeTimeFormat",
+        "ListFormat",
+        "Segmenter",
+    ]
+    .map(|name| format!("{name} true true true true string true"))
+    .into_iter()
+    .chain(["prototype,options".to_string()])
+    .collect::<Vec<_>>()
+    .join("\n");
+    assert_eq!(console_output(source).unwrap(), expected);
+}
+
+#[test]
+fn intl_constructor_callability_matches_each_service() {
+    let source = r#"
+        for (const name of ['NumberFormat', 'DateTimeFormat', 'Collator', 'PluralRules', 'RelativeTimeFormat', 'ListFormat', 'Segmenter']) {
+            const C = Intl[name];
+            try { console.log(name, C('en') instanceof C); }
+            catch (error) { console.log(name, error.name); }
+        }
+    "#;
+    assert_eq!(
+        console_output(source).unwrap(),
+        "NumberFormat true\nDateTimeFormat true\nCollator true\nPluralRules TypeError\nRelativeTimeFormat TypeError\nListFormat TypeError\nSegmenter TypeError"
+    );
+}
+
+#[test]
+fn number_format_parts_match_node_for_supported_locales_and_styles() {
+    // These exact source programs and outputs were checked on Node v24.22.3.
+    let source = r#"
+        function show(locale, options, value) {
+            const formatter = new Intl.NumberFormat(locale, options);
+            const parts = formatter.formatToParts(value);
+            console.log(parts.map(p => p.type + '=' + p.value).join('|'),
+                parts.map(p => p.value).join('') === formatter.format(value));
+        }
+        show('en-US', {}, -1234567.891);
+        show('de-DE', {}, 1234567.891);
+        show('en-IN', {}, 1234567.891);
+        show('en-GB', { style: 'currency', currency: 'USD' }, -1234.5);
+        show('ja-JP', { style: 'currency', currency: 'JPY' }, 1234.5);
+        show('en-US', { style: 'percent', signDisplay: 'always' }, 0.256);
+        show('de-DE', { useGrouping: false, minimumFractionDigits: 2 }, 1234.5);
+        show('en-US', { maximumSignificantDigits: 3 }, 999.95);
+    "#;
+    let expected = [
+        "minusSign=-|integer=1|group=,|integer=234|group=,|integer=567|decimal=.|fraction=891 true",
+        "integer=1|group=.|integer=234|group=.|integer=567|decimal=,|fraction=891 true",
+        "integer=12|group=,|integer=34|group=,|integer=567|decimal=.|fraction=891 true",
+        "minusSign=-|currency=US$|integer=1|group=,|integer=234|decimal=.|fraction=50 true",
+        "currency=￥|integer=1|group=,|integer=235 true",
+        "plusSign=+|integer=26|percentSign=% true",
+        "integer=1234|decimal=,|fraction=50 true",
+        "integer=1|group=,|integer=000 true",
+    ]
+    .join("\n");
+    assert_eq!(console_output(source).unwrap(), expected);
+}
+
+#[test]
+fn number_format_parts_preserve_signed_zero_and_nonfinite_types() {
+    let source = r#"
+        const formatter = new Intl.NumberFormat('en-US');
+        const show = parts => parts.map(p => p.type + '=' + p.value).join('|');
+        for (const value of [-0, -0.0001, NaN, Infinity, -Infinity, undefined]) {
+            console.log(show(formatter.formatToParts(value)));
+        }
+        console.log(show(new Intl.NumberFormat('en-US', { signDisplay: 'always' }).formatToParts(NaN)));
+        console.log(show(new Intl.NumberFormat('en-US', { signDisplay: 'exceptZero' }).formatToParts(-0.0001)));
+        console.log(show(new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).formatToParts(NaN)));
+        console.log(show(new Intl.NumberFormat('en-US', { style: 'percent' }).formatToParts(Infinity)));
+    "#;
+    assert_eq!(
+        console_output(source).unwrap(),
+        "minusSign=-|integer=0\nminusSign=-|integer=0\nnan=NaN\ninfinity=∞\nminusSign=-|infinity=∞\nnan=NaN\nplusSign=+|nan=NaN\ninteger=0\ncurrency=$|nan=NaN\ninfinity=∞|percentSign=%"
+    );
+}
+
+#[test]
+fn number_format_parts_are_unbound_and_validate_brand_before_conversion() {
+    let source = r#"
+        const formatter = new Intl.NumberFormat('en-US');
+        const other = new Intl.NumberFormat('de-DE');
+        const method = Intl.NumberFormat.prototype.formatToParts;
+        const descriptor = Object.getOwnPropertyDescriptor(Intl.NumberFormat.prototype, 'formatToParts');
+        console.log(method === formatter.formatToParts, method.name, method.length,
+            descriptor.writable, descriptor.enumerable, descriptor.configurable,
+            method.hasOwnProperty('prototype'));
+        console.log(method.call(other, 1234.5).map(p => p.value).join(''));
+        let conversions = 0;
+        const input = { valueOf() { conversions++; return 0; } };
+        for (const receiver of [undefined, null, {}, Intl.NumberFormat.prototype,
+            Object.create(Intl.NumberFormat.prototype), new Proxy(formatter, {}),
+            new Intl.DateTimeFormat('en'), { [Symbol.toStringTag]: 'Intl.NumberFormat' }]) {
+            try { method.call(receiver, input); console.log('missed'); }
+            catch (error) { console.log(error.name, conversions); }
+        }
+        const before = formatter.formatToParts(1), after = formatter.formatToParts(1);
+        before[0].value = 'changed';
+        console.log(before !== after, before[0] !== after[0], after[0].value,
+            Object.keys(after[0]).join(','), Object.getPrototypeOf(after[0]) === Object.prototype);
+    "#;
+    let expected = [
+        "true formatToParts 1 true false true false",
+        "1.234,5",
+        "TypeError 0",
+        "TypeError 0",
+        "TypeError 0",
+        "TypeError 0",
+        "TypeError 0",
+        "TypeError 0",
+        "TypeError 0",
+        "TypeError 0",
+        "true true 1 type,value true",
+    ]
+    .join("\n");
+    assert_eq!(console_output(source).unwrap(), expected);
+}
+
+#[test]
+fn number_format_parts_observe_numeric_conversion_and_preserve_abrupt_completion() {
+    let source = r#"
+        const formatter = new Intl.NumberFormat('en-US');
+        const log = [];
+        const value = {
+            [Symbol.toPrimitive](hint) { log.push(hint); return -0; },
+            valueOf() { log.push('unreachable'); return 1; }
+        };
+        console.log(formatter.formatToParts(value).map(p => p.type + '=' + p.value).join('|'), log.join(','));
+        const marker = {};
+        const throwing = { valueOf() { log.push('throw'); throw marker; }, toString() { log.push('unreachable'); return '3'; } };
+        try { formatter.formatToParts(throwing); } catch (error) { console.log(error === marker, log.join(',')); }
+        try { formatter.formatToParts(Symbol('number')); } catch (error) { console.log(error.name); }
+        console.log(formatter.formatToParts({ valueOf() { return {}; }, toString() { return '1234.5'; } }).map(p => p.value).join(''));
+        console.log(formatter.formatToParts(2).map(p => p.value).join(''));
+    "#;
+    assert_eq!(
+        console_output(source).unwrap(),
+        "minusSign=-|integer=0 number\ntrue number,throw\nTypeError\n1,234.5\n2"
+    );
+}
+
+/// Run the exact same source through the public router and both native budget
+/// profiles. Compatible cases below were also executed on Node v24.22.3;
+/// existing provider refusals are identified explicitly. No expected output
+/// is generated from the engine's formatter.
+fn assert_bigint_locale_output(source: &str, expected: &str) {
+    use frankenengine_engine::ast::ParseGoal;
+    use frankenengine_engine::baseline_interpreter::{InterpreterConfig, InterpreterCore};
+    use frankenengine_engine::capability::RuntimeCapability;
+    use frankenengine_engine::ir_contract::Ir0Module;
+    use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+    use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
+
+    assert_eq!(console_output(source).unwrap(), expected);
+    let tree = CanonicalEs2020Parser
+        .parse_with_options(
+            ParserSource {
+                label: "bigint-locale.js".into(),
+                text: source.into(),
+            },
+            ParseGoal::Script,
+            &ParserOptions::default(),
+        )
+        .unwrap();
+    let module = lower_ir0_to_ir3(
+        &Ir0Module::from_syntax_tree(tree, "bigint-locale.js"),
+        &LoweringContext::new(
+            "bigint-locale-trace",
+            "bigint-locale-decision",
+            "bigint-locale-policy",
+        ),
+    )
+    .unwrap()
+    .ir3;
+    for mut config in [
+        InterpreterConfig::quickjs_defaults(),
+        InterpreterConfig::v8_defaults(),
+    ] {
+        config.granted_capabilities = [
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+            RuntimeCapability::Builtin,
+            RuntimeCapability::Console,
+        ]
+        .into_iter()
+        .collect();
+        let mut core = InterpreterCore::new(config, "bigint-locale");
+        let result = core.execute(&module).unwrap();
+        let output = result
+            .console_output
+            .iter()
+            .map(|entry| entry.message.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(output, expected);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+}
+
+#[test]
+fn bigint_locale_entry_points_keep_exact_digits_styles_and_parts() {
+    let source = r#"
+        const huge = 900719925474099312345678901234567890n;
+        for (const [locale, options] of [
+            ['en-US', {}], ['de-DE', {minimumFractionDigits: 2}],
+            ['en-IN', {}], ['en-US', {style: 'currency', currency: 'USD'}],
+            ['en-US', {style: 'percent'}], ['en-US', {useGrouping: false}],
+            ['en-US', {maximumSignificantDigits: 3}], ['en-US', {signDisplay: 'always'}]
+        ]) {
+            const formatter = new Intl.NumberFormat(locale, options);
+            console.log(formatter.format(-huge));
+            console.log(formatter.formatToParts(-huge).map(p => p.value).join('') === formatter.format(-huge),
+                (-huge).toLocaleString(locale, options) === formatter.format(-huge));
+        }
+        const formatter = new Intl.NumberFormat('en-US', {style: 'currency', currency: 'USD'});
+        console.log(formatter.formatToParts(-9007199254740993n).map(p => p.type + '=' + p.value).join('|'));
+        console.log(new Intl.NumberFormat('en', {maximumSignificantDigits: 3}).format(999500000000000000000001n));
+        console.log(new Intl.NumberFormat('en', {minimumSignificantDigits: 21, useGrouping: false}).format(1n));
+        console.log(['auto', 'always', 'exceptZero', 'negative', 'never'].map(signDisplay =>
+            new Intl.NumberFormat('en', {signDisplay}).format(0n)).join('|'));
+        const text = '9'.repeat(400), large = BigInt(text), plain = new Intl.NumberFormat('en', {useGrouping: false});
+        console.log(plain.format(large) === text, plain.formatToParts(large)[0].value === text,
+            large.toLocaleString('en', {useGrouping: false}) === text);
+    "#;
+    assert_bigint_locale_output(
+        source,
+        "-900,719,925,474,099,312,345,678,901,234,567,890\ntrue true\n-900.719.925.474.099.312.345.678.901.234.567.890,00\ntrue true\n-9,00,71,99,25,47,40,99,31,23,45,67,89,01,23,45,67,890\ntrue true\n-$900,719,925,474,099,312,345,678,901,234,567,890.00\ntrue true\n-90,071,992,547,409,931,234,567,890,123,456,789,000%\ntrue true\n-900719925474099312345678901234567890\ntrue true\n-901,000,000,000,000,000,000,000,000,000,000,000\ntrue true\n-900,719,925,474,099,312,345,678,901,234,567,890\ntrue true\nminusSign=-|currency=$|integer=9|group=,|integer=007|group=,|integer=199|group=,|integer=254|group=,|integer=740|group=,|integer=993|decimal=.|fraction=00\n1,000,000,000,000,000,000,000,000\n1.00000000000000000000\n0|+0|0|0|0\ntrue true true",
+    );
+}
+
+#[test]
+fn bigint_locale_coercion_observes_numeric_hint_and_abrupt_completion() {
+    let source = r#"
+        const formatter = new Intl.NumberFormat('en-US'), log = [];
+        const value = {
+            get [Symbol.toPrimitive]() {
+                log.push('get');
+                return function(hint) { log.push(hint); return 9007199254740993n; };
+            },
+            valueOf() { throw 'unreachable'; }
+        };
+        console.log(formatter.format(value), formatter.formatToParts(value).map(p => p.value).join(''), log.join(','));
+        console.log(formatter.format(Object(9007199254740993n)));
+        const marker = {}, throwing = { valueOf() { throw marker; } };
+        for (const run of [() => formatter.format(throwing), () => formatter.formatToParts(throwing)]) {
+            try { run(); console.log('missed'); } catch (error) { console.log(error === marker); }
+        }
+        for (const run of [() => formatter.format(Symbol('x')), () => formatter.formatToParts(Symbol('x'))]) {
+            try { run(); console.log('missed'); } catch (error) { console.log(error.name); }
+        }
+        console.log(formatter.format({valueOf() { return {}; }, toString() { return '1234.5'; }}));
+        console.log(formatter.format({valueOf() { return BigInt(formatter.format(7n)); }}));
+    "#;
+    assert_bigint_locale_output(
+        source,
+        "9,007,199,254,740,993 9,007,199,254,740,993 get,number,get,number\n9,007,199,254,740,993\ntrue\ntrue\nTypeError\nTypeError\n1,234.5\n7",
+    );
+}
+
+#[test]
+fn bigint_to_locale_string_uses_internal_brand_and_shared_option_getters() {
+    let source = r#"
+        const method = BigInt.prototype.toLocaleString;
+        const descriptor = Object.getOwnPropertyDescriptor(BigInt.prototype, 'toLocaleString');
+        console.log(method.name, method.length, method === BigInt.prototype.toString,
+            descriptor.writable, descriptor.enumerable, descriptor.configurable, method.hasOwnProperty('prototype'));
+        const log = [];
+        const locales = { get length() { log.push('locales'); return 1; }, 0: 'en-US' };
+        const options = {
+            get style() { log.push('style'); return 'currency'; },
+            get currency() { log.push('currency'); return 'USD'; },
+            get minimumFractionDigits() { log.push('fraction'); return 2; }
+        };
+        for (const receiver of [undefined, null, 1, '1', {}, new Proxy(Object(1n), {})]) {
+            try { method.call(receiver, locales, options); console.log('missed'); }
+            catch (error) { console.log(error.name, log.length); }
+        }
+        const wrapped = Object(9007199254740993n);
+        wrapped.valueOf = function() { throw 'must not coerce'; };
+        wrapped.toString = function() { throw 'must not coerce'; };
+        console.log(method.call(wrapped, locales, options), log.join(','));
+        const marker = {};
+        try { (1n).toLocaleString('en', {get style() { throw marker; }}); }
+        catch (error) { console.log(error === marker); }
+        try { (1n).toLocaleString('en', null); } catch (error) { console.log(error.name); }
+        try { (1n).toLocaleString('en', {notation: 'compact'}); }
+        catch (error) { console.log(error.name); }
+        console.log((255n).toString(16), (1234567n).toLocaleString('en'), (1234567n).toLocaleString('de'));
+    "#;
+    // Compact notation remains a typed refusal in this bounded provider. The
+    // other observations match Node; the refusal preserves the existing scope.
+    assert_bigint_locale_output(
+        source,
+        "toLocaleString 0 false true false true false\nTypeError 0\nTypeError 0\nTypeError 0\nTypeError 0\nTypeError 0\nTypeError 0\n$9,007,199,254,740,993.00 locales,style,currency,fraction\ntrue\nTypeError\nTypeError\nff 1,234,567 1.234.567",
+    );
 }

@@ -160,6 +160,7 @@ use frankenengine_engine::time_travel_debugger::{
 use frankenengine_engine::ts_normalization::{
     SourceIngestionSummary, prepare_source_entry_for_public_entrypoints,
 };
+use frankenengine_extension_host::host_effect_journal::InMemoryHostEffectJournal;
 use frankenengine_extension_host::host_io::{
     DenyAllHostIo, HostIoCapability, HostIoError, HostIoExceptionProvenance, HostIoOutcome,
     HostIoProvider, HostIoRecorder, HostIoRequest, InMemoryHostIoTranscript,
@@ -909,6 +910,7 @@ struct ReactBuildArgs {
     root: Option<PathBuf>,
     out_dir: Option<PathBuf>,
     runtime_mode: ReactRuntimeMode,
+    build_mode: Option<ReactBuildMode>,
     externals: BTreeMap<String, String>,
     out: Option<PathBuf>,
     trace_id: String,
@@ -4567,6 +4569,7 @@ fn parse_react_build_command(args: &[String]) -> Result<CommandSpec, String> {
     let mut root = None;
     let mut out_dir = None;
     let mut runtime_mode = ReactRuntimeMode::Automatic;
+    let mut build_mode = None;
     let mut externals = BTreeMap::new();
     let mut out: Option<PathBuf> = None;
     let mut trace_id = "trace-frankenctl-react-build".to_string();
@@ -4588,6 +4591,11 @@ fn parse_react_build_command(args: &[String]) -> Result<CommandSpec, String> {
             }
             "--runtime" => {
                 runtime_mode = parse_react_runtime_mode(&next_arg(args, &mut index, "--runtime")?)?;
+            }
+            "--mode" => {
+                build_mode = Some(parse_react_build_mode(&next_arg(
+                    args, &mut index, "--mode",
+                )?)?);
             }
             "--external" => {
                 let mapping = next_arg(args, &mut index, "--external")?;
@@ -4622,6 +4630,7 @@ fn parse_react_build_command(args: &[String]) -> Result<CommandSpec, String> {
         root,
         out_dir,
         runtime_mode,
+        build_mode,
         externals,
         out,
         trace_id,
@@ -7787,21 +7796,20 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         orchestrator.set_data_contract_ingress(ingress.clone());
     }
     // Host I/O stays deny-all unless the manifest declares a sandbox root
-    // (fail-closed default); the transcript recorder feeds the certificate's
-    // capability trace.
+    // (fail-closed default). The bounded journal reserves evidence capacity
+    // before each live crossing and projects the certificate's capability trace.
     if let Some(provider) = manifest
         .build_host_io_provider()
         .map_err(|error| format!("failed to configure agent-sandbox host I/O: {error}"))?
     {
-        orchestrator.set_host_io(
-            provider,
-            Some(Arc::new(InMemoryHostIoTranscript::recording())),
-        );
+        orchestrator
+            .set_host_io_with_journal(provider, Arc::new(InMemoryHostEffectJournal::recording()));
     } else {
         // Capture the engine-owned constant denial without changing the
         // no-provider filesystem exception label used by source lowering.
         let denied = Arc::new(ReportHostIo::recording_denials());
-        orchestrator.set_host_io(denied.clone(), Some(denied));
+        orchestrator
+            .set_host_io_with_journal(denied, Arc::new(InMemoryHostEffectJournal::recording()));
     }
 
     let result = match orchestrator.execute(&package) {
@@ -15089,9 +15097,17 @@ fn execute_react_build(args: ReactBuildArgs) -> Result<i32, String> {
     );
 
     if output.shipped || row.support_status == "gated_preview" {
-        let mut compile =
-            react_compile_config(ReactSourceForm::Jsx, Some(args.runtime_mode), None, true);
+        let mut compile = react_compile_config(
+            ReactSourceForm::Jsx,
+            Some(args.runtime_mode),
+            args.build_mode,
+            true,
+        );
         compile.generate_source_maps = true;
+        let build_mode = match compile.lowering_config.build_mode {
+            ReactBuildMode::Development => "development",
+            ReactBuildMode::Production => "production",
+        };
         let config = ReactClientBuildConfig {
             project_root: args.root.unwrap_or_else(|| {
                 args.entry
@@ -15117,8 +15133,9 @@ fn execute_react_build(args: ReactBuildArgs) -> Result<i32, String> {
                     );
                 }
                 output.diagnostic.message = format!(
-                    "Built {} ES modules; entry `{}`. This is the bounded client-build preview; external runtime providers are declared in the import map.",
+                    "Built {} source modules and {} strict CommonJS factories in {build_mode} mode; entry `{}`. This is the bounded client-build preview; external runtime providers are declared in the import map.",
                     build.modules.len(),
+                    build.supporting_assets.len(),
                     build.entry_asset,
                 );
                 output.build = Some(build);
@@ -15181,11 +15198,30 @@ fn execute_react_build(args: ReactBuildArgs) -> Result<i32, String> {
 
 fn collect_react_module_assets(
     modules: &[frankenengine_engine::react_client_build::ReactClientModuleAsset],
+    supporting_assets: &[frankenengine_engine::react_client_build::ReactClientSupportingAsset],
     entry_asset: &str,
 ) -> Result<BTreeMap<PathBuf, Vec<u8>>, String> {
     let mut assets = BTreeMap::<PathBuf, Vec<u8>>::new();
-    for module in modules {
-        let path = PathBuf::from(&module.asset_path);
+    for (asset_path, code, source_map, output_hash) in modules
+        .iter()
+        .map(|module| {
+            (
+                module.asset_path.as_str(),
+                module.code.as_str(),
+                module.source_map.as_deref(),
+                &module.output_hash,
+            )
+        })
+        .chain(supporting_assets.iter().map(|asset| {
+            (
+                asset.asset_path.as_str(),
+                asset.code.as_str(),
+                asset.source_map.as_deref(),
+                &asset.output_hash,
+            )
+        }))
+    {
+        let path = PathBuf::from(asset_path);
         if path
             .components()
             .any(|component| !matches!(component, std::path::Component::Normal(_)))
@@ -15196,20 +15232,20 @@ fn collect_react_module_assets(
                 path.display()
             ));
         }
-        if ContentHash::compute(module.code.as_bytes()) != module.output_hash {
+        if ContentHash::compute(code.as_bytes()) != *output_hash {
             return Err(format!(
                 "React output hash mismatch for `{}`",
                 path.display()
             ));
         }
         if assets
-            .insert(path.clone(), module.code.as_bytes().to_vec())
+            .insert(path.clone(), code.as_bytes().to_vec())
             .is_some()
         {
             return Err(format!("duplicate React output asset `{}`", path.display()));
         }
-        if let Some(source_map) = &module.source_map {
-            let map_path = PathBuf::from(format!("{}.map", module.asset_path));
+        if let Some(source_map) = source_map {
+            let map_path = PathBuf::from(format!("{asset_path}.map"));
             if assets
                 .insert(map_path.clone(), source_map.as_bytes().to_vec())
                 .is_some()
@@ -15300,7 +15336,11 @@ fn publish_react_client_build(build: &ReactClientBuild, out_dir: &Path) -> Resul
     build
         .verify_integrity()
         .map_err(|error| format!("invalid React build: {error}"))?;
-    let mut assets = collect_react_module_assets(&build.modules, &build.entry_asset)?;
+    let mut assets = collect_react_module_assets(
+        &build.modules,
+        &build.supporting_assets,
+        &build.entry_asset,
+    )?;
     let import_map = serde_json::to_string_pretty(&serde_json::json!({
         "imports": build.import_map,
     }))
@@ -15339,7 +15379,8 @@ fn publish_react_ssr_build(build: &ReactSsrBuild, out_dir: &Path) -> Result<Path
     build
         .verify_integrity()
         .map_err(|error| format!("invalid React SSR build: {error}"))?;
-    let mut assets = collect_react_module_assets(&build.modules, &build.entry_asset)?;
+    let mut assets =
+        collect_react_module_assets(&build.modules, &[], &build.entry_asset)?;
     let manifest = serde_json::to_string_pretty(&serde_json::json!({
         "schema_version": build.schema_version,
         "entry_asset": build.entry_asset,
@@ -15379,7 +15420,11 @@ fn publish_react_hydration_build(
     build
         .verify_integrity()
         .map_err(|error| format!("invalid React hydration build: {error}"))?;
-    let mut assets = collect_react_module_assets(&build.client.modules, &build.entry_asset)?;
+    let mut assets = collect_react_module_assets(
+        &build.client.modules,
+        &build.client.supporting_assets,
+        &build.entry_asset,
+    )?;
     let import_map = serde_json::to_string_pretty(&serde_json::json!({
         "imports": build.client.import_map,
     }))
@@ -16718,7 +16763,7 @@ fn execute_react_contract(args: ReactContractArgs) -> Result<i32, String> {
                 name: "react build".to_string(),
                 output_schema_version: REACT_CLI_REPORT_SCHEMA_VERSION.to_string(),
                 behavior: "build_closed_esm_client_graph_else_fail_closed".to_string(),
-                usage: "frankenctl react build --entry <path> --target <ssr|client|hydration> [--root <project>] [--runtime <classic|automatic>] [--external <specifier>=<URL>] [--out-dir <assets>] [--out <report.json>]".to_string(),
+                usage: "frankenctl react build --entry <path> --target <ssr|client|hydration> [--root <project>] [--runtime <classic|automatic|jsx-dev>] [--mode <development|production>] [--external <specifier>=<URL>] [--out-dir <assets>] [--out <report.json>]".to_string(),
             },
             ReactCliCommandContract {
                 name: "react doctor".to_string(),
@@ -17688,7 +17733,7 @@ fn parse_react_build_mode(value: &str) -> Result<ReactBuildMode, String> {
         "development" | "dev" => Ok(ReactBuildMode::Development),
         "production" | "prod" => Ok(ReactBuildMode::Production),
         other => Err(format!(
-            "invalid react compile --mode `{other}` (expected development|production)"
+            "invalid React build mode `{other}` (expected development|production)"
         )),
     }
 }
@@ -19013,8 +19058,8 @@ fn react_usage() -> String {
         "      [--runtime <classic|automatic>] [--out <report.json>]",
         "      [--trace-id <id>] [--decision-id <id>] [--policy-id <id>]",
         "  frankenctl react build --entry <path> --target <ssr|client|hydration>",
-        "      [--root <project>] [--runtime <classic|automatic>] [--external <specifier>=<URL>]",
-        "      [--out-dir <assets>]",
+        "      [--root <project>] [--runtime <classic|automatic|jsx-dev>]",
+        "      [--mode <development|production>] [--external <specifier>=<URL>] [--out-dir <assets>]",
         "      [--out <report.json>] [--trace-id <id>] [--decision-id <id>] [--policy-id <id>]",
         "  frankenctl react doctor --catalog <react_mismatch_catalog.json> [--summary]",
         "      [--min-severity <info|warning|error|critical>] [--include-resolved]",
@@ -19026,7 +19071,7 @@ fn react_usage() -> String {
         "",
         "notes:",
         "  react compile executes shipped JSX/TSX capability rows and emits native pipeline output;",
-        "  react build --target client compiles a bounded local ES-module graph to browser assets;",
+        "  react build --target client compiles bounded ESM and strict CommonJS graphs to browser assets;",
         "  external runtime providers require explicit --external mappings. SSR/hydration fail closed.",
         "  react doctor consumes a machine-readable mismatch catalog and emits support guidance",
         "  for unsupported React product surfaces.",
@@ -19054,17 +19099,23 @@ fn react_build_usage() -> String {
     [
         "react build usage:",
         "  frankenctl react build --entry <path> --target <ssr|client|hydration>",
-        "      [--root <project>] [--runtime <classic|automatic>] [--external <specifier>=<URL>]",
-        "      [--out-dir <assets>]",
+        "      [--root <project>] [--runtime <classic|automatic|jsx-dev>]",
+        "      [--mode <development|production>] [--external <specifier>=<URL>] [--out-dir <assets>]",
         "      [--out <report.json>] [--trace-id <id>] [--decision-id <id>] [--policy-id <id>]",
         "",
         "behavior:",
         "  client preview: compiles local JS/JSX/TS/TSX ES modules with source maps and preserved imports.",
+        "  Installed strict CommonJS providers with literal require calls become lazy ESM factories.",
+        "  --mode selects JSX and CommonJS development/production branches without reading host NODE_ENV.",
+        "  Default mode is production, or development for --runtime jsx-dev; explicit --mode takes precedence.",
+        "  CommonJS uses browser/require conditions, cycles and shared exports.",
         "  --root bounds source access (default: entry directory); --external is repeatable.",
         "  --out-dir publishes index.html, import-map.json and modules under the graph hash.",
         "  Without --out-dir, the JSON report contains all generated assets.",
         "  Literal import('./module') calls join the bounded graph and retain lazy ESM execution.",
-        "  Computed imports, import options and CommonJS are rejected; SSR and hydration remain unsupported.",
+        "  JSON ESM imports require type: 'json'; CommonJS JSON requires share the same data value.",
+        "  Sloppy CommonJS, computed/aliased loading and synchronous ESM/external requires are rejected.",
+        "  Unsupported host APIs and other import options are rejected; SSR/hydration remain unsupported.",
     ]
     .join("\n")
 }
@@ -21351,6 +21402,80 @@ mod tests {
     }
 
     #[test]
+    fn react_build_mode_controls_jsx_and_provider_configuration() {
+        for (runtime, mode, expected) in [
+            ("automatic", None, ReactBuildMode::Production),
+            ("jsx-dev", None, ReactBuildMode::Development),
+            (
+                "automatic",
+                Some("development"),
+                ReactBuildMode::Development,
+            ),
+            ("classic", Some("dev"), ReactBuildMode::Development),
+            ("jsx-dev", Some("production"), ReactBuildMode::Production),
+            ("automatic", Some("prod"), ReactBuildMode::Production),
+        ] {
+            let mut args: Vec<String> = [
+                "--entry",
+                "app.tsx",
+                "--target",
+                "client",
+                "--runtime",
+                runtime,
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+            if let Some(mode) = mode {
+                args.extend(["--mode".to_string(), mode.to_string()]);
+            }
+            let CommandSpec::React(ReactArgs::Build(spec)) =
+                super::parse_react_build_command(&args).expect("client build flags should parse")
+            else {
+                panic!("expected a React client build");
+            };
+            let config = react_compile_config(
+                ReactSourceForm::Tsx,
+                Some(spec.runtime_mode),
+                spec.build_mode,
+                true,
+            );
+            assert_eq!(config.lowering_config.build_mode, expected);
+            assert_eq!(
+                config.lowering_config.runtime_mode,
+                if runtime == "classic" {
+                    JsxRuntimeMode::Classic
+                } else {
+                    JsxRuntimeMode::Automatic
+                }
+            );
+            assert_eq!(
+                config.lowering_config.emit_source,
+                expected == ReactBuildMode::Development
+            );
+            assert_eq!(
+                config.lowering_config.emit_self,
+                expected == ReactBuildMode::Development
+            );
+        }
+    }
+
+    #[test]
+    fn react_build_rejects_invalid_or_missing_mode() {
+        let args: Vec<String> = ["--entry", "app.tsx", "--target", "client", "--mode"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert!(super::parse_react_build_command(&args).is_err());
+        let mut invalid = args;
+        invalid.push("staging".to_string());
+        let error = super::parse_react_build_command(&invalid)
+            .expect_err("unknown build mode must be refused");
+        assert!(error.contains("staging"));
+        assert!(error.contains("development|production"));
+    }
+
+    #[test]
     fn parse_react_doctor_command() {
         let args = vec![
             "react".to_string(),
@@ -23335,6 +23460,55 @@ mod tests {
     }
 
     #[test]
+    fn publish_react_commonjs_factories_maps_and_reject_existing_tampering() {
+        let project = tempfile::tempdir().expect("client publication fixture");
+        for (name, source) in [
+            ("app.mjs", "export { default } from './provider.cjs';"),
+            (
+                "provider.cjs",
+                "'use strict'; module.exports = require('./data.json');",
+            ),
+            ("data.json", r#"{"answer":42}"#),
+        ] {
+            fs::write(project.path().join(name), source).expect("fixture source");
+        }
+        let mut config = ReactClientBuildConfig {
+            project_root: project.path().to_path_buf(),
+            entry: project.path().join("app.mjs"),
+            ..ReactClientBuildConfig::default()
+        };
+        config.compile.generate_source_maps = true;
+        let build = build_react_client(&config).expect("CommonJS graph with shared JSON");
+        assert_eq!(build.supporting_assets.len(), 2);
+        let output = project.path().join("dist");
+        let published = publish_react_client_build(&build, &output).expect("complete publication");
+        assert_eq!(
+            publish_react_client_build(&build, &output).expect("identical build reuse"),
+            published
+        );
+        for asset in &build.supporting_assets {
+            assert_eq!(
+                fs::read_to_string(published.join(&asset.asset_path)).unwrap(),
+                asset.code
+            );
+            assert_eq!(
+                fs::read_to_string(published.join(format!("{}.map", asset.asset_path))).unwrap(),
+                *asset.source_map.as_ref().expect("factory source map")
+            );
+        }
+        let asset = &build.supporting_assets[0];
+        let factory = published.join(&asset.asset_path);
+        fs::write(&factory, "corrupt factory").unwrap();
+        assert!(publish_react_client_build(&build, &output).is_err());
+        assert_eq!(fs::read_to_string(&factory).unwrap(), "corrupt factory");
+        fs::write(&factory, &asset.code).unwrap();
+        let map = published.join(format!("{}.map", asset.asset_path));
+        fs::write(&map, "corrupt map").unwrap();
+        assert!(publish_react_client_build(&build, &output).is_err());
+        assert_eq!(fs::read_to_string(&map).unwrap(), "corrupt map");
+    }
+
+    #[test]
     fn execute_react_build_returns_blocked_exit_code_for_unshipped_target() {
         let entry =
             std::env::temp_dir().join(format!("frankenctl-react-build-{}.jsx", current_unix_ns()));
@@ -23354,6 +23528,7 @@ mod tests {
             root: None,
             out_dir: None,
             runtime_mode: ReactRuntimeMode::Automatic,
+            build_mode: None,
             externals: BTreeMap::new(),
             out: Some(out.clone()),
             trace_id: "trace-react-build".to_string(),

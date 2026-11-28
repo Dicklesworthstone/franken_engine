@@ -6,6 +6,38 @@ enum RequireResolveSearchPaths {
     Relative(Value),
 }
 
+/// A copied Number operand, retaining exact integer bits until the operator
+/// selects its conversion (integer equality and ToInt32 need those bits).
+#[derive(Clone, Copy)]
+enum CompactNumber {
+    Int(i64),
+    Float(f64),
+}
+
+impl CompactNumber {
+    fn from_value(value: &Value) -> Option<Self> {
+        match value {
+            Value::Int(value) => Some(Self::Int(*value)),
+            Value::Float(value) => Some(Self::Float(value.inner())),
+            _ => None,
+        }
+    }
+
+    fn as_f64(self) -> f64 {
+        match self {
+            Self::Int(value) => value as f64,
+            Self::Float(value) => value,
+        }
+    }
+
+    fn to_int32(self) -> i32 {
+        match self {
+            Self::Int(value) => value as i32,
+            Self::Float(value) => InterpreterCore::js_to_int32(value),
+        }
+    }
+}
+
 impl InterpreterCore {
     #[inline]
     pub(super) fn execute_compact_tier1_instruction(
@@ -198,8 +230,11 @@ impl InterpreterCore {
             Op::Inc | Op::Dec => {
                 let delta: i64 = if instruction.opcode == Op::Inc { 1 } else { -1 };
                 let stepped = self
-                    .compact_public_int_operands(dst, lhs, lhs)
-                    .and_then(|(value, _, slot)| Some((value.checked_add(delta)?, slot)))
+                    .compact_public_number_operands(dst, lhs, lhs)
+                    .and_then(|(value, _, slot)| match value {
+                        CompactNumber::Int(value) => Some((value.checked_add(delta)?, slot)),
+                        CompactNumber::Float(_) => None,
+                    })
                     .filter(|(value, _)| (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(value));
                 if let Some((stepped, slot)) = stepped {
                     self.write_static_slot(slot, Value::Int(stepped));
@@ -340,18 +375,15 @@ impl InterpreterCore {
             .saturating_add(1);
     }
 
-    /// Return copied integer operands only when the entire label/write path is
-    /// statically equivalent to the generic Tier-R transaction. Any dynamic
-    /// value, non-Public input label, active labeled execution context,
-    /// destination growth, dynamic destination ownership, or over-budget base
-    /// state falls back before mutation to the canonical helpers.
+    /// Prove that both operands are Public Numbers and that a static
+    /// destination write preserves the usual budget, seed and IFC checks.
     #[inline(always)]
-    pub(super) fn compact_public_int_operands(
+    fn compact_public_number_operands(
         &self,
         dst: u32,
         lhs: u32,
         rhs: u32,
-    ) -> Option<(i64, i64, StaticWriteSlot)> {
+    ) -> Option<(CompactNumber, CompactNumber, StaticWriteSlot)> {
         if dst >= self.config.max_registers
             || lhs >= self.config.max_registers
             || rhs >= self.config.max_registers
@@ -361,12 +393,8 @@ impl InterpreterCore {
         let actual_dst = self.register_base.checked_add(dst as usize)?;
         let actual_lhs = self.register_base.checked_add(lhs as usize)?;
         let actual_rhs = self.register_base.checked_add(rhs as usize)?;
-        let (Value::Int(left), Value::Int(right)) = (
-            self.registers.get(actual_lhs)?,
-            self.registers.get(actual_rhs)?,
-        ) else {
-            return None;
-        };
+        let left = CompactNumber::from_value(self.registers.get(actual_lhs)?)?;
+        let right = CompactNumber::from_value(self.registers.get(actual_rhs)?)?;
         let labels_public = if self.all_register_labels_public {
             actual_lhs < self.register_labels.len() && actual_rhs < self.register_labels.len()
         } else {
@@ -378,7 +406,7 @@ impl InterpreterCore {
         {
             return None;
         }
-        Some((*left, *right, StaticWriteSlot(actual_dst)))
+        Some((left, right, StaticWriteSlot(actual_dst)))
     }
 
     /// Borrow Number operands and compute a primitive result only when the
@@ -400,47 +428,18 @@ impl InterpreterCore {
     ) -> Option<(Value, StaticWriteSlot)> {
         use CompactTier1Opcode as Op;
 
-        if dst >= self.config.max_registers
-            || lhs >= self.config.max_registers
-            || rhs >= self.config.max_registers
-        {
-            return None;
-        }
-        let actual_dst = self.register_base.checked_add(dst as usize)?;
-        let actual_lhs = self.register_base.checked_add(lhs as usize)?;
-        let actual_rhs = self.register_base.checked_add(rhs as usize)?;
-        let left = self.registers.get(actual_lhs)?;
-        let right = self.registers.get(actual_rhs)?;
-        let labels_public = if self.all_register_labels_public {
-            actual_lhs < self.register_labels.len() && actual_rhs < self.register_labels.len()
-        } else {
-            matches!(self.register_labels.get(actual_lhs), Some(Label::Public))
-                && matches!(self.register_labels.get(actual_rhs), Some(Label::Public))
-        };
-        if !matches!(left, Value::Int(_) | Value::Float(_))
-            || !matches!(right, Value::Int(_) | Value::Float(_))
-            || !labels_public
-            || !self.static_register_write_eligible(actual_dst, &Value::Undefined, &Label::Public)
-        {
-            return None;
-        }
-
-        let result = if let (Value::Int(left), Value::Int(right)) = (left, right) {
+        let (left, right, slot) = self.compact_public_number_operands(dst, lhs, rhs)?;
+        let result = if let (CompactNumber::Int(left), CompactNumber::Int(right)) = (left, right) {
             match opcode {
-                Op::Add => js_int_add(*left, *right),
-                Op::Sub => js_int_sub(*left, *right),
-                Op::Mul => js_int_mul(*left, *right),
-                Op::Div => js_number_to_value(*left as f64 / *right as f64),
-                Op::Mod => js_int_mod(*left, *right),
+                Op::Add => js_int_add(left, right),
+                Op::Sub => js_int_sub(left, right),
+                Op::Mul => js_int_mul(left, right),
+                Op::Div => js_number_to_value(left as f64 / right as f64),
+                Op::Mod => js_int_mod(left, right),
                 _ => unreachable!("compact Number arithmetic opcode is statically selected"),
             }
         } else {
-            let number = |value: &Value| match value {
-                Value::Int(value) => *value as f64,
-                Value::Float(value) => value.inner(),
-                _ => unreachable!("compact Number operands were checked before arithmetic"),
-            };
-            let (left, right) = (number(left), number(right));
+            let (left, right) = (left.as_f64(), right.as_f64());
             js_number_to_value(match opcode {
                 Op::Add => left + right,
                 Op::Sub => left - right,
@@ -456,7 +455,7 @@ impl InterpreterCore {
         if matches!(&result, Value::Float(value) if value.is_nan()) {
             return None;
         }
-        Some((result, StaticWriteSlot(actual_dst)))
+        Some((result, slot))
     }
 
     /// `Move dst, src` when the source value and label own no dynamic bytes
@@ -520,11 +519,11 @@ impl InterpreterCore {
         rhs: u32,
         operator: &str,
     ) -> Result<(), InterpreterError> {
-        if let Some((left, right, slot)) = self.compact_public_int_operands(dst, lhs, rhs) {
+        if let Some((left, right, slot)) = self.compact_public_number_operands(dst, lhs, rhs) {
             // Preserve the canonical interpreter's current numeric comparison
             // projection through f64, including its behavior above 2^53.
-            let left = left as f64;
-            let right = right as f64;
+            let left = left.as_f64();
+            let right = right.as_f64();
             let result = match operator {
                 "<" => left < right,
                 "<=" => left <= right,
@@ -552,8 +551,11 @@ impl InterpreterCore {
         strict: bool,
         negate: bool,
     ) -> Result<(), InterpreterError> {
-        if let Some((left, right, slot)) = self.compact_public_int_operands(dst, lhs, rhs) {
-            let matches = left == right;
+        if let Some((left, right, slot)) = self.compact_public_number_operands(dst, lhs, rhs) {
+            let matches = match (left, right) {
+                (CompactNumber::Int(a), CompactNumber::Int(b)) => a == b,
+                _ => left.as_f64() == right.as_f64(),
+            };
             self.write_static_slot(slot, Value::Bool(if negate { !matches } else { matches }));
             self.record_tier_i_specialization();
         } else {
@@ -573,9 +575,9 @@ impl InterpreterCore {
         rhs: u32,
         operator: &str,
     ) -> Result<(), InterpreterError> {
-        if let Some((left, right, slot)) = self.compact_public_int_operands(dst, lhs, rhs) {
-            let left = left as i32;
-            let right = right as i32;
+        if let Some((left, right, slot)) = self.compact_public_number_operands(dst, lhs, rhs) {
+            let left = left.to_int32();
+            let right = right.to_int32();
             let shift = (right as u32) & 31;
             let result = match operator {
                 "&" => (left & right) as i64,
@@ -1273,7 +1275,9 @@ impl InterpreterCore {
                 Value::Object(prototype) => prototype,
                 // A function is an object: `F.prototype = fn` (Test262
                 // S13.2.2_A1) is searched for as that function.
-                function if function.is_callable() => {
+                function
+                    if function.is_callable() || Self::has_exotic_backing_object(&function) =>
+                {
                     return Ok(Value::Bool(self.value_prototype_chain_contains(
                         Some(module),
                         &candidate,
@@ -1292,7 +1296,9 @@ impl InterpreterCore {
         {
             match value {
                 Value::Object(prototype) => prototype,
-                function if function.is_callable() => {
+                function
+                    if function.is_callable() || Self::has_exotic_backing_object(&function) =>
+                {
                     return Ok(Value::Bool(self.value_prototype_chain_contains(
                         Some(module),
                         &candidate,
@@ -1414,62 +1420,16 @@ impl InterpreterCore {
         }
     }
 
-    /// [[HasProperty]] of a promise, generator, async generator, iterator or
-    /// async function object: its own properties (on its backing object),
-    /// the members its [[Get]] supplies, then its prototype's chain.
+    /// [[HasProperty]] follows the same authoritative backing and prototype
+    /// chain as [[Get]], including null links and deleted intrinsic methods.
     pub(super) fn exotic_has_property(
         &mut self,
         module: &Ir3Module,
         object_like: &Value,
         key: &RuntimePropertyKey,
     ) -> Result<bool, InterpreterError> {
-        if self.exotic_has_own_property(module, object_like, key)? {
-            return Ok(true);
-        }
-        let supplied = match object_like {
-            Value::Promise(_) => key.as_str().is_some_and(|name| {
-                !matches!(Self::promise_property_value(name), Value::Undefined)
-            }),
-            Value::Generator(_) | Value::AsyncGeneratorObject(_) => match key {
-                RuntimePropertyKey::String(_) => key
-                    .as_str()
-                    .is_some_and(|name| matches!(name, "next" | "return" | "throw")),
-                RuntimePropertyKey::Symbol(symbol) => {
-                    let iterator = if matches!(object_like, Value::Generator(_)) {
-                        WellKnownSymbol::Iterator
-                    } else {
-                        WellKnownSymbol::AsyncIterator
-                    };
-                    *symbol == iterator.id()
-                }
-            },
-            Value::Iterator(handle) => !matches!(
-                self.iterator_runtime_property_value(*handle, key),
-                Value::Undefined
-            ),
-            _ => false,
-        };
-        if supplied {
-            return Ok(true);
-        }
-        // A promise built by a Promise subclass inherits from that class's
-        // prototype (bd-9vouw.137), a generator from its function's
-        // `prototype` (bd-9vouw.120).
-        if let Some(prototype) = self.exotic_prototype_override(module, object_like)? {
-            return self.proxy_aware_has_runtime_property(Some(module), prototype, key, 0);
-        }
-        if let Some(&intrinsic_prototype) = self
-            .exotic_intrinsic_prototype_name(object_like)
-            .and_then(|name| self.builtin_prototypes.get(name))
-        {
-            return self.proxy_aware_has_runtime_property(
-                Some(module),
-                intrinsic_prototype,
-                key,
-                0,
-            );
-        }
-        self.object_prototype_has_property(module, key)
+        let backing = self.exotic_property_base(Some(module), object_like)?;
+        self.proxy_aware_has_runtime_property(Some(module), backing, key, 0)
     }
 
     /// Whether Object.prototype (allocated, or the builtins it supplies
@@ -1858,13 +1818,6 @@ impl InterpreterCore {
             // and for a generator its function's `prototype` (bd-9vouw.120).
             ref exotic if Self::has_exotic_backing_object(exotic) && module.is_some() => {
                 let module = module.expect("checked above");
-                continue_at = match self.exotic_prototype_override(module, exotic)? {
-                    Some(prototype) => Some(prototype),
-                    None => match self.exotic_intrinsic_prototype_name(exotic) {
-                        Some(name) => Some(self.ensure_builtin_prototype(name)?),
-                        None => None,
-                    },
-                };
                 self.ensure_function_own_property_object(module, exotic)?
                     .ok_or_else(|| InterpreterError::TypeError {
                         expected: "object with an own-property object".to_string(),
@@ -1973,8 +1926,10 @@ impl InterpreterCore {
         iterable: &Value,
     ) -> Result<RuntimeForOfInit, InterpreterError> {
         match iterable {
-            Value::Iterator(handle) => return Ok(RuntimeForOfInit::from_existing(*handle)),
-            Value::Generator(_) => {
+            Value::Iterator(handle) if module.is_none() => {
+                return Ok(RuntimeForOfInit::from_existing(*handle));
+            }
+            Value::Generator(_) if module.is_none() => {
                 return Ok(RuntimeForOfInit::from_receiver(
                     iterable.clone(),
                     Value::BuiltinFunction(BuiltinFunction::new_kind(
@@ -2124,13 +2079,12 @@ impl InterpreterCore {
         if !iterable.is_object_like() {
             return Ok(None);
         }
-        let Some(iterable_id) = self.iterator_carrier_backing_id(iterable, "iterable object")?
-        else {
-            return Ok(None);
-        };
         let receiver = iterable.clone();
-        let iterator_method =
-            self.lookup_symbol_iterator_method(Some(module), iterable_id, receiver.clone())?;
+        let iterator_method = self.iterator_protocol_method(
+            module,
+            receiver.clone(),
+            &RuntimePropertyKey::Symbol(WellKnownSymbol::Iterator.id()),
+        )?;
 
         let Some(iterator_method) = iterator_method else {
             return Ok(None);
@@ -2180,33 +2134,21 @@ impl InterpreterCore {
         module: &Ir3Module,
         iterator_value: Value,
     ) -> Result<RuntimeForOfInit, InterpreterError> {
-        let backing = match &iterator_value {
-            Value::Iterator(handle) => return Ok(RuntimeForOfInit::from_existing(*handle)),
-            Value::Generator(_) => {
-                return Ok(RuntimeForOfInit::from_receiver(
-                    iterator_value,
-                    Value::BuiltinFunction(BuiltinFunction::new_kind(
-                        BuiltinFunctionKind::GeneratorNext,
-                    )),
-                ));
-            }
-            // Preserve the exact receiver even when properties live on a
-            // separate backing object (for example a builtin function).
-            value => self.iterator_carrier_backing_id(value, "object returned by @@iterator")?,
-        };
+        if !iterator_value.is_object_like() {
+            return Err(InterpreterError::TypeError {
+                expected: "object returned by @@iterator".to_string(),
+                got: iterator_value.type_name().to_string(),
+            });
+        }
         let iterator_receiver = iterator_value;
         // GetIterator caches Get(iterator, "next"), not GetMethod. A missing
         // or noncallable value fails only if a consumer actually takes a step;
         // an empty pattern must still be able to close the acquired iterator.
-        let next_method = match backing {
-            Some(iterator_object) => self.iterator_protocol_property(
-                Some(module),
-                iterator_object,
-                &RuntimePropertyKey::String(JsString::from("next")),
-                iterator_receiver.clone(),
-            )?,
-            None => Value::Undefined,
-        };
+        let next_method = self.iterator_protocol_value_property(
+            Some(module),
+            iterator_receiver.clone(),
+            &RuntimePropertyKey::String(JsString::from("next")),
+        )?;
 
         Ok(RuntimeForOfInit::from_receiver(
             iterator_receiver,
@@ -2214,19 +2156,109 @@ impl InterpreterCore {
         ))
     }
 
-    pub(super) fn optional_callable_property(
+    /// Get an iterator protocol member through its actual property storage.
+    /// Generators and native iterators have mutable own properties and
+    /// prototypes just like ordinary objects. Their internal runtime tag is
+    /// not permission to skip a getter, a replacement method, or its label.
+    /// Keep the original receiver when storage lives on a backing object or
+    /// primitive prototype so accessors observe the same `this` as GetV.
+    pub(super) fn iterator_protocol_value_property(
         &mut self,
         module: Option<&Ir3Module>,
-        object_id: ObjectId,
-        key: &str,
         receiver: Value,
+        key: &RuntimePropertyKey,
+    ) -> Result<Value, InterpreterError> {
+        let backing = if Self::has_exotic_backing_object(&receiver) {
+            Some(self.exotic_property_base(module, &receiver)?)
+        } else {
+            match &receiver {
+                Value::Object(id) => Some(*id),
+                Value::Str(_) => Some(self.ensure_builtin_prototype("String")?),
+                Value::Int(_) | Value::Float(_) => Some(self.ensure_builtin_prototype("Number")?),
+                Value::Bool(_) => Some(self.ensure_builtin_prototype("Boolean")?),
+                Value::BigInt(_) => Some(self.ensure_builtin_prototype("BigInt")?),
+                Value::Symbol(_) => Some(self.ensure_builtin_prototype("Symbol")?),
+                callable if callable.is_callable() => {
+                    match self.own_property_holder(module, callable, false)? {
+                        Some(backing) => Some(backing),
+                        None => {
+                            // Callable own metadata stays virtual until the
+                            // first property write. ArrayIterator.next must
+                            // still see its length without an eager backing
+                            // allocation or an inherited-property shortcut.
+                            if let (Some(module), Some(name)) = (module, key.as_str())
+                                && let Some(value) =
+                                    self.function_standard_own_value(module, callable, name)?
+                            {
+                                return Ok(value);
+                            }
+                            let prototype = self.function_value_prototype(module, callable)?;
+                            self.prototype_link_for_value(module, &prototype)?.flatten()
+                        }
+                    }
+                }
+                _ => None,
+            }
+        };
+        match backing {
+            Some(backing) => self.iterator_protocol_property(module, backing, key, receiver),
+            None => Ok(Value::Undefined),
+        }
+    }
+
+    /// Property lookup begins at existing backing storage, whose ordinary
+    /// chain owns both presence and absence. Before storage is allocated,
+    /// the creation prototype supplies inherited properties directly.
+    pub(super) fn exotic_property_base(
+        &mut self,
+        module: Option<&Ir3Module>,
+        value: &Value,
+    ) -> Result<ObjectId, InterpreterError> {
+        match self.own_property_holder(module, value, false)? {
+            Some(backing) => {
+                self.observe_exotic_backing_shape(backing)?;
+                Ok(backing)
+            }
+            None => self.initial_exotic_prototype_link(value),
+        }
+    }
+
+    /// Prototype selection is observable even without an inline callback
+    /// scope, as for direct `in` and `instanceof` bytecodes.
+    pub(super) fn observe_exotic_backing_shape(
+        &mut self,
+        backing: ObjectId,
+    ) -> Result<(), InterpreterError> {
+        if let Some(shape) = self.object_mutation_labels.get(&backing) {
+            let label = self.clone_dominant_label_with_temporary_budget(
+                self.pending_hostcall_result_label
+                    .as_ref()
+                    .unwrap_or(&Label::Public),
+                shape,
+                0,
+            )?;
+            self.replace_pending_hostcall_result_label(Some(label))?;
+            self.observe_scoped_callback_result()?;
+        }
+        Ok(())
+    }
+
+    /// GetMethod for optional iterator hooks. `next` acquisition deliberately
+    /// uses Get instead, so an empty destructuring pattern does not call it.
+    pub(super) fn iterator_protocol_method(
+        &mut self,
+        module: &Ir3Module,
+        receiver: Value,
+        key: &RuntimePropertyKey,
     ) -> Result<Option<Value>, InterpreterError> {
-        self.optional_callable_runtime_property(
-            module,
-            object_id,
-            &RuntimePropertyKey::String(JsString::from(key)),
-            receiver,
-        )
+        match self.iterator_protocol_value_property(Some(module), receiver, key)? {
+            Value::Undefined | Value::Null => Ok(None),
+            value if value.is_callable() => Ok(Some(value)),
+            other => Err(InterpreterError::TypeError {
+                expected: format!("callable property '{}' or undefined", key.diagnostic()),
+                got: other.type_name().to_string(),
+            }),
+        }
     }
 
     pub(super) fn optional_callable_runtime_property(
@@ -2281,6 +2313,17 @@ impl InterpreterCore {
         key: &RuntimePropertyKey,
         receiver: Value,
     ) -> Result<Value, InterpreterError> {
+        self.iterator_protocol_property_at_depth(module, object_id, key, receiver, 0)
+    }
+
+    fn iterator_protocol_property_at_depth(
+        &mut self,
+        module: Option<&Ir3Module>,
+        object_id: ObjectId,
+        key: &RuntimePropertyKey,
+        receiver: Value,
+        depth: u32,
+    ) -> Result<Value, InterpreterError> {
         if let Some(module) = module {
             self.run_pre_runtime_property_access_hook(module, object_id, key)?;
         }
@@ -2297,7 +2340,7 @@ impl InterpreterCore {
             .join(&stored_label);
         self.replace_pending_hostcall_result_label(Some(prior_label.clone()))?;
         self.observe_scoped_callback_result()?;
-        let value = self.proxy_aware_get_runtime_property(module, object_id, key, receiver, 0);
+        let value = self.proxy_aware_get_runtime_property(module, object_id, key, receiver, depth);
         let label = self
             .pending_hostcall_result_label
             .as_ref()
@@ -2314,18 +2357,18 @@ impl InterpreterCore {
         result: &Value,
         key: &str,
     ) -> Result<Value, InterpreterError> {
-        // bd-es2ra: every object-like carrier is a valid iterator result;
-        // only primitives reject. A carrier without ordinary-property backing
-        // reads its protocol properties as undefined.
-        let Some(result_id) = self.iterator_carrier_backing_id(result, "iterator result object")?
-        else {
-            return Ok(Value::Undefined);
-        };
-        self.iterator_protocol_property(
+        // Every object-like carrier is a valid iterator result, including a
+        // function or generator with observable done/value properties.
+        if !result.is_object_like() {
+            return Err(InterpreterError::TypeError {
+                expected: "iterator result object".to_string(),
+                got: result.type_name().to_string(),
+            });
+        }
+        self.iterator_protocol_value_property(
             Some(module),
-            result_id,
-            &RuntimePropertyKey::String(JsString::from(key)),
             result.clone(),
+            &RuntimePropertyKey::String(JsString::from(key)),
         )
     }
 
@@ -2554,37 +2597,45 @@ impl InterpreterCore {
                 return Ok(Some(value));
             }
             ForOfStep::Array { iterator, index } => {
-                let receiver = Value::Object(iterator.object_id);
-                if let Some(array_label) = self
-                    .object_mutation_labels
-                    .get(&iterator.object_id)
-                    .into_iter()
-                    .chain(self.binary_storage_label_ref(iterator.object_id))
-                    .max()
-                    .cloned()
-                    && array_label != Label::Public
-                {
-                    self.join_into_pending_hostcall_result_label(Some(array_label))?;
+                let receiver = iterator.receiver.clone();
+                if let Value::Object(object_id) = &receiver {
+                    if let Some(array_label) = self
+                        .object_mutation_labels
+                        .get(object_id)
+                        .into_iter()
+                        .chain(self.binary_storage_label_ref(*object_id))
+                        .max()
+                        .cloned()
+                        && array_label != Label::Public
+                    {
+                        self.join_into_pending_hostcall_result_label(Some(array_label))?;
+                    }
                 }
                 // A typed array iterated by Array.prototype.values / keys /
                 // entries reads its view's length each step, and a view out
                 // of bounds is a TypeError (ES2024 23.1.5.1 step 2.b.ii), as
                 // `ta.values()` does above; it iterated as empty
                 // (bd-9vouw.360).
-                let typed_view = self
-                    .heap
-                    .get(iterator.object_id.0 as usize)
-                    .and_then(|object| object.typed_array.as_deref().cloned());
+                let typed_view = match &receiver {
+                    Value::Object(object_id) => self
+                        .heap
+                        .get(object_id.0 as usize)
+                        .and_then(|object| object.typed_array.as_deref().cloned()),
+                    _ => None,
+                };
                 let length = if let Some(view) = typed_view {
                     Self::reject_out_of_bounds_typed_array(&view, "next")?;
                     view.length
                 } else {
-                    let length = self.iterator_protocol_property(
+                    let length = self.iterator_protocol_value_property(
                         module,
-                        iterator.object_id,
-                        &RuntimePropertyKey::String(JsString::from("length")),
                         receiver.clone(),
+                        &RuntimePropertyKey::String(JsString::from("length")),
                     )?;
+                    // LengthOfArrayLike performs ToPrimitive(number) before
+                    // ToLength. A throwing or reentrant conversion does not
+                    // advance this invocation's captured index.
+                    let length = self.coerce_runtime_primitive(module, length, false)?;
                     if matches!(length, Value::BigInt(_) | Value::Symbol(_)) {
                         return Err(InterpreterError::TypeError {
                             expected: "number-compatible array-like length".to_string(),
@@ -2626,11 +2677,10 @@ impl InterpreterCore {
                     RuntimeTypedArrayIteratorKind::Keys => index_value,
                     RuntimeTypedArrayIteratorKind::Values
                     | RuntimeTypedArrayIteratorKind::Entries => {
-                        let element = self.iterator_protocol_property(
+                        let element = self.iterator_protocol_value_property(
                             module,
-                            iterator.object_id,
-                            &RuntimePropertyKey::String(JsString::from(index.to_string())),
                             receiver,
+                            &RuntimePropertyKey::String(JsString::from(index.to_string())),
                         )?;
                         if iterator.kind == RuntimeTypedArrayIteratorKind::Entries {
                             Value::Object(self.alloc_array_from_values(&[index_value, element])?)
@@ -2648,19 +2698,10 @@ impl InterpreterCore {
                 return Ok(Some(value));
             }
             ForOfStep::Collection { iterator, index } => {
-                if let Some(collection_label) = self
-                    .object_mutation_labels
-                    .get(&iterator.collection)
-                    .cloned()
-                    && collection_label != Label::Public
-                {
-                    let label = self
-                        .pending_hostcall_result_label
-                        .as_ref()
-                        .unwrap_or(&Label::Public)
-                        .join(&collection_label);
-                    self.replace_pending_hostcall_result_label(Some(label))?;
-                }
+                // Exhaustion is a membership observation too. An empty private
+                // collection reached through a public alias retains its owner
+                // label even though no entry value is produced.
+                self.observe_collection_state_label(iterator.collection)?;
                 // The entry at `index` of the live insertion order; past its
                 // end the iterator is done for good, even if entries are
                 // added later (ES2020 23.1.5.2.1 step 12).
@@ -2948,7 +2989,7 @@ impl InterpreterCore {
         };
         let (message, msg_label) = self.error_message_with_label_from_args(module, message_args)?;
         self.initialize_error_object_with_label(error_id, message, &msg_label)?;
-        self.install_error_cause(error_id, message_args)?;
+        self.install_error_cause(module, error_id, message_args)?;
         let prior_pending = self
             .take_pending_hostcall_result_label()
             .unwrap_or(Label::Public)
@@ -2988,7 +3029,7 @@ impl InterpreterCore {
         let prototype = self.ensure_builtin_prototype(name)?;
         let error_id = self.alloc_object_with_prototype(Some(prototype))?;
         self.initialize_error_object_with_label(error_id, message, &msg_label)?;
-        self.install_error_cause(error_id, args)?;
+        self.install_error_cause(module, error_id, args)?;
         if msg_label != Label::Public {
             self.join_into_pending_hostcall_result_label(Some(msg_label))?;
         }
@@ -2998,12 +3039,12 @@ impl InterpreterCore {
 
     /// ES2022 20.5.8.1 InstallErrorCause: when the second constructor
     /// argument is an object that has a `cause` (own or inherited), the error
-    /// gets an own non-enumerable `cause` with that value and its IFC label.
-    /// `new Error(m, { cause })` used to drop it, so `err.cause.message`
-    /// threw. An accessor `cause` would need a guest getter call and is left
-    /// uninstalled.
+    /// gets an own non-enumerable `cause`. HasProperty precedes Get, so Proxy
+    /// traps, inherited accessors and abrupt completions remain observable.
+    /// Function, promise and iterator carriers are objects here too.
     pub(super) fn install_error_cause(
         &mut self,
+        module: Option<&Ir3Module>,
         object_id: ObjectId,
         args: RegRange,
     ) -> Result<(), InterpreterError> {
@@ -3011,31 +3052,98 @@ impl InterpreterCore {
             return Ok(());
         }
         let options_register = args.start + 1;
-        let Value::Object(options) = self.read_reg(options_register)? else {
+        let options = self.read_reg(options_register)?;
+        if !options.is_object_like() {
             return Ok(());
-        };
-        let Some(cause) = self
-            .chain_data_property(options, "cause")
-            .filter(|value| !matches!(value, Value::Accessor { .. }))
-            .cloned()
-        else {
-            return Ok(());
-        };
+        }
         let key = RuntimePropertyKey::String(JsString::from("cause"));
-        let mut presence_label = self.get_register_label(options_register)?.clone();
-        if let Some(mut_label) = self.object_mutation_labels.get(&options) {
-            presence_label = presence_label.join(mut_label);
-        }
-        if let Some(exec_ctx) = self.active_execution_context_label() {
-            presence_label = presence_label.join(exec_ctx);
-        }
-        let label = presence_label.join(&self.runtime_property_label(options, &key));
-        self.set_own_runtime_property_label(object_id, &key, &label)?;
-        self.set_object_property(object_id, "cause".to_string(), cause)?;
-        if presence_label != Label::Public {
-            self.join_into_pending_hostcall_result_label(Some(presence_label))?;
-        }
-        self.set_own_property_attributes(object_id, &key, NON_ENUMERABLE_DATA_ATTRIBUTES)
+        let observation = self.begin_property_observation([options_register])?;
+        // The new error is still a native local. Request collection through
+        // the callback boundary so it pins both these values and the caller's
+        // isolated execution snapshot. A direct GC arm here would miss that
+        // snapshot. Has and Get each need their own one-call request.
+        let mut held = self.gc_nested_request.take().unwrap_or_default();
+        held.extend([Value::Object(object_id), options.clone()]);
+        let outcome = (|| {
+            self.json_charge_work()?;
+            let has_cause = self.with_gc_nested_request(held.clone(), |core| {
+                let backing = core.own_property_holder(module, &options, false)?;
+                if let Some(backing) = backing {
+                    if let Some(module) = module {
+                        core.run_pre_runtime_property_access_hook(module, backing, &key)?;
+                    }
+                    core.reflect_observe_selected_property(backing, &key)?;
+                }
+                // An exotic may inherit without ever allocating own storage.
+                // Observe that selection before HasProperty, including a Proxy
+                // prototype whose has trap returns false or throws.
+                let inherited = if let Some(module) = module {
+                    if Self::has_exotic_backing_object(&options) && backing.is_none() {
+                        core.exotic_prototype_link(Some(module), &options)?
+                    } else if options.is_callable() && backing.is_none() {
+                        let prototype = core.function_value_prototype(Some(module), &options)?;
+                        core.prototype_link_for_value(Some(module), &prototype)?
+                            .flatten()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(inherited) = inherited
+                    && Some(inherited) != backing
+                {
+                    core.reflect_observe_selected_property(inherited, &key)?;
+                }
+                let has_cause = match (&options, module) {
+                    (Value::Object(options), _) => {
+                        core.proxy_aware_has_runtime_property(module, *options, &key, 0)?
+                    }
+                    (function, Some(module)) if function.is_callable() => {
+                        core.function_has_property(module, function, &key)?
+                    }
+                    (exotic, Some(module)) if Self::has_exotic_backing_object(exotic) => {
+                        core.exotic_has_property(module, exotic, &key)?
+                    }
+                    _ => match backing {
+                        Some(backing) => {
+                            core.proxy_aware_has_runtime_property(module, backing, &key, 0)?
+                        }
+                        None => false,
+                    },
+                };
+                Ok(has_cause)
+            })?;
+            self.observe_scoped_callback_result()?;
+            if !has_cause {
+                return Ok(());
+            }
+            // HasProperty may have changed the selected descriptor or its
+            // prototype. Read it again with the original options receiver.
+            let cause = self.with_gc_nested_request(held, |core| {
+                core.iterator_protocol_value_property(module, options.clone(), &key)
+            })?;
+            self.observe_scoped_callback_result()?;
+            let mut label = self.json_parse_context_label()?;
+            let mut presence_label = self.get_register_label(options_register)?.clone();
+            if let Value::Object(options_id) = &options {
+                if let Some(mut_label) = self.object_mutation_labels.get(options_id) {
+                    presence_label = presence_label.join(mut_label);
+                }
+                label = label.join(&self.runtime_property_label(*options_id, &key));
+            }
+            if let Some(exec_ctx) = self.active_execution_context_label() {
+                presence_label = presence_label.join(exec_ctx);
+            }
+            label = label.join(&presence_label);
+            self.set_own_runtime_property_label(object_id, &key, &label)?;
+            self.set_object_property(object_id, "cause".to_string(), cause)?;
+            if presence_label != Label::Public {
+                self.join_into_pending_hostcall_result_label(Some(presence_label))?;
+            }
+            self.set_own_property_attributes(object_id, &key, NON_ENUMERABLE_DATA_ATTRIBUTES)
+        })();
+        self.finish_property_read_observation(observation, outcome)
     }
 
     pub(super) fn initialize_error_object_with_label(
@@ -5706,8 +5814,11 @@ impl InterpreterCore {
     /// `BigInt.prototype` methods on a BigInt primitive (ES2020 20.2.3).
     pub(super) fn bigint_property_value(key: &str) -> Value {
         match key {
-            "toString" | "toLocaleString" => Value::BuiltinFunction(BuiltinFunction::new_kind(
+            "toString" => Value::BuiltinFunction(BuiltinFunction::new_kind(
                 BuiltinFunctionKind::BigIntToString,
+            )),
+            "toLocaleString" => Value::BuiltinFunction(BuiltinFunction::new_kind(
+                BuiltinFunctionKind::BigIntToLocaleString,
             )),
             "valueOf" => Value::BuiltinFunction(BuiltinFunction::new_kind(
                 BuiltinFunctionKind::BigIntValueOf,
@@ -5807,21 +5918,11 @@ impl InterpreterCore {
             );
             return Ok(());
         };
-        let return_method = match &receiver {
-            Value::Generator(_) => Some(Value::BuiltinFunction(BuiltinFunction::new_kind(
-                BuiltinFunctionKind::GeneratorReturn,
-            ))),
-            Value::Iterator(_) => None,
-            other => match self.iterator_carrier_backing_id(other, "iterator receiver")? {
-                Some(object_id) => self.optional_callable_property(
-                    Some(module),
-                    object_id,
-                    "return",
-                    receiver.clone(),
-                )?,
-                None => None,
-            },
-        };
+        let return_method = self.iterator_protocol_method(
+            module,
+            receiver.clone(),
+            &RuntimePropertyKey::String(JsString::from("return")),
+        )?;
         let Some(return_method) = return_method else {
             self.record_iterator_close_event(
                 trace_index,
@@ -5845,7 +5946,13 @@ impl InterpreterCore {
                 lookup_label,
             );
         let result = match invocation {
-            Ok((result, _label)) => result,
+            Ok((result, label)) => {
+                // Validating the callback result is observable even when it
+                // is rejected. Preserve its provenance on the TypeError path.
+                self.join_into_pending_hostcall_result_label(Some(label))?;
+                self.observe_scoped_callback_result()?;
+                result
+            }
             Err(error) => {
                 if callback_started {
                     self.record_iterator_close_event(
@@ -6086,18 +6193,10 @@ impl InterpreterCore {
                 exotic @ (Value::Promise(_)
                 | Value::Generator(_)
                 | Value::AsyncGeneratorObject(_)
-                | Value::Iterator(_)) => match match module {
-                    Some(module) => self.exotic_prototype_override(module, exotic)?,
-                    None => None,
-                } {
-                    Some(prototype) => Value::Object(prototype),
-                    None => {
-                        let name = self
-                            .exotic_intrinsic_prototype_name(exotic)
-                            .expect("an exotic value has an intrinsic prototype");
-                        Value::Object(self.ensure_builtin_prototype(name)?)
-                    }
-                },
+                | Value::Iterator(_)) => {
+                    let link = self.exotic_prototype_link(module, exotic)?;
+                    self.prototype_value_for_link(module, link)
+                }
                 _ => return Ok(false),
             };
             if next == *needle
@@ -7033,7 +7132,9 @@ impl InterpreterCore {
                 | CryptoObjectState::SignActive { .. }
                 | CryptoObjectState::SignFinalized { .. }
                 | CryptoObjectState::VerifyActive { .. }
-                | CryptoObjectState::VerifyFinalized { .. },
+                | CryptoObjectState::VerifyFinalized { .. }
+                | CryptoObjectState::SignatureActive { .. }
+                | CryptoObjectState::SignatureFinalized { .. },
                 "update",
             ) => BuiltinFunctionKind::CryptoUpdate,
             (
@@ -7058,6 +7159,28 @@ impl InterpreterCore {
                 | CryptoObjectState::HmacFinalized { .. },
                 "digest",
             ) => BuiltinFunctionKind::CryptoDigest,
+            (
+                CryptoObjectState::SignatureActive {
+                    direction: CryptoSignatureDirection::Sign,
+                    ..
+                }
+                | CryptoObjectState::SignatureFinalized {
+                    direction: CryptoSignatureDirection::Sign,
+                    ..
+                },
+                "sign",
+            ) => BuiltinFunctionKind::CryptoSignFinal,
+            (
+                CryptoObjectState::SignatureActive {
+                    direction: CryptoSignatureDirection::Verify,
+                    ..
+                }
+                | CryptoObjectState::SignatureFinalized {
+                    direction: CryptoSignatureDirection::Verify,
+                    ..
+                },
+                "verify",
+            ) => BuiltinFunctionKind::CryptoVerifyFinal,
             (
                 CryptoObjectState::HashActive { .. } | CryptoObjectState::HashFinalized { .. },
                 "copy",
@@ -8273,7 +8396,7 @@ impl InterpreterCore {
     /// grouped by `callbackfn(value, index)`, in first-seen order of the
     /// keys. Object.groupBy keys by ToPropertyKey into a null-prototype
     /// object of arrays; Map.groupBy keys by SameValueZero into a Map of
-    /// arrays. Every item is read before the first callback runs.
+    /// arrays. Each callback and key conversion runs before the next step.
     pub(super) fn group_by_builtin(
         &mut self,
         module: Option<&Ir3Module>,
@@ -8294,137 +8417,156 @@ impl InterpreterCore {
                 got: callback.type_name().to_string(),
             });
         }
-        let list = self.iterable_to_array(
-            module,
-            RegRange {
-                start: args.start,
-                count: args.count.min(1),
-            },
-        )?;
-        let mut label = self.join_arg_range_label(args)?;
-        if let Some(exec_ctx) = self.active_execution_context_label() {
-            label = label.join(exec_ctx);
-        }
-        if let Some(source_label) = self.take_pending_hostcall_result_label() {
-            label = label.join(&source_label);
-        }
-        let Value::Object(list_id) = list else {
-            return Err(InterpreterError::InternalError {
-                details: "groupBy item list is not an array".to_string(),
-            });
-        };
-        if let Some(list_label) = self.object_mutation_labels.get(&list_id) {
-            label = label.join(list_label);
-        }
-        struct GroupByBucket {
-            identity: String,
-            key: Value,
-            members: Vec<(Value, Label)>,
-        }
-        let values = self.array_like_values(list_id)?;
-        let mut groups: Vec<GroupByBucket> = Vec::new();
-        for (index, value) in values.into_iter().enumerate() {
-            let elem_key = RuntimePropertyKey::String(JsString::from(index.to_string()));
-            let item_label = label.join(&self.runtime_property_label(list_id, &elem_key));
-            let arg_label = (item_label != Label::Public).then(|| item_label.clone());
-            let (key, callback_label) = self.invoke_inline_method_call_with_argument_label(
-                module,
-                callback.clone(),
-                Value::Undefined,
-                vec![
-                    value.clone(),
-                    Value::Int(i64::try_from(index).unwrap_or(i64::MAX)),
-                ],
-                arg_label,
-            )?;
-            label = label.join(&callback_label);
-            let key = if into_map {
-                Self::collection_canonical_member(key)
+        self.scoped_conversion(|core| {
+            let context = core.join_arg_range_label(args)?;
+            core.json_observe_label(context)?;
+            let outcome = core.group_by_iterable(module, items, callback, into_map);
+            core.observe_scoped_callback_result()?;
+            match outcome {
+                Err(error) if Self::js_catchable_error_name(&error).is_some() => {
+                    Err(core.scoped_native_error(&error)?)
+                }
+                Err(error @ InterpreterError::UncaughtException { .. }) => {
+                    let label = core.json_parse_context_label()?;
+                    core.join_pending_exception_label(&label)?;
+                    Err(error)
+                }
+                other => other,
+            }
+        })
+    }
+
+    fn group_by_iterable(
+        &mut self,
+        module: Option<&Ir3Module>,
+        items: Value,
+        callback: Value,
+        into_map: bool,
+    ) -> Result<Value, InterpreterError> {
+        let iterator = if let Some(module) = module {
+            let symbol = RuntimePropertyKey::Symbol(WellKnownSymbol::Iterator.id());
+            let mut method = self.iterator_protocol_method(module, items.clone(), &symbol)?;
+            self.observe_scoped_callback_result()?;
+            // String iteration is virtual until its prototype method is
+            // materialized. Preserve a replacement or explicit nullish value.
+            if method.is_none() && matches!(items, Value::Str(_)) {
+                let prototype = self.ensure_builtin_prototype("String")?;
+                if !self.array_from_has_explicit_iterator(prototype)?
+                    && !self.canonical_virtual_property_deleted("String", &symbol)
+                {
+                    method = Some(Value::BuiltinFunction(BuiltinFunction::string_iterator()));
+                }
+            }
+            if let Some(method) = method {
+                let context = self.json_parse_context_label()?;
+                let (receiver, label) = self.invoke_inline_method_call_with_argument_label(
+                    Some(module),
+                    method,
+                    items.clone(),
+                    Vec::new(),
+                    Some(context),
+                )?;
+                self.json_observe_label(label)?;
+                let init = self.prepare_custom_iterator_result(module, receiver)?;
+                self.init_iterator_from_state(items, init, IterationKind::ForOf)?
+            } else if let Value::Object(object) = &items
+                && ["Set", "Map"].iter().any(|kind| {
+                    self.collection_storage_id(*object, kind).is_some()
+                        && self.collection_iterates_intrinsically(*object, kind)
+                })
+            {
+                // Native collections can have an implicit iterator. Its live
+                // cursor observes insertions and deletions by the callback.
+                self.init_for_of_iterator(Some(module), items)?
             } else {
-                self.clear_pending_hostcall_result_label();
-                let coerced = self.coerce_runtime_property_key(module, key)?;
-                if let Some(coercion_label) = self.take_pending_hostcall_result_label() {
-                    label = label.join(&coercion_label);
-                }
-                coerced
+                return Err(InterpreterError::TypeError {
+                    expected: "iterable groupBy items".to_string(),
+                    got: "missing Symbol.iterator method".to_string(),
+                });
+            }
+        } else {
+            self.init_for_of_iterator(None, items)?
+        };
+        self.observe_scoped_callback_result()?;
+        let (result, storage) = if into_map {
+            self.alloc_empty_map()?
+        } else {
+            let object = self.alloc_object_with_prototype(None)?;
+            self.store_prototype_link(object, None);
+            (object, object)
+        };
+        let mut index = 0_i64;
+        loop {
+            self.json_charge_work()?;
+            if index == 9_007_199_254_740_991 {
+                let error = InterpreterError::TypeError {
+                    expected: "groupBy index below the safe-integer limit".to_string(),
+                    got: index.to_string(),
+                };
+                return self.array_from_close_after_error(module, iterator, error);
+            }
+            let element = self
+                .with_gc_nested_request(vec![Value::Object(result), iterator.clone()], |core| {
+                    core.advance_for_of_iterator(module, iterator.clone())
+                })?;
+            self.observe_scoped_callback_result()?;
+            let Some(element) = element else {
+                return Ok(Value::Object(result));
             };
-            let identity = Self::collection_key_repr(&key);
-            match groups.iter_mut().find(|bucket| bucket.identity == identity) {
-                Some(bucket) => bucket.members.push((value, item_label)),
-                None => groups.push(GroupByBucket {
-                    identity,
-                    key,
-                    members: vec![(value, item_label)],
-                }),
+            let grouped = self.with_gc_nested_request(
+                vec![Value::Object(result), iterator.clone(), element.clone()],
+                |core| {
+                    core.json_observe_reachable_value(&element)?;
+                    let context = core.json_parse_context_label()?;
+                    let (key, label) = core.invoke_inline_method_call_with_argument_label(
+                        module,
+                        callback.clone(),
+                        Value::Undefined,
+                        vec![element.clone(), Value::Int(index)],
+                        Some(context),
+                    )?;
+                    core.json_observe_label(label)?;
+                    let key = if into_map {
+                        RuntimePropertyKey::String(JsString::from(Self::collection_key_repr(&key)))
+                    } else {
+                        let key = core.coerce_runtime_property_key(module, key)?;
+                        core.observe_scoped_callback_result()?;
+                        core.executable_property_key_from_value(&key)
+                    };
+                    core.append_group_member(storage, key, element)
+                },
+            );
+            if let Err(error) = grouped {
+                return self.array_from_close_after_error(module, iterator, error);
             }
+            index += 1;
         }
-        if into_map {
-            let (map_id, entries_id) = self.alloc_empty_map()?;
-            let mut map_label = label.clone();
-            for GroupByBucket { key, members, .. } in groups {
-                let member_values: Vec<Value> =
-                    members.iter().map(|(value, _)| value.clone()).collect();
-                let array = self.alloc_array_from_values(&member_values)?;
-                let mut group_label = label.clone();
-                for (elem_idx, (_, elem_label)) in members.iter().enumerate() {
-                    let effective_elem = label.join(elem_label);
-                    group_label = group_label.join(&effective_elem);
-                    if effective_elem != Label::Public {
-                        let elem_key =
-                            RuntimePropertyKey::String(JsString::from(elem_idx.to_string()));
-                        self.set_own_runtime_property_label(array, &elem_key, &effective_elem)?;
-                    }
-                }
-                if label != Label::Public {
-                    let length_key = RuntimePropertyKey::String(JsString::from("length"));
-                    self.set_own_runtime_property_label(array, &length_key, &label)?;
-                }
-                if group_label != Label::Public {
-                    self.join_object_mutation_label(array, &group_label)?;
-                    map_label = map_label.join(&group_label);
-                }
-                self.map_collection_set(map_id, key, Value::Object(array))?;
+    }
+
+    /// Both result kinds already own indexed, insertion-ordered storage.
+    /// The group arrays remain private while callbacks run. Lookups require
+    /// no scan of previous groups and never consult a guest prototype.
+    fn append_group_member(
+        &mut self,
+        storage: ObjectId,
+        key: RuntimePropertyKey,
+        element: Value,
+    ) -> Result<(), InterpreterError> {
+        let array = match self.heap[storage.0 as usize].own_runtime_property_value(&key) {
+            Some(Value::Object(array)) => array,
+            _ => {
+                let array = self.alloc_array_with_length(0)?;
+                self.set_object_runtime_property(storage, key, Value::Object(array))?;
+                array
             }
-            if map_label != Label::Public {
-                self.join_object_mutation_label(map_id, &map_label)?;
-                self.join_object_mutation_label(entries_id, &map_label)?;
-                self.join_into_pending_hostcall_result_label(Some(map_label))?;
-            }
-            return Ok(Value::Object(map_id));
-        }
-        let object = self.alloc_object_with_prototype(None)?;
-        self.store_prototype_link(object, None);
-        for GroupByBucket { key, members, .. } in groups {
-            let member_values: Vec<Value> =
-                members.iter().map(|(value, _)| value.clone()).collect();
-            let array = self.alloc_array_from_values(&member_values)?;
-            let mut group_label = label.clone();
-            for (elem_idx, (_, elem_label)) in members.iter().enumerate() {
-                let effective_elem = label.join(elem_label);
-                group_label = group_label.join(&effective_elem);
-                if effective_elem != Label::Public {
-                    let elem_key = RuntimePropertyKey::String(JsString::from(elem_idx.to_string()));
-                    self.set_own_runtime_property_label(array, &elem_key, &effective_elem)?;
-                }
-            }
-            if label != Label::Public {
-                let length_key = RuntimePropertyKey::String(JsString::from("length"));
-                self.set_own_runtime_property_label(array, &length_key, &label)?;
-            }
-            if group_label != Label::Public {
-                self.join_object_mutation_label(array, &group_label)?;
-            }
-            let key = self.executable_property_key_from_value(&key);
-            self.set_object_runtime_property(object, key.clone(), Value::Object(array))?;
-            if group_label != Label::Public {
-                self.set_own_runtime_property_label(object, &key, &group_label)?;
-            }
-        }
-        if label != Label::Public {
-            self.join_object_mutation_label(object, &label)?;
-            self.join_into_pending_hostcall_result_label(Some(label))?;
-        }
-        Ok(Value::Object(object))
+        };
+        let index = self.array_like_length(array)?;
+        let length =
+            u32::try_from(index.saturating_add(1)).map_err(|_| InterpreterError::RangeError {
+                message: "Invalid array length".to_string(),
+            })?;
+        self.json_store_parsed_property(array, JsString::from(index.to_string()), element)?;
+        self.json_finalize_array_len(array, length)
     }
 
     pub(super) fn set_collection_add(
@@ -8448,6 +8590,27 @@ impl InterpreterCore {
             return v.clone();
         }
         Value::Undefined
+    }
+
+    /// A public reference or cached method cannot erase the provenance of a
+    /// collection's private entries. Observe the owner before reading either a
+    /// value or membership, including absent keys and exhausted iterators.
+    pub(super) fn observe_collection_state_label(
+        &mut self,
+        collection_id: ObjectId,
+    ) -> Result<(), InterpreterError> {
+        let Some(label) = self.object_mutation_labels.get(&collection_id) else {
+            return Ok(());
+        };
+        let label = self.clone_dominant_label_with_temporary_budget(
+            self.pending_hostcall_result_label
+                .as_ref()
+                .unwrap_or(&Label::Public),
+            label,
+            0,
+        )?;
+        self.replace_pending_hostcall_result_label(Some(label))?;
+        self.observe_scoped_callback_result()
     }
 
     pub(super) fn collection_has(&self, obj_id: ObjectId, type_tag: &str, key: &Value) -> bool {
@@ -8780,9 +8943,9 @@ impl InterpreterCore {
         }
     }
 
-    /// ProxyCreate's target (ES2020 9.5.14 step 1): an object, or a function
-    /// (bd-9vouw.132), whose own-property storage the proxy record's target
-    /// slot then holds, returned with the function itself.
+    /// ProxyCreate's target (ES2020 9.5.14 step 1): any supported object.
+    /// Runtime carriers use their authoritative property backing for internal
+    /// methods while retaining the original value for trap arguments and GC.
     pub(super) fn read_proxy_target_argument(
         &mut self,
         module: Option<&Ir3Module>,
@@ -8797,7 +8960,7 @@ impl InterpreterCore {
         if let Value::Object(object_id) = target {
             return Ok((object_id, None));
         }
-        if target.is_callable()
+        if target.is_object_like()
             && let Some(storage) = self.own_property_holder(module, &target, true)?
         {
             return Ok((storage, Some(target)));
@@ -8808,18 +8971,28 @@ impl InterpreterCore {
         })
     }
 
-    /// The value guest code holds for a new proxy: the record itself over an
-    /// object target, a callable proxy over a function target.
+    /// Retain the target's original identity independently of its property
+    /// backing. Only a callable target gives the Proxy a [[Call]] method.
     pub(super) fn proxy_value(
         &mut self,
         proxy_id: ObjectId,
-        call_target: Option<Value>,
+        original_target: Option<Value>,
     ) -> Result<Value, InterpreterError> {
-        let Some(call_target) = call_target else {
+        let Some(original_target) = original_target else {
             return Ok(Value::Object(proxy_id));
         };
-        self.set_object_property(proxy_id, PROXY_CALL_TARGET_SLOT.to_string(), call_target)?;
-        Ok(Self::callable_proxy_value(proxy_id))
+        let callable = original_target.is_callable();
+        // Keep the existing private slot name for record compatibility.
+        self.set_object_property(
+            proxy_id,
+            PROXY_CALL_TARGET_SLOT.to_string(),
+            original_target,
+        )?;
+        Ok(if callable {
+            Self::callable_proxy_value(proxy_id)
+        } else {
+            Value::Object(proxy_id)
+        })
     }
 
     /// The callable proxy value of a proxy record over a function.
@@ -8853,8 +9026,8 @@ impl InterpreterCore {
             })
     }
 
-    /// The callable target of a proxy record over a function.
-    pub(super) fn proxy_call_target(&self, proxy_id: ObjectId) -> Option<Value> {
+    /// The original runtime carrier behind a Proxy's property backing.
+    pub(super) fn proxy_original_target(&self, proxy_id: ObjectId) -> Option<Value> {
         self.heap
             .get(proxy_id.0 as usize)?
             .properties
@@ -8862,17 +9035,23 @@ impl InterpreterCore {
             .cloned()
     }
 
-    /// The target a trap receives: the function for a callable proxy (whose
-    /// target slot holds the function's property storage), else the object.
+    /// Callable-only operations must not classify a Promise, generator or
+    /// iterator as a function merely because it has a retained target value.
+    pub(super) fn proxy_call_target(&self, proxy_id: ObjectId) -> Option<Value> {
+        self.proxy_original_target(proxy_id)
+            .filter(Value::is_callable)
+    }
+
+    /// Every trap receives the original target, never its property backing.
     pub(super) fn proxy_trap_target(&self, proxy_id: ObjectId, target: ObjectId) -> Value {
-        self.proxy_call_target(proxy_id)
+        self.proxy_original_target(proxy_id)
             .unwrap_or(Value::Object(target))
     }
 
     pub(super) fn proxy_record(
         &self,
         object_id: ObjectId,
-    ) -> Result<Option<(ObjectId, ObjectId, bool)>, InterpreterError> {
+    ) -> Result<Option<(ObjectId, Value, bool)>, InterpreterError> {
         // Every property access asks; build the error only when it fails.
         let Some(object) = self.heap.get(object_id.0 as usize) else {
             return Err(InterpreterError::ObjectNotFound { id: object_id.0 });
@@ -8891,7 +9070,7 @@ impl InterpreterCore {
             }
         };
         let handler = match object.properties.get(PROXY_HANDLER_SLOT) {
-            Some(Value::Object(handler)) => *handler,
+            Some(handler) if handler.is_object_like() => handler.clone(),
             other => {
                 return Err(InterpreterError::TypeError {
                     expected: "well-formed Proxy handler slot".to_string(),
@@ -8936,7 +9115,7 @@ impl InterpreterCore {
     pub(super) fn active_proxy_record(
         &self,
         object_id: ObjectId,
-    ) -> Result<Option<(ObjectId, ObjectId)>, InterpreterError> {
+    ) -> Result<Option<(ObjectId, Value)>, InterpreterError> {
         match self.proxy_record(object_id)? {
             Some((_target, _handler, true)) => Err(InterpreterError::TypeError {
                 expected: "active Proxy object".to_string(),
@@ -8950,8 +9129,17 @@ impl InterpreterCore {
     pub(super) fn create_proxy_object(
         &mut self,
         target: ObjectId,
-        handler: ObjectId,
+        handler: Value,
     ) -> Result<ObjectId, InterpreterError> {
+        // ProxyCreate accepts every ECMAScript object as its handler. Keep
+        // the original value, not its property backing: getters and traps
+        // observe this identity, and creation must not read a revoked handler.
+        if !handler.is_object_like() {
+            return Err(InterpreterError::TypeError {
+                expected: "Proxy handler object".to_string(),
+                got: handler.type_name().to_string(),
+            });
+        }
         let proxy_id = self.alloc_object_with_prototype(None)?;
         self.set_object_brand(proxy_id, PROXY_TYPE_TAG)?;
         self.set_object_property(
@@ -8959,11 +9147,7 @@ impl InterpreterCore {
             PROXY_TARGET_SLOT.to_string(),
             Value::Object(target),
         )?;
-        self.set_object_property(
-            proxy_id,
-            PROXY_HANDLER_SLOT.to_string(),
-            Value::Object(handler),
-        )?;
+        self.set_object_property(proxy_id, PROXY_HANDLER_SLOT.to_string(), handler)?;
         self.set_object_property(proxy_id, PROXY_REVOKED_SLOT.to_string(), Value::Bool(false))?;
         Ok(proxy_id)
     }
@@ -8984,7 +9168,7 @@ impl InterpreterCore {
     pub(super) fn proxy_trap_value(
         &mut self,
         module: Option<&Ir3Module>,
-        handler_id: ObjectId,
+        handler: &Value,
         trap_name: &str,
     ) -> Result<Option<Value>, InterpreterError> {
         self.json_charge_work()?;
@@ -8996,7 +9180,7 @@ impl InterpreterCore {
             });
         }
         self.proxy_trap_lookup_depth = depth + 1;
-        let result = self.proxy_trap_value_inner(module, handler_id, trap_name);
+        let result = self.proxy_trap_value_inner(module, handler, trap_name);
         self.proxy_trap_lookup_depth = depth;
         result
     }
@@ -9004,25 +9188,17 @@ impl InterpreterCore {
     pub(super) fn proxy_trap_value_inner(
         &mut self,
         module: Option<&Ir3Module>,
-        handler_id: ObjectId,
+        handler: &Value,
         trap_name: &str,
     ) -> Result<Option<Value>, InterpreterError> {
         let key = RuntimePropertyKey::String(JsString::from(trap_name));
-        if self.active_inline_callback_context_label.is_some() {
-            self.reflect_observe_selected_property(handler_id, &key)?;
-        }
-        let result = self.prototype_chain_get_with_receiver(
-            module,
-            handler_id,
-            trap_name,
-            Value::Object(handler_id),
-        );
+        // The shared value-aware Get preserves callable/exotic receivers,
+        // their separately stored prototype links, and selection provenance.
+        let result = self.iterator_protocol_value_property(module, handler.clone(), &key);
         self.observe_scoped_callback_result()?;
         match result? {
             Value::Undefined | Value::Null => Ok(None),
-            trap @ (Value::Function(_) | Value::Closure(_) | Value::BuiltinFunction(_)) => {
-                Ok(Some(trap))
-            }
+            trap if trap.is_callable() => Ok(Some(trap)),
             other => Err(InterpreterError::TypeError {
                 expected: format!("callable Proxy.{trap_name} trap or undefined"),
                 got: other.type_name().to_string(),
@@ -9033,14 +9209,14 @@ impl InterpreterCore {
     pub(super) fn invoke_proxy_trap(
         &mut self,
         module: Option<&Ir3Module>,
-        handler_id: ObjectId,
+        handler: Value,
         trap_name: &str,
         arguments: Vec<Value>,
     ) -> Result<Option<Value>, InterpreterError> {
-        let Some(trap) = self.proxy_trap_value(module, handler_id, trap_name)? else {
+        let Some(trap) = self.proxy_trap_value(module, &handler, trap_name)? else {
             return Ok(None);
         };
-        self.call_proxy_trap(module, handler_id, trap_name, trap, arguments)
+        self.call_proxy_trap(module, handler, trap_name, trap, arguments)
             .map(Some)
     }
 
@@ -9049,20 +9225,18 @@ impl InterpreterCore {
     pub(super) fn call_proxy_trap(
         &mut self,
         module: Option<&Ir3Module>,
-        handler_id: ObjectId,
+        handler: Value,
         trap_name: &str,
         trap: Value,
         arguments: Vec<Value>,
     ) -> Result<Value, InterpreterError> {
-        self.call_proxy_trap_with_argument_label(
-            module, handler_id, trap_name, trap, arguments, None,
-        )
+        self.call_proxy_trap_with_argument_label(module, handler, trap_name, trap, arguments, None)
     }
 
     pub(super) fn call_proxy_trap_with_argument_label(
         &mut self,
         module: Option<&Ir3Module>,
-        handler_id: ObjectId,
+        handler: Value,
         trap_name: &str,
         trap: Value,
         arguments: Vec<Value>,
@@ -9075,7 +9249,7 @@ impl InterpreterCore {
         let (value, label) = self.invoke_inline_method_call_with_argument_label(
             Some(module),
             trap,
-            Value::Object(handler_id),
+            handler,
             arguments,
             argument_label,
         )?;
@@ -9093,7 +9267,7 @@ impl InterpreterCore {
     pub(super) fn callable_proxy_parts(
         &self,
         builtin: &BuiltinFunction,
-    ) -> Result<(ObjectId, ObjectId, Value), InterpreterError> {
+    ) -> Result<(ObjectId, Value, Value), InterpreterError> {
         let proxy = Self::callable_proxy_record_id(builtin)?;
         let (_target, handler) =
             self.active_proxy_record(proxy)?
@@ -9128,7 +9302,7 @@ impl InterpreterCore {
             arguments.push(self.builtin_arg(args, index)?.unwrap_or(Value::Undefined));
         }
         let label = self.join_arg_range_label(args)?;
-        if let Some(trap) = self.proxy_trap_value(Some(module), handler, "apply")? {
+        if let Some(trap) = self.proxy_trap_value(Some(module), &handler, "apply")? {
             let list = self.alloc_array_from_values(&arguments)?;
             return self.call_proxy_trap(
                 Some(module),
@@ -9183,7 +9357,7 @@ impl InterpreterCore {
             arguments.push(self.builtin_arg(args, index)?.unwrap_or(Value::Undefined));
         }
         let label = self.join_arg_range_label(args)?;
-        if let Some(trap) = self.proxy_trap_value(Some(module), handler, "construct")? {
+        if let Some(trap) = self.proxy_trap_value(Some(module), &handler, "construct")? {
             let list = self.alloc_array_from_values(&arguments)?;
             self.join_object_mutation_label(list, &label)?;
             let context_label = self.join_owned_label_with_temporary_budget(label, callee_label)?;
@@ -9812,15 +9986,22 @@ impl InterpreterCore {
             if Self::array_index_past_fixed_length(receiver_object, key) {
                 return Ok(false);
             }
-            if let Some(kept_length) =
-                self.array_length_kept_by_nonconfigurable(receiver_id, key, &value)?
-            {
-                self.set_object_runtime_property(
+            if receiver_object.is_array && key.as_str() == Some("length") {
+                // OrdinarySet has accepted the receiver's writable data
+                // property. Its [[DefineOwnProperty]] now owns ArraySetLength,
+                // including observable coercion and attributes changed by it.
+                // This covers Reflect.set, Object.assign and borrowed array
+                // writes as well as direct assignment and Proxy forwarding.
+                return self.proxy_aware_define_own_property(
+                    module,
                     receiver_id,
                     key.clone(),
-                    Value::Int(kept_length),
-                )?;
-                return Ok(false);
+                    PropertyDescriptorFields {
+                        value: Some(value),
+                        ..PropertyDescriptorFields::default()
+                    },
+                    depth + 1,
+                );
             }
             if let Some(context_label) = self.active_inline_callback_context_label.clone() {
                 let existing = self.own_stored_runtime_property_label(receiver_id, key);
@@ -9952,6 +10133,7 @@ impl InterpreterCore {
                     || self.prototype_getter_at(id, key).is_some()
                     || (key.as_str().is_some_and(is_legacy_regexp_static)
                         && self.is_regexp_constructor_backing(id))
+                    || self.canonical_prototype_virtual_property(id, key).is_some()
                 {
                     return Ok(true);
                 }
@@ -10684,14 +10866,13 @@ impl InterpreterCore {
             self.set_own_runtime_property_label(target_id, &key, &label)?;
         }
         if use_target_set {
-            if !self.proxy_aware_set_runtime_property(
-                module,
-                target_id,
-                &key,
-                value,
-                Value::Object(target_id),
-                0,
-            )? {
+            // A backing stores properties for its original callable/native
+            // value. Set must expose that value to setters and Proxy traps;
+            // recovering its identity here does not invoke guest code.
+            let receiver = self.prototype_value_for_link(module, Some(target_id));
+            if !self
+                .proxy_aware_set_runtime_property(module, target_id, &key, value, receiver, 0)?
+            {
                 return Err(InterpreterError::TypeError {
                     expected: "successful Object.assign property write".to_string(),
                     got: key.diagnostic(),
@@ -10993,7 +11174,8 @@ impl InterpreterCore {
     }
 
     /// Whether the object or its prototype chain defines a guest `toString` /
-    /// `valueOf` method or any `@@toPrimitive` property (bd-9vouw.37).
+    /// `valueOf` method, an array's `join`, any `@@toPrimitive` property, or
+    /// a Proxy boundary that requires observable conversion (bd-9vouw.37).
     pub(super) fn object_has_user_conversion_hook(&self, object_id: ObjectId) -> bool {
         let to_primitive = WellKnownSymbol::ToPrimitive.id();
         // A Date converts through Date.prototype[@@toPrimitive]: the
@@ -11005,12 +11187,36 @@ impl InterpreterCore {
             .heap
             .get(object_id.0 as usize)
             .is_some_and(|object| object.brand() == Some("Date"));
+        let is_array = self
+            .heap
+            .get(object_id.0 as usize)
+            .is_some_and(|object| object.is_array);
+        // An explicit alternative prototype may omit Array.prototype's
+        // conversion methods. Only its canonical link proves direct joining.
+        if is_array
+            && let Some(prototype) = self
+                .heap
+                .get(object_id.0 as usize)
+                .and_then(|object| object.prototype)
+            && self.builtin_prototypes.get("Array") != Some(&prototype)
+        {
+            return true;
+        }
+        // Deleting either intrinsic changes the ordinary conversion:
+        // toString falls through to Object.prototype's method, while a
+        // missing join selects that same intrinsic fallback.
+        if is_array
+            && (self.canonical_virtual_name_deleted("Array", "join")
+                || self.canonical_virtual_name_deleted("Array", "toString"))
+        {
+            return true;
+        }
         let object_prototype = self.builtin_prototypes.get("Object").copied();
         let mut reaches_object_prototype = false;
         let mut to_primitive_seen = false;
         let mut current = Some(object_id);
-        // Bounded like the other prototype walks; a longer chain keeps the
-        // non-observable conversion.
+        // Bound the metadata walk. An incomplete proof must use observable
+        // conversion, which applies the ordinary property traversal limit.
         for _ in 0..128 {
             let Some(id) = current else {
                 break;
@@ -11018,6 +11224,12 @@ impl InterpreterCore {
             let Some(object) = self.heap.get(id.0 as usize) else {
                 break;
             };
+            // This is only a metadata proof for the non-observable path.
+            // Do not invoke getters or traps here: conversion performs each
+            // Get once. A Proxy link can supply or revoke any method.
+            if object.brand() == Some(PROXY_TYPE_TAG) {
+                return true;
+            }
             reaches_object_prototype |= Some(id) == object_prototype;
             // The intrinsic prototypes supply their conversion methods
             // virtually, so a stored `toString` or `valueOf` is the program's:
@@ -11025,8 +11237,12 @@ impl InterpreterCore {
             // number) and an accessor, which only the generic path reads.
             // `{ valueOf: null, toString: null } + ''` is a TypeError; the
             // engine's string form answered "[object Object]".
+            // Array.prototype.toString also performs Get("join"): an own
+            // or inherited override, including a non-callable value, must
+            // reach that algorithm instead of the direct array join.
             if object.properties.contains_key("toString")
                 || object.properties.contains_key("valueOf")
+                || (is_array && object.properties.contains_key("join"))
             {
                 return true;
             }
@@ -11062,7 +11278,7 @@ impl InterpreterCore {
         if current.is_none() && !reaches_object_prototype {
             return true;
         }
-        is_date && !to_primitive_seen
+        current.is_some() || (is_date && !to_primitive_seen)
     }
 
     /// Route an error raised while a reentrant instruction ran guest code: a
@@ -11277,60 +11493,14 @@ impl InterpreterCore {
                     }
                     None => self.ordinary_to_primitive(module, object_id, &value, prefer_string)?,
                 }
-            } else if value.is_callable() {
-                // Functions have no @@toPrimitive, so OrdinaryToPrimitive
-                // reaches Function.prototype.toString unless the function
-                // has its own `toString`/`valueOf` (Object.prototype.valueOf
-                // returns the function itself and is skipped).
-                let names = if prefer_string {
-                    ["toString", "valueOf"]
-                } else {
-                    ["valueOf", "toString"]
-                };
-                let backing = match module {
-                    Some(module) => self.function_own_property_object(module, &value)?,
-                    None => None,
-                };
-                let mut primitive = None;
-                for name in names {
-                    let own = backing.and_then(|backing| {
-                        self.heap
-                            .get(backing.0 as usize)
-                            .and_then(|object| object.properties.get(name).cloned())
-                    });
-                    let Some(method) = own.filter(Value::is_callable) else {
-                        if name == "toString" {
-                            primitive =
-                                Some(Value::str(self.function_native_source_text(module, &value)));
-                            break;
-                        }
-                        continue;
-                    };
-                    let (result, label) = self.invoke_inline_method_call_with_argument_label(
-                        module,
-                        method,
-                        value.clone(),
-                        Vec::new(),
-                        None,
-                    )?;
-                    let label = self
-                        .pending_hostcall_result_label
-                        .as_ref()
-                        .unwrap_or(&Label::Public)
-                        .join(&label);
-                    self.replace_pending_hostcall_result_label(Some(label))?;
-                    self.observe_scoped_callback_result()?;
-                    if !result.is_object_like() {
-                        primitive = Some(result);
-                        break;
-                    }
-                }
-                primitive.ok_or_else(|| InterpreterError::TypeError {
-                    expected: "primitive conversion result".to_string(),
-                    got: "object from both conversion methods".to_string(),
-                })?
             } else if let Some(module) = module {
+                // Callable and exotic carriers share observable GetMethod
+                // and OrdinaryToPrimitive, including inherited accessors.
                 self.exotic_to_primitive(module, value, hint)?
+            } else if value.is_callable() {
+                // Internal callers without a program cannot run guest hooks.
+                // Preserve their existing native-function text fallback.
+                Value::str(self.function_native_source_text(None, &value))
             } else {
                 // No program to run a conversion method in: the builtinTag
                 // Object.prototype.toString would answer.
@@ -11341,12 +11511,9 @@ impl InterpreterCore {
         })
     }
 
-    /// ES2020 7.1.1 ToPrimitive of a promise, generator, async generator or
-    /// iterator value (no property storage of its own): @@toPrimitive, else
-    /// OrdinaryToPrimitive over `toString`/`valueOf`, each read like [[Get]]
-    /// (own properties, then Promise.prototype or Object.prototype), so
-    /// `String(promise)` is "[object Promise]" through
-    /// Object.prototype.toString. These values threw a TypeError.
+    /// ES2020 7.1.1 ToPrimitive for callable and exotic carriers. Both
+    /// GetMethod(@@toPrimitive) and the ordinary fallback preserve the
+    /// original receiver through own/inherited properties and accessors.
     pub(super) fn exotic_to_primitive(
         &mut self,
         module: &Ir3Module,
@@ -11355,6 +11522,13 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         let to_primitive = RuntimePropertyKey::Symbol(WellKnownSymbol::ToPrimitive.id());
         let exotic = self.exotic_conversion_method(module, &value, &to_primitive)?;
+        self.observe_scoped_callback_result()?;
+        if !matches!(exotic, Value::Undefined | Value::Null) && !exotic.is_callable() {
+            return Err(InterpreterError::TypeError {
+                expected: "callable Symbol.toPrimitive or nullish".to_string(),
+                got: exotic.type_name().to_string(),
+            });
+        }
         if exotic.is_callable() {
             let result =
                 self.call_conversion_method(module, exotic, &value, vec![Value::str(hint)])?;
@@ -11366,7 +11540,19 @@ impl InterpreterCore {
             }
             return Ok(result);
         }
-        let names = if hint == "string" {
+        self.ordinary_value_to_primitive(module, &value, hint == "string")
+    }
+
+    /// OrdinaryToPrimitive for carriers without an ObjectId. This deliberately
+    /// does not read @@toPrimitive: Date's borrowed intrinsic must bypass it,
+    /// including when that intrinsic is reached through a bound function.
+    pub(super) fn ordinary_value_to_primitive(
+        &mut self,
+        module: &Ir3Module,
+        value: &Value,
+        prefer_string: bool,
+    ) -> Result<Value, InterpreterError> {
+        let names = if prefer_string {
             ["toString", "valueOf"]
         } else {
             ["valueOf", "toString"]
@@ -11374,13 +11560,14 @@ impl InterpreterCore {
         for name in names {
             let method = self.exotic_conversion_method(
                 module,
-                &value,
+                value,
                 &RuntimePropertyKey::String(JsString::from(name)),
             )?;
+            self.observe_scoped_callback_result()?;
             if !method.is_callable() {
                 continue;
             }
-            let result = self.call_conversion_method(module, method, &value, Vec::new())?;
+            let result = self.call_conversion_method(module, method, value, Vec::new())?;
             if !result.is_object_like() {
                 return Ok(result);
             }
@@ -11488,7 +11675,16 @@ impl InterpreterCore {
             Value::Promise(_)
             | Value::Generator(_)
             | Value::AsyncGeneratorObject(_)
-            | Value::Iterator(_) => return self.exotic_conversion_method(module, value, key),
+            | Value::Iterator(_) => {
+                let backing = self.exotic_property_base(Some(module), value)?;
+                return self.iterator_protocol_property_at_depth(
+                    Some(module),
+                    backing,
+                    key,
+                    receiver,
+                    depth,
+                );
+            }
             Value::Undefined | Value::Null => {
                 return Err(InterpreterError::TypeError {
                     expected: "object-coercible value".to_string(),
@@ -11628,6 +11824,12 @@ impl InterpreterCore {
                 self.require_resolve_paths_property(module, builtin)?
             }
             Value::BuiltinFunction(builtin)
+                if builtin.kind == BuiltinFunctionKind::IntlConstructor
+                    && name == "supportedLocalesOf" =>
+            {
+                intl::supported_locales_method(&builtin.module_specifier)
+            }
+            Value::BuiltinFunction(builtin)
                 if Self::builtin_function_property_object(builtin).is_some() =>
             {
                 let property_object =
@@ -11661,40 +11863,15 @@ impl InterpreterCore {
         Ok((!matches!(value, Value::Undefined)).then_some(value))
     }
 
-    /// [[Get]] of a conversion method on a promise, generator, async
-    /// generator or iterator value: its own properties, then Promise.prototype
-    /// (for a promise) or Object.prototype.
+    /// Conversion methods use ordinary [[Get]] with the original carrier as
+    /// receiver, including explicit null prototypes and observable accessors.
     pub(super) fn exotic_conversion_method(
         &mut self,
         module: &Ir3Module,
         value: &Value,
         key: &RuntimePropertyKey,
     ) -> Result<Value, InterpreterError> {
-        if Self::has_exotic_backing_object(value)
-            && let Some((own, _)) = self.exotic_own_property_get(module, value, key)?
-        {
-            return Ok(own);
-        }
-        if let Some(prototype) = self.exotic_prototype_override(module, value)? {
-            return self.proxy_aware_get_runtime_property(
-                Some(module),
-                prototype,
-                key,
-                value.clone(),
-                0,
-            );
-        }
-        // The intrinsic prototype is materialized for the read: it holds the
-        // built-in members, such as an array or Map iterator's `next`, which
-        // Object.prototype does not (the Set methods call `keys().next`
-        // through [[Get]], bd-9vouw.161).
-        let prototype = self
-            .exotic_intrinsic_prototype_name(value)
-            .unwrap_or("Object");
-        self.ensure_builtin_prototype(prototype)?;
-        Ok(self
-            .primitive_prototype_get(module, prototype, key, value.clone())?
-            .0)
+        self.iterator_protocol_value_property(Some(module), value.clone(), key)
     }
 
     pub(super) fn require_object_coercible(value: Value) -> Result<Value, InterpreterError> {
@@ -11864,19 +12041,37 @@ impl InterpreterCore {
     pub(super) fn reject_promise_combinator_input(
         &mut self,
         error: InterpreterError,
+        mut label: Label,
     ) -> Result<Value, InterpreterError> {
-        let (thrown, label) = if matches!(error, InterpreterError::UncaughtException { .. }) {
+        let guest_throw = matches!(error, InterpreterError::UncaughtException { .. });
+        if (!guest_throw && Self::js_catchable_error_name(&error).is_none())
+            || (guest_throw && self.pending_exception.is_none())
+        {
+            return Err(error);
+        }
+        // Preserve the dispatcher's input floor and every observation made
+        // while acquiring/advancing the iterator. Native TypeErrors carry no
+        // pending throw slot, but their rejection still depends on those reads.
+        // Join borrowed provenance before consuming a guest throw or allocating
+        // its Error object, so an admission refusal leaves the source slots live.
+        if let Some(context) = self.active_execution_context_label() {
+            label = self.join_owned_label_with_temporary_budget(label, context)?;
+        }
+        if let Some(observed) = self.pending_hostcall_result_label.as_ref() {
+            label = self.join_owned_label_with_temporary_budget(label, observed)?;
+        }
+        let thrown = if guest_throw {
+            label =
+                self.join_owned_label_with_temporary_budget(label, &self.pending_exception_label)?;
             match self.take_pending_exception_slot() {
-                Some(slot) => slot,
+                Some((thrown, _)) => thrown,
                 None => return Err(error),
             }
-        } else if Self::js_catchable_error_name(&error).is_some() {
-            (self.native_error_to_thrown_value(&error)?, Label::Public)
         } else {
-            return Err(error);
+            self.native_error_to_thrown_value(&error)?
         };
-        let promise = self.create_promise()?;
-        self.reject_promise(promise, Self::value_to_js_value(&thrown), label)?;
+        let reason = self.promise_value(&thrown)?;
+        let promise = self.create_rejected_promise(reason, label)?;
         Ok(Value::Promise(promise.0))
     }
 
@@ -12790,7 +12985,7 @@ impl InterpreterCore {
         );
         let mut inputs = match self.collect_promise_combinator_inputs(module, args) {
             Ok(inputs) => inputs,
-            Err(error) => return self.reject_promise_combinator_input(error),
+            Err(error) => return self.reject_promise_combinator_input(error, label),
         };
         // Each element goes through PromiseResolve (ES2020 25.6.4.1.1 step
         // 8.i, Promise.resolve): a thenable becomes a promise that adopts it
@@ -13494,11 +13689,8 @@ impl InterpreterCore {
         outcome
     }
 
-    /// Create a require value for the executing captured module only. Node's
-    /// arbitrary virtual bases and URL objects need an explicitly captured
-    /// route contract; accepting them here would confer another referrer's
-    /// authority or fall back to the host filesystem. Exact string metadata
-    /// covers `import.meta.url` (including query/fragment) and `__filename`.
+    /// Bind a require value to its executing module. Guest strings only
+    /// match trusted origin metadata and never choose a different referrer.
     pub(super) fn create_require(
         &mut self,
         module: &Ir3Module,
@@ -13507,7 +13699,7 @@ impl InterpreterCore {
         let origin = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         let Value::Str(origin) = origin else {
             return Err(InterpreterError::TypeError {
-                expected: "createRequire origin string for the current captured module".to_string(),
+                expected: "createRequire origin string for the current module".to_string(),
                 got: origin.type_name().to_string(),
             });
         };
@@ -13515,28 +13707,32 @@ impl InterpreterCore {
             expected: "well-formed createRequire origin string".to_string(),
             got: "unpaired UTF-16 surrogate".to_string(),
         })?;
-        let referrer = self
+        let invalid_origin = || InterpreterError::TypeError {
+            expected: "createRequire origin equal to the current module URL or absolute filename"
+                .to_string(),
+            got: "unregistered or different module origin".to_string(),
+        };
+        let id = self
             .current_module_specifier
             .as_deref()
-            .filter(|id| {
-                self.module_resolver
-                    .as_ref()
-                    .and_then(|installed| installed.resolver.source_location(id))
-                    .is_some_and(|location| location.matches_create_require_origin(origin))
-            })
-            .ok_or_else(|| InterpreterError::TypeError {
-                expected:
-                    "createRequire origin equal to the current captured URL or absolute filename"
-                        .to_string(),
-                got: "unregistered or different module origin".to_string(),
-            })?;
+            .ok_or_else(invalid_origin)?;
+        let location = self
+            .module_source_location(id)
+            .filter(|location| location.matches_create_require_origin(origin))
+            .ok_or_else(invalid_origin)?;
+        let referrer = if self.module_resolver.is_some() {
+            id
+        } else {
+            location.filename.to_str().ok_or_else(invalid_origin)?
+        };
         // Each factory call is a distinct function, including its .resolve
         // and user-defined properties. The existing builtin identity and GC
         // traversal already include bound_object; dispatch still uses only
         // the captured module_specifier. Ordinary CJS require keeps None.
         let holder_bytes = Self::estimate_heap_object_bytes(&HeapObject::new());
+        let referrer_len = referrer.len();
         let mut require = self.construct_require_builtin(referrer, holder_bytes)?;
-        self.run_pre_allocation_hook(module, AllocKind::Function, referrer.len())?;
+        self.run_pre_allocation_hook(module, AllocKind::Function, referrer_len)?;
         require.bound_object = Some(self.alloc_object_with_prototype(None)?.0);
         Ok(Value::BuiltinFunction(require))
     }
@@ -14141,6 +14337,14 @@ impl InterpreterCore {
                 "TypeError",
                 format!("Package import specifier '{specifier}' is not defined"),
             ),
+            ModuleResolutionFailureReason::InvalidPackageTarget(_)
+            | ModuleResolutionFailureReason::InvalidPackageConfig(_) => {
+                ("Error", format!("Cannot resolve '{specifier}': {reason}"))
+            }
+            ModuleResolutionFailureReason::InvalidPackageSpecifier(_) => (
+                "TypeError",
+                format!("Cannot resolve '{specifier}': {reason}"),
+            ),
             ModuleResolutionFailureReason::NativeAddonUnsupported => (
                 "Error",
                 format!("Native addon '{specifier}' cannot be loaded: {reason}"),
@@ -14606,5 +14810,205 @@ mod require_search_expansion_budget_tests {
                 .unwrap(),
             0
         );
+    }
+}
+
+#[cfg(test)]
+mod array_iterator_receiver_tests {
+    use super::*;
+    use crate::ast::ParseGoal;
+    use crate::ir_contract::Ir0Module;
+    use crate::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+    use crate::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
+
+    fn lower(source: &str) -> Ir3Module {
+        let tree = CanonicalEs2020Parser
+            .parse_with_options(
+                ParserSource {
+                    label: "array-iterator-labels.js".into(),
+                    text: source.into(),
+                },
+                ParseGoal::Script,
+                &ParserOptions::default(),
+            )
+            .expect("iterator label source parses");
+        lower_ir0_to_ir3(
+            &Ir0Module::from_syntax_tree(tree, "array-iterator-labels.js"),
+            &LoweringContext::new(
+                "array-iterator-trace",
+                "array-iterator-decision",
+                "array-iterator-policy",
+            ),
+        )
+        .expect("iterator label source lowers")
+        .ir3
+    }
+
+    fn cores() -> impl Iterator<Item = InterpreterCore> {
+        [
+            InterpreterConfig::quickjs_defaults(),
+            InterpreterConfig::v8_defaults(),
+        ]
+        .into_iter()
+        .map(|mut config| {
+            config.granted_capabilities = [
+                RuntimeCapability::VmDispatch,
+                RuntimeCapability::HeapAllocate,
+                RuntimeCapability::Builtin,
+            ]
+            .into_iter()
+            .collect();
+            InterpreterCore::new(config, "array-iterator-labels")
+        })
+    }
+
+    #[test]
+    fn callable_and_exotic_array_like_property_reads_preserve_labels() {
+        for source in [
+            "function source(a) {} source[0] = 7; source",
+            "const source = Promise.resolve(null); source.length = 1; source[0] = 7; source",
+        ] {
+            let module = lower(source);
+            for key in ["length", "0"] {
+                for mut core in cores() {
+                    let receiver = core.execute(&module).expect("source initializes").value;
+                    let backing = core
+                        .own_property_holder(Some(&module), &receiver, false)
+                        .expect("source property holder")
+                        .expect("source has backing properties");
+                    core.set_own_property_label(backing, key, &Label::Secret)
+                        .expect("property label fits");
+                    let iterator = core
+                        .array_prototype_iterator_for_receiver(receiver, "values")
+                        .expect("iterator creation");
+                    core.clear_pending_hostcall_result_label();
+                    assert_eq!(
+                        core.advance_for_of_iterator(Some(&module), iterator)
+                            .expect("iterator step"),
+                        Some(Value::Int(7)),
+                        "source: {source}, classified property: {key}"
+                    );
+                    assert_eq!(
+                        core.take_pending_hostcall_result_label(),
+                        Some(Label::Secret),
+                        "source: {source}, classified property: {key}"
+                    );
+                    assert_eq!(
+                        core.estimated_memory_bytes(),
+                        core.recompute_estimated_memory_bytes()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn array_like_length_conversion_preserves_callback_result_labels() {
+        let module = lower(
+            r#"({
+                length: { n: 1, valueOf: function () { return this.n; } },
+                0: 7
+            })"#,
+        );
+        for mut core in cores() {
+            let receiver = core.execute(&module).expect("source initializes").value;
+            let length = core
+                .iterator_protocol_value_property(
+                    Some(&module),
+                    receiver.clone(),
+                    &RuntimePropertyKey::String(JsString::from("length")),
+                )
+                .expect("length object");
+            let Value::Object(length) = length else {
+                panic!("length fixture must be an object");
+            };
+            core.set_own_property_label(length, "n", &Label::Secret)
+                .expect("conversion input label fits");
+            let iterator = core
+                .array_prototype_iterator_for_receiver(receiver, "values")
+                .expect("iterator creation");
+            core.clear_pending_hostcall_result_label();
+            assert_eq!(
+                core.advance_for_of_iterator(Some(&module), iterator)
+                    .expect("iterator step"),
+                Some(Value::Int(7))
+            );
+            assert_eq!(
+                core.take_pending_hostcall_result_label(),
+                Some(Label::Secret),
+                "length conversion's returned secret must taint the iterator step"
+            );
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn callable_conversion_preserves_getter_result_and_skipped_method_labels() {
+        for (source, classified_key) in [
+            (
+                "function n() {} n.count = 1; n[Symbol.toPrimitive] = function () { return this.count; }; n",
+                "count",
+            ),
+            (
+                "function n() {} n.hook = function () { return 1; }; Object.defineProperty(n, 'valueOf', { get: function () { return this.hook; } }); n",
+                "hook",
+            ),
+            (
+                "function n() {} n.valueOf = 7; n.toString = function () { return 1; }; n",
+                "valueOf",
+            ),
+        ] {
+            let module = lower(source);
+            for mut core in cores() {
+                let receiver = core.execute(&module).expect("source initializes").value;
+                let backing = core
+                    .own_property_holder(Some(&module), &receiver, false)
+                    .expect("callable property holder")
+                    .expect("callable owns conversion properties");
+                core.set_own_property_label(backing, classified_key, &Label::Secret)
+                    .expect("conversion property label fits");
+                core.clear_pending_hostcall_result_label();
+                assert_eq!(
+                    core.coerce_runtime_primitive(Some(&module), receiver, false)
+                        .expect("callable conversion"),
+                    Value::Int(1),
+                    "{source}"
+                );
+                assert_eq!(
+                    core.take_pending_hostcall_result_label(),
+                    Some(Label::Secret),
+                    "{source}"
+                );
+                assert_eq!(
+                    core.estimated_memory_bytes(),
+                    core.recompute_estimated_memory_bytes()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn callable_conversion_without_module_keeps_native_text_fallback() {
+        let module = lower(
+            "function n() {} n[Symbol.toPrimitive] = function () { throw 'must not run'; }; n",
+        );
+        for mut core in cores() {
+            let receiver = core.execute(&module).expect("source initializes").value;
+            for hint in ["number", "string", "default"] {
+                core.clear_pending_hostcall_result_label();
+                let result = core
+                    .coerce_runtime_primitive_with_hint(None, receiver.clone(), hint)
+                    .expect("module-free conversion retains its fallback");
+                assert!(matches!(result, Value::Str(_)), "{result:?}");
+                assert_eq!(core.take_pending_hostcall_result_label(), None);
+                assert_eq!(
+                    core.estimated_memory_bytes(),
+                    core.recompute_estimated_memory_bytes()
+                );
+            }
+        }
     }
 }

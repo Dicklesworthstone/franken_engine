@@ -227,3 +227,55 @@ fn namespace_imports_and_unrelated_locals_are_not_retargeted() {
         ExportEntry::re_export("explicit", "other", "value")
     );
 }
+
+#[test]
+fn multiple_public_names_and_cyclic_barrels_share_the_defining_local() {
+    let mut origin = source("origin", "primary");
+    origin.add_export(ExportEntry::direct("storage", "secondary"));
+    let mut a = module("a");
+    a.add_export(ExportEntry::star_re_export("origin"));
+    a.add_export(ExportEntry::star_re_export("b"));
+    let mut b = module("b");
+    b.add_export(ExportEntry::star_re_export("a"));
+    let mut consumer = module("consumer");
+    consumer.add_import(ImportEntry::new("b", "secondary", "seen"));
+
+    let mut graph = graph(vec![consumer, a, b, origin]);
+    graph.link().unwrap();
+    let mut map = build_live_bindings(&graph).unwrap();
+    map.initialize_millionths(&BindingId::new("origin", "primary"), 7)
+        .unwrap();
+    assert_eq!(
+        map.read_through_import("consumer", "seen")
+            .unwrap()
+            .value_millionths,
+        Some(7)
+    );
+    map.mutate_millionths(&BindingId::new("a", "secondary"), 8)
+        .unwrap();
+    for module in ["origin", "a", "b"] {
+        for name in ["primary", "secondary"] {
+            let id = map
+                .get_namespace(module)
+                .unwrap()
+                .get_binding(name)
+                .unwrap();
+            let cell = map.get_cell(id).unwrap();
+            assert_eq!((cell.value_millionths, cell.version), (Some(8), 2));
+        }
+    }
+}
+
+#[test]
+fn each_namespace_exposes_only_its_own_keys_in_utf16_order() {
+    let mut entry = module("pkg");
+    entry.add_import(ImportEntry::namespace("pkg/sub", "sub"));
+    entry.add_export(ExportEntry::direct("bmp", "\u{e000}"));
+    entry.add_export(ExportEntry::direct("astral", "\u{10000}"));
+    let mut graph = graph(vec![entry, source("pkg/sub", "other")]);
+    graph.link().unwrap();
+    let map = build_live_bindings(&graph).unwrap();
+    let namespace = map.get_namespace("pkg").unwrap();
+    assert_eq!(namespace.export_names, ["\u{10000}", "\u{e000}"]);
+    assert!(!namespace.has_export("other"));
+}

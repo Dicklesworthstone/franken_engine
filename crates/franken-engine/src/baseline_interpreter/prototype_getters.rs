@@ -19,7 +19,7 @@ use super::*;
 /// are real own properties of the prototype, installed when it is created.
 /// The [`SPECIES_GETTER_KEY`] rows are the constructors' own
 /// `get [Symbol.species]` (bd-9vouw.278), installed on the constructor.
-pub(super) const PROTOTYPE_GETTERS: [(&str, &str, &str); 59] = [
+pub(super) const PROTOTYPE_GETTERS: [(&str, &str, &str); 85] = [
     // Annex B.2.2.1 (bd-9vouw.284): the one accessor here with a setter
     // ([`InterpreterCore::prototype_accessor_setter`]). Ordinary `o.__proto__`
     // reads and writes keep their direct path while they reach it.
@@ -60,6 +60,11 @@ pub(super) const PROTOTYPE_GETTERS: [(&str, &str, &str); 59] = [
     ("RegExp", "unicode", "get unicode"),
     ("RegExp", "unicodeSets", "get unicodeSets"),
     ("Symbol", "description", "get description"),
+    // ECMA-402's three legacy accessors return stable bound functions;
+    // newer Intl methods are ordinary unbound prototype methods.
+    ("NumberFormat", "format", "get format"),
+    ("DateTimeFormat", "format", "get format"),
+    ("Collator", "compare", "get compare"),
     // DOM events and aborting (bd-9vouw.170).
     ("Event", "type", "get type"),
     ("Event", "bubbles", "get bubbles"),
@@ -80,6 +85,29 @@ pub(super) const PROTOTYPE_GETTERS: [(&str, &str, &str); 59] = [
     // WHATWG File API (bd-9vouw.226).
     ("Blob", "size", "get size"),
     ("Blob", "type", "get type"),
+    ("Response", "status", "get status"),
+    ("Response", "statusText", "get statusText"),
+    ("Response", "url", "get url"),
+    ("Response", "ok", "get ok"),
+    ("Response", "headers", "get headers"),
+    ("Response", "bodyUsed", "get bodyUsed"),
+    ("Response", "redirected", "get redirected"),
+    ("Response", "type", "get type"),
+    ("Request", "url", "get url"),
+    ("Request", "method", "get method"),
+    ("Request", "headers", "get headers"),
+    ("Request", "bodyUsed", "get bodyUsed"),
+    ("Request", "redirect", "get redirect"),
+    ("Request", "signal", "get signal"),
+    ("Request", "destination", "get destination"),
+    ("Request", "referrer", "get referrer"),
+    ("Request", "referrerPolicy", "get referrerPolicy"),
+    ("Request", "mode", "get mode"),
+    ("Request", "credentials", "get credentials"),
+    ("Request", "cache", "get cache"),
+    ("Request", "integrity", "get integrity"),
+    ("Request", "keepalive", "get keepalive"),
+    ("Request", "duplex", "get duplex"),
     // WHATWG Encoding (bd-3l74k, bd-9vouw.150).
     ("TextEncoder", "encoding", "get encoding"),
     ("TextDecoder", "encoding", "get encoding"),
@@ -244,6 +272,9 @@ impl InterpreterCore {
         if owner == "Object" {
             return self.object_proto_getter(module, receiver);
         }
+        if intl::service_name(owner).is_some() {
+            return self.intl_bound_method_getter(owner, key, &receiver);
+        }
         // ES2020 22.2.3.32: the receiver's [[TypedArrayName]], and undefined
         // (never a TypeError) for anything else (bd-9vouw.155).
         if key == TYPED_ARRAY_TO_STRING_TAG {
@@ -404,6 +435,12 @@ impl InterpreterCore {
         {
             return Ok(value);
         }
+        if owner == "Response" {
+            return self.fetch_response_getter(id, key);
+        }
+        if owner == "Request" {
+            return self.fetch_request_getter(id, key);
+        }
         if owner == "TextEncoder" && key == "encoding" {
             return Ok(Value::str("utf-8"));
         }
@@ -534,6 +571,8 @@ impl InterpreterCore {
                 self.has_event_family_brand(id, owner)
             }
             "Blob" => object.blob.is_some(),
+            "Response" => object.fetch_response_slots().is_some(),
+            "Request" => object.fetch_request_slots().is_some(),
             "TextEncoder" => object.brand() == Some(text_codec::TEXT_ENCODER_TYPE),
             "TextDecoder" => {
                 object.brand() == Some(text_codec::TEXT_DECODER_TYPE)
@@ -566,11 +605,9 @@ impl InterpreterCore {
         {
             return self.function_value_prototype(Some(module), &receiver);
         }
-        if let Some(name) = self.exotic_intrinsic_prototype_name(&receiver) {
-            if let Some(prototype) = self.exotic_prototype_override(module, &receiver)? {
-                return Ok(Value::Object(prototype));
-            }
-            return Ok(Value::Object(self.ensure_builtin_prototype(name)?));
+        if Self::has_exotic_backing_object(&receiver) {
+            let link = self.exotic_prototype_link(Some(module), &receiver)?;
+            return Ok(self.prototype_value_for_link(Some(module), link));
         }
         if receiver.is_object_like() {
             let id = self.reflection_target_object(&receiver)?;
@@ -619,10 +656,11 @@ impl InterpreterCore {
         if !receiver.is_object_like() {
             return Ok(Value::Undefined);
         }
-        let accepted = if receiver.is_callable()
-            && self
-                .iterator_carrier_backing_id(&receiver, "object target")?
-                .is_none()
+        let accepted = if Self::has_exotic_backing_object(&receiver)
+            || (receiver.is_callable()
+                && self
+                    .iterator_carrier_backing_id(&receiver, "object target")?
+                    .is_none())
         {
             self.set_function_value_prototype(module, &receiver, &proto)?
         } else {

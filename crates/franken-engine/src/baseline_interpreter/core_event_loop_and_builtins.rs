@@ -2120,15 +2120,33 @@ impl InterpreterCore {
                 }
                 result
             }
-            PendingTimerTaskKind::PromiseResolve { promise, value } => {
+            PendingTimerTaskKind::PromiseResolve {
+                promise,
+                value,
+                label,
+            } => {
                 self.active_timers.remove(&task.timer_id);
                 self.unref_timer_ids.remove(&task.timer_id);
-                let label = self
+                let stored_label = self
                     .promise_store
                     .get(promise)
                     .map(|record| record.label.clone())
                     .unwrap_or(Label::Public);
-                let result = self.fulfill_promise(promise, value, label);
+                let label = label.join(&stored_label);
+                // The task has left its queue. Keep its memory charge while
+                // resolution runs guest getters. Ask the callback boundary
+                // to pin its displaced caller snapshot together with the
+                // target and payload before enabling nested collection.
+                self.deferred_callback_in_flight_bytes = self
+                    .deferred_callback_in_flight_bytes
+                    .saturating_add(retained_bytes);
+                let result = self.with_event_job_gc_request(
+                    vec![Value::Promise(promise.0), value.clone()],
+                    |core| core.resolve_promise_with_value(module, promise, value, label),
+                );
+                self.deferred_callback_in_flight_bytes = self
+                    .deferred_callback_in_flight_bytes
+                    .saturating_sub(retained_bytes);
                 self.estimated_memory_bytes =
                     self.estimated_memory_bytes.saturating_sub(retained_bytes);
                 result
@@ -2568,7 +2586,7 @@ impl InterpreterCore {
     pub(super) fn timers_promises_schedule_from_values(
         &mut self,
         delay: Option<Value>,
-        value: &Value,
+        value: Value,
         immediate: bool,
         registration_label: Label,
     ) -> Result<Value, InterpreterError> {
@@ -2597,7 +2615,8 @@ impl InterpreterCore {
             timer_id,
             kind: PendingTimerTaskKind::PromiseResolve {
                 promise,
-                value: Self::value_to_js_value(value),
+                value,
+                label,
             },
         };
         self.active_timers.insert(
@@ -6900,84 +6919,88 @@ impl InterpreterCore {
 
     pub(super) fn buffer_write_integer(
         &mut self,
+        module: &Ir3Module,
         receiver: Value,
         args: RegRange,
         kind: BufferIntegerKind,
         little_endian: bool,
     ) -> Result<Value, InterpreterError> {
-        let (_, view) = self.buffer_receiver_view(receiver, "write integer")?;
-        let value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-        if matches!(value, Value::BigInt(_)) {
-            return Err(InterpreterError::TypeError {
-                expected: "Buffer integer write value convertible to number".to_string(),
-                got: "bigint".to_string(),
-            });
-        }
-        let numeric = Self::coerce_to_float(&value).unwrap_or(f64::NAN);
-        if numeric.is_infinite() {
-            return Err(InterpreterError::RangeError {
-                message: "Buffer integer write value is outside the method range".to_string(),
-            });
-        }
-        // Node applies ToNumber followed by integer truncation before the
-        // method-specific range check. NaN (including undefined) becomes 0.
-        let number = Self::f64_as_integer(numeric);
-        let (encoded, width) = match kind {
-            BufferIntegerKind::UInt8 => {
-                let number = u8::try_from(number).map_err(|_| InterpreterError::RangeError {
-                    message: "Buffer writeUInt8 value must be between 0 and 255".to_string(),
-                })?;
-                ([number, 0, 0, 0], 1)
-            }
-            BufferIntegerKind::UInt16 => {
-                let number = u16::try_from(number).map_err(|_| InterpreterError::RangeError {
-                    message: "Buffer writeUInt16 value must be between 0 and 65535".to_string(),
-                })?;
-                let raw = if little_endian {
-                    number.to_le_bytes()
-                } else {
-                    number.to_be_bytes()
-                };
-                ([raw[0], raw[1], 0, 0], 2)
-            }
-            BufferIntegerKind::Int32 => {
-                let number = i32::try_from(number).map_err(|_| InterpreterError::RangeError {
-                    message: "Buffer writeInt32 value is outside the signed 32-bit range"
-                        .to_string(),
-                })?;
-                let raw = if little_endian {
-                    number.to_le_bytes()
-                } else {
-                    number.to_be_bytes()
-                };
-                (raw, 4)
-            }
-            BufferIntegerKind::UInt32 => {
-                let number = u32::try_from(number).map_err(|_| InterpreterError::RangeError {
-                    message: "Buffer writeUInt32 value is outside the unsigned 32-bit range"
-                        .to_string(),
-                })?;
-                let raw = if little_endian {
-                    number.to_le_bytes()
-                } else {
-                    number.to_be_bytes()
-                };
-                (raw, 4)
-            }
+        let (target_id, _) = self.buffer_receiver_view(receiver, "write integer")?;
+        self.buffer_write_numeric(
+            module,
+            target_id,
+            args,
+            BufferNumberFormat::Int {
+                width: kind.byte_width(),
+                signed: matches!(kind, BufferIntegerKind::Int32),
+            },
+            little_endian,
+        )
+    }
+
+    /// Shared numeric write path. Conversion may execute guest code, so keep
+    /// its observations scoped, reload the current view afterwards, and admit
+    /// the backing-store label before publishing any bytes.
+    fn buffer_write_numeric(
+        &mut self,
+        module: &Ir3Module,
+        target_id: ObjectId,
+        args: RegRange,
+        format: BufferNumberFormat,
+        little_endian: bool,
+    ) -> Result<Value, InterpreterError> {
+        // Node validates a variable byteLength before converting the value.
+        let width = match format {
+            BufferNumberFormat::Int { width, .. } => width,
+            BufferNumberFormat::Variable { .. } => self.buffer_byte_length_arg(args, 2)?,
+            BufferNumberFormat::Float32 => 4,
+            BufferNumberFormat::Float64 | BufferNumberFormat::BigInt64 { .. } => 8,
         };
-        let offset = self.buffer_integer_offset(args, 1)?;
-        let range = self.buffer_integer_range(&view, offset, width)?;
-        self.with_array_buffer_bytes_mut(view.buffer, |bytes| {
-            let slot = bytes
-                .get_mut(range)
-                .ok_or_else(|| InterpreterError::RangeError {
-                    message: "Buffer integer write exceeds backing storage".to_string(),
+        let argument_end =
+            args.start
+                .checked_add(args.count)
+                .ok_or(InterpreterError::RegisterOutOfBounds {
+                    register: args.start,
+                    max: self.config.max_registers,
                 })?;
-            slot.copy_from_slice(&encoded[..width]);
-            Ok(())
-        })??;
-        let next_offset = offset.saturating_add(width);
-        Ok(Value::Int(i64::try_from(next_offset).unwrap_or(i64::MAX)))
+        let saved = self.begin_property_observation(args.start..argument_end)?;
+        let outcome = (|| {
+            self.json_observe_label(self.binary_storage_label(target_id))?;
+            let value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+            let mut bytes = self
+                .with_gc_nested_request(vec![Value::Object(target_id)], |core| {
+                    core.buffer_numeric_bytes(module, format, width, value)
+                })?;
+            if !little_endian {
+                bytes[..width].reverse();
+            }
+            // ToNumber can resize or detach the buffer. Its view metadata is
+            // refreshed by those operations; the pre-conversion copy is stale.
+            // An out-of-bounds view has length zero and uses Node's Buffer
+            // range error, not TypedArray's initial receiver validation.
+            let view = self
+                .typed_array_view_for_object(target_id)?
+                .ok_or_else(|| InterpreterError::InternalError {
+                    details: "validated Buffer lost its typed-array view".to_string(),
+                })?;
+            let offset = self.buffer_offset_arg(args, 1, &view, width)?;
+            let range = self.buffer_integer_range(&view, offset, width)?;
+            let label = self.json_parse_context_label()?;
+            self.join_binary_storage_label(target_id, &label)?;
+            self.with_array_buffer_bytes_mut(view.buffer, |storage| {
+                let slot = storage
+                    .get_mut(range)
+                    .ok_or_else(|| InterpreterError::RangeError {
+                        message: "Buffer write exceeds backing storage".to_string(),
+                    })?;
+                slot.copy_from_slice(&bytes[..width]);
+                Ok(())
+            })??;
+            Ok(Value::Int(
+                i64::try_from(offset.saturating_add(width)).unwrap_or(i64::MAX),
+            ))
+        })();
+        self.finish_property_read_observation(saved, outcome)
     }
 
     /// Node's `Buffer.prototype` numeric accessors that the dedicated kinds
@@ -6987,6 +7010,7 @@ impl InterpreterCore {
     /// byteLength)`) and returns the offset after the bytes it wrote.
     pub(super) fn buffer_numeric_method(
         &mut self,
+        module: &Ir3Module,
         receiver: Value,
         args: RegRange,
         name: &str,
@@ -7000,36 +7024,16 @@ impl InterpreterCore {
                 got: name.to_string(),
             });
         };
-        let (_, view) = self.buffer_receiver_view(receiver, name)?;
+        let (target_id, view) = self.buffer_receiver_view(receiver, name)?;
+        if write {
+            return self.buffer_write_numeric(module, target_id, args, format, little_endian);
+        }
         let width = match format {
             BufferNumberFormat::Int { width, .. } => width,
-            BufferNumberFormat::Variable { .. } => {
-                self.buffer_byte_length_arg(args, if write { 2 } else { 1 })?
-            }
+            BufferNumberFormat::Variable { .. } => self.buffer_byte_length_arg(args, 1)?,
             BufferNumberFormat::Float32 => 4,
             BufferNumberFormat::Float64 | BufferNumberFormat::BigInt64 { .. } => 8,
         };
-        if write {
-            let value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-            let mut bytes = self.buffer_numeric_bytes(format, width, value)?;
-            if !little_endian {
-                bytes[..width].reverse();
-            }
-            let offset = self.buffer_offset_arg(args, 1, &view, width)?;
-            let range = self.buffer_integer_range(&view, offset, width)?;
-            self.with_array_buffer_bytes_mut(view.buffer, |storage| {
-                let slot = storage
-                    .get_mut(range)
-                    .ok_or_else(|| InterpreterError::RangeError {
-                        message: "Buffer write exceeds backing storage".to_string(),
-                    })?;
-                slot.copy_from_slice(&bytes[..width]);
-                Ok(())
-            })??;
-            return Ok(Value::Int(
-                i64::try_from(offset.saturating_add(width)).unwrap_or(i64::MAX),
-            ));
-        }
         let offset = self.buffer_offset_arg(args, 0, &view, width)?;
         let range = self.buffer_integer_range(&view, offset, width)?;
         let mut bytes = self.with_array_buffer_bytes(view.buffer, |storage| {
@@ -7092,19 +7096,14 @@ impl InterpreterCore {
     /// BigInt64 format a BigInt).
     pub(super) fn buffer_numeric_bytes(
         &mut self,
+        module: &Ir3Module,
         format: BufferNumberFormat,
         width: usize,
         value: Value,
     ) -> Result<[u8; 8], InterpreterError> {
         match format {
             BufferNumberFormat::Int { signed, .. } | BufferNumberFormat::Variable { signed } => {
-                if matches!(value, Value::BigInt(_)) {
-                    return Err(self.throw_js_error(
-                        "TypeError",
-                        "Cannot mix BigInt and other types, use explicit conversions".to_string(),
-                    ));
-                }
-                let number = Self::coerce_to_float(&value).unwrap_or(f64::NAN);
+                let number = self.conversion_to_number(Some(module), value, false)?;
                 let bits = (width * 8) as i32;
                 let (minimum, maximum) = if signed {
                     (-(2f64.powi(bits - 1)), 2f64.powi(bits - 1) - 1.0)
@@ -7138,10 +7137,12 @@ impl InterpreterCore {
                 Ok((integer as u64).to_le_bytes())
             }
             BufferNumberFormat::Float32 => {
-                Ok(u64::from((Self::typed_array_number(&value) as f32).to_bits()).to_le_bytes())
+                let number = self.conversion_to_number(Some(module), value, false)?;
+                Ok(u64::from((number as f32).to_bits()).to_le_bytes())
             }
             BufferNumberFormat::Float64 => {
-                Ok(Self::typed_array_number(&value).to_bits().to_le_bytes())
+                let number = self.conversion_to_number(Some(module), value, false)?;
+                Ok(number.to_bits().to_le_bytes())
             }
             BufferNumberFormat::BigInt64 { signed } => {
                 // Node mixes the value into BigInt arithmetic.
@@ -8676,38 +8677,32 @@ impl InterpreterCore {
                 .unwrap_or(Label::Public),
             _ => Label::Public,
         };
-        let (key_value, value) = match (module, &entry) {
-            (Some(module), _) => {
-                let key = self.get_v(
-                    module,
-                    &entry,
-                    &RuntimePropertyKey::String(JsString::from("0")),
-                )?;
-                if let Some(label) = self.pending_hostcall_result_label.as_ref() {
-                    entry_label = entry_label.join(label);
-                }
-                let value = self.get_v(
-                    module,
-                    &entry,
-                    &RuntimePropertyKey::String(JsString::from("1")),
-                )?;
-                if let Some(label) = self.pending_hostcall_result_label.as_ref() {
-                    entry_label = entry_label.join(label);
-                }
-                let key_primitive = self.property_key_primitive(module, key)?;
-                if let Some(label) = self.pending_hostcall_result_label.as_ref() {
-                    entry_label = entry_label.join(label);
-                }
-                (key_primitive, value)
-            }
-            (None, Value::Object(entry_id)) => (
-                self.array_index_value(*entry_id, 0)?
-                    .unwrap_or(Value::Undefined),
-                self.array_index_value(*entry_id, 1)?
-                    .unwrap_or(Value::Undefined),
-            ),
-            (None, _) => (Value::Undefined, Value::Undefined),
+        // Preserve descriptor, shape and callback provenance before the next
+        // Get or key conversion can replace the pending result carrier.
+        let key_value = self.iterator_protocol_value_property(
+            module,
+            entry.clone(),
+            &RuntimePropertyKey::String(JsString::from("0")),
+        )?;
+        if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+            entry_label = entry_label.join(label);
+        }
+        let value = self.iterator_protocol_value_property(
+            module,
+            entry,
+            &RuntimePropertyKey::String(JsString::from("1")),
+        )?;
+        if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+            entry_label = entry_label.join(label);
+        }
+        let key_value = match module {
+            Some(module) => self.property_key_primitive(module, key_value)?,
+            None => key_value,
         };
+        if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+            entry_label = entry_label.join(label);
+        }
+        self.observe_scoped_callback_result()?;
         if entry_label != Label::Public {
             self.join_into_pending_hostcall_result_label(Some(entry_label))?;
         }
@@ -8716,6 +8711,14 @@ impl InterpreterCore {
     }
 
     pub(super) fn object_from_entries_value(
+        &mut self,
+        module: Option<&Ir3Module>,
+        source: Value,
+    ) -> Result<Value, InterpreterError> {
+        self.observe_collection_seed(|core| core.object_from_entries_observed(module, source))
+    }
+
+    fn object_from_entries_observed(
         &mut self,
         module: Option<&Ir3Module>,
         source: Value,
@@ -8752,11 +8755,20 @@ impl InterpreterCore {
                 iterator
             }
         };
+        self.observe_scoped_callback_result()?;
         let target_id = self.alloc_object_with_prototype(None)?;
-        while let Some(entry) = self.advance_for_of_iterator(module, iterator.clone())? {
+        loop {
+            // A preallocated iterable with repeated keys can do arbitrarily
+            // much native work without growing the output or executing guest
+            // instructions. Meter each step, including cancellation checks.
+            self.json_charge_work()?;
+            let Some(entry) = self.advance_for_of_iterator(module, iterator.clone())? else {
+                break;
+            };
             if let Some(label) = self.pending_hostcall_result_label.as_ref() {
                 observed_label = observed_label.join(label);
             }
+            self.observe_scoped_callback_result()?;
             // IfAbruptCloseIterator: a bad entry, a throwing getter or key
             // conversion closes the iterator (its error wins over return's).
             if let Err(error) = self.set_object_from_entry_pair(module, target_id, entry) {
@@ -11578,6 +11590,29 @@ impl InterpreterCore {
         Ok(Some((Value::Object(result), utf16_offset(whole_end))))
     }
 
+    /// The matcher assumes argument conversion cannot change the receiver's
+    /// exec, flags, or lastIndex. Object subjects and non-callable object
+    /// replacements can run guest code before matching; split limits need
+    /// observable ToUint32, including Symbol/BigInt rejection. Callable
+    /// replacements run after matching and can keep the matcher path.
+    fn regexp_symbol_method_can_use_matcher(
+        &self,
+        method: &str,
+        receiver: &Value,
+        string: &Value,
+        extra: &Value,
+    ) -> bool {
+        self.regexp_is_pristine(receiver)
+            && !string.is_object_like()
+            && match method {
+                "@@replace" => !extra.is_object_like() || extra.is_callable(),
+                "@@split" => {
+                    !extra.is_object_like() && !matches!(extra, Value::Symbol(_) | Value::BigInt(_))
+                }
+                _ => true,
+            }
+    }
+
     /// RegExp.prototype[@@match], [@@matchAll], [@@replace], [@@search] and
     /// [@@split] (ES2020 21.2.5.6-11) on a RegExp receiver: the algorithms
     /// String.prototype.match and its siblings run for a RegExp argument, so
@@ -11602,6 +11637,11 @@ impl InterpreterCore {
         {
             base_label = base_label.join(mutation_label);
         }
+        let string = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        let extra = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
+        if let Some(arg_label) = self.take_pending_hostcall_result_label() {
+            base_label = base_label.join(&arg_label);
+        }
         // bd-9vouw.257: a receiver whose reads are observable (a user exec,
         // an overridden flags getter, a subclass, a plain object) runs the
         // ES2024 22.2.6 algorithms instead of the matcher.
@@ -11612,9 +11652,9 @@ impl InterpreterCore {
             && self
                 .regexp_source_flags_from_value(&receiver)
                 .is_some_and(|(_, flags)| !flags.contains('g'));
-        if non_global_match_all || !self.regexp_is_pristine(&receiver) {
-            let string = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-            let extra = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
+        if non_global_match_all
+            || !self.regexp_symbol_method_can_use_matcher(method, &receiver, &string, &extra)
+        {
             if let Some(result) = self.regexp_symbol_method_generic(
                 module,
                 method,
@@ -12135,8 +12175,9 @@ impl InterpreterCore {
 
     /// A String method's pattern whose `symbol` method is this realm's
     /// RegExp.prototype builtin: `None` (the caller's matcher algorithm)
-    /// for a pristine RegExp, otherwise the builtin's specification
-    /// algorithm with `this` the pattern (bd-9vouw.257).
+    /// for a pristine RegExp with no observable argument conversion,
+    /// otherwise the builtin's specification algorithm with `this` the
+    /// pattern (bd-9vouw.257).
     pub(super) fn string_pattern_builtin_symbol_call(
         &mut self,
         module: &Ir3Module,
@@ -12148,10 +12189,10 @@ impl InterpreterCore {
         let Some(method) = regexp_symbol_method_key(symbol.id()) else {
             return Ok(None);
         };
-        if self.regexp_is_pristine(pattern) {
+        let extra = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
+        if self.regexp_symbol_method_can_use_matcher(method, pattern, receiver, &extra) {
             return Ok(None);
         }
-        let extra = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
         let mut label = self
             .take_pending_hostcall_result_label()
             .unwrap_or(Label::Public)
@@ -12422,10 +12463,12 @@ impl InterpreterCore {
     }
 
     /// ES2020 21.2.5.2.2 step 4: ToLength(? Get(R, "lastIndex")) runs for
-    /// every RegExpBuiltinExec, global or not, so an object lastIndex's
-    /// valueOf is called (and may throw) exactly once; the property keeps
-    /// the object. `Some` is the coerced number for an object lastIndex,
-    /// `None` when the stored value needs no guest code (bd-9vouw.257).
+    /// every RegExpBuiltinExec, global or not. Symbol and BigInt are errors
+    /// even when the matcher would otherwise ignore the index. An object's
+    /// valueOf runs exactly once and leaves the property unchanged. `None`
+    /// keeps primitives needing neither conversion hooks nor rejection on
+    /// the matcher path. Incompatible receivers must not run conversion
+    /// hooks before the caller reports their TypeError.
     pub(super) fn regexp_coerced_last_index(
         &mut self,
         module: &Ir3Module,
@@ -12437,6 +12480,7 @@ impl InterpreterCore {
         let stored = self
             .heap
             .get(regexp_id.0 as usize)
+            .filter(|object| object.brand() == Some("RegExp"))
             .and_then(|object| object.properties.get("lastIndex").cloned());
         if let Some(value @ (Value::Symbol(_) | Value::BigInt(_))) = stored.as_ref() {
             return Err(InterpreterError::TypeError {
@@ -12444,7 +12488,9 @@ impl InterpreterCore {
                 got: value.type_name().to_string(),
             });
         }
-        let Some(value) = stored.filter(Value::is_object_like) else {
+        let Some(value) = stored.filter(|value| {
+            value.is_object_like() || matches!(value, Value::Symbol(_) | Value::BigInt(_))
+        }) else {
             return Ok(None);
         };
         let number = self.object_to_number_primitive(Some(module), value)?;
@@ -13092,6 +13138,7 @@ impl InterpreterCore {
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let weakmap_id = self.validate_weakmap_receiver(receiver.clone())?;
+        self.observe_collection_state_label(weakmap_id)?;
         let key = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         // Any object is a valid key: immer and memoizers key WeakMaps by
         // function, delay by promise (bd-9vouw.220). Its identity is its
@@ -14219,6 +14266,16 @@ impl InterpreterCore {
                         HostObjectSlots::IntlResolved(resolved_id) => {
                             visit_child(*resolved_id);
                         }
+                        HostObjectSlots::FetchResponse(response) => {
+                            visit_child(response.headers);
+                        }
+                        HostObjectSlots::FetchRequest(request) => {
+                            visit_child(request.headers);
+                            visit_child(request.signal);
+                        }
+                        HostObjectSlots::FetchHeadersIterator(iterator) => {
+                            visit_child(iterator.headers);
+                        }
                         HostObjectSlots::TimersPromisesInterval(interval) => {
                             if let Value::Object(value_id) = interval.value {
                                 visit_child(value_id);
@@ -14281,11 +14338,13 @@ impl InterpreterCore {
                             }
                         }
                         HostObjectSlots::TextDecoder(_)
+                        | HostObjectSlots::FetchHeaders(_)
                         | HostObjectSlots::FsEntryKind(_)
                         | HostObjectSlots::TimerHandle(_)
                         // Recovering identity does not inspect captured
-                        // environments or add a new callable observation.
-                        | HostObjectSlots::CallableIdentity(_) => {}
+                        // environments or an exotic object's runtime state.
+                        | HostObjectSlots::CallableIdentity(_)
+                        | HostObjectSlots::ExoticIdentity(_) => {}
                     }
                 }
             }
@@ -14415,15 +14474,20 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         // ToObject(this value) (ES2020 22.1.3.4, 22.1.3.14, 22.1.3.30 step
         // 1): an undefined or null receiver is a TypeError, not an empty
-        // iterator.
+        // iterator. Creation performs no length or indexed property reads.
         if matches!(receiver, Value::Undefined | Value::Null) {
             return Err(self.throw_js_error(
                 "TypeError",
                 format!("Array.prototype.{kind} called on null or undefined"),
             ));
         }
-        let array_id = match receiver {
-            Value::Object(object_id) => Some(object_id),
+        let receiver = if receiver.is_object_like() {
+            receiver
+        } else {
+            Value::Object(self.alloc_primitive_wrapper(receiver)?)
+        };
+        let array_id = match &receiver {
+            Value::Object(object_id) => Some(*object_id),
             _ => None,
         };
         let projection = match kind {
@@ -14443,18 +14507,11 @@ impl InterpreterCore {
                 "array_iterator:{kind}|{}",
                 array_id
                     .map(|id| id.0.to_string())
-                    .unwrap_or_else(|| "non_object".to_string())
+                    .unwrap_or_else(|| format!("{}|{}", receiver.type_name(), receiver))
             )
         });
         if self.iteration_traced(trace_index) {
-            let iterable_ref = array_id
-                .map(|object_id| self.iteration_ref_for_object(object_id))
-                .unwrap_or_else(|| {
-                    self.derive_iteration_engine_id(
-                        "array_iterator_receiver",
-                        "non_object".to_string(),
-                    )
-                });
+            let iterable_ref = self.iteration_ref_for_value(&receiver);
             self.record_iteration_event(trace_index, |record_id, step_index| {
                 make_get_iterator_event(
                     record_id,
@@ -14467,8 +14524,8 @@ impl InterpreterCore {
         let handle = self.alloc_iterator(RuntimeIteratorState::ForOf(RuntimeForOfState {
             values: Vec::new(),
             next_index: 0,
-            array: array_id.map(|object_id| RuntimeArrayIterator {
-                object_id,
+            array: Some(RuntimeArrayIterator {
+                receiver,
                 kind: projection,
             }),
             typed_array: None,
@@ -14603,9 +14660,9 @@ impl InterpreterCore {
                 }
                 self.iterator_protocol_property(module, object_id, &key, Value::Object(object_id))
             }
-            Value::Iterator(iterator_handle) => Ok(key.as_str().map_or(Value::Undefined, |key| {
-                self.iterator_property_value(iterator_handle, key)
-            })),
+            exotic if Self::has_exotic_backing_object(&exotic) => {
+                self.iterator_protocol_value_property(module, exotic, &key)
+            }
             Value::Str(text) => Ok(key.as_str().map_or(Value::Undefined, |key| {
                 Self::string_property_value(&text, key)
             })),

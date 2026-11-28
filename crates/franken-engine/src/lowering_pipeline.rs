@@ -47,7 +47,7 @@ use crate::ast::{
     BlockStatement, DiagnosticPosition, ExportDeclaration, ExportKind, Expression, FunctionParam,
     ImportClause, MethodDefinition, MethodKind, ObjectPatternProperty, ObjectPropertyKind,
     ParseGoal, SourceSpan, Statement, UnaryOperator, VariableDeclarationKind,
-    annex_b_function_var_copy,
+    annex_b_function_var_copy, statement_without_labels,
 };
 use crate::capability::{APPLY_HOSTCALL_TARGET_PREFIX, hostcall_result_contract};
 use crate::effect_set::{EffectKind, EffectSet};
@@ -1939,15 +1939,12 @@ fn lower_ir0_to_ir1_on_current_stack(
         source_hoisted_bindings
             .iter()
             .cloned()
-            .chain(
-                ir0.tree
-                    .body
-                    .iter()
-                    .filter_map(|statement| match statement {
-                        Statement::FunctionDeclaration(function) => function.name.clone(),
-                        _ => None,
-                    }),
-            )
+            .chain(ir0.tree.body.iter().filter_map(|statement| {
+                match statement_without_labels(statement) {
+                    Statement::FunctionDeclaration(function) => function.name.clone(),
+                    _ => None,
+                }
+            }))
             .collect::<BTreeSet<_>>()
     } else {
         BTreeSet::new()
@@ -3415,7 +3412,7 @@ fn reserve_root_scope_bindings(
     let mut declared = BTreeSet::new();
 
     for statement in statements {
-        match statement {
+        match statement_without_labels(statement) {
             Statement::Import(import) => {
                 for binding_name in import.clause.binding_names() {
                     reserve_binding_id(binding_lookup, binding_index, binding_name);
@@ -3712,7 +3709,7 @@ fn direct_block_lexical_kinds(statements: &[Statement]) -> Vec<(String, BindingK
 fn direct_lexical_binding_names(statements: &[Statement]) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for statement in statements {
-        match statement {
+        match statement_without_labels(statement) {
             Statement::VariableDeclaration(declaration)
                 if matches!(
                     declaration.kind,
@@ -6227,7 +6224,7 @@ fn lower_finalizer_body_isolated(
     let saved = binding_entry_snapshot(binding_lookup, &lexical_names);
     reserve_and_mark_source_scope_bindings(&finalizer.body, binding_lookup, binding_index);
     let inner_scope = nested_statement_scope(scope_id);
-    for inner in &finalizer.body {
+    for inner in hoisted_statement_order(&finalizer.body) {
         lower_statement_to_ir1_with_flow(
             inner,
             ops,
@@ -7822,7 +7819,7 @@ fn lower_statement_to_ir1_with_flow(
                 finally_label,
             });
             let try_scope = nested_statement_scope(scope_id);
-            for inner in &tc.block.body {
+            for inner in hoisted_statement_order(&tc.block.body) {
                 lower_statement_to_ir1_with_flow(
                     inner,
                     ops,
@@ -8000,7 +7997,7 @@ fn lower_statement_to_ir1_with_flow(
                         ops.push(Ir1Op::Pop);
                     }
                     let catch_scope = nested_statement_scope(scope_id);
-                    for inner in &handler.body.body {
+                    for inner in hoisted_statement_order(&handler.body.body) {
                         lower_statement_to_ir1_with_flow(
                             inner,
                             ops,
@@ -8514,7 +8511,10 @@ fn lower_statement_to_ir1_with_flow(
                     .nested_functions
                     .insert(ops.len() - 1, body_spans.diagnostic_locations);
             }
-            ops.push(Ir1Op::Pop);
+            // A declaration has empty completion. In particular, functions
+            // instantiated on block or switch entry must not overwrite the
+            // script's last expression value merely by being created.
+            ops.push(Ir1Op::Discard);
         }
         Statement::ClassDeclaration(cls) => {
             if let Some(source_name) = &cls.name {
@@ -9131,6 +9131,40 @@ fn lower_switch_to_ir1(
         .map(|_| alloc_label(label_counter))
         .collect();
     let mut default_label = None;
+    let switch_flow = ControlFlowTargets {
+        break_label: Some(end_label),
+        continue_label: control_flow.continue_label,
+    };
+    let switch_scope = nested_statement_scope(scope_id);
+
+    // ES2020 13.12.11 / 13.2.14: every clause shares one CaseBlock
+    // environment. Instantiate all its functions after the discriminant,
+    // before evaluating any case selector, even for clauses never entered.
+    // Annex B's separate var-copy statements remain at declaration position.
+    for declaration in switch_stmt
+        .cases
+        .iter()
+        .flat_map(|case| &case.consequent)
+        .filter(|statement| {
+            matches!(
+                statement_without_labels(statement),
+                Statement::FunctionDeclaration(_)
+            )
+        })
+    {
+        lower_statement_to_ir1_with_flow(
+            declaration,
+            ops,
+            bindings,
+            binding_lookup,
+            binding_index,
+            switch_scope,
+            label_counter,
+            span_table,
+            switch_flow,
+            label_ctx,
+        )?;
+    }
 
     for (case, case_label) in switch_stmt.cases.iter().zip(case_labels.iter().copied()) {
         if let Some(test) = &case.test {
@@ -9170,14 +9204,15 @@ fn lower_switch_to_ir1(
         label_id: default_label.unwrap_or(end_label),
     });
 
-    let switch_flow = ControlFlowTargets {
-        break_label: Some(end_label),
-        continue_label: control_flow.continue_label,
-    };
-    let switch_scope = nested_statement_scope(scope_id);
     for (case, case_label) in switch_stmt.cases.iter().zip(case_labels.iter().copied()) {
         ops.push(Ir1Op::Label { id: case_label });
         for body_stmt in &case.consequent {
+            if matches!(
+                statement_without_labels(body_stmt),
+                Statement::FunctionDeclaration(_)
+            ) {
+                continue;
+            }
             lower_statement_to_ir1_with_flow(
                 body_stmt,
                 ops,
@@ -16582,11 +16617,10 @@ fn required_effect_for_ambient_authority(
         "Deno" | "Bun" => Some(EffectKind::Global),
         "WebSocket" | "XMLHttpRequest" | "EventSource" => Some(EffectKind::NetConnect),
         "localStorage" | "sessionStorage" | "indexedDB" => Some(EffectKind::FsRead),
-        // bd-9vouw.17 + bd-7fhp3: the global object the runtime binds to
-        // `globalThis` (and Node's `global`) holds only the standard intrinsics,
-        // never a host-authority member, so reading it needs no authority. A
-        // static or folded read of any Node/Web/Deno/Bun host-authority member
-        // stays gated identically to the bare identifier.
+        // The realm's finite intrinsic registry includes a native fetch
+        // function value. Retrieving that value is pure; every invocation
+        // still checks net:request authority, live hooks and concrete IFC.
+        // Unrelated ambient names and dynamic global access remain denied.
         "globalThis" | "global" => match member_property {
             Some("eval" | "SharedWorker" | "importScripts") => Some(EffectKind::Eval),
             Some("Deno" | "Bun") => Some(EffectKind::Global),
@@ -16594,14 +16628,14 @@ fn required_effect_for_ambient_authority(
             Some("require" | "localStorage" | "sessionStorage" | "indexedDB") => {
                 Some(EffectKind::FsRead)
             }
-            Some("fetch" | "WebSocket" | "XMLHttpRequest" | "EventSource") => {
-                Some(EffectKind::NetConnect)
-            }
+            Some("WebSocket" | "XMLHttpRequest" | "EventSource") => Some(EffectKind::NetConnect),
             Some("crypto") => Some(EffectKind::RandomRead), // crypto uses CSPRNG
             _ => None,
         },
         "require" => Some(EffectKind::FsRead), // Node.js require
-        "fetch" => Some(EffectKind::NetConnect), // Fetch API
+        // This identifier resolves only to the registered native factory
+        // (or a lexical guest binding). It grants no network authority.
+        "fetch" => None,
         "process" => match member_property {
             // Environment VARIABLE VALUE reads (`process.env`, then `.SECRET`).
             // These stay `EnvRead` so they are denied even under the trusted
@@ -21727,21 +21761,19 @@ fn lower_expression_to_ir1_inner(
                 }
             }
             if let Some(capability) = fetch_builtin_call_capability(callee, binding_lookup) {
-                // bd-3894s (http leg, fetch global): `fetch(url[, init])` — the bare
-                // unshadowed WHATWG/Node global — lowers to the same `net:request`
-                // HostCall as `http.get`, forwarding ONLY the URL operand (arg[0]).
-                // Unlike the http member-call forms, `fetch` returns a Promise, so
-                // the egress result is wrapped in `promise:resolve` (mirroring the
-                // fs/promises named-import lowering) — `fetch(url)` evaluates to a
-                // Promise. The request-`init` object (`fetch(url, { method,
-                // headers, body })`) is forwarded as arg[1] below so the interpreter
-                // frames the real method/headers/body from it (bd-3894s slice 2).
-                // The endpoint (arg[0]) the
-                // SSRF gate authorizes is correct for both arities. A 0-arg call is
-                // malformed: fall through so it is not silently mis-shaped.
-                if let Some(url_arg) = arguments.first() {
+                // Fetch owns its Promise completion; the native adapter shares
+                // the authorized network effect and builds a buffered Response.
+                // Evaluate every supplied argument, including ignored extras.
+                let arg_count = arguments.len();
+                if arg_count > u32::MAX as usize {
+                    return Err(LoweringPipelineError::TooManyArguments {
+                        count: arg_count,
+                        max: u32::MAX as usize,
+                    });
+                }
+                for arg in arguments {
                     lower_expression_to_ir1(
-                        url_arg,
+                        arg,
                         ops,
                         bindings,
                         binding_lookup,
@@ -21750,33 +21782,12 @@ fn lower_expression_to_ir1_inner(
                         label_counter,
                         span_table,
                     )?;
-                    // bd-3894s slice (2): forward the request-`init` object (arg[1])
-                    // so the interpreter frames the real method/headers/body from
-                    // `fetch(url, { method, headers, body })` instead of a GET.
-                    let mut arg_count = 1u32;
-                    if let Some(init_arg) = arguments.get(1) {
-                        lower_expression_to_ir1(
-                            init_arg,
-                            ops,
-                            bindings,
-                            binding_lookup,
-                            binding_index,
-                            root_scope_id,
-                            label_counter,
-                            span_table,
-                        )?;
-                        arg_count = 2;
-                    }
-                    ops.push(Ir1Op::HostCall {
-                        capability: capability.to_string(),
-                        arg_count,
-                    });
-                    ops.push(Ir1Op::HostCall {
-                        capability: "promise:resolve".to_string(),
-                        arg_count: 1,
-                    });
-                    return Ok(());
                 }
+                ops.push(Ir1Op::HostCall {
+                    capability: capability.to_string(),
+                    arg_count: arg_count as u32,
+                });
+                return Ok(());
             }
             if let Some(capability) = console_builtin_call_capability(callee, binding_lookup) {
                 let arg_count = arguments.len();

@@ -2,8 +2,8 @@
 source: crates/franken-engine/tests/baseline_interpreter_conformance.rs
 expression: actual
 ---
-total=394
-unique=394
+total=400
+unique=400
 duplicates=0
 
 builtin:AggregateError
@@ -362,6 +362,7 @@ builtin:TlsRootCertificates
 builtin:ToPropertyKey
 builtin:TypeError
 builtin:URIError
+builtin:Uint8Array
 builtin:Url
 builtin:UrlFileUrlToPath
 builtin:UrlFormat
@@ -381,10 +382,13 @@ builtin:WithBase
 builtin:WithHas
 builtin:WithObject
 builtin:WithReceiver
+builtin:ZlibBrotliCompress
 builtin:ZlibBrotliCompressSync
+builtin:ZlibBrotliDecompress
 builtin:ZlibBrotliDecompressSync
 builtin:ZlibConstants
 builtin:ZlibDeflate
+builtin:ZlibDeflateRaw
 builtin:ZlibDeflateRawSync
 builtin:ZlibDeflateSync
 builtin:ZlibGunzip
@@ -392,8 +396,10 @@ builtin:ZlibGunzipSync
 builtin:ZlibGzip
 builtin:ZlibGzipSync
 builtin:ZlibInflate
+builtin:ZlibInflateRaw
 builtin:ZlibInflateRawSync
 builtin:ZlibInflateSync
+builtin:ZlibUnzip
 builtin:ZlibUnzipSync
 builtin:isFinite
 builtin:isNaN

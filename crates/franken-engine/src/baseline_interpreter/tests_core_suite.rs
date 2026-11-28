@@ -10,6 +10,8 @@ mod compact_constants;
 mod compact_properties;
 #[path = "tests_core_suite/compact_resumption.rs"]
 mod compact_resumption;
+#[path = "tests_core_suite/crypto_signatures.rs"]
+mod crypto_signatures;
 
 // -- helpers --------------------------------------------------------
 
@@ -479,7 +481,21 @@ fn compact_number_test_instruction(
         CompactTier1Opcode::Mul => Ir3Instruction::Mul { dst, lhs, rhs },
         CompactTier1Opcode::Div => Ir3Instruction::Div { dst, lhs, rhs },
         CompactTier1Opcode::Mod => Ir3Instruction::Mod { dst, lhs, rhs },
-        _ => unreachable!("numeric test selects only arithmetic opcodes"),
+        CompactTier1Opcode::Lt => Ir3Instruction::Lt { dst, lhs, rhs },
+        CompactTier1Opcode::Lte => Ir3Instruction::Lte { dst, lhs, rhs },
+        CompactTier1Opcode::Gt => Ir3Instruction::Gt { dst, lhs, rhs },
+        CompactTier1Opcode::Gte => Ir3Instruction::Gte { dst, lhs, rhs },
+        CompactTier1Opcode::Eq => Ir3Instruction::Eq { dst, lhs, rhs },
+        CompactTier1Opcode::StrictEq => Ir3Instruction::StrictEq { dst, lhs, rhs },
+        CompactTier1Opcode::NotEq => Ir3Instruction::NotEq { dst, lhs, rhs },
+        CompactTier1Opcode::StrictNotEq => Ir3Instruction::StrictNotEq { dst, lhs, rhs },
+        CompactTier1Opcode::BitAnd => Ir3Instruction::BitAnd { dst, lhs, rhs },
+        CompactTier1Opcode::BitOr => Ir3Instruction::BitOr { dst, lhs, rhs },
+        CompactTier1Opcode::BitXor => Ir3Instruction::BitXor { dst, lhs, rhs },
+        CompactTier1Opcode::Shl => Ir3Instruction::Shl { dst, lhs, rhs },
+        CompactTier1Opcode::Shr => Ir3Instruction::Shr { dst, lhs, rhs },
+        CompactTier1Opcode::Ushr => Ir3Instruction::Ushr { dst, lhs, rhs },
+        _ => unreachable!("numeric test selects only binary Number opcodes"),
     }
 }
 
@@ -560,6 +576,87 @@ fn compact_tier1_number_arithmetic_matches_tier_r_bits_and_aliases() {
                     compact_core.recompute_estimated_memory_bytes()
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn compact_tier1_number_comparisons_and_bitwise_match_tier_r() {
+    use CompactTier1Opcode as Op;
+    use Value::{Bool, Int};
+
+    let float = |value| Value::Float(Float64::new(value));
+    let cases = [
+        (Op::Lt, float(f64::NAN), Int(0), Bool(false)),
+        (Op::Lte, float(-0.0), Int(0), Bool(true)),
+        (Op::Gt, float(f64::INFINITY), float(f64::MAX), Bool(true)),
+        (Op::Gte, float(-1.5), float(-1.5), Bool(true)),
+        (
+            Op::Eq,
+            Int(9_007_199_254_740_993),
+            float(9_007_199_254_740_992.0),
+            Bool(true),
+        ),
+        (Op::StrictEq, float(-0.0), float(0.0), Bool(true)),
+        (
+            Op::NotEq,
+            Int(9_007_199_254_740_993),
+            Int(9_007_199_254_740_992),
+            Bool(true),
+        ),
+        (
+            Op::StrictNotEq,
+            float(f64::NAN),
+            float(f64::NAN),
+            Bool(true),
+        ),
+        (Op::BitAnd, float(4_294_967_297.75), Int(-1), Int(1)),
+        (
+            Op::BitOr,
+            float(-3_000_000_000.25),
+            Int(0),
+            Int(1_294_967_296),
+        ),
+        (Op::BitXor, float(f64::INFINITY), Int(-1), Int(-1)),
+        (Op::Shl, float(3.8), float(33.2), Int(6)),
+        (Op::Shr, float(-7.99), Int(1), Int(-4)),
+        (Op::Ushr, float(-1.5), float(f64::NAN), Int(4_294_967_295)),
+    ];
+    for (opcode, left, right, expected) in cases {
+        for secret in [false, true] {
+            let dst = 1;
+            let module = test_module(vec![
+                compact_number_test_instruction(opcode, dst, 1, 2),
+                Ir3Instruction::Return { value: dst },
+            ]);
+            let plan = CompactTier1Program::compile(&module).expect("compact Number plan");
+            let run = |compact| {
+                let mut core = quickjs_test_core();
+                core.set_reg(1, left.clone());
+                core.set_reg(2, right.clone());
+                if secret {
+                    core.set_register_label(2, Label::Secret).unwrap();
+                }
+                let result = core
+                    .run_loop_labeled_with_compact_tier1(
+                        &module,
+                        if compact { Some(&plan) } else { None },
+                    )
+                    .expect("Number operation executes");
+                (core, result)
+            };
+            let (compact, result) = run(true);
+            let (baseline, reference) = run(false);
+            assert_eq!(result.value, expected, "{opcode:?}");
+            assert_eq!(result.value, reference.value);
+            assert_eq!(result.label, if secret { Label::Secret } else { Label::Public });
+            assert_eq!(result.label, reference.label);
+            assert_eq!(compact.tier_i_specialized_instructions_executed, u64::from(!secret));
+            assert_eq!(compact.registers.value, baseline.registers.value);
+            assert_eq!(compact.register_labels, baseline.register_labels);
+            assert_eq!(compact.seed_epoch, baseline.seed_epoch);
+            assert_eq!(compact.instructions_executed, baseline.instructions_executed);
+            assert_eq!(compact.estimated_memory_bytes(), baseline.estimated_memory_bytes());
         }
     }
 }
@@ -2145,6 +2242,8 @@ fn module_execution_restore_keeps_the_parked_dirty_end_bd_9vouw_500() {
     // clears only what is dirty.
     assert!(core.registers.len() >= max_registers);
     assert_eq!(core.register_dirty_end, 4);
+    assert!(!core.all_register_labels_public);
+    assert_eq!(core.get_register_label(3).unwrap(), &Label::Secret);
     assert_eq!(core.read_reg(3).expect("caller register"), Value::Int(7));
     assert_eq!(core.read_reg(5).expect("caller register"), Value::Undefined);
 
@@ -2156,6 +2255,7 @@ fn module_execution_restore_keeps_the_parked_dirty_end_bd_9vouw_500() {
     assert_eq!(core.register_dirty_end, 10);
     core.restore_module_execution(snapshot, false);
     assert_eq!(core.register_dirty_end, 4);
+    assert!(!core.all_register_labels_public);
     assert_eq!(core.read_reg(9).expect("rolled back"), Value::Undefined);
     assert_eq!(
         core.estimated_memory_bytes(),
@@ -2557,6 +2657,14 @@ fn generator_initial_dirty_bound_covers_materialized_parameters_bd_9vouw_500() {
         (
             1,
             None,
+            vec![Value::Int(7); 2048],
+            vec![Label::Public; 2048],
+            1,
+            1,
+        ),
+        (
+            1,
+            None,
             vec![Value::Int(7), Value::Int(8)],
             vec![Label::Public, Label::Secret],
             1,
@@ -2577,6 +2685,7 @@ fn generator_initial_dirty_bound_covers_materialized_parameters_bd_9vouw_500() {
                 rest_param_index: rest,
             }],
         );
+        let oversized_arguments = arguments.len() > window;
         let execution = core
             .prepare_generator_execution(
                 &module,
@@ -2596,6 +2705,12 @@ fn generator_initial_dirty_bound_covers_materialized_parameters_bd_9vouw_500() {
         assert_eq!(execution.register_dirty_end, dirty_end);
         assert_eq!(execution.registers.len(), live);
         assert_eq!(execution.register_labels.len(), live);
+        // A parked generator must not retain the allocation of a caller's
+        // much longer argument list after materialization truncates it.
+        if oversized_arguments {
+            assert!(execution.registers.capacity() <= window);
+            assert!(execution.register_labels.capacity() <= window);
+        }
         assert_eq!(execution.register_len, window);
         assert_eq!(execution.register_label_len, window);
         if let Some(rest_index) = rest {
@@ -2604,6 +2719,14 @@ fn generator_initial_dirty_bound_covers_materialized_parameters_bd_9vouw_500() {
                 Value::Object(_)
             ));
         }
+        let all_public = execution
+            .register_labels
+            .iter()
+            .all(|label| matches!(label, Label::Public));
+        core.install_generator_execution(execution);
+        assert_eq!(core.all_register_labels_public, all_public);
+        assert_eq!(core.register_labels.len(), window);
+        assert_eq!(core.register_dirty_end, dirty_end);
     }
 }
 
@@ -5779,13 +5902,15 @@ fn iterator_method_via_property(core: &mut InterpreterCore, iterator: Value, key
     // same receiver/callee dispatch over an isolated register frame while
     // leaving the runtime iterator table (`self.iterators`) untouched, so the
     // iterator's in-progress cursor is preserved across calls.
-    let handle = match &iterator {
-        Value::Iterator(handle) => *handle,
-        other => panic!("expected iterator value, got {other:?}"),
-    };
+    assert!(
+        matches!(&iterator, Value::Iterator(_)),
+        "expected iterator value, got {iterator:?}"
+    );
     let key = core.executable_property_key_from_value(&key);
-    let method = core.iterator_runtime_property_value(handle, &key);
     let module = test_module(Vec::new());
+    let method = core
+        .iterator_protocol_value_property(Some(&module), iterator.clone(), &key)
+        .expect("iterator property should resolve through its prototype");
     core.invoke_inline_method_call(Some(&module), method, iterator, Vec::new())
         .expect("iterator property method call should execute")
 }
@@ -8175,11 +8300,14 @@ fn array_iterator_symbol_iterator_method_returns_same_iterator() {
     let Value::Iterator(iterator_handle) = iterator else {
         panic!("array values must return an iterator")
     };
+    let module = test_module(Vec::new());
     assert_eq!(
-        core.iterator_runtime_property_value(
-            iterator_handle,
+        core.iterator_protocol_value_property(
+            Some(&module),
+            Value::Iterator(iterator_handle),
             &RuntimePropertyKey::String(JsString::from("@@iterator")),
-        ),
+        )
+        .expect("plain string iterator alias lookup should succeed"),
         Value::Undefined
     );
 
@@ -8945,7 +9073,9 @@ fn proxy_symbol_own_keys_get_and_copy_stay_typed_bd_n8eta_4_2() {
         .unwrap();
     core.set_object_property(handler, "get".to_string(), Value::Function(1))
         .unwrap();
-    let proxy = core.create_proxy_object(proxy_target, handler).unwrap();
+    let proxy = core
+        .create_proxy_object(proxy_target, Value::Object(handler))
+        .unwrap();
 
     let spread_target = core.alloc_object_with_prototype(None).unwrap();
     core.set_reg(1, Value::Object(spread_target));
@@ -9163,7 +9293,7 @@ fn reflect_symbol_get_set_preserve_receiver_bd_n8eta_4_2() {
 
     let transparent_handler = core.alloc_object_with_prototype(None).unwrap();
     let proxy = core
-        .create_proxy_object(target, transparent_handler)
+        .create_proxy_object(target, Value::Object(transparent_handler))
         .unwrap();
     core.set_reg(0, Value::Object(proxy));
     core.set_reg(1, Value::Symbol(getter_symbol));

@@ -164,15 +164,20 @@ impl InterpreterCore {
             // The internal operation retains its required validation order.
             self.json_observe_reachable_value(&target)?;
             self.json_observe_reachable_value(&proposed)?;
-            // Ordinary callable values share the internal methods of their
-            // backing objects. Callable proxies retain their exotic methods.
-            if target.is_callable()
-                && !matches!(&target, Value::BuiltinFunction(builtin)
-                    if builtin.kind == BuiltinFunctionKind::CallableProxy)
+            // Callable and exotic carriers share the internal methods of
+            // their authoritative property backing. Callable proxies retain
+            // their own internal methods and revocation checks.
+            if (target.is_callable() || Self::has_exotic_backing_object(&target))
+                && !Self::is_callable_proxy(&target)
             {
                 return match operation {
                     ObjectIntegrityOperation::GetPrototype => {
-                        self.function_value_prototype(module, &target)
+                        if Self::has_exotic_backing_object(&target) {
+                            let link = self.exotic_prototype_link(module, &target)?;
+                            Ok(self.prototype_value_for_link(module, link))
+                        } else {
+                            self.function_value_prototype(module, &target)
+                        }
                     }
                     ObjectIntegrityOperation::SetPrototype => {
                         let accepted =
@@ -196,36 +201,6 @@ impl InterpreterCore {
                         self.prevent_backing_extensions(module, &target, reflect)
                     }
                 };
-            }
-            // A promise, generator, async generator or iterator value has no
-            // ordinary property storage; it inherits from its intrinsic
-            // prototype (%Promise.prototype%, bd-9vouw.34; %GeneratorPrototype%,
-            // %AsyncGeneratorPrototype%, %ArrayIteratorPrototype%), which
-            // core-js and regenerator-runtime read at load
-            // (`getProto(getProto([].keys()))`). Its [[Extensible]] is its
-            // backing object's, true until one exists (bd-9vouw.149).
-            if let Some(name) = self.exotic_intrinsic_prototype_name(&target) {
-                match operation {
-                    ObjectIntegrityOperation::GetPrototype => {
-                        // bd-9vouw.137: a Promise subclass instance reports
-                        // the prototype its backing object records; a
-                        // generator its function's `prototype` (bd-9vouw.120).
-                        if let Some(module) = module
-                            && let Some(prototype) =
-                                self.exotic_prototype_override(module, &target)?
-                        {
-                            return Ok(Value::Object(prototype));
-                        }
-                        return Ok(Value::Object(self.ensure_builtin_prototype(name)?));
-                    }
-                    ObjectIntegrityOperation::IsExtensible => {
-                        return Ok(Value::Bool(self.backing_is_extensible(module, &target)?));
-                    }
-                    ObjectIntegrityOperation::PreventExtensions => {
-                        return self.prevent_backing_extensions(module, &target, reflect);
-                    }
-                    ObjectIntegrityOperation::SetPrototype => {}
-                }
             }
             let target_id = match &target {
                 value if value.is_object_like() => Some(self.reflection_target_object(value)?),
@@ -536,6 +511,22 @@ impl InterpreterCore {
         self.initial_function_value_prototype(module, function)
     }
 
+    /// Actual prototype of an exotic carrier. Before property storage
+    /// exists it uses the creation snapshot; afterwards the ordinary link
+    /// is authoritative, including an explicit null prototype.
+    pub(super) fn exotic_prototype_link(
+        &mut self,
+        module: Option<&Ir3Module>,
+        value: &Value,
+    ) -> Result<Option<ObjectId>, InterpreterError> {
+        if let Some(backing) = self.own_property_holder(module, value, false)? {
+            self.integrity_step(backing, 0)?;
+            self.observe_exotic_backing_shape(backing)?;
+            return self.ordinary_get_prototype_of(backing);
+        }
+        self.initial_exotic_prototype_link(value).map(Some)
+    }
+
     /// Intrinsic or class-definition parent, used only until a callable has
     /// property storage. Once materialized, its ordinary link is authoritative,
     /// including an explicit null link or a later change to a derived class.
@@ -605,37 +596,49 @@ impl InterpreterCore {
         )
     }
 
-    /// Initialize lazy callable storage with its actual intrinsic parent.
-    /// This does not invoke guest code or overwrite an explicit stored link.
+    /// Initialize lazy property storage with the carrier's actual parent.
+    /// No guest code runs and an existing explicit or null link is retained.
     pub(super) fn initialize_function_backing_prototype(
         &mut self,
         module: Option<&Ir3Module>,
         function: &Value,
         backing: ObjectId,
     ) -> Result<(), InterpreterError> {
-        if !function.is_callable()
-            || matches!(function, Value::BuiltinFunction(builtin)
-                if builtin.kind == BuiltinFunctionKind::CallableProxy)
-        {
+        let exotic = Self::has_exotic_backing_object(function);
+        if (!function.is_callable() && !exotic) || Self::is_callable_proxy(function) {
             return Ok(());
         }
-        self.initialize_callable_backing_identity(module, backing, function)?;
+        if exotic {
+            self.initialize_exotic_backing_identity(backing, function)?;
+        } else {
+            self.initialize_callable_backing_identity(module, backing, function)?;
+        }
         if self
             .heap
             .get(backing.0 as usize)
             .is_some_and(|object| object.prototype.is_some() || object.is_null_prototype)
         {
+            if exotic {
+                self.release_exotic_initial_prototype(function);
+            }
             return Ok(());
         }
-        let parent = self.initial_function_value_prototype(module, function)?;
+        let parent = if exotic {
+            Value::Object(self.initial_exotic_prototype_link(function)?)
+        } else {
+            self.initial_function_value_prototype(module, function)?
+        };
         if let Some(link) = self.prototype_link_for_value(module, &parent)? {
             self.store_prototype_link(backing, link);
             self.gc_write_barrier(backing);
+            if exotic {
+                self.release_exotic_initial_prototype(function);
+            }
         }
         Ok(())
     }
 
-    /// A callable's [[SetPrototypeOf]] uses the same extensibility, cycle,
+    /// A carrier's [[SetPrototypeOf]] uses the same extensibility, cycle,
     /// proxy-boundary and mutation-label checks as an ordinary object.
     pub(super) fn set_function_value_prototype(
         &mut self,
@@ -652,8 +655,8 @@ impl InterpreterCore {
 
     /// The [[Prototype]] link a proposed prototype value stands for
     /// (bd-9vouw.98): `null`, an object, a callable proxy's record, or a
-    /// function's own-property backing object, so an ordinary object can
-    /// inherit from a function (`Object.create(Parent)` in bundlers'
+    /// function's or exotic carrier's own-property backing object, so an
+    /// ordinary object can inherit from the original value (`Object.create(Parent)` in bundlers'
     /// `__toESM`, `Object.setPrototypeOf(o, F)`, `{ __proto__: F }`); its
     /// statics and intrinsic members are inherited through the backing.
     /// `None` for any other value.
@@ -665,8 +668,8 @@ impl InterpreterCore {
         Ok(match value {
             Value::Null => Some(None),
             Value::Object(id) => Some(Some(*id)),
-            callable if callable.is_callable() => {
-                self.own_property_holder(module, callable, true)?.map(Some)
+            object if object.is_callable() || Self::has_exotic_backing_object(object) => {
+                self.own_property_holder(module, object, true)?.map(Some)
             }
             _ => None,
         })
@@ -674,8 +677,8 @@ impl InterpreterCore {
 
     /// The value [[GetPrototypeOf]] reports for a stored link: a function's
     /// own-property backing object stands for the function itself
-    /// (bd-9vouw.98). Deleting configurable function properties does not
-    /// change that identity.
+    /// (bd-9vouw.98), and exotic storage reports its original carrier.
+    /// Deleting configurable properties does not change that identity.
     pub(super) fn prototype_value_for_link(
         &self,
         module: Option<&Ir3Module>,
@@ -702,6 +705,13 @@ impl InterpreterCore {
         }
         if let Some(function) = self.callable_identity_for_backing(module, id) {
             return function;
+        }
+        if let Some(value) = self
+            .heap
+            .get(id.0 as usize)
+            .and_then(HeapObject::exotic_identity)
+        {
+            return value.clone();
         }
         Value::Object(id)
     }
@@ -1311,7 +1321,8 @@ impl InterpreterCore {
             }
             return self.own_property_descriptor_value(object_id, key);
         };
-        let Some(trap) = self.proxy_trap_value(module, handler, "getOwnPropertyDescriptor")? else {
+        let Some(trap) = self.proxy_trap_value(module, &handler, "getOwnPropertyDescriptor")?
+        else {
             return self.proxy_aware_own_property_descriptor(module, target, key, depth + 1);
         };
         let trap_target = self.proxy_trap_target(object_id, target);
@@ -1335,7 +1346,10 @@ impl InterpreterCore {
                     what,
                 )
             };
-            if !matches!(result, Value::Undefined | Value::Object(_)) && !result.is_callable() {
+            if !matches!(result, Value::Undefined)
+                && !result.is_object_like()
+                && !result.is_callable()
+            {
                 return Err(invariant(&format!("{} result", result.type_name())));
             }
             let target_fields =
@@ -1439,7 +1453,7 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
         object_id: ObjectId,
         key: RuntimePropertyKey,
-        fields: PropertyDescriptorFields,
+        mut fields: PropertyDescriptorFields,
         label: &Label,
         depth: u32,
     ) -> Result<bool, InterpreterError> {
@@ -1450,10 +1464,31 @@ impl InterpreterCore {
             )? {
                 return Ok(defined);
             }
+            // ArraySetLength (ES2020 9.4.2.4) starts only when the actual
+            // array receives [[DefineOwnProperty]]. A forwarding Proxy must
+            // preserve the original descriptor until then, and an intercepting
+            // trap must never trigger its value's conversion hooks. Running
+            // both conversions here also lets the ordinary descriptor logic
+            // re-read length/attributes changed by a reentrant valueOf.
+            if key.as_str() == Some("length")
+                && self
+                    .heap
+                    .get(object_id.0 as usize)
+                    .is_some_and(|object| object.is_array)
+                && let Some(value) = fields.value.take()
+            {
+                fields.value = Some(self.array_length_definition_value(module, value)?);
+                // Coercion can select secret data or throw through a getter.
+                // Admit its accumulated observation before any truncation,
+                // including a partial shrink refused by a locked element.
+                if self.active_inline_callback_context_label.is_some() {
+                    self.reflect_admit_mutation_label(object_id)?;
+                }
+            }
             return self
                 .define_own_property_from_descriptor_with_label(object_id, key, fields, label);
         };
-        let Some(trap) = self.proxy_trap_value(module, handler, "defineProperty")? else {
+        let Some(trap) = self.proxy_trap_value(module, &handler, "defineProperty")? else {
             return self.proxy_aware_define_own_property_with_label(
                 module,
                 target,

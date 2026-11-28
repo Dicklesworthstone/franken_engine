@@ -1,5 +1,14 @@
 use super::*;
 
+/// DataView arguments after their observable conversions, before the
+/// constructor's prototype getter and final buffer validity checks.
+pub(super) struct PreparedDataView {
+    buffer: ObjectId,
+    byte_offset: usize,
+    byte_length: usize,
+    bounds: Option<ViewBounds>,
+}
+
 impl InterpreterCore {
     /// Unified Math.random implementation - deterministic with proper [0,1) range.
     pub(super) fn math_random_impl(&mut self) -> Result<Value, InterpreterError> {
@@ -106,58 +115,32 @@ impl InterpreterCore {
         iterable: Value,
     ) -> Result<CollectionSeedSource, InterpreterError> {
         if matches!(iterable, Value::Undefined | Value::Null) {
-            return Ok(CollectionSeedSource::Values(Vec::new().into_iter()));
+            return Ok(CollectionSeedSource::Empty);
         }
-        // An array iterated by the builtin %Array.prototype.values% yields
-        // its elements (holes as undefined) with no observable step, so read
-        // them without allocating an iterator — while preserving the array's
-        // length, mutation, and per-element IFC labels.
-        if let Value::Object(array_id) = iterable
-            && self
+        if let Value::Object(array_id) = &iterable {
+            let mut seed_label = self
+                .object_mutation_labels
+                .get(array_id)
+                .cloned()
+                .unwrap_or(Label::Public);
+            if self
                 .heap
                 .get(array_id.0 as usize)
                 .is_some_and(|object| object.is_array)
-            && !self.array_from_has_explicit_iterator(array_id)?
-        {
-            let values = self.array_like_values(array_id)?;
-            let mut seed_label = self
-                .object_mutation_labels
-                .get(&array_id)
-                .cloned()
-                .unwrap_or(Label::Public)
-                .join(&self.runtime_property_label(
-                    array_id,
+            {
+                seed_label = seed_label.join(&self.runtime_property_label(
+                    *array_id,
                     &RuntimePropertyKey::String(JsString::from("length")),
                 ));
-            let mut has_indexed_labels = false;
-            let mut current = Some(array_id);
-            for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
-                let Some(id) = current else {
-                    break;
-                };
-                let Some(object) = self.heap.get(id.0 as usize) else {
-                    break;
-                };
-                if object.property_labels.has_index_keys() {
-                    has_indexed_labels = true;
-                    break;
-                }
-                current = self.observable_prototype_link(object, id);
-            }
-            if has_indexed_labels {
-                for index in 0..values.len() {
-                    let elem_label = self
-                        .runtime_property_label(array_id, &Self::generic_index_key(index as u64));
-                    if elem_label != Label::Public {
-                        seed_label = seed_label.join(&elem_label);
-                    }
-                }
             }
             if seed_label != Label::Public {
                 self.join_into_pending_hostcall_result_label(Some(seed_label))?;
             }
-            return Ok(CollectionSeedSource::Values(values.into_iter()));
         }
+        // Array iteration is live: an entry getter or the collection's adder
+        // can replace a later index, append an entry, or shorten the source.
+        // Snapshotting also reads later accessors before an earlier entry is
+        // validated and allocates an unmetered copy of the entire iterable.
         Ok(CollectionSeedSource::Iterator(
             self.init_for_of_iterator(module, iterable)?,
         ))
@@ -170,12 +153,19 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
         source: &mut CollectionSeedSource,
     ) -> Result<Option<Value>, InterpreterError> {
-        match source {
-            CollectionSeedSource::Values(values) => Ok(values.next()),
+        // Native array/collection iterators need no guest instructions, and
+        // duplicate values need no additional collection storage. Charge
+        // each step so neither can bypass the execution budget.
+        self.json_charge_work()?;
+        self.observe_scoped_callback_result()?;
+        let value = match source {
+            CollectionSeedSource::Empty => None,
             CollectionSeedSource::Iterator(iterator) => {
-                self.advance_for_of_iterator(module, iterator.clone())
+                self.advance_for_of_iterator(module, iterator.clone())?
             }
-        }
+        };
+        self.observe_scoped_callback_result()?;
+        Ok(value)
     }
 
     /// An entry the constructor rejects ends the seeding with IteratorClose
@@ -187,11 +177,79 @@ impl InterpreterCore {
         error: InterpreterError,
     ) -> Result<T, InterpreterError> {
         match source {
-            CollectionSeedSource::Values(_) => Err(error),
+            CollectionSeedSource::Empty => Err(error),
             CollectionSeedSource::Iterator(iterator) => {
                 self.array_from_close_after_error(module, iterator, error)
             }
         }
+    }
+
+    /// Keep iterator, entry and adder observations alive across all later
+    /// callbacks in the same constructor. A public callback result must not
+    /// erase an earlier secret key or membership decision. The shared native
+    /// observation boundary restores its context on every exit and publishes
+    /// both successful-result and abrupt-completion provenance.
+    pub(super) fn observe_collection_seed<T>(
+        &mut self,
+        seed: impl FnOnce(&mut Self) -> Result<T, InterpreterError>,
+    ) -> Result<T, InterpreterError> {
+        let context = self.json_parse_context_label()?;
+        let temporary_bytes = Self::estimate_label_bytes(&context);
+        self.json_reserve_temporary(temporary_bytes)?;
+        let saved = match self.begin_property_observation(std::iter::empty()) {
+            Ok(saved) => saved,
+            Err(error) => {
+                self.json_release_temporary(temporary_bytes);
+                return Err(error);
+            }
+        };
+        let observed = self.json_observe_label(context);
+        self.json_release_temporary(temporary_bytes);
+        let outcome = observed.and_then(|()| seed(self));
+        self.finish_property_read_observation(saved, outcome)
+    }
+
+    fn observe_collection_seed_target(
+        &mut self,
+        target: ObjectId,
+        seed: impl FnOnce(&mut Self) -> Result<(), InterpreterError>,
+    ) -> Result<(), InterpreterError> {
+        self.observe_collection_seed(|core| {
+            let outcome = seed(core);
+            // A getter for the adder can expose the new collection before
+            // seeding starts. Preserve the final membership observation on
+            // that owner, including an empty iterable or a catchable failure.
+            // Containment refusals do not do allocating cleanup work.
+            if outcome.is_ok()
+                || matches!(outcome, Err(InterpreterError::UncaughtException { .. }))
+                || outcome
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| Self::js_catchable_error_name(error).is_some())
+            {
+                core.persist_collection_seed_label(target)?;
+            }
+            outcome
+        })
+    }
+
+    fn persist_collection_seed_label(&mut self, target: ObjectId) -> Result<(), InterpreterError> {
+        self.observe_scoped_callback_result()?;
+        let label = self.json_parse_context_label()?;
+        let temporary_bytes = Self::estimate_label_bytes(&label);
+        self.json_reserve_temporary(temporary_bytes)?;
+        let outcome = (|| {
+            let winner = self
+                .object_mutation_labels
+                .get(&target)
+                .filter(|current| *current > &label)
+                .unwrap_or(&label);
+            self.check_temporary_memory_budget(Self::estimate_label_bytes(winner))?;
+            self.join_direct_object_mutation_label(target, &label)
+        })();
+        drop(label);
+        self.json_release_temporary(temporary_bytes);
+        outcome
     }
 
     /// Fold the pending hostcall label (a yielded value's, or an entry
@@ -229,20 +287,30 @@ impl InterpreterCore {
                 got: entry.type_name().to_string(),
             });
         }
-        // A function entry has no "0" or "1" unless a program set them.
-        let Value::Object(entry_id) = entry else {
-            return Ok((Value::Undefined, Value::Undefined));
+        // Callable and exotic objects carry ordinary own properties too.
+        // Use their real storage while retaining the original accessor receiver
+        // and each Get's provenance before the following callback executes.
+        let mut label = match entry {
+            Value::Object(entry_id) => self
+                .object_mutation_labels
+                .get(entry_id)
+                .cloned()
+                .unwrap_or(Label::Public),
+            _ => Label::Public,
         };
-        let mut label = self
-            .object_mutation_labels
-            .get(entry_id)
-            .cloned()
-            .unwrap_or(Label::Public);
-        let key = self.proxy_aware_get_property(module, *entry_id, "0", entry.clone(), 0)?;
+        let key = self.iterator_protocol_value_property(
+            module,
+            entry.clone(),
+            &RuntimePropertyKey::String(JsString::from("0")),
+        )?;
         if let Some(key_label) = self.pending_hostcall_result_label.as_ref() {
             label = label.join(key_label);
         }
-        let value = self.proxy_aware_get_property(module, *entry_id, "1", entry.clone(), 0)?;
+        let value = self.iterator_protocol_value_property(
+            module,
+            entry.clone(),
+            &RuntimePropertyKey::String(JsString::from("1")),
+        )?;
         if let Some(value_label) = self.pending_hostcall_result_label.as_ref() {
             label = label.join(value_label);
         }
@@ -306,6 +374,19 @@ impl InterpreterCore {
         pairs: bool,
         iterable: Value,
     ) -> Result<(), InterpreterError> {
+        self.observe_collection_seed_target(collection_id, |core| {
+            core.seed_collection_with_adder_observed(module, collection_id, adder, pairs, iterable)
+        })
+    }
+
+    fn seed_collection_with_adder_observed(
+        &mut self,
+        module: Option<&Ir3Module>,
+        collection_id: ObjectId,
+        adder: Value,
+        pairs: bool,
+        iterable: Value,
+    ) -> Result<(), InterpreterError> {
         let receiver = Value::Object(collection_id);
         let mut label = self.clone_active_execution_context_label()?;
         self.observe_collection_seed_label(&mut label);
@@ -324,6 +405,7 @@ impl InterpreterCore {
             } else {
                 vec![element]
             };
+            self.persist_collection_seed_label(collection_id)?;
             let arg_label = (label != Label::Public).then_some(label.clone());
             match self.invoke_inline_method_call_with_argument_label(
                 module,
@@ -347,6 +429,19 @@ impl InterpreterCore {
     pub(super) fn seed_map_entries_from_iterable(
         &mut self,
         module: Option<&Ir3Module>,
+        map_id: ObjectId,
+        entries_id: ObjectId,
+        iterable: Value,
+    ) -> Result<(), InterpreterError> {
+        self.observe_collection_seed_target(map_id, |core| {
+            core.seed_map_entries_from_iterable_observed(module, map_id, entries_id, iterable)
+        })
+    }
+
+    fn seed_map_entries_from_iterable_observed(
+        &mut self,
+        module: Option<&Ir3Module>,
+        map_id: ObjectId,
         entries_id: ObjectId,
         iterable: Value,
     ) -> Result<(), InterpreterError> {
@@ -362,6 +457,7 @@ impl InterpreterCore {
             };
             self.observe_collection_seed_label(&mut label);
             let key_str = Self::collection_key_repr(&key);
+            self.persist_collection_seed_label(map_id)?;
 
             // Charged like `map_collection_set`: a raw insert here left the
             // entries (and a duplicate key's replacement growth) out of the
@@ -376,6 +472,19 @@ impl InterpreterCore {
     pub(super) fn seed_set_values_from_iterable(
         &mut self,
         module: Option<&Ir3Module>,
+        set_id: ObjectId,
+        values_id: ObjectId,
+        iterable: Value,
+    ) -> Result<(), InterpreterError> {
+        self.observe_collection_seed_target(set_id, |core| {
+            core.seed_set_values_from_iterable_observed(module, set_id, values_id, iterable)
+        })
+    }
+
+    fn seed_set_values_from_iterable_observed(
+        &mut self,
+        module: Option<&Ir3Module>,
+        set_id: ObjectId,
         values_id: ObjectId,
         iterable: Value,
     ) -> Result<(), InterpreterError> {
@@ -389,6 +498,7 @@ impl InterpreterCore {
             // private weak seed path and must never use this strong storage.
             let stored = Self::collection_canonical_member(value);
             let value_str = Self::collection_key_repr(&stored);
+            self.persist_collection_seed_label(set_id)?;
 
             let values_index = values_id.0 as usize;
 
@@ -474,6 +584,17 @@ impl InterpreterCore {
         set_id: ObjectId,
         iterable: Value,
     ) -> Result<(), InterpreterError> {
+        self.observe_collection_seed_target(set_id, |core| {
+            core.seed_weakset_from_iterable_observed(module, set_id, iterable)
+        })
+    }
+
+    fn seed_weakset_from_iterable_observed(
+        &mut self,
+        module: Option<&Ir3Module>,
+        set_id: ObjectId,
+        iterable: Value,
+    ) -> Result<(), InterpreterError> {
         let mut label = self.clone_active_execution_context_label()?;
         self.observe_collection_seed_label(&mut label);
         let mut source = self.collection_seed_source(module, iterable)?;
@@ -525,27 +646,33 @@ impl InterpreterCore {
         weakmap_id: ObjectId,
         iterable: Value,
     ) -> Result<(), InterpreterError> {
-        let mut updates = BTreeMap::new();
+        self.observe_collection_seed_target(weakmap_id, |core| {
+            core.seed_weakmap_from_iterable_observed(module, weakmap_id, iterable)
+        })
+    }
+
+    fn seed_weakmap_from_iterable_observed(
+        &mut self,
+        module: Option<&Ir3Module>,
+        weakmap_id: ObjectId,
+        iterable: Value,
+    ) -> Result<(), InterpreterError> {
         let mut label = self.clone_active_execution_context_label()?;
         self.observe_collection_seed_label(&mut label);
         let mut source = self.collection_seed_source(module, iterable)?;
         self.observe_collection_seed_label(&mut label);
         while let Some(entry) = self.next_collection_seed(module, &mut source)? {
             self.observe_collection_seed_label(&mut label);
-            match self.weakmap_seed_entry(module, &entry) {
-                Ok((key_id, value)) => {
-                    updates.insert(key_id, value);
-                }
+            let (key, value) = match self.weakmap_seed_entry(module, &entry) {
+                Ok(pair) => pair,
                 Err(error) => return self.close_collection_seed(module, source, error),
-            }
+            };
             self.observe_collection_seed_label(&mut label);
-        }
-
-        let Some(storage) = self.weakmap_storage.get(&weakmap_id) else {
-            return Ok(());
-        };
-        let previous_bytes = Self::saturating_sum(updates.keys().filter_map(|key| {
-            match *key {
+            self.persist_collection_seed_label(weakmap_id)?;
+            let Some(storage) = self.weakmap_storage.get(&weakmap_id) else {
+                return Ok(());
+            };
+            let previous_bytes = match key {
                 WeakMapKey::Object(id) => storage.get(id),
                 WeakMapKey::Symbol(symbol) => storage.get_symbol(symbol),
             }
@@ -554,19 +681,23 @@ impl InterpreterCore {
                     .saturating_mul(2)
                     .saturating_add(Self::estimate_value_bytes(previous))
             })
-        }));
-        let next_bytes = Self::saturating_sum(updates.values().map(|value| {
-            MEMORY_ESTIMATE_MAP_ENTRY_BYTES
+            .unwrap_or(0);
+            let next_bytes = MEMORY_ESTIMATE_MAP_ENTRY_BYTES
                 .saturating_mul(2)
-                .saturating_add(Self::estimate_value_bytes(value))
-        }));
-        self.apply_memory_component_delta(previous_bytes, next_bytes)?;
-        self.before_seed_surface_write();
-        let storage = self
-            .weakmap_storage
-            .get_mut(&weakmap_id)
-            .expect("WeakMap storage was validated before aggregate preflight");
-        for (key, value) in updates {
+                .saturating_add(Self::estimate_value_bytes(&value));
+            if let Err(error) = self.apply_memory_component_delta(previous_bytes, next_bytes) {
+                return self.close_collection_seed(module, source, error);
+            }
+            // AddEntriesFromIterable applies each adder before requesting the
+            // next entry. An adder getter can expose the collection, so later
+            // callbacks must observe previous inserts even if seeding throws.
+            // Charge each insert before allocating its retained storage instead
+            // of accumulating an unmetered temporary map until completion.
+            self.before_seed_surface_write();
+            let storage = self
+                .weakmap_storage
+                .get_mut(&weakmap_id)
+                .expect("WeakMap storage was validated before entry preflight");
             match key {
                 WeakMapKey::Object(id) => storage.set(id, value),
                 WeakMapKey::Symbol(symbol) => storage.set_symbol(symbol, value),
@@ -3648,8 +3779,11 @@ impl InterpreterCore {
                 .saturating_add(Self::estimate_value_bytes(callback))
                 .saturating_add(Self::estimate_value_vec_bytes(args))
                 .saturating_add(Self::estimate_label_bytes(label)),
-            PendingTimerTaskKind::PromiseResolve { value, .. } => MEMORY_ESTIMATE_MAP_ENTRY_BYTES
-                .saturating_add(crate::promise_model::estimate_js_value_memory_bytes(value)),
+            PendingTimerTaskKind::PromiseResolve { value, label, .. } => {
+                MEMORY_ESTIMATE_MAP_ENTRY_BYTES
+                    .saturating_add(Self::estimate_value_bytes(value))
+                    .saturating_add(Self::estimate_label_bytes(label))
+            }
         }
     }
 
@@ -3679,12 +3813,13 @@ impl InterpreterCore {
                 };
                 (handler_id, label.clone())
             }
-            PendingTimerTaskKind::PromiseResolve { promise, .. } => (
+            PendingTimerTaskKind::PromiseResolve { promise, label, .. } => (
                 u32::MAX,
                 self.promise_store
                     .get(*promise)
                     .map(|record| record.label.clone())
-                    .unwrap_or(Label::Public),
+                    .unwrap_or(Label::Public)
+                    .join(label),
             ),
         };
         let previous_promise_bytes = self.promise_runtime_memory_bytes();
@@ -4137,7 +4272,10 @@ impl InterpreterCore {
             | InterpreterError::ConstAssignment { name: key } => string(key),
             InterpreterError::ModuleResolutionFailed { specifier, reason } => string(specifier)
                 .saturating_add(match reason {
-                    ModuleResolutionFailureReason::Other(reason) => string(reason),
+                    ModuleResolutionFailureReason::InvalidPackageTarget(reason)
+                    | ModuleResolutionFailureReason::InvalidPackageConfig(reason)
+                    | ModuleResolutionFailureReason::InvalidPackageSpecifier(reason)
+                    | ModuleResolutionFailureReason::Other(reason) => string(reason),
                     ModuleResolutionFailureReason::BareSpecifiersNotSupported
                     | ModuleResolutionFailureReason::MalformedSpecifier
                     | ModuleResolutionFailureReason::ModuleNotFound
@@ -4622,6 +4760,35 @@ impl InterpreterCore {
                 (std::mem::size_of::<CallableIdentitySlots>() as u64)
                     .saturating_add(Self::estimate_execution_seed_value_bytes(&identity.value))
             }
+            HostObjectSlots::ExoticIdentity(value) => (std::mem::size_of::<Value>() as u64)
+                .saturating_add(Self::estimate_execution_seed_value_bytes(value)),
+            HostObjectSlots::FetchResponse(response) => {
+                (std::mem::size_of::<fetch::FetchResponseSlots>() as u64)
+                    .saturating_add(Self::estimate_string_bytes(&response.status_text))
+                    .saturating_add(Self::estimate_string_bytes(&response.url))
+                    .saturating_add(Self::estimate_string_bytes(&response.response_type))
+                    .saturating_add(response.body.as_ref().map_or(0, |bytes| bytes.len() as u64))
+            }
+            HostObjectSlots::FetchHeadersIterator(_) => {
+                std::mem::size_of::<fetch::FetchHeadersIteratorSlots>() as u64
+            }
+            HostObjectSlots::FetchRequest(request) => {
+                (std::mem::size_of::<fetch::FetchRequestSlots>() as u64)
+                    .saturating_add(Self::estimate_string_bytes(&request.url))
+                    .saturating_add(Self::estimate_string_bytes(&request.method))
+                    .saturating_add(request.body.as_ref().map_or(0, |bytes| bytes.len() as u64))
+            }
+            HostObjectSlots::FetchHeaders(headers) => headers.fields.iter().fold(
+                (std::mem::size_of::<fetch::FetchHeadersSlots>() as u64).saturating_add(
+                    (headers.fields.len() as u64)
+                        .saturating_mul(std::mem::size_of::<(String, String)>() as u64),
+                ),
+                |bytes, (name, value)| {
+                    bytes
+                        .saturating_add(Self::estimate_string_bytes(name))
+                        .saturating_add(Self::estimate_string_bytes(value))
+                },
+            ),
         }
     }
 
@@ -4780,12 +4947,10 @@ impl InterpreterCore {
                 MEMORY_ESTIMATE_ITERATOR_BASE_BYTES
                     .saturating_add(value_slots)
                     .saturating_add(values)
-                    .saturating_add(
-                        state
-                            .array
-                            .as_ref()
-                            .map_or(0, |_| std::mem::size_of::<RuntimeArrayIterator>() as u64),
-                    )
+                    .saturating_add(state.array.as_ref().map_or(0, |array| {
+                        (std::mem::size_of::<RuntimeArrayIterator>() as u64)
+                            .saturating_add(Self::estimate_value_bytes(&array.receiver))
+                    }))
                     // A collection iterator and its `collection_iterators`
                     // registry entry.
                     .saturating_add(state.collection.as_ref().map_or(0, |_| {
@@ -5147,10 +5312,18 @@ impl InterpreterCore {
 
     /// Install a whole label file whose [`Self::register_labels_memory_bytes`]
     /// is `bytes` when the caller knows it (a Public file is 0, a restored
-    /// snapshot carries its own), else `None`.
-    pub(super) fn install_register_labels(&mut self, labels: Vec<Label>, bytes: Option<u64>) {
+    /// snapshot carries its own), else `None`. Every label from `public_tail`
+    /// onwards is known Public (fresh padding or the snapshot's cleared tail).
+    pub(super) fn install_register_labels(
+        &mut self,
+        labels: Vec<Label>,
+        bytes: Option<u64>,
+        public_tail: usize,
+    ) {
         self.note_registers_written_to(labels.len());
-        self.all_register_labels_public = labels.iter().all(|label| matches!(label, Label::Public));
+        let (prefix, cleared) = labels.split_at(public_tail.min(labels.len()));
+        debug_assert!(cleared.iter().all(|label| matches!(label, Label::Public)));
+        self.all_register_labels_public = prefix.iter().all(|label| matches!(label, Label::Public));
         self.register_labels = labels;
         self.register_labels_bytes.set(bytes);
     }
@@ -5645,7 +5818,8 @@ impl InterpreterCore {
         let dynamic_bytes = match state {
             CryptoObjectState::HashActive { input, .. }
             | CryptoObjectState::SignActive { input, .. }
-            | CryptoObjectState::VerifyActive { input, .. } => input.capacity(),
+            | CryptoObjectState::VerifyActive { input, .. }
+            | CryptoObjectState::SignatureActive { input, .. } => input.capacity(),
             CryptoObjectState::HmacActive { key, input, .. } => {
                 key.capacity().saturating_add(input.capacity())
             }
@@ -5670,7 +5844,8 @@ impl InterpreterCore {
             CryptoObjectState::HashFinalized { .. }
             | CryptoObjectState::HmacFinalized { .. }
             | CryptoObjectState::SignFinalized { .. }
-            | CryptoObjectState::VerifyFinalized { .. } => 0,
+            | CryptoObjectState::VerifyFinalized { .. }
+            | CryptoObjectState::SignatureFinalized { .. } => 0,
             CryptoObjectState::PrivateKey {
                 private_key,
                 public_key,
@@ -6027,6 +6202,7 @@ impl InterpreterCore {
             .saturating_add(self.writable_terminal_states_memory_bytes())
             .saturating_add(self.writable_in_flight_callback_bytes)
             .saturating_add(self.module_state.retained_program_bytes)
+            .saturating_add(self.module_state.retained_wasm_bytes)
             .saturating_add(self.module_state.retained_generated_function_bytes)
             .saturating_add(self.generated_code_observability_memory_bytes())
             .saturating_add(self.general_interpreter_events_memory_bytes())
@@ -7247,15 +7423,20 @@ impl InterpreterCore {
                     max: self.config.max_registers,
                 })?;
         let observation = self.begin_property_observation(args.start..end)?;
-        let outcome = self.construct_data_view_observed(module, args);
+        let outcome = (|| {
+            let prepared = self.prepare_data_view_arguments(module, args)?;
+            self.construct_prepared_data_view(prepared)
+        })();
         self.finish_property_read_observation(observation, outcome)
     }
 
-    fn construct_data_view_observed(
+    /// ES2024 25.3.2.1 steps 2-9. Retain the converted arguments so a
+    /// newTarget prototype getter cannot cause a second ToIndex call.
+    fn prepare_data_view_arguments(
         &mut self,
         module: Option<&Ir3Module>,
         args: RegRange,
-    ) -> Result<ObjectId, InterpreterError> {
+    ) -> Result<PreparedDataView, InterpreterError> {
         let first_arg = if args.count == 0 {
             Value::Undefined
         } else {
@@ -7286,43 +7467,62 @@ impl InterpreterCore {
         }
         self.observe_binary_source_object(buffer_id)?;
 
+        // Guest conversions run while native locals retain the buffer.
+        self.gc_nested_request = None;
         let (byte_offset, byte_length, bounds) =
             self.data_view_buffer_view_shape(module, buffer_id, args)?;
         self.observe_scoped_callback_result()?;
-        let view = self.alloc_data_view_object(buffer_id, byte_offset, byte_length)?;
-        self.register_buffer_view(view, bounds)?;
-        Ok(view)
+        Ok(PreparedDataView {
+            buffer: buffer_id,
+            byte_offset,
+            byte_length,
+            bounds,
+        })
     }
 
-    /// The argument checks of DataView ( buffer, byteOffset, byteLength )
-    /// (ES2024 25.3.2.1 steps 2-9) without constructing the view: the
-    /// TypeError for a buffer that is not an ArrayBuffer and the
-    /// RangeErrors of the offset and length. Callers pass only primitive
-    /// offsets and lengths, whose ToIndex has no observable effect.
-    pub(super) fn validate_data_view_arguments(
+    /// ES2024 25.3.2.1 steps 11-18. A length conversion or prototype getter
+    /// may have detached or resized the buffer since the initial checks.
+    pub(super) fn construct_prepared_data_view(
         &mut self,
-        module: &Ir3Module,
-        args: RegRange,
-    ) -> Result<(), InterpreterError> {
-        let buffer = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-        let buffer_id = match buffer {
-            Value::Object(id)
-                if self
-                    .heap
-                    .get(id.0 as usize)
-                    .is_some_and(|object| object.array_buffer.is_some()) =>
-            {
-                id
+        prepared: PreparedDataView,
+    ) -> Result<ObjectId, InterpreterError> {
+        let PreparedDataView {
+            buffer,
+            byte_offset,
+            byte_length,
+            bounds,
+        } = prepared;
+        let backing = self.buffer_backing(buffer)?;
+        if backing.detached {
+            return Err(InterpreterError::TypeError {
+                expected: "an attached ArrayBuffer for DataView".to_string(),
+                got: "a detached ArrayBuffer".to_string(),
+            });
+        }
+        let buffer_len = backing.bytes.len();
+        let remaining = buffer_len.checked_sub(byte_offset).ok_or_else(|| {
+            InterpreterError::RangeError {
+                message: format!(
+                    "DataView byteOffset {byte_offset} exceeds ArrayBuffer byteLength {buffer_len}"
+                ),
             }
-            other => {
-                return Err(InterpreterError::TypeError {
-                    expected: "ArrayBuffer".to_string(),
-                    got: other.type_name().to_string(),
-                });
-            }
+        })?;
+        let byte_length = if bounds.is_some_and(|bounds| bounds.fixed_length.is_none()) {
+            // An auto-length view reflects the buffer's current size
+            // and remains registered for subsequent resizes.
+            remaining
+        } else if byte_length <= remaining {
+            byte_length
+        } else {
+            return Err(InterpreterError::RangeError {
+                message: format!(
+                    "DataView view range byteOffset {byte_offset} + byteLength {byte_length} exceeds ArrayBuffer byteLength {buffer_len}"
+                ),
+            });
         };
-        self.data_view_buffer_view_shape(Some(module), buffer_id, args)?;
-        Ok(())
+        let view = self.alloc_data_view_object(buffer, byte_offset, byte_length)?;
+        self.register_buffer_view(view, bounds)?;
+        Ok(view)
     }
 
     /// Allocate a new object with an explicit prototype link.
@@ -8490,9 +8690,19 @@ impl InterpreterCore {
         Ok(prototype)
     }
 
-    /// Native effect factories also retain the selected constructor and
-    /// new.target provenance while allocating their host-backed state.
-    /// This includes Reflect.construct and a derived class's super() path.
+    pub(super) fn builtin_constructor_observes_callback_labels(builtin: &BuiltinFunction) -> bool {
+        builtin.kind.observes_host_effect_selection()
+            || (builtin.kind == BuiltinFunctionKind::StandardConstructor
+                && matches!(
+                    Self::standard_constructor_name(builtin).ok(),
+                    Some("DataView" | "Headers" | "Response" | "Request")
+                ))
+    }
+
+    /// Native effect factories retain constructor/new.target provenance;
+    /// DataView and buffered Fetch constructors retain conversion observations
+    /// across prototype reads and final dispatch. Both Reflect.construct and a
+    /// derived class's super() path use this boundary.
     pub(super) fn construct_builtin_with_new_target_and_labels(
         &mut self,
         module: &Ir3Module,
@@ -8502,11 +8712,26 @@ impl InterpreterCore {
         callee_label: &Label,
         new_target_label: &Label,
     ) -> Result<Value, InterpreterError> {
-        if !builtin.kind.observes_host_effect_selection() {
+        let observes_arguments = builtin.kind == BuiltinFunctionKind::StandardConstructor
+            && matches!(
+                Self::standard_constructor_name(builtin).ok(),
+                Some("DataView" | "Headers" | "Response" | "Request")
+            );
+        if !Self::builtin_constructor_observes_callback_labels(builtin) {
             return self.construct_builtin_with_new_target(module, builtin, args, new_target);
         }
         self.clear_pending_hostcall_result_label();
-        let observation = self.begin_property_observation([])?;
+        let observation = if observes_arguments {
+            let end = args.start.checked_add(args.count).ok_or(
+                InterpreterError::RegisterOutOfBounds {
+                    register: args.start,
+                    max: self.config.max_registers,
+                },
+            )?;
+            self.begin_property_observation(args.start..end)?
+        } else {
+            self.begin_property_observation([])?
+        };
         let outcome = (|| {
             let selection =
                 self.clone_dominant_label_with_temporary_budget(callee_label, new_target_label, 0)?;
@@ -8517,10 +8742,10 @@ impl InterpreterCore {
     }
 
     /// [[Construct]] of a builtin constructor with an explicit new.target
-    /// (`Reflect.construct(B, args, F)`, or `B` as a class's parent): the
-    /// builtin's own construction, then new.target's prototype. `Number`,
-    /// `String` and `Boolean` construct their wrapper objects, as `new` does
-    /// (bd-9vouw.48); `Symbol` and `BigInt` are not constructors.
+    /// (`Reflect.construct(B, args, F)`, or `B` as a class's parent). The
+    /// constructor determines when arguments are converted relative to
+    /// reading new.target's prototype. `Number`, `String` and `Boolean`
+    /// construct wrappers (bd-9vouw.48); `Symbol` and `BigInt` cannot construct.
     pub(super) fn construct_builtin_with_new_target(
         &mut self,
         module: &Ir3Module,
@@ -8548,10 +8773,8 @@ impl InterpreterCore {
         // (25.3.2.1 steps 2-9) validate their arguments before
         // GetPrototypeFromConstructor; the read below came first for every
         // builtin, so a throwing `prototype` getter on newTarget hid their
-        // TypeError / RangeError. ToIndex of an object offset or length is
-        // observable, so a DataView is validated up front only when both are
-        // primitives; construction validates again after the read, as the
-        // specification re-checks the buffer then.
+        // TypeError / RangeError. DataView retains its once-converted
+        // arguments across the prototype read, then re-checks the buffer.
         if builtin.kind == BuiltinFunctionKind::PromiseConstructor {
             let executor = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
             if !executor.is_callable() {
@@ -8564,20 +8787,14 @@ impl InterpreterCore {
                 });
             }
         }
-        if standard_name == Some("DataView") {
-            let mut primitive = true;
-            for index in 1..3 {
-                primitive &= !self
-                    .builtin_arg(args, index)?
-                    .is_some_and(|value| value.is_object_like());
-            }
-            if primitive {
-                self.validate_data_view_arguments(module, args)?;
-            }
-        }
+        let prepared_data_view = if standard_name == Some("DataView") {
+            Some(self.prepare_data_view_arguments(Some(module), args)?)
+        } else {
+            None
+        };
         // GetPrototypeFromConstructor(newTarget, default) (ES2024 10.1.14):
         // Get(newTarget, "prototype") observably (a getter or proxy trap runs
-        // and may throw), before the construction reads its arguments; a
+        // and may throw), after any constructor-specific argument preparation.
         // Standard constructors fall back to their own intrinsic prototype
         // (bd-9vouw.273); ordinary process functions use %Object.prototype%.
         self.gc_nested_request = None;
@@ -8618,36 +8835,52 @@ impl InterpreterCore {
                 self.alloc_object_with_prototype(Some(prototype))?,
             ));
         }
-        let mut result = match standard_name {
-            _ if builtin.kind == BuiltinFunctionKind::DateConstructor => {
-                self.dispatch_builtin_hostcall("builtin:Date", args, Some(module))?
-            }
-            _ if builtin.kind == BuiltinFunctionKind::WebAssemblyConstructor => {
-                return self.construct_wasm_constructor(module, builtin, args, prototype);
-            }
-            Some("RegExp") => {
-                self.dispatch_builtin_hostcall("builtin:RegExp", args, Some(module))?
-            }
-            Some(name) if Self::buffer_family_constructor(name) => {
-                self.dispatch_builtin_hostcall(&format!("builtin:{name}"), args, Some(module))?
-            }
-            Some(name) if event_target::EVENT_TARGET_FAMILY.contains(&name) => {
-                self.construct_event_target_family(module, name, args)?
-            }
-            Some("Blob") => self.construct_blob(module, args)?,
-            Some("SharedArrayBuffer") => {
-                self.dispatch_builtin_hostcall("builtin:SharedArrayBuffer", args, Some(module))?
-            }
-            // Constructed rather than called (call_standard_constructor
-            // throws for them): Reflect.construct(Map, ...), a value
-            // `new M()` with M = Map, a derived class's super().
-            // WeakRef and FinalizationRegistry too (ES2021 26.1.1.1,
-            // 26.2.1.1): a subclass's super() threw "requires 'new'"
-            // (bd-9vouw.357).
-            Some(
-                name @ ("Map" | "Set" | "WeakMap" | "WeakSet" | "WeakRef" | "FinalizationRegistry"),
-            ) => self.dispatch_builtin_hostcall(&format!("builtin:{name}"), args, Some(module))?,
-            _ => self.dispatch_builtin_function(module, builtin, args, None, None)?,
+        let mut result = match (standard_name, prepared_data_view) {
+            (_, Some(prepared)) => self.dispatch_prepared_data_view_hostcall(args, prepared)?,
+            (standard_name, None) => match standard_name {
+                _ if builtin.kind == BuiltinFunctionKind::IntlConstructor => {
+                    self.construct_intl_service(module, &builtin.module_specifier, args)?
+                }
+                _ if builtin.kind == BuiltinFunctionKind::DateConstructor => {
+                    self.dispatch_builtin_hostcall("builtin:Date", args, Some(module))?
+                }
+                _ if builtin.kind == BuiltinFunctionKind::WebAssemblyConstructor => {
+                    return self.construct_wasm_constructor(module, builtin, args, prototype);
+                }
+                Some("RegExp") => {
+                    self.dispatch_builtin_hostcall("builtin:RegExp", args, Some(module))?
+                }
+                Some(name) if Self::buffer_family_constructor(name) => {
+                    self.dispatch_builtin_hostcall(&format!("builtin:{name}"), args, Some(module))?
+                }
+                Some(name) if event_target::EVENT_TARGET_FAMILY.contains(&name) => {
+                    self.construct_event_target_family(module, name, args)?
+                }
+                Some("Blob") => self.construct_blob(module, args)?,
+                Some("Headers") => self.construct_fetch_headers(module, args)?,
+                Some("Response") => self.construct_fetch_response(module, args)?,
+                Some("Request") => self.construct_fetch_request(module, args)?,
+                Some("SharedArrayBuffer") => {
+                    self.dispatch_builtin_hostcall("builtin:SharedArrayBuffer", args, Some(module))?
+                }
+                // Constructed rather than called (call_standard_constructor
+                // throws for them): Reflect.construct(Map, ...), a value
+                // `new M()` with M = Map, a derived class's super().
+                // WeakRef and FinalizationRegistry too (ES2021 26.1.1.1,
+                // 26.2.1.1): a subclass's super() threw "requires 'new'"
+                // (bd-9vouw.357).
+                Some(
+                    name @ ("Map"
+                    | "Set"
+                    | "WeakMap"
+                    | "WeakSet"
+                    | "WeakRef"
+                    | "FinalizationRegistry"),
+                ) => {
+                    self.dispatch_builtin_hostcall(&format!("builtin:{name}"), args, Some(module))?
+                }
+                _ => self.dispatch_builtin_function(module, builtin, args, None, None)?,
+            },
         };
         if matches!(standard_name, Some("Number" | "String" | "Boolean"))
             && !result.is_object_like()
@@ -8693,11 +8926,8 @@ impl InterpreterCore {
                         expected: "promise with property storage".to_string(),
                         got: "promise without property storage".to_string(),
                     })?;
-                self.mutate_heap(|heap| {
-                    if let Some(object) = heap.get_mut(backing.0 as usize) {
-                        object.prototype = Some(prototype);
-                    }
-                });
+                self.store_prototype_link(backing, Some(prototype));
+                self.gc_write_barrier(backing);
             }
             return Ok(result);
         }
@@ -8737,45 +8967,46 @@ impl InterpreterCore {
         Ok(Value::Object(object_id))
     }
 
-    /// bd-9vouw.137: the [[Prototype]] a promise built through a Promise
-    /// subclass records on its backing object; `None` for any other value
-    /// and for a promise that reports %Promise.prototype%.
-    pub(super) fn promise_prototype_override(
-        &self,
-        module: &Ir3Module,
+    /// Initial prototype before an exotic value has property storage.
+    /// Generator instances retain the prototype captured when they were
+    /// created, even if their function's prototype changes before this read.
+    pub(super) fn initial_exotic_prototype_link(
+        &mut self,
         value: &Value,
-    ) -> Result<Option<ObjectId>, InterpreterError> {
-        if !matches!(value, Value::Promise(_)) {
-            return Ok(None);
+    ) -> Result<ObjectId, InterpreterError> {
+        if let Some(generator_id) = self.exotic_generator_id(value)
+            && let Some(prototype) = self
+                .generators
+                .get(generator_id as usize)
+                .and_then(|generator| generator.prototype)
+        {
+            return Ok(prototype);
         }
-        Ok(self
-            .function_own_property_object(module, value)?
-            .and_then(|backing| self.heap.get(backing.0 as usize))
-            .and_then(|object| object.prototype))
+        let name = self
+            .exotic_intrinsic_prototype_name(value)
+            .unwrap_or("Object");
+        self.ensure_builtin_prototype(name)
     }
 
-    /// The object a promise, generator or async generator inherits from in
-    /// place of its intrinsic prototype: a Promise subclass instance's
-    /// (bd-9vouw.137), the `prototype` a generator's function held at the
-    /// call (bd-9vouw.120).
-    pub(super) fn exotic_prototype_override(
-        &self,
-        module: &Ir3Module,
-        value: &Value,
-    ) -> Result<Option<ObjectId>, InterpreterError> {
-        let generator_id = match value {
-            Value::Promise(_) => return self.promise_prototype_override(module, value),
-            Value::Generator(id) => *id,
-            Value::AsyncGeneratorObject(id) => match self.async_generators.get(*id as usize) {
-                Some(generator) => generator.generator_id,
-                None => return Ok(None),
-            },
-            _ => return Ok(None),
-        };
-        Ok(self
-            .generators
-            .get(generator_id as usize)
-            .and_then(|generator| generator.prototype))
+    fn exotic_generator_id(&self, value: &Value) -> Option<u32> {
+        match value {
+            Value::Generator(id) => Some(*id),
+            Value::AsyncGeneratorObject(id) => self
+                .async_generators
+                .get(*id as usize)
+                .map(|generator| generator.generator_id),
+            _ => None,
+        }
+    }
+
+    /// Once ordinary backing storage owns the prototype link, the creation
+    /// snapshot must not retain a prototype that later becomes unreachable.
+    pub(super) fn release_exotic_initial_prototype(&mut self, value: &Value) {
+        if let Some(generator_id) = self.exotic_generator_id(value)
+            && let Some(generator) = self.generators.get_mut(generator_id as usize)
+        {
+            generator.prototype = None;
+        }
     }
 
     /// The `prototype` property of a generator or async generator function
@@ -8819,10 +9050,12 @@ impl InterpreterCore {
         module: &Ir3Module,
         function: &Value,
     ) -> Result<Option<ObjectId>, InterpreterError> {
-        Ok(match self.generator_function_prototype(module, function)? {
-            Some(Value::Object(prototype)) => Some(prototype),
-            _ => None,
-        })
+        match self.generator_function_prototype(module, function)? {
+            Some(prototype) if prototype.is_object_like() => Ok(self
+                .prototype_link_for_value(Some(module), &prototype)?
+                .flatten()),
+            _ => Ok(None),
+        }
     }
 
     pub(super) fn constructor_function_index(
@@ -9303,8 +9536,8 @@ impl InterpreterCore {
     ) -> Result<ObjectId, InterpreterError> {
         match prototype {
             Value::Object(prototype) => Ok(prototype),
-            function if function.is_callable() => {
-                match self.prototype_link_for_value(Some(module), &function)? {
+            value if value.is_callable() || Self::has_exotic_backing_object(&value) => {
+                match self.prototype_link_for_value(Some(module), &value)? {
                     Some(Some(link)) => Ok(link),
                     _ => self.ensure_builtin_prototype("Object"),
                 }
@@ -10479,9 +10712,8 @@ impl InterpreterCore {
         }
 
         let parent = match canonical {
-            "BigInt" | "Number" | "String" | "Boolean" | "Symbol" | "Function" => {
-                Some(self.ensure_builtin_prototype("Object")?)
-            }
+            "BigInt" | "Number" | "String" | "Boolean" | "Symbol" | "Function" | "Response"
+            | "Headers" | "Request" => Some(self.ensure_builtin_prototype("Object")?),
             // ES2020 25.2.3, 25.7.3; ES2018 25.3.3: their [[Prototype]] is
             // %Function.prototype%.
             "GeneratorFunction" | "AsyncFunction" | "AsyncGeneratorFunction" => {
@@ -10498,6 +10730,7 @@ impl InterpreterCore {
                 Some(self.ensure_builtin_prototype(ASYNC_ITERATOR_PROTOTYPE)?)
             }
             ARRAY_ITERATOR_PROTOTYPE
+            | "Headers Iterator"
             | MAP_ITERATOR_PROTOTYPE
             | SET_ITERATOR_PROTOTYPE
             | STRING_ITERATOR_PROTOTYPE
@@ -10524,6 +10757,9 @@ impl InterpreterCore {
             "CustomEvent" => Some(self.ensure_builtin_prototype("Event")?),
             "AbortSignal" => Some(self.ensure_builtin_prototype("EventTarget")?),
             "DOMException" => Some(self.ensure_builtin_prototype("Error")?),
+            name if intl::service_name(name).is_some() => {
+                Some(self.ensure_builtin_prototype("Object")?)
+            }
             _ => None,
         };
         let prototype = self.alloc_object_with_prototype(parent)?;
@@ -10574,6 +10810,9 @@ impl InterpreterCore {
                 | "AbortSignal"
                 | "DOMException"
                 | "Blob"
+                | "Response"
+                | "Headers"
+                | "Request"
         ) {
             let key = RuntimePropertyKey::Symbol(WellKnownSymbol::ToStringTag.id());
             self.set_object_runtime_property(prototype, key.clone(), Value::str(canonical))?;
@@ -10728,6 +10967,9 @@ impl InterpreterCore {
             self.set_own_property_attributes(prototype, &key, NON_ENUMERABLE_DATA_ATTRIBUTES)?;
         }
         self.install_iteration_prototype_members(canonical, prototype)?;
+        self.install_intl_prototype_members(canonical, prototype)?;
+        self.install_fetch_prototype_members(canonical, prototype)?;
+        self.install_public_fetch_prototype_members(canonical, prototype)?;
         if canonical == "Array" {
             self.install_array_unscopables(prototype)?;
         }
@@ -10798,9 +11040,15 @@ impl InterpreterCore {
         prototype: ObjectId,
     ) -> Result<(), InterpreterError> {
         let method = |name: &str, kind| {
+            let mut builtin = BuiltinFunction::new_kind(kind);
+            if kind == BuiltinFunctionKind::IteratorNext {
+                // The shared method retains its iterator brand without
+                // retaining whichever instance first exposed the method.
+                builtin.module_specifier = BuiltinModuleSpecifier::from_nonempty(canonical);
+            }
             (
                 RuntimePropertyKey::String(JsString::from(name)),
-                Value::BuiltinFunction(BuiltinFunction::new_kind(kind)),
+                Value::BuiltinFunction(builtin),
             )
         };
         let (tag, members, function_kind) = match canonical {
@@ -11054,7 +11302,7 @@ impl InterpreterCore {
             | "EvalError" | "URIError" => {
                 let (message, msg_label) = self.error_message_with_label_from_args(module, args)?;
                 self.initialize_error_object_with_label(object_id, message, &msg_label)?;
-                self.install_error_cause(object_id, args)?;
+                self.install_error_cause(module, object_id, args)?;
                 if msg_label != Label::Public {
                     self.join_into_pending_hostcall_result_label(Some(msg_label))?;
                 }
@@ -11073,9 +11321,9 @@ impl InterpreterCore {
                 let iterable = self.arg_or_undefined(args, 0)?;
                 if !matches!(iterable, Value::Undefined | Value::Null) {
                     match self.collection_seed_adder(module, object_id, "Map")? {
-                        None => {
-                            self.seed_map_entries_from_iterable(module, entries_id, iterable)?
-                        }
+                        None => self.seed_map_entries_from_iterable(
+                            module, object_id, entries_id, iterable,
+                        )?,
                         Some(adder) => self
                             .seed_collection_with_adder(module, object_id, adder, true, iterable)?,
                     }
@@ -11103,7 +11351,9 @@ impl InterpreterCore {
                 let iterable = self.arg_or_undefined(args, 0)?;
                 if !matches!(iterable, Value::Undefined | Value::Null) {
                     match self.collection_seed_adder(module, object_id, "Set")? {
-                        None => self.seed_set_values_from_iterable(module, values_id, iterable)?,
+                        None => self.seed_set_values_from_iterable(
+                            module, object_id, values_id, iterable,
+                        )?,
                         Some(adder) => self.seed_collection_with_adder(
                             module, object_id, adder, false, iterable,
                         )?,
@@ -11935,6 +12185,7 @@ impl InterpreterCore {
             // `class S extends EventEmitter` links S.prototype to it
             // (bd-9vouw.165).
             BuiltinFunctionKind::EventEmitterConstructor => Some("EventEmitter"),
+            BuiltinFunctionKind::IntlConstructor => intl::service_name(&builtin.module_specifier),
             _ => None,
         }
     }
@@ -12007,20 +12258,24 @@ impl InterpreterCore {
             // too. Their ids are the runtime's (never reused), not a
             // module's, so the owner is a constant (computed once: every
             // `p.then` read asks).
-            Value::Promise(id)
-            | Value::Generator(id)
-            | Value::AsyncGeneratorObject(id)
-            | Value::Iterator(id) => {
-                let slot = match function {
-                    Value::Promise(_) => 0,
-                    Value::Generator(_) => 1,
-                    Value::AsyncGeneratorObject(_) => 2,
-                    _ => 3,
-                };
-                Ok(Some((Self::exotic_object_own_property_owners()[slot], *id)))
+            exotic if Self::has_exotic_backing_object(exotic) => {
+                Ok(Self::exotic_own_property_key(exotic))
             }
             _ => Ok(None),
         }
+    }
+
+    /// Exotic carrier ids and their backing registry are realm-wide, so
+    /// prototype reflection does not require an IR module to recover storage.
+    pub(super) fn exotic_own_property_key(value: &Value) -> Option<(ContentHash, u32)> {
+        let (slot, id) = match value {
+            Value::Promise(id) => (0, *id),
+            Value::Generator(id) => (1, *id),
+            Value::AsyncGeneratorObject(id) => (2, *id),
+            Value::Iterator(id) => (3, *id),
+            _ => return None,
+        };
+        Some((Self::exotic_object_own_property_owners()[slot], id))
     }
 
     /// Stable registry namespaces for promise, generator, async-generator
@@ -12242,6 +12497,38 @@ impl InterpreterCore {
         Ok(())
     }
 
+    /// Preserve the runtime carrier when an ordinary prototype link keeps
+    /// only its backing alive. Callable identity remains a separate contract.
+    pub(super) fn initialize_exotic_backing_identity(
+        &mut self,
+        backing: ObjectId,
+        value: &Value,
+    ) -> Result<(), InterpreterError> {
+        let object = self
+            .heap
+            .get(backing.0 as usize)
+            .ok_or(InterpreterError::ObjectNotFound { id: backing.0 })?;
+        if let Some(identity) = object.exotic_identity() {
+            return if identity == value {
+                Ok(())
+            } else {
+                Err(InterpreterError::InternalError {
+                    details: "exotic backing identity cannot change".into(),
+                })
+            };
+        }
+        if object.host_slots.is_some() || !Self::has_exotic_backing_object(value) {
+            return Err(InterpreterError::InternalError {
+                details: "exotic identity requires its own property backing".into(),
+            });
+        }
+        let slots = HostObjectSlots::ExoticIdentity(value.clone());
+        self.apply_memory_component_delta(0, Self::estimate_host_object_slots_bytes(&slots))?;
+        self.mutate_heap(|heap| heap[backing.0 as usize].host_slots = Some(Box::new(slots)));
+        self.gc_write_barrier(backing);
+        Ok(())
+    }
+
     /// Existing own-property backing object for a user function, if any.
     pub(super) fn function_own_property_object(
         &self,
@@ -12265,8 +12552,11 @@ impl InterpreterCore {
         let Some(key) = self.function_own_property_key(module, function)? else {
             return Ok(None);
         };
-        if let Some(existing) = self.function_prototypes.get(&key) {
-            return Ok(Some(*existing));
+        if let Some(existing) = self.function_prototypes.get(&key).copied() {
+            if Self::has_exotic_backing_object(function) {
+                self.initialize_function_backing_prototype(Some(module), function, existing)?;
+            }
+            return Ok(Some(existing));
         }
         let backing = self.alloc_object_with_prototype(None)?;
         self.mutate_function_prototypes(|entries| entries.insert(key, backing));
@@ -12311,6 +12601,19 @@ impl InterpreterCore {
                 "paths".to_string(),
                 Value::BuiltinFunction(BuiltinFunction::require_resolve_paths(builtin)),
             )?;
+        }
+        if let Value::BuiltinFunction(builtin) = function
+            && builtin.kind == BuiltinFunctionKind::IntlConstructor
+        {
+            // Seed the static method once. Once backing storage exists, its
+            // ordinary descriptors own later replacement, deletion and freeze.
+            let key = RuntimePropertyKey::String(JsString::from("supportedLocalesOf"));
+            self.set_object_runtime_property(
+                backing,
+                key.clone(),
+                intl::supported_locales_method(&builtin.module_specifier),
+            )?;
+            self.set_own_property_attributes(backing, &key, NON_ENUMERABLE_DATA_ATTRIBUTES)?;
         }
         if let Value::BuiltinFunction(builtin) = function
             && builtin.kind == BuiltinFunctionKind::GeneratedFunction
@@ -12576,41 +12879,6 @@ impl InterpreterCore {
         )
     }
 
-    /// Whether a promise, generator or async generator object has the own
-    /// property `key` (on its backing object). Runs no guest code.
-    pub(super) fn exotic_has_own_property(
-        &self,
-        module: &Ir3Module,
-        value: &Value,
-        key: &RuntimePropertyKey,
-    ) -> Result<bool, InterpreterError> {
-        Ok(self
-            .function_own_property_object(module, value)?
-            .and_then(|backing| self.heap.get(backing.0 as usize))
-            .is_some_and(|object| object.contains_own_runtime_property(key)))
-    }
-
-    /// The own property `key` of a promise, generator or async generator
-    /// object, read from its backing object with `value` as the receiver
-    /// (an accessor sees it as `this`), with that backing object (the owner
-    /// whose stored label the read joins), or `None` when it has none.
-    pub(super) fn exotic_own_property_get(
-        &mut self,
-        module: &Ir3Module,
-        value: &Value,
-        key: &RuntimePropertyKey,
-    ) -> Result<Option<(Value, ObjectId)>, InterpreterError> {
-        if !self.exotic_has_own_property(module, value, key)? {
-            return Ok(None);
-        }
-        let backing = self
-            .function_own_property_object(module, value)?
-            .expect("checked by exotic_has_own_property");
-        let own =
-            self.proxy_aware_get_runtime_property(Some(module), backing, key, value.clone(), 0)?;
-        Ok(Some((own, backing)))
-    }
-
     /// [[OwnPropertyKeys]] of a promise, generator, async generator or
     /// iterator object (bd-9vouw.149): its backing object's keys, or none
     /// when nothing was ever stored on it. Creates no backing object.
@@ -12660,12 +12928,16 @@ impl InterpreterCore {
                 .get(backing.0 as usize)
                 .ok_or(InterpreterError::ObjectNotFound { id: backing.0 })?
                 .properties
-                .exact_keys()
-                .into_iter()
-                .filter(|key| self.ordinary_own_string_key_is_enumerable(backing, key))
-                .collect::<Vec<_>>();
+                .exact_keys();
             let mut entries = Vec::with_capacity(keys.len());
             for key in keys {
+                // Snapshot only the keys. An earlier getter may delete this
+                // property or change its enumerability, including making a
+                // previously hidden key visible. Keep [[GetOwnProperty]] next
+                // to its [[Get]], as for ordinary objects and Proxy receivers.
+                if !self.ordinary_own_string_key_is_enumerable(backing, &key) {
+                    continue;
+                }
                 self.clear_pending_hostcall_result_label();
                 let property_key = RuntimePropertyKey::String(key.clone());
                 let stored_label = self.runtime_property_label(backing, &property_key);
@@ -12718,7 +12990,17 @@ impl InterpreterCore {
         if let Value::Object(id) = value {
             return Ok(Some(*id));
         }
-        let holder = if let Value::BuiltinFunction(builtin) = value
+        let holder = if let Some(key) = Self::exotic_own_property_key(value) {
+            if let Some(backing) = self.function_prototypes.get(&key).copied() {
+                Some(backing)
+            } else if create {
+                let backing = self.alloc_object_with_prototype(None)?;
+                self.mutate_function_prototypes(|entries| entries.insert(key, backing));
+                Some(backing)
+            } else {
+                None
+            }
+        } else if let Value::BuiltinFunction(builtin) = value
             && let Some(object) = Self::builtin_function_property_object(builtin)
         {
             Some(object)
@@ -12811,6 +13093,9 @@ impl InterpreterCore {
         }
         Ok(Some(match (key.as_str(), function) {
             (Some("name"), _) => true,
+            (Some("supportedLocalesOf"), Value::BuiltinFunction(builtin)) => {
+                builtin.kind == BuiltinFunctionKind::IntlConstructor
+            }
             (Some("length"), Value::BuiltinFunction(builtin)) => {
                 matches!(
                     builtin.kind,
@@ -12869,7 +13154,9 @@ impl InterpreterCore {
                 && matches!(
                     key,
                     "canParse" | "parse" | "createObjectURL" | "revokeObjectURL"
-                )) {
+                ))
+            || (name == "Response" && matches!(key, "error" | "json" | "redirect"))
+        {
             PropertyAttributes {
                 writable: true,
                 enumerable: true,
@@ -12974,6 +13261,8 @@ impl InterpreterCore {
                 | "AbortSignal"
                 | "DOMException"
                 | "Blob"
+                | "Headers"
+                | "Response"
                 | "Iterator"
                 | TYPED_ARRAY_INTRINSIC => 0,
                 "RegExp" | "AggregateError" | "Proxy" => 2,
@@ -12981,6 +13270,14 @@ impl InterpreterCore {
                 name if TypedArrayKind::from_type_name(name).is_some() => 3,
                 _ => 1,
             }),
+            "error" | "json" | "redirect" if name == "Response" => {
+                Value::BuiltinFunction(BuiltinFunction {
+                    kind: BuiltinFunctionKind::FetchResponseStatic,
+                    module_specifier: BuiltinModuleSpecifier::from_nonempty(key),
+                    iterator_handle: None,
+                    bound_object: None,
+                })
+            }
             "poolSize" if name == "Buffer" => Value::Int(8192),
             "from" if name == "Iterator" => iterator_helpers::helper_method("Iterator.from"),
             key if name == "AbortSignal" && Self::abort_signal_static(key).is_some() => {
@@ -13144,7 +13441,9 @@ impl InterpreterCore {
                 "TypeError",
                 "Constructor Iterator requires 'new'".to_string(),
             )),
-            name if event_target::EVENT_TARGET_FAMILY.contains(&name) || name == "Blob" => {
+            name if event_target::EVENT_TARGET_FAMILY.contains(&name)
+                || matches!(name, "Blob" | "Headers" | "Response" | "Request") =>
+            {
                 Err(InterpreterError::TypeError {
                     expected: format!("new {name}(...)"),
                     got: format!("Class constructor {name} cannot be invoked without 'new'"),
@@ -13406,6 +13705,9 @@ impl InterpreterCore {
         .to_string();
         let instruction_index = u32::try_from(self.ip).unwrap_or(u32::MAX);
         check_hostcall_capability_gate(self, &tag, instruction_index)?;
+        if matches!(tag.as_str(), "net:fetch" | "net.fetch") {
+            return self.dispatch_fetch_hostcall(Some(module), args);
+        }
         if let Some(value) = self.object_receiver_static_value_call(module, &tag, args)? {
             return Ok(value);
         }
@@ -13554,45 +13856,65 @@ impl InterpreterCore {
         false
     }
 
-    /// ES2020 20.5.3.4 Error.prototype.toString.
+    /// ES2020 19.5.3.4 Error.prototype.toString.
     pub(super) fn error_prototype_to_string(
         &mut self,
         module: &Ir3Module,
         receiver: Value,
     ) -> Result<Value, InterpreterError> {
-        let Value::Object(object_id) = receiver else {
+        if !receiver.is_object_like() {
             return Err(InterpreterError::TypeError {
                 expected: "object receiver for Error.prototype.toString".to_string(),
                 got: receiver.type_name().to_string(),
             });
-        };
-        let name =
-            self.proxy_aware_get_property(Some(module), object_id, "name", receiver.clone(), 0)?;
-        let message =
-            self.proxy_aware_get_property(Some(module), object_id, "message", receiver.clone(), 0)?;
-        // Steps 4 and 6: ToString, so a Symbol name or message is a
-        // TypeError and a throwing conversion hook propagates.
-        let name = match name {
-            Value::Undefined => "Error".to_string(),
-            other => self
-                .scoped_conversion(|this| this.conversion_to_string(Some(module), other))?
-                .to_string(),
-        };
-        let message = match message {
-            Value::Undefined => String::new(),
-            other => self
-                .scoped_conversion(|this| this.conversion_to_string(Some(module), other))?
-                .to_string(),
-        };
-        let text = if name.is_empty() {
-            message
-        } else if message.is_empty() {
-            name
-        } else {
-            format!("{name}: {message}")
-        };
-        self.check_string_limit(text.len())?;
-        Ok(Value::str(text))
+        }
+        // Multiple getters and conversion hooks run while native locals
+        // hold the receiver and intermediate values. Defer collection until
+        // they return, as other multi-Get conversion algorithms do.
+        self.gc_nested_request = None;
+        let observation = self.begin_property_observation([])?;
+        let mut retained_bytes = 0;
+        let mut output = StringOutputBuffer::default();
+        let outcome = (|| {
+            self.json_charge_work()?;
+            let name = self.get_v(module, &receiver, &RuntimePropertyKey::from("name"))?;
+            self.observe_scoped_callback_result()?;
+            // ToString(name) must finish before Get(message): it may change
+            // that property or throw, in which case message is never read.
+            let name = match name {
+                Value::Undefined => JsString::from("Error"),
+                other => self.conversion_to_string(Some(module), other)?,
+            };
+            self.check_string_limit(name.len())?;
+            let bytes = Self::estimate_js_string_bytes(&name);
+            self.json_reserve_temporary(bytes)?;
+            retained_bytes = bytes;
+
+            let message = self.get_v(module, &receiver, &RuntimePropertyKey::from("message"))?;
+            self.observe_scoped_callback_result()?;
+            let message = match message {
+                Value::Undefined => JsString::from(""),
+                other => self.conversion_to_string(Some(module), other)?,
+            };
+            if name.is_empty() {
+                return Ok(Value::Str(message));
+            }
+            if message.is_empty() {
+                return Ok(Value::Str(name));
+            }
+            let bytes = Self::estimate_js_string_bytes(&message);
+            self.json_reserve_temporary(bytes)?;
+            retained_bytes = retained_bytes.saturating_add(bytes);
+            // Keep exact UTF-16 units, including lone surrogates, and admit
+            // the concatenation's allocation and work before publishing it.
+            output.push(self, &name)?;
+            output.push_text(self, ": ")?;
+            output.push(self, &message)?;
+            output.finish(self).map(Value::Str)
+        })();
+        output.release(self);
+        self.json_release_temporary(retained_bytes);
+        self.finish_property_read_observation(observation, outcome)
     }
 
     /// The builtin method `key` that the canonical prototype registered as

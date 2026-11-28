@@ -82,6 +82,12 @@ pub enum WasmStateError {
         length: usize,
         table_size: u32,
     },
+    ElementSourceOutOfBounds {
+        element: u32,
+        offset: u32,
+        length: u32,
+        element_count: u64,
+    },
     IndirectCallTypeMismatch {
         function_index: u32,
         type_index: u32,
@@ -156,6 +162,15 @@ impl fmt::Display for WasmStateError {
                 f,
                 "wasm element segment {segment} at {offset} with {length} entries exceeds table {table_index} size {table_size}"
             ),
+            Self::ElementSourceOutOfBounds {
+                element,
+                offset,
+                length,
+                element_count,
+            } => write!(
+                f,
+                "wasm element segment {element} access [{offset}, +{length}) exceeds {element_count} entries"
+            ),
             Self::IndirectCallTypeMismatch {
                 function_index,
                 type_index,
@@ -228,7 +243,9 @@ impl ModuleState {
         let other = self.globals.len().saturating_add(self.data.len());
         match id {
             4 => self.tables.parse_tables(reader, limits, other),
-            9 => self.tables.parse_elements(reader, limits, other),
+            9 => self
+                .tables
+                .parse_elements(reader, limits, other, &self.globals),
             5 => self.parse_memory(reader),
             6 => self.parse_globals(reader, limits),
             8 => {
@@ -305,15 +322,7 @@ impl ModuleState {
                 if self.memory.is_none() {
                     return Err(invalid("active data segment requires memory zero"));
                 }
-                if reader.read_u8()? != 0x41 {
-                    return Err(invalid("data offset must be an i32.const expression"));
-                }
-                let (offset, consumed) = read_i32_leb(reader.remaining())?;
-                reader.offset += consumed;
-                if reader.read_u8()? != 0x0b {
-                    return Err(invalid("data offset expression has trailing instructions"));
-                }
-                Some(offset as u32)
+                Some(constant_offset(reader, limits, &self.globals)?)
             } else {
                 None
             };
@@ -364,7 +373,7 @@ impl ModuleState {
             };
             // Defined globals have no access to imported host state. Only the
             // numeric constant-expression subset is admitted, with exact bits.
-            let value = numeric_constant(reader)?;
+            let value = numeric_constant(reader, limits, &self.globals)?;
             if value.value_type() != ty {
                 return Err(invalid(format!(
                     "global {index} initializer expected {ty}, got {}",
@@ -653,7 +662,68 @@ pub struct WasmOwnedNumericInstance {
     start_execution: Option<WasmNumericExecution>,
 }
 
+/// An instance that owns its immutable program through shared ownership.
+/// This uses the borrowed instance's executor and state semantics without a
+/// self-referential lifetime when retained in a JavaScript realm.
+#[derive(Debug)]
+pub struct OwnedWasmNumericInstance {
+    vm: Arc<WasmNumericVm>,
+    state: InstanceState,
+}
+
+pub(crate) struct JsWasmInstanceEnvelope {
+    pub(crate) linear_memory_bytes: u64,
+    pub(crate) table_bytes: u64,
+    pub(crate) table_work: u64,
+}
+
+impl OwnedWasmNumericInstance {
+    pub fn call_export(
+        &mut self,
+        name: &str,
+        arguments: &[WasmBoundaryValue],
+    ) -> Result<WasmNumericExecution, WasmNumericVmError> {
+        self.vm
+            .call_export_in_instance(name, arguments, &mut self.state)
+    }
+}
+
 impl WasmNumericVm {
+    /// Link explicit imports and execute startup once before publishing owned
+    /// state. Resource pools and cancellation are identical to borrowed calls.
+    pub fn instantiate_owned_with_imports(
+        self: Arc<Self>,
+        imports: WasmHostImports,
+    ) -> Result<OwnedWasmNumericInstance, WasmNumericVmError> {
+        let instance = self.instantiate_with_imports(imports)?;
+        let WasmNumericInstance { state, .. } = instance;
+        Ok(OwnedWasmNumericInstance { vm: self, state })
+    }
+
+    /// JS receives numeric functions. Mutable state, including funcref tables,
+    /// stays inside the instance and is admitted before allocation or startup.
+    pub(crate) fn javascript_instance_envelope(
+        &self,
+    ) -> Result<JsWasmInstanceEnvelope, WasmNumericVmError> {
+        if !self.imports.is_empty() {
+            return Err(invalid(
+                "JavaScript wasm imports do not bind host functions",
+            ));
+        }
+        if !self.state.exports.is_empty() {
+            return Err(invalid(
+                "JavaScript wasm modules currently expose numeric functions only; state exports are unsupported",
+            ));
+        }
+        Ok(JsWasmInstanceEnvelope {
+            linear_memory_bytes: self.state.memory.as_ref().map_or(0, |memory| {
+                u64::from(memory.maximum.min(self.limits.max_memory_pages)) * PAGE_BYTES
+            }),
+            table_bytes: self.state.tables.instance_bytes(),
+            table_work: self.state.tables.records() as u64,
+        })
+    }
+
     /// Initialize tables, globals and memory, then run the optional start
     /// function once before publishing the instance. A trap or resource refusal
     /// drops the unpublished state; no partially initialized instance escapes.
@@ -1054,8 +1124,34 @@ impl WasmOwnedNumericInstance {
     }
 }
 
-fn numeric_constant(reader: &mut ByteReader<'_>) -> Result<WasmBoundaryValue, WasmNumericVmError> {
-    let value = match reader.read_u8()? {
+
+fn constant_offset(
+    reader: &mut ByteReader<'_>,
+    limits: &WasmNumericLimits,
+    globals: &[Global],
+) -> Result<u32, WasmNumericVmError> {
+    match numeric_constant(reader, limits, globals)? {
+        WasmBoundaryValue::I32(offset) => Ok(offset as u32),
+        _ => Err(invalid("segment offset must have type i32")),
+    }
+}
+
+fn constant_operand(
+    opcode: u8,
+    reader: &mut ByteReader<'_>,
+    globals: &[Global],
+) -> Result<WasmBoundaryValue, WasmNumericVmError> {
+    Ok(match opcode {
+        0x23 => {
+            let index = reader.read_u32_leb()?;
+            let global = globals
+                .get(index as usize)
+                .ok_or_else(|| invalid(format!("unknown constant global {index}")))?;
+            if global.mutable {
+                return Err(invalid("constant expressions require immutable globals"));
+            }
+            global.value.clone()
+        }
         0x41 => {
             let (value, length) = read_i32_leb(reader.remaining())?;
             reader.offset += length;
@@ -1078,12 +1174,69 @@ fn numeric_constant(reader: &mut ByteReader<'_>) -> Result<WasmBoundaryValue, Wa
                 .try_into()
                 .map_err(|_| invalid("invalid f64 initializer"))?,
         )),
-        _ => return Err(invalid("unsupported global constant expression")),
-    };
-    if reader.read_u8()? != 0x0b {
-        return Err(invalid("global initializer has trailing instructions"));
+        _ => return Err(invalid("unsupported numeric constant expression")),
+    })
+}
+
+fn numeric_constant(
+    reader: &mut ByteReader<'_>,
+    limits: &WasmNumericLimits,
+    globals: &[Global],
+) -> Result<WasmBoundaryValue, WasmNumericVmError> {
+    use WasmBoundaryValue::{I32, I64};
+
+    // Keep the top operand inline so a single constant needs no allocation.
+    let first = reader.read_u8()?;
+    let mut top = constant_operand(first, reader, globals)?;
+    let mut lower = Vec::new();
+    loop {
+        let opcode = reader.read_u8()?;
+        match opcode {
+            0x0b if lower.is_empty() => return Ok(top),
+            0x0b => {
+                return Err(invalid(
+                    "constant expression must produce exactly one value",
+                ));
+            }
+            0x6a..=0x6c | 0x7c..=0x7e => {
+                let left = lower
+                    .pop()
+                    .ok_or_else(|| invalid("constant expression stack underflow"))?;
+                top = match (opcode, left, top) {
+                    (0x6a, I32(a), I32(b)) => I32(a.wrapping_add(b)),
+                    (0x6b, I32(a), I32(b)) => I32(a.wrapping_sub(b)),
+                    (0x6c, I32(a), I32(b)) => I32(a.wrapping_mul(b)),
+                    (0x7c, I64(a), I64(b)) => I64(a.wrapping_add(b)),
+                    (0x7d, I64(a), I64(b)) => I64(a.wrapping_sub(b)),
+                    (0x7e, I64(a), I64(b)) => I64(a.wrapping_mul(b)),
+                    _ => return Err(invalid("constant expression operand type mismatch")),
+                };
+            }
+            _ => {
+                let value = constant_operand(opcode, reader, globals)?;
+                let depth = lower.len().saturating_add(2);
+                if depth > limits.max_stack_values {
+                    return Err(WasmNumericVmError::StackLimitExceeded {
+                        max: limits.max_stack_values,
+                    });
+                }
+                if depth > limits.max_live_values {
+                    return Err(WasmNumericVmError::LiveValueLimitExceeded {
+                        actual: depth,
+                        max: limits.max_live_values,
+                    });
+                }
+                lower
+                    .try_reserve(1)
+                    .map_err(|_| WasmStateError::AllocationFailed {
+                        bytes: (depth as u64)
+                            .saturating_mul(std::mem::size_of::<WasmBoundaryValue>() as u64),
+                    })?;
+                lower.push(top);
+                top = value;
+            }
+        }
     }
-    Ok(value)
 }
 
 fn memory_index(reader: &mut CodeReader<'_>, function: u32) -> Result<(), WasmNumericVmError> {
@@ -2054,13 +2207,113 @@ mod tests {
     }
 
     #[test]
+    fn extended_global_initializers_apply_typed_wrapping_arithmetic() {
+        use WasmBoundaryValue::{I32, I64};
+
+        // The maximum signed value times two wraps to -2. Subtract four,
+        // then add seven to exercise all three operators at each width.
+        for (ty, literal, add, maximum, expected) in [
+            (
+                0x7f,
+                0x41,
+                0x6a,
+                &[0xff, 0xff, 0xff, 0xff, 0x07][..],
+                I32(1),
+            ),
+            (
+                0x7e,
+                0x42,
+                0x7c,
+                &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00][..],
+                I64(1),
+            ),
+        ] {
+            let mut expr = vec![literal];
+            expr.extend_from_slice(maximum);
+            expr.extend([
+                literal,
+                2,
+                add + 2,
+                literal,
+                4,
+                add + 1,
+                literal,
+                7,
+                add,
+                0x0b,
+            ]);
+            let globals = global_section(ty, false, &expr);
+            let bytes =
+                module_with_globals(&[], &[ty], &[0x23, 0, 0x0b], None, None, Some(&globals));
+            assert_eq!(
+                parse(&bytes).call_export("f", &[]).unwrap().results,
+                [expected]
+            );
+
+            let limits = WasmNumericLimits {
+                max_stack_values: 1,
+                ..WasmNumericLimits::default()
+            };
+            assert!(matches!(
+                WasmNumericVm::parse(&bytes, limits),
+                Err(WasmNumericVmError::StackLimitExceeded { max: 1 })
+            ));
+            let limits = WasmNumericLimits {
+                max_live_values: 1,
+                ..WasmNumericLimits::default()
+            };
+            assert!(matches!(
+                WasmNumericVm::parse(&bytes, limits),
+                Err(WasmNumericVmError::LiveValueLimitExceeded { actual: 2, max: 1 })
+            ));
+        }
+    }
+
+    #[test]
+    fn immutable_globals_supply_active_data_and_element_offsets() {
+        let mut bytes = b"\0asm\x01\0\0\0".to_vec();
+        section(&mut bytes, 1, &[1, 0x60, 0, 1, 0x7f]);
+        section(&mut bytes, 3, &[2, 0, 0]);
+        section(&mut bytes, 4, &[1, 0x70, 0, 3]);
+        section(&mut bytes, 5, &[1, 1, 1, 1]);
+        // Globals hold 1 and (global[0] * 2).
+        section(
+            &mut bytes,
+            6,
+            &[
+                2, 0x7f, 0, 0x41, 1, 0x0b, 0x7f, 0, 0x23, 0, 0x41, 2, 0x6c, 0x0b,
+            ],
+        );
+        section(&mut bytes, 7, &[1, 1, b'f', 0, 1]);
+        section(&mut bytes, 9, &[1, 0, 0x23, 1, 0x0b, 1, 0]);
+        // f dispatches through table[global[1]] to the function that reads byte 4.
+        section(
+            &mut bytes,
+            10,
+            &[
+                2, 7, 0, 0x41, 4, 0x2d, 0, 0, 0x0b, 7, 0, 0x23, 1, 0x11, 0, 0, 0x0b,
+            ],
+        );
+        section(&mut bytes, 11, &[1, 0, 0x23, 1, 0x41, 2, 0x6a, 0x0b, 1, 42]);
+        let vm = parse(&bytes);
+        assert_eq!(
+            vm.call_export("f", &[]).unwrap().results,
+            [WasmBoundaryValue::I32(42)]
+        );
+    }
+
+    #[test]
     fn invalid_global_initializers_are_never_published() {
         for globals in [
             vec![1, 0x7f, 2, 0x41, 0, 0x0b],                // invalid mutability
             vec![1, 0x7f, 0, 0x42, 0, 0x0b],                // mismatched numeric type
             vec![1, 0x7d, 0, 0x43, 0, 0x0b],                // truncated float payload
             vec![1, 0x7f, 0, 0x23, 0, 0x0b],                // no imported global source
-            vec![1, 0x7f, 0, 0x41, 0, 0x41, 1, 0x6a, 0x0b], // extended const not implemented
+            vec![1, 0x7f, 0, 0x41, 0, 0x41, 1, 0x6d, 0x0b], // division is not constant
+            vec![1, 0x7f, 0, 0x41, 0, 0x41, 1, 0x0b],       // extra result
+            vec![1, 0x7f, 0, 0x41, 0, 0x6a, 0x0b],          // missing operand
+            vec![1, 0x7f, 0, 0x41, 0, 0x42, 1, 0x6a, 0x0b], // mixed operand types
+            vec![2, 0x7f, 1, 0x41, 0, 0x0b, 0x7f, 0, 0x23, 0, 0x0b], // mutable source
             vec![1, 0x7f, 0, 0x41, 0],                      // no expression end
         ] {
             let bytes = module_with_globals(&[], &[], &[0x0b], None, None, Some(&globals));

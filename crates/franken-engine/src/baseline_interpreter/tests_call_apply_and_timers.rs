@@ -5024,7 +5024,9 @@ mod function_prototype_call_apply_tests_current {
         );
 
         let handler = seed_object(&mut core, &[]);
-        let proxy = core.create_proxy_object(replacement, handler).unwrap();
+        let proxy = core
+            .create_proxy_object(replacement, Value::Object(handler))
+            .unwrap();
         core.set_constructor_prototype_override(
             &caller,
             &constructor,
@@ -5361,7 +5363,9 @@ mod function_prototype_call_apply_tests_current {
             Ok(namespace)
         );
         let handler = seed_object(&mut core, &[]);
-        let proxy = core.create_proxy_object(namespace, handler).unwrap();
+        let proxy = core
+            .create_proxy_object(namespace, Value::Object(handler))
+            .unwrap();
         assert_eq!(
             core.object_get_prototype(Some(&module), proxy, 0),
             Ok(Value::Null)
@@ -5406,7 +5410,9 @@ mod function_prototype_call_apply_tests_current {
         let receiver = core.alloc_object_with_prototype(None).unwrap();
         let inherited = core.alloc_object_with_prototype(Some(namespace)).unwrap();
         let handler = seed_object(&mut core, &[]);
-        let proxy = core.create_proxy_object(namespace, handler).unwrap();
+        let proxy = core
+            .create_proxy_object(namespace, Value::Object(handler))
+            .unwrap();
         let export = RuntimePropertyKey::String(JsString::from("join"));
         let missing = RuntimePropertyKey::String(JsString::from("missing"));
 
@@ -5581,7 +5587,8 @@ mod function_prototype_call_apply_tests_current {
                     seed_object(&mut core, &[])
                 } else if operation.starts_with("proxy") {
                     let handler = seed_object(&mut core, &[]);
-                    core.create_proxy_object(namespace, handler).unwrap()
+                    core.create_proxy_object(namespace, Value::Object(handler))
+                        .unwrap()
                 } else {
                     namespace
                 };
@@ -5619,7 +5626,9 @@ mod function_prototype_call_apply_tests_current {
                     // DefineOwnProperty. Its SameValue result depends on the
                     // classified export, unlike a namespace target's Set.
                     let handler = seed_object(&mut core, &[]);
-                    let receiver = core.create_proxy_object(namespace, handler).unwrap();
+                    let receiver = core
+                        .create_proxy_object(namespace, Value::Object(handler))
+                        .unwrap();
                     core.write_reg_with_label(3, Value::Object(receiver), Label::Public)
                         .unwrap();
                     Ir3Instruction::HostCall {
@@ -7511,6 +7520,347 @@ mod numeric_error_message_tests {
 
 #[cfg(test)]
 mod event_loop_timer_microtask_tests {
+
+    #[test]
+    fn timer_promise_getter_keeps_unrelated_caller_snapshot_roots() {
+        use crate::ir_contract::Ir0Module;
+        use crate::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+        use crate::parser_api_stability::parse_script;
+
+        let source = r#"({
+                get then() {
+                    for (let index = 0; index < 24; index++) {
+                        const discarded = { index, nested: [index] };
+                    }
+                    return undefined;
+                }
+            })"#;
+        let tree = parse_script(source).expect("timer getter source parses");
+        let module = lower_ir0_to_ir3(
+            &Ir0Module::from_syntax_tree(tree, "timer-getter-snapshot.js"),
+            &LoweringContext::new("timer-getter", "snapshot-roots", "builtin-only"),
+        )
+        .expect("timer getter source lowers")
+        .ir3;
+
+        for immediate in [false, true] {
+            for (profile, mut config) in [
+                ("quickjs", InterpreterConfig::quickjs_defaults()),
+                ("v8", InterpreterConfig::v8_defaults()),
+            ] {
+                config.granted_capabilities.extend([
+                    RuntimeCapability::VmDispatch,
+                    RuntimeCapability::HeapAllocate,
+                    RuntimeCapability::Builtin,
+                    RuntimeCapability::Timer,
+                ]);
+                let mut core = InterpreterCore::new(config, "timer-getter-snapshot");
+                let value = core.execute(&module).expect("create timer thenable").value;
+                core.write_reg(62, value.clone()).unwrap();
+                core.set_gc_stress_interval(Some(1));
+
+                // Measure the driver's collections without a guest callback.
+                // Keep the thenable live while this independent timer runs.
+                core.timers_promises_schedule_from_values(
+                    Some(Value::Int(1)),
+                    Value::Int(0),
+                    immediate,
+                    Label::Public,
+                )
+                .unwrap();
+                let before = core.gc_stats().collections;
+                core.gc_arm_event_loop(None);
+                let baseline = core.run_event_loop_until_idle_with_module(Some(&module));
+                core.gc_disarm_event_loop();
+                baseline.expect("primitive timer baseline drains");
+                let driver_collections = core.gc_stats().collections - before;
+
+                // This value exists only in the caller's register file.
+                // It is created after the getter's closure, so the getter
+                // cannot accidentally keep it alive through a captured binding.
+                let sentinel = core.alloc_object_with_prototype(None).unwrap();
+                core.set_object_property(sentinel, "caller-only".into(), Value::Int(73))
+                    .unwrap();
+                core.write_reg(63, Value::Object(sentinel)).unwrap();
+                let promise = core
+                    .timers_promises_schedule_from_values(
+                        Some(Value::Int(1)),
+                        value,
+                        immediate,
+                        Label::Public,
+                    )
+                    .unwrap();
+                core.write_reg(61, promise).unwrap();
+
+                let before = core.gc_stats().collections;
+                core.gc_arm_event_loop(None);
+                let outcome = core.run_event_loop_until_idle_with_module(Some(&module));
+                core.gc_disarm_event_loop();
+                outcome.expect("allocating timer then getter drains");
+                assert!(
+                    core.gc_stats().collections - before > driver_collections,
+                    "the getter must run with nested collection: {profile}, immediate={immediate}"
+                );
+                assert_eq!(core.read_reg(63).unwrap(), Value::Object(sentinel));
+                assert_eq!(
+                    core.heap
+                        .get(sentinel.0 as usize)
+                        .and_then(|object| object.properties.get("caller-only")),
+                    Some(&Value::Int(73)),
+                    "caller snapshot root was collected: {profile}, immediate={immediate}"
+                );
+                assert!(core.pending_timer_tasks.is_empty());
+                assert!(core.active_timers.is_empty());
+                assert_eq!(core.deferred_callback_in_flight_bytes, 0);
+                assert_eq!(core.promise_in_flight_task_bytes, 0);
+                assert_eq!(
+                    core.estimated_memory_bytes(),
+                    core.recompute_estimated_memory_bytes(),
+                    "{profile}, immediate={immediate}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn timer_promises_dispatch_preserves_exact_values_and_input_labels() {
+        use crate::promise_model::{MacrotaskSource, PromiseHandle, PromiseState};
+
+        let values = [
+            Value::BigInt(std::sync::Arc::from(
+                "123456789012345678901234567890123456789",
+            )),
+            Value::Str(JsString::from_code_units(&[0xd800, 0x0061, 0xdc00])),
+        ];
+        for immediate in [false, true] {
+            for from_context in [false, true] {
+                for expected in &values {
+                    let mut core = test_core("timer-promise-exact-labels");
+                    core.config
+                        .granted_capabilities
+                        .extend([RuntimeCapability::Builtin, RuntimeCapability::Timer]);
+                    let (cap, args, value_register) = if immediate {
+                        (
+                            "builtin:TimersPromisesSetImmediate",
+                            RegRange { start: 0, count: 1 },
+                            0,
+                        )
+                    } else {
+                        core.write_reg(0, Value::Int(1)).unwrap();
+                        (
+                            "builtin:TimersPromisesSetTimeout",
+                            RegRange { start: 0, count: 2 },
+                            1,
+                        )
+                    };
+                    core.write_reg_with_label(
+                        value_register,
+                        expected.clone(),
+                        if from_context {
+                            Label::Public
+                        } else {
+                            Label::Secret
+                        },
+                    )
+                    .unwrap();
+                    if from_context {
+                        core.active_inline_callback_context_label = Some(Label::Secret);
+                    }
+                    let result = core.dispatch_builtin_hostcall(cap, args, None);
+                    // Delivery must use the saved registration label after the
+                    // scheduling callback's ambient context has disappeared.
+                    core.active_inline_callback_context_label = None;
+                    let Value::Promise(handle) = result.expect("schedule through real dispatch")
+                    else {
+                        panic!("timer promises dispatch must return a Promise");
+                    };
+                    let handle = PromiseHandle(handle);
+                    let (sequence, task) = core.pending_timer_tasks.iter().next().unwrap();
+                    let PendingTimerTaskKind::PromiseResolve {
+                        promise,
+                        value,
+                        label,
+                    } = &task.kind
+                    else {
+                        panic!("timer promises dispatch must retain a resolution task");
+                    };
+                    assert_eq!(*promise, handle);
+                    assert_eq!(value, expected);
+                    assert_eq!(label, &Label::Secret);
+                    let scheduled = core.event_loop.macrotasks.iter_pending().next().unwrap();
+                    assert_eq!(scheduled.registration_seq, *sequence);
+                    assert_eq!(scheduled.label, Label::Secret);
+                    assert_eq!(
+                        scheduled.source,
+                        if immediate {
+                            MacrotaskSource::Immediate
+                        } else {
+                            MacrotaskSource::Timer
+                        }
+                    );
+                    assert!(core.promise_value_carriers.is_empty());
+                    assert_eq!(
+                        core.estimated_memory_bytes(),
+                        core.recompute_estimated_memory_bytes()
+                    );
+
+                    // These primitive payloads need no guest module to resolve.
+                    core.run_event_loop_until_idle_with_module(None).unwrap();
+                    let record = core.promise_store.get(handle).unwrap();
+                    assert_eq!(record.label, Label::Secret);
+                    let PromiseState::Fulfilled(value) = &record.state else {
+                        panic!("timer must fulfill with the original primitive");
+                    };
+                    assert_eq!(core.js_value_to_value(value), expected.clone());
+                    assert_eq!(core.promise_value_carriers.len(), 1);
+                    assert!(core.pending_timer_tasks.is_empty());
+                    assert!(core.active_timers.is_empty());
+                    assert!(core.unref_timer_ids.is_empty());
+                    assert!(!core.event_loop.has_pending_work());
+                    assert_eq!(core.deferred_callback_in_flight_bytes, 0);
+                    assert_eq!(core.promise_in_flight_task_bytes, 0);
+                    assert_eq!(
+                        core.estimated_memory_bytes(),
+                        core.recompute_estimated_memory_bytes()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn timer_promises_memory_refusal_rolls_back_registration_and_can_retry() {
+        let value = Value::BigInt(std::sync::Arc::from(
+            "123456789012345678901234567890123456789",
+        ));
+        let label = Label::Custom {
+            name: "timer-registration-label".repeat(8),
+            level: 4,
+        };
+        for immediate in [false, true] {
+            let mut probe = test_core("timer-promise-registration-budget");
+            let probe_baseline = probe.estimated_memory_bytes();
+            let event_loop_baseline = probe.event_loop.estimated_memory_bytes();
+            let expected_promise = probe
+                .timers_promises_schedule_from_values(
+                    Some(Value::Int(1)),
+                    value.clone(),
+                    immediate,
+                    label.clone(),
+                )
+                .unwrap();
+            let registration_bytes = probe.estimated_memory_bytes() - probe_baseline;
+            let queued_bytes = probe.event_loop.estimated_memory_bytes() - event_loop_baseline;
+            assert!(queued_bytes > 0);
+            assert!(registration_bytes > queued_bytes);
+            assert_eq!(
+                probe.estimated_memory_bytes(),
+                probe.recompute_estimated_memory_bytes()
+            );
+            let expected_sequence = *probe.pending_timer_tasks.keys().next().unwrap();
+
+            // Refuse the retained payload first, then refuse the macrotask
+            // queue entry after the payload charge has already succeeded.
+            for available in [
+                registration_bytes - queued_bytes - 1,
+                registration_bytes - 1,
+            ] {
+                let mut core = test_core("timer-promise-registration-budget");
+                let baseline = core.estimated_memory_bytes();
+                let next_timer = core.next_timer_id;
+                let promise_slots = core.promise_store.slot_count();
+                core.config.max_total_memory_bytes = baseline + available;
+                assert!(matches!(
+                    core.timers_promises_schedule_from_values(
+                        Some(Value::Int(1)),
+                        value.clone(),
+                        immediate,
+                        label.clone(),
+                    ),
+                    Err(InterpreterError::MemoryBudgetExceeded { .. })
+                ));
+                assert_eq!(core.next_timer_id, next_timer);
+                assert_eq!(core.promise_store.slot_count(), promise_slots);
+                assert!(core.pending_timer_tasks.is_empty());
+                assert!(core.active_timers.is_empty());
+                assert!(core.unref_timer_ids.is_empty());
+                assert!(core.promise_value_carriers.is_empty());
+                assert!(!core.event_loop.has_pending_work());
+                assert_eq!(core.deferred_callback_in_flight_bytes, 0);
+                assert_eq!(core.estimated_memory_bytes(), baseline);
+                assert_eq!(
+                    core.estimated_memory_bytes(),
+                    core.recompute_estimated_memory_bytes()
+                );
+
+                core.config.max_total_memory_bytes = baseline + registration_bytes;
+                assert_eq!(
+                    core.timers_promises_schedule_from_values(
+                        Some(Value::Int(1)),
+                        value.clone(),
+                        immediate,
+                        label.clone(),
+                    )
+                    .expect("retry at the exact scheduling budget"),
+                    expected_promise
+                );
+                let (sequence, task) = core.pending_timer_tasks.iter().next().unwrap();
+                assert_eq!(*sequence, expected_sequence);
+                assert_eq!(task.timer_id, next_timer);
+                assert_eq!(core.estimated_memory_bytes(), baseline + registration_bytes);
+                assert_eq!(
+                    core.estimated_memory_bytes(),
+                    core.recompute_estimated_memory_bytes()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn timer_promises_resolution_memory_error_releases_in_flight_state() {
+        use crate::promise_model::{PromiseHandle, PromiseState};
+
+        for immediate in [false, true] {
+            let mut core = test_core("timer-promise-resolution-budget");
+            let Value::Promise(handle) = core
+                .timers_promises_schedule_from_values(
+                    Some(Value::Int(1)),
+                    Value::BigInt(std::sync::Arc::from(
+                        "123456789012345678901234567890123456789",
+                    )),
+                    immediate,
+                    Label::Secret,
+                )
+                .unwrap()
+            else {
+                panic!("timer promises scheduling must return a Promise");
+            };
+            let carrier_id = core.next_promise_value_carrier;
+            // Delivery still owns the task charge when the lossless carrier
+            // is allocated, so a zero-headroom limit must refuse that carrier.
+            core.config.max_total_memory_bytes = core.estimated_memory_bytes();
+            assert!(matches!(
+                core.run_event_loop_until_idle_with_module(None),
+                Err(InterpreterError::MemoryBudgetExceeded { .. })
+            ));
+            assert!(matches!(
+                core.promise_store.get(PromiseHandle(handle)).unwrap().state,
+                PromiseState::Pending
+            ));
+            assert_eq!(core.next_promise_value_carrier, carrier_id);
+            assert!(core.promise_value_carriers.is_empty());
+            assert!(core.pending_timer_tasks.is_empty());
+            assert!(core.active_timers.is_empty());
+            assert!(core.unref_timer_ids.is_empty());
+            assert!(!core.event_loop.has_pending_work());
+            assert_eq!(core.deferred_callback_in_flight_bytes, 0);
+            assert_eq!(core.promise_in_flight_task_bytes, 0);
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+        }
+    }
     // Real coverage for two behaviors previously stubbed inside the
     // feature-gated (broken) `tests` module below: timer firing order is
     // controlled by virtual-clock delay (not registration order), and the

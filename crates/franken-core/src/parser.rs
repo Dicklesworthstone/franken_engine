@@ -4516,7 +4516,20 @@ fn merge_logical_lines_with_completion_limit(
                 pending_clause_continuation,
             )
         };
-        if may_flush && !declaration_needs_binding && clause_continues.is_none() {
+        let namespace_export_continues = may_flush
+            && current_text.contains("export")
+            && trailing_statement_source(
+                &current_text,
+                grammar_context,
+                completion_recursion_limit,
+                &mut completion_memo,
+            )
+            .is_some_and(namespace_export_needs_continuation);
+        if may_flush
+            && !declaration_needs_binding
+            && clause_continues.is_none()
+            && !namespace_export_continues
+        {
             let trimmed = current_text.trim();
             if !trimmed.is_empty() {
                 result.push(LogicalLine {
@@ -5858,7 +5871,29 @@ fn split_statement_segments_with_completion_limit_and_memo<'a>(
                     false
                 };
                 if !continues {
-                    push_segment(&mut out, line, segment_start, index, grammar_context);
+                    // A semicolon following an otherwise incomplete control
+                    // statement is its empty body, not a discardable separator.
+                    // Keep it through recursive parsing, including a final
+                    // empty `else` or nested unbraced loop and bare labels.
+                    let prefix = trim_directive_trivia(&line[segment_start..index]).0;
+                    let body = strip_leading_labels(prefix, grammar_context);
+                    let empty_labeled_body = body.is_empty() && !prefix.is_empty();
+                    let empty_control_body = ["if", "for", "while", "with", "do"]
+                        .into_iter()
+                        .any(|keyword| starts_with_keyword(body, keyword))
+                        && !statement_is_complete_before_clause_with_limit(
+                            body,
+                            "",
+                            grammar_context,
+                            completion_recursion_limit,
+                            completion_memo,
+                        );
+                    let end = if empty_labeled_body || empty_control_body {
+                        after
+                    } else {
+                        index
+                    };
+                    push_segment(&mut out, line, segment_start, end, grammar_context);
                     segment_start = after;
                     pending_statement_clauses.clear();
                     previous_significant = None;
@@ -6033,6 +6068,19 @@ fn parse_statement_inner(
     span: SourceSpan,
     context: &mut ParseExecutionContext<'_>,
 ) -> ParseResult<Statement> {
+    // Preserve EmptyStatement when it occupies a required statement slot,
+    // such as an unbraced branch, loop, or label. The AST represents its empty
+    // completion as an empty block, as the engine parser already does.
+    if trim_directive_trivia(statement)
+        .0
+        .strip_prefix(';')
+        .is_some_and(|tail| trim_directive_trivia(tail).0.is_empty())
+    {
+        return Ok(Statement::Block(BlockStatement {
+            body: Vec::new(),
+            span,
+        }));
+    }
     let static_import = clause_keyword_tail(
         statement,
         "import",
@@ -6096,7 +6144,7 @@ fn parse_statement_inner(
     if statement.starts_with("while ") || statement.starts_with("while(") {
         return self::parse_while_statement(statement, goal, span, context);
     }
-    if statement.starts_with("do ") || statement.starts_with("do{") {
+    if starts_with_keyword(statement, "do") {
         return self::parse_do_while_statement(statement, goal, span, context);
     }
     if statement == "return"
@@ -6485,6 +6533,12 @@ fn parse_export(
 
     let kind = if let Some(default_expr) = clause_keyword_tail(body, "default", grammar_context) {
         ExportKind::Default(parse_expression(default_expr.trim(), &span, context, 1)?)
+    } else if let Some(star) = body.strip_prefix('*') {
+        ExportKind::NamedClause(parse_namespace_export_clause(
+            star,
+            context.source_label,
+            &span,
+        )?)
     } else {
         ExportKind::NamedClause(parse_named_export_clause(
             body,
@@ -6493,6 +6547,84 @@ fn parse_export(
         )?)
     };
     Ok(ExportDeclaration { kind, span })
+}
+
+/// Namespace re-export tokens may be separated by physical line breaks.
+fn namespace_export_needs_continuation(source: &str) -> bool {
+    let Some(rest) = trim_binding_pattern_leading_trivia(source)
+        .and_then(|source| strip_contextual_keyword(source, "export"))
+        .and_then(trim_binding_pattern_leading_trivia)
+    else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    let Some(rest) = rest
+        .strip_prefix('*')
+        .and_then(trim_binding_pattern_leading_trivia)
+    else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    let Some(rest) =
+        strip_contextual_keyword(rest, "as").and_then(trim_binding_pattern_leading_trivia)
+    else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    let Some((_, alias_end)) = canonical_leading_source_identifier(rest) else {
+        return false;
+    };
+    let Some(rest) = trim_binding_pattern_leading_trivia(&rest[alias_end..]) else {
+        return false;
+    };
+    rest.is_empty()
+        || strip_contextual_keyword(rest, "from")
+            .and_then(trim_binding_pattern_leading_trivia)
+            .is_some_and(str::is_empty)
+}
+
+/// ES2020 namespace re-exports preserve the imported namespace object itself.
+/// The canonical head matches the engine lane, without inventing a source
+/// binding for the exported name. Unqualified star exports still need the
+/// export-resolution/linking substrate and remain an explicit refusal here.
+fn parse_namespace_export_clause(
+    rest: &str,
+    source_label: &str,
+    span: &SourceSpan,
+) -> ParseResult<NamedExportClause> {
+    let error = |message: &str| {
+        ParseError::new(
+            ParseErrorCode::UnsupportedSyntax,
+            message,
+            source_label.to_string(),
+            Some(span.clone()),
+        )
+    };
+    let rest = trim_binding_pattern_leading_trivia(rest)
+        .ok_or_else(|| error("namespace export has unterminated lexical trivia"))?;
+    let alias_source = strip_contextual_keyword(rest, "as")
+        .and_then(trim_binding_pattern_leading_trivia)
+        .ok_or_else(|| error("star export requires `as <name> from <quoted-source>`"))?;
+    // The alias is an IdentifierName, not a local binding: keywords such as
+    // `default` and escaped or Unicode names are valid exported names.
+    let (alias, alias_end) = canonical_leading_source_identifier(alias_source)
+        .ok_or_else(|| error("namespace export requires an identifier name"))?;
+    let trailing = trim_binding_pattern_leading_trivia(&alias_source[alias_end..])
+        .ok_or_else(|| error("namespace export has unterminated lexical trivia"))?;
+    let source = strip_contextual_keyword(trailing, "from")
+        .and_then(trim_binding_pattern_trivia)
+        .and_then(parse_quoted_string)
+        .ok_or_else(|| error("namespace export requires `from <quoted-source>`"))?;
+    Ok(NamedExportClause::new(
+        format!("* as {alias}"),
+        Some(source),
+    ))
 }
 
 fn parse_named_export_clause(
@@ -11509,7 +11641,7 @@ fn parse_object_literal(
 ///
 /// The function payload remains an anonymous ordinary-function-shaped body, but
 /// the enclosing property kind preserves its descriptor and [[HomeObject]]
-/// semantics. Generator methods remain outside this bounded subset.
+/// semantics, and the function flags retain async and generator execution.
 fn try_parse_object_method(
     part: &str,
     span: &SourceSpan,
@@ -11548,14 +11680,13 @@ fn try_parse_object_method(
     } else {
         (false, part)
     };
-    if is_async && part.starts_with('*') {
-        return Err(ParseError::new(
-            ParseErrorCode::UnsupportedSyntax,
-            "async generator object methods are not yet supported",
-            context.source_label.to_string(),
-            Some(span.clone()),
-        ));
-    }
+    let (is_generator, part) = if kind == ObjectPropertyKind::Method
+        && let Some(after_star) = part.strip_prefix('*')
+    {
+        (true, trim_directive_trivia(after_star).0)
+    } else {
+        (false, part)
+    };
 
     if part.starts_with('[') {
         let Some((key_inner, after_key)) =
@@ -11584,10 +11715,10 @@ fn try_parse_object_method(
         if matches!(&key, Expression::Raw(_) | Expression::SpreadElement(_)) {
             return Err(invalid_computed_key());
         }
-        validate_object_method_source_consumed(function_source, is_async, span, context)?;
-        let value = parse_function_expression(
+        let value = parse_object_method_function(
             function_source,
             is_async,
+            is_generator,
             span,
             context,
             recursion_depth + 1,
@@ -11623,10 +11754,10 @@ fn try_parse_object_method(
         return Ok(None);
     };
     let function_source = &part[parameter_list_index..];
-    validate_object_method_source_consumed(function_source, is_async, span, context)?;
-    let value = parse_function_expression(
+    let value = parse_object_method_function(
         function_source,
         is_async,
+        is_generator,
         span,
         context,
         recursion_depth + 1,
@@ -11634,6 +11765,27 @@ fn try_parse_object_method(
     validate_object_method_parameter_names(&value, span, context)?;
     validate_object_accessor_parameters(kind, &value, span, context)?;
     Ok(Some((key, value, false, kind)))
+}
+
+fn parse_object_method_function(
+    function_source: &str,
+    is_async: bool,
+    is_generator: bool,
+    span: &SourceSpan,
+    context: &mut ParseExecutionContext<'_>,
+    recursion_depth: u64,
+) -> ParseResult<Expression> {
+    validate_object_method_source_consumed(function_source, is_async, is_generator, span, context)?;
+    // Feed the ordinary function parser its native generator prefix so the
+    // parameter/body grammar contexts and early errors share one implementation.
+    let generator_source;
+    let source = if is_generator {
+        generator_source = format!("*{function_source}");
+        generator_source.as_str()
+    } else {
+        function_source
+    };
+    parse_function_expression(source, is_async, span, context, recursion_depth)
 }
 
 fn validate_object_accessor_parameters(
@@ -11666,6 +11818,7 @@ fn validate_object_accessor_parameters(
 fn validate_object_method_source_consumed(
     function_source: &str,
     is_async: bool,
+    is_generator: bool,
     span: &SourceSpan,
     context: &ParseExecutionContext<'_>,
 ) -> ParseResult<()> {
@@ -11673,7 +11826,7 @@ fn validate_object_method_source_consumed(
         function_source,
         '(',
         ')',
-        ScanGrammarContext::function_parameters(is_async, false, context.strict_mode),
+        ScanGrammarContext::function_parameters(is_async, is_generator, context.strict_mode),
     )
     .ok_or_else(|| {
         ParseError::new(
@@ -11687,7 +11840,7 @@ fn validate_object_method_source_consumed(
         trim_directive_trivia(after_params).0,
         '{',
         '}',
-        ScanGrammarContext::function_body(is_async, false, context.strict_mode),
+        ScanGrammarContext::function_body(is_async, is_generator, context.strict_mode),
     )
     .ok_or_else(|| {
         ParseError::new(
@@ -12922,10 +13075,12 @@ pub enum SemanticErrorCode {
     AwaitOutsideAsync,
     /// `yield` used outside of a generator.
     YieldOutsideGenerator,
+    /// More than one declaration publishes the same non-default export name.
+    DuplicateNamedExport,
 }
 
 impl SemanticErrorCode {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::DuplicateLetConstDeclaration,
         Self::VarConflictsWithLexical,
         Self::LexicalConflictsWithVar,
@@ -12948,6 +13103,7 @@ impl SemanticErrorCode {
         Self::IllegalContinue,
         Self::AwaitOutsideAsync,
         Self::YieldOutsideGenerator,
+        Self::DuplicateNamedExport,
     ];
 
     pub const fn as_str(&self) -> &'static str {
@@ -12960,6 +13116,7 @@ impl SemanticErrorCode {
             Self::TemporalDeadZone => "temporal_dead_zone",
             Self::DuplicateImportBinding => "duplicate_import_binding",
             Self::DuplicateDefaultExport => "duplicate_default_export",
+            Self::DuplicateNamedExport => "duplicate_named_export",
             Self::UndeclaredExportBinding => "undeclared_export_binding",
             Self::ModuleTopLevelReturn => "module_top_level_return",
             Self::ModuleDeclarationInScript => "module_declaration_in_script",
@@ -12987,6 +13144,7 @@ impl SemanticErrorCode {
             Self::TemporalDeadZone => "FE-SEM-TDZ-0001",
             Self::DuplicateImportBinding => "FE-SEM-DUPLICATE-IMPORT-0001",
             Self::DuplicateDefaultExport => "FE-SEM-DUPLICATE-DEFAULT-EXPORT-0001",
+            Self::DuplicateNamedExport => "FE-SEM-DUPLICATE-NAMED-EXPORT-0001",
             Self::UndeclaredExportBinding => "FE-SEM-UNDECLARED-EXPORT-0001",
             Self::ModuleTopLevelReturn => "FE-SEM-MODULE-RETURN-0001",
             Self::ModuleDeclarationInScript => "FE-SEM-MODULE-IN-SCRIPT-0001",
@@ -13014,6 +13172,7 @@ impl SemanticErrorCode {
                 SemanticDiagnosticCategory::Binding
             }
             Self::DuplicateDefaultExport
+            | Self::DuplicateNamedExport
             | Self::UndeclaredExportBinding
             | Self::ModuleTopLevelReturn
             | Self::ModuleDeclarationInScript => SemanticDiagnosticCategory::Module,
@@ -13046,6 +13205,7 @@ impl SemanticErrorCode {
             Self::TemporalDeadZone => "cannot access lexical binding before initialization",
             Self::DuplicateImportBinding => "import binding has already been declared",
             Self::DuplicateDefaultExport => "module may not have more than one default export",
+            Self::DuplicateNamedExport => "module may not export the same name more than once",
             Self::UndeclaredExportBinding => "exported name is not declared in module scope",
             Self::ModuleTopLevelReturn => "return statement is not allowed at module top-level",
             Self::ModuleDeclarationInScript => {
@@ -14123,10 +14283,17 @@ fn parse_do_while_statement(
     span: SourceSpan,
     context: &mut ParseExecutionContext<'_>,
 ) -> ParseResult<Statement> {
-    let after_do = statement
-        .strip_prefix("do")
-        .unwrap_or(statement)
-        .trim_start();
+    let after_do = trim_directive_trivia(statement.strip_prefix("do").unwrap_or(statement)).0;
+    // Rust treats NEXT LINE as whitespace; ECMAScript does not. Reject it
+    // before the generic body trimming below can erase an invalid token.
+    if after_do.starts_with('\u{0085}') {
+        return Err(ParseError::new(
+            ParseErrorCode::UnsupportedSyntax,
+            "U+0085 is not ECMAScript whitespace after do",
+            context.source_label.to_string(),
+            Some(span),
+        ));
+    }
     // Body is a block or single statement, followed by "while(condition)"
     let (body_src, rest) = if after_do.starts_with('{') {
         let (inner, r) = extract_balanced_with_context(
@@ -14947,16 +15114,20 @@ fn parse_class_body(
         } else {
             (false, rest)
         };
-        if is_async && rest.starts_with('*') {
-            return Err(ParseError::new(
-                ParseErrorCode::UnsupportedSyntax,
-                "async generator class methods are not yet supported",
-                context.source_label.to_string(),
-                Some(span.clone()),
-            ));
-        }
+        let (is_generator, rest) = if let Some(after_star) = rest.strip_prefix('*') {
+            (true, trim_directive_trivia(after_star).0)
+        } else {
+            (false, rest)
+        };
         let kind;
-        let rest = if is_async {
+        let rest = if is_generator {
+            kind = if is_async {
+                MethodKind::AsyncGeneratorMethod
+            } else {
+                MethodKind::GeneratorMethod
+            };
+            rest
+        } else if is_async {
             kind = MethodKind::AsyncMethod;
             rest
         } else if let Some(after) = strip_contextual_keyword(rest, "get")
@@ -15044,10 +15215,10 @@ fn parse_class_body(
                 Expression::StringLiteral(name) => name.as_str() == Some("constructor"),
                 _ => false,
             };
-        if is_async && is_constructor {
+        if (is_async || is_generator) && is_constructor {
             return Err(ParseError::new(
                 ParseErrorCode::UnsupportedSyntax,
-                "class constructors cannot be async",
+                "class constructors cannot be async or generators",
                 context.source_label.to_string(),
                 Some(span.clone()),
             ));
@@ -15064,7 +15235,7 @@ fn parse_class_body(
             rest,
             '(',
             ')',
-            ScanGrammarContext::function_parameters(is_async, false, true),
+            ScanGrammarContext::function_parameters(is_async, is_generator, true),
         )
         .ok_or_else(|| {
             ParseError::new(
@@ -15080,7 +15251,7 @@ fn parse_class_body(
             rest,
             '{',
             '}',
-            ScanGrammarContext::function_body(is_async, false, true),
+            ScanGrammarContext::function_body(is_async, is_generator, true),
         )
         .ok_or_else(|| {
             ParseError::new(
@@ -15092,16 +15263,34 @@ fn parse_class_body(
         })?;
         let goal = ParseGoal::Script;
         let has_own_use_strict_directive = has_use_strict_directive(body_src);
-        let params =
-            with_grammar_context(context, true, is_async, false, false, false, |context| {
-                parse_arrow_params(params_src, span, context)
-            })?;
-        validate_parameter_binding_names(&params, true, is_async, false, false, span, context)?;
+        let params = with_grammar_context(
+            context,
+            true,
+            is_async,
+            is_generator,
+            false,
+            false,
+            |context| parse_arrow_params(params_src, span, context),
+        )?;
+        validate_parameter_binding_names(
+            &params,
+            true,
+            is_async,
+            is_generator,
+            false,
+            span,
+            context,
+        )?;
         validate_use_strict_parameter_list(&params, has_own_use_strict_directive, span, context)?;
-        let body_stmts =
-            with_grammar_context(context, true, is_async, false, is_async, false, |context| {
-                parse_body_statements(body_src, goal, span, context)
-            })?;
+        let body_stmts = with_grammar_context(
+            context,
+            true,
+            is_async,
+            is_generator,
+            is_async,
+            is_generator,
+            |context| parse_body_statements(body_src, goal, span, context),
+        )?;
 
         methods.push(MethodDefinition {
             key,

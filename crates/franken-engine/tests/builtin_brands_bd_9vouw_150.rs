@@ -38,6 +38,639 @@ fn assert_profile_value(source: &str, expected: &str) {
     }
 }
 
+#[test]
+fn proxy_handlers_preserve_all_object_kind_identities() {
+    assert_profile_value(
+        r#"var handlers = [
+  function () {}, () => {}, function* () {}, async function () {},
+  async function* () {}, Math.abs, Promise.resolve(1),
+  (function* () { yield 1; })(), (async function* () { yield 1; })(),
+  [1].values()
+];
+var out = [];
+for (var handler of handlers) {
+  var events = [];
+  var target = { x: 7 };
+  var proxy;
+  Object.defineProperty(handler, 'get', {
+    configurable: true,
+    get() {
+      events.push(this === handler);
+      return function (t, k, r) {
+        events.push(this === handler, t === target, r === proxy);
+        return Reflect.get(t, k, r);
+      };
+    }
+  });
+  proxy = new Proxy(target, handler);
+  var before = events.length;
+  var value = proxy.x;
+  out.push(before + ':' + value + ':' + events.join(','));
+  delete handler.get;
+}
+out.join('|');"#,
+        "0:7:true,true,true,true|0:7:true,true,true,true|0:7:true,true,true,true|0:7:true,true,true,true|0:7:true,true,true,true|0:7:true,true,true,true|0:7:true,true,true,true|0:7:true,true,true,true|0:7:true,true,true,true|0:7:true,true,true,true",
+    );
+}
+
+#[test]
+fn proxy_handler_inherited_traps_keep_original_receivers() {
+    assert_profile_value(
+        r#"var handlers = [
+  function () {}, Promise.resolve(1), (function* () { yield 1; })(),
+  (async function* () { yield 1; })(), [1].values()
+];
+var out = [];
+for (var handler of handlers) {
+  var events = [];
+  var target = { x: 9 };
+  var prototype = {
+    get get() {
+      events.push(this === handler);
+      return function (t, k) {
+        events.push(this === handler, t === target);
+        return t[k];
+      };
+    }
+  };
+  Object.setPrototypeOf(handler, prototype);
+  var pair = Proxy.revocable(target, handler);
+  out.push(pair.proxy.x, events.join(','));
+  pair.revoke();
+  try { pair.proxy.x; out.push('accepted'); }
+  catch (e) { out.push(e.name); }
+}
+out.join('|');"#,
+        "9|true,true,true|TypeError|9|true,true,true|TypeError|9|true,true,true|TypeError|9|true,true,true|TypeError|9|true,true,true|TypeError",
+    );
+}
+
+#[test]
+fn proxy_handler_getmethod_preserves_abrupt_completion_and_revocation() {
+    assert_profile_value(
+        r#"function attempt(f) {
+  try { return String(f()); } catch (e) { return e.name; }
+}
+var out = [];
+for (var invalid of [undefined, null, true, 0, 'x', Symbol('x'), 1n]) {
+  out.push(attempt(() => new Proxy({}, invalid)));
+  out.push(attempt(() => Proxy.revocable({}, invalid)));
+}
+function handler() {}
+var marker = {};
+Object.defineProperty(handler, 'get', {
+  configurable: true, get() { throw marker; }
+});
+var pair = Proxy.revocable({ x: 3 }, handler);
+try { pair.proxy.x; out.push('accepted'); } catch (e) { out.push(e === marker); }
+Object.defineProperty(handler, 'get', { value: 1, configurable: true });
+out.push(attempt(() => pair.proxy.x));
+Object.defineProperty(handler, 'get', { value: null, configurable: true });
+out.push(pair.proxy.x);
+Object.defineProperty(handler, 'get', { value: undefined, configurable: true });
+out.push(pair.proxy.x);
+pair.revoke();
+out.push(attempt(() => pair.proxy.x));
+var revoked = Proxy.revocable(function () {}, {});
+revoked.revoke();
+var outer = new Proxy({}, revoked.proxy);
+out.push(typeof outer, attempt(() => outer.x));
+out.join('|');"#,
+        "TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|true|TypeError|3|3|TypeError|object|TypeError",
+    );
+}
+
+#[test]
+fn proxy_callable_handler_proxies_preserve_getter_and_trap_receivers() {
+    assert_profile_value(
+        r#"var events = [];
+function carrier() {}
+var handler = new Proxy(carrier, {
+  get(t, key, receiver) {
+    events.push(key + ':' + (t === carrier) + ':' + (receiver === handler));
+    if (key === 'get') return function (target, name, proxy) {
+      events.push('trap:' + (this === handler) + ':' + (target === subject) + ':' + (proxy === outer));
+      return target[name];
+    };
+    return Reflect.get(t, key, receiver);
+  }
+});
+var subject = { x: 11 };
+var outer = new Proxy(subject, handler);
+var value = outer.x;
+[value, events.join('|')].join(':');"#,
+        "11:get:true:true|trap:true:true:true",
+    );
+}
+
+#[test]
+fn proxy_traps_accept_generator_and_async_callable_values() {
+    assert_profile_value(
+        r#"var out = [];
+var generator = new Proxy({}, {
+  get: function* (target, key) { yield key; }
+}).answer;
+out.push(generator.next().value, generator.next().done);
+var promise = new Proxy({}, {
+  get: async function (target, key) { return key; }
+}).answer;
+out.push(promise instanceof Promise);
+var asyncGenerator = new Proxy({}, {
+  get: async function* (target, key) { yield key; }
+}).answer;
+out.push(asyncGenerator.next() instanceof Promise);
+out.join('|');"#,
+        "answer|true|true|true",
+    );
+}
+
+#[test]
+fn proxy_handler_apply_construct_and_descriptors_keep_identity() {
+    assert_profile_value(
+        r#"var log = [];
+function handler() {}
+Object.defineProperty(handler, 'apply', {
+  get() {
+    log.push('get-apply:' + (this === handler));
+    return function (target, receiver, args) {
+      log.push('apply:' + (this === handler));
+      return Reflect.apply(target, receiver, args);
+    };
+  }
+});
+handler.construct = function (target, args, newTarget) {
+  log.push('construct:' + (this === handler) + ':' + (newTarget === callable));
+  return Reflect.construct(target, args, newTarget);
+};
+handler.getOwnPropertyDescriptor = function (target, key) {
+  log.push('descriptor:' + (this === handler));
+  return Reflect.getOwnPropertyDescriptor(target, key);
+};
+handler.defineProperty = function (target, key, descriptor) {
+  log.push('define:' + (this === handler));
+  return Reflect.defineProperty(target, key, descriptor);
+};
+function C(x) { this.x = x; return x + 1; }
+var callable = new Proxy(C, handler);
+var receiver = {};
+var result = callable.call(receiver, 2);
+var instance = new callable(4);
+Object.defineProperty(callable, 'n', { value: 6, configurable: true });
+var descriptor = Object.getOwnPropertyDescriptor(callable, 'n');
+[result, receiver.x, instance.x, instance instanceof C, descriptor.value, log.join('|')].join(':');"#,
+        "3:2:4:true:6:get-apply:true|apply:true|construct:true:true|define:true|descriptor:true",
+    );
+}
+
+/// A Proxy's handler slot retains the original exotic value across GC, not
+/// only its property backing. Promise.prototype.then checks the live identity.
+#[test]
+fn proxy_handler_values_survive_gc_with_exact_memory_accounting() {
+    use frankenengine_engine::ast::ParseGoal;
+    use frankenengine_engine::baseline_interpreter::{InterpreterConfig, InterpreterCore, Value};
+    use frankenengine_engine::capability::RuntimeCapability;
+    use frankenengine_engine::ir_contract::Ir0Module;
+    use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+    use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
+
+    let source = r#"function make() {
+  var handler = Promise.resolve(5);
+  handler.marker = 23;
+  handler.get = function (target, key) {
+    this.then(function () {});
+    return this.marker + target[key];
+  };
+  return new Proxy({ x: 7 }, handler);
+}
+var proxy = make();
+for (var i = 0; i < 30; i++) { var garbage = { i: i }; }
+proxy.x;"#;
+    let tree = CanonicalEs2020Parser
+        .parse_with_options(
+            ParserSource {
+                label: "proxy-handler-gc.js".into(),
+                text: source.into(),
+            },
+            ParseGoal::Script,
+            &ParserOptions::default(),
+        )
+        .expect("proxy handler GC program parses");
+    let module = lower_ir0_to_ir3(
+        &Ir0Module::from_syntax_tree(tree, "proxy-handler-gc.js"),
+        &LoweringContext::new("proxy-handler-gc", "proxy-decision", "proxy-policy"),
+    )
+    .expect("proxy handler GC program lowers")
+    .ir3;
+    for base_config in [
+        InterpreterConfig::quickjs_defaults(),
+        InterpreterConfig::v8_defaults(),
+    ] {
+        for interval in [None, Some(1), Some(7)] {
+            let mut config = base_config.clone();
+            config.granted_capabilities = [
+                RuntimeCapability::VmDispatch,
+                RuntimeCapability::HeapAllocate,
+                RuntimeCapability::Builtin,
+            ]
+            .into_iter()
+            .collect();
+            let mut core = InterpreterCore::new(config, "proxy-handler-gc");
+            core.set_gc_stress_interval(interval);
+            let result = core.execute(&module).expect("proxy handler survives GC");
+            assert_eq!(result.value, Value::Int(30), "interval={interval:?}");
+            if interval.is_some() {
+                assert!(core.gc_stats().collections > 0);
+            }
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes(),
+                "proxy handler accounting: interval={interval:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn exotic_prototype_mutations_preserve_identity_and_observable_properties() {
+    assert_profile_value(
+        r#"(function () {
+  const failures = [];
+  function check(name, value) { if (!value) failures.push(name); }
+  const factories = [
+    ['promise', function () { return Promise.resolve(1); }],
+    ['generator', function () { return (function* () { yield 2; })(); }],
+    ['iterator', function () { return [3].values(); }],
+    ['async-generator', function () { return (async function* () { yield 4; })(); }]
+  ];
+  for (const pair of factories) {
+    for (const warm of [false, true]) {
+      const name = pair[0] + ':' + warm;
+      const value = pair[1]();
+      const original = Object.getPrototypeOf(value);
+      const methodName = pair[0] === 'promise' ? 'then' : 'next';
+      const method = value[methodName];
+      if (warm) Object.defineProperty(value, 'retained', {value: 17, configurable: true});
+      const parent = Object.create(original);
+      const symbol = Symbol('self');
+      Object.defineProperty(parent, 'self', {get() { return this; }});
+      Object.defineProperty(parent, symbol, {get() { return this; }});
+      Object.defineProperty(parent, 'assigned', {set(value) { this.seen = value; }});
+      parent.echo = function () { return this; };
+      function Match() {}
+      Match.prototype = parent;
+      check(name + ':set-result', Object.setPrototypeOf(value, parent) === value);
+      check(name + ':prototype', Object.getPrototypeOf(value) === parent && Reflect.getPrototypeOf(value) === parent);
+      check(name + ':get-receiver', value.self === value && value[symbol] === value && value.echo() === value);
+      check(name + ':inherited-method', value[methodName] === method);
+      check(name + ':has', 'self' in value && symbol in value && !Object.prototype.hasOwnProperty.call(value, 'self'));
+      const alternate = {};
+      check(name + ':reflect-get', Reflect.get(value, 'self', alternate) === alternate && Reflect.get(value, symbol, alternate) === alternate);
+      check(name + ':reflect-set', Reflect.set(value, 'assigned', 23, alternate) && alternate.seen === 23 && value.seen === undefined);
+      value.assigned = 29;
+      check(name + ':setter', value.seen === 29 && parent.seen === undefined);
+      check(name + ':instanceof', value instanceof Match);
+      Object.defineProperty(value, 'ownSelf', {get() { return this; }, configurable: true});
+      const child = Object.create(value);
+      check(name + ':create-identity', Object.getPrototypeOf(child) === value && Reflect.getPrototypeOf(child) === value);
+      function Constructor() {}
+      Constructor.prototype = value;
+      const constructed = new Constructor();
+      check(name + ':constructor-identity', Object.getPrototypeOf(constructed) === value && constructed instanceof Constructor && child instanceof Constructor);
+      function* makeGenerator() {}
+      async function* makeAsyncGenerator() {}
+      makeGenerator.prototype = value;
+      makeAsyncGenerator.prototype = value;
+      const generated = makeGenerator();
+      const generatedAsync = makeAsyncGenerator();
+      check(name + ':generator-prototype-identity', Object.getPrototypeOf(generated) === value && generated instanceof makeGenerator);
+      check(name + ':async-generator-prototype-identity', Object.getPrototypeOf(generatedAsync) === value && generatedAsync instanceof makeAsyncGenerator);
+      check(name + ':child-get', child.self === child && child[symbol] === child && child.ownSelf === child);
+      check(name + ':own-reflect-get', Reflect.get(value, 'ownSelf', alternate) === alternate);
+      const adopted = {};
+      check(name + ':adopt-result', Reflect.setPrototypeOf(adopted, value));
+      check(name + ':adopt-identity', Object.getPrototypeOf(adopted) === value && adopted.self === adopted);
+      check(name + ':cycle', Reflect.setPrototypeOf(value, child) === false && Object.getPrototypeOf(value) === parent);
+      if (warm) check(name + ':own-descriptor', Object.getOwnPropertyDescriptor(value, 'retained').value === 17);
+      check(name + ':restore', Object.setPrototypeOf(value, original) === value && Object.getPrototypeOf(value) === original);
+      check(name + ':restored-lookup', value.self === undefined && child.self === undefined && value[methodName] === method && !(value instanceof Match));
+    }
+  }
+  return failures.length ? failures.join('|') : 'ok';
+})()"#,
+        "ok",
+    );
+}
+
+#[test]
+fn exotic_null_prototypes_and_non_extensibility_are_authoritative() {
+    assert_profile_value(
+        r#"(function () {
+  const failures = [];
+  function check(name, value) { if (!value) failures.push(name); }
+  function typeError(step) { try { step(); return false; } catch (error) { return error.name === 'TypeError'; } }
+  const factories = [
+    ['promise', function () { return Promise.resolve(1); }],
+    ['generator', function () { return (function* () { yield 2; })(); }],
+    ['iterator', function () { return [3].values(); }],
+    ['async-generator', function () { return (async function* () { yield 4; })(); }]
+  ];
+  for (const pair of factories) {
+    for (const warm of [false, true]) {
+      const name = pair[0] + ':' + warm;
+      const value = pair[1]();
+      const original = Object.getPrototypeOf(value);
+      if (warm) value.before = 11;
+      check(name + ':null-set', Reflect.setPrototypeOf(value, null));
+      check(name + ':null-get', Object.getPrototypeOf(value) === null && Reflect.getPrototypeOf(value) === null);
+      check(name + ':removed-lookups', value.then === undefined && value.next === undefined && value[Symbol.iterator] === undefined && value[Symbol.asyncIterator] === undefined);
+      check(name + ':removed-has', !('toString' in value) && !('next' in value) && !(value instanceof Object));
+      check(name + ':null-tag', Object.prototype.toString.call(value) === '[object Object]');
+      Object.defineProperty(value, 'own', {value: 42, enumerable: true, writable: true, configurable: true});
+      value.after = 43;
+      check(name + ':null-survives-own', Object.getPrototypeOf(value) === null && value.own === 42 && value.after === 43);
+      check(name + ':own-descriptor', Object.getOwnPropertyDescriptor(value, 'own').value === 42 && Object.keys(value).includes('own'));
+      if (warm) check(name + ':old-own', value.before === 11);
+      check(name + ':prevent-result', Object.preventExtensions(value) === value && !Reflect.isExtensible(value));
+      check(name + ':same-null', Reflect.setPrototypeOf(value, null) && Object.setPrototypeOf(value, null) === value);
+      check(name + ':different-refused', Reflect.setPrototypeOf(value, original) === false);
+      check(name + ':different-throws', typeError(function () { Object.setPrototypeOf(value, original); }));
+      check(name + ':still-null', Object.getPrototypeOf(value) === null);
+      check(name + ':new-own-refused', Reflect.defineProperty(value, 'newOwn', {value: 1}) === false);
+    }
+    const fresh = pair[1]();
+    const original = Object.getPrototypeOf(fresh);
+    check(pair[0] + ':fresh-prevent', Reflect.preventExtensions(fresh) && !Object.isExtensible(fresh));
+    check(pair[0] + ':fresh-prototype', Object.getPrototypeOf(fresh) === original);
+    check(pair[0] + ':fresh-same', Reflect.setPrototypeOf(fresh, original));
+    check(pair[0] + ':fresh-change', Reflect.setPrototypeOf(fresh, null) === false && Object.getPrototypeOf(fresh) === original);
+  }
+  return failures.length ? failures.join('|') : 'ok';
+})()"#,
+        "ok",
+    );
+}
+
+#[test]
+fn exotic_prototype_changes_preserve_native_receiver_brands() {
+    assert_profile_value(
+        r#"(function () {
+  const failures = [];
+  function check(name, value) { if (!value) failures.push(name); }
+  function typeError(step) { try { step(); return false; } catch (error) { return error.name === 'TypeError'; } }
+  const promise = Promise.resolve(1);
+  const then = promise.then;
+  Object.setPrototypeOf(promise, Object.create(Object.getPrototypeOf(promise)));
+  check('promise-inherited', promise.then === then);
+  Object.setPrototypeOf(promise, null);
+  check('promise-borrowed', then.call(promise) instanceof Promise);
+  check('promise-brand', typeError(function () { then.call({}); }));
+
+  const generator = (function* () { yield 7; })();
+  const otherGenerator = (function* () { yield 8; })();
+  const nextGenerator = generator.next;
+  Object.setPrototypeOf(generator, Object.create(Object.getPrototypeOf(generator)));
+  check('generator-inherited', generator.next === nextGenerator);
+  Object.setPrototypeOf(otherGenerator, null);
+  check('generator-borrowed', nextGenerator.call(otherGenerator).value === 8 && nextGenerator.call(generator).value === 7);
+  check('generator-brand', typeError(function () { nextGenerator.call({}); }));
+
+  const iterator = [9].values();
+  const otherIterator = [10].values();
+  const nextIterator = iterator.next;
+  Object.setPrototypeOf(iterator, Object.create(Object.getPrototypeOf(iterator)));
+  check('iterator-inherited', iterator.next === nextIterator && otherIterator.next === nextIterator);
+  Object.setPrototypeOf(otherIterator, null);
+  check('iterator-borrowed', nextIterator.call(otherIterator).value === 10 && nextIterator.call(iterator).value === 9);
+  check('iterator-brand', typeError(function () { nextIterator.call({}); }));
+  const map = new Map([['a', 13]]).values();
+  const set = new Set([14]).values();
+  const mapNext = map.next;
+  const setNext = set.next;
+  check('iterator-method-identities', nextIterator !== mapNext && mapNext !== setNext && mapNext === new Map().values().next);
+  check('array-map-brand', typeError(function () { nextIterator.call(map); }));
+  check('array-set-brand', typeError(function () { nextIterator.call(set); }));
+  check('map-set-brand', typeError(function () { mapNext.call(set); }));
+  check('set-map-brand', typeError(function () { setNext.call(map); }));
+  check('map-array-brand', typeError(function () { mapNext.call([].values()); }));
+  check('set-array-brand', typeError(function () { setNext.call([].values()); }));
+  check('map-borrowed', mapNext.call(new Map([['b', 15]]).values()).value === 15 && mapNext.call(map).value === 13);
+  check('set-borrowed', setNext.call(new Set([16]).values()).value === 16 && setNext.call(set).value === 14);
+
+  const entered = [0, 0];
+  const asynchronous = (async function* () { entered[0]++; yield 11; })();
+  const otherAsynchronous = (async function* () { entered[1]++; yield 12; })();
+  const nextAsynchronous = asynchronous.next;
+  Object.setPrototypeOf(asynchronous, Object.create(Object.getPrototypeOf(asynchronous)));
+  check('async-generator-inherited', asynchronous.next === nextAsynchronous);
+  Object.setPrototypeOf(otherAsynchronous, null);
+  const otherResult = nextAsynchronous.call(otherAsynchronous);
+  check('async-generator-borrowed', otherResult instanceof Promise && entered[0] === 0 && entered[1] === 1);
+  const result = nextAsynchronous.call(asynchronous);
+  check('async-generator-original', result instanceof Promise && entered[0] === 1 && entered[1] === 1);
+  return failures.length ? failures.join('|') : 'ok';
+})()"#,
+        "ok",
+    );
+}
+
+#[test]
+fn generator_instance_prototypes_survive_late_backing_materialization() {
+    assert_profile_value(
+        r#"(function () {
+  const failures = [];
+  function check(name, value) { if (!value) failures.push(name); }
+  function* generate() { yield 1; }
+  async function* generateAsync() { yield 2; }
+  for (const pair of [['generator', generate], ['async-generator', generateAsync]]) {
+    const name = pair[0];
+    const make = pair[1];
+    const original = make.prototype;
+    const cold = make();
+    const warm = make();
+    Object.defineProperty(warm, 'retained', {value: 17, configurable: true});
+    const replacement = {marker: 'new'};
+    make.prototype = replacement;
+    check(name + ':cold-snapshot', Object.getPrototypeOf(cold) === original && Reflect.getPrototypeOf(cold) === original);
+    check(name + ':warm-snapshot', Object.getPrototypeOf(warm) === original);
+    check(name + ':old-lookup', cold.marker === undefined && warm.marker === undefined && typeof cold.next === 'function');
+    cold.materialized = 19;
+    check(name + ':materialize-snapshot', Object.getPrototypeOf(cold) === original && cold.materialized === 19);
+    check(name + ':retained', warm.retained === 17);
+    const later = make();
+    check(name + ':later-prototype', Object.getPrototypeOf(later) === replacement);
+    check(name + ':later-lookup', later.marker === 'new' && later.next === undefined);
+  }
+  return failures.length ? failures.join('|') : 'ok';
+})()"#,
+        "ok",
+    );
+}
+
+#[test]
+fn exotic_prototype_observations_preserve_mutation_labels() {
+    use frankenengine_engine::ast::ParseGoal;
+    use frankenengine_engine::baseline_interpreter::{InterpreterConfig, InterpreterCore, Value};
+    use frankenengine_engine::capability::RuntimeCapability;
+    use frankenengine_engine::ifc_artifacts::Label;
+    use frankenengine_engine::ir_contract::{Ir0Module, Ir3Instruction};
+    use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+    use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
+
+    let cases = [
+        ("value instanceof Promise;", false),
+        ("'then' in value;", false),
+        ("Object.getPrototypeOf(value) === null;", true),
+        ("value.then === undefined;", true),
+    ];
+    for mut config in [
+        InterpreterConfig::quickjs_defaults(),
+        InterpreterConfig::v8_defaults(),
+    ] {
+        config.granted_capabilities = [
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+            RuntimeCapability::Builtin,
+        ]
+        .into_iter()
+        .collect();
+        for (observation, expected) in cases {
+            let source = format!(
+                "var value = Promise.resolve(1); \
+                 Object.setPrototypeOf(value, 'prototype-label-marker'); {observation}"
+            );
+            let tree = CanonicalEs2020Parser
+                .parse_with_options(
+                    ParserSource {
+                        label: "exotic-prototype-label.js".into(),
+                        text: source.clone(),
+                    },
+                    ParseGoal::Script,
+                    &ParserOptions::default(),
+                )
+                .expect("exotic prototype label program parses");
+            let mut module = lower_ir0_to_ir3(
+                &Ir0Module::from_syntax_tree(tree, "exotic-prototype-label.js"),
+                &LoweringContext::new(
+                    "exotic-prototype-label",
+                    "prototype-decision",
+                    "prototype-policy",
+                ),
+            )
+            .expect("exotic prototype label program lowers")
+            .ir3;
+            let input_register = config.max_registers - 1;
+            let pool_index = module
+                .constant_pool
+                .iter()
+                .position(|text| text == "prototype-label-marker")
+                .expect("unique labelled prototype input") as u32;
+            let mut replacements = 0;
+            for instruction in &mut module.instructions {
+                if let Ir3Instruction::LoadStr {
+                    dst,
+                    pool_index: index,
+                } = instruction
+                    && *index == pool_index
+                {
+                    *instruction = Ir3Instruction::Move {
+                        dst: *dst,
+                        src: input_register,
+                    };
+                    replacements += 1;
+                }
+            }
+            assert_eq!(replacements, 1, "only the prototype input is labelled");
+            for interval in [None, Some(1), Some(7)] {
+                let mut core = InterpreterCore::new(config.clone(), "exotic-prototype-label");
+                core.seed_register(input_register, Value::Null).unwrap();
+                core.set_register_label(input_register, Label::Secret)
+                    .unwrap();
+                core.set_gc_stress_interval(interval);
+                let result = core
+                    .execute(&module)
+                    .expect("exotic prototype label program executes");
+                assert_eq!(result.value, Value::Bool(expected), "{source}");
+                assert_eq!(
+                    result.completion_label.join(&Label::Secret),
+                    result.completion_label,
+                    "prototype mutation label must reach the observation: {source}"
+                );
+                assert_eq!(
+                    core.estimated_memory_bytes(),
+                    core.recompute_estimated_memory_bytes(),
+                    "interval={interval:?}: {source}"
+                );
+            }
+        }
+    }
+}
+
+/// An ordinary object's prototype can be the only root retaining a
+/// generator, its suspended invocation and its captured heap values.
+#[test]
+fn exotic_prototype_identity_retains_captures_across_gc() {
+    use frankenengine_engine::ast::ParseGoal;
+    use frankenengine_engine::baseline_interpreter::{InterpreterConfig, InterpreterCore, Value};
+    use frankenengine_engine::capability::RuntimeCapability;
+    use frankenengine_engine::ir_contract::Ir0Module;
+    use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+    use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
+
+    let source = r#"function make() {
+  const payload = { value: 3 };
+  const generator = (function* () { yield payload.value; })();
+  return Object.create(generator);
+}
+var holder = make();
+for (var i = 0; i < 30; i++) { var garbage = { i: i }; }
+Object.getPrototypeOf(holder).next().value;"#;
+    let tree = CanonicalEs2020Parser
+        .parse_with_options(
+            ParserSource {
+                label: "exotic-prototype-gc.js".into(),
+                text: source.into(),
+            },
+            ParseGoal::Script,
+            &ParserOptions::default(),
+        )
+        .expect("exotic prototype GC program parses");
+    let module = lower_ir0_to_ir3(
+        &Ir0Module::from_syntax_tree(tree, "exotic-prototype-gc.js"),
+        &LoweringContext::new("exotic-prototype-gc", "proxy-decision", "proxy-policy"),
+    )
+    .expect("exotic prototype GC program lowers")
+    .ir3;
+    for base_config in [
+        InterpreterConfig::quickjs_defaults(),
+        InterpreterConfig::v8_defaults(),
+    ] {
+        for interval in [None, Some(1), Some(7)] {
+            let mut config = base_config.clone();
+            config.granted_capabilities = [
+                RuntimeCapability::VmDispatch,
+                RuntimeCapability::HeapAllocate,
+                RuntimeCapability::Builtin,
+            ]
+            .into_iter()
+            .collect();
+            let mut core = InterpreterCore::new(config, "exotic-prototype-gc");
+            core.set_gc_stress_interval(interval);
+            let result = core
+                .execute(&module)
+                .expect("prototype carrier survives GC");
+            assert_eq!(result.value, Value::Int(3), "interval={interval:?}");
+            if interval.is_some() {
+                assert!(core.gc_stats().collections > 0);
+            }
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes(),
+                "exotic prototype accounting: interval={interval:?}"
+            );
+        }
+    }
+}
+
 /// The former backing keys are ordinary guest property names. Neither data
 /// properties nor accessors with those names may replace [[MapData]] or
 /// [[SetData]]. Expected outputs are checked against Node v24.22.1.
@@ -1112,4 +1745,417 @@ const behavior = [
             "EventTarget/Event/AbortController/AbortSignal slots must keep exact memory accounting"
         );
     }
+}
+
+#[test]
+fn exotic_proxy_targets_preserve_identity_and_forward_properties() {
+    assert_profile_value(
+        r#"(function () {
+  const failures = [];
+  function check(ok, detail) { if (!ok) failures.push(detail); }
+  const factories = [
+    ['promise', () => Promise.resolve(1)],
+    ['generator', () => (function* () { yield 2; })()],
+    ['async-generator', () => (async function* () { yield 3; })()],
+    ['array-iterator', () => [4, 5].values()],
+    ['map-iterator', () => new Map([['a', 6]]).values()],
+    ['set-iterator', () => new Set([7]).values()],
+    ['string-iterator', () => 'ab'[Symbol.iterator]()],
+    ['typed-array-iterator', () => new Uint8Array([8, 9]).values()]
+  ];
+  for (const [kind, create] of factories) {
+    const target = create();
+    const originalPrototype = Object.getPrototypeOf(target);
+    const parent = Object.create(originalPrototype);
+    const symbol = Symbol(kind);
+    let getterCalls = 0;
+    Object.defineProperty(target, 'value', {
+      value: 11, writable: true, enumerable: true, configurable: true
+    });
+    Object.defineProperty(target, 'self', {
+      get() { getterCalls++; return this; }, enumerable: true, configurable: true
+    });
+    Object.defineProperty(parent, 'inheritedSelf', {
+      get() { return this; }, configurable: true
+    });
+    Object.defineProperty(parent, 'assigned', {
+      set(value) { this.saved = value; }, configurable: true
+    });
+    Object.setPrototypeOf(target, parent);
+    const calls = [];
+    const lookups = [];
+    let handler;
+    function entered(name, actual, receiver) {
+      calls.push(name);
+      check(actual === target, kind + ':' + name + ':target');
+      check(receiver === handler, kind + ':' + name + ':handler');
+    }
+    const traps = {
+      get(actual, key, receiver) {
+        entered('get', actual, this);
+        return Reflect.get(actual, key, receiver);
+      },
+      set(actual, key, value, receiver) {
+        entered('set', actual, this);
+        return Reflect.set(actual, key, value, receiver);
+      },
+      has(actual, key) {
+        entered('has', actual, this);
+        return Reflect.has(actual, key);
+      },
+      deleteProperty(actual, key) {
+        entered('deleteProperty', actual, this);
+        return Reflect.deleteProperty(actual, key);
+      },
+      ownKeys(actual) {
+        entered('ownKeys', actual, this);
+        return Reflect.ownKeys(actual);
+      },
+      getOwnPropertyDescriptor(actual, key) {
+        entered('getOwnPropertyDescriptor', actual, this);
+        return Reflect.getOwnPropertyDescriptor(actual, key);
+      },
+      defineProperty(actual, key, descriptor) {
+        entered('defineProperty', actual, this);
+        return Reflect.defineProperty(actual, key, descriptor);
+      },
+      getPrototypeOf(actual) {
+        entered('getPrototypeOf', actual, this);
+        return Reflect.getPrototypeOf(actual);
+      },
+      setPrototypeOf(actual, prototype) {
+        entered('setPrototypeOf', actual, this);
+        return Reflect.setPrototypeOf(actual, prototype);
+      },
+      isExtensible(actual) {
+        entered('isExtensible', actual, this);
+        return Reflect.isExtensible(actual);
+      },
+      preventExtensions(actual) {
+        entered('preventExtensions', actual, this);
+        return Reflect.preventExtensions(actual);
+      }
+    };
+    handler = new Proxy(traps, {
+      get(actual, key, receiver) {
+        lookups.push(key);
+        return Reflect.get(actual, key, receiver);
+      }
+    });
+    const proxy = new Proxy(target, handler);
+    check(calls.length === 0 && lookups.length === 0 && getterCalls === 0,
+      kind + ':construction-does-not-read');
+    check(typeof proxy === 'object', kind + ':non-callable');
+    check(proxy.value === 11 && proxy.self === proxy && proxy.inheritedSelf === proxy,
+      kind + ':get-receiver');
+    const alternate = {};
+    check(Reflect.get(proxy, 'self', alternate) === alternate && getterCalls === 2,
+      kind + ':explicit-get-receiver');
+    check(Reflect.set(proxy, 'assigned', 12, alternate)
+      && alternate.saved === 12 && target.saved === undefined, kind + ':explicit-set-receiver');
+    check(Reflect.set(proxy, 'written', 13) && target.written === 13, kind + ':set');
+    check(Reflect.defineProperty(proxy, symbol, {
+      value: 14, writable: true, enumerable: true, configurable: true
+    }) && target[symbol] === 14, kind + ':define-symbol');
+    check('value' in proxy && 'inheritedSelf' in proxy && symbol in proxy, kind + ':has');
+    check(Object.getOwnPropertyDescriptor(proxy, symbol).value === 14, kind + ':descriptor');
+    const transparent = new Proxy(target, {});
+    check(transparent.value === 11 && transparent.inheritedSelf === transparent
+      && Reflect.get(transparent, 'self', alternate) === alternate,
+      kind + ':transparent-get-receiver');
+    check(Reflect.set(transparent, 'transparent', 17) && target.transparent === 17
+      && Reflect.deleteProperty(transparent, 'transparent')
+      && !('transparent' in target), kind + ':transparent-storage');
+    check(Object.getPrototypeOf(transparent) === parent
+      && Object.getOwnPropertyDescriptor(transparent, symbol).value === 14,
+      kind + ':transparent-reflection');
+    const keys = Reflect.ownKeys(proxy);
+    check(keys.includes('value') && keys.includes('self') && keys.includes(symbol)
+      && keys.length === Reflect.ownKeys(target).length, kind + ':own-keys');
+    check(Reflect.deleteProperty(proxy, 'written') && !('written' in target), kind + ':delete');
+    check(Object.getPrototypeOf(proxy) === parent, kind + ':prototype');
+    const replacement = Object.create(originalPrototype);
+    check(Reflect.setPrototypeOf(proxy, replacement)
+      && Object.getPrototypeOf(target) === replacement, kind + ':set-prototype');
+    check(Reflect.isExtensible(proxy), kind + ':extensible');
+    check(Reflect.preventExtensions(proxy) && !Object.isExtensible(target)
+      && !Reflect.isExtensible(proxy), kind + ':prevent-extensions');
+    check(!Reflect.set(proxy, 'missing', 15) && Reflect.set(proxy, 'value', 16)
+      && target.value === 16, kind + ':non-extensible-storage');
+    for (const name of Object.keys(traps)) {
+      check(calls.includes(name), kind + ':unvisited-' + name);
+    }
+  }
+  return failures.join('|') || 'ok';
+})()"#,
+        "ok",
+    );
+}
+
+#[test]
+fn exotic_proxy_targets_preserve_revocation_and_short_circuits() {
+    assert_profile_value(
+        r#"(function () {
+  const failures = [];
+  function check(ok, detail) { if (!ok) failures.push(detail); }
+  function typeError(step) {
+    try { step(); return false; } catch (error) { return error instanceof TypeError; }
+  }
+  const factories = [
+    ['promise', () => Promise.resolve(1)],
+    ['generator', () => (function* () { yield 2; })()],
+    ['iterator', () => [3].values()],
+    ['async-generator', () => (async function* () { yield 4; })()]
+  ];
+  const operations = [
+    ['get', proxy => proxy.value],
+    ['set', proxy => Reflect.set(proxy, 'value', 8)],
+    ['has', proxy => 'value' in proxy],
+    ['deleteProperty', proxy => Reflect.deleteProperty(proxy, 'value')],
+    ['ownKeys', proxy => Reflect.ownKeys(proxy)],
+    ['getOwnPropertyDescriptor', proxy => Reflect.getOwnPropertyDescriptor(proxy, 'value')],
+    ['defineProperty', proxy => Reflect.defineProperty(proxy, 'other', { value: 8 })],
+    ['getPrototypeOf', proxy => Reflect.getPrototypeOf(proxy)],
+    ['setPrototypeOf', proxy => Reflect.setPrototypeOf(proxy, null)],
+    ['isExtensible', proxy => Reflect.isExtensible(proxy)],
+    ['preventExtensions', proxy => Reflect.preventExtensions(proxy)]
+  ];
+  const shortcuts = [
+    ['set', false, proxy => Reflect.set(proxy, 'value', 8)],
+    ['has', true, proxy => 'value' in proxy],
+    ['deleteProperty', false, proxy => Reflect.deleteProperty(proxy, 'value')],
+    ['defineProperty', false, proxy => Reflect.defineProperty(proxy, 'value', { value: 8 })],
+    ['setPrototypeOf', false, proxy => Reflect.setPrototypeOf(proxy, null)],
+    ['preventExtensions', false, proxy => Reflect.preventExtensions(proxy)]
+  ];
+  for (const [kind, create] of factories) {
+    const target = create();
+    target.value = 7;
+    let lookups = 0;
+    const handler = new Proxy({}, {
+      get() { lookups++; return undefined; }
+    });
+    const pair = Proxy.revocable(target, handler);
+    check(lookups === 0, kind + ':construction');
+    check(pair.revoke() === undefined && pair.revoke() === undefined, kind + ':idempotent-revoke');
+    check(typeof pair.proxy === 'object', kind + ':revoked-typeof');
+    for (const [name, operate] of operations) {
+      check(typeError(() => operate(pair.proxy)), kind + ':revoked-' + name);
+    }
+    check(lookups === 0 && target.value === 7, kind + ':revoke-before-handler');
+
+    for (const [trapName, answer, operate] of shortcuts) {
+      let calls = 0;
+      const outerHandler = {};
+      outerHandler[trapName] = function (actual) {
+        calls++;
+        check(actual === pair.proxy && this === outerHandler,
+          kind + ':outer-' + trapName + ':identity');
+        return answer;
+      };
+      const outer = new Proxy(pair.proxy, outerHandler);
+      check(calls === 0, kind + ':outer-' + trapName + ':construction');
+      check(operate(outer) === answer && calls === 1,
+        kind + ':outer-' + trapName + ':short-circuit');
+    }
+
+    let calls = 0;
+    const outer = new Proxy(pair.proxy, {
+      get(actual) { calls++; check(actual === pair.proxy, kind + ':outer-get-target'); return 9; }
+    });
+    check(typeError(() => outer.value) && calls === 1, kind + ':get-then-target-invariant');
+    check(typeError(() => new Proxy(pair.proxy, {}).value), kind + ':transparent-revoked-target');
+
+    const marker = {};
+    let trapReads = 0;
+    const abrupt = new Proxy(pair.proxy, {
+      get get() { trapReads++; throw marker; }
+    });
+    let caught;
+    try { abrupt.value; } catch (error) { caught = error; }
+    check(caught === marker && trapReads === 1, kind + ':getmethod-before-target-invariant');
+
+    const liveTarget = create();
+    liveTarget.value = 10;
+    let live;
+    let trapCalls = 0;
+    const revokingHandler = {
+      get get() {
+        live.revoke();
+        return function (actual) {
+          trapCalls++;
+          check(actual === liveTarget && this === revokingHandler,
+            kind + ':in-flight-identity');
+          return actual.value;
+        };
+      }
+    };
+    live = Proxy.revocable(liveTarget, revokingHandler);
+    check(live.proxy.value === 10 && trapCalls === 1, kind + ':in-flight-get');
+    check(typeError(() => live.proxy.value) && trapCalls === 1, kind + ':subsequent-get');
+  }
+  return failures.join('|') || 'ok';
+})()"#,
+        "ok",
+    );
+}
+
+#[test]
+fn exotic_proxy_targets_enforce_internal_method_invariants() {
+    assert_profile_value(
+        r#"(function () {
+  const failures = [];
+  function check(ok, detail) { if (!ok) failures.push(detail); }
+  const factories = [
+    ['promise', () => Promise.resolve(1)],
+    ['generator', () => (function* () { yield 1; })()],
+    ['iterator', () => [1].values()],
+    ['async-generator', () => (async function* () { yield 1; })()]
+  ];
+  const rows = [
+    ['get', false, () => 8, proxy => proxy.fixed],
+    ['set', false, () => true, proxy => Reflect.set(proxy, 'fixed', 8)],
+    ['has', false, () => false, proxy => 'fixed' in proxy],
+    ['deleteProperty', false, () => true, proxy => Reflect.deleteProperty(proxy, 'fixed')],
+    ['ownKeys', false, () => [], proxy => Reflect.ownKeys(proxy)],
+    ['getOwnPropertyDescriptor', false, () => undefined,
+      proxy => Object.getOwnPropertyDescriptor(proxy, 'fixed')],
+    ['defineProperty', false, () => true,
+      proxy => Reflect.defineProperty(proxy, 'fixed', { value: 8 })],
+    ['isExtensible', false, () => false, proxy => Reflect.isExtensible(proxy)],
+    ['preventExtensions', false, () => true, proxy => Reflect.preventExtensions(proxy)],
+    ['getPrototypeOf', true, () => null, proxy => Reflect.getPrototypeOf(proxy)],
+    ['setPrototypeOf', true, () => true, proxy => Reflect.setPrototypeOf(proxy, null)],
+    ['ownKeys', true, () => ['fixed', 'invented'], proxy => Reflect.ownKeys(proxy)],
+    ['defineProperty', true, () => true,
+      proxy => Reflect.defineProperty(proxy, 'invented', { value: 9 })],
+    ['getOwnPropertyDescriptor', false,
+      () => ({ value: 9, writable: true, enumerable: true, configurable: false }),
+      proxy => Object.getOwnPropertyDescriptor(proxy, 'invented')]
+  ];
+  for (const [kind, create] of factories) {
+    for (let index = 0; index < rows.length; index++) {
+      const [trapName, preventExtensions, result, operate] = rows[index];
+      const target = create();
+      Object.defineProperty(target, 'fixed', {
+        value: 7, writable: false, enumerable: true, configurable: false
+      });
+      if (preventExtensions) Object.preventExtensions(target);
+      const label = kind + ':' + index + ':' + trapName;
+      let calls = 0;
+      const handler = {};
+      handler[trapName] = function (actualTarget) {
+        calls++;
+        check(actualTarget === target, label + ':target');
+        check(this === handler, label + ':handler');
+        return result();
+      };
+      const proxy = new Proxy(target, handler);
+      let error;
+      try { operate(proxy); } catch (caught) { error = caught; }
+      check(error instanceof TypeError, label + ':invariant');
+      check(calls === 1, label + ':calls');
+      check(target.fixed === 7, label + ':protected-value');
+    }
+    const target = create();
+    let reads = 0;
+    const handler = {
+      get apply() { reads++; return function () {}; },
+      get construct() { reads++; return function () {}; }
+    };
+    const proxy = new Proxy(target, handler);
+    let callError;
+    let constructError;
+    try { Reflect.apply(proxy, null, []); } catch (caught) { callError = caught; }
+    try { Reflect.construct(proxy, []); } catch (caught) { constructError = caught; }
+    check(callError instanceof TypeError && constructError instanceof TypeError,
+      kind + ':non-callable');
+    check(reads === 0 && typeof proxy === 'object', kind + ':callable-traps');
+  }
+  return failures.join('|') || 'ok';
+})()"#,
+        "ok",
+    );
+}
+
+#[test]
+fn exotic_proxy_targets_preserve_native_receiver_brands() {
+    assert_profile_value(
+        r#"(function () {
+  const failures = [];
+  function check(ok, detail) { if (!ok) failures.push(detail); }
+  function typeError(step) {
+    try { step(); return false; } catch (error) { return error instanceof TypeError; }
+  }
+  const promise = Promise.resolve(1);
+  const promiseProxy = new Proxy(promise, {});
+  check(promiseProxy.then === promise.then, 'promise:method-identity');
+  check(typeError(() => promiseProxy.then()), 'promise:receiver-brand');
+  check(promiseProxy.then.call(promise) instanceof Promise, 'promise:borrowed-method');
+
+  let entered = 0;
+  const generator = (function* () { entered++; yield 2; })();
+  const generatorProxy = new Proxy(generator, {});
+  check(generatorProxy.next === generator.next, 'generator:method-identity');
+  check(generatorProxy[Symbol.iterator]() === generatorProxy, 'generator:iterator-self');
+  check(typeError(() => generatorProxy.next()) && typeError(() => Array.from(generatorProxy))
+    && entered === 0, 'generator:receiver-brand');
+  const otherGenerator = (function* () { yield 3; })();
+  check(generatorProxy.next.call(otherGenerator).value === 3 && entered === 0,
+    'generator:unbound-method');
+  check(generatorProxy.next.call(generator).value === 2 && entered === 1,
+    'generator:borrowed-method');
+
+  const factories = [
+    ['array', () => [4, 5].values(), 4],
+    ['map', () => new Map([['a', 6], ['b', 7]]).values(), 6],
+    ['set', () => new Set([8, 9]).values(), 8],
+    ['string', () => 'cd'[Symbol.iterator](), 'c'],
+    ['typed-array', () => new Uint8Array([10, 11]).values(), 10]
+  ];
+  for (const [kind, create, expected] of factories) {
+    const target = create();
+    const other = create();
+    const proxy = new Proxy(target, {});
+    check(proxy.next === target.next && proxy.next === other.next, kind + ':method-identity');
+    check(proxy[Symbol.iterator]() === proxy, kind + ':iterator-self');
+    check(typeError(() => proxy.next()) && typeError(() => Array.from(proxy)),
+      kind + ':receiver-brand');
+    check(proxy.next.call(other).value === expected, kind + ':unbound-method');
+    check(proxy.next.call(target).value === expected, kind + ':unadvanced-original');
+  }
+
+  const entries = [0, 0];
+  const asynchronous = (async function* () { entries[0]++; yield 12; })();
+  const otherAsynchronous = (async function* () { entries[1]++; yield 13; })();
+  const asyncProxy = new Proxy(asynchronous, {});
+  check(asyncProxy.next === asynchronous.next
+    && asyncProxy.return === asynchronous.return
+    && asyncProxy.throw === asynchronous.throw, 'async-generator:method-identity');
+  check(asyncProxy[Symbol.asyncIterator]() === asyncProxy, 'async-generator:iterator-self');
+  let nextResult;
+  let returnResult;
+  let throwResult;
+  let synchronousError;
+  try {
+    nextResult = asyncProxy.next();
+    returnResult = asyncProxy.return(14);
+    throwResult = asyncProxy.throw(15);
+  } catch (error) { synchronousError = error; }
+  check(synchronousError === undefined && nextResult instanceof Promise
+    && returnResult instanceof Promise && throwResult instanceof Promise
+    && entries[0] === 0, 'async-generator:rejection-boundary');
+  if (nextResult instanceof Promise) nextResult.catch(function () {});
+  if (returnResult instanceof Promise) returnResult.catch(function () {});
+  if (throwResult instanceof Promise) throwResult.catch(function () {});
+  const otherResult = asyncProxy.next.call(otherAsynchronous);
+  check(otherResult instanceof Promise && entries[0] === 0 && entries[1] === 1,
+    'async-generator:unbound-method');
+  const originalResult = asyncProxy.next.call(asynchronous);
+  check(originalResult instanceof Promise && entries[0] === 1 && entries[1] === 1,
+    'async-generator:borrowed-method');
+  return failures.join('|') || 'ok';
+})()"#,
+        "ok",
+    );
 }

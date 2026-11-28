@@ -9,6 +9,43 @@
 use frankenengine_engine::HybridRouter;
 
 #[test]
+fn newline_and_comment_after_do_keep_sequence_effects_and_loop_completion() {
+    for trivia in [
+        "\n",
+        "\r\n",
+        "\t",
+        "\u{2028}",
+        "\u{FEFF}",
+        "/**/",
+        "// body\n",
+    ] {
+        let source = format!(
+            "let i = 0, sum = 0; do{trivia}(i += 1), (sum += i); while (i < 3); console.log(i, sum);"
+        );
+        let outcome = HybridRouter::default()
+            .eval(&source)
+            .unwrap_or_else(|error| panic!("{source:?}: {error}"));
+        let lines: Vec<&str> = outcome
+            .console_output
+            .iter()
+            .map(|entry| entry.message.as_str())
+            .collect();
+        assert_eq!(lines, ["3 6"], "{source:?}");
+    }
+}
+
+#[test]
+fn do_while_does_not_treat_next_line_as_javascript_whitespace() {
+    for source in [
+        "do\u{0085}{}while(false);",
+        "do \u{0085}value++;while(false);",
+        "do/**/\u{0085}value++;while(false);",
+    ] {
+        assert!(HybridRouter::default().eval(source).is_err(), "{source:?}");
+    }
+}
+
+#[test]
 fn a_statement_after_a_do_while_condition_runs() {
     let source = r#"
 var out = [];

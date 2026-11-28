@@ -25,7 +25,7 @@ use crate::ast::{
     NamedExportClause, ObjectPatternProperty, ObjectProperty, ObjectPropertyKind, ReturnStatement,
     SourceSpan, Statement, SwitchCase, SwitchStatement, SyntaxTree, ThrowStatement,
     TryCatchStatement, UnaryOperator, VariableDeclaration, VariableDeclarationKind,
-    VariableDeclarator, WhileStatement, WithStatement,
+    VariableDeclarator, WhileStatement, WithStatement, statement_without_labels,
 };
 use crate::deterministic_serde::{self, CanonicalValue};
 use crate::import_attributes::{
@@ -2149,6 +2149,15 @@ impl Es2020Parser for CanonicalEs2020Parser {
     }
 }
 
+/// The lexical environment supplying `this` and `new.target`. Arrow
+/// functions inherit this context instead of introducing a new environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThisEnvironment {
+    Script,
+    Module,
+    Function,
+}
+
 #[derive(Debug)]
 struct ParseExecutionContext<'a> {
     source_label: &'a str,
@@ -2166,12 +2175,10 @@ struct ParseExecutionContext<'a> {
     pattern_depth: u64,
     /// Whether the current parsing context is in strict mode.
     strict_mode: bool,
-    /// Code whose `this` is the script's: a Script's top-level code and the
-    /// arrow functions in it (bd-9vouw.417). That `this` is the global
-    /// object, in strict code too (ES2020 15.1.10 ScriptEvaluation), so its
-    /// reads convert as sloppy ones do. A module's top-level `this` is
-    /// undefined and a function's is its call's.
-    script_this: bool,
+    /// Script-level `this` is global even in strict code (bd-9vouw.417).
+    /// Modules and functions both have non-global strict `this`, but only
+    /// functions bind `new.target` (ES2020 15.1.1 and 15.2.1.1).
+    this_environment: ThisEnvironment,
     /// The source is a Module, whose code (function bodies included) may
     /// use `import.meta`; in a Script it is an early SyntaxError (ES2020
     /// 15.1.1, bd-9vouw.455).
@@ -2240,7 +2247,7 @@ struct FunctionSourceMap {
 struct SourceFrame {
     text: (usize, usize),
     input: usize,
-    boundaries: Vec<usize>,
+    boundaries: SourceBoundaryMap,
 }
 
 impl fmt::Debug for FunctionSourceMap {
@@ -2264,7 +2271,7 @@ impl FunctionSourceMap {
         for frame in self.frames.iter().rev() {
             let (start, length) = frame.text;
             if address >= start && address <= start + length {
-                address = frame.input + *frame.boundaries.get(address - start)?;
+                address = frame.input + frame.boundaries.source_offset_at(address - start);
             }
         }
         let (start, length) = self.blanked?;
@@ -2465,14 +2472,47 @@ impl<'a> ParseExecutionContext<'a> {
     }
 }
 
+/// Source offsets advance one byte for each byte of copied text. Only a
+/// normalized separator whose physical width differs from one needs an entry.
+/// Its end boundary starts the next run, including when that boundary is EOF.
+#[derive(Default)]
+struct SourceBoundaryMap {
+    source_start: usize,
+    /// (logical offset, source offset) in increasing logical-offset order.
+    jumps: Vec<(usize, usize)>,
+}
+
+impl SourceBoundaryMap {
+    fn source_offset_at(&self, offset: usize) -> usize {
+        let end = self
+            .jumps
+            .partition_point(|&(logical, _)| logical <= offset);
+        let (logical, source) = self.jumps[..end]
+            .last()
+            .copied()
+            .unwrap_or((0, self.source_start));
+        source + (offset - logical)
+    }
+
+    /// Rebase to a trimmed slice of the logical text, retaining its end boundary.
+    fn trim(&mut self, start: usize, end: usize) {
+        let last = self.jumps.partition_point(|&(logical, _)| logical <= end);
+        self.jumps.truncate(last);
+        if start != 0 {
+            self.source_start = self.source_offset_at(start);
+            let first = self.jumps.partition_point(|&(logical, _)| logical <= start);
+            self.jumps.drain(..first);
+            for (logical, _) in &mut self.jumps {
+                *logical -= start;
+            }
+        }
+    }
+}
+
 /// A logical line that may span multiple physical lines (for block statements).
 struct LogicalLine {
     text: String,
-    /// Maps every byte boundary in `text` back to the corresponding byte
-    /// boundary in the physical source. Normalized separator spaces can span
-    /// an arbitrary physical gap, so offsets cannot be reconstructed from
-    /// `byte_offset` alone.
-    source_boundaries: Vec<usize>,
+    source_boundaries: SourceBoundaryMap,
     byte_offset: u64,
     start_line: u64,
     end_line: u64,
@@ -2480,37 +2520,25 @@ struct LogicalLine {
 
 impl LogicalLine {
     fn source_offset_at(&self, logical_offset: usize) -> usize {
-        *self
-            .source_boundaries
-            .get(logical_offset)
-            .expect("logical-line boundary map covers normalized text")
+        debug_assert!(logical_offset <= self.text.len());
+        self.source_boundaries.source_offset_at(logical_offset)
     }
 }
 
 fn append_source_fragment(
     logical_text: &mut String,
-    source_boundaries: &mut Vec<usize>,
+    source_boundaries: &mut SourceBoundaryMap,
     fragment: &str,
     source_start: usize,
 ) {
-    if source_boundaries.is_empty() {
-        debug_assert!(logical_text.is_empty());
-        source_boundaries.push(source_start);
-    } else {
-        debug_assert_eq!(
-            source_boundaries.len(),
-            logical_text.len().saturating_add(1)
-        );
-        debug_assert_eq!(source_boundaries.last().copied(), Some(source_start));
+    if logical_text.is_empty() {
+        source_boundaries.source_start = source_start;
     }
-
-    logical_text.push_str(fragment);
-    source_boundaries
-        .extend((1..=fragment.len()).map(|length| source_start.saturating_add(length)));
     debug_assert_eq!(
-        source_boundaries.len(),
-        logical_text.len().saturating_add(1)
+        source_boundaries.source_offset_at(logical_text.len()),
+        source_start
     );
+    logical_text.push_str(fragment);
 }
 
 /// Join the next physical line onto a logical line with one separator
@@ -2518,22 +2546,23 @@ fn append_source_fragment(
 /// `merge_logical_lines`).
 fn append_normalized_separator(
     logical_text: &mut String,
-    source_boundaries: &mut Vec<usize>,
+    source_boundaries: &mut SourceBoundaryMap,
     following_source_offset: usize,
     separator: char,
 ) {
-    debug_assert_eq!(
-        source_boundaries.len(),
-        logical_text.len().saturating_add(1)
-    );
-    debug_assert!(
-        source_boundaries
-            .last()
-            .is_some_and(|offset| *offset <= following_source_offset)
-    );
     debug_assert!(matches!(separator, ' ' | '\n'));
     logical_text.push(separator);
-    source_boundaries.push(following_source_offset);
+    let logical = logical_text.len();
+    let (last_logical, last_source) = source_boundaries
+        .jumps
+        .last()
+        .copied()
+        .unwrap_or((0, source_boundaries.source_start));
+    if following_source_offset - last_source != logical - last_logical {
+        source_boundaries
+            .jumps
+            .push((logical, following_source_offset));
+    }
 }
 
 /// A logical line holding only a one-line comment.
@@ -2611,39 +2640,61 @@ fn previous_line_ends_expression(text: &str) -> bool {
     if &code[word_start..] == "let" && ends_with_statement_position_let(code) {
         return true;
     }
-    if matches!(
-        &code[word_start..],
-        "return"
-            | "throw"
-            | "break"
-            | "continue"
-            | "yield"
-            | "await"
-            | "typeof"
-            | "void"
-            | "delete"
-            | "new"
-            | "in"
-            | "of"
-            | "instanceof"
-            | "else"
-            | "do"
-            | "case"
-            | "default"
-            | "async"
-            | "let"
-            | "var"
-            | "const"
-    ) {
+    // A keyword after a dot is a property name. Iterator methods such as
+    // `it.return` can take their arguments on the following line.
+    let property_name = code[..word_start].trim_end().ends_with('.');
+    if !property_name
+        && matches!(
+            &code[word_start..],
+            "return"
+                | "throw"
+                | "break"
+                | "continue"
+                | "yield"
+                | "await"
+                | "typeof"
+                | "void"
+                | "delete"
+                | "new"
+                | "in"
+                | "of"
+                | "instanceof"
+                | "else"
+                | "do"
+                | "case"
+                | "default"
+                | "async"
+                | "let"
+                | "var"
+                | "const"
+        )
+    {
         return false;
     }
-    !split_statement_segments(code)
-        .last()
-        .is_some_and(|(_, _, clause)| {
-            let clause = strip_leading_labels(clause).trim_start();
-            (starts_with_keyword(clause, "import") || starts_with_keyword(clause, "export"))
-                && !export_function_header_awaits_parameters(clause)
-        })
+    let segments = split_statement_segments(code);
+    let Some((_, _, clause)) = segments.last() else {
+        return false;
+    };
+    let clause = strip_leading_labels(clause).trim_start();
+    if starts_import_declaration(clause) {
+        return false;
+    }
+    if !starts_export_declaration(clause) {
+        return true;
+    }
+    // An export initializer follows the usual expression-continuation
+    // rules. A source in a FromClause also ends in a literal, but cannot
+    // take a call or an index. Nor can an uninitialized variable binding.
+    let body = clause["export".len()..].trim_start();
+    if starts_with_keyword(body, "default") {
+        return true;
+    }
+    if let Some(kind) = parse_variable_declaration_kind(body) {
+        return split_var_declarator_segments(&body[kind.as_str().len()..])
+            .last()
+            .is_some_and(|last| split_var_declarator_assignment(last).1.is_some());
+    }
+    export_function_header_awaits_parameters(clause)
 }
 
 /// `clause` after a leading `export` and an optional `default`.
@@ -2695,22 +2746,25 @@ fn ends_with_statement_position_let(text: &str) -> bool {
 }
 
 fn logical_line_from_buffer(
-    text: &str,
-    source_boundaries: &[usize],
+    buffer: &mut String,
+    boundaries: &mut SourceBoundaryMap,
     start_line: u64,
     end_line: u64,
 ) -> Option<LogicalLine> {
-    debug_assert_eq!(source_boundaries.len(), text.len().saturating_add(1));
-    let leading = text.len().saturating_sub(text.trim_start().len());
-    let trimmed_end = text.trim_end().len();
+    let leading = buffer.len() - buffer.trim_start().len();
+    let trimmed_end = buffer.trim_end().len();
     if trimmed_end <= leading {
         return None;
     }
 
-    let text = text[leading..trimmed_end].to_string();
-    let source_boundaries = source_boundaries[leading..=trimmed_end].to_vec();
-    let byte_offset = source_boundaries[0] as u64;
-    debug_assert_eq!(source_boundaries.len(), text.len().saturating_add(1));
+    let mut text = std::mem::take(buffer);
+    let mut source_boundaries = std::mem::take(boundaries);
+    text.truncate(trimmed_end);
+    if leading != 0 {
+        text.drain(..leading);
+    }
+    source_boundaries.trim(leading, trimmed_end);
+    let byte_offset = source_boundaries.source_start as u64;
     Some(LogicalLine {
         text,
         source_boundaries,
@@ -3815,6 +3869,52 @@ fn merge_logical_lines(text: &str) -> Vec<LogicalLine> {
     merge_logical_lines_with(text, true)
 }
 
+/// A line terminator is ordinary trivia between the parts of a static module
+/// declaration. In particular, a closed named export list can still acquire
+/// a FromClause, but a completed module request ends before the next statement.
+fn module_clause_continues(previous: &str, next: &str) -> bool {
+    if previous == "export" || previous == "import" {
+        return true;
+    }
+    let body = if starts_import_declaration(previous) {
+        let body = previous["import".len()..].trim_start();
+        if body.starts_with(['\'', '"']) {
+            return false;
+        }
+        body
+    } else if starts_export_declaration(previous) {
+        let body = previous["export".len()..].trim_start();
+        if body == "default" {
+            return true;
+        }
+        if let Some(list) = body.strip_prefix('{') {
+            let Some(close) = module_specifier_list_close(list) else {
+                return false;
+            };
+            return match list[close + 1..].trim() {
+                "" => starts_with_keyword(next, "from"),
+                "from" => next.starts_with(['\'', '"']),
+                _ => false,
+            };
+        }
+        if !body.starts_with('*') {
+            return false;
+        }
+        body
+    } else {
+        return false;
+    };
+    // Handles both the named/default import and namespace forms. A newline
+    // after `*` or a comma already continues in the general line scanner.
+    (starts_with_keyword(next, "from")
+        || starts_with_keyword(next, "as")
+        || next.starts_with(['\'', '"'])
+        || body
+            .strip_suffix("as")
+            .is_some_and(|head| head.trim_end().ends_with('*')))
+        && split_import_from(body).is_none()
+}
+
 /// [`merge_logical_lines`], skipping a `#!` first line only when `text` is
 /// the whole source: a block or function body starting with `#!` is not a
 /// hashbang comment but a SyntaxError (ES2022 12.5, bd-9vouw.402).
@@ -3822,7 +3922,7 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
     let physical_lines = physical_line_segments(text);
     let mut result = Vec::with_capacity(16);
     let mut current_text = String::new();
-    let mut current_source_boundaries = Vec::new();
+    let mut current_source_boundaries = SourceBoundaryMap::default();
     let mut current_start_line: u64 = 0;
     let mut byte_offset: usize = 0;
     let mut brace_depth: i64 = 0;
@@ -3909,6 +4009,10 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
                 .as_ref()
                 .and_then(|segments| segments.last())
                 .map(|(_, _, previous)| *previous);
+            let module_continues_previous =
+                result.last().is_some_and(|line| !line.text.ends_with(';'))
+                    && previous_last
+                        .is_some_and(|previous| module_clause_continues(previous, trimmed_line));
             let block_clause_continues_previous = previous_last.is_some_and(|previous| {
                 let previous = strip_leading_labels(previous).trim_end();
                 previous.ends_with('}')
@@ -3984,6 +4088,7 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
                 || brace_continues_header
                 || body_continues_header
                 || clause_continues_statement
+                || module_continues_previous
                 || paren_continues_previous
                 || division_continues_previous
             {
@@ -4014,7 +4119,7 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
                 trailing_identifier.clear();
             } else {
                 current_text.clear();
-                current_source_boundaries.clear();
+                current_source_boundaries.jumps.clear();
                 current_start_line = line_no;
                 last_significant = None;
                 trailing_identifier.clear();
@@ -4250,8 +4355,8 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
                     && ends_with_statement_position_let(&current_text)))
         {
             if let Some(logical_line) = logical_line_from_buffer(
-                &current_text,
-                &current_source_boundaries,
+                &mut current_text,
+                &mut current_source_boundaries,
                 current_start_line,
                 line_no,
             ) {
@@ -4274,8 +4379,8 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
 
     if accumulating
         && let Some(logical_line) = logical_line_from_buffer(
-            &current_text,
-            &current_source_boundaries,
+            &mut current_text,
+            &mut current_source_boundaries,
             current_start_line,
             line_count(text),
         )
@@ -4380,7 +4485,10 @@ fn parse_source_with_native_sources(
         statement_depth: 0,
         pattern_depth: 0,
         strict_mode: goal == ParseGoal::Module,
-        script_this: goal == ParseGoal::Script,
+        this_environment: match goal {
+            ParseGoal::Script => ThisEnvironment::Script,
+            ParseGoal::Module => ThisEnvironment::Module,
+        },
         module_goal: goal == ParseGoal::Module,
         super_property_allowed: false,
         await_context: goal == ParseGoal::Module,
@@ -4590,7 +4698,7 @@ fn parse_module_statement_segment(
     context: &mut ParseExecutionContext<'_>,
 ) -> ParseResult<Vec<Statement>> {
     if goal == ParseGoal::Module
-        && statement.starts_with("export ")
+        && starts_export_declaration(statement)
         && let Some(expanded) = parse_named_declaration_export(statement, span.clone(), context)?
     {
         return Ok(expanded);
@@ -5249,7 +5357,10 @@ fn parse_statement_inner(
     if statement.starts_with("while ") || statement.starts_with("while(") {
         return self::parse_while_statement(statement, goal, span, context);
     }
-    if statement.starts_with("do ") || statement.starts_with("do{") {
+    if statement
+        .strip_prefix("do")
+        .is_some_and(|tail| !starts_directive_identifier_part(tail))
+    {
         return self::parse_do_while_statement(statement, goal, span, context);
     }
     if statement == "return"
@@ -5776,7 +5887,7 @@ fn parse_import_binding_clause(
 
     if is_module_binding_identifier(binding_clause) {
         return Ok(ImportClause::Default {
-            local: binding_clause.to_string(),
+            local: canonicalize_identifier(binding_clause),
         });
     }
 
@@ -5797,7 +5908,7 @@ fn parse_import_binding_clause(
 
         if !is_module_binding_identifier(default_binding) {
             return Err(ParseError::new(
-                ParseErrorCode::UnsupportedSyntax,
+                ParseErrorCode::InvalidSyntax,
                 "default import binding must be a non-keyword identifier",
                 source_label.to_string(),
                 Some(span.clone()),
@@ -5806,7 +5917,7 @@ fn parse_import_binding_clause(
 
         if let Some(namespace_binding) = parse_namespace_import_binding(trailing_clause) {
             return Ok(ImportClause::DefaultAndNamespace {
-                default: default_binding.to_string(),
+                default: canonicalize_identifier(default_binding),
                 namespace: namespace_binding,
             });
         }
@@ -5814,7 +5925,7 @@ fn parse_import_binding_clause(
         if is_named_import_clause(trailing_clause) {
             let specifiers = parse_named_import_specifiers(trailing_clause, source_label, span)?;
             return Ok(ImportClause::DefaultAndNamed {
-                default: default_binding.to_string(),
+                default: canonicalize_identifier(default_binding),
                 specifiers,
             });
         }
@@ -5912,24 +6023,19 @@ fn module_specifier_words(specifier: &str) -> Vec<&str> {
 /// The index of the `}` closing a named import or export list in `text`,
 /// the text after its `{`, outside string literals.
 fn module_specifier_list_close(text: &str) -> Option<usize> {
-    let mut quote = None;
-    let mut escaped = false;
-    for (index, ch) in text.char_indices() {
-        match quote {
-            Some(_) if escaped => escaped = false,
-            Some(_) if ch == '\\' => escaped = true,
-            Some(open) if ch == open => quote = None,
-            Some(_) => {}
-            None if matches!(ch, '"' | '\'') => quote = Some(ch),
-            None if ch == '}' => return Some(index),
-            None => {}
+    let mut rest = text;
+    while let Some(ch) = rest.chars().next() {
+        match ch {
+            '}' => return Some(text.len() - rest.len()),
+            '"' | '\'' => rest = &rest[module_quoted_token_end(rest)?..],
+            '\\' => rest = &rest[identifier_escape_len(rest)?..],
+            _ => rest = &rest[ch.len_utf8()..],
         }
     }
     None
 }
 
-/// `word` as a ModuleExportName (ES2022 16.2.2): an identifier name as it
-/// is written, or a string literal's value, with whether it was a string.
+/// The StringValue of a ModuleExportName, and whether it was quoted.
 /// A string that is not well-formed Unicode (a lone surrogate) is an early
 /// error (IsStringWellFormedUnicode). `Ok(None)` when `word` is neither.
 fn module_export_name(word: &str) -> Result<Option<(String, bool)>, &'static str> {
@@ -5942,7 +6048,7 @@ fn module_export_name(word: &str) -> Result<Option<(String, bool)>, &'static str
             .map(|name| Some((name.to_string(), true)))
             .ok_or("a string module export name must be well-formed Unicode");
     }
-    Ok(is_identifier(word).then(|| (word.to_string(), false)))
+    Ok(is_identifier(word).then(|| (canonicalize_identifier(word), false)))
 }
 
 /// An export name as one word of a canonical export clause head: a name
@@ -5952,7 +6058,7 @@ fn module_export_name(word: &str) -> Result<Option<(String, bool)>, &'static str
 /// `\u{hex}`, so the readers still split the head at commas and white
 /// space. decode_module_export_name reverses it (bd-9vouw.429).
 pub(crate) fn encode_module_export_name(name: &str) -> String {
-    if is_identifier(name) {
+    if is_unescaped_identifier(name) {
         return name.to_string();
     }
     let mut word = String::with_capacity(name.len() + 2);
@@ -6000,9 +6106,10 @@ pub(crate) fn decode_module_export_name(word: &str) -> String {
 
 fn parse_namespace_import_binding(clause: &str) -> Option<String> {
     let rest = clause.strip_prefix('*')?.trim_start();
-    let rest = rest.strip_prefix("as")?.trim_start();
-    if is_module_binding_identifier(rest) {
-        Some(rest.to_string())
+    let after_as = rest.strip_prefix("as")?;
+    let rest = after_as.trim_start();
+    if rest.len() < after_as.len() && is_module_binding_identifier(rest) {
+        Some(canonicalize_identifier(rest))
     } else {
         None
     }
@@ -6119,18 +6226,18 @@ fn parse_named_import_specifiers(
                 ));
             }
             Ok(Some((name, _))) => name,
-            Ok(None) => String::new(),
+            Ok(None) => {
+                return Err(ParseError::new(
+                    ParseErrorCode::InvalidSyntax,
+                    "invalid imported name",
+                    source_label.to_string(),
+                    Some(span.clone()),
+                ));
+            }
         };
-        if import_name.is_empty() || !is_identifier(local_name) {
-            return Err(ParseError::new(
-                ParseErrorCode::UnsupportedSyntax,
-                "named import specifier must use identifiers",
-                source_label.to_string(),
-                Some(span.clone()),
-            ));
-        }
+        let local_name = canonicalize_identifier(local_name);
 
-        if !seen_local.insert(local_name.to_string()) {
+        if !seen_local.insert(local_name.clone()) {
             return Err(ParseError::new(
                 ParseErrorCode::InvalidSyntax,
                 "import binding has already been declared",
@@ -6141,7 +6248,7 @@ fn parse_named_import_specifiers(
 
         specifiers.push(ImportSpecifier {
             import_name,
-            local_name: local_name.to_string(),
+            local_name,
         });
     }
 
@@ -6217,12 +6324,9 @@ fn parse_star_export_clause(
             // `export * as "a-b" from` names the namespace with a string
             // (ES2022 16.2.3 ModuleExportName).
             let alias_len = if tail.starts_with(['"', '\'']) {
-                module_specifier_words(tail)
-                    .first()
-                    .map_or(0, |word| word.len())
+                module_quoted_token_end(tail).unwrap_or(0)
             } else {
-                tail.find(|ch: char| !is_identifier_continue(ch))
-                    .unwrap_or(tail.len())
+                tail.len() - skip_identifier_name(tail).len()
             };
             let alias = match module_export_name(&tail[..alias_len]) {
                 Err(message) => return Err(error(message)),
@@ -6303,11 +6407,11 @@ fn parse_named_export_clause(
     } else {
         (None, ImportAttributes::default())
     };
-    let string_name_head =
+    let decoded_head =
         validate_named_export_specifiers(specifiers, source.is_some(), source_label, span)?;
 
     let without_comma = without_trailing_specifier_comma(specifiers);
-    let canonical_head = if let Some(head) = string_name_head {
+    let canonical_head = if let Some(head) = decoded_head {
         head
     } else if without_comma.len() == specifiers.len() {
         canonicalize_whitespace(&clause[..close_index + 2])
@@ -6345,7 +6449,9 @@ fn validate_named_export_specifiers(
     let malformed = "unsupported named export specifier; expected `name` or `name as alias`";
 
     let mut entries = Vec::new();
-    let mut has_string_name = false;
+    // The linker reads the canonical head. Rebuild it when a name's
+    // source spelling differs from its value, including identifier escapes.
+    let mut rebuild_head = specifiers.contains('\\');
     for specifier in split_module_specifier_list(without_trailing_specifier_comma(specifiers)) {
         let specifier = specifier.trim();
         if specifier.is_empty() {
@@ -6376,18 +6482,18 @@ fn validate_named_export_specifiers(
                 "a string names a local binding only in `export { ... } from`",
             ));
         }
-        has_string_name |= local_is_string;
+        rebuild_head |= local_is_string;
         match exported {
             None => entries.push(local),
             Some(exported) => {
                 let (exported, exported_is_string) = head_word(exported)?;
-                has_string_name |= exported_is_string;
+                rebuild_head |= exported_is_string;
                 entries.push(format!("{local} as {exported}"));
             }
         }
     }
 
-    Ok(has_string_name.then(|| format!("{{ {} }}", entries.join(", "))))
+    Ok(rebuild_head.then(|| format!("{{ {} }}", entries.join(", "))))
 }
 
 // ---------------------------------------------------------------------------
@@ -7281,11 +7387,13 @@ fn parse_primary_expression(
         return Ok(Expression::NullLiteral);
     }
     if expression == "this" {
-        return Ok(if context.strict_mode && !context.script_this {
-            Expression::This
-        } else {
-            Expression::SloppyThis
-        });
+        return Ok(
+            if context.strict_mode && context.this_environment != ThisEnvironment::Script {
+                Expression::This
+            } else {
+                Expression::SloppyThis
+            },
+        );
     }
     if expression == "super" {
         return Err(invalid_syntax_error(
@@ -7419,10 +7527,8 @@ fn parse_primary_expression(
     // or at the `(` of a parenthesized callee, as minifiers write it
     // (`new(function () {...})`, `new(F)`); those were read as a call of a
     // reference to `new` (bd-9vouw.454).
-    if let Some(rest) = expression.strip_prefix("new").filter(|rest| {
-        rest.starts_with(|ch: char| ch == '(' || ch == '\u{feff}' || ch.is_whitespace())
-    }) {
-        return parse_new_expression(expression, rest.trim(), span, context, recursion_depth);
+    if let Some(rest) = new_operand(expression) {
+        return parse_new_expression(expression, rest, span, context, recursion_depth);
     }
 
     // Async function expression: `async function (...) {...}` (bd-xbv99). No
@@ -8354,16 +8460,55 @@ fn find_top_level_arrow(s: &str) -> Option<usize> {
 // New expression parsing
 // ---------------------------------------------------------------------------
 
+/// The operand of a leading `new` operator. `new.target` is a meta-property.
+fn new_operand(source: &str) -> Option<&str> {
+    source
+        .strip_prefix("new")
+        .filter(|rest| {
+            rest.starts_with(|ch: char| ch == '(' || ch == '\u{feff}' || ch.is_whitespace())
+        })
+        .map(str::trim_start)
+}
+
+/// Outermost constructor arguments in a NewExpression. Argument lists bind
+/// to nested `new` operators from the inside out. Parentheses that group
+/// the primary or occur in a function/class head are not argument lists.
+fn constructor_argument_pair(rest: &str) -> Option<(usize, usize)> {
+    let mut tail = rest;
+    let mut inner_constructors = 0usize;
+    while let Some(operand) = new_operand(tail) {
+        inner_constructors += 1;
+        tail = operand;
+    }
+    if tail.starts_with('(') {
+        tail = extract_balanced(tail, '(', ')')?.1;
+    } else if starts_with_keyword(tail, "class") {
+        let class = class_text_through_body(tail)?;
+        tail = &tail[class.len()..];
+    } else if starts_with_keyword(tail, "function") || tail.starts_with("async function") {
+        let function = function_text_through_body(tail)?;
+        tail = &tail[function.len()..];
+    }
+    loop {
+        let (open, close) = find_first_top_level_paren_pair(tail)?;
+        if inner_constructors == 0 {
+            let offset = rest.len() - tail.len();
+            return Some((offset + open, offset + close));
+        }
+        inner_constructors -= 1;
+        tail = &tail[close + 1..];
+    }
+}
+
 fn parse_new_expression(
-    full_expr: &str,
+    expression: &str,
     rest: &str,
     span: &SourceSpan,
     context: &mut ParseExecutionContext<'_>,
     recursion_depth: u64,
 ) -> ParseResult<Expression> {
-    // `full_expr` starts at `new`; `rest` is everything after `new `, e.g. `Foo(a, b)` or `Foo` or `Foo.Bar()`
-    let diagnostic_site = context.function_sources.position_of_slice(full_expr);
-    //
+    // `expression` starts at `new`; `rest` is everything after it, e.g. `Foo(a, b)` or `Foo` or `Foo.Bar()`.
+    let diagnostic_site = context.function_sources.position_of_slice(expression);
     // An ImportCall is not a constructor target (`new import('')`).
     if let Some(after) = rest.trim_start().strip_prefix("import")
         && after.trim_start().starts_with('(')
@@ -8374,93 +8519,32 @@ fn parse_new_expression(
             context,
         ));
     }
-    //
-    // A member / call / index chain that follows the constructor's argument list
-    // binds to the NEW RESULT, not the callee: per ES2020 §13.3, `new X(a).b`
-    // parses as `(new X(a)).b` (and `new X(a)()` / `new X(a)[i]` likewise). The
-    // base cases below only handle a `rest` whose constructor call is the whole
-    // expression; when a trailing chain follows the `)`, re-group explicitly so
-    // the trailing access applies to the constructed object, reusing the existing
-    // postfix (member/call/index) machinery (bd-if9uy). The parenthesised form is
-    // known-good, so this is a faithful regrouping rather than new parsing logic.
-    // A parenthesised callee (`new (K)().m()`, `new (o.K)(a).b`) is not the
-    // argument list: the arguments are the next top-level pair after it.
-    let argument_pair = find_first_top_level_paren_pair(rest).and_then(|(open, close)| {
-        if rest[..open].trim().is_empty() {
-            find_first_top_level_paren_pair(&rest[close + 1..])
-                .map(|(next_open, next_close)| (close + 1 + next_open, close + 1 + next_close))
-        } else {
-            Some((open, close))
-        }
-    });
-    if let Some((open, close)) = argument_pair {
-        let callee_src = rest[..open].trim();
-        let trailing = rest[close + 1..].trim();
-        if !callee_src.is_empty()
-            && !trailing.is_empty()
-            && (trailing.starts_with('.') || trailing.starts_with('[') || trailing.starts_with('('))
-        {
-            let rest_in_full = (rest.as_ptr() as usize).saturating_sub(full_expr.as_ptr() as usize);
-            let trailing_in_full =
-                (trailing.as_ptr() as usize).saturating_sub(full_expr.as_ptr() as usize);
-            let grouped = format!("(new {}){}", &rest[..=close], trailing);
-            let mut boundaries = Vec::with_capacity(grouped.len() + 1);
-            boundaries.push(0);
-            for idx in 0..4 {
-                boundaries.push(idx.min(rest_in_full));
-            }
-            for idx in 0..=close {
-                boundaries.push(rest_in_full + idx);
-            }
-            boundaries.push(rest_in_full + close + 1);
-            for idx in 0..=trailing.len() {
-                boundaries.push(trailing_in_full + idx);
-            }
-            debug_assert_eq!(boundaries.len(), grouped.len() + 1);
-            context.function_sources.frames.push(SourceFrame {
-                text: (grouped.as_ptr() as usize, grouped.len()),
-                input: full_expr.as_ptr() as usize,
-                boundaries,
-            });
-            let parsed = parse_expression(&grouped, span, context, recursion_depth + 1);
-            context.function_sources.frames.pop();
-            return parsed;
-        }
-    }
 
-    // Find the arguments list at the end, if any. A parenthesised callee with
-    // no argument list (lodash's `new (Map || ListCache)`) is not an argument
-    // list with an empty callee: it falls through to `new Foo` below.
-    if rest.ends_with(')')
-        && let Some((callee_src, args_inner)) = {
-            let open = find_matching_open_paren(rest);
-            open.map(|pos| (rest[..pos].trim(), &rest[pos + 1..rest.len() - 1]))
+    let (callee_src, args_src) = match constructor_argument_pair(rest) {
+        Some((open, close)) => {
+            let trailing = rest[close + 1..].trim();
+            if !trailing.is_empty() {
+                // This suffix operates on the constructed value. Parse the
+                // original source: its subexpressions retain their locations
+                // for Function.prototype.toString and diagnostics.
+                if (trailing.starts_with(['.', '[', '(', '`']) || trailing.starts_with("?."))
+                    && let Some(result) =
+                        try_parse_postfix(expression, span, context, recursion_depth)
+                {
+                    return result;
+                }
+                return Err(invalid_syntax_error(
+                    "unexpected syntax after constructor arguments",
+                    span,
+                    context,
+                ));
+            }
+            (rest[..open].trim(), rest[open + 1..close].trim())
         }
-        && !callee_src.is_empty()
-    {
-        let callee = parse_expression(callee_src, span, context, recursion_depth + 1)?;
-        let arguments = if args_inner.trim().is_empty() {
-            Vec::new()
-        } else {
-            parse_comma_separated_exprs(args_inner, span, context, recursion_depth + 1)?
-        };
-        if new_callee_is_optional_chain(callee_src, &callee) {
-            return Err(ParseError::new(
-                ParseErrorCode::UnsupportedSyntax,
-                "optional chaining cannot be used in constructor position",
-                context.source_label.to_string(),
-                Some(span.clone()),
-            ));
-        }
-        return Ok(Expression::New {
-            callee: Box::new(callee),
-            arguments,
-            diagnostic_site,
-        });
-    }
-    // `new Foo` without arguments.
-    let callee = parse_expression(rest, span, context, recursion_depth + 1)?;
-    if new_callee_is_optional_chain(rest, &callee) {
+        None => (rest, ""),
+    };
+    let callee = parse_expression(callee_src, span, context, recursion_depth + 1)?;
+    if new_callee_is_optional_chain(callee_src, &callee) {
         return Err(ParseError::new(
             ParseErrorCode::UnsupportedSyntax,
             "optional chaining cannot be used in constructor position",
@@ -8468,9 +8552,14 @@ fn parse_new_expression(
             Some(span.clone()),
         ));
     }
+    let arguments = if args_src.is_empty() {
+        Vec::new()
+    } else {
+        parse_comma_separated_exprs(args_src, span, context, recursion_depth + 1)?
+    };
     Ok(Expression::New {
         callee: Box::new(callee),
-        arguments: Vec::new(),
+        arguments,
         diagnostic_site,
     })
 }
@@ -10685,11 +10774,25 @@ fn try_parse_postfix(
                 end = object_src.len();
                 continue;
             }
-            if object_src == "new" && property_src == "target" && !optional {
+            if object_src == "new" {
+                if optional || property_src != "target" {
+                    return Some(Err(invalid_syntax_error(
+                        "a `new` meta property must be exactly `new.target`",
+                        span,
+                        context,
+                    )));
+                }
                 base_kind = PostfixBase::NewTarget;
                 break;
             }
-            if object_src == "import" && property_src == "meta" && !optional {
+            if object_src == "import" {
+                if optional || property_src != "meta" {
+                    return Some(Err(invalid_syntax_error(
+                        "an `import` meta property must be exactly `import.meta`",
+                        span,
+                        context,
+                    )));
+                }
                 base_kind = PostfixBase::ImportMeta;
                 break;
             }
@@ -10726,11 +10829,10 @@ fn try_parse_postfix(
     let base_src = expr[..end].trim();
     let mut current = match base_kind {
         PostfixBase::NewTarget => {
-            // A script's own code and its arrows are in no function, where
-            // `new.target` is an early SyntaxError (ES2020 15.1.1); it
-            // parsed and ran (bd-9vouw.448). Function bodies, parameters,
-            // methods and class field initializers clear `script_this`.
-            if context.script_this {
+            // Neither Script nor Module code creates a function environment.
+            // Arrows inherit the enclosing environment; ordinary functions,
+            // methods, field initializers and static blocks establish one.
+            if context.this_environment != ThisEnvironment::Function {
                 return Some(Err(invalid_syntax_error(
                     "`new.target` is only valid in a function",
                     span,
@@ -13441,18 +13543,24 @@ fn is_identifier(input: &str) -> bool {
     } else {
         input
     };
-    let mut chars = candidate.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !is_identifier_start(first) {
-        return false;
-    }
-    chars.all(is_identifier_continue)
+    is_unescaped_identifier(candidate)
+}
+
+fn is_unescaped_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(is_identifier_start) && chars.all(is_identifier_continue)
 }
 
 fn is_module_binding_identifier(input: &str) -> bool {
-    is_identifier(input) && !is_disallowed_module_binding_name(input)
+    let valid =
+        |name: &str| is_unescaped_identifier(name) && !is_disallowed_module_binding_name(name);
+    if input.contains('\\') {
+        decode_identifier_escapes(input)
+            .as_deref()
+            .is_some_and(valid)
+    } else {
+        valid(input)
+    }
 }
 
 /// ES2020 unconditional reserved keywords — identifiers that are never legal
@@ -14051,8 +14159,9 @@ fn with_function_strict_mode<T>(
 /// would not be an early error: no let/const/class, block function, loop
 /// head or destructured catch binding named `f` in an enclosing block or at
 /// the top of the body (a plain catch parameter is allowed, B.3.5), and `f`
-/// is not a parameter or `arguments`. Generator and async declarations stay
-/// block-scoped.
+/// is not a parameter. Generator and async declarations stay block-scoped.
+/// The `arguments` name still gets its declaration-time copy: the synthetic
+/// var reuses its existing binding without resetting the arguments object.
 ///
 /// The rewrite puts `var f;` after the body's directive prologue and, after
 /// each such declaration, `ANNEX_B_FUNCTION_VAR_PREFIX + f = f`, which the
@@ -14062,12 +14171,11 @@ fn with_function_strict_mode<T>(
 /// copied, as in Node, where the spec makes the name ineligible; a script's
 /// function becomes a script var, not a global object property.
 fn apply_annex_b_block_functions(body: &mut Vec<Statement>, params: &[FunctionParam]) {
-    let mut excluded: BTreeSet<String> = params
+    let excluded: BTreeSet<String> = params
         .iter()
         .flat_map(|param| param.pattern.binding_names())
         .map(str::to_string)
         .collect();
-    excluded.insert("arguments".to_string());
     let mut scopes = vec![annex_b_lexical_names(body.iter(), false)];
     let mut hoisted: Vec<(String, SourceSpan)> = Vec::new();
     for statement in body.iter_mut() {
@@ -14113,7 +14221,7 @@ fn annex_b_lexical_names<'a>(
 ) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for statement in statements {
-        match statement {
+        match statement_without_labels(statement) {
             Statement::VariableDeclaration(declaration)
                 if declaration.kind != VariableDeclarationKind::Var =>
             {
@@ -14247,7 +14355,7 @@ fn annex_b_visit_scope(
         }
         let mut index = 0;
         while index < list.len() {
-            let eligible = match &list[index] {
+            let eligible = match statement_without_labels(&list[index]) {
                 Statement::FunctionDeclaration(FunctionDeclaration {
                     name: Some(name),
                     is_async: false,
@@ -14713,11 +14821,8 @@ fn block_lexical_redeclaration<'a>(
     // Each lexically declared name, and whether every declaration of it so
     // far is a plain function declaration.
     let mut lexical: BTreeMap<&str, bool> = BTreeMap::new();
-    for mut statement in statements.clone() {
-        while let Statement::Labeled(labeled) = statement {
-            statement = &labeled.body;
-        }
-        let declared: Vec<(&str, bool)> = match statement {
+    for statement in statements.clone() {
+        let declared: Vec<(&str, bool)> = match statement_without_labels(statement) {
             Statement::FunctionDeclaration(function) => function
                 .name
                 .as_deref()
@@ -16089,7 +16194,17 @@ fn parse_do_while_statement(
     let after_do = statement
         .strip_prefix("do")
         .unwrap_or(statement)
-        .trim_start();
+        .trim_start_matches(|ch| ch != '\u{0085}' && is_directive_whitespace(ch));
+    // Comment stripping preserves NEXT LINE outside literals because it is
+    // not an ECMAScript whitespace token. Do not let generic trimming eat it.
+    if after_do.starts_with('\u{0085}') {
+        return Err(ParseError::new(
+            ParseErrorCode::InvalidSyntax,
+            "U+0085 is not ECMAScript whitespace after do",
+            context.source_label.to_string(),
+            Some(span),
+        ));
+    }
     // Body is a block or single statement, followed by "while(condition)"
     let (body_src, rest) = if after_do.starts_with('{') {
         let (inner, r) = extract_balanced(after_do, '{', '}').ok_or_else(|| {
@@ -16751,7 +16866,8 @@ fn parse_function_expression_with_super(
     let saved_super_property_allowed = context.super_property_allowed;
     context.super_property_allowed = super_property_allowed;
     let saved_super_call = std::mem::replace(&mut context.super_call, SuperCallContext::Forbidden);
-    let saved_script_this = std::mem::replace(&mut context.script_this, false);
+    let saved_this_environment =
+        std::mem::replace(&mut context.this_environment, ThisEnvironment::Function);
     let parsed = with_function_context(is_async, is_generator, context, |context| {
         with_function_strict_mode(body_src, false, context, |context| {
             let params = parse_arrow_params(params_src, span, context)?;
@@ -16767,7 +16883,7 @@ fn parse_function_expression_with_super(
     });
     context.super_property_allowed = saved_super_property_allowed;
     context.super_call = saved_super_call;
-    context.script_this = saved_script_this;
+    context.this_environment = saved_this_environment;
     let (params, body_stmts, strict) = parsed?;
 
     Ok(Expression::Function {
@@ -17157,7 +17273,8 @@ fn parse_class_static_block(
     context.super_property_allowed = true;
     let saved_super_call =
         std::mem::replace(&mut context.super_call, SuperCallContext::ClassElement);
-    let saved_script_this = std::mem::replace(&mut context.script_this, false);
+    let saved_this_environment =
+        std::mem::replace(&mut context.this_environment, ThisEnvironment::Function);
     let parsed = with_function_context(false, false, context, |context| {
         let saved_static_block_await = std::mem::replace(&mut context.static_block_await, true);
         let parsed = with_function_strict_mode(body_src, true, context, |context| {
@@ -17168,7 +17285,7 @@ fn parse_class_static_block(
     });
     context.super_property_allowed = saved_super_property_allowed;
     context.super_call = saved_super_call;
-    context.script_this = saved_script_this;
+    context.this_environment = saved_this_environment;
     let body = parsed?;
     // ES2022 15.7.1 ClassStaticBlockBody early errors: no `return`, no
     // `break`/`continue` that leaves the block, and (as for a field
@@ -17545,7 +17662,8 @@ fn parse_class_body_members(
             SuperCallContext::Forbidden
         };
         let saved_super_call = std::mem::replace(&mut context.super_call, super_call);
-        let saved_script_this = std::mem::replace(&mut context.script_this, false);
+        let saved_this_environment =
+            std::mem::replace(&mut context.this_environment, ThisEnvironment::Function);
         let parsed = with_function_context(is_async, is_generator, context, |context| {
             with_function_strict_mode(body_src, true, context, |context| {
                 let params = parse_arrow_params(params_src, span, context)?;
@@ -17561,7 +17679,7 @@ fn parse_class_body_members(
         });
         context.super_property_allowed = saved_super_property_allowed;
         context.super_call = saved_super_call;
-        context.script_this = saved_script_this;
+        context.this_environment = saved_this_environment;
         let (params, body_stmts) = parsed?;
 
         methods.push(MethodDefinition {
@@ -17987,10 +18105,11 @@ fn parse_class_field(
             Some(source) if !source.is_empty() => {
                 let saved_super_call =
                     std::mem::replace(&mut context.super_call, SuperCallContext::ClassElement);
-                let saved_script_this = std::mem::replace(&mut context.script_this, false);
+                let saved_this_environment =
+                    std::mem::replace(&mut context.this_environment, ThisEnvironment::Function);
                 let value = parse_expression(source, span, context, 1);
                 context.super_call = saved_super_call;
-                context.script_this = saved_script_this;
+                context.this_environment = saved_this_environment;
                 Some(value?)
             }
             Some(_) => return Err(malformed(context)),
@@ -18309,7 +18428,8 @@ fn parse_function_declaration(
         .transpose()?;
     let goal = ParseGoal::Script; // Function bodies use script goal.
     let saved_super_call = std::mem::replace(&mut context.super_call, SuperCallContext::Forbidden);
-    let saved_script_this = std::mem::replace(&mut context.script_this, false);
+    let saved_this_environment =
+        std::mem::replace(&mut context.this_environment, ThisEnvironment::Function);
     let parsed = with_function_context(is_async, is_generator, context, |context| {
         with_function_strict_mode(body_src, false, context, |context| {
             let params = parse_arrow_params(params_src, &span, context)?;
@@ -18324,7 +18444,7 @@ fn parse_function_declaration(
         })
     });
     context.super_call = saved_super_call;
-    context.script_this = saved_script_this;
+    context.this_environment = saved_this_environment;
     let (params, body_stmts, strict) = parsed?;
 
     Ok(Statement::FunctionDeclaration(FunctionDeclaration {

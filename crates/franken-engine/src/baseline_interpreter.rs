@@ -90,6 +90,7 @@ mod collation;
 mod collector;
 mod date_locale;
 mod event_target;
+mod fetch;
 mod inspect;
 mod intl;
 mod intl_segmenter;
@@ -99,12 +100,17 @@ mod json_parse;
 mod json_stringify;
 mod legacy_regexp;
 mod module_integrity;
+mod wasm_filesystem;
 mod wasm_global;
+mod wasm_modules;
 pub use module_integrity::ModuleSourceIntegrity;
 mod number_locale;
 mod object_integrity;
 mod package_resolution;
-pub(crate) use package_resolution::is_node_core_module_specifier;
+pub(crate) use package_resolution::{
+    BrowserModuleFormat, MAX_PACKAGE_MANIFEST_BYTES, PackageManifest,
+    is_node_core_module_specifier, resolve_browser_package, resolve_browser_require_file,
+};
 pub mod packed_taint;
 mod primitive_conversion;
 #[cfg(test)]
@@ -1216,6 +1222,15 @@ enum CryptoObjectState {
     HmacFinalized {
         lifecycle_label: Label,
     },
+    SignatureActive {
+        direction: CryptoSignatureDirection,
+        input: Zeroizing<Vec<u8>>,
+        lifecycle_label: Label,
+    },
+    SignatureFinalized {
+        direction: CryptoSignatureDirection,
+        lifecycle_label: Label,
+    },
     CipherActive {
         algorithm: CryptoCipherAlgorithm,
         direction: CryptoCipherDirection,
@@ -1275,6 +1290,12 @@ enum CryptoKeyPairAlgorithm {
     EcP256,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CryptoSignatureDirection {
+    Sign,
+    Verify,
+}
+
 impl CryptoObjectState {
     fn lifecycle_label(&self) -> &Label {
         match self {
@@ -1286,6 +1307,12 @@ impl CryptoObjectState {
                 lifecycle_label, ..
             }
             | Self::HmacFinalized { lifecycle_label }
+            | Self::SignatureActive {
+                lifecycle_label, ..
+            }
+            | Self::SignatureFinalized {
+                lifecycle_label, ..
+            }
             | Self::CipherActive {
                 lifecycle_label, ..
             }
@@ -1333,6 +1360,18 @@ impl CryptoObjectState {
                     | "builtin:CryptoObjectEnd"
                     | "builtin:CryptoObjectVerify"
             ),
+            Self::SignatureActive { direction, .. }
+            | Self::SignatureFinalized { direction, .. } => {
+                capability == "builtin:CryptoObjectUpdate"
+                    || matches!(
+                        (direction, capability),
+                        (CryptoSignatureDirection::Sign, "builtin:CryptoObjectSign")
+                            | (
+                                CryptoSignatureDirection::Verify,
+                                "builtin:CryptoObjectVerify"
+                            )
+                    )
+            }
             Self::CipherActive {
                 algorithm,
                 direction,
@@ -1515,6 +1554,17 @@ fn canonical_builtin_prototype_name(name: &str) -> Option<&'static str> {
         "AbortSignal" => Some("AbortSignal"),
         "DOMException" => Some("DOMException"),
         "Blob" => Some("Blob"),
+        "Response" => Some("Response"),
+        "Request" => Some("Request"),
+        "Headers" => Some("Headers"),
+        "Headers Iterator" => Some("Headers Iterator"),
+        "NumberFormat" => Some("NumberFormat"),
+        "DateTimeFormat" => Some("DateTimeFormat"),
+        "Collator" => Some("Collator"),
+        "PluralRules" => Some("PluralRules"),
+        "RelativeTimeFormat" => Some("RelativeTimeFormat"),
+        "ListFormat" => Some("ListFormat"),
+        "Segmenter" => Some("Segmenter"),
         // %GeneratorFunction%, %AsyncFunction%, %AsyncGeneratorFunction%:
         // not global bindings (FUNCTION_KIND_INTRINSICS).
         "GeneratorFunction" => Some("GeneratorFunction"),
@@ -1648,6 +1698,7 @@ pub(crate) fn capability_gate_key(tag: &str) -> &str {
         | "builtin:CryptoRandomFillSync" => "random_read",
         "env:read" | "env:has" => "env_read",
         crate::capability::FS_READ_PROMISE_CAPABILITY => "fs:read",
+        "net:fetch" | "net.fetch" => "net:request",
         _ => tag,
     }
 }
@@ -2492,6 +2543,7 @@ fn check_hostcall_capability_gate(
     // Its distinct IR tag remains available for dispatch and result contracts.
     let operation_tag = match capability_tag {
         crate::capability::FS_READ_PROMISE_CAPABILITY => "fs:read",
+        "net:fetch" | "net.fetch" => "net:request",
         other => other,
     };
     let capability_tag = capability_gate_key(operation_tag);
@@ -2722,13 +2774,13 @@ enum PendingTimerTaskKind {
         /// registration. Delivery reuses this exact label on every interval tick.
         label: Label,
     },
-    /// A `require('timers/promises')` timer: fulfills `promise` with `value`
-    /// when it fires (no JS callback; the macrotask's `ClosureHandle` is an
-    /// unused sentinel, dispatched before the closure path exactly like
-    /// `pending_stream_emissions`).
+    /// A timer resolves its Promise with the exact guest value when it fires.
+    /// Resolution observes thenables at delivery, under the registration's
+    /// IFC context. The macrotask's ClosureHandle is an unused sentinel.
     PromiseResolve {
         promise: crate::promise_model::PromiseHandle,
-        value: crate::object_model::JsValue,
+        value: Value,
+        label: Label,
     },
 }
 
@@ -4218,9 +4270,10 @@ pub enum BuiltinFunctionKind {
     /// `Intl.PluralRules` (ECMA-402, intl.rs); the service name travels in
     /// `module_specifier`. Append only.
     IntlConstructor,
-    /// A service object's `format`, `compare`, `select` or
-    /// `resolvedOptions`, bound to it (`bound_object`); `module_specifier`
-    /// holds `<service>.<method>`. Append only.
+    /// An Intl prototype method; `module_specifier` holds
+    /// `<service>.<method>`. Only legacy format/compare accessors produce a
+    /// bound callable (`bound_object`); the other methods use `this`.
+    /// Append only.
     IntlMethod,
     /// `Intl.getCanonicalLocales` (ECMA-402 8.3.1). Append only.
     IntlGetCanonicalLocales,
@@ -4380,6 +4433,24 @@ pub enum BuiltinFunctionKind {
     /// Authenticated streaming `Sign.prototype.end` / `Verify.prototype.end` method (bd-53l89).
     /// Append only.
     CryptoObjectEnd,
+    /// Authenticated P-256/SHA-256 streaming signature finalizers. Append only:
+    /// builtin ordinals participate in deterministic register hashing.
+    CryptoSignFinal,
+    CryptoVerifyFinal,
+    // Append only: these ordinals participate in deterministic state hashes.
+    FetchResponseMethod,
+    FetchHeadersMethod,
+    /// A function from an admitted, realm-owned numeric Wasm instance.
+    /// Append only: builtin ordinals participate in deterministic hashing.
+    WasmExport,
+    // Append only: builtin ordinals participate in deterministic state hashes.
+    FetchResponseStatic,
+    FetchHeadersIteratorNext,
+    // Append only: builtin ordinals participate in deterministic state hashes.
+    FetchRequestMethod,
+    /// Exact BigInt locale formatting. Append only: builtin ordinals
+    /// participate in deterministic state hashes.
+    BigIntToLocaleString,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -5884,6 +5955,7 @@ impl BuiltinFunction {
 
     fn display_name(&self) -> &'static str {
         match self.kind {
+            BuiltinFunctionKind::WasmExport => "wasm",
             BuiltinFunctionKind::Require => "require",
             BuiltinFunctionKind::ModuleCreateRequire => "createRequire",
             BuiltinFunctionKind::RequireResolve | BuiltinFunctionKind::ImportMetaResolve => {
@@ -5992,6 +6064,28 @@ impl BuiltinFunction {
             }
             BuiltinFunctionKind::WebAssemblyExportCall => "wasm-export",
             BuiltinFunctionKind::BlobMethod => blob::BLOB_METHODS
+                .iter()
+                .copied()
+                .find(|name| self.module_specifier.0.as_deref() == Some(*name))
+                .unwrap_or(""),
+            BuiltinFunctionKind::FetchResponseMethod => fetch::RESPONSE_METHODS
+                .iter()
+                .copied()
+                .find(|name| self.module_specifier.0.as_deref() == Some(*name))
+                .unwrap_or(""),
+            BuiltinFunctionKind::FetchRequestMethod => fetch::REQUEST_METHODS
+                .iter()
+                .copied()
+                .find(|name| self.module_specifier.0.as_deref() == Some(*name))
+                .unwrap_or(""),
+            BuiltinFunctionKind::FetchResponseStatic => match self.module_specifier.0.as_deref() {
+                Some("error") => "error",
+                Some("json") => "json",
+                Some("redirect") => "redirect",
+                _ => "",
+            },
+            BuiltinFunctionKind::FetchHeadersIteratorNext => "next",
+            BuiltinFunctionKind::FetchHeadersMethod => fetch::HEADERS_METHODS
                 .iter()
                 .copied()
                 .find(|name| self.module_specifier.0.as_deref() == Some(*name))
@@ -6263,6 +6357,8 @@ impl BuiltinFunction {
             BuiltinFunctionKind::CryptoObjectSign => "sign",
             BuiltinFunctionKind::CryptoObjectVerify => "verify",
             BuiltinFunctionKind::CryptoObjectEnd => "end",
+            BuiltinFunctionKind::CryptoSignFinal => "sign",
+            BuiltinFunctionKind::CryptoVerifyFinal => "verify",
             BuiltinFunctionKind::DateConstructor => "Date",
             BuiltinFunctionKind::PromiseConstructor => "Promise",
             BuiltinFunctionKind::DateNow => "now",
@@ -6342,6 +6438,7 @@ impl BuiltinFunction {
                 "resolvedOptions",
                 "segment",
                 "containing",
+                "supportedLocalesOf",
             ]
             .iter()
             .copied()
@@ -6450,6 +6547,7 @@ impl BuiltinFunction {
             BuiltinFunctionKind::ObjectPrototypeIsPrototypeOf => "isPrototypeOf",
             BuiltinFunctionKind::ObjectPrototypeToLocaleString => "toLocaleString",
             BuiltinFunctionKind::BigIntToString => "toString",
+            BuiltinFunctionKind::BigIntToLocaleString => "toLocaleString",
             BuiltinFunctionKind::BigIntValueOf => "valueOf",
             BuiltinFunctionKind::BigIntAsUintN => "asUintN",
             BuiltinFunctionKind::BigIntAsIntN => "asIntN",
@@ -6649,6 +6747,11 @@ impl BuiltinFunction {
             | K::SymbolPrototypeValueOf
             | K::SymbolPrototypeToPrimitive => "Symbol.prototype",
             K::BlobMethod => "Blob.prototype",
+            K::FetchResponseMethod => "Response.prototype",
+            K::FetchRequestMethod => "Request.prototype",
+            K::FetchHeadersMethod => "Headers.prototype",
+            K::FetchResponseStatic => "Response",
+            K::FetchHeadersIteratorNext => "Headers Iterator",
             K::SharedArrayBufferMethod => "SharedArrayBuffer.prototype",
             K::ArrayBufferMethod => "ArrayBuffer.prototype",
             K::AtomicsMethod => "Atomics",
@@ -6657,7 +6760,7 @@ impl BuiltinFunction {
             }
             K::WebAssemblyConstructor => "WebAssembly",
             K::BigIntAsIntN | K::BigIntAsUintN => "BigInt",
-            K::BigIntToString | K::BigIntValueOf => "BigInt.prototype",
+            K::BigIntToString | K::BigIntToLocaleString | K::BigIntValueOf => "BigInt.prototype",
             K::ErrorPrototypeToString => "Error.prototype",
             K::ErrorCaptureStackTrace => "Error",
             K::ArrayBufferSlice => "ArrayBuffer.prototype",
@@ -6671,15 +6774,21 @@ impl BuiltinFunction {
                 .0
                 .as_deref()
                 .and_then(|specifier| specifier.split_once('.'))
-                .map(|(service, _)| service)
             {
-                Some("NumberFormat") => "Intl.NumberFormat.prototype",
-                Some("DateTimeFormat") => "Intl.DateTimeFormat.prototype",
-                Some("Collator") => "Intl.Collator.prototype",
-                Some("RelativeTimeFormat") => "Intl.RelativeTimeFormat.prototype",
-                Some("ListFormat") => "Intl.ListFormat.prototype",
-                Some("Segmenter") => "Intl.Segmenter.prototype",
-                Some("Segments") => "Intl.Segments",
+                Some(("NumberFormat", "supportedLocalesOf")) => "Intl.NumberFormat",
+                Some(("DateTimeFormat", "supportedLocalesOf")) => "Intl.DateTimeFormat",
+                Some(("Collator", "supportedLocalesOf")) => "Intl.Collator",
+                Some(("PluralRules", "supportedLocalesOf")) => "Intl.PluralRules",
+                Some(("RelativeTimeFormat", "supportedLocalesOf")) => "Intl.RelativeTimeFormat",
+                Some(("ListFormat", "supportedLocalesOf")) => "Intl.ListFormat",
+                Some(("Segmenter", "supportedLocalesOf")) => "Intl.Segmenter",
+                Some(("NumberFormat", _)) => "Intl.NumberFormat.prototype",
+                Some(("DateTimeFormat", _)) => "Intl.DateTimeFormat.prototype",
+                Some(("Collator", _)) => "Intl.Collator.prototype",
+                Some(("RelativeTimeFormat", _)) => "Intl.RelativeTimeFormat.prototype",
+                Some(("ListFormat", _)) => "Intl.ListFormat.prototype",
+                Some(("Segmenter", _)) => "Intl.Segmenter.prototype",
+                Some(("Segments", _)) => "Intl.Segments",
                 _ => "Intl.PluralRules.prototype",
             },
             K::ConsoleLog
@@ -6776,6 +6885,7 @@ impl BuiltinFunction {
             | K::ProxyRevoke
             | K::PrototypeGetter
             | K::FunctionPrototype
+            | K::WasmExport
             | K::NativeTimerPromisesGetter
             | K::ThrowTypeError => Some(0),
             _ => None,
@@ -6801,6 +6911,17 @@ impl BuiltinFunction {
             self.kind,
             BuiltinFunctionKind::PromiseResolve | BuiltinFunctionKind::PromiseReject
         ) && self.bound_object.is_some()
+        {
+            return "";
+        }
+        // ECMA-402's cached format/compare functions are anonymous even
+        // though the accessor returning them has a named getter.
+        if self.kind == BuiltinFunctionKind::IntlMethod
+            && self.bound_object.is_some()
+            && matches!(
+                &*self.module_specifier,
+                "NumberFormat.format" | "DateTimeFormat.format" | "Collator.compare"
+            )
         {
             return "";
         }
@@ -6982,7 +7103,7 @@ impl DynamicFunctionKind {
 /// Every name has a canonical builtin prototype (`ensure_builtin_prototype`),
 /// which is also the prototype engine-created instances use, so `instanceof`,
 /// `x.constructor === X` and `class E extends X` agree with the instances.
-pub(crate) const STANDARD_CONSTRUCTOR_GLOBALS: [&str; 50] = [
+pub(crate) const STANDARD_CONSTRUCTOR_GLOBALS: [&str; 53] = [
     "Object",
     "Array",
     "Number",
@@ -7049,6 +7170,10 @@ pub(crate) const STANDARD_CONSTRUCTOR_GLOBALS: [&str; 50] = [
     "DOMException",
     // WHATWG File API Blob (bd-9vouw.226): a Node global since v18.
     "Blob",
+    // Buffered Fetch objects share the native response and header slots.
+    "Headers",
+    "Response",
+    "Request",
     // ES2020 24.2 (bd-9vouw.244).
     "SharedArrayBuffer",
     // ES2025 Iterator (bd-9vouw.179): abstract; its prototype is
@@ -7082,7 +7207,7 @@ const GLOBAL_OBJECT_MEMBERS: [&str; 17] = [
 
 /// bd-9vouw.17: bare global functions bound as first-class values (the same
 /// list the lowering declares factory hostcalls for).
-const GLOBAL_FUNCTION_VALUES: [&str; 13] = crate::lowering_pipeline::GLOBAL_FUNCTION_VALUE_NAMES;
+const GLOBAL_FUNCTION_VALUES: [&str; 14] = crate::lowering_pipeline::GLOBAL_FUNCTION_VALUE_NAMES;
 
 /// The RegExp flags in the order the `flags` getter lists them (ES2025
 /// 22.2.6.4): hasIndices, global, ignoreCase, multiline, dotAll, unicode,
@@ -7801,10 +7926,9 @@ fn canonical_static_hostcall_tag(tag: &str) -> Option<&'static str> {
 
 /// Where a collection constructor reads its seed values from.
 enum CollectionSeedSource {
-    /// Values read without an observable iterator (an ordinary array, or
-    /// no iterable at all).
-    Values(std::vec::IntoIter<Value>),
-    /// A for-of iterator over any other iterable.
+    /// A nullish constructor argument contributes no entries.
+    Empty,
+    /// A live for-of iterator, including ordinary arrays.
     Iterator(Value),
 }
 
@@ -10275,6 +10399,13 @@ enum HostObjectSlots {
     /// Immutable identity of the callable represented by this property
     /// backing. It is not a guest property or a new invocation authority.
     CallableIdentity(CallableIdentitySlots),
+    /// Immutable identity of a promise, generator or iterator represented
+    /// by its property backing, including when used as a prototype.
+    ExoticIdentity(Value),
+    FetchResponse(fetch::FetchResponseSlots),
+    FetchHeaders(fetch::FetchHeadersSlots),
+    FetchHeadersIterator(fetch::FetchHeadersIteratorSlots),
+    FetchRequest(fetch::FetchRequestSlots),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -10389,6 +10520,13 @@ impl HeapObject {
     fn callable_identity(&self) -> Option<&CallableIdentitySlots> {
         match self.host_slots.as_deref() {
             Some(HostObjectSlots::CallableIdentity(identity)) => Some(identity),
+            _ => None,
+        }
+    }
+
+    fn exotic_identity(&self) -> Option<&Value> {
+        match self.host_slots.as_deref() {
+            Some(HostObjectSlots::ExoticIdentity(value)) => Some(value),
             _ => None,
         }
     }
@@ -10983,6 +11121,19 @@ impl<'de> Deserialize<'de> for HeapObject {
                 "callable identity must retain valid callable provenance",
             ));
         }
+        if let Some(HostObjectSlots::ExoticIdentity(value)) = wire.host_slots.as_deref()
+            && !matches!(
+                value,
+                Value::Promise(_)
+                    | Value::Generator(_)
+                    | Value::AsyncGeneratorObject(_)
+                    | Value::Iterator(_)
+            )
+        {
+            return Err(D::Error::custom(
+                "exotic identity must retain a promise, generator, or iterator",
+            ));
+        }
         let has_parent = wire.derived_constructor_parent.is_some();
         let has_parent_label = wire.derived_constructor_parent_label.is_some();
         if has_parent != has_parent_label {
@@ -11290,12 +11441,19 @@ fn validate_heap_symbol_references(
             HostObjectSlots::CallableIdentity(identity) => {
                 validate_symbol_value(state, &identity.value)?;
             }
+            HostObjectSlots::ExoticIdentity(value) => {
+                validate_symbol_value(state, value)?;
+            }
             HostObjectSlots::TextDecoder(_)
             | HostObjectSlots::IntlResolved(_)
             | HostObjectSlots::FsEntryKind(_)
             | HostObjectSlots::TimerHandle(_)
             | HostObjectSlots::EventTarget(_)
-            | HostObjectSlots::AbortController(_) => {}
+            | HostObjectSlots::AbortController(_)
+            | HostObjectSlots::FetchResponse(_)
+            | HostObjectSlots::FetchRequest(_)
+            | HostObjectSlots::FetchHeaders(_)
+            | HostObjectSlots::FetchHeadersIterator(_) => {}
         }
     }
     for value in object.properties.all_data_values() {
@@ -11520,7 +11678,7 @@ impl RuntimeForOfInit {
     fn from_array(object_id: ObjectId) -> Self {
         Self {
             array: Some(RuntimeArrayIterator {
-                object_id,
+                receiver: Value::Object(object_id),
                 kind: RuntimeTypedArrayIteratorKind::Values,
             }),
             ..Self::from_values(Vec::new())
@@ -11587,7 +11745,7 @@ impl RuntimeForOfInit {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum RuntimeTypedArrayIteratorKind {
     Entries,
     Keys,
@@ -11620,7 +11778,10 @@ const PROTOTYPE_OWNER_MEMO_ENTRIES: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RuntimeArrayIterator {
-    object_id: ObjectId,
+    /// CreateArrayIterator retains the result of ToObject, including callable
+    /// and exotic receivers. This is distinct from a custom iterator's
+    /// receiver: its return/throw methods never participate in IteratorClose.
+    receiver: Value,
     // Arrays and typed arrays expose the same keys/values/entries projections.
     kind: RuntimeTypedArrayIteratorKind,
 }
@@ -11803,6 +11964,11 @@ struct GeneratedFunctionStore {
 #[derive(Debug, Clone, Default)]
 struct ModuleState {
     modules: BTreeMap<String, ModuleRuntimeRecord>,
+    /// Owned Wasm state is shared across module/callback snapshots, never
+    /// copied or rolled back after a trapped invocation.
+    wasm_modules: BTreeMap<String, Rc<wasm_modules::JsWasmModule>>,
+    retained_wasm_bytes: u64,
+    wasm_work_pool: Option<crate::wasm_runtime_lane::work_pool::WasmWorkPool>,
     /// Memory charged for retained module programs and their registry keys.
     /// The heap-resident namespace objects and exported values are accounted
     /// by their ordinary heap/register owners.
@@ -11822,6 +11988,9 @@ impl ModuleState {
     fn new() -> Self {
         Self {
             modules: BTreeMap::new(),
+            wasm_modules: BTreeMap::new(),
+            retained_wasm_bytes: 0,
+            wasm_work_pool: None,
             retained_program_bytes: 0,
             generated_function_stores: BTreeMap::new(),
             retained_generated_function_bytes: 0,
@@ -12109,14 +12278,12 @@ impl GeneratorExecutionSnapshot {
             &self.register_labels,
             self.register_dirty_end,
         );
-        if live < self.registers.len() {
-            self.registers.truncate(live);
-            self.registers.shrink_to_fit();
-        }
-        if live < self.register_labels.len() {
-            self.register_labels.truncate(live);
-            self.register_labels.shrink_to_fit();
-        }
+        // Materializing fewer parameters than the caller supplied may already
+        // have shortened these vectors while retaining a large allocation.
+        self.registers.truncate(live);
+        self.registers.shrink_to_fit();
+        self.register_labels.truncate(live);
+        self.register_labels.shrink_to_fit();
     }
 }
 
@@ -14416,6 +14583,10 @@ pub enum ModuleResolutionFailureReason {
     PackagePathNotExported,
     /// The captured package scope has no matching private imports mapping.
     PackageImportNotDefined,
+    /// Invalid target, manifest configuration, or caller subpath selected by Node's package maps.
+    InvalidPackageTarget(String),
+    InvalidPackageConfig(String),
+    InvalidPackageSpecifier(String),
     /// The selected file is a native addon, for which this runtime has no
     /// admitted loader. Its bytes must never be parsed as JavaScript.
     NativeAddonUnsupported,
@@ -14432,6 +14603,9 @@ impl ModuleResolutionFailureReason {
             Self::PackagePathNotExported => "package subpath is not exported",
             Self::PackageImportNotDefined => "package import is not defined",
             Self::NativeAddonUnsupported => "native addons are not supported",
+            Self::InvalidPackageTarget(_) => "invalid package target",
+            Self::InvalidPackageConfig(_) => "invalid package config",
+            Self::InvalidPackageSpecifier(_) => "invalid module specifier",
             Self::Other(_) => "resolution failed",
         }
     }
@@ -14452,6 +14626,9 @@ impl ModuleResolutionFailureReason {
             Self::PackagePathNotExported => "ERR_PACKAGE_PATH_NOT_EXPORTED",
             Self::PackageImportNotDefined => "ERR_PACKAGE_IMPORT_NOT_DEFINED",
             Self::NativeAddonUnsupported => "ERR_DLOPEN_DISABLED",
+            Self::InvalidPackageTarget(_) => "ERR_INVALID_PACKAGE_TARGET",
+            Self::InvalidPackageConfig(_) => "ERR_INVALID_PACKAGE_CONFIG",
+            Self::InvalidPackageSpecifier(_) => "ERR_INVALID_MODULE_SPECIFIER",
             _ if style == ImportStyle::Import => "ERR_MODULE_NOT_FOUND",
             _ => "MODULE_NOT_FOUND",
         }
@@ -14467,6 +14644,11 @@ impl fmt::Display for ModuleResolutionFailureReason {
             Self::PackagePathNotExported => write!(f, "package subpath is not exported"),
             Self::PackageImportNotDefined => write!(f, "package import is not defined"),
             Self::NativeAddonUnsupported => write!(f, "native addons are not supported"),
+            Self::InvalidPackageTarget(detail) => write!(f, "ERR_INVALID_PACKAGE_TARGET: {detail}"),
+            Self::InvalidPackageConfig(detail) => write!(f, "ERR_INVALID_PACKAGE_CONFIG: {detail}"),
+            Self::InvalidPackageSpecifier(detail) => {
+                write!(f, "ERR_INVALID_MODULE_SPECIFIER: {detail}")
+            }
             Self::Other(reason) => write!(f, "{}", reason),
         }
     }
@@ -18575,9 +18757,9 @@ pub struct InterpreterCore {
     /// Deferred import() host jobs, keyed by the scheduler registration.
     /// Entries remain present during evaluation to root their owned handles.
     pending_dynamic_imports: BTreeMap<u64, Arc<PendingDynamicImportTask>>,
-    /// Arguments transferred out of the deferred I/O callback queue remain
-    /// owned by the invocation while guest code runs. Keep their charge in
-    /// the memory oracle while nested collections are enabled.
+    /// Arguments transferred out of deferred I/O callbacks and Promise timers
+    /// remain owned by their invocation while guest code runs. Keep their
+    /// charge in the memory oracle while nested collections are enabled.
     deferred_callback_in_flight_bytes: u64,
     /// Lifecycle process waits scheduled after the guest receives its
     /// `ChildProcess` facade. The provider `Spawn` crossing happens on the
@@ -18903,6 +19085,7 @@ mod core_init_and_state;
 mod core_math_and_registers;
 mod core_objects_and_descriptors;
 mod core_streams_and_ifc;
+mod crypto_signatures;
 mod lane_router;
 mod shape_ic;
 

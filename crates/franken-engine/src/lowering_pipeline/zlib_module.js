@@ -32,6 +32,26 @@
     if (typeof options === 'function') return __franken_zlib_inflate(input, options);
     return __franken_zlib_inflate(input, options, callback);
   }
+  function deflateRaw(input, options, callback) {
+    if (typeof options === 'function') return __franken_zlib_deflate_raw(input, options);
+    return __franken_zlib_deflate_raw(input, options, callback);
+  }
+  function inflateRaw(input, options, callback) {
+    if (typeof options === 'function') return __franken_zlib_inflate_raw(input, options);
+    return __franken_zlib_inflate_raw(input, options, callback);
+  }
+  function unzip(input, options, callback) {
+    if (typeof options === 'function') return __franken_zlib_unzip(input, options);
+    return __franken_zlib_unzip(input, options, callback);
+  }
+  function brotliCompress(input, options, callback) {
+    if (typeof options === 'function') return __franken_zlib_brotli_compress(input, options);
+    return __franken_zlib_brotli_compress(input, options, callback);
+  }
+  function brotliDecompress(input, options, callback) {
+    if (typeof options === 'function') return __franken_zlib_brotli_decompress(input, options);
+    return __franken_zlib_brotli_decompress(input, options, callback);
+  }
   // CRC32 is a data-integrity checksum, not cryptographic authentication.
   // Keep its table private and lazy: importing compression or checksumming
   // an empty chunk does not allocate the table. The ordinary interpreter
@@ -146,7 +166,9 @@
     deflateRawSync: deflateRawSync, inflateRawSync: inflateRawSync,
     unzipSync: unzipSync,
     brotliCompressSync: brotliCompressSync, brotliDecompressSync: brotliDecompressSync,
-    gzip: gzip, gunzip: gunzip, deflate: deflate, inflate: inflate
+    gzip: gzip, gunzip: gunzip, deflate: deflate, inflate: inflate,
+    deflateRaw: deflateRaw, inflateRaw: inflateRaw, unzip: unzip,
+    brotliCompress: brotliCompress, brotliDecompress: brotliDecompress
   };
   const descriptor = Object.create(null);
   // Reuse the native immutable constants bundle. No platform/version numbers

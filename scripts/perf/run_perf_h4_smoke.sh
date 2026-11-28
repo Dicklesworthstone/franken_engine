@@ -190,7 +190,7 @@ PYMEAN
 # ---------------------------------------------------------------------------
 if [[ "$MODE" == "full" && "$BUILD_STATUS" == "pass" ]]; then
     HOT_BIN="$(find target/release/deps -maxdepth 1 -type f -name 'hot_paths-*' \
-        ! -name '*.d' -printf '%p\n' 2>/dev/null | sort | tail -1 || true)"
+        ! -name '*.d' -print 2>/dev/null | sort | tail -1 || true)"
     if [[ -z "$HOT_BIN" ]]; then
         BENCH_PA_STATUS="fail"
         BENCH_LP_STATUS="fail"
@@ -237,6 +237,7 @@ fi
 # ---------------------------------------------------------------------------
 python3 - "$RUN_DIR" "$BEAD" "$CURRENT_RUSTFLAGS" "$MODE" "$BUILD_STATUS" <<'PYFP'
 import json
+import os
 import platform
 import subprocess
 import sys
@@ -250,17 +251,21 @@ def sh(*args):
     except Exception:
         return ""
 
+def cpu_model():
+    if os.path.exists("/proc/cpuinfo"):
+        with open("/proc/cpuinfo") as fh:
+            for line in fh:
+                if line.startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+    return sh("sysctl", "-n", "machdep.cpu.brand_string") or platform.processor()
+
 fp = {
     "captured_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     "git_sha": sh("git", "rev-parse", "HEAD"),
     "git_dirty": bool(sh("git", "status", "--porcelain")),
     "bead": bead,
     "hardware": {
-        "cpu_model": next(
-            (line.split(":", 1)[1].strip() for line in open("/proc/cpuinfo")
-             if line.startswith("model name")),
-            "",
-        ),
+        "cpu_model": cpu_model(),
         "kernel": platform.release(),
     },
     "toolchain": {"rustc": sh("rustc", "--version"), "python": platform.python_version()},
@@ -426,5 +431,11 @@ PYVERDICT
 VERDICT_RC=$?
 
 echo "[h4.6] artifacts written to $RUN_DIR"
-find "$RUN_DIR" -maxdepth 1 -type f -printf '%f\n' | sort
+python3 - "$RUN_DIR" <<'PYLS'
+import os
+import sys
+
+for name in sorted(e.name for e in os.scandir(sys.argv[1]) if e.is_file()):
+    print(name)
+PYLS
 exit "$VERDICT_RC"

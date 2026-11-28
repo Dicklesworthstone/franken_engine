@@ -107,7 +107,7 @@ fi
 # Fingerprint.
 # --------------------------------------------------------------------------
 python3 - "$RUN_DIR" "$BEAD" "$PASS1_DIR" "$MODE" "$FROM_RUN" <<'PYFP'
-import json, platform, subprocess, sys, time
+import json, os, platform, subprocess, sys, time
 
 run_dir, bead, pass1_dir, mode, from_run = sys.argv[1:6]
 
@@ -116,6 +116,14 @@ def sh(*args):
         return subprocess.check_output(args, text=True, stderr=subprocess.DEVNULL).strip()
     except Exception:
         return ""
+
+def cpu_model():
+    if os.path.exists("/proc/cpuinfo"):
+        with open("/proc/cpuinfo") as fh:
+            for line in fh:
+                if line.startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+    return sh("sysctl", "-n", "machdep.cpu.brand_string") or platform.processor()
 
 fp = {
     "captured_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -128,11 +136,7 @@ fp = {
     "allocator_context": "mimalloc when using the default H7.2 source run",
     "claim_scope": "cumulative end-state H4.5 gate; not H4-isolated attribution",
     "hardware": {
-        "cpu_model": next(
-            (line.split(":", 1)[1].strip() for line in open("/proc/cpuinfo")
-             if line.startswith("model name")),
-            "",
-        ),
+        "cpu_model": cpu_model(),
         "kernel": platform.release(),
     },
     "toolchain": {"rustc": sh("rustc", "--version"), "python": platform.python_version()},
@@ -494,5 +498,11 @@ PYVERDICT
 VERDICT_RC=$?
 
 echo "[h4.5] artifacts written to $RUN_DIR"
-find "$RUN_DIR" -maxdepth 1 -type f -printf '%f\n' | sort
+python3 - "$RUN_DIR" <<'PYLS'
+import os
+import sys
+
+for name in sorted(e.name for e in os.scandir(sys.argv[1]) if e.is_file()):
+    print(name)
+PYLS
 exit "$VERDICT_RC"

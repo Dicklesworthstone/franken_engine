@@ -169,7 +169,7 @@ validate_readme_claim_sensitivity_checks() {
       missing_claim_terms+=("<section not found: ${section_start}>")
       missing_qualifiers+=("<section not found: ${section_start}>")
     else
-      for term in "${claim_terms[@]+"${claim_terms[@]}"}"; do
+      for term in ${claim_terms[@]+"${claim_terms[@]}"}; do
         if grep -Fq -- "$term" <<<"$section_text"; then
           matched_claim_terms+=("$term")
         else
@@ -177,7 +177,7 @@ validate_readme_claim_sensitivity_checks() {
         fi
       done
 
-      for qualifier in "${required_qualifiers[@]+"${required_qualifiers[@]}"}"; do
+      for qualifier in ${required_qualifiers[@]+"${required_qualifiers[@]}"}; do
         if grep -Fq -- "$qualifier" <<<"$section_text"; then
           matched_qualifiers+=("$qualifier")
         else
@@ -185,7 +185,7 @@ validate_readme_claim_sensitivity_checks() {
         fi
       done
 
-      for fragment in "${banned_fragments[@]+"${banned_fragments[@]}"}"; do
+      for fragment in ${banned_fragments[@]+"${banned_fragments[@]}"}; do
         if grep -Fq -- "$fragment" <<<"$section_text"; then
           claim_banned_fragments_found+=("$fragment")
         fi
@@ -208,11 +208,11 @@ validate_readme_claim_sensitivity_checks() {
       --argjson claim_terms "$(jq ".readme_claim_sensitivity_checks[${idx}].claim_terms" "$contract_json")" \
       --argjson required_qualifiers "$(jq ".readme_claim_sensitivity_checks[${idx}].required_qualifiers" "$contract_json")" \
       --argjson banned_fragments "$(jq ".readme_claim_sensitivity_checks[${idx}].banned_fragments" "$contract_json")" \
-      --argjson matched_claim_terms "$(json_array_from_args "${matched_claim_terms[@]+"${matched_claim_terms[@]}"}")" \
-      --argjson missing_claim_terms "$(json_array_from_args "${missing_claim_terms[@]+"${missing_claim_terms[@]}"}")" \
-      --argjson matched_qualifiers "$(json_array_from_args "${matched_qualifiers[@]+"${matched_qualifiers[@]}"}")" \
-      --argjson missing_qualifiers "$(json_array_from_args "${missing_qualifiers[@]+"${missing_qualifiers[@]}"}")" \
-      --argjson banned_fragments_found "$(json_array_from_args "${claim_banned_fragments_found[@]+"${claim_banned_fragments_found[@]}"}")" \
+      --argjson matched_claim_terms "$(json_array_from_args ${matched_claim_terms[@]+"${matched_claim_terms[@]}"})" \
+      --argjson missing_claim_terms "$(json_array_from_args ${missing_claim_terms[@]+"${missing_claim_terms[@]}"})" \
+      --argjson matched_qualifiers "$(json_array_from_args ${matched_qualifiers[@]+"${matched_qualifiers[@]}"})" \
+      --argjson missing_qualifiers "$(json_array_from_args ${missing_qualifiers[@]+"${missing_qualifiers[@]}"})" \
+      --argjson banned_fragments_found "$(json_array_from_args ${claim_banned_fragments_found[@]+"${claim_banned_fragments_found[@]}"})" \
       '{
         schema_version: $schema_version,
         check_id: $check_id,
@@ -231,13 +231,13 @@ validate_readme_claim_sensitivity_checks() {
       }' >>"$claim_checks_path"
 
     echo "README claim check ${check_id}: section='${section_start}' proof_state='${proof_state}' matched_terms=${#matched_claim_terms[@]}/${#claim_terms[@]} matched_qualifiers=${#matched_qualifiers[@]}/${#required_qualifiers[@]} banned_hits=${#claim_banned_fragments_found[@]} outcome=${outcome}"
-    for term in "${missing_claim_terms[@]+"${missing_claim_terms[@]}"}"; do
+    for term in ${missing_claim_terms[@]+"${missing_claim_terms[@]}"}; do
       echo "README claim check ${check_id}: missing claim term: ${term}" >&2
     done
-    for qualifier in "${missing_qualifiers[@]+"${missing_qualifiers[@]}"}"; do
+    for qualifier in ${missing_qualifiers[@]+"${missing_qualifiers[@]}"}; do
       echo "README claim check ${check_id}: missing proof-state qualifier: ${qualifier}" >&2
     done
-    for fragment in "${claim_banned_fragments_found[@]+"${claim_banned_fragments_found[@]}"}"; do
+    for fragment in ${claim_banned_fragments_found[@]+"${claim_banned_fragments_found[@]}"}; do
       echo "README claim check ${check_id}: banned fragment still present: ${fragment}" >&2
     done
   done
@@ -339,23 +339,23 @@ validate_readme_against_contract() {
   missing_readme_fragments=()
   banned_readme_fragments_found=()
 
-  for fragment in "${required_readme_fragments[@]+"${required_readme_fragments[@]}"}"; do
+  for fragment in ${required_readme_fragments[@]+"${required_readme_fragments[@]}"}; do
     if ! rg -Fq -- "$fragment" README.md; then
       missing_readme_fragments+=("$fragment")
     fi
   done
 
-  for fragment in "${banned_readme_fragments[@]+"${banned_readme_fragments[@]}"}"; do
+  for fragment in ${banned_readme_fragments[@]+"${banned_readme_fragments[@]}"}; do
     if rg -Fq -- "$fragment" README.md; then
       banned_readme_fragments_found+=("$fragment")
     fi
   done
 
   if [[ "${#missing_readme_fragments[@]}" -gt 0 || "${#banned_readme_fragments_found[@]}" -gt 0 ]]; then
-    for fragment in "${missing_readme_fragments[@]+"${missing_readme_fragments[@]}"}"; do
+    for fragment in ${missing_readme_fragments[@]+"${missing_readme_fragments[@]}"}; do
       echo "missing README fragment: ${fragment}" >&2
     done
-    for fragment in "${banned_readme_fragments_found[@]+"${banned_readme_fragments_found[@]}"}"; do
+    for fragment in ${banned_readme_fragments_found[@]+"${banned_readme_fragments_found[@]}"}; do
       echo "unsupported README fragment still present: ${fragment}" >&2
     done
     return 1
@@ -448,23 +448,23 @@ validate_help_against_contract() {
   missing_help_fragments=()
   banned_help_fragments_found=()
 
-  for fragment in "${required_help_fragments[@]+"${required_help_fragments[@]}"}"; do
+  for fragment in ${required_help_fragments[@]+"${required_help_fragments[@]}"}; do
     if ! rg -Fq -- "$fragment" "$help_output_path"; then
       missing_help_fragments+=("$fragment")
     fi
   done
 
-  for fragment in "${banned_help_fragments[@]+"${banned_help_fragments[@]}"}"; do
+  for fragment in ${banned_help_fragments[@]+"${banned_help_fragments[@]}"}; do
     if rg -Fq -- "$fragment" "$help_output_path"; then
       banned_help_fragments_found+=("$fragment")
     fi
   done
 
   if [[ "${#missing_help_fragments[@]}" -gt 0 || "${#banned_help_fragments_found[@]}" -gt 0 ]]; then
-    for fragment in "${missing_help_fragments[@]+"${missing_help_fragments[@]}"}"; do
+    for fragment in ${missing_help_fragments[@]+"${missing_help_fragments[@]}"}; do
       echo "missing help fragment: ${fragment}" >&2
     done
-    for fragment in "${banned_help_fragments_found[@]+"${banned_help_fragments_found[@]}"}"; do
+    for fragment in ${banned_help_fragments_found[@]+"${banned_help_fragments_found[@]}"}; do
       echo "unsupported help fragment still present: ${fragment}" >&2
     done
     return 1

@@ -155,7 +155,7 @@ PASS_COUNT=0
 FAIL_COUNT=0
 NODE_BIN="$(command -v node || true)"
 
-for idx in "${!PACKAGE_NAMES[@]}"; do
+for ((idx = 0; idx < ${#PACKAGE_NAMES[@]}; idx++)); do
   name="${PACKAGE_NAMES[$idx]}"
   rel_file="${PACKAGE_FILES[$idx]}"
   usage="${PACKAGE_USAGES[$idx]}"

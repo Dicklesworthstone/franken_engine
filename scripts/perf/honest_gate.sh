@@ -609,7 +609,7 @@ SRC_VALS=()
 
 set_ans_src() {
     local key="$1" ans_val="$2" src_val="$3" idx
-    for idx in "${!ANS_KEYS[@]}"; do
+    for ((idx = 0; idx < ${#ANS_KEYS[@]}; idx++)); do
         if [[ "${ANS_KEYS[$idx]}" == "$key" ]]; then
             ANS_VALS[idx]="$ans_val"
             SRC_VALS[idx]="$src_val"
@@ -623,7 +623,7 @@ set_ans_src() {
 
 get_ans() {
     local key="$1" idx
-    for idx in "${!ANS_KEYS[@]}"; do
+    for ((idx = 0; idx < ${#ANS_KEYS[@]}; idx++)); do
         if [[ "${ANS_KEYS[$idx]}" == "$key" ]]; then
             printf '%s' "${ANS_VALS[$idx]}"
             return
@@ -633,7 +633,7 @@ get_ans() {
 
 get_src() {
     local key="$1" idx
-    for idx in "${!ANS_KEYS[@]}"; do
+    for ((idx = 0; idx < ${#ANS_KEYS[@]}; idx++)); do
         if [[ "${ANS_KEYS[$idx]}" == "$key" ]]; then
             printf '%s' "${SRC_VALS[$idx]}"
             return

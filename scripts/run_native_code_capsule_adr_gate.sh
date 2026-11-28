@@ -1497,7 +1497,7 @@ emit_bundle() {
     "$decision_status"
 
   local idx
-  for idx in "${!self_test_ids[@]}"; do
+  for ((idx = 0; idx < ${#self_test_ids[@]}; idx++)); do
     emit_event \
       "${self_test_ids[$idx]}" \
       "seeded-contract-mutation" \
@@ -1660,7 +1660,7 @@ main() {
         self_tests_ok=false
       fi
       local idx
-      for idx in "${!self_test_ids[@]}"; do
+      for ((idx = 0; idx < ${#self_test_ids[@]}; idx++)); do
         jq -cn \
           --arg test_id "${self_test_ids[$idx]}" \
           --arg result "${self_test_results[$idx]}" \

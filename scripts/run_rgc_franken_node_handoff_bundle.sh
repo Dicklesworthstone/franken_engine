@@ -396,7 +396,7 @@ validate_source_inputs() {
   while IFS= read -r input; do
     [[ -n "$input" ]] && source_inputs+=("$input")
   done < <(jq -r '.source_inputs[]' "$bundle_contract_json")
-  for input in "${source_inputs[@]+"${source_inputs[@]}"}"; do
+  for input in ${source_inputs[@]+"${source_inputs[@]}"}; do
     if [[ ! -e "$input" ]]; then
       validation_errors+=("missing source input: ${input}")
     fi

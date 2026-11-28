@@ -57,7 +57,7 @@ GOAL_RESULTS=()
 
 set_goal_record() {
     local goal="$1" status="$2" evidence="$3" desc="$4" idx
-    for idx in "${!GOAL_KEYS[@]}"; do
+    for ((idx = 0; idx < ${#GOAL_KEYS[@]}; idx++)); do
         if [[ "${GOAL_KEYS[$idx]}" == "$goal" ]]; then
             GOAL_STATUSES[idx]="$status"
             GOAL_EVIDENCE[idx]="$evidence"
@@ -73,7 +73,7 @@ set_goal_record() {
 
 get_goal_status() {
     local goal="$1" default="${2:-}" idx
-    for idx in "${!GOAL_KEYS[@]}"; do
+    for ((idx = 0; idx < ${#GOAL_KEYS[@]}; idx++)); do
         if [[ "${GOAL_KEYS[$idx]}" == "$goal" ]]; then
             printf '%s' "${GOAL_STATUSES[$idx]}"
             return
@@ -84,7 +84,7 @@ get_goal_status() {
 
 get_goal_evidence() {
     local goal="$1" default="${2:-}" idx
-    for idx in "${!GOAL_KEYS[@]}"; do
+    for ((idx = 0; idx < ${#GOAL_KEYS[@]}; idx++)); do
         if [[ "${GOAL_KEYS[$idx]}" == "$goal" ]]; then
             printf '%s' "${GOAL_EVIDENCE[$idx]}"
             return
@@ -95,7 +95,7 @@ get_goal_evidence() {
 
 get_goal_result() {
     local goal="$1" default="${2:-}" idx
-    for idx in "${!GOAL_KEYS[@]}"; do
+    for ((idx = 0; idx < ${#GOAL_KEYS[@]}; idx++)); do
         if [[ "${GOAL_KEYS[$idx]}" == "$goal" ]]; then
             printf '%s' "${GOAL_RESULTS[$idx]}"
             return

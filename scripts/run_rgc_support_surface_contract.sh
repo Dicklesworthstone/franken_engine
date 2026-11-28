@@ -211,7 +211,7 @@ validate_source_inputs() {
   done < <(jq -r '.source_inputs[]' "$contract_json")
   validation_errors=()
 
-  for input in "${source_inputs[@]+"${source_inputs[@]}"}"; do
+  for input in ${source_inputs[@]+"${source_inputs[@]}"}; do
     if [[ ! -e "$input" ]]; then
       validation_errors+=("missing source input: ${input}")
     fi

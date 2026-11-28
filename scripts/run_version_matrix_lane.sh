@@ -187,7 +187,7 @@ detect_gate_requirement() {
 
   load_changed_files
 
-  for path in "${changed_files[@]}"; do
+  for path in ${changed_files[@]+"${changed_files[@]}"}; do
     if is_shared_boundary_path "$path"; then
       matched=true
       gate_reasons+=("path trigger: $path")
@@ -512,7 +512,7 @@ write_classification_artifact() {
     echo "  \"failed_command\": \"$(json_escape "$failed_command")\","
     echo "  \"failed_log\": \"$(json_escape "$failed_log_path")\","
     echo '  "failure_ids": ['
-    for idx in "${!failure_id_lines[@]}"; do
+    for ((idx = 0; idx < ${#failure_id_lines[@]}; idx++)); do
       comma=","
       if [[ "$idx" == "$(( ${#failure_id_lines[@]} - 1 ))" ]]; then
         comma=""
@@ -521,7 +521,7 @@ write_classification_artifact() {
     done
     echo '  ],'
     echo '  "failing_tests": ['
-    for idx in "${!failing_test_lines[@]}"; do
+    for ((idx = 0; idx < ${#failing_test_lines[@]}; idx++)); do
       comma=","
       if [[ "$idx" == "$(( ${#failing_test_lines[@]} - 1 ))" ]]; then
         comma=""
@@ -624,7 +624,7 @@ JSONL
     echo "  \"governance_exemption_ledger\": ${governance_json},"
     echo "  \"exemption_follow_up\": ${follow_up_json},"
     echo '  "lanes": ['
-    for idx in "${!lanes[@]}"; do
+    for ((idx = 0; idx < ${#lanes[@]}; idx++)); do
       comma=","
       if [[ "$idx" == "$(( ${#lanes[@]} - 1 ))" ]]; then
         comma=""
@@ -633,7 +633,7 @@ JSONL
     done
     echo '  ],'
     echo '  "changed_files": ['
-    for idx in "${!changed_files[@]}"; do
+    for ((idx = 0; idx < ${#changed_files[@]}; idx++)); do
       changed_comma=","
       if [[ "$idx" == "$(( ${#changed_files[@]} - 1 ))" ]]; then
         changed_comma=""
@@ -642,7 +642,7 @@ JSONL
     done
     echo '  ],'
     echo '  "gate_reasons": ['
-    for idx in "${!gate_reasons[@]}"; do
+    for ((idx = 0; idx < ${#gate_reasons[@]}; idx++)); do
       reason_comma=","
       if [[ "$idx" == "$(( ${#gate_reasons[@]} - 1 ))" ]]; then
         reason_comma=""
@@ -651,7 +651,7 @@ JSONL
     done
     echo '  ],'
     echo '  "commands": ['
-    for idx in "${!commands_run[@]}"; do
+    for ((idx = 0; idx < ${#commands_run[@]}; idx++)); do
       comma=","
       if [[ "$idx" == "$(( ${#commands_run[@]} - 1 ))" ]]; then
         comma=""
@@ -660,7 +660,7 @@ JSONL
     done
     echo '  ],'
     echo '  "command_logs": ['
-    for idx in "${!command_logs[@]}"; do
+    for ((idx = 0; idx < ${#command_logs[@]}; idx++)); do
       comma=","
       if [[ "$idx" == "$(( ${#command_logs[@]} - 1 ))" ]]; then
         comma=""

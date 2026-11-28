@@ -151,7 +151,7 @@ restore
 
 # Restore + verify byte-identical.
 echo "[4] verifying every touched file restored byte-for-byte"
-for idx in "${!touched[@]}"; do
+for ((idx = 0; idx < ${#touched[@]}; idx++)); do
   f="${touched[$idx]}"
   expected_sha="${pre_sha[$idx]}"
   now="$(sha256_file "$f")"

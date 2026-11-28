@@ -158,7 +158,7 @@ declare -a lane_status_vals=()
 
 set_lane_status() {
   local key="$1" val="$2" idx
-  for idx in "${!lane_status_keys[@]}"; do
+  for ((idx = 0; idx < ${#lane_status_keys[@]}; idx++)); do
     if [[ "${lane_status_keys[$idx]}" == "$key" ]]; then
       lane_status_vals[idx]="$val"
       return
@@ -170,7 +170,7 @@ set_lane_status() {
 
 get_lane_status() {
   local key="$1" default="${2:-not_run}" idx
-  for idx in "${!lane_status_keys[@]}"; do
+  for ((idx = 0; idx < ${#lane_status_keys[@]}; idx++)); do
     if [[ "${lane_status_keys[$idx]}" == "$key" ]]; then
       printf '%s' "${lane_status_vals[$idx]}"
       return
@@ -902,8 +902,16 @@ write_manifest() {
     dirty_worktree=true
   fi
 
-  printf '%s\n' "${commands_run[@]}" >"$commands_path"
-  printf '%s\n' "${events_buffer[@]}" >"$events_path"
+  if (( ${#commands_run[@]} > 0 )); then
+    printf '%s\n' "${commands_run[@]}" >"$commands_path"
+  else
+    : >"$commands_path"
+  fi
+  if (( ${#events_buffer[@]} > 0 )); then
+    printf '%s\n' "${events_buffer[@]}" >"$events_path"
+  else
+    : >"$events_path"
+  fi
 
   write_failure_summary "$outcome"
   write_ci_gate_verdict "$outcome"

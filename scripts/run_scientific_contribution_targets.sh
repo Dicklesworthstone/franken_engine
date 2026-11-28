@@ -589,7 +589,7 @@ bundle_local_artifacts() {
     while IFS= read -r source_input_path; do
       [[ -n "$source_input_path" ]] && declared_source_inputs+=("$source_input_path")
     done < <(jq -r '.source_inputs[]' "$contract_json")
-    for source_input_path in "${declared_source_inputs[@]+"${declared_source_inputs[@]}"}"; do
+    for source_input_path in ${declared_source_inputs[@]+"${declared_source_inputs[@]}"}; do
       if [[ ! -e "${root_dir}/${source_input_path}" ]]; then
         validation_errors+=("declared source input is missing: ${source_input_path}")
       fi

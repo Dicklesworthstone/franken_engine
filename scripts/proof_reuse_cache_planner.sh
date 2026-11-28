@@ -397,7 +397,7 @@ if [[ -z "$index_parse_error" ]]; then
         sorted_invalidated_paths+=("$path")
         printf '%s\n' "$path" >>"$invalidated_paths_jsonl"
       done < <(printf '%s\n' "${invalidated_paths[@]}" | LC_ALL=C sort -u)
-      invalidated_paths=("${sorted_invalidated_paths[@]+"${sorted_invalidated_paths[@]}"}")
+      invalidated_paths=(${sorted_invalidated_paths[@]+"${sorted_invalidated_paths[@]}"})
     fi
     invalidated_paths_json="$(printf '%s\n' "${invalidated_paths[@]:-}" | json_array_from_lines)"
 

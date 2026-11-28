@@ -186,7 +186,7 @@ load_matrix_contract() {
     record_error "matrix missing scope.open_bead_ids snapshot"
   fi
   previous_bead=""
-  for bead in "${snapshot_scope_beads[@]+"${snapshot_scope_beads[@]}"}"; do
+  for bead in ${snapshot_scope_beads[@]+"${snapshot_scope_beads[@]}"}; do
     if [[ -n "$previous_bead" && "$bead" < "$previous_bead" ]]; then
       record_error "scope.open_bead_ids must be sorted lexicographically"
       break
@@ -349,10 +349,10 @@ compute_coverage() {
 write_report() {
   local active_json uncovered_json errors_json critical_json
 
-  active_json="$(array_to_json "${active_beads[@]+"${active_beads[@]}"}")"
-  uncovered_json="$(array_to_json "${uncovered_beads[@]+"${uncovered_beads[@]}"}")"
-  errors_json="$(array_to_json "${validation_errors[@]+"${validation_errors[@]}"}")"
-  critical_json="$(array_to_json "${critical_gaps[@]+"${critical_gaps[@]}"}")"
+  active_json="$(array_to_json ${active_beads[@]+"${active_beads[@]}"})"
+  uncovered_json="$(array_to_json ${uncovered_beads[@]+"${uncovered_beads[@]}"})"
+  errors_json="$(array_to_json ${validation_errors[@]+"${validation_errors[@]}"})"
+  critical_json="$(array_to_json ${critical_gaps[@]+"${critical_gaps[@]}"})"
 
   jq -n \
     --arg schema_version "rgc.verification-coverage-matrix.report.v1" \

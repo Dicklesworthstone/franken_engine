@@ -137,7 +137,7 @@ while IFS= read -r _dep_line; do
   [[ -n "$_dep_line" ]] && discovered_dependency_matches+=("$_dep_line")
 done < <(discover_dependency_lines)
 
-for match in "${discovered_dependency_matches[@]+"${discovered_dependency_matches[@]}"}"; do
+for match in ${discovered_dependency_matches[@]+"${discovered_dependency_matches[@]}"}; do
   [[ -z "$match" ]] && continue
 
   file_path="${match%%:*}"
@@ -191,8 +191,8 @@ for match in "${discovered_dependency_matches[@]+"${discovered_dependency_matche
 
   imported_symbols_json="$(known_imported_symbols_json "$crate_module")"
   boundary_files_json="$(approved_boundary_files_json "$crate_module")"
-  source_reference_files_json="$(json_array_from_args "${source_reference_files[@]+"${source_reference_files[@]}"}")"
-  test_reference_files_json="$(json_array_from_args "${test_reference_files[@]+"${test_reference_files[@]}"}")"
+  source_reference_files_json="$(json_array_from_args ${source_reference_files[@]+"${source_reference_files[@]}"})"
+  test_reference_files_json="$(json_array_from_args ${test_reference_files[@]+"${test_reference_files[@]}"})"
 
   compile_status="not_attempted"
   compile_attempted=false

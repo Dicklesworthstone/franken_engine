@@ -7,6 +7,8 @@
 //! class and @@toPrimitive objects, a cycle, and a patched
 //! Array.prototype.toString, which nested arrays still observe.
 
+#![forbid(unsafe_code)]
+
 use std::process::Command;
 
 #[path = "support/persistent_scratch_dir.rs"]

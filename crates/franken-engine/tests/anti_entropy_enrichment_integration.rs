@@ -3,6 +3,8 @@
 //! Covers IBLT correctness under scaling, reconciliation session lifecycle,
 //! fallback protocol edge cases, and rate monitor boundary conditions.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeSet;
 
 use frankenengine_engine::anti_entropy::{

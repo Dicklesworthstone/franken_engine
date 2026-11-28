@@ -8,6 +8,8 @@
 //!
 //! All assert VALUES (not just `eval == Ok`).
 
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::HybridRouter;
 
 fn eval_value(source: &str) -> String {

@@ -14,6 +14,8 @@
 //! constructor `this` (Object) gave a plain array. The line is Node
 //! v22.2.0's; Bun 1.4.2 agrees.
 
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::HybridRouter;
 
 #[test]

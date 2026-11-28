@@ -5,6 +5,7 @@
 //! rate monitor boundary arithmetic, serde round-trips, and
 //! cross-component integration scenarios.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

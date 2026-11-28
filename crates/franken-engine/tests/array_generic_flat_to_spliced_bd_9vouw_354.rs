@@ -12,6 +12,8 @@
 //! No-claim: a typed array as the `this` of these Array methods keeps the
 //! ordinary path.
 
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::HybridRouter;
 
 #[test]

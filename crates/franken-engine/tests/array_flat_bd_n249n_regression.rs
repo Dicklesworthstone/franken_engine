@@ -8,6 +8,8 @@
 //! `array_flatten_into` up to `depth`, default 1, `Infinity` => fully flatten) +
 //! wire "flat" in array_prototype_method. Purely additive.
 
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::HybridRouter;
 
 fn ev(src: &str) -> String {

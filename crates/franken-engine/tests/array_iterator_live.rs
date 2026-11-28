@@ -1,4 +1,7 @@
 //! Public source evaluator coverage for lazy generic Array iterator creation.
+
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::HybridRouter;
 
 #[test]

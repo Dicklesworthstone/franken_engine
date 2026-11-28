@@ -2,6 +2,8 @@
 //! descriptor failures. Capacity-change complexity is tested in the shared
 //! core carrier; these fixtures exercise the production parser and interpreter.
 
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::HybridRouter;
 
 #[test]

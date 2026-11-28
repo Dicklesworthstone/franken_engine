@@ -1,6 +1,9 @@
 //! Regression: Array.prototype.at (ES2022) — element access with negative
 //! indices, out-of-range => undefined. Found missing by OliveLake eval-probe;
 //! implemented in baseline_interpreter.rs (array_prototype_method seam).
+
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::HybridRouter;
 fn ev(s: &str) -> String {
     let mut e = HybridRouter::default();

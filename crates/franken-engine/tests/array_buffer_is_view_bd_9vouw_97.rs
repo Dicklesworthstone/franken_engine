@@ -5,6 +5,8 @@
 //!
 //! No mocks: real source through the public `HybridRouter::eval` path.
 
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::HybridRouter;
 
 fn check(source: &str, node: &str) {

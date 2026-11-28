@@ -10,6 +10,8 @@
 //!
 //! No mocks: real source through the public `HybridRouter::eval` path.
 
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::HybridRouter;
 
 fn eval_to_string(source: &str) -> String {

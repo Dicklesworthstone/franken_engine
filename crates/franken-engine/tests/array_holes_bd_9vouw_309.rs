@@ -9,6 +9,8 @@
 //! values check a push after a hole moved: it appends at `length`. Node
 //! v22.2.0 gives this value; Bun 1.4.2 agrees.
 
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::HybridRouter;
 
 #[test]

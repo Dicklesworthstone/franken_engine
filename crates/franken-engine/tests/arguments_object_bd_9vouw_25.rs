@@ -12,6 +12,8 @@
 //! bd-9vouw.281 additionally covers the live parameter map of sloppy
 //! functions with simple parameters, including its descriptor transitions.
 
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::HybridRouter;
 
 fn eval_to_string(source: &str) -> String {

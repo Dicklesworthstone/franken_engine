@@ -6,6 +6,7 @@
 //! error Display, standard domain factory, reset semantics, and
 //! allocation sequence numbering.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

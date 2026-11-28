@@ -11,6 +11,8 @@
 //! before `Array` was a global value): it now reads the prototype chain, and
 //! the chain walk asks a proxy's [[GetPrototypeOf]] (trap or target).
 
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::HybridRouter;
 
 fn eval(source: &str) -> String {

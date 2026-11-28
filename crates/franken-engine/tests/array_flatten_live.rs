@@ -2,6 +2,8 @@
 //! The reference runner consumes the same fixtures; a reference pass is not
 //! evidence that this public native evaluator passes them.
 
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::HybridRouter;
 
 #[test]

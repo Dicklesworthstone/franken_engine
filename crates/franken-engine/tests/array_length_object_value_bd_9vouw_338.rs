@@ -8,6 +8,8 @@
 //! ArraySetLength), a throwing valueOf catchable, and a fractional or
 //! changing result a RangeError. Node v22.2.0 gives this line.
 
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::HybridRouter;
 
 #[test]

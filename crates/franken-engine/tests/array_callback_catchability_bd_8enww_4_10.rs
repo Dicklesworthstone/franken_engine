@@ -31,6 +31,8 @@
 //! test (`array_hostcall_explicit_throw_over_secret_array_taints_catch_binding`),
 //! since the eval surface does not expose register labels.
 
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::{EvalOutcome, HybridRouter};
 
 /// Evaluate and require the program to COMPLETE (the throw was caught), returning

@@ -154,6 +154,15 @@ def sh(*a):
         return subprocess.check_output(a, text=True, stderr=subprocess.DEVNULL).strip()
     except Exception:
         return ""
+def cpu_model():
+    try:
+        with open("/proc/cpuinfo") as fh:
+            for line in fh:
+                if line.startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return sh("sysctl", "-n", "machdep.cpu.brand_string") or platform.processor()
 fp = {
     "captured_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     "git_sha": sh("git", "rev-parse", "HEAD"),
@@ -162,8 +171,7 @@ fp = {
     "baseline_ref": pass1_dir,
     "allocator": "mimalloc (H7.1)",
     "hardware": {
-        "cpu_model": next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo")
-                           if l.startswith("model name")), ""),
+        "cpu_model": cpu_model(),
         "kernel": platform.release(),
     },
     "toolchain": {"rustc": sh("rustc", "--version"), "python": platform.python_version()},

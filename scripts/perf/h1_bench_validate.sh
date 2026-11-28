@@ -246,6 +246,16 @@ def load_rch_dry_run(path):
     }
 
 host_scope = "local_postprocess_host"
+def cpu_model():
+    try:
+        with open("/proc/cpuinfo") as fh:
+            for line in fh:
+                if line.startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return sh("sysctl", "-n", "machdep.cpu.brand_string") or platform.processor()
+
 fp = {
     "run_id": f"{int(time.time())}_{int(time.time()*1e6)%1000000}",
     "captured_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -268,8 +278,7 @@ fp = {
     },
     "hardware": {
         "scope": host_scope,
-        "cpu_model": next((l.split(":",1)[1].strip() for l in open("/proc/cpuinfo")
-                           if l.startswith("model name")), ""),
+        "cpu_model": cpu_model(),
         "kernel": platform.release(),
     },
     "toolchain": {"scope": host_scope, "rustc": sh("rustc", "--version"), "python": platform.python_version()},

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 /*!
  * Proof Artifact Contract Conformance Harness
  *

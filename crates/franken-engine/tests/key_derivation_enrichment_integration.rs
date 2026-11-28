@@ -7,6 +7,7 @@
 //! serde, domain separation, epoch scoping, context sensitivity, determinism,
 //! and full integration scenarios.
 
+#![forbid(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
 
 use std::collections::BTreeSet;

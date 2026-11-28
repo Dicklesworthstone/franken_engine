@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Integration tests for placeholder closure verification contract (RGC-920H)
 //!
 //! This test suite validates the closure verification framework for proving that all

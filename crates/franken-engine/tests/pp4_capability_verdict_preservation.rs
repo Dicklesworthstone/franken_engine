@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! PP.4 negative test — prior capability test verdicts MUST remain unchanged after PP.3.
 //!
 //! Track PP (bd-cixqu.42) refactored the hostcall + capability model into a single

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! bd-9vouw.62: engine-level differential ratchet over real npm packages.
 //!
 //! The engine's other corpora are hand-written snippets; real package code

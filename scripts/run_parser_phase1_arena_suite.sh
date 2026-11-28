@@ -93,7 +93,7 @@ rch_extract_wrapped_timeout_seconds() {
   local log_path="$1"
   local wrapped_timeout
   wrapped_timeout="$(
-    sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g' "$log_path" \
+    sed -E $'s/\x1B\\[[0-9;]*[[:alpha:]]//g' "$log_path" \
       | grep -Eo 'timeout_secs:[[:space:]]*[0-9]+' \
       | tail -n 1 \
       | grep -Eo '[0-9]+$' || true

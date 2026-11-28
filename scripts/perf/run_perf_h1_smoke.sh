@@ -110,7 +110,7 @@ PY
 }
 
 strip_ansi_file() {
-    sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g' "$1"
+    sed -E $'s/\x1B\\[[0-9;]*[[:alpha:]]//g' "$1"
 }
 
 reject_rch_local_fallback() {

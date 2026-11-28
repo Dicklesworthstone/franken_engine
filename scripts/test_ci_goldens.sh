@@ -105,7 +105,7 @@ normalize_ci_output() {
   fi
 
   # Strip ANSI escape sequences and control characters, then normalize dynamic content
-  sed -E 's/\x1B\[[0-9;]*[mK]//g' "$input_file" \
+  sed -E $'s/\x1B\\[[0-9;]*[mK]//g' "$input_file" \
     | tr -d '\000-\010\013\014\016-\037' \
     | sed -E \
       -e 's/"[0-9]{8}T[0-9]{6}Z"/"TIMESTAMP"/g' \

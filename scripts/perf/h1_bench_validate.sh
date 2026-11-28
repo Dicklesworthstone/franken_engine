@@ -71,7 +71,7 @@ mkdir -p "$RUN_DIR" "$CRITERION_HOME_DIR"
 echo "[h1.4] run dir: $RUN_DIR"
 
 strip_ansi_file() {
-    sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g' "$1"
+    sed -E $'s/\x1B\\[[0-9;]*[[:alpha:]]//g' "$1"
 }
 
 reject_rch_local_fallback() {

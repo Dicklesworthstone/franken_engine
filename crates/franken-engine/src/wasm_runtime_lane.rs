@@ -28,8 +28,10 @@
 //! with current authority, IFC and shared execution/memory budgets. Filesystem
 //! replay records hash the exact binary input, and an installed resolver never
 //! falls back to filesystem delivery. Multiple numeric results become ordinary
-//! JavaScript arrays. This bounded route has no host imports, tables, exposed
-//! memory/global objects, raw Wasm entry point or global `WebAssembly` API.
+//! JavaScript arrays. Functions can use private funcref tables, numeric globals
+//! and linear memory. Numeric constant expressions can refer to previously
+//! initialized immutable globals and compute active segment offsets. Host
+//! imports, exposed state objects and the global `WebAssembly` API are unsupported.
 
 #[path = "wasm_runtime_lane/lane.rs"]
 mod lane;

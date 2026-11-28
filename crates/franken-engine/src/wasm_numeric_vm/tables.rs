@@ -57,7 +57,9 @@ impl TablePlan {
         self.types
             .iter()
             .fold(table_headers.saturating_add(handles), |bytes, ty| {
-                bytes.saturating_add(u64::from(ty.minimum) * std::mem::size_of::<Option<u32>>() as u64)
+                bytes.saturating_add(
+                    u64::from(ty.minimum) * std::mem::size_of::<Option<u32>>() as u64,
+                )
             })
     }
 
@@ -130,6 +132,7 @@ impl TablePlan {
         reader: &mut ByteReader<'_>,
         limits: &WasmNumericLimits,
         other: usize,
+        globals: &[Global],
     ) -> Result<(), WasmNumericVmError> {
         let count = reader.read_u32_leb()? as usize;
         self.admit(count, other, limits)?;
@@ -145,12 +148,9 @@ impl TablePlan {
                     0
                 };
                 self.validate_table(table)?;
-                let WasmBoundaryValue::I32(offset) = numeric_constant(reader)? else {
-                    return Err(invalid("element offset must be i32.const"));
-                };
                 ElementMode::Active {
                     table,
-                    offset: offset as u32,
+                    offset: constant_offset(reader, limits, globals)?,
                 }
             } else if mode & 2 == 0 {
                 ElementMode::Passive

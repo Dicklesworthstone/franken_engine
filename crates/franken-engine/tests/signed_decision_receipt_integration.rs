@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Integration tests for signed decision receipt functionality.
 //!
 //! This module tests the complete end-to-end workflow for generating, validating,

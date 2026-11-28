@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Negative-path verifier tests for [`ReceiptRecord`] (bd-cixqu.1.6).
 //!
 //! Pairs with `signed_decision_receipt_integration.rs` (positive path) to

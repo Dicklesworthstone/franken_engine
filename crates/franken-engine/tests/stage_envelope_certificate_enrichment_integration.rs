@@ -4,6 +4,7 @@
 //! violation detection, severity classification, remediation logic,
 //! bundle construction, and rendering beyond the base test suite.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

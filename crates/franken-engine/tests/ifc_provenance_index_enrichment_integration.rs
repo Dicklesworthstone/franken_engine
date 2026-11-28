@@ -6,6 +6,8 @@
 //! extension isolation, time range and epoch queries, error codes,
 //! JSON field-name stability, deterministic ordering, and record counts.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeSet;
 
 use frankenengine_engine::ifc_artifacts::{

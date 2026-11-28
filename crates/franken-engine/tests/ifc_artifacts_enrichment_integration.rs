@@ -11,6 +11,7 @@
 //! ClaimStrength display/serde, ConfinementClaim is_full/validate/sign/verify,
 //! IfcValidationError display, and determinism checks.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

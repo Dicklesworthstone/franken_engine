@@ -9,6 +9,8 @@
 //!
 //! Expected outputs below are Node v22.2.0's for the same source.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

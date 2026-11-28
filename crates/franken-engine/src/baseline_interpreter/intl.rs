@@ -23,7 +23,7 @@
 //!
 //! No-claim: no ICU, CLDR aliases or locale-specific best-fit matcher;
 //! best fit uses lookup. NumberFormat and DateTimeFormat have formatToParts
-//! over their shared formatters; no formatRange, BigInt formatting,
+//! over their shared exact Number/BigInt formatters; no formatRange,
 //! DisplayNames or Locale. Segmenter exposes the en/en-US root provider
 //! over UAX #29, without new locale tailoring (see `intl_segmenter`). The
 //! optional legacy constructor mode that initializes an existing receiver
@@ -410,26 +410,27 @@ impl InterpreterCore {
             }
             "format" | "formatToParts" if service == "NumberFormat" => {
                 let value = arg(self, 0)?;
-                if matches!(value, Value::BigInt(_)) {
-                    return Err(InterpreterError::TypeError {
-                        expected: "a Number Intl.NumberFormat formats".to_string(),
-                        got: "BigInt".to_string(),
-                    });
-                }
-                let number = self.intl_to_number(module, value)?;
+                // ToNumeric starts with ToPrimitive(number), including for
+                // wrappers and custom @@toPrimitive/valueOf hooks. Preserve a
+                // resulting BigInt instead of passing it through ToNumber.
+                let primitive = if value.is_object_like() {
+                    self.coerce_runtime_primitive(Some(module), value, false)?
+                } else {
+                    value
+                };
+                let number = match &primitive {
+                    Value::BigInt(digits) => number_locale::NumberLocaleValue::BigInt(digits),
+                    other => number_locale::NumberLocaleValue::Number(
+                        Self::coerce_to_float(other).ok_or_else(|| {
+                            InterpreterError::TypeError {
+                                expected: "a value convertible to a number".to_string(),
+                                got: other.type_name().to_string(),
+                            }
+                        })?,
+                    ),
+                };
                 let (locale, options) = self.intl_number_options_from(resolved)?;
-                if method == "format" {
-                    return number_locale::format_number_locale(number, Some(&locale), &options)
-                        .map(Value::str)
-                        .map_err(Self::intl_number_error);
-                }
-                let parts =
-                    number_locale::format_number_locale_parts(number, Some(&locale), &options)
-                        .map_err(Self::intl_number_error)?
-                        .into_iter()
-                        .map(|(kind, text)| (kind, text, None))
-                        .collect();
-                self.intl_parts_result(method, parts)
+                self.intl_format_numeric_result(number, &locale, &options, method)
             }
             // ECMA-402 17.3.3-4: ToNumber(value), ToString(unit), then the
             // pattern for the unit, sign and plural category.
@@ -1050,13 +1051,13 @@ impl InterpreterCore {
             .filter(|tag| !(5..=8).contains(&tag.split('-').next().unwrap_or_default().len())))
     }
 
-    /// ECMA-402 15.4.1 Number.prototype.toLocaleString(locales, options):
-    /// reuse NumberFormat option reading and formatting without a service
-    /// object. Direct locale selection retains its existing typed refusals.
+    /// Number/BigInt.prototype.toLocaleString(locales, options): reuse
+    /// NumberFormat option reading and formatting without a service object.
+    /// Direct locale selection retains its existing typed refusals.
     pub(super) fn intl_format_number(
         &mut self,
         module: &Ir3Module,
-        number: f64,
+        number: number_locale::NumberLocaleValue<'_>,
         locales: &Value,
         options: &Value,
     ) -> Result<Value, InterpreterError> {
@@ -1074,9 +1075,74 @@ impl InterpreterCore {
                 .find(|(name, _)| *name == key)
                 .map(|(_, value)| value.clone())
         });
-        number_locale::format_number_locale(number, Some(&locale), &options)
-            .map(Value::str)
-            .map_err(Self::intl_number_error)
+        self.intl_format_numeric_result(number, &locale, &options, "format")
+    }
+
+    /// Both public numeric entry points use the same decimal formatter and
+    /// resource admission. A BigInt can be much wider than a finite Number;
+    /// admit its linear formatting scratch before materializing any digits or
+    /// parts. The shared string/JSON scratch ledger keeps the allowance live
+    /// while parts become guest objects; normal heap admission then counts the
+    /// actual objects alongside that scratch instead of losing the temporary
+    /// ownership during an allocation or memory reconciliation.
+    fn intl_format_numeric_result(
+        &mut self,
+        number: number_locale::NumberLocaleValue<'_>,
+        locale: &str,
+        options: &number_locale::NumberLocaleOptions,
+        method: &str,
+    ) -> Result<Value, InterpreterError> {
+        let temporary_bytes = if let number_locale::NumberLocaleValue::BigInt(digits) = number {
+            // Sixteen bytes per digit cover rounding, grouping, final string
+            // copies and their geometric capacity. Up to 100 fraction digits,
+            // a percent shift, carry, sign and currency fit the fixed margin.
+            let mut bytes_per_digit = 16u64;
+            if method != "format" {
+                // Indian grouping yields at most one part per integer digit.
+                // Both Rust parts vectors and the guest-value vector may be
+                // live together, plus short type/value string allocations.
+                bytes_per_digit = bytes_per_digit
+                    .saturating_add(2 * std::mem::size_of::<(&str, String, Option<&str>)>() as u64)
+                    .saturating_add(std::mem::size_of::<Value>() as u64)
+                    .saturating_add(2 * MEMORY_ESTIMATE_STRING_BASE_BYTES);
+            }
+            (digits.len() as u64)
+                .saturating_add(128)
+                .saturating_mul(bytes_per_digit)
+        } else {
+            0
+        };
+        self.json_reserve_temporary(temporary_bytes)?;
+        let outcome = (|| {
+            if let number_locale::NumberLocaleValue::BigInt(digits) = number {
+                // Match the shared string builders' bounded native-work unit.
+                for _ in 0..digits.len().div_ceil(256) {
+                    self.json_charge_work()?;
+                }
+            }
+            if method == "format" {
+                let text = number_locale::format_number_locale(number, Some(locale), options)
+                    .map_err(Self::intl_number_error)?;
+                self.check_string_limit(text.len())?;
+                return Ok(Value::str(text));
+            }
+            let parts = number_locale::format_number_locale_parts(number, Some(locale), options)
+                .map_err(Self::intl_number_error)?;
+            // Parts allocate separate strings; their concatenation is not a
+            // guest string and must not acquire an artificial size limit.
+            for (_, text) in &parts {
+                self.check_string_limit(text.len())?;
+            }
+            self.intl_parts_result(
+                method,
+                parts
+                    .into_iter()
+                    .map(|(kind, text)| (kind, text, None))
+                    .collect(),
+            )
+        })();
+        self.json_release_temporary(temporary_bytes);
+        outcome
     }
 
     fn intl_date_time_format_options(
@@ -2314,6 +2380,113 @@ fn canonicalize_locale_tag(tag: &str) -> Option<String> {
         }
     }
     Some(intl_canonical_unicode_extension(out))
+}
+
+#[cfg(test)]
+mod numeric_format_budget_tests {
+    use super::*;
+
+    #[test]
+    fn bigint_formatting_admits_scratch_before_allocation() {
+        let mut core = InterpreterCore::new(InterpreterConfig::quickjs_defaults(), "intl-memory");
+        let before = core.estimated_memory_bytes();
+        core.config.max_total_memory_bytes = before + 1_024;
+        let digits = "9".repeat(400);
+        for method in ["format", "formatToParts"] {
+            assert!(matches!(
+                core.intl_format_numeric_result(
+                    number_locale::NumberLocaleValue::BigInt(&digits),
+                    "en-US",
+                    &number_locale::NumberLocaleOptions::default(),
+                    method,
+                ),
+                Err(InterpreterError::MemoryBudgetExceeded { .. })
+            ));
+            assert_eq!(core.json_parse_temporary_bytes, 0);
+            assert_eq!(core.estimated_memory_bytes(), before);
+        }
+    }
+
+    #[test]
+    fn bigint_formatting_charges_work_and_releases_scratch_on_exhaustion() {
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.instruction_budget = 1;
+        let mut core = InterpreterCore::new(config, "intl-work");
+        let digits = "9".repeat(400);
+        assert!(matches!(
+            core.intl_format_numeric_result(
+                number_locale::NumberLocaleValue::BigInt(&digits),
+                "en-US",
+                &number_locale::NumberLocaleOptions::default(),
+                "format",
+            ),
+            Err(InterpreterError::BudgetExhausted { .. })
+        ));
+        assert_eq!(core.instructions_executed, 1);
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+    }
+
+    #[test]
+    fn bigint_formatting_releases_scratch_after_string_limit_and_success() {
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.max_string_size = 2;
+        let mut core = InterpreterCore::new(config, "intl-string");
+        let options = number_locale::NumberLocaleOptions::default();
+        assert!(matches!(
+            core.intl_format_numeric_result(
+                number_locale::NumberLocaleValue::BigInt("999"),
+                "en-US",
+                &options,
+                "format",
+            ),
+            Err(InterpreterError::StringLimitExceeded { .. })
+        ));
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+        assert_eq!(
+            core.intl_format_numeric_result(
+                number_locale::NumberLocaleValue::BigInt("12"),
+                "en-US",
+                &options,
+                "format",
+            )
+            .unwrap(),
+            Value::str("12")
+        );
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+    }
+
+    #[test]
+    fn bigint_currency_preserves_the_existing_utf8_byte_ceiling() {
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.max_string_size = "€1".len();
+        let mut core = InterpreterCore::new(config, "intl-string-bytes");
+        let options = number_locale::NumberLocaleOptions {
+            style: number_locale::NumberLocaleStyle::Currency("EUR".to_string()),
+            maximum_fraction_digits: Some(0),
+            ..number_locale::NumberLocaleOptions::default()
+        };
+        assert_eq!(
+            core.intl_format_numeric_result(
+                number_locale::NumberLocaleValue::BigInt("1"),
+                "en-US",
+                &options,
+                "format",
+            )
+            .unwrap(),
+            Value::str("€1")
+        );
+        core.config.max_string_size -= 1;
+        assert!(matches!(
+            core.intl_format_numeric_result(
+                number_locale::NumberLocaleValue::BigInt("1"),
+                "en-US",
+                &options,
+                "format",
+            ),
+            Err(InterpreterError::StringLimitExceeded { length: 4, max: 3 })
+        ));
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+    }
 }
 
 #[cfg(test)]

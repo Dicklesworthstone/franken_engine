@@ -938,7 +938,7 @@ impl InterpreterCore {
                 let num = self.this_number_value(&receiver)?;
                 let locales = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
                 let options = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
-                self.intl_format_number(module, num, &locales, &options)
+                self.intl_format_number(module, num.into(), &locales, &options)
             }
             BuiltinFunctionKind::NumberToString => {
                 // ES2020 20.1.3.6: string form, optional radix, default 10.
@@ -4487,6 +4487,22 @@ impl InterpreterCore {
                 }
                 let last_index = self.regexp_coerced_last_index(module, &receiver)?;
                 self.regexp_test_value_from(&receiver, &input, last_index)
+            }
+            BuiltinFunctionKind::BigIntToLocaleString => {
+                let Some(Value::BigInt(digits)) = receiver else {
+                    return Err(InterpreterError::TypeError {
+                        expected: "BigInt receiver".to_string(),
+                        got: receiver.as_ref().map_or("undefined", Value::type_name).to_string(),
+                    });
+                };
+                let locales = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+                let options = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
+                self.intl_format_number(
+                    module,
+                    number_locale::NumberLocaleValue::BigInt(&digits),
+                    &locales,
+                    &options,
+                )
             }
             BuiltinFunctionKind::BigIntToString => {
                 // ES2020 20.2.3.3: thisBigIntValue, then a radix in 2..=36.

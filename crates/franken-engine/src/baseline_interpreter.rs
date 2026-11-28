@@ -4388,6 +4388,9 @@ pub enum BuiltinFunctionKind {
     FetchHeadersIteratorNext,
     // Append only: builtin ordinals participate in deterministic state hashes.
     FetchRequestMethod,
+    /// Exact BigInt locale formatting. Append only: builtin ordinals
+    /// participate in deterministic state hashes.
+    BigIntToLocaleString,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -6459,6 +6462,7 @@ impl BuiltinFunction {
             BuiltinFunctionKind::ObjectPrototypeIsPrototypeOf => "isPrototypeOf",
             BuiltinFunctionKind::ObjectPrototypeToLocaleString => "toLocaleString",
             BuiltinFunctionKind::BigIntToString => "toString",
+            BuiltinFunctionKind::BigIntToLocaleString => "toLocaleString",
             BuiltinFunctionKind::BigIntValueOf => "valueOf",
             BuiltinFunctionKind::BigIntAsUintN => "asUintN",
             BuiltinFunctionKind::BigIntAsIntN => "asIntN",
@@ -6667,7 +6671,7 @@ impl BuiltinFunction {
             K::ArrayBufferMethod => "ArrayBuffer.prototype",
             K::AtomicsMethod => "Atomics",
             K::BigIntAsIntN | K::BigIntAsUintN => "BigInt",
-            K::BigIntToString | K::BigIntValueOf => "BigInt.prototype",
+            K::BigIntToString | K::BigIntToLocaleString | K::BigIntValueOf => "BigInt.prototype",
             K::ErrorPrototypeToString => "Error.prototype",
             K::ErrorCaptureStackTrace => "Error",
             K::ArrayBufferSlice => "ArrayBuffer.prototype",

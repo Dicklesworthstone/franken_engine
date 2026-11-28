@@ -5523,8 +5523,11 @@ impl InterpreterCore {
     /// `BigInt.prototype` methods on a BigInt primitive (ES2020 20.2.3).
     pub(super) fn bigint_property_value(key: &str) -> Value {
         match key {
-            "toString" | "toLocaleString" => Value::BuiltinFunction(BuiltinFunction::new_kind(
+            "toString" => Value::BuiltinFunction(BuiltinFunction::new_kind(
                 BuiltinFunctionKind::BigIntToString,
+            )),
+            "toLocaleString" => Value::BuiltinFunction(BuiltinFunction::new_kind(
+                BuiltinFunctionKind::BigIntToLocaleString,
             )),
             "valueOf" => Value::BuiltinFunction(BuiltinFunction::new_kind(
                 BuiltinFunctionKind::BigIntValueOf,

@@ -472,3 +472,162 @@ fn number_format_parts_observe_numeric_conversion_and_preserve_abrupt_completion
         "minusSign=-|integer=0 number\ntrue number,throw\nTypeError\n1,234.5\n2"
     );
 }
+
+/// Run the exact same source through the public router and both native budget
+/// profiles. Compatible cases below were also executed on Node v24.22.3;
+/// existing provider refusals are identified explicitly. No expected output
+/// is generated from the engine's formatter.
+fn assert_bigint_locale_output(source: &str, expected: &str) {
+    use frankenengine_engine::ast::ParseGoal;
+    use frankenengine_engine::baseline_interpreter::{InterpreterConfig, InterpreterCore};
+    use frankenengine_engine::capability::RuntimeCapability;
+    use frankenengine_engine::ir_contract::Ir0Module;
+    use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+    use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
+
+    assert_eq!(console_output(source).unwrap(), expected);
+    let tree = CanonicalEs2020Parser
+        .parse_with_options(
+            ParserSource {
+                label: "bigint-locale.js".into(),
+                text: source.into(),
+            },
+            ParseGoal::Script,
+            &ParserOptions::default(),
+        )
+        .unwrap();
+    let module = lower_ir0_to_ir3(
+        &Ir0Module::from_syntax_tree(tree, "bigint-locale.js"),
+        &LoweringContext::new(
+            "bigint-locale-trace",
+            "bigint-locale-decision",
+            "bigint-locale-policy",
+        ),
+    )
+    .unwrap()
+    .ir3;
+    for mut config in [
+        InterpreterConfig::quickjs_defaults(),
+        InterpreterConfig::v8_defaults(),
+    ] {
+        config.granted_capabilities = [
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+            RuntimeCapability::Builtin,
+            RuntimeCapability::Console,
+        ]
+        .into_iter()
+        .collect();
+        let mut core = InterpreterCore::new(config, "bigint-locale");
+        let result = core.execute(&module).unwrap();
+        let output = result
+            .console_output
+            .iter()
+            .map(|entry| entry.message.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(output, expected);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+}
+
+#[test]
+fn bigint_locale_entry_points_keep_exact_digits_styles_and_parts() {
+    let source = r#"
+        const huge = 900719925474099312345678901234567890n;
+        for (const [locale, options] of [
+            ['en-US', {}], ['de-DE', {minimumFractionDigits: 2}],
+            ['en-IN', {}], ['en-US', {style: 'currency', currency: 'USD'}],
+            ['en-US', {style: 'percent'}], ['en-US', {useGrouping: false}],
+            ['en-US', {maximumSignificantDigits: 3}], ['en-US', {signDisplay: 'always'}]
+        ]) {
+            const formatter = new Intl.NumberFormat(locale, options);
+            console.log(formatter.format(-huge));
+            console.log(formatter.formatToParts(-huge).map(p => p.value).join('') === formatter.format(-huge),
+                (-huge).toLocaleString(locale, options) === formatter.format(-huge));
+        }
+        const formatter = new Intl.NumberFormat('en-US', {style: 'currency', currency: 'USD'});
+        console.log(formatter.formatToParts(-9007199254740993n).map(p => p.type + '=' + p.value).join('|'));
+        console.log(new Intl.NumberFormat('en', {maximumSignificantDigits: 3}).format(999500000000000000000001n));
+        console.log(new Intl.NumberFormat('en', {minimumSignificantDigits: 21, useGrouping: false}).format(1n));
+        console.log(['auto', 'always', 'exceptZero', 'negative', 'never'].map(signDisplay =>
+            new Intl.NumberFormat('en', {signDisplay}).format(0n)).join('|'));
+        const text = '9'.repeat(400), large = BigInt(text), plain = new Intl.NumberFormat('en', {useGrouping: false});
+        console.log(plain.format(large) === text, plain.formatToParts(large)[0].value === text,
+            large.toLocaleString('en', {useGrouping: false}) === text);
+    "#;
+    assert_bigint_locale_output(
+        source,
+        "-900,719,925,474,099,312,345,678,901,234,567,890\ntrue true\n-900.719.925.474.099.312.345.678.901.234.567.890,00\ntrue true\n-9,00,71,99,25,47,40,99,31,23,45,67,89,01,23,45,67,890\ntrue true\n-$900,719,925,474,099,312,345,678,901,234,567,890.00\ntrue true\n-90,071,992,547,409,931,234,567,890,123,456,789,000%\ntrue true\n-900719925474099312345678901234567890\ntrue true\n-901,000,000,000,000,000,000,000,000,000,000,000\ntrue true\n-900,719,925,474,099,312,345,678,901,234,567,890\ntrue true\nminusSign=-|currency=$|integer=9|group=,|integer=007|group=,|integer=199|group=,|integer=254|group=,|integer=740|group=,|integer=993|decimal=.|fraction=00\n1,000,000,000,000,000,000,000,000\n1.00000000000000000000\n0|+0|0|0|0\ntrue true true",
+    );
+}
+
+#[test]
+fn bigint_locale_coercion_observes_numeric_hint_and_abrupt_completion() {
+    let source = r#"
+        const formatter = new Intl.NumberFormat('en-US'), log = [];
+        const value = {
+            get [Symbol.toPrimitive]() {
+                log.push('get');
+                return function(hint) { log.push(hint); return 9007199254740993n; };
+            },
+            valueOf() { throw 'unreachable'; }
+        };
+        console.log(formatter.format(value), formatter.formatToParts(value).map(p => p.value).join(''), log.join(','));
+        console.log(formatter.format(Object(9007199254740993n)));
+        const marker = {}, throwing = { valueOf() { throw marker; } };
+        for (const run of [() => formatter.format(throwing), () => formatter.formatToParts(throwing)]) {
+            try { run(); console.log('missed'); } catch (error) { console.log(error === marker); }
+        }
+        for (const run of [() => formatter.format(Symbol('x')), () => formatter.formatToParts(Symbol('x'))]) {
+            try { run(); console.log('missed'); } catch (error) { console.log(error.name); }
+        }
+        console.log(formatter.format({valueOf() { return {}; }, toString() { return '1234.5'; }}));
+        console.log(formatter.format({valueOf() { return BigInt(formatter.format(7n)); }}));
+    "#;
+    assert_bigint_locale_output(
+        source,
+        "9,007,199,254,740,993 9,007,199,254,740,993 get,number,get,number\n9,007,199,254,740,993\ntrue\ntrue\nTypeError\nTypeError\n1,234.5\n7",
+    );
+}
+
+#[test]
+fn bigint_to_locale_string_uses_internal_brand_and_shared_option_getters() {
+    let source = r#"
+        const method = BigInt.prototype.toLocaleString;
+        const descriptor = Object.getOwnPropertyDescriptor(BigInt.prototype, 'toLocaleString');
+        console.log(method.name, method.length, method === BigInt.prototype.toString,
+            descriptor.writable, descriptor.enumerable, descriptor.configurable, method.hasOwnProperty('prototype'));
+        const log = [];
+        const locales = { get length() { log.push('locales'); return 1; }, 0: 'en-US' };
+        const options = {
+            get style() { log.push('style'); return 'currency'; },
+            get currency() { log.push('currency'); return 'USD'; },
+            get minimumFractionDigits() { log.push('fraction'); return 2; }
+        };
+        for (const receiver of [undefined, null, 1, '1', {}, new Proxy(Object(1n), {})]) {
+            try { method.call(receiver, locales, options); console.log('missed'); }
+            catch (error) { console.log(error.name, log.length); }
+        }
+        const wrapped = Object(9007199254740993n);
+        wrapped.valueOf = function() { throw 'must not coerce'; };
+        wrapped.toString = function() { throw 'must not coerce'; };
+        console.log(method.call(wrapped, locales, options), log.join(','));
+        const marker = {};
+        try { (1n).toLocaleString('en', {get style() { throw marker; }}); }
+        catch (error) { console.log(error === marker); }
+        try { (1n).toLocaleString('en', null); } catch (error) { console.log(error.name); }
+        try { (1n).toLocaleString('en', {notation: 'compact'}); }
+        catch (error) { console.log(error.name); }
+        console.log((255n).toString(16), (1234567n).toLocaleString('en'), (1234567n).toLocaleString('de'));
+    "#;
+    // Compact notation remains a typed refusal in this bounded provider. The
+    // other observations match Node; the refusal preserves the existing scope.
+    assert_bigint_locale_output(
+        source,
+        "toLocaleString 0 false true false true false\nTypeError 0\nTypeError 0\nTypeError 0\nTypeError 0\nTypeError 0\nTypeError 0\n$9,007,199,254,740,993.00 locales,style,currency,fraction\ntrue\nTypeError\nTypeError\nff 1,234,567 1.234.567",
+    );
+}

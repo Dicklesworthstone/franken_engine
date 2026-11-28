@@ -108,10 +108,24 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for proof-economy replay trace normalization\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for proof-economy replay trace normalization\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 \
+  && ! command -v shasum >/dev/null 2>&1 \
+  && ! command -v openssl >/dev/null 2>&1 \
+  && ! command -v python3 >/dev/null 2>&1; then
+  printf 'sha256sum, shasum, openssl, or python3 is required for proof-economy replay trace normalization\n' >&2
   exit 2
 fi
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  fi
+}
 if [[ -z "$source_revision" ]]; then
   source_revision="$(git -C "$root_dir" rev-parse HEAD 2>/dev/null || printf unknown)"
 fi
@@ -133,7 +147,7 @@ no_mock_drill_normalized="${run_dir}/no_mock_drill_report.normalized.json"
 : >"$events_path"
 
 printf './scripts/proof_economy_replay_trace_normalizer.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -328,7 +342,7 @@ jq -n \
     }
   ' >"$core_path"
 
-trace_hash="$(jq -cS . "$core_path" | sha256sum | awk '{print "trace-" substr($1, 1, 16)}')"
+trace_hash="$(jq -cS . "$core_path" | sha256_stdin | awk '{print "trace-" substr($1, 1, 16)}')"
 
 jq \
   --arg schema_version "franken-engine.proof-economy-replay-trace.v1" \

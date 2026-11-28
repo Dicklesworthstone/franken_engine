@@ -79,10 +79,24 @@ if ! command -v jq >/dev/null 2>&1; then
   printf 'jq is required for operator what-if reporting\n' >&2
   exit 2
 fi
-if ! command -v sha256sum >/dev/null 2>&1; then
-  printf 'sha256sum is required for operator what-if reporting\n' >&2
+if ! command -v sha256sum >/dev/null 2>&1 \
+  && ! command -v shasum >/dev/null 2>&1 \
+  && ! command -v openssl >/dev/null 2>&1 \
+  && ! command -v python3 >/dev/null 2>&1; then
+  printf 'sha256sum, shasum, openssl, or python3 is required for operator what-if reporting\n' >&2
   exit 2
 fi
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  fi
+}
 if [[ ! -f "$replay_trace_json" ]]; then
   printf 'operator what-if report missing replay trace JSON: %s\n' "$replay_trace_json" >&2
   exit 64
@@ -134,10 +148,14 @@ else
   jq -cS . "$brownout_report_json" >"$brownout_normalized"
 fi
 
-printf '%s\n' "${missing_inputs[@]}" | jq -R 'select(length > 0)' | jq -s . >"$missing_inputs_path"
+if [[ "${#missing_inputs[@]}" -gt 0 ]]; then
+  printf '%s\n' "${missing_inputs[@]}" | jq -R 'select(length > 0)' | jq -s . >"$missing_inputs_path"
+else
+  printf '[]\n' >"$missing_inputs_path"
+fi
 
 printf './scripts/proof_economy_operator_what_if_report.sh' >"$commands_path"
-for arg in "${original_args[@]}"; do
+for arg in ${original_args[@]+"${original_args[@]}"}; do
   printf ' %q' "$arg" >>"$commands_path"
 done
 printf '\n' >>"$commands_path"
@@ -267,7 +285,7 @@ jq -n \
     }
   ' >"$report_core"
 
-what_if_hash="$(jq -cS . "$report_core" | sha256sum | awk '{print "what-if-" substr($1, 1, 16)}')"
+what_if_hash="$(jq -cS . "$report_core" | sha256_stdin | awk '{print "what-if-" substr($1, 1, 16)}')"
 
 jq \
   --arg schema_version "franken-engine.proof-economy-operator-what-if-report.v1" \

@@ -3,6 +3,8 @@
 //! These tests verify that the memory budget constraints properly prevent
 //! denial-of-service attacks through unbounded memory allocation.
 
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::baseline_interpreter::{
     InterpreterConfig, InterpreterCore, InterpreterError, QuickJsLane,
 };

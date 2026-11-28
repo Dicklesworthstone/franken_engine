@@ -2,6 +2,8 @@
 //! Signing keys and static Draft inputs are test fixtures; all observation
 //! counts, completions and host-effect comparisons come from actual execution.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeSet;
 
 use frankenengine_engine::capability::RuntimeCapability;

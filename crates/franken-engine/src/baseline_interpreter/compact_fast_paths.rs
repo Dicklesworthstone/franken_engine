@@ -3148,10 +3148,13 @@ impl InterpreterCore {
                                                 Value::BuiltinFunction(b) => {
                                                     b.bound_object.is_none().then(|| v.clone())
                                                 }
-                                                Value::Closure(cid) => (!self
+                                                Value::Closure(cid) => self
                                                     .closure_method_metadata
-                                                    .contains_key(cid))
-                                                .then(|| v.clone()),
+                                                    .get(cid)
+                                                    .is_none_or(|meta| {
+                                                        meta.definition_label == Label::Public
+                                                    })
+                                                    .then(|| v.clone()),
                                                 other => copy_fast_value(other),
                                             })
                                     } else {
@@ -3646,6 +3649,11 @@ impl InterpreterCore {
                                     let method_home =
                                         if let Some(meta) = self.closure_method_metadata.get(cid) {
                                             if meta.definition_label != Label::Public
+                                                || self
+                                                    .heap
+                                                    .value
+                                                    .get(meta.home_object.0 as usize)
+                                                    .is_none()
                                                 || self
                                                     .binary_storage_label_ref(meta.home_object)
                                                     .is_some()

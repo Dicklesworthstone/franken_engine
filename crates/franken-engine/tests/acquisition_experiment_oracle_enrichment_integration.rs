@@ -6,6 +6,7 @@
 //! score_proposal, rank_proposals, select_experiments, record_outcome,
 //! calibrate_oracle, and deterministic content hashing.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

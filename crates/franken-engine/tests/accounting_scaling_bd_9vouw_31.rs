@@ -15,6 +15,8 @@
 //! No-claim: this bounds scaling on the default run path; it is not a
 //! throughput benchmark and says nothing about absolute speed.
 
+#![forbid(unsafe_code)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

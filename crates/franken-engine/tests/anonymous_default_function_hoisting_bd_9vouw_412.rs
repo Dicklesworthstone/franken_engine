@@ -6,6 +6,8 @@
 //! during its own evaluation saw undefined ("expected function, got
 //! undefined"). The lines are Node v22.2.0's for the same file tree.
 
+#![forbid(unsafe_code)]
+
 use std::path::Path;
 
 #[path = "support/persistent_scratch_dir.rs"]

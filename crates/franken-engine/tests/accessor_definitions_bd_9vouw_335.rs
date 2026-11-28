@@ -8,6 +8,8 @@
 //! the whole-map difference. Node v22.2.0 gives this line; Bun 1.4.2 and the
 //! land41 gate binary agree.
 
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::HybridRouter;
 
 #[test]

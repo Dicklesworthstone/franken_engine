@@ -12,6 +12,8 @@
 //! stack overflow: depth 257 exceeds max 256" on the n69 frankenctl, which
 //! prints the rest of the line). Node v22.2.0 prints the line.
 
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::HybridRouter;
 
 /// The recursions and 300-element lists run past the eval default of

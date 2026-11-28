@@ -74,10 +74,28 @@ if BIN_PATH="$(resolve_frankenctl)"; then
   echo "Using frankenctl binary: ${BIN_PATH}"
 else
   echo "No local frankenctl binary found; invoking integration ratchet test via rch/cargo."
+  TOOLCHAIN="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${REPO_ROOT}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
   if command -v rch >/dev/null 2>&1; then
-    CMD=(rch exec -- cargo test -j 2 -p frankenengine-engine --test npm_package_ratchet_bd_9vouw_62)
+    CMD=(
+      rch exec --require-remote -- env
+      "RUSTUP_TOOLCHAIN=${TOOLCHAIN}"
+      CARGO_INCREMENTAL=0
+      CARGO_PROFILE_DEV_DEBUG=0
+      CARGO_PROFILE_TEST_DEBUG=0
+      cargo test -j 2 -p frankenengine-engine --test npm_package_ratchet_bd_9vouw_62 # rch-cargo-allow: element of rch exec CMD array
+    )
+  elif [[ "${GITHUB_ACTIONS:-}" == "true" || -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    CMD=(
+      env
+      "RUSTUP_TOOLCHAIN=${TOOLCHAIN}"
+      CARGO_INCREMENTAL=0
+      CARGO_PROFILE_DEV_DEBUG=0
+      CARGO_PROFILE_TEST_DEBUG=0
+      cargo test -j 2 -p frankenengine-engine --test npm_package_ratchet_bd_9vouw_62 # rch-cargo-allow: explicit CI/local opt-in fallback when rch is absent
+    )
   else
-    CMD=(cargo test -j 2 -p frankenengine-engine --test npm_package_ratchet_bd_9vouw_62)
+    echo "ERROR: rch is required when no prebuilt frankenctl binary is available (set FRANKENCTL_BIN or FRANKEN_ALLOW_LOCAL_CARGO=1)" >&2
+    exit 2
   fi
   printf '%q ' "${CMD[@]}" >> "${COMMANDS_LOG}"
   printf '\n' >> "${COMMANDS_LOG}"

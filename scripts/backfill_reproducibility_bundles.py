@@ -194,7 +194,7 @@ def update_claim_matrix() -> None:
                 break
 
     # Write updated matrix
-    write_json_file(matrix_path, matrix)
+    matrix_path.write_text(json.dumps(matrix, indent=2) + "\n", encoding="utf-8")
     print(f"Updated {updated_count} claims in matrix file")
 
 def verify_bundles() -> None:

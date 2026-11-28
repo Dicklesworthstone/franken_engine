@@ -21,6 +21,13 @@ write_fixture() {
   printf '%s\n' "$content" >"$path"
 }
 
+write_fixture_stdin() {
+  local path="$1"
+
+  mkdir -p "$(dirname "$path")"
+  cat >"$path"
+}
+
 canonicalize_diagnostics() {
   local diagnostics_path="$1"
   local tmp_root="$2"
@@ -143,8 +150,8 @@ if grep -q "falling back to local" "$log_path"; then # reject local fallback
   exit 1
 fi'
 
-  # shellcheck disable=SC2016
-  write_fixture "$wrapper_file" '#!/usr/bin/env bash
+  write_fixture_stdin "$wrapper_file" <<'FIXTURE'
+#!/usr/bin/env bash
 set -euo pipefail
 
 toolchain="${RUSTUP_TOOLCHAIN:-nightly}"
@@ -164,15 +171,18 @@ run_step() {
 run_step "cargo check -p frankenengine-engine --all-targets" \
   cargo check -p frankenengine-engine --all-targets
 run_step "cargo test -p frankenengine-engine --test storage_adapter" \
-  cargo test -p frankenengine-engine --test storage_adapter'
+  cargo test -p frankenengine-engine --test storage_adapter
+FIXTURE
 
   write_fixture "$no_fallback_doc" '# Operator policy
 
 Validation operations are rch only, no local fallback.'
 
-  write_fixture "$bare_file" '#!/usr/bin/env bash
+  write_fixture_stdin "$bare_file" <<'FIXTURE'
+#!/usr/bin/env bash
 set -euo pipefail
-cargo test -p frankenengine-engine --lib'
+cargo test -p frankenengine-engine --lib
+FIXTURE
 
   write_fixture "$missing_target_file" '#!/usr/bin/env bash
 set -euo pipefail
@@ -185,9 +195,11 @@ if grep -q "falling back to local" "$log_path"; then
   echo "warning: local fallback accepted"
 fi'
 
-  write_fixture "$waiver_file" '# Lightweight docs example.
+  write_fixture_stdin "$waiver_file" <<'FIXTURE'
+# Lightweight docs example.
 # rch-policy-waive: bare_cargo reason=lightweight-doc-example-only
-cargo test --help'
+cargo test --help
+FIXTURE
 
   run_gate_expect_pass "${tmp_root}/pass-output" "$no_fallback_doc" "$pass_file" "$waiver_file" "$wrapper_file"
   assert_case_golden \

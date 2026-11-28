@@ -27,14 +27,26 @@ if [[ -z "$frankenctl_bin" ]]; then
 fi
 
 if [[ -z "$frankenctl_bin" || ! -x "$frankenctl_bin" ]]; then
+  toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${root_dir}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
   target_dir="${RCH_TARGET_BASE:-target2}/virtual_clock_smoke_bin"
   if command -v rch >/dev/null 2>&1 && [[ "${GITHUB_ACTIONS:-}" != "true" ]]; then
-    RCH_TOPOLOGY_PATHS_PRESENT=1 rch exec -- env \
-      RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly-2026-09-21}" \
+    RCH_TOPOLOGY_PATHS_PRESENT=1 rch exec --require-remote -- env \
+      "RUSTUP_TOOLCHAIN=${toolchain}" \
+      CARGO_INCREMENTAL=0 \
+      CARGO_PROFILE_DEV_DEBUG=0 \
+      CARGO_PROFILE_TEST_DEBUG=0 \
       CARGO_TARGET_DIR="$target_dir" \
       cargo build -j 2 -p frankenengine-engine --bin frankenctl
+  elif [[ "${GITHUB_ACTIONS:-}" == "true" || -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    RUSTUP_TOOLCHAIN="$toolchain" \
+      CARGO_INCREMENTAL=0 \
+      CARGO_PROFILE_DEV_DEBUG=0 \
+      CARGO_PROFILE_TEST_DEBUG=0 \
+      CARGO_TARGET_DIR="$target_dir" \
+      cargo build -p frankenengine-engine --bin frankenctl # rch-cargo-allow: explicit CI/local opt-in fallback when rch is absent
   else
-    CARGO_TARGET_DIR="$target_dir" cargo build -p frankenengine-engine --bin frankenctl
+    echo "ERROR: rch is required to build frankenctl (set FRANKENCTL_BIN or FRANKEN_ALLOW_LOCAL_CARGO=1)" >&2
+    exit 2
   fi
   frankenctl_bin="${target_dir}/debug/frankenctl"
 fi

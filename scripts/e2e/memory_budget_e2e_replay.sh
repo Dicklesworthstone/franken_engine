@@ -17,12 +17,26 @@ MANIFEST="$ARTIFACTS_DIR/run_manifest.json"
 REPLAY_LOG="$ARTIFACTS_DIR/replay_$(date -u +%Y%m%dT%H%M%SZ).jsonl"
 REPLAY_OUTPUT="$ARTIFACTS_DIR/replay_memory_budget_adversarial_output.txt"
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 RCH_BIN="${RCH_BIN:-rch}"
 RCH_VISIBILITY="${RCH_VISIBILITY:-verbose}"
 RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS="${RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS:-600}"
 RCH_PRIORITY="${RCH_PRIORITY:-low}"
-RCH_CARGO_ENV=(CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=1)
+TOOLCHAIN="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${REPO_ROOT}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
+RCH_CARGO_ENV=(
+    "RUSTUP_TOOLCHAIN=${TOOLCHAIN}"
+    CARGO_INCREMENTAL=0
+    CARGO_PROFILE_DEV_DEBUG=0
+    CARGO_PROFILE_TEST_DEBUG=0
+    CARGO_BUILD_JOBS=1
+)
 TEST_TARGET="memory_budget_adversarial"
+
+if ! command -v "$RCH_BIN" >/dev/null 2>&1; then
+    echo "Error: rch binary not found: $RCH_BIN" >&2
+    exit 2
+fi
 
 if [[ ! -d "$ARTIFACTS_DIR" ]]; then
     echo "Error: artifacts directory not found: $ARTIFACTS_DIR"
@@ -49,9 +63,9 @@ jq -e '.schema_version == "franken-engine.memory-budget-e2e.v2"' "$MANIFEST" >/d
 jq -e --arg target "$TEST_TARGET" '.test_target == $target' "$MANIFEST" >/dev/null
 
 RUN_COMMAND=(
-    "$RCH_BIN" exec -- env
+    "$RCH_BIN" exec --require-remote -- env
     "${RCH_CARGO_ENV[@]}"
-    cargo test -p frankenengine-engine --test "$TEST_TARGET" -- --nocapture
+    cargo test -p frankenengine-engine --test "$TEST_TARGET" -- --nocapture # rch-cargo-allow: element of rch exec RUN_COMMAND array
 )
 
 python3 - "$REPLAY_LOG" "$ARTIFACTS_DIR" << 'PY'

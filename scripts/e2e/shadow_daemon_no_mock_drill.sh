@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
 
 # Authoritative no-mock shadow-daemon lifecycle drill (bd-nil04).
@@ -250,13 +250,67 @@ with open(f"{capture}/shadow_run_id.txt", "w", encoding="utf-8") as handle:
 PYEOF
 
 # --- 3. Drive the real composer through the harness --------------------------
-record "cargo test -p frankenengine-engine --test shadow_daemon_no_mock_drill_bd_nil04"
-# cargo test executes with the crate directory as CWD, so relative paths from
-# this script would not resolve inside the harness.
+# The harness reads local capture files ($SHADOW_NO_MOCK_CAPTURE_DIR) and writes
+# local evidence ($SHADOW_NO_MOCK_OUTPUT_ROOT), so when rch is used we compile
+# the test binary remotely via rch exec --require-remote (--no-run) and run the
+# synced binary locally against the real harvested capture.
+TOOLCHAIN="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${PROJECT_ROOT}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
 export SHADOW_NO_MOCK_CAPTURE_DIR="$PROJECT_ROOT/$CAPTURE_DIR"
 export SHADOW_NO_MOCK_OUTPUT_ROOT="$PROJECT_ROOT/$OUTPUT_ROOT"
-if ! cargo test -p frankenengine-engine --test shadow_daemon_no_mock_drill_bd_nil04 -- --nocapture; then
-    fail_closed "composer harness assertions failed; see test output"
+
+if [[ -n "${SHADOW_NO_MOCK_TEST_BIN:-}" && -x "${SHADOW_NO_MOCK_TEST_BIN}" ]]; then
+    record "${SHADOW_NO_MOCK_TEST_BIN} --nocapture"
+    if ! "${SHADOW_NO_MOCK_TEST_BIN}" --nocapture; then
+        fail_closed "composer harness assertions failed; see test output"
+    fi
+elif command -v rch >/dev/null 2>&1 && [[ "${GITHUB_ACTIONS:-}" != "true" ]]; then
+    record "rch exec --require-remote -- env RUSTUP_TOOLCHAIN=${TOOLCHAIN} CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo test --no-run -p frankenengine-engine --test shadow_daemon_no_mock_drill_bd_nil04" # rch-cargo-allow: command log record
+    BUILD_JSON="$CAPTURE_DIR/cargo_build_messages.jsonl"
+    if ! rch exec --require-remote -- env \
+        "RUSTUP_TOOLCHAIN=${TOOLCHAIN}" \
+        CARGO_INCREMENTAL=0 \
+        CARGO_PROFILE_DEV_DEBUG=0 \
+        CARGO_PROFILE_TEST_DEBUG=0 \
+        cargo test --no-run --message-format=json -p frankenengine-engine --test shadow_daemon_no_mock_drill_bd_nil04 \
+        >"$BUILD_JSON"; then
+        fail_closed "remote rch build of shadow_daemon_no_mock_drill_bd_nil04 failed"
+    fi
+    TEST_BIN="$(python3 - "$BUILD_JSON" <<'PYEOF'
+import json, sys
+exe = ""
+with open(sys.argv[1], encoding="utf-8", errors="replace") as fh:
+    for line in fh:
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if (
+            msg.get("reason") == "compiler-artifact"
+            and (msg.get("target") or {}).get("name") == "shadow_daemon_no_mock_drill_bd_nil04"
+            and msg.get("executable")
+        ):
+            exe = msg["executable"]
+print(exe)
+PYEOF
+)"
+    if [[ -z "$TEST_BIN" || ! -x "$TEST_BIN" ]]; then
+        fail_closed "synced test binary not found after rch build: ${TEST_BIN:-<empty>} (pass SHADOW_NO_MOCK_TEST_BIN or set FRANKEN_ALLOW_LOCAL_CARGO=1)"
+    fi
+    record "${TEST_BIN} --nocapture"
+    if ! "$TEST_BIN" --nocapture; then
+        fail_closed "composer harness assertions failed; see test output"
+    fi
+elif [[ "${GITHUB_ACTIONS:-}" == "true" || -n "${CI:-}" || "${FRANKEN_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+    record "cargo test -p frankenengine-engine --test shadow_daemon_no_mock_drill_bd_nil04" # rch-cargo-allow: command log record
+    if ! RUSTUP_TOOLCHAIN="${TOOLCHAIN}" CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+        cargo test -p frankenengine-engine --test shadow_daemon_no_mock_drill_bd_nil04 -- --nocapture; then # rch-cargo-allow: explicit CI/local opt-in fallback when rch is absent
+        fail_closed "composer harness assertions failed; see test output"
+    fi
+else
+    fail_closed "rch is required to build shadow_daemon_no_mock_drill_bd_nil04 (set SHADOW_NO_MOCK_TEST_BIN or FRANKEN_ALLOW_LOCAL_CARGO=1)"
 fi
 
 echo "authoritative no-mock drill complete: evidence at $OUTPUT_ROOT/drill_evidence.json" >&2

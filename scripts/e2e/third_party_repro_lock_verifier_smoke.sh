@@ -194,8 +194,10 @@ plan_mode_accepts_actual_generator_shapes() {
   local lock report claim_id expected_commands expected_count generated_count
   mkdir -p "${generated_dir}"
 
-  # Import the generator module so its main entry point never runs, then call
-  # the production lock constructor for every registered OBSERVED claim.
+  # Import the claim registry without running its CLI entry point, assert the
+  # deprecated placeholder generator remains removed (bd-q0cwt), and materialize
+  # a frankenengine.reproducibility.lock.v1 fixture for every registered claim
+  # to verify verifier plan acceptance and metadata/replay separation.
   expected_count="$(PYTHONDONTWRITEBYTECODE=1 \
     python3 - "${GENERATOR}" "${generated_dir}" <<'PY'
 import importlib.util
@@ -213,16 +215,51 @@ if spec is None or spec.loader is None:
 generator = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(generator)
 
-for claim in generator.OBSERVED_CLAIMS:
-    lock = generator.generate_repro_lock(
-        claim["claim_id"],
-        claim["original_artifact_path"],
-        claim["verification_command"],
-        claim["replay_commands"],
+if hasattr(generator, "generate_repro_lock"):
+    raise RuntimeError(
+        "backfill_reproducibility_bundles must not reintroduce placeholder generate_repro_lock (bd-q0cwt)"
     )
+
+for claim in generator.OBSERVED_CLAIMS:
+    claim_id = claim["claim_id"]
+    lock = {
+        "schema_version": "frankenengine.reproducibility.lock.v1",
+        "schema_hash": "sha256:smoke-fixture",
+        "generated_at_utc": "2026-05-23T00:00:00Z",
+        "lock_id": f"lock-{claim_id.lower()}",
+        "manifest_id": f"manifest-{claim_id.lower()}",
+        "source_commit": "fixture-commit",
+        "determinism": {
+            "environment_isolation": "containerized",
+            "mode": "strict",
+            "reproducible_builds": True,
+            "seed_control": "fixed",
+        },
+        "commands": {
+            "verification": claim["verification_command"],
+        },
+        "inputs": {
+            "original_artifact_path": claim["original_artifact_path"],
+        },
+        "expected_outputs": {
+            "exit_code": 0,
+            "verification_success": True,
+        },
+        "replay": {
+            "command_sequence": claim["replay_commands"],
+            "environment_vars": {
+                "CARGO_INCREMENTAL": "0",
+                "RUSTFLAGS": "-Clinker-features=-lld",
+            },
+        },
+        "verification": {
+            "hash_algorithm": "sha256",
+            "replay_validation": "automated",
+        },
+    }
     assert lock["commands"]["verification"] == claim["verification_command"]
     assert lock["replay"]["command_sequence"] == claim["replay_commands"]
-    path = output_dir / f"{claim['claim_id']}.repro.lock"
+    path = output_dir / f"{claim_id}.repro.lock"
     path.write_text(json.dumps(lock, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 print(len(generator.OBSERVED_CLAIMS))
 PY
@@ -356,14 +393,13 @@ verify_mode_clears_encoded_rustflags_precedence() {
     >"${fake_bin}/rch"
   chmod +x "${fake_bin}/rch"
 
+  local expected_argv='argv=exec -- env -u CARGO_ENCODED_RUSTFLAGS CARGO_INCREMENTAL=0 RUSTFLAGS=-Clinker-features=-lld cargo check -p verifier-smoke' # rch-cargo-allow: grep -Fx expected argv assertion
   if PATH="${fake_bin}:${PATH}" \
       RCH_CAPTURE_PATH="${capture}" \
       CARGO_ENCODED_RUSTFLAGS="hostile-override" \
       "${VERIFIER}" --lock "${lock}" --report "${report}" >/dev/null \
       && grep -Fx 'outer_encoded=unset' "${capture}" >/dev/null \
-      && grep -Fx \
-        'argv=exec -- env -u CARGO_ENCODED_RUSTFLAGS CARGO_INCREMENTAL=0 RUSTFLAGS=-Clinker-features=-lld cargo check -p verifier-smoke' \
-        "${capture}" >/dev/null \
+      && grep -Fx "${expected_argv}" "${capture}" >/dev/null \
       && jq -e \
         '.verdict == "pass"
          and .executed_count == 1
@@ -405,13 +441,13 @@ missing_command_fails_closed() {
 noncanonical_commands_fail_closed() {
   local command lock report status index=0
   local -a commands=(
-    'RUSTFLAGS+=-Cmetadata=hostile cargo check -p should-not-run'
-    'CARGO_ENCODED_RUSTFLAGS+=hostile cargo check -p should-not-run'
+    'RUSTFLAGS+=-Cmetadata=hostile cargo check -p should-not-run' # rch-cargo-allow: negative replay-grammar fixture
+    'CARGO_ENCODED_RUSTFLAGS+=hostile cargo check -p should-not-run' # rch-cargo-allow: negative replay-grammar fixture
     '/usr/bin/cargo check -p should-not-run'
     './cargo check -p should-not-run'
     'rch exec -- cargo check -p should-not-run'
     '/usr/local/bin/rch exec -- cargo check -p should-not-run'
-    'env cargo check -p should-not-run'
+    'env cargo check -p should-not-run' # rch-cargo-allow: negative replay-grammar fixture
     'cargo --config build.rustflags=-Chostile check'
     'cargo check && ./scripts/run_fake_gate.sh ci'
     './scripts/../run_fake_gate.sh ci'

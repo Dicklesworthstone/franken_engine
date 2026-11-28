@@ -4,6 +4,7 @@
 //! multi-scope enforcement, throttle/reject behavior, receipt auditing,
 //! and manifest generation.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

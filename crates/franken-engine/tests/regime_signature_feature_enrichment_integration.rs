@@ -3,6 +3,7 @@
 //! Covers serde roundtrips, signature extraction, L1/cosine metrics,
 //! regime classification, state chart construction, edge cases,
 //! content-hash determinism, and constant validation.
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

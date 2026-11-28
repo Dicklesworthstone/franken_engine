@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::capability_token::PrincipalId;
 use frankenengine_engine::engine_object_id::{self, EngineObjectId, ObjectDomain};
 use frankenengine_engine::hash_tiers::ContentHash;

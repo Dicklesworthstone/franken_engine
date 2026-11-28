@@ -6,6 +6,7 @@
 //! is_revoked, lookup, audited lookup, audit events, drain, event_counts),
 //! schema helpers, and cross-cutting integration scenarios.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::assertions_on_constants,

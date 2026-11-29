@@ -4840,13 +4840,6 @@ impl InterpreterCore {
                 .map_err(|_| self.memory_budget_error(u64::MAX, self.heap_object_count_u32()))?;
 
             let budget_limit = self.config.instruction_budget;
-            let jit_hot_threshold = self.jit_hot_threshold;
-            let mut call_base = self
-                .jit_function_call_counts
-                .get(&func_idx)
-                .copied()
-                .unwrap_or(0);
-            let mut call_delta = 0u64;
             let mut exec_ticks = self.instructions_executed;
             let mut local_regs = [const { Value::Undefined }; 32];
 
@@ -4859,9 +4852,6 @@ impl InterpreterCore {
                     .is_some_and(crate::checkpoint::CancellationToken::is_cancelled)
                 {
                     self.instructions_executed = exec_ticks;
-                    if call_delta > 0 {
-                        *self.jit_function_call_counts.entry(func_idx).or_insert(0) += call_delta;
-                    }
                     return Err(InterpreterError::Cancelled);
                 }
                 merged.clear();
@@ -4876,10 +4866,6 @@ impl InterpreterCore {
                             .is_some_and(crate::checkpoint::CancellationToken::is_cancelled)
                     {
                         self.instructions_executed = exec_ticks;
-                        if call_delta > 0 {
-                            *self.jit_function_call_counts.entry(func_idx).or_insert(0) +=
-                                call_delta;
-                        }
                         return Err(InterpreterError::Cancelled);
                     }
                     run_count += 1;
@@ -5118,18 +5104,33 @@ impl InterpreterCore {
                                         rel_ip += 1;
                                     }
                                     Op::Jump => {
-                                        rel_ip = (op.payload as usize) - start;
+                                        let target = (op.payload as usize) - start;
+                                        // Taken backedges update canonical loop counters
+                                        // and may emit promotion events. Discard this
+                                        // local-only speculation before replaying them.
+                                        if target < rel_ip {
+                                            break;
+                                        }
+                                        rel_ip = target;
                                     }
                                     Op::JumpIf => {
                                         if local_regs[usize::from(op.lhs)].is_truthy() {
-                                            rel_ip = (op.payload as usize) - start;
+                                            let target = (op.payload as usize) - start;
+                                            if target < rel_ip {
+                                                break;
+                                            }
+                                            rel_ip = target;
                                         } else {
                                             rel_ip += 1;
                                         }
                                     }
                                     Op::JumpIfNullish => {
                                         if local_regs[usize::from(op.lhs)].is_nullish() {
-                                            rel_ip = (op.payload as usize) - start;
+                                            let target = (op.payload as usize) - start;
+                                            if target < rel_ip {
+                                                break;
+                                            }
+                                            rel_ip = target;
                                         } else {
                                             rel_ip += 1;
                                         }
@@ -5176,13 +5177,6 @@ impl InterpreterCore {
                                 if let Some(ord) = ord {
                                     // Charge exact trampoline CallMethod + body + Halt ticks.
                                     exec_ticks += step_count + CALLBACK_TRAMPOLINE_STEPS;
-                                    call_delta += 1;
-                                    let total_calls = call_base.wrapping_add(call_delta);
-                                    if total_calls == jit_hot_threshold {
-                                        self.instructions_executed = exec_ticks;
-                                        self.emit_tier_promotion_event(func_idx, total_calls);
-                                        self.emit_tier_promotion_event(func_idx, total_calls);
-                                    }
                                     Some(ord)
                                 } else {
                                     None
@@ -5197,13 +5191,11 @@ impl InterpreterCore {
                         let ordering = if let Some(ord) = fast_ord {
                             ord
                         } else {
-                            // Flush batched ticks & call count before canonical fallback.
+                            // Flush batched ticks before canonical fallback. Both
+                            // callback wrappers use CallMethod, which does not record
+                            // ordinary Call hotness; do not invent function counters
+                            // or promotion events for a successful fast comparison.
                             self.instructions_executed = exec_ticks;
-                            if call_delta > 0 {
-                                *self.jit_function_call_counts.entry(func_idx).or_insert(0) +=
-                                    call_delta;
-                                call_delta = 0;
-                            }
                             let ord = self.sort_compare(
                                 module,
                                 comparator,
@@ -5215,11 +5207,6 @@ impl InterpreterCore {
                                 sort_label = sort_label.join(label);
                             }
                             exec_ticks = self.instructions_executed;
-                            call_base = self
-                                .jit_function_call_counts
-                                .get(&func_idx)
-                                .copied()
-                                .unwrap_or(0);
                             ord
                         };
                         if ordering == std::cmp::Ordering::Greater {
@@ -5238,9 +5225,6 @@ impl InterpreterCore {
                 width = width.saturating_mul(2);
             }
             self.instructions_executed = exec_ticks;
-            if call_delta > 0 {
-                *self.jit_function_call_counts.entry(func_idx).or_insert(0) += call_delta;
-            }
             if sort_label != Label::Public {
                 self.join_into_pending_hostcall_result_label(Some(sort_label))?;
             }
@@ -5342,6 +5326,192 @@ mod tests {
     }
 
     #[test]
+    fn fast_leaf_sort_preserves_callback_hotness_and_backedge_events() {
+        use crate::baseline_interpreter::ClosureValue;
+        use crate::hash_tiers::ContentHash;
+        use crate::ifc_artifacts::Label;
+        use crate::ir_contract::{Ir3FunctionDesc, Ir3Instruction as I, Ir3Module};
+
+        for branch in [
+            "plain",
+            "jump",
+            "jump-if",
+            "nullish",
+            "untaken",
+            "self-loop",
+        ] {
+            let body = match branch {
+                "plain" => vec![],
+                "jump" => vec![
+                    I::LoadInt { dst: 2, value: 2 },
+                    I::LoadInt { dst: 3, value: 1 },
+                    I::Sub {
+                        dst: 2,
+                        lhs: 2,
+                        rhs: 3,
+                    },
+                    I::JumpIf { cond: 2, target: 6 },
+                    I::Jump { target: 7 },
+                    I::Jump { target: 3 },
+                ],
+                "jump-if" => vec![
+                    I::LoadInt { dst: 2, value: 2 },
+                    I::LoadInt { dst: 3, value: 1 },
+                    I::Sub {
+                        dst: 2,
+                        lhs: 2,
+                        rhs: 3,
+                    },
+                    I::JumpIf { cond: 2, target: 3 },
+                ],
+                "nullish" => vec![
+                    I::LoadNull { dst: 2 },
+                    I::Jump { target: 5 },
+                    I::LoadBool {
+                        dst: 2,
+                        value: false,
+                    },
+                    I::Jump { target: 6 },
+                    I::JumpIfNullish { cond: 2, target: 3 },
+                ],
+                "untaken" => vec![
+                    I::LoadBool {
+                        dst: 2,
+                        value: false,
+                    },
+                    I::JumpIf { cond: 2, target: 1 },
+                    I::JumpIfNullish { cond: 2, target: 1 },
+                ],
+                "self-loop" => vec![
+                    I::LoadNull { dst: 2 },
+                    I::JumpIfNullish { cond: 2, target: 2 },
+                ],
+                _ => unreachable!(),
+            };
+            let mut module = Ir3Module::new(ContentHash::compute(b"sort-jit"), "sort-jit");
+            module.instructions.push(I::Halt);
+            module.instructions.extend(body);
+            module.instructions.extend([
+                I::Sub {
+                    dst: 2,
+                    lhs: 0,
+                    rhs: 1,
+                },
+                I::Return { value: 2 },
+            ]);
+            module.function_table = vec![
+                Ir3FunctionDesc {
+                    entry: 0,
+                    arity: 0,
+                    frame_size: 4,
+                    name: Some("main".to_string()),
+                    is_generator: false,
+                    rest_param_index: None,
+                },
+                Ir3FunctionDesc {
+                    entry: 1,
+                    arity: 2,
+                    frame_size: 4,
+                    name: Some("cmp".to_string()),
+                    is_generator: false,
+                    rest_param_index: None,
+                },
+            ];
+            for closure in [false, true] {
+                for isolated in [false, true] {
+                    for mixed_operands in [false, true] {
+                        for budget in [70, 1_000] {
+                            let make_core = || {
+                                let mut config = InterpreterConfig::quickjs_defaults();
+                                config.instruction_budget = budget;
+                                config.granted_capabilities = test_capabilities();
+                                let mut core = InterpreterCore::new(config, "sort-jit");
+                                let comparator = if closure {
+                                    let previous = core.closures_memory_bytes();
+                                    core.closures.push(ClosureValue {
+                                        function_index: 1,
+                                        captured_env: core.scope_chain.snapshot(),
+                                    });
+                                    core.record_closure_program_provenance(0, &module);
+                                    core.apply_closures_memory_delta(previous).unwrap();
+                                    Value::Closure(0)
+                                } else {
+                                    Value::Function(1)
+                                };
+                                if isolated {
+                                    // Public provenance is admitted by the fast sorter,
+                                    // but selects the isolated callback wrapper.
+                                    core.replace_pending_hostcall_result_label(Some(Label::Public))
+                                        .unwrap();
+                                }
+                                core.jit_set_hot_threshold(2);
+                                core.jit_function_call_counts.insert(1, 1);
+                                (core, comparator)
+                            };
+                            let (mut fast, comparator) = make_core();
+                            let (mut canonical, reference_comparator) = make_core();
+                            let mut elements: Vec<_> = (1..=16).rev().map(Value::Int).collect();
+                            if mixed_operands {
+                                // Run fast numeric comparisons both before and after
+                                // a comparison needing canonical string conversion.
+                                elements[4] = Value::str("12");
+                            }
+                            let fast_result = fast
+                                .try_fast_merge_sort_with_leaf_comparator(
+                                    &module,
+                                    &comparator,
+                                    elements.clone(),
+                                    &Label::Public,
+                                )
+                                .map(|sorted| sorted.expect("eligible scalar comparator"));
+                            let reference_result = canonical.merge_sort_with_comparator(
+                                &module,
+                                &reference_comparator,
+                                elements,
+                                &Label::Public,
+                            );
+                            assert_eq!(
+                                fast_result, reference_result,
+                                "{branch}: closure={closure}, isolated={isolated}, mixed={mixed_operands}, budget={budget}"
+                            );
+                            assert_eq!(fast.instructions_executed, canonical.instructions_executed);
+                            assert_eq!(
+                                fast.jit_function_call_counts,
+                                canonical.jit_function_call_counts
+                            );
+                            assert_eq!(fast.jit_get_function_call_count(1), 1);
+                            assert_eq!(fast.jit_get_statistics(), canonical.jit_get_statistics());
+                            for ip in 0..module.instructions.len() {
+                                assert_eq!(
+                                    fast.jit_get_loop_iteration_count(ip),
+                                    canonical.jit_get_loop_iteration_count(ip),
+                                    "{branch}: loop counter at {ip}"
+                                );
+                            }
+                            if matches!(branch, "jump" | "jump-if" | "nullish") {
+                                assert!(canonical.jit_loop_iteration_counts.len() > 0);
+                            }
+                            if branch == "self-loop" {
+                                // Canonical backedges are strictly backward: a
+                                // taken branch to itself exhausts fuel without
+                                // inventing loop hotness.
+                                assert!(reference_result.is_err());
+                                assert_eq!(canonical.jit_loop_iteration_counts.len(), 0);
+                            }
+                            assert_eq!(fast.events, canonical.events);
+                            assert_eq!(fast.general_event_bytes, canonical.general_event_bytes);
+                            assert_eq!(fast.dropped_event_count, canonical.dropped_event_count);
+                            assert_eq!(fast.nondeterminism_trace, canonical.nondeterminism_trace);
+                            assert_eq!(fast.json_parse_temporary_bytes, 0);
+                            assert_eq!(canonical.json_parse_temporary_bytes, 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn fast_leaf_sort_comparator_preserves_exact_budget_refusals() {
         use crate::baseline_interpreter::InterpreterError;
         use crate::hash_tiers::ContentHash;
@@ -5353,8 +5523,7 @@ mod tests {
         // against the canonical callback path: both public execution tiers
         // otherwise enter the same optimized Array.sort implementation.
         for body_steps in [2usize, 63, 64] {
-            let mut module =
-                Ir3Module::new(ContentHash::compute(b"sort-budget"), "sort-budget");
+            let mut module = Ir3Module::new(ContentHash::compute(b"sort-budget"), "sort-budget");
             module.instructions.push(Ir3Instruction::Halt);
             for _ in 2..body_steps {
                 module
@@ -5394,12 +5563,7 @@ mod tests {
                 InterpreterConfig::v8_defaults(),
             ] {
                 for initial_ticks in [0u64, 17, u64::MAX - 65] {
-                    for remaining in [
-                        call_ticks - 2,
-                        call_ticks - 1,
-                        call_ticks,
-                        call_ticks + 1,
-                    ] {
+                    for remaining in [call_ticks - 2, call_ticks - 1, call_ticks, call_ticks + 1] {
                         let budget = initial_ticks.saturating_add(remaining);
                         let make_core = || {
                             let mut config = profile.clone();
@@ -5570,7 +5734,9 @@ mod tests {
                         committed_prefix,
                         "{kind}, cached={cached}, prefix={committed_prefix}"
                     );
-                    let actual = fast.run_loop_labeled(&module).expect_err("fast fallback OOM");
+                    let actual = fast
+                        .run_loop_labeled(&module)
+                        .expect_err("fast fallback OOM");
                     let expected = reference.run_loop_labeled(&module).expect_err("Tier-R OOM");
                     assert!(matches!(
                         expected,
@@ -5590,8 +5756,7 @@ mod tests {
                         reference.estimated_memory_bytes()
                     );
                     assert_eq!(
-                        fast.nondeterminism_trace,
-                        reference.nondeterminism_trace,
+                        fast.nondeterminism_trace, reference.nondeterminism_trace,
                         "a refused read must be witnessed only by Tier R: {kind}, cached={cached}, prefix={committed_prefix}"
                     );
                 }

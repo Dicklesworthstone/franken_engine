@@ -1973,6 +1973,10 @@ impl InterpreterCore {
                     if dst >= frame_limit {
                         break;
                     }
+                    // Resolution is speculative until the destination write
+                    // fits. On refusal Tier R retries this IP and owns its
+                    // witness, including the failing instruction's event.
+                    let mut read_witness = self.nondeterminism_trace.deterministic_witness;
                     let Some(gid) = global_id else {
                         break;
                     };
@@ -1999,9 +2003,7 @@ impl InterpreterCore {
                                 .and_then(|obj| obj.properties.get_ordinary_slot(*slot))
                                 .and_then(copy_fast_value);
                             if let Some(val) = val_opt {
-                                witness.fold_into(
-                                    &mut self.nondeterminism_trace.deterministic_witness,
-                                );
+                                witness.fold_into(&mut read_witness);
                                 Some(val)
                             } else {
                                 None
@@ -2035,13 +2037,14 @@ impl InterpreterCore {
                         else {
                             break;
                         };
-                        witness.fold_into(&mut self.nondeterminism_trace.deterministic_witness);
+                        witness.fold_into(&mut read_witness);
                         *ic_slot = populated;
                         val
                     };
                     if !write_any_reg!(dst, val) {
                         break;
                     }
+                    self.nondeterminism_trace.deterministic_witness = read_witness;
                     // Global LoadName = 1 dispatch + 2 reflect_observe_selected_property ticks.
                     exec_ticks += 3;
                     tier_i_ops += 1;
@@ -2823,6 +2826,10 @@ impl InterpreterCore {
                     if dst >= frame_limit || obj_reg >= frame_limit || key_reg >= frame_limit {
                         break;
                     }
+                    // Commit the read's evidence only after its register write.
+                    // A string result may exceed the memory budget even when
+                    // the receiver/key lookup and inline cache were valid.
+                    let mut read_witness = self.nondeterminism_trace.deterministic_witness;
                     let obj_kind = match &self.registers.value[base + obj_reg] {
                         Value::Object(oid) => Some(*oid),
                         Value::Str(_) => None,
@@ -2861,16 +2868,10 @@ impl InterpreterCore {
                                         .and_then(filter_read);
                                     if v.is_some() {
                                         if *last_obj_id == oid {
-                                            witness.fold_into(
-                                                &mut self
-                                                    .nondeterminism_trace
-                                                    .deterministic_witness,
-                                            );
+                                            witness.fold_into(&mut read_witness);
                                         } else if let Some(k) = key.as_str() {
                                             fold_own_string_property_found(
-                                                &mut self
-                                                    .nondeterminism_trace
-                                                    .deterministic_witness,
+                                                &mut read_witness,
                                                 k,
                                                 oid,
                                             );
@@ -2896,9 +2897,7 @@ impl InterpreterCore {
                                             && let Some(k) = entry.key.as_str()
                                         {
                                             fold_own_string_property_found(
-                                                &mut self
-                                                    .nondeterminism_trace
-                                                    .deterministic_witness,
+                                                &mut read_witness,
                                                 k,
                                                 oid,
                                             );
@@ -2971,16 +2970,10 @@ impl InterpreterCore {
                                     };
                                     if let Some(resolved_val) = resolved {
                                         if let Some(w) = witness {
-                                            w.fold_into(
-                                                &mut self
-                                                    .nondeterminism_trace
-                                                    .deterministic_witness,
-                                            );
+                                            w.fold_into(&mut read_witness);
                                         } else if let Some(k) = key.as_str() {
                                             fold_string_property_found_at_depth(
-                                                &mut self
-                                                    .nondeterminism_trace
-                                                    .deterministic_witness,
+                                                &mut read_witness,
                                                 k,
                                                 oid,
                                                 1,
@@ -3023,11 +3016,7 @@ impl InterpreterCore {
                                         break;
                                     };
                                     if let Some(k) = key_owned.as_str() {
-                                        fold_own_string_property_found(
-                                            &mut self.nondeterminism_trace.deterministic_witness,
-                                            k,
-                                            oid,
-                                        );
+                                        fold_own_string_property_found(&mut read_witness, k, oid);
                                     }
                                     val
                                 } else if let Some(val) =
@@ -3038,12 +3027,10 @@ impl InterpreterCore {
                                         ..
                                     } = *ic_slot
                                     {
-                                        w.fold_into(
-                                            &mut self.nondeterminism_trace.deterministic_witness,
-                                        );
+                                        w.fold_into(&mut read_witness);
                                     } else if let Some(k) = key_owned.as_str() {
                                         fold_string_property_found_at_depth(
-                                            &mut self.nondeterminism_trace.deterministic_witness,
+                                            &mut read_witness,
                                             k,
                                             oid,
                                             1,
@@ -3088,11 +3075,7 @@ impl InterpreterCore {
                             else {
                                 break;
                             };
-                            fold_own_index_property_found(
-                                &mut self.nondeterminism_trace.deterministic_witness,
-                                idx,
-                                oid,
-                            );
+                            fold_own_index_property_found(&mut read_witness, idx, oid);
                             if !write_any_reg!(dst, val) {
                                 break;
                             }
@@ -3162,11 +3145,7 @@ impl InterpreterCore {
                                     };
                                     if let Some(resolved_val) = resolved {
                                         if let Some(w) = witness {
-                                            w.fold_into(
-                                                &mut self
-                                                    .nondeterminism_trace
-                                                    .deterministic_witness,
-                                            );
+                                            w.fold_into(&mut read_witness);
                                         }
                                         Some(resolved_val)
                                     } else {
@@ -3189,9 +3168,7 @@ impl InterpreterCore {
                                     ..
                                 } = *ic_slot
                                 {
-                                    w.fold_into(
-                                        &mut self.nondeterminism_trace.deterministic_witness,
-                                    );
+                                    w.fold_into(&mut read_witness);
                                 }
                                 val
                             };
@@ -3204,6 +3181,7 @@ impl InterpreterCore {
                             ip += 1;
                         }
                     }
+                    self.nondeterminism_trace.deterministic_witness = read_witness;
                 }
                 Op::SetProperty | Op::SetPropertySloppy => {
                     let obj_reg = usize::from(op.dst);
@@ -5259,6 +5237,153 @@ mod tests {
             core_i.tier_i_specialized_instructions_executed > 0,
             "expected specialized Tier-I execution for:\n{source}"
         );
+    }
+
+    #[test]
+    fn fast_property_read_memory_refusal_preserves_tier_r_witness() {
+        use crate::baseline_interpreter::InterpreterError;
+        use crate::ir_contract::Ir3Instruction;
+
+        // A refused fast read is retried at the same IP by Tier R. Exercise
+        // both an empty quantum and a quantum with an already committed read,
+        // with cold and populated ICs, so only the refused read is discarded.
+        for kind in ["own", "index", "prototype", "global"] {
+            for cached in [false, true] {
+                for committed_prefix in [false, true] {
+                    let mut module = lower_script("0;");
+                    module.function_table.clear();
+                    module.constant_pool = vec!["payload".into()];
+                    module.instructions.clear();
+                    if committed_prefix {
+                        module.instructions.push(Ir3Instruction::GetProperty {
+                            obj: 4,
+                            key: 5,
+                            dst: 3,
+                        });
+                    }
+                    module.instructions.push(if kind == "global" {
+                        Ir3Instruction::LoadName {
+                            dst: 0,
+                            name_pool_index: 0,
+                            allow_missing: false,
+                        }
+                    } else {
+                        Ir3Instruction::GetProperty {
+                            obj: 1,
+                            key: 2,
+                            dst: 0,
+                        }
+                    });
+                    module.instructions.push(Ir3Instruction::Jump { target: 0 });
+                    let program = CompactTier1Program::compile(&module).expect("read loop plan");
+                    let quantum = program.fast_loop_quantum_at(0).expect("read loop quantum");
+                    let payload = Value::str("payload".repeat(512));
+                    let make_core = || {
+                        let mut config = InterpreterConfig::quickjs_defaults();
+                        config.instruction_budget = 100_000;
+                        config.granted_capabilities = test_capabilities();
+                        let mut core = InterpreterCore::new(config, "read-refusal");
+                        let receiver = match kind {
+                            "global" => {
+                                core.inject_runtime_globals().expect("runtime globals");
+                                let global =
+                                    core.name_resolving_global_object().expect("global object");
+                                core.set_object_property(
+                                    global,
+                                    "payload".to_string(),
+                                    payload.clone(),
+                                )
+                                .expect("global payload");
+                                Value::Object(global)
+                            }
+                            "index" => Value::Object(
+                                core.alloc_array_from_values(std::slice::from_ref(&payload))
+                                    .expect("array payload"),
+                            ),
+                            _ => {
+                                let object = core
+                                    .alloc_object_with_properties(&[("payload", payload.clone())])
+                                    .expect("object payload");
+                                if kind == "prototype" {
+                                    Value::Object(
+                                        core.alloc_object_with_prototype(Some(object))
+                                            .expect("inheriting receiver"),
+                                    )
+                                } else {
+                                    Value::Object(object)
+                                }
+                            }
+                        };
+                        core.set_reg(1, receiver);
+                        core.set_reg(
+                            2,
+                            if kind == "index" {
+                                Value::Int(0)
+                            } else {
+                                Value::str("payload")
+                            },
+                        );
+                        let prefix = core
+                            .alloc_object_with_properties(&[("value", Value::Int(7))])
+                            .expect("committed-prefix object");
+                        core.set_reg(4, Value::Object(prefix));
+                        core.set_reg(5, Value::str("value"));
+                        core.sync_estimated_memory_bytes()
+                            .expect("fixture accounting");
+                        if cached {
+                            core.config.instruction_budget = core
+                                .instructions_executed
+                                .saturating_add(u64::from(quantum.max_iter_cost));
+                            assert!(core.execute_hoisted_fast_tarjan_quantum(
+                                &module, &program, quantum, &mut None,
+                            ));
+                            assert_eq!(core.ip, 0, "warm exactly one loop iteration");
+                            assert_eq!(core.registers.value[0], payload);
+                            core.set_reg(0, Value::Undefined);
+                            core.config.instruction_budget = 100_000;
+                        }
+                        core.config.max_total_memory_bytes = core
+                            .estimated_memory_bytes()
+                            .saturating_add(InterpreterCore::estimate_value_bytes(&payload))
+                            .saturating_sub(1);
+                        core
+                    };
+                    let mut fast = make_core();
+                    let mut reference = make_core();
+                    assert_eq!(
+                        fast.execute_hoisted_fast_tarjan_quantum(
+                            &module, &program, quantum, &mut None,
+                        ),
+                        committed_prefix,
+                        "{kind}, cached={cached}, prefix={committed_prefix}"
+                    );
+                    let actual = fast.run_loop_labeled(&module).expect_err("fast fallback OOM");
+                    let expected = reference.run_loop_labeled(&module).expect_err("Tier-R OOM");
+                    assert!(matches!(
+                        expected,
+                        InterpreterError::MemoryBudgetExceeded { .. }
+                    ));
+                    assert_eq!(
+                        actual, expected,
+                        "{kind}, cached={cached}, prefix={committed_prefix}"
+                    );
+                    assert_eq!(fast.ip, reference.ip);
+                    assert_eq!(fast.instructions_executed, reference.instructions_executed);
+                    assert_eq!(fast.registers.value, reference.registers.value);
+                    assert_eq!(fast.register_labels, reference.register_labels);
+                    assert_eq!(fast.seed_epoch, reference.seed_epoch);
+                    assert_eq!(
+                        fast.estimated_memory_bytes(),
+                        reference.estimated_memory_bytes()
+                    );
+                    assert_eq!(
+                        fast.nondeterminism_trace,
+                        reference.nondeterminism_trace,
+                        "a refused read must be witnessed only by Tier R: {kind}, cached={cached}, prefix={committed_prefix}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

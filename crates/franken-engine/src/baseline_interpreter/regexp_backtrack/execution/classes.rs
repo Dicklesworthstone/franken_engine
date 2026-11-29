@@ -7,7 +7,7 @@
 //! immutable regexp, so class numbers cannot change meaning. Unicode churn
 //! cannot evict ASCII results. Instruction-work charging remains unchanged.
 
-use super::{BacktrackRegExp, Run};
+use super::{BacktrackRegExp, CodePoint, Run};
 
 const CACHE_SLOTS: usize = 4;
 const UNICODE_CACHE_SLOTS: usize = 2;
@@ -52,17 +52,23 @@ impl ClassMatches {
     /// Cache final results rather than raw range membership: negated classes
     /// and the regexp's case-folding mode have already been applied on a miss.
     #[inline]
-    pub(super) fn matches(&mut self, regexp: &BacktrackRegExp, class: usize, c: char) -> bool {
+    pub(super) fn matches(
+        &mut self,
+        regexp: &BacktrackRegExp,
+        class: usize,
+        c: impl Into<CodePoint>,
+    ) -> bool {
+        let c = c.into();
         #[cfg(test)]
         if self.disabled {
             return self.evaluate(regexp, class, c);
         }
-        if !c.is_ascii() {
+        if c.0 > 0x7F {
             return self.matches_unicode(regexp, class, c);
         }
         let slot = class % CACHE_SLOTS;
-        let word = c as usize / 64;
-        let bit = 1_u64 << (c as u32 % 64);
+        let word = c.0 as usize / 64;
+        let bit = 1_u64 << (c.0 % 64);
         let entry = &self.entries[slot];
         if entry.class == class && entry.known[word] & bit != 0 {
             #[cfg(test)]
@@ -89,8 +95,8 @@ impl ClassMatches {
         matched
     }
 
-    fn matches_unicode(&mut self, regexp: &BacktrackRegExp, class: usize, c: char) -> bool {
-        let scalar = u32::from(c);
+    fn matches_unicode(&mut self, regexp: &BacktrackRegExp, class: usize, c: CodePoint) -> bool {
+        let scalar = c.0;
         let block = scalar / 64;
         let slot = (class ^ block as usize) % UNICODE_CACHE_SLOTS;
         let bit = 1_u64 << (scalar % 64);
@@ -119,7 +125,7 @@ impl ClassMatches {
         matched
     }
 
-    fn evaluate(&mut self, regexp: &BacktrackRegExp, class: usize, c: char) -> bool {
+    fn evaluate(&mut self, regexp: &BacktrackRegExp, class: usize, c: CodePoint) -> bool {
         #[cfg(test)]
         {
             self.evaluations += 1;

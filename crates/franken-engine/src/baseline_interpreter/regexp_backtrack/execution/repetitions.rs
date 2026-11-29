@@ -7,7 +7,7 @@
 //! The existing frame width and instruction/refusal boundaries stay unchanged.
 
 use super::ClassMatches;
-use super::{BacktrackError, BacktrackRegExp, Frame, Inst, Run, is_line_terminator};
+use super::{BacktrackError, BacktrackRegExp, CodePoint, Frame, Inst, Run, is_line_terminator};
 
 #[derive(Clone, Copy)]
 enum Atom {
@@ -71,7 +71,7 @@ impl GreedyRepeat {
     fn accepts(
         &self,
         regexp: &BacktrackRegExp,
-        chars: &[char],
+        chars: &[CodePoint],
         position: usize,
         classes: &mut ClassMatches,
     ) -> bool {
@@ -86,7 +86,7 @@ impl GreedyRepeat {
         match self.atom {
             Atom::Char(literal) => {
                 if regexp.ignore_case {
-                    regexp.canonicalize(c) == literal
+                    regexp.canonicalize_input(c) == literal
                 } else {
                     c == literal
                 }
@@ -103,7 +103,7 @@ impl GreedyRepeat {
     pub(super) fn execute_after_split(
         &self,
         regexp: &BacktrackRegExp,
-        chars: &[char],
+        chars: &[CodePoint],
         mut position: usize,
         mark: &mut usize,
         steps_left: &mut u64,

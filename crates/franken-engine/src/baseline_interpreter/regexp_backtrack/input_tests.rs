@@ -7,7 +7,7 @@ fn dense_input(text: &str) -> PreparedInput {
     let mut chars = Vec::with_capacity(text.len());
     let mut byte_offsets = Vec::with_capacity(text.len() + 1);
     for (offset, c) in text.char_indices() {
-        chars.push(c);
+        chars.push(c.into());
         byte_offsets.push(offset);
     }
     byte_offsets.push(text.len());

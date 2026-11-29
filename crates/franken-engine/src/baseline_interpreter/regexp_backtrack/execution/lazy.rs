@@ -99,7 +99,7 @@ impl Run<'_> {
         match &regexp.program[pc + 2] {
             Inst::Char { c, backward } => self.step(position, *backward, |input| {
                 if regexp.ignore_case {
-                    regexp.canonicalize(input) == regexp.canonicalize(*c)
+                    regexp.canonicalize_input(input) == regexp.canonicalize(*c)
                 } else {
                     input == *c
                 }

@@ -8,7 +8,9 @@
 //! Class checks share the Run's bounded membership cache with VM execution;
 //! only memoized predicate bits change during analysis, never semantic state.
 
-use super::{BacktrackRegExp, ClassMatches, Inst, Run, is_line_terminator, is_word_char};
+use super::{
+    BacktrackRegExp, ClassMatches, CodePoint, Inst, Run, is_line_terminator, is_word_char,
+};
 
 const MAX_PREFIX_INSTRUCTIONS: usize = 64;
 const MAX_PREFIX_CHECKS: usize = 8;
@@ -29,7 +31,7 @@ impl Predicate {
     fn accepts(
         self,
         regexp: &BacktrackRegExp,
-        chars: &[char],
+        chars: &[CodePoint],
         position: usize,
         classes: &mut ClassMatches,
     ) -> bool {
@@ -37,7 +39,7 @@ impl Predicate {
         match self {
             Self::Char(literal) => chars.get(position).is_some_and(|&c| {
                 if regexp.ignore_case {
-                    regexp.canonicalize(c) == literal
+                    regexp.canonicalize_input(c) == literal
                 } else {
                     c == literal
                 }
@@ -170,7 +172,7 @@ impl StartPrefix {
     fn rejection_cost_with_cache(
         &self,
         regexp: &BacktrackRegExp,
-        chars: &[char],
+        chars: &[CodePoint],
         start: usize,
         budget: u64,
         classes: &mut ClassMatches,
@@ -194,7 +196,7 @@ impl StartPrefix {
     fn rejection_cost(
         &self,
         regexp: &BacktrackRegExp,
-        chars: &[char],
+        chars: &[CodePoint],
         start: usize,
         budget: u64,
     ) -> Option<u64> {
@@ -211,7 +213,7 @@ impl BranchStart {
     fn rejection_cost(
         &self,
         regexp: &BacktrackRegExp,
-        chars: &[char],
+        chars: &[CodePoint],
         start: usize,
         budget: u64,
         classes: &mut ClassMatches,

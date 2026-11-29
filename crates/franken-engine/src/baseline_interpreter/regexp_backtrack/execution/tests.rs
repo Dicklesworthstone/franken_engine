@@ -31,7 +31,7 @@ impl Run<'_> {
             let advanced = match &regexp.program[pc] {
                 Inst::Char { c, backward } => self.step(position, *backward, |input| {
                     if regexp.ignore_case {
-                        regexp.canonicalize(input) == regexp.canonicalize(*c)
+                        regexp.canonicalize_input(input) == regexp.canonicalize(*c)
                     } else {
                         input == *c
                     }
@@ -555,4 +555,58 @@ fn assertion_scratch_is_reused_and_clean_after_nested_searches_and_exhaustion() 
     assert_eq!(run.steps_remaining(), 0);
     assert!(run.capture_seen.iter().all(|seen| !seen));
     assert!(run.stack.is_empty());
+}
+
+#[test]
+fn exact_surrogate_inputs_preserve_optimized_dispatch_and_work_budgets() {
+    use crate::baseline_interpreter::regexp_input::RegExpInput;
+    use crate::js_string::JsString;
+
+    let mut counted = vec![0xD800; 19];
+    counted.push(u16::from(b'x'));
+    let subjects = [
+        Vec::new(),
+        vec![0xD800, 0xD801, 0xFFFD, 0xDB80, 0xDC00],
+        vec![0x61, 0x62, 0x61, 0x62, 0xD800],
+        vec![0x6B, 0xD800, 0x4B, 0xD800],
+        vec![0xD800, 0xD800, 0xD83D, 0xDE00, 0xDC00, 0x78],
+        counted,
+    ];
+    for flags in ["u", "iu"] {
+        for pattern in [
+            r"ab(?=\uD800)",
+            r"(?:ab)*\uD800",
+            r"(?<=ab)\uD800",
+            r"^(?=.)\uD800*?x$",
+            r"(?<=\uD800{17,20})x",
+            r"(\uD800)+\1",
+            r"(\uD800){17,20}?x",
+            r"([^\uD800])+\1",
+            r"(?=.)\p{Cs}*x",
+            r"(ab\uD800)*x",
+            r"^(k\uD800)\1$",
+        ] {
+            let regexp = BacktrackRegExp::new(pattern, flags).unwrap();
+            for units in &subjects {
+                let subject = JsString::from_code_units(units);
+                let carrier = RegExpInput::new(&subject, true);
+                let input = PreparedInput::from_input(&carrier);
+                for start in 0..=input.char_len() + 1 {
+                    for sticky in [false, true] {
+                        for budget in [0, 1, 2, 3, 4, 5, 7, 9, 16, 31, 64, 256, 4096] {
+                            let expected = reference_search(&regexp, &input, start, sticky, budget);
+                            let mut run = Run::new(&regexp, &input, budget);
+                            let actual = run.search(start, sticky);
+                            assert_eq!(
+                                (actual, run.steps_remaining()),
+                                expected,
+                                "/{pattern}/{flags} units={units:04X?} start={start} sticky={sticky} budget={budget}"
+                            );
+                            assert!(run.stack.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

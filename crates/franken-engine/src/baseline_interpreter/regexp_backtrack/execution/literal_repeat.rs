@@ -9,7 +9,7 @@
 //! retain one original mark, not a per-iteration register-undo chain.
 
 use super::literals::{LiteralBlock, LiteralBlocks};
-use super::{BacktrackError, BacktrackRegExp, Frame, Inst, Run};
+use super::{BacktrackError, BacktrackRegExp, CodePoint, Frame, Inst, Run};
 
 pub(super) struct LiteralRepeat {
     pub(super) exit: usize,
@@ -81,7 +81,7 @@ impl LiteralRepeat {
     fn advance(
         &self,
         regexp: &BacktrackRegExp,
-        chars: &[char],
+        chars: &[CodePoint],
         block: &LiteralBlock,
         position: usize,
         mark: &mut usize,

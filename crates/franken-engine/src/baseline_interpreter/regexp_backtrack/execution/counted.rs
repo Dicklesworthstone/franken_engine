@@ -11,7 +11,7 @@
 
 use super::ClassMatches;
 use super::literals::LITERAL_WIDTH;
-use super::{BacktrackError, BacktrackRegExp, Frame, Inst, Run, is_line_terminator};
+use super::{BacktrackError, BacktrackRegExp, CodePoint, Frame, Inst, Run, is_line_terminator};
 
 #[derive(Clone, Copy)]
 enum Atom {
@@ -136,7 +136,7 @@ impl CountedRepeat {
     fn accepts(
         &self,
         regexp: &BacktrackRegExp,
-        chars: &[char],
+        chars: &[CodePoint],
         position: usize,
         classes: &mut ClassMatches,
     ) -> bool {
@@ -151,7 +151,7 @@ impl CountedRepeat {
         match self.atom {
             Atom::Char(literal) => {
                 if regexp.ignore_case {
-                    regexp.canonicalize(c) == literal
+                    regexp.canonicalize_input(c) == literal
                 } else {
                     c == literal
                 }
@@ -475,7 +475,7 @@ pub(super) fn execute_fixed_body_after_dispatch(
     regexp: &BacktrackRegExp,
     body: std::ops::Range<usize>,
     backward: bool,
-    chars: &[char],
+    chars: &[CodePoint],
     mut position: usize,
     steps_left: &mut u64,
     classes: &mut ClassMatches,
@@ -497,7 +497,7 @@ pub(super) fn execute_fixed_body_after_dispatch(
         let accepts = match instruction {
             Inst::Char { c, .. } => {
                 if regexp.ignore_case {
-                    regexp.canonicalize(input) == regexp.canonicalize(*c)
+                    regexp.canonicalize_input(input) == regexp.canonicalize(*c)
                 } else {
                     input == *c
                 }

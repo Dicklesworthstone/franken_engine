@@ -88,7 +88,7 @@ pub(super) fn next_code_point_byte_offset(bytes: &[u8], at: usize) -> usize {
     }
 }
 
-fn decode_wtf8_code_point(bytes: &[u8], at: usize) -> (u32, usize) {
+pub(super) fn decode_wtf8_code_point(bytes: &[u8], at: usize) -> (u32, usize) {
     let b0 = bytes[at];
     if b0 < 0x80 {
         (u32::from(b0), 1)

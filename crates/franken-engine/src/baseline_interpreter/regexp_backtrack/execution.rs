@@ -4,7 +4,7 @@
 //! (lookaround is atomic), and its failure cannot consume a caller's choices.
 //! Work charges are unchanged; reuse never grants a fresh search allowance.
 
-use super::{BacktrackError, BacktrackRegExp, Captures, Inst, PreparedInput};
+use super::{BacktrackError, BacktrackRegExp, Captures, CodePoint, Inst, PreparedInput};
 use super::{is_line_terminator, is_word_char};
 
 mod captured;
@@ -210,7 +210,7 @@ impl Run<'_> {
                     } else {
                         self.step(position, *backward, |input| {
                             if regexp.ignore_case {
-                                regexp.canonicalize(input) == regexp.canonicalize(*c)
+                                regexp.canonicalize_input(input) == regexp.canonicalize(*c)
                             } else {
                                 input == *c
                             }
@@ -657,7 +657,12 @@ impl Run<'_> {
     }
 
     /// Consume one character in the given direction if it satisfies `test`.
-    fn step(&self, position: usize, backward: bool, test: impl Fn(char) -> bool) -> Option<usize> {
+    fn step(
+        &self,
+        position: usize,
+        backward: bool,
+        test: impl Fn(CodePoint) -> bool,
+    ) -> Option<usize> {
         if backward {
             (position > 0 && test(self.input.chars[position - 1])).then(|| position - 1)
         } else {
@@ -691,7 +696,7 @@ impl Run<'_> {
             );
             expected == actual
                 || (regexp.ignore_case
-                    && regexp.canonicalize(expected) == regexp.canonicalize(actual))
+                    && regexp.canonicalize_input(expected) == regexp.canonicalize_input(actual))
         });
         same.then_some(if backward { start } else { position + length })
     }

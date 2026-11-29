@@ -138,6 +138,7 @@ fn mixed_atom_eof_and_mismatch_payments_match_individual_dispatch() {
                         if backward {
                             chars.reverse();
                         }
+                        let input: Vec<_> = chars.iter().copied().map(CodePoint::from).collect();
                         let start = if backward { chars.len() } else { 0 };
                         for budget in (1..=width as u64 + 2).chain([u64::MAX]) {
                             let mut remaining = budget - 1;
@@ -146,7 +147,7 @@ fn mixed_atom_eof_and_mismatch_payments_match_individual_dispatch() {
                                 &regexp,
                                 2..2 + width,
                                 backward,
-                                &chars,
+                                &input,
                                 start,
                                 &mut remaining,
                                 &mut classes,
@@ -172,7 +173,7 @@ fn mixed_atom_eof_and_mismatch_payments_match_individual_dispatch() {
                                         Inst::Class { class, .. } => {
                                             regexp.class_matches(&regexp.classes[*class], input)
                                         }
-                                        Inst::Any { .. } => !is_line_terminator(input),
+                                        Inst::Any { .. } => !is_line_terminator(input.into()),
                                         _ => unreachable!(),
                                     });
                                 if !accepted {

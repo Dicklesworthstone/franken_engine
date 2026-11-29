@@ -5,7 +5,7 @@
 //! executor. The cache belongs to one Run and never changes compiled IR or
 //! retains input values. No heap allocation is needed for these four blocks.
 
-use super::{BacktrackError, BacktrackRegExp, Inst};
+use super::{BacktrackError, BacktrackRegExp, CodePoint, Inst};
 
 pub(super) const LITERAL_WIDTH: usize = 32;
 const CACHE_SLOTS: usize = 4;
@@ -85,7 +85,7 @@ impl LiteralBlock {
     pub(super) fn execute_after_dispatch(
         &self,
         regexp: &BacktrackRegExp,
-        chars: &[char],
+        chars: &[CodePoint],
         position: usize,
         steps_left: &mut u64,
     ) -> Result<Option<usize>, BacktrackError> {
@@ -109,9 +109,9 @@ impl LiteralBlock {
         let mismatch = if !regexp.ignore_case && actual == expected {
             None
         } else {
-            let differs = |(&actual, &expected): (&char, &char)| {
+            let differs = |(&actual, &expected): (&CodePoint, &char)| {
                 if regexp.ignore_case {
-                    regexp.canonicalize(actual) != expected
+                    regexp.canonicalize_input(actual) != expected
                 } else {
                     actual != expected
                 }
@@ -243,6 +243,7 @@ mod tests {
                         if backward {
                             chars.reverse();
                         }
+                        let input: Vec<_> = chars.iter().copied().map(CodePoint::from).collect();
                         let position = if backward { chars.len() } else { 0 };
                         let mut blocks = LiteralBlocks::default();
                         let block = blocks.at(&regexp, 0).unwrap();
@@ -250,7 +251,7 @@ mod tests {
                             let mut remaining = budget - 1;
                             let actual = block.execute_after_dispatch(
                                 &regexp,
-                                &chars,
+                                &input,
                                 position,
                                 &mut remaining,
                             );

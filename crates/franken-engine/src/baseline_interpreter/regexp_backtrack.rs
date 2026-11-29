@@ -7,7 +7,8 @@
 //! and named backreferences, captures cleared at each repetition, and the
 //! rule that an optional iteration may not match the empty string.
 //!
-//! Matching is over Unicode scalar values in `u`/`v` mode and the lossless
+//! Matching is over Unicode code points, including lone surrogates, in `u`/`v`
+//! mode and the lossless
 //! UTF-16 unit encoding from `regexp_input` otherwise, just like the `regex`
 //! path. Every
 //! match attempt runs under a step budget that depends only on the pattern
@@ -44,7 +45,9 @@ use regex::Regex;
 
 use super::InterpreterError;
 use super::JsString;
-use super::regexp_input::{RegExpInput, encode_code_unit, next_code_point_byte_offset};
+use super::regexp_input::{
+    RegExpInput, decode_wtf8_code_point, encode_code_unit, next_code_point_byte_offset,
+};
 
 mod execution;
 use execution::Run;
@@ -175,10 +178,28 @@ enum ByteOffsets {
     Usize(Vec<usize>),
 }
 
+/// One ECMAScript code point, including the surrogate interval excluded by
+/// Rust's `char`. This has the same storage width as a scalar and never aliases
+/// a lone surrogate with a replacement character or a private-use scalar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CodePoint(u32);
+
+impl From<char> for CodePoint {
+    fn from(value: char) -> Self {
+        Self(u32::from(value))
+    }
+}
+
+impl PartialEq<char> for CodePoint {
+    fn eq(&self, other: &char) -> bool {
+        self.0 == u32::from(*other)
+    }
+}
+
 /// The characters of a haystack and their byte offsets, prepared once per
 /// operation so repeated searches (global match, replace, split) stay linear.
 pub(super) struct PreparedInput {
-    chars: Vec<char>,
+    chars: Vec<CodePoint>,
     byte_offsets: ByteOffsets,
 }
 
@@ -186,21 +207,57 @@ impl PreparedInput {
     pub(super) fn new(text: &str) -> Self {
         if text.is_ascii() {
             return Self {
-                chars: text.bytes().map(char::from).collect(),
+                chars: text
+                    .bytes()
+                    .map(|byte| CodePoint(u32::from(byte)))
+                    .collect(),
                 byte_offsets: ByteOffsets::Identity,
             };
         }
-        // Reserve by scalar count rather than UTF-8 byte count. The extra
-        // counting pass avoids up to four times the retained capacity on
-        // non-ASCII input, without growing either vector during decoding.
-        let count = text.chars().count();
+        Self::from_code_points(
+            text.chars().count(),
+            text.len(),
+            text.char_indices()
+                .map(|(offset, c)| (offset, CodePoint::from(c), c.len_utf8())),
+        )
+    }
+
+    /// Decode the exact carrier used by both native matchers. A lone surrogate
+    /// occupies one code point and three WTF-8 bytes, while a valid pair remains
+    /// one supplementary code point and four bytes.
+    fn from_input(input: &RegExpInput<'_>) -> Self {
+        if let Some(text) = input.utf8_text() {
+            return Self::new(text);
+        }
+        let bytes = input.as_bytes();
+        let count = bytes.iter().filter(|&&byte| byte & 0xC0 != 0x80).count();
+        let mut offset = 0;
+        let points = std::iter::from_fn(|| {
+            if offset == bytes.len() {
+                return None;
+            }
+            let (point, width) = decode_wtf8_code_point(bytes, offset);
+            let current = offset;
+            offset += width;
+            Some((current, CodePoint(point), width))
+        });
+        Self::from_code_points(count, bytes.len(), points)
+    }
+
+    fn from_code_points(
+        count: usize,
+        byte_len: usize,
+        points: impl Iterator<Item = (usize, CodePoint, usize)>,
+    ) -> Self {
+        // Reserve by code point count, retaining neither surrogate side tables
+        // nor the up-to-fourfold capacity of a byte-count reservation.
         let mut chars = Vec::with_capacity(count);
-        if let Ok(byte_len) = u32::try_from(text.len()) {
+        if let Ok(byte_len) = u32::try_from(byte_len) {
             let blocks = count.div_ceil(OFFSET_BLOCK_SCALARS);
             let mut checkpoints = Vec::with_capacity(blocks);
             let mut widths = Vec::with_capacity(blocks);
             let mut width_word = 0_u64;
-            for (index, (offset, c)) in text.char_indices().enumerate() {
+            for (index, (offset, c, width)) in points.enumerate() {
                 if index % OFFSET_BLOCK_SCALARS == 0 {
                     checkpoints.push(
                         u32::try_from(offset)
@@ -210,7 +267,7 @@ impl PreparedInput {
                 }
                 chars.push(c);
                 let lane = index % OFFSET_BLOCK_SCALARS;
-                let encoded_width = u64::from(c.len_utf8() as u8 - 1);
+                let encoded_width = u64::from(width as u8 - 1);
                 width_word |= encoded_width << (2 * lane);
                 if lane + 1 == OFFSET_BLOCK_SCALARS {
                     widths.push(width_word);
@@ -229,11 +286,11 @@ impl PreparedInput {
             }
         } else {
             let mut byte_offsets = Vec::with_capacity(count + 1);
-            for (offset, c) in text.char_indices() {
+            for (offset, c, _) in points {
                 chars.push(c);
                 byte_offsets.push(offset);
             }
-            byte_offsets.push(text.len());
+            byte_offsets.push(byte_len);
             Self {
                 chars,
                 byte_offsets: ByteOffsets::Usize(byte_offsets),
@@ -447,19 +504,60 @@ impl BacktrackRegExp {
 }
 
 impl BacktrackRegExp {
+    fn all_captures(
+        &self,
+        input: &PreparedInput,
+        retention: CaptureRetention,
+        budget: &mut RetentionBudget,
+    ) -> Result<Vec<Captures>, GlobalMatchError> {
+        // One operation owns one matcher workspace and one budget, including
+        // every empty-match advance and every exact lone-surrogate search.
+        let mut run = Run::new(self, input, Self::step_budget(input));
+        let mut all: Vec<Captures> = Vec::new();
+        let mut at = 0;
+        while at <= input.char_len() {
+            let Some(spans) = run
+                .search(at, false)
+                .map_err(|error| GlobalMatchError::Interpreter(budget_error(error)))?
+            else {
+                break;
+            };
+            let Some((from, to)) = spans[0] else {
+                break;
+            };
+            let end = input.char_index_at_byte(to);
+            at = if from == to { end + 1 } else { end };
+            if retention == CaptureRetention::WholeMatchExceptLast
+                && let Some(previous) = all.last_mut()
+                && previous.len() > 1
+            {
+                budget.release(RetentionBudget::captures_bytes(previous.len()));
+                *previous = vec![previous[0]];
+                budget.charge(RetentionBudget::captures_bytes(1))?;
+            }
+            budget.charge(RetentionBudget::captures_bytes(spans.len()))?;
+            all.push(spans);
+        }
+        Ok(all)
+    }
+
     fn canonicalize(&self, c: char) -> char {
         canonicalize(c, self.unicode)
     }
 
-    fn class_matches(&self, class: &CharClass, c: char) -> bool {
-        let found = if self.ignore_case {
-            class.contains(c)
-                || case_equivalents(c, self.unicode)
-                    .iter()
-                    .any(|&candidate| candidate != c && class.contains(candidate))
-        } else {
-            class.contains(c)
-        };
+    fn canonicalize_input(&self, c: CodePoint) -> CodePoint {
+        char::from_u32(c.0).map_or(c, |scalar| self.canonicalize(scalar).into())
+    }
+
+    fn class_matches(&self, class: &CharClass, c: impl Into<CodePoint>) -> bool {
+        let c = c.into();
+        let found = class.contains(c)
+            || (self.ignore_case
+                && char::from_u32(c.0).is_some_and(|scalar| {
+                    case_equivalents(scalar, self.unicode)
+                        .iter()
+                        .any(|&candidate| candidate != scalar && class.contains(candidate.into()))
+                }));
         found != class.negated
     }
 }
@@ -572,12 +670,12 @@ fn single_upper(c: char) -> char {
     }
 }
 
-fn is_line_terminator(c: char) -> bool {
-    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+fn is_line_terminator(c: CodePoint) -> bool {
+    matches!(c.0, 0x0A | 0x0D | 0x2028 | 0x2029)
 }
 
-fn is_word_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
+fn is_word_char(c: CodePoint) -> bool {
+    matches!(c.0, 0x30..=0x39 | 0x41..=0x5A | 0x5F | 0x61..=0x7A)
 }
 
 /// `ID_Start` and `ID_Continue` (Unicode derived properties), as one-character
@@ -617,8 +715,8 @@ struct CharClass {
 }
 
 impl CharClass {
-    fn contains(&self, c: char) -> bool {
-        let value = u32::from(c);
+    fn contains(&self, c: CodePoint) -> bool {
+        let value = c.0;
         let index = self.ranges.partition_point(|&(_, last)| last < value);
         if self
             .ranges
@@ -631,7 +729,10 @@ impl CharClass {
             return false;
         }
         let mut buffer = [0u8; 4];
-        let text: &str = c.encode_utf8(&mut buffer);
+        let Some(scalar) = char::from_u32(c.0) else {
+            return false;
+        };
+        let text: &str = scalar.encode_utf8(&mut buffer);
         self.properties.iter().any(|set| set.is_match(text))
     }
 }
@@ -650,7 +751,7 @@ impl RangeSet {
         }
     }
 
-    /// A code point range without the surrogates no string here holds.
+    /// The scalar part of a code unit range, before surrogate-unit encoding.
     fn push_scalar(&mut self, first: u32, last: u32) {
         self.push(first, last.min(0xD7FF));
         self.push(first.max(0xE000), last);
@@ -1292,6 +1393,17 @@ impl Parser {
     }
 
     /// `\u` outside a class.
+    fn code_point_atom(&mut self, value: u32) -> Node {
+        if let Some(scalar) = char::from_u32(value) {
+            Node::Char(scalar)
+        } else {
+            debug_assert!((0xD800..=0xDFFF).contains(&value));
+            let mut set = RangeSet::default();
+            set.push(value, value);
+            self.add_class(set, false)
+        }
+    }
+
     fn atom_unicode_escape(&mut self) -> Result<Node, String> {
         let Some(unit) = self.code_unit_escape_at(0) else {
             if self.unicode
@@ -1299,7 +1411,7 @@ impl Parser {
                 && let Some((value, length)) = self.braced_code_point(2)
             {
                 self.index += 2 + length;
-                return Ok(Node::Char(char_from(value)));
+                return Ok(self.code_point_atom(value));
             }
             self.index += 2;
             return Ok(Node::Char('u'));
@@ -1318,7 +1430,7 @@ impl Parser {
             self.index += 6;
             return Ok(Node::Char(char_from(combine(unit, low))));
         }
-        Ok(self.add_class(RangeSet::default(), false))
+        Ok(self.code_point_atom(unit))
     }
 
     /// `\uHHHH` with the backslash at `self.index + offset`.
@@ -1354,6 +1466,7 @@ impl Parser {
         if self.property_escapes > super::regexp_syntax::MAX_PROPERTY_ESCAPES {
             return Err(super::regexp_syntax::TOO_MANY_PROPERTY_ESCAPES.to_string());
         }
+        let surrogate = super::regexp_syntax::property_escape_matches_surrogates(&text);
         let set = match self.property_sets.get(&text) {
             Some(set) => set.clone(),
             None => {
@@ -1366,7 +1479,11 @@ impl Parser {
             }
         };
         Ok(RangeSet {
-            ranges: Vec::new(),
+            ranges: if surrogate {
+                vec![(0xD800, 0xDFFF)]
+            } else {
+                Vec::new()
+            },
             properties: vec![set],
         })
     }
@@ -1497,7 +1614,7 @@ impl Parser {
 
     fn push_class_range(&self, set: &mut RangeSet, first: u32, last: u32) {
         if self.unicode {
-            set.push_scalar(first, last);
+            set.push(first, last);
         } else {
             set.push_code_units(first, last);
         }
@@ -1965,7 +2082,15 @@ pub(super) struct AutomatonRegExp {
     /// a cached entry cannot lazily retain a larger DFA than the RegExp cache
     /// budget allows.
     cache_limits: Option<(usize, usize)>,
-    wtf8: Rc<std::cell::OnceCell<Option<regex::bytes::Regex>>>,
+    wtf8: Rc<std::cell::OnceCell<Result<regex::bytes::Regex, Wtf8CompileError>>>,
+}
+
+/// A native syntax diagnostic can contain the entire expanded pattern. Cache
+/// only its kind so a rejected automaton cannot retain that unbounded text.
+#[derive(Clone, Copy, Debug)]
+enum Wtf8CompileError {
+    SizeLimit(usize),
+    TranslationRejected,
 }
 
 impl AutomatonRegExp {
@@ -1984,7 +2109,10 @@ impl AutomatonRegExp {
         }
     }
 
-    fn build_wtf8_regex(&self, limits: Option<(usize, usize)>) -> Option<regex::bytes::Regex> {
+    fn build_wtf8_regex(
+        &self,
+        limits: Option<(usize, usize)>,
+    ) -> Result<regex::bytes::Regex, Wtf8CompileError> {
         let translated = super::regexp_syntax::js_pattern_to_rust_wtf8(&self.pattern, &self.flags);
         let mut builder = regex::bytes::RegexBuilder::new(&translated);
         builder
@@ -1995,22 +2123,27 @@ impl AutomatonRegExp {
         if let Some((program_bytes, dfa_bytes)) = limits {
             builder.size_limit(program_bytes).dfa_size_limit(dfa_bytes);
         }
-        builder.build().ok()
+        builder.build().map_err(|error| match error {
+            regex::Error::CompiledTooBig(limit) => Wtf8CompileError::SizeLimit(limit),
+            _ => Wtf8CompileError::TranslationRejected,
+        })
     }
 
-    fn wtf8_regex(&self) -> Option<Wtf8RegexRef<'_>> {
-        if let Some(cached) = self
+    fn wtf8_regex(&self) -> Result<Wtf8RegexRef<'_>, InterpreterError> {
+        match self
             .wtf8
             .get_or_init(|| self.build_wtf8_regex(self.cache_limits))
-            .as_ref()
         {
-            return Some(Wtf8RegexRef::Borrowed(cached));
+            Ok(cached) => Ok(Wtf8RegexRef::Borrowed(cached)),
+            Err(Wtf8CompileError::SizeLimit(_)) if self.cache_limits.is_some() => {
+                // The UTF-8 cache entry fit its caps but its WTF-8 expansion
+                // did not. Preserve the existing bounded, one-shot retry.
+                self.build_wtf8_regex(None)
+                    .map(Wtf8RegexRef::Owned)
+                    .map_err(|error| wtf8_compile_error(&error))
+            }
+            Err(error) => Err(wtf8_compile_error(error)),
         }
-        // Cached pattern fit the UTF-8 cache caps, but its WTF-8 expansion
-        // exceeded them: compile one-shot under default limits without caching
-        // rather than degrading to lossy U+FFFD projection.
-        self.cache_limits?;
-        self.build_wtf8_regex(None).map(Wtf8RegexRef::Owned)
     }
 }
 
@@ -2133,7 +2266,7 @@ impl CompiledRegExp {
     /// when `input` carries Unicode lone surrogates (bd-ufeaw).
     pub(super) fn captures_at_input(
         &self,
-        subject: &JsString,
+        _subject: &JsString,
         input: &RegExpInput<'_>,
         start: usize,
         sticky: bool,
@@ -2141,9 +2274,14 @@ impl CompiledRegExp {
         if let Some(text) = input.utf8_text() {
             return self.captures_at(text, start, sticky);
         }
-        if let Self::Automaton(automaton) = self
-            && let Some(regex) = automaton.wtf8_regex()
-        {
+        if let Self::Backtracking(regexp) = self {
+            let prepared = PreparedInput::from_input(input);
+            return regexp
+                .exec_at(&prepared, prepared.char_index_at_byte(start), sticky)
+                .map_err(budget_error);
+        }
+        if let Self::Automaton(automaton) = self {
+            let regex = automaton.wtf8_regex()?;
             let bytes = input.as_bytes();
             if regex.captures_len() == 1 {
                 let Some(matched) = regex.find_at(bytes, start) else {
@@ -2166,9 +2304,7 @@ impl CompiledRegExp {
             }
             return Ok(Some(spans));
         }
-        // Exact byte-offset fallback: `as_utf8_projection()` has the same
-        // 3-byte width for each unpaired surrogate as WTF-8.
-        self.captures_at(subject.as_utf8_projection(), start, sticky)
+        unreachable!("both native RegExp matchers handled above")
     }
 
     /// The matches of a global exec loop over `text` (ES2020 21.2.5.8 and
@@ -2241,25 +2377,7 @@ impl CompiledRegExp {
                 }
             }
             Self::Backtracking(regexp) => {
-                let input = PreparedInput::new(text);
-                // One operation owns one matcher workspace and one budget.
-                // Search resets logical state, not its reusable allocations.
-                let mut run = Run::new(regexp, &input, BacktrackRegExp::step_budget(&input));
-                let mut at = 0;
-                while at <= input.char_len() {
-                    let Some(spans) = run
-                        .search(at, false)
-                        .map_err(|error| GlobalMatchError::Interpreter(budget_error(error)))?
-                    else {
-                        break;
-                    };
-                    let Some((from, to)) = spans[0] else {
-                        break;
-                    };
-                    let end = input.char_index_at_byte(to);
-                    at = if from == to { end + 1 } else { end };
-                    keep(&mut all, spans)?;
-                }
+                return regexp.all_captures(&PreparedInput::new(text), retention, budget);
             }
         }
         Ok(all)
@@ -2269,7 +2387,7 @@ impl CompiledRegExp {
     /// byte automaton when `input` carries Unicode lone surrogates (bd-ufeaw).
     pub(super) fn all_captures_input(
         &self,
-        subject: &JsString,
+        _subject: &JsString,
         input: &RegExpInput<'_>,
         retention: CaptureRetention,
         budget: &mut RetentionBudget,
@@ -2277,9 +2395,13 @@ impl CompiledRegExp {
         if let Some(text) = input.utf8_text() {
             return self.all_captures(text, retention, budget);
         }
-        if let Self::Automaton(automaton) = self
-            && let Some(regex) = automaton.wtf8_regex()
-        {
+        if let Self::Backtracking(regexp) = self {
+            return regexp.all_captures(&PreparedInput::from_input(input), retention, budget);
+        }
+        if let Self::Automaton(automaton) = self {
+            let regex = automaton
+                .wtf8_regex()
+                .map_err(GlobalMatchError::Interpreter)?;
             let bytes = input.as_bytes();
             let mut all: Vec<Captures> = Vec::new();
             let mut keep = |all: &mut Vec<Captures>, spans: Captures| {
@@ -2331,7 +2453,23 @@ impl CompiledRegExp {
             }
             return Ok(all);
         }
-        self.all_captures(subject.as_utf8_projection(), retention, budget)
+        unreachable!("both native RegExp matchers handled above")
+    }
+}
+
+/// The original pattern was already accepted. A byte-automaton size refusal
+/// remains a resource error; a translation rejection is an internal error, not
+/// an ordinary no-match or permission to use a lossy subject.
+fn wtf8_compile_error(error: &Wtf8CompileError) -> InterpreterError {
+    match error {
+        Wtf8CompileError::SizeLimit(limit) => InterpreterError::RangeError {
+            message: format!(
+                "RegExp WTF-8 compilation exceeded its native size limit of {limit} bytes"
+            ),
+        },
+        Wtf8CompileError::TranslationRejected => InterpreterError::InternalError {
+            details: "RegExp WTF-8 translation was rejected by the native matcher".to_string(),
+        },
     }
 }
 
@@ -2379,7 +2517,7 @@ mod tests {
             .unwrap_or_else(|error| panic!("/{pattern}/{flags}: {error}"));
         let input = RegExpInput::new(text, flags.contains('u') || flags.contains('v'));
         let spans = regexp
-            .exec_at(&PreparedInput::new(input.text()), 0, flags.contains('y'))
+            .exec_at(&PreparedInput::from_input(&input), 0, flags.contains('y'))
             .expect("within budget")?;
         let core = InterpreterCore::new(
             InterpreterConfig::quickjs_defaults(),
@@ -2389,7 +2527,7 @@ mod tests {
             .iter()
             .map(|span| {
                 span.map(|(from, to)| {
-                    core.decode_regexp_text(&input, &input.text()[from..to])
+                    core.decode_regexp_span(text, &input, from, to)
                         .expect("capture decoding within budget")
                 })
             })
@@ -3035,7 +3173,7 @@ mod tests {
         assert_eq!(found, Some(vec![Some((1, 4))]));
         if let CompiledRegExp::Automaton(automaton) = &capped {
             assert!(
-                automaton.wtf8.get().is_some_and(Option::is_none),
+                automaton.wtf8.get().is_some_and(Result::is_err),
                 "oversized WTF-8 regex must not be retained in the cached OnceCell"
             );
         } else {
@@ -3056,7 +3194,7 @@ mod tests {
         assert_eq!(found_cached, Some(vec![Some((1, 4))]));
         if let CompiledRegExp::Automaton(automaton) = &cached {
             assert!(
-                automaton.wtf8.get().is_some_and(Option::is_some),
+                automaton.wtf8.get().is_some_and(Result::is_ok),
                 "within-limit WTF-8 regex should be cached in OnceCell"
             );
         } else {
@@ -3067,3 +3205,6 @@ mod tests {
 
 #[cfg(test)]
 mod input_tests;
+
+#[cfg(test)]
+mod surrogate_tests;

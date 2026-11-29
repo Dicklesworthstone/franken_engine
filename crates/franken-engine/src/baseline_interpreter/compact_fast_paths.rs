@@ -4696,6 +4696,9 @@ impl InterpreterCore {
         elements: Vec<Value>,
         context_label: &Label,
     ) -> Result<Result<Vec<Value>, Vec<Value>>, InterpreterError> {
+        const MAX_COMPARATOR_STEPS: u64 = 64;
+        const CALLBACK_TRAMPOLINE_STEPS: u64 = 2;
+
         let len = elements.len();
         if len < 2
             || *context_label != Label::Public
@@ -4884,8 +4887,14 @@ impl InterpreterCore {
                     let end_idx = start_idx.saturating_add(width.saturating_mul(2)).min(len);
                     let (mut left, mut right) = (start_idx, middle);
                     while left < middle && right < end_idx {
+                        // A committed comparison includes CallMethod and Halt,
+                        // in addition to the bounded comparator body. Let the
+                        // canonical callback find the exact refusal point when
+                        // the full cost cannot fit, including counter overflow.
                         let fast_ord = if sort_label == Label::Public
-                            && exec_ticks.saturating_add(64) <= budget_limit
+                            && exec_ticks
+                                .checked_add(MAX_COMPARATOR_STEPS + CALLBACK_TRAMPOLINE_STEPS)
+                                .is_some_and(|ticks| ticks <= budget_limit)
                             && let (Some(a_val), Some(b_val)) = (
                                 copy_static_value(&source[left]),
                                 copy_static_value(&source[right]),
@@ -4902,7 +4911,7 @@ impl InterpreterCore {
                             let mut rel_ip = 0usize;
                             let mut step_count = 0u64;
                             let mut ret_val: Option<Value> = None;
-                            while step_count < 64 {
+                            while step_count < MAX_COMPARATOR_STEPS {
                                 let Some(&op) = body_ops.get(rel_ip) else {
                                     break;
                                 };
@@ -5166,7 +5175,7 @@ impl InterpreterCore {
                                 };
                                 if let Some(ord) = ord {
                                     // Charge exact trampoline CallMethod + body + Halt ticks.
-                                    exec_ticks = exec_ticks.saturating_add(step_count + 2);
+                                    exec_ticks += step_count + CALLBACK_TRAMPOLINE_STEPS;
                                     call_delta += 1;
                                     let total_calls = call_base.wrapping_add(call_delta);
                                     if total_calls == jit_hot_threshold {
@@ -5330,6 +5339,117 @@ mod tests {
             core_i.tier_i_specialized_instructions_executed > 0,
             "expected specialized Tier-I execution for:\n{source}"
         );
+    }
+
+    #[test]
+    fn fast_leaf_sort_comparator_preserves_exact_budget_refusals() {
+        use crate::baseline_interpreter::InterpreterError;
+        use crate::hash_tiers::ContentHash;
+        use crate::ifc_artifacts::Label;
+        use crate::ir_contract::{Ir3FunctionDesc, Ir3Instruction, Ir3Module};
+
+        // Two elements require exactly one comparator call. Exercise both
+        // trampoline boundaries and the longest admitted bodies directly
+        // against the canonical callback path: both public execution tiers
+        // otherwise enter the same optimized Array.sort implementation.
+        for body_steps in [2usize, 63, 64] {
+            let mut module =
+                Ir3Module::new(ContentHash::compute(b"sort-budget"), "sort-budget");
+            module.instructions.push(Ir3Instruction::Halt);
+            for _ in 2..body_steps {
+                module
+                    .instructions
+                    .push(Ir3Instruction::LoadInt { dst: 2, value: 0 });
+            }
+            module.instructions.extend([
+                Ir3Instruction::Sub {
+                    dst: 2,
+                    lhs: 0,
+                    rhs: 1,
+                },
+                Ir3Instruction::Return { value: 2 },
+            ]);
+            module.function_table = vec![
+                Ir3FunctionDesc {
+                    entry: 0,
+                    arity: 0,
+                    frame_size: 3,
+                    name: Some("main".to_string()),
+                    is_generator: false,
+                    rest_param_index: None,
+                },
+                Ir3FunctionDesc {
+                    entry: 1,
+                    arity: 2,
+                    frame_size: 3,
+                    name: Some("cmp".to_string()),
+                    is_generator: false,
+                    rest_param_index: None,
+                },
+            ];
+
+            let call_ticks = body_steps as u64 + 2;
+            for profile in [
+                InterpreterConfig::quickjs_defaults(),
+                InterpreterConfig::v8_defaults(),
+            ] {
+                for initial_ticks in [0u64, 17, u64::MAX - 65] {
+                    for remaining in [
+                        call_ticks - 2,
+                        call_ticks - 1,
+                        call_ticks,
+                        call_ticks + 1,
+                    ] {
+                        let budget = initial_ticks.saturating_add(remaining);
+                        let make_core = || {
+                            let mut config = profile.clone();
+                            config.instruction_budget = budget;
+                            config.granted_capabilities = test_capabilities();
+                            let mut core = InterpreterCore::new(config, "sort-budget");
+                            core.instructions_executed = initial_ticks;
+                            core
+                        };
+                        let mut fast = make_core();
+                        let mut canonical = make_core();
+                        let elements = vec![Value::Int(2), Value::Int(1)];
+                        let fast_result = fast
+                            .try_fast_merge_sort_with_leaf_comparator(
+                                &module,
+                                &Value::Function(1),
+                                elements.clone(),
+                                &Label::Public,
+                            )
+                            .map(|sorted| sorted.expect("eligible scalar comparator"));
+                        let canonical_result = canonical.merge_sort_with_comparator(
+                            &module,
+                            &Value::Function(1),
+                            elements,
+                            &Label::Public,
+                        );
+                        assert_eq!(
+                            fast_result, canonical_result,
+                            "body={body_steps}, initial={initial_ticks}, budget={budget}"
+                        );
+                        match fast_result {
+                            Ok(sorted) => {
+                                assert_eq!(sorted, vec![Value::Int(1), Value::Int(2)]);
+                            }
+                            Err(error) => assert_eq!(
+                                error,
+                                InterpreterError::BudgetExhausted {
+                                    executed: budget,
+                                    budget,
+                                }
+                            ),
+                        }
+                        assert_eq!(fast.instructions_executed, canonical.instructions_executed);
+                        assert!(fast.instructions_executed <= budget);
+                        assert_eq!(fast.json_parse_temporary_bytes, 0);
+                        assert_eq!(canonical.json_parse_temporary_bytes, 0);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

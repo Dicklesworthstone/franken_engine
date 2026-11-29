@@ -219,6 +219,7 @@ impl InterpreterCore {
             || self.profiling_data.is_some()
             || self.state_capture_tick.is_some()
             || self.active_generated_function_artifact.is_some()
+            || self.effective_call_depth() >= self.config.max_call_depth
             || self
                 .hook
                 .as_ref()
@@ -226,8 +227,9 @@ impl InterpreterCore {
         {
             return Ok(None);
         }
-        // Ensure hole-read charges for read + write fit strictly inside budget;
-        // otherwise let canonical path produce the exact budget error point.
+        // Capture and write work must fit before selecting this path. Comparator
+        // calls spend the same instruction budget, so each read and write still
+        // needs admission at its actual execution point below.
         let hole_reads_needed = u64::from(len_u32).saturating_mul(2);
         let projected_reads = self
             .native_hole_reads
@@ -281,6 +283,7 @@ impl InterpreterCore {
             let mut undefined_count = 0usize;
             if let Some(obj) = self.heap.get(object.0 as usize) {
                 for idx in 0..len_u32 {
+                    self.charge_native_hole_read()?;
                     match obj.properties.get_index(idx) {
                         Some(Value::Undefined) => undefined_count += 1,
                         Some(val) => non_undefined.push(val.clone()),
@@ -331,8 +334,12 @@ impl InterpreterCore {
             if !still_plain {
                 return Ok(None);
             }
-            self.before_seed_surface_write();
             for (idx, value) in non_undefined.drain(..).enumerate() {
+                // A comparator may have spent the headroom seen by the entry
+                // preflight. Refuse before this write, retaining only the
+                // successfully committed prefix, just as the generic setters do.
+                self.charge_native_hole_read()?;
+                self.before_seed_surface_write();
                 if !self.heap.value.overwrite_plain_dense_index(
                     object.0 as usize,
                     idx as u32,
@@ -341,13 +348,10 @@ impl InterpreterCore {
                     // Never reached for verified static primitives on plain dense arrays.
                     return Ok(None);
                 }
+                // A later write can be refused; every committed prefix must
+                // already be visible to the collector on that error exit.
+                self.gc_write_barrier(object);
             }
-            self.native_hole_reads.set(
-                self.native_hole_reads
-                    .get()
-                    .saturating_add(hole_reads_needed),
-            );
-            self.gc_write_barrier(object);
             Ok(Some(self.generic_object_value(object)))
         })();
         drop(non_undefined);
@@ -1125,6 +1129,113 @@ mod tests {
             core.estimated_memory_bytes(),
             core.recompute_estimated_memory_bytes()
         );
+    }
+
+    #[test]
+    fn dense_leaf_sort_meters_writes_after_comparator_work() {
+        use crate::hash_tiers::ContentHash;
+        use crate::ir_contract::{Ir3FunctionDesc, Ir3Instruction, Ir3Module};
+
+        let mut module = Ir3Module::new(ContentHash::compute(b"dense-sort-budget"), "dense-sort");
+        module.instructions = vec![
+            Ir3Instruction::Halt,
+            Ir3Instruction::Sub {
+                dst: 2,
+                lhs: 0,
+                rhs: 1,
+            },
+            Ir3Instruction::Return { value: 2 },
+        ];
+        module.function_table = vec![
+            Ir3FunctionDesc {
+                entry: 0,
+                arity: 0,
+                frame_size: 4,
+                name: Some("main".to_string()),
+                is_generator: false,
+                rest_param_index: None,
+            },
+            Ir3FunctionDesc {
+                entry: 1,
+                arity: 2,
+                frame_size: 3,
+                name: Some("cmp".to_string()),
+                is_generator: false,
+                rest_param_index: None,
+            },
+        ];
+
+        for profile in [
+            InterpreterConfig::quickjs_defaults(),
+            InterpreterConfig::v8_defaults(),
+        ] {
+            for initial_ticks in [0u64, 17] {
+                for prior_reads in [0u64, 5] {
+                    // Capturing two elements costs two native steps; the
+                    // comparator costs CallMethod + Sub + Return + Halt.
+                    // The last two steps admit the writes independently.
+                    for remaining in [6u64, 7, 8] {
+                        let mut core =
+                            InterpreterCore::new(sort_config(profile.clone()), "dense-sort-budget");
+                        core.json_observe_label(Label::Public).unwrap();
+                        let array = core
+                            .alloc_array_from_values(&[Value::Int(2), Value::Int(1)])
+                            .unwrap();
+                        core.gc_clear_remembered_set();
+                        core.instructions_executed = initial_ticks;
+                        core.native_hole_reads.set(prior_reads);
+                        let budget = initial_ticks + prior_reads + remaining;
+                        core.config.instruction_budget = budget;
+
+                        let result = core.try_fast_generic_sort_dense_leaf(
+                            &module,
+                            array,
+                            2,
+                            &Value::Function(1),
+                        );
+                        if remaining < 8 {
+                            assert_eq!(
+                                result,
+                                Err(InterpreterError::BudgetExhausted {
+                                    executed: initial_ticks + 4,
+                                    budget,
+                                }),
+                                "initial={initial_ticks}, prior={prior_reads}, remaining={remaining}"
+                            );
+                        } else {
+                            assert_eq!(result, Ok(Some(Value::Object(array))));
+                        }
+                        let observed: Vec<_> = (0..2)
+                            .map(|index| {
+                                core.heap
+                                    .get(array.0 as usize)
+                                    .and_then(|object| object.properties.get_index(index))
+                                    .cloned()
+                                    .unwrap()
+                            })
+                            .collect();
+                        let expected = match remaining {
+                            6 => vec![Value::Int(2), Value::Int(1)],
+                            7 => vec![Value::Int(1), Value::Int(1)],
+                            8 => vec![Value::Int(1), Value::Int(2)],
+                            _ => unreachable!(),
+                        };
+                        assert_eq!(observed, expected, "only admitted writes may commit");
+                        assert_eq!(core.gc_is_remembered(array), remaining >= 7);
+                        assert_eq!(core.instructions_executed, initial_ticks + 4);
+                        assert_eq!(
+                            core.native_hole_reads.get(),
+                            prior_reads + if remaining == 6 { 3 } else { 4 }
+                        );
+                        assert_eq!(core.json_parse_temporary_bytes, 0);
+                        assert_eq!(
+                            core.estimated_memory_bytes(),
+                            core.recompute_estimated_memory_bytes()
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

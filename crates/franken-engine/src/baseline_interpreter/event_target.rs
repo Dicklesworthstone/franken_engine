@@ -2122,8 +2122,10 @@ mod abort_graph_tests {
         // Four objects for the signal and its arrays, one weak-source array,
         // and the first staged replacement fit. The second replacement fails.
         core.config.max_heap_objects = u32::try_from(before + 6).unwrap();
-        core.scoped_conversion(|core| core.create_dependent_abort_signal(vec![first, second]))
-            .expect_err("second source-list allocation is refused");
+        core.scoped_conversion(|core| {
+            core.create_dependent_abort_signal(vec![first, second], &Label::Public)
+        })
+        .expect_err("second source-list allocation is refused");
         assert_eq!(core.heap.live_len(), before + 6);
         assert_eq!(
             core.event_array_slot_id(first, EventArraySlot::SignalDependents),

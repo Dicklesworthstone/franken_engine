@@ -2602,7 +2602,7 @@ impl InterpreterCore {
         if let Some(exec_ctx) = self.active_execution_context_label() {
             label = self.join_owned_label_with_temporary_budget(label, exec_ctx)?;
         }
-        label = self.join_value_intrinsic_ifc_label(label, value)?;
+        label = self.join_value_intrinsic_ifc_label(label, &value)?;
         let timer_id = self.next_timer_id;
         let promise = self.create_promise()?;
         if label != Label::Public

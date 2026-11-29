@@ -8123,7 +8123,10 @@ fn constructor_arguments_bind_inside_out_and_precede_result_chains() {
     else {
         panic!("expected an optional property on the constructed result");
     };
-    let Expression::New { callee, arguments } = object.as_ref() else {
+    let Expression::New {
+        callee, arguments, ..
+    } = object.as_ref()
+    else {
         panic!("expected outer construction");
     };
     assert!(matches!(
@@ -8134,15 +8137,24 @@ fn constructor_arguments_bind_inside_out_and_precede_result_chains() {
         if matches!(object.as_ref(), Expression::New { arguments, .. }
             if matches!(arguments.as_slice(), [Expression::NumericLiteral(1)]))));
 
-    for source in ["new C?.()", "new C?.x()", "new C?.[key]()", "new C()?.x`tag`"] {
+    for source in [
+        "new C?.()",
+        "new C?.x()",
+        "new C?.[key]()",
+        "new C()?.x`tag`",
+    ] {
         assert!(
-            CanonicalEs2020Parser.parse(source, ParseGoal::Script).is_err(),
+            CanonicalEs2020Parser
+                .parse(source, ParseGoal::Script)
+                .is_err(),
             "{source}"
         );
     }
     for source in ["new (C?.x)()", "new C(\"a)b\")?.x", r"new C(/\)/)?.x"] {
         assert!(
-            CanonicalEs2020Parser.parse(source, ParseGoal::Script).is_ok(),
+            CanonicalEs2020Parser
+                .parse(source, ParseGoal::Script)
+                .is_ok(),
             "{source}"
         );
     }

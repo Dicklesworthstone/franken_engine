@@ -534,6 +534,7 @@ fn classify_wasm_error(error: &WasmNumericVmError) -> WasmErrorKind {
         WasmNumericVmError::State(state_err) => match state_err {
             WasmStateError::DataSegmentOutOfBounds { .. }
             | WasmStateError::ElementSegmentOutOfBounds { .. }
+            | WasmStateError::ElementSourceOutOfBounds { .. }
             | WasmStateError::MemoryOutOfBounds { .. }
             | WasmStateError::TableElementOutOfBounds { .. }
             | WasmStateError::UninitializedTableElement { .. }

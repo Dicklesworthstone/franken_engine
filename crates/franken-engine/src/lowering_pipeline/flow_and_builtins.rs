@@ -1434,8 +1434,6 @@ pub(crate) const CRYPTO_METHOD_NAMES: [&str; 19] = [
     "generateKeyPairSync",
     "sign",
     "verify",
-    "createSign",
-    "createVerify",
     "randomBytes",
     "randomUUID",
     "randomInt",
@@ -1465,8 +1463,6 @@ pub(crate) fn crypto_method_capability(method: &str) -> Option<&'static str> {
         // handles; Ed25519-only in this slice.
         "sign" => Some("builtin:CryptoSign"),
         "verify" => Some("builtin:CryptoVerify"),
-        "createSign" => Some("builtin:CryptoCreateSign"),
-        "createVerify" => Some("builtin:CryptoCreateVerify"),
         "randomBytes" => Some("builtin:CryptoRandomBytes"),
         "randomUUID" => Some("builtin:CryptoRandomUUID"),
         "randomInt" => Some("builtin:CryptoRandomInt"),
@@ -1589,10 +1585,6 @@ pub(super) fn crypto_object_factory_surface(
         }
         Some("builtin:CryptoCreateCipheriv" | "builtin:CryptoCreateDecipheriv") => {
             Some(LoweringOnlyModuleAliasSurface::CryptoCipherObject)
-        }
-        Some("builtin:CryptoCreateSign") => Some(LoweringOnlyModuleAliasSurface::CryptoSignObject),
-        Some("builtin:CryptoCreateVerify") => {
-            Some(LoweringOnlyModuleAliasSurface::CryptoVerifyObject)
         }
         _ => None,
     }
@@ -9890,14 +9882,6 @@ pub(super) fn crypto_flow_kind_supports_capability(
             capability,
             "builtin:CryptoObjectUpdate" | "builtin:CryptoObjectDigest"
         ),
-        CryptoFlowObjectKind::Sign => matches!(
-            capability,
-            "builtin:CryptoObjectUpdate" | "builtin:CryptoObjectSign"
-        ),
-        CryptoFlowObjectKind::Verify => matches!(
-            capability,
-            "builtin:CryptoObjectUpdate" | "builtin:CryptoObjectVerify"
-        ),
         CryptoFlowObjectKind::Cipher => matches!(
             capability,
             "builtin:CryptoObjectUpdate"
@@ -12959,8 +12943,6 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 let constructor_kind = match capability.as_str() {
                     "builtin:CryptoCreateHash" => Some(CryptoFlowObjectKind::Hash),
                     "builtin:CryptoCreateHmac" => Some(CryptoFlowObjectKind::Hmac),
-                    "builtin:CryptoCreateSign" => Some(CryptoFlowObjectKind::Sign),
-                    "builtin:CryptoCreateVerify" => Some(CryptoFlowObjectKind::Verify),
                     "builtin:CryptoCreateCipheriv" | "builtin:CryptoCreateDecipheriv" => {
                         Some(CryptoFlowObjectKind::Cipher)
                     }
@@ -13104,35 +13086,6 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                                     }
                                     _ => FlowValueShape::ClosedResult,
                                 };
-                            }
-                            "builtin:CryptoObjectSign" => {
-                                crypto_flow_states.insert(
-                                    origin,
-                                    CryptoFlowObjectState {
-                                        kind: prior.kind,
-                                        lifecycle_label: result_label.clone(),
-                                    },
-                                );
-                                let arguments = &inputs[..inputs.len() - 1];
-                                result_shape = match arguments {
-                                    [_key] => FlowValueShape::BufferObject,
-                                    [_key, encoding]
-                                        if encoding.shape == FlowValueShape::Primitive =>
-                                    {
-                                        FlowValueShape::Primitive
-                                    }
-                                    _ => FlowValueShape::ClosedResult,
-                                };
-                            }
-                            "builtin:CryptoObjectVerify" => {
-                                crypto_flow_states.insert(
-                                    origin,
-                                    CryptoFlowObjectState {
-                                        kind: prior.kind,
-                                        lifecycle_label: result_label.clone(),
-                                    },
-                                );
-                                result_shape = FlowValueShape::Primitive;
                             }
                             "builtin:CryptoObjectGetAuthTag" => {
                                 crypto_flow_states.insert(

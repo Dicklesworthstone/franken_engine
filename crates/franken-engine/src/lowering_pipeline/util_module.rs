@@ -1640,6 +1640,7 @@ fn module_source_with_runtime_sources(
             callee: Box::new(Expression::Identifier("%NativeWebStreamsModule".into())),
             arguments: Vec::new(),
             span: None,
+            diagnostic_site: Default::default(),
         });
     }
     let mut expression = if retain_runtime_sources {

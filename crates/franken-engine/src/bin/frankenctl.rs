@@ -24695,7 +24695,10 @@ mod tests {
                 input,
                 out_dir,
                 summary,
-            } = runtime_args.mode;
+            } = runtime_args.mode
+            else {
+                panic!("expected RuntimeMode::Diagnostics");
+            };
             assert_eq!(input, PathBuf::from("runtime.json"));
             assert_eq!(out_dir, Some(PathBuf::from("runtime/out")));
             assert!(summary);

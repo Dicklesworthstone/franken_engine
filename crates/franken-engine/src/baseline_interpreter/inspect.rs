@@ -1880,7 +1880,7 @@ impl InterpreterCore {
         callable_target: Option<Value>,
         recurse_times: i64,
     ) -> Result<String, InterpreterError> {
-        let Some((target_id, handler_id, revoked)) = self.proxy_record(proxy_id)? else {
+        let Some((target_id, handler, revoked)) = self.proxy_record(proxy_id)? else {
             return Ok("[Proxy]".to_string());
         };
         if revoked {
@@ -1898,7 +1898,6 @@ impl InterpreterCore {
         state.seen.push(identity);
         state.current_depth = recurse_times;
         let target = callable_target.unwrap_or(Value::Object(target_id));
-        let handler = Value::Object(handler_id);
         state.indentation += 2;
         let rendered_pair =
             self.inspect_value(state, &target, recurse_times)

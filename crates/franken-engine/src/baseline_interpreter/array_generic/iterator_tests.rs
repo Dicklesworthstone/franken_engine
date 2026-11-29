@@ -82,7 +82,10 @@ fn construction_retains_one_source_and_has_length_independent_charges() {
                     panic!("not for-of state")
                 };
                 assert!(state.values.is_empty(), "no eager element snapshot");
-                assert_eq!(state.array.as_ref().unwrap().object_id, source);
+                assert_eq!(
+                    state.array.as_ref().unwrap().receiver,
+                    Value::Object(source)
+                );
                 assert_eq!(state.next_index, 0);
                 assert_eq!(
                     core.heap.live_len(),

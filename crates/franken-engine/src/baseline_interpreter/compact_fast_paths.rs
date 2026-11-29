@@ -77,6 +77,7 @@ pub(super) enum FastOpcode {
     Return,
     BeginTry,
     EndTry,
+    EnterCatch,
     Add,
     Sub,
     Mul,
@@ -313,6 +314,7 @@ fn compile_fast_instruction(instruction: &Ir3Instruction) -> Option<FastOp> {
             u64::from(*catch_target) | (u64::from(finally_target.unwrap_or(0)) << 32),
         )),
         Ir3Instruction::EndTry => Some(FastOp::new(Op::EndTry, 0, 0, 0, 0, 0)),
+        Ir3Instruction::EnterCatch { dst } => FastOp::with_dst(Op::EnterCatch, *dst, 0),
         Ir3Instruction::Add { dst, lhs, rhs } => FastOp::with_binary(Op::Add, *dst, *lhs, *rhs),
         Ir3Instruction::Sub { dst, lhs, rhs } => FastOp::with_binary(Op::Sub, *dst, *lhs, *rhs),
         Ir3Instruction::Mul { dst, lhs, rhs } => FastOp::with_binary(Op::Mul, *dst, *lhs, *rhs),
@@ -391,7 +393,7 @@ pub(super) fn compile_fast_program(
         .iter()
         .map(|instr| compile_fast_instruction(instr).unwrap_or(FastOp::BASELINE))
         .collect();
-    let (scc_ids, quanta) = compute_fast_tarjan_loop_quanta(&ops);
+    let (scc_ids, quanta) = compute_fast_tarjan_loop_quanta(module, &ops);
     let fast_call_fns =
         compute_fast_call_fn_meta(module, &ops, frame_widths_verified, scope_inert_leaves);
     CompiledFastProgram {
@@ -457,7 +459,9 @@ fn compute_fast_call_fn_meta(
             let mut uses_scoped_ops = false;
             for (op, raw_instr) in window.iter().zip(raw_window.iter()) {
                 match op.opcode {
-                    FastOpcode::Halt => return FastCallFnMeta::default(),
+                    FastOpcode::Halt | FastOpcode::EnterCatch => {
+                        return FastCallFnMeta::default();
+                    }
                     FastOpcode::Baseline => {
                         // Allow cold error/hostcall branches (such as ES6 class
                         // constructors' `if (!new.target) throw TypeError(...)`)
@@ -493,7 +497,76 @@ fn compute_fast_call_fn_meta(
         .collect()
 }
 
-fn compute_fast_tarjan_loop_quanta(ops: &[FastOp]) -> (Arc<[u32]>, Arc<[CompactLoopQuantum]>) {
+fn compute_reachable_instructions(module: &Ir3Module) -> Vec<bool> {
+    let n = module.instructions.len();
+    let mut reachable = vec![false; n];
+    if n == 0 {
+        return reachable;
+    }
+    let mut queue = VecDeque::new();
+    reachable[0] = true;
+    queue.push_back(0usize);
+    for func in &module.function_table {
+        let entry = func.entry as usize;
+        if entry < n && !reachable[entry] {
+            reachable[entry] = true;
+            queue.push_back(entry);
+        }
+    }
+    while let Some(u) = queue.pop_front() {
+        let mut push_edge = |target: usize| {
+            if target < n && !reachable[target] {
+                reachable[target] = true;
+                queue.push_back(target);
+            }
+        };
+        match &module.instructions[u] {
+            Ir3Instruction::Jump { target } => push_edge(*target as usize),
+            Ir3Instruction::JumpIf { target, .. }
+            | Ir3Instruction::JumpIfNullish { target, .. } => {
+                push_edge(*target as usize);
+                if let Some(next) = u.checked_add(1) {
+                    push_edge(next);
+                }
+            }
+            Ir3Instruction::ForInNext { done_target, .. }
+            | Ir3Instruction::ForOfNext { done_target, .. } => {
+                push_edge(*done_target as usize);
+                if let Some(next) = u.checked_add(1) {
+                    push_edge(next);
+                }
+            }
+            Ir3Instruction::BeginTry {
+                catch_target,
+                finally_target,
+            } => {
+                push_edge(*catch_target as usize);
+                if let Some(ft) = finally_target {
+                    push_edge(*ft as usize);
+                }
+                if let Some(next) = u.checked_add(1) {
+                    push_edge(next);
+                }
+            }
+            Ir3Instruction::Halt
+            | Ir3Instruction::Return { .. }
+            | Ir3Instruction::Throw { .. }
+            | Ir3Instruction::AsyncReturn { .. }
+            | Ir3Instruction::AsyncThrow { .. } => {}
+            _ => {
+                if let Some(next) = u.checked_add(1) {
+                    push_edge(next);
+                }
+            }
+        }
+    }
+    reachable
+}
+
+fn compute_fast_tarjan_loop_quanta(
+    module: &Ir3Module,
+    ops: &[FastOp],
+) -> (Arc<[u32]>, Arc<[CompactLoopQuantum]>) {
     let n = ops.len();
     let mut scc_ids = vec![0u32; n];
     let mut quanta = vec![
@@ -507,9 +580,17 @@ fn compute_fast_tarjan_loop_quanta(ops: &[FastOp]) -> (Arc<[u32]>, Arc<[CompactL
         return (scc_ids.into(), quanta.into());
     }
 
+    // Filter out provably unreachable dead blocks (such as unused try/catch
+    // break/continue forwarders emitted in `for` loops) so dead edges cannot
+    // synthesize spurious multi-entry loop headers.
+    let reachable = compute_reachable_instructions(module);
+
     let mut succs: Vec<[Option<usize>; 2]> = vec![[None, None]; n];
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (u, op) in ops.iter().enumerate() {
+        if !reachable[u] {
+            continue;
+        }
         let edges = match op.opcode {
             FastOpcode::Baseline | FastOpcode::Halt | FastOpcode::Return => [None, None],
             FastOpcode::Jump => {
@@ -520,6 +601,17 @@ fn compute_fast_tarjan_loop_quanta(ops: &[FastOp]) -> (Arc<[u32]>, Arc<[CompactL
                 let t = usize::try_from(op.payload).ok().filter(|&t| t < n);
                 let f = u.checked_add(1).filter(|&f| f < n);
                 if t == f { [t, None] } else { [t, f] }
+            }
+            FastOpcode::BeginTry if op.flags == 0 => {
+                let f = u.checked_add(1).filter(|&f| f < n);
+                let catch_t = usize::try_from(op.payload & 0xFFFF_FFFF)
+                    .ok()
+                    .filter(|&t| t < n && ops[t].opcode == FastOpcode::EnterCatch);
+                if catch_t == f {
+                    [f, None]
+                } else {
+                    [f, catch_t]
+                }
             }
             _ => [u.checked_add(1).filter(|&f| f < n), None],
         };
@@ -537,7 +629,7 @@ fn compute_fast_tarjan_loop_quanta(ops: &[FastOp]) -> (Arc<[u32]>, Arc<[CompactL
     let mut dfs_frames: Vec<(usize, u8)> = Vec::new();
     let mut next_scc_tag = 1u32;
 
-    let mut worklist: Vec<Vec<usize>> = vec![(0..n).collect()];
+    let mut worklist: Vec<Vec<usize>> = vec![(0..n).filter(|&v| reachable[v]).collect()];
     while let Some(subset) = worklist.pop() {
         if subset.is_empty() {
             continue;
@@ -3604,6 +3696,7 @@ impl InterpreterCore {
                     specialized_ops += 1;
                     ip += 1;
                 }
+                Op::EnterCatch => break,
                 Op::CallMethod => {
                     let dst = usize::from(op.dst);
                     let recv_reg = usize::from(op.lhs);
@@ -5810,5 +5903,182 @@ mod tests {
             core_i.estimated_memory_bytes(),
             core_r.estimated_memory_bytes()
         );
+    }
+
+    #[test]
+    fn fast_tarjan_wave11_try_catch_loops_match_tier_r_bit_for_bit() {
+        let cases: &[(&str, &str, Value, u64)] = &[
+            (
+                "sparse_throw",
+                r#"
+                    var i = 0;
+                    var sum = 0;
+                    while (i < 1024) {
+                        try {
+                            if ((i & 127) === 0) {
+                                throw i;
+                            }
+                            sum = sum + i;
+                        } catch (err) {
+                            sum = sum + err;
+                        }
+                        i = i + 1;
+                    }
+                    sum;
+                "#,
+                Value::Int(523_776),
+                20_000,
+            ),
+            (
+                "try_break_and_continue",
+                r#"
+                    var sum = 0;
+                    var i = 0;
+                    while (i < 100) {
+                        i = i + 1;
+                        try {
+                            if (i === 50) {
+                                break;
+                            }
+                            if ((i & 3) === 0) {
+                                continue;
+                            }
+                            if ((i & 15) === 1) {
+                                throw i * 2;
+                            }
+                            sum = sum + i;
+                        } catch (e) {
+                            sum = sum + e;
+                        }
+                    }
+                    sum;
+                "#,
+                Value::Int(1_013),
+                500,
+            ),
+            (
+                "runtime_type_error_caught",
+                r#"
+                    var sum = 0;
+                    for (var i = 0; i < 64; i++) {
+                        try {
+                            var o = (i & 15) === 0 ? null : { v: i };
+                            sum = sum + o.v;
+                        } catch (e) {
+                            sum = sum + 1000;
+                        }
+                    }
+                    sum;
+                "#,
+                Value::Int(5_920),
+                500,
+            ),
+            (
+                "nested_try_catch",
+                r#"
+                    var sum = 0;
+                    for (var i = 0; i < 128; i++) {
+                        try {
+                            try {
+                                if ((i & 31) === 0) {
+                                    throw i;
+                                }
+                                sum = sum + i;
+                            } catch (inner) {
+                                if ((inner & 63) === 0) {
+                                    throw inner + 10;
+                                }
+                                sum = sum + inner;
+                            }
+                        } catch (outer) {
+                            sum = sum + outer;
+                        }
+                    }
+                    sum;
+                "#,
+                Value::Int(8_148),
+                1_000,
+            ),
+            (
+                "try_catch_finally_falls_back_cleanly",
+                r#"
+                    var sum = 0;
+                    for (var i = 0; i < 32; i++) {
+                        try {
+                            if ((i & 7) === 0) {
+                                throw i;
+                            }
+                            sum = sum + i;
+                        } catch (e) {
+                            sum = sum + e;
+                        } finally {
+                            sum = sum + 1;
+                        }
+                    }
+                    sum;
+                "#,
+                Value::Int(528),
+                0,
+            ),
+            (
+                "unconditional_throw_in_loop",
+                r#"
+                    var sum = 0;
+                    for (var i = 0; i < 16; i++) {
+                        try {
+                            throw i + 1;
+                        } catch (e) {
+                            sum = sum + e;
+                        }
+                    }
+                    sum;
+                "#,
+                Value::Int(136),
+                0,
+            ),
+        ];
+
+        for &(label, src, ref expected, min_specialized) in cases {
+            let module = lower_script(src);
+            let prog = CompactTier1Program::compile(&module).expect("compact program");
+            let mut cfg_r = InterpreterConfig::quickjs_defaults();
+            cfg_r.instruction_budget = 500_000;
+            cfg_r.granted_capabilities = test_capabilities();
+            let mut core_r = InterpreterCore::new(cfg_r, &format!("w11-{label}-r"));
+            let res_r = core_r.execute(&module).expect("Tier-R");
+
+            let mut cfg_i = InterpreterConfig::quickjs_defaults();
+            cfg_i.instruction_budget = 500_000;
+            cfg_i.granted_capabilities = test_capabilities();
+            let mut core_i = InterpreterCore::new(cfg_i, &format!("w11-{label}-i"));
+            let res_i = core_i
+                .execute_with_trace_handoff(&module, Some(&prog), TraceHandoff::RetainInCore)
+                .expect("Tier-I");
+
+            assert_eq!(res_r.value, *expected, "Tier-R value mismatch for {label}");
+            assert_eq!(
+                res_i.value, res_r.value,
+                "Tier-I value mismatch for {label}"
+            );
+            assert_eq!(
+                res_i.instructions_executed, res_r.instructions_executed,
+                "instruction count mismatch for {label}"
+            );
+            assert_eq!(
+                core_i.estimated_memory_bytes(),
+                core_r.estimated_memory_bytes(),
+                "estimated_memory_bytes mismatch for {label}"
+            );
+            assert_eq!(
+                core_i.estimated_memory_bytes(),
+                core_i.recompute_estimated_memory_bytes(),
+                "estimated_memory_bytes drift for {label}"
+            );
+            assert!(
+                core_i.tier_i_specialized_instructions_executed >= min_specialized,
+                "expected >= {min_specialized} hoisted Tier-I specialized ops for {label}, got {}",
+                core_i.tier_i_specialized_instructions_executed
+            );
+        }
     }
 }

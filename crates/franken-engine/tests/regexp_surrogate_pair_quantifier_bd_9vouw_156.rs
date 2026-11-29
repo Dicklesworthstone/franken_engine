@@ -370,6 +370,57 @@ const sp = ("x" + high + "y" + low + "z").split(/\p{Cs}/u);
     );
 }
 
+/// Basic_Emoji and keycap strings participate in the same Unicode-set
+/// algebra as lone surrogates. Matching must retain exact UTF-16 coordinates,
+/// select the longest string alternative, and preserve string operations.
+/// Expected output checked against Node v24.22.3.
+#[test]
+fn unicode_sets_basic_emoji_and_surrogates_match_node_bd_ufeaw() {
+    let source = r##"
+const high = String.fromCharCode(0xD800);
+const low = String.fromCharCode(0xDFFF);
+const smile = String.fromCodePoint(0x1F600);
+const emojiText = "©\uFE0F";
+const set = /[\p{Basic_Emoji}\p{Emoji_Keycap_Sequence}\p{Cs}]/dgv;
+const subject = "x" + high + emojiText + smile + "9\uFE0F\u20E3" + low + "y";
+const positions = [];
+let match;
+while ((match = set.exec(subject)) !== null) {
+  positions.push(match.index + ":" + match[0].length + ":" + match.indices[0].join("-"));
+}
+const tests = [
+  /^[\p{Basic_Emoji}\uD800]$/v.test(high),
+  /^[\p{Basic_Emoji}\uD800]$/v.test(low),
+  /^[[\p{Basic_Emoji}\p{Cs}]&&\p{Cs}]$/v.test(high),
+  /^[[\p{Basic_Emoji}\p{Cs}]&&\p{Cs}]$/v.test(smile),
+  /^[[\p{Basic_Emoji}\p{Cs}]--\p{Basic_Emoji}]$/v.test(low),
+  /^[[\p{Basic_Emoji}\p{Cs}]--\p{Basic_Emoji}]$/v.test(smile),
+  /^[[\p{Basic_Emoji}\p{Cs}]--\p{Cs}]$/v.test(emojiText),
+  /^[[\p{Basic_Emoji}\p{Cs}]--\p{Cs}]$/v.test(high),
+  /^[\p{Basic_Emoji}&&\q{©️|x}]$/v.test(emojiText),
+  /^[\p{Basic_Emoji}--\q{©️}]$/v.test(emojiText),
+  /^[\p{Basic_Emoji}--\q{©}]$/v.test(emojiText),
+  /^[\q{©️|©}--\p{Basic_Emoji}]$/v.test("©"),
+  /^[\q{©️|©}--\p{Basic_Emoji}]$/v.test(emojiText),
+  /^[\p{Basic_Emoji}\p{Cs}]$/vi.test(high),
+  /^[\p{Basic_Emoji}\p{Cs}]$/v.test("\uFFFD"),
+  /^[\p{Basic_Emoji}\p{Cs}]$/v.test(String.fromCodePoint(0xF0000)),
+];
+const longest = "©️x©️©😀".match(/[\p{Basic_Emoji}\q{©|©️x}]/gv);
+[
+  tests.join(","),
+  positions.join(","),
+  longest.map(part => part.length).join(","),
+  subject.replace(/[\p{Basic_Emoji}\p{Emoji_Keycap_Sequence}\p{Cs}]/gv, "#"),
+  subject.split(/[\p{Basic_Emoji}\p{Emoji_Keycap_Sequence}\p{Cs}]/v).join("|"),
+].join(";");
+"##;
+    assert_eq!(
+        eval(source),
+        "true,false,true,false,true,false,true,false,true,false,true,true,false,true,false,false;1:1:1-2,2:2:2-4,4:2:4-6,6:3:6-9,9:1:9-10;3,2,1,2;x#####y;x|||||y"
+    );
+}
+
 /// bd-ufeaw: running Unicode property-escape and full-string regexes over a
 /// 2,162,688-UTF-16-unit string containing unpaired surrogates (matching the
 /// size and representation of Test262 `property-escapes/generated` subjects)

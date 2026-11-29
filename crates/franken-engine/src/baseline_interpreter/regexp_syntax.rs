@@ -46,6 +46,9 @@ const NEVER: &str = r"[^\s\S]";
 const ANY: &str = r"[\s\S]";
 const HIGH_SURROGATES: (u32, u32) = (0xD800, 0xDBFF);
 const LOW_SURROGATES: (u32, u32) = (0xDC00, 0xDFFF);
+const BASIC_EMOJI_PROPERTY: &str = "Basic_Emoji";
+const BASIC_EMOJI_SCALARS: &str = r"[\p{Emoji_Presentation}--\p{Regional_Indicator}]";
+const BASIC_EMOJI_VARIATION_BASES: &str = r"[\p{Emoji}--\p{Emoji_Presentation}--[#*0-9]]";
 
 /// Rewrite a JavaScript pattern with `flags` into `regex` syntax. Patterns
 /// with nothing to rewrite are returned as they are.
@@ -879,9 +882,9 @@ impl Translator {
     }
 
     /// Whether the `v` class at the cursor holds a string: a `\q{..}` or
-    /// `\p{Emoji_Keycap_Sequence}`, the property of strings whose 12 strings
-    /// are enumerated here. Another property of strings in a class keeps the
-    /// pass-through, which `regex` rejects as before.
+    /// one of the properties of strings this evaluator enumerates exactly.
+    /// Other string properties keep the pass-through, which `regex` rejects
+    /// as before; their outside-class approximations are not set operands.
     fn class_has_strings(&self) -> bool {
         let end = self.index + class_len(&self.chars, self.index, true);
         let mut index = self.index;
@@ -893,7 +896,7 @@ impl Translator {
                     found = true;
                 } else if rest.starts_with(&['p', '{']) {
                     let body: String = rest[2..].iter().take_while(|&&c| c != '}').collect();
-                    if body == KEYCAP_PROPERTY {
+                    if body == KEYCAP_PROPERTY || body == BASIC_EMOJI_PROPERTY {
                         found = true;
                     } else if STRING_PROPERTY_NAMES.binary_search(&body.as_str()).is_ok() {
                         return false;
@@ -1060,6 +1063,11 @@ impl Translator {
                         .iter()
                         .take_while(|&&c| c != '}')
                         .collect();
+                    if body == BASIC_EMOJI_PROPERTY && self.peek(body.len() + 3) == Some('}') {
+                        let value = basic_emoji_class_set()?;
+                        self.index += body.len() + 4;
+                        return Some(value);
+                    }
                     if STRING_PROPERTY_NAMES.binary_search(&body.as_str()).is_ok() {
                         return None;
                     }
@@ -1249,6 +1257,41 @@ impl ClassSetValue {
             .retain(|string| !other.strings.contains(string));
         self
     }
+}
+
+/// The Basic_Emoji set (UTS #51 ED-20) consists of ordinary emoji scalars
+/// plus emoji presentation sequences ending in VS16. Keep the latter as
+/// complete strings so intersection and subtraction never confuse a sequence
+/// with its first code point. The existing regex-syntax Unicode tables supply
+/// the finite set of variation bases, keeping both regex routes on the same
+/// Unicode version without adding a second data table or enumerating all
+/// Unicode code points for each guest pattern.
+fn basic_emoji_class_set() -> Option<ClassSetValue> {
+    use regex_syntax::hir::{Class, HirKind};
+
+    static VARIATION_BASES: std::sync::OnceLock<Option<Box<[u32]>>> = std::sync::OnceLock::new();
+    let bases = VARIATION_BASES
+        .get_or_init(|| {
+            let parsed = regex_syntax::Parser::new()
+                .parse(BASIC_EMOJI_VARIATION_BASES)
+                .ok()?;
+            let HirKind::Class(Class::Unicode(class)) = parsed.kind() else {
+                return None;
+            };
+            Some(
+                class
+                    .ranges()
+                    .iter()
+                    .flat_map(|range| u32::from(range.start())..=u32::from(range.end()))
+                    .collect(),
+            )
+        })
+        .as_deref()?;
+    let mut value = ClassSetValue::chars(BASIC_EMOJI_SCALARS.to_string());
+    value
+        .strings
+        .extend(bases.iter().map(|&base| vec![base, 0xFE0F]));
+    Some(value)
 }
 
 /// The class body for `\d`/`\w`/`\s` and their negations.
@@ -2468,17 +2511,17 @@ fn string_property_pattern(body: &str) -> Option<String> {
     const FLAG: &str = r"\p{Regional_Indicator}\p{Regional_Indicator}";
     const TAG: &str = r"\x{1F3F4}\x{E0067}\x{E0062}(?:\x{E0065}\x{E006E}\x{E0067}|\x{E0073}\x{E0063}\x{E0074}|\x{E0077}\x{E006C}\x{E0073})\x{E007F}";
     const MODIFIER: &str = r"\p{Emoji_Modifier_Base}\p{Emoji_Modifier}";
-    const BASIC: &str = r"(?:[\p{Emoji_Presentation}--\p{Regional_Indicator}]|[\p{Emoji}--\p{Emoji_Presentation}--[#*0-9]]\x{FE0F})";
     const ELEMENT: &str = r"(?:\p{Emoji_Modifier_Base}\p{Emoji_Modifier}|[\p{Extended_Pictographic}\p{Emoji_Presentation}]\x{FE0F}?)";
+    let basic = || format!(r"(?:{BASIC_EMOJI_SCALARS}|{BASIC_EMOJI_VARIATION_BASES}\x{{FE0F}})");
     let zwj = format!(r"{ELEMENT}(?:\x{{200D}}{ELEMENT})+");
     Some(match body {
-        "Basic_Emoji" => BASIC.to_string(),
+        BASIC_EMOJI_PROPERTY => basic(),
         "Emoji_Keycap_Sequence" => format!("(?:{KEYCAP})"),
         "RGI_Emoji_Flag_Sequence" => format!("(?:{FLAG})"),
         "RGI_Emoji_Modifier_Sequence" => format!("(?:{MODIFIER})"),
         "RGI_Emoji_Tag_Sequence" => format!("(?:{TAG})"),
         "RGI_Emoji_ZWJ_Sequence" => format!("(?:{zwj})"),
-        "RGI_Emoji" => format!("(?:{zwj}|{TAG}|{FLAG}|{MODIFIER}|{KEYCAP}|{BASIC})"),
+        "RGI_Emoji" => format!("(?:{zwj}|{TAG}|{FLAG}|{MODIFIER}|{KEYCAP}|{})", basic()),
         _ => return None,
     })
 }
@@ -3125,6 +3168,54 @@ mod tests {
         assert_eq!(found, ["abc", keycap9]);
     }
 
+    /// Basic_Emoji is a set of single code points and two-code-point emoji
+    /// presentation sequences. Set operations compare complete sequences,
+    /// not their prefixes (ES2024 22.2.2.9). Expectations checked with Node
+    /// v24.22.3, including the scalar/variation-selector distinction.
+    #[test]
+    fn unicode_sets_basic_emoji_preserves_string_set_operations_bd_ufeaw() {
+        for (pattern, text, expected) in [
+            (r"^[\p{Basic_Emoji}]$", "😀", true),
+            (r"^[\p{Basic_Emoji}]$", "©\u{FE0F}", true),
+            (r"^[\p{Basic_Emoji}]$", "©", false),
+            (r"^[\p{Basic_Emoji}]$", "9\u{FE0F}\u{20E3}", false),
+            (r"^[\p{Basic_Emoji}]$", "\u{1F1FA}", false),
+            (r"^[\p{Basic_Emoji}]$", "\u{1F1FA}\u{1F1F8}", false),
+            (r"^[\p{Basic_Emoji}&&\q{©️|x}]$", "©\u{FE0F}", true),
+            (r"^[\p{Basic_Emoji}&&\q{©️|x}]$", "x", false),
+            (r"^[\p{Basic_Emoji}--\q{©️}]$", "©\u{FE0F}", false),
+            (r"^[\p{Basic_Emoji}--\q{©️}]$", "®\u{FE0F}", true),
+            (r"^[\p{Basic_Emoji}--\q{©}]$", "©\u{FE0F}", true),
+            (r"^[\q{©️|©}--\p{Basic_Emoji}]$", "©", true),
+            (r"^[\q{©️|©}--\p{Basic_Emoji}]$", "©\u{FE0F}", false),
+            (r"^[\p{Basic_Emoji}&&\p{Emoji}]$", "😀", true),
+            (r"^[\p{Basic_Emoji}&&\p{Emoji}]$", "©\u{FE0F}", false),
+            (
+                r"^[\p{Basic_Emoji}\p{Emoji_Keycap_Sequence}]$",
+                "9\u{FE0F}\u{20E3}",
+                true,
+            ),
+            (
+                r"^[\p{Basic_Emoji}&&\p{Emoji_Keycap_Sequence}]$",
+                "9\u{FE0F}\u{20E3}",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                rust_with(pattern, "v").is_match(text),
+                expected,
+                "{pattern} on {text:?}"
+            );
+        }
+
+        let longest_first = rust_with(r"[\p{Basic_Emoji}\q{©|©️x}]", "v");
+        let found: Vec<&str> = longest_first
+            .find_iter("©️x©️©😀")
+            .map(|found| found.as_str())
+            .collect();
+        assert_eq!(found, ["©️x", "©️", "©", "😀"]);
+    }
+
     #[test]
     fn property_name_tables_are_sorted_for_binary_search() {
         for table in [
@@ -3584,6 +3675,60 @@ mod tests {
                 expected,
                 "pattern=/{pattern}/{flags} subject={subject:02X?}"
             );
+        }
+    }
+
+    /// A string-valued class operand must not discard the other operand's
+    /// surrogate ranges, or alias lone surrogates with U+FFFD or private-use
+    /// scalars when evaluating a Unicode-set union, intersection, or subtraction.
+    #[test]
+    fn unicode_sets_basic_emoji_preserves_wtf8_surrogate_algebra_bd_ufeaw() {
+        let subjects = [
+            wtf8_bytes(&[0xD800]),
+            wtf8_bytes(&[0xDFFF]),
+            wtf8_bytes(&[0xD800, 0xDC00]),
+            "😀".as_bytes().to_vec(),
+            "©️".as_bytes().to_vec(),
+            "9️⃣".as_bytes().to_vec(),
+            "\u{FFFD}".as_bytes().to_vec(),
+            "\u{F0000}".as_bytes().to_vec(),
+        ];
+        for (pattern, expected) in [
+            (
+                r"^[\p{Basic_Emoji}\uD800]$",
+                [true, false, false, true, true, false, false, false],
+            ),
+            (
+                r"^[[\p{Basic_Emoji}\p{Cs}]&&\p{Cs}]$",
+                [true, true, false, false, false, false, false, false],
+            ),
+            (
+                r"^[[\p{Basic_Emoji}\p{Cs}]--\p{Basic_Emoji}]$",
+                [true, true, false, false, false, false, false, false],
+            ),
+            (
+                r"^[[\p{Basic_Emoji}\p{Cs}]--\p{Cs}]$",
+                [false, false, false, true, true, false, false, false],
+            ),
+            (
+                r"^[\p{Basic_Emoji}\p{Emoji_Keycap_Sequence}\uD800-\uDFFF]$",
+                [true, true, false, true, true, true, false, false],
+            ),
+            (
+                r"^[[\p{Basic_Emoji}\uD800-\uDFFF]--[\uD800-\uDBFF]]$",
+                [false, true, false, true, true, false, false, false],
+            ),
+        ] {
+            for flags in ["v", "vi"] {
+                let re = wtf8_regex(pattern, flags);
+                for (subject, expected) in subjects.iter().zip(expected) {
+                    assert_eq!(
+                        re.is_match(subject),
+                        expected,
+                        "/{pattern}/{flags} on {subject:02X?}"
+                    );
+                }
+            }
         }
     }
 }

@@ -1151,3 +1151,212 @@ fn numeric_write_refreshes_the_buffer_after_value_conversion_detaches_it() {
         vec!["ERR_BUFFER_OUT_OF_BOUNDS 1 1111111111111111"; 4].join("\n")
     );
 }
+
+#[test]
+fn buffer_static_members_observe_replacement_and_preserve_receivers() {
+    let source = r#"
+        const replacement = function (value) {
+          return (this === Buffer) + ':' + value;
+        };
+        Buffer.from = replacement;
+        Buffer.alloc = replacement;
+        Buffer.allocUnsafe = replacement;
+        Buffer.byteLength = replacement;
+        Buffer.concat = replacement;
+        Buffer.compare = replacement;
+        Buffer.isBuffer = replacement;
+        Buffer.isEncoding = replacement;
+        console.log(Buffer.from === replacement, Buffer['from'] === replacement);
+        console.log(Buffer.from('from'), Buffer.alloc('alloc'),
+          Buffer.allocUnsafe('unsafe'), Buffer.byteLength('length'));
+        console.log(Buffer.concat('concat'), Buffer.compare('compare'),
+          Buffer.isBuffer('buffer'), Buffer.isEncoding('encoding'));
+        function nested() { return Buffer['from']?.(...['nested']); }
+        console.log(nested());
+    "#;
+    assert_eq!(
+        eval_console(source),
+        "true true\ntrue:from true:alloc true:unsafe true:length\ntrue:concat true:compare true:buffer true:encoding\ntrue:nested"
+    );
+}
+
+#[test]
+fn buffer_member_getters_run_before_arguments_and_keep_the_captured_callee() {
+    let source = r#"
+        const events = [];
+        Object.defineProperty(Buffer, 'from', {
+          configurable: true,
+          get() {
+            events.push('get:' + (this === Buffer));
+            return function (value) {
+              events.push('call:' + (this === Buffer));
+              return value;
+            };
+          }
+        });
+        function argument() { events.push('arg'); return 7; }
+        console.log(Buffer.from(argument()), events.join(','));
+        Object.defineProperty(Buffer, 'from', {
+          configurable: true, writable: true,
+          value: function () { return 'first'; }
+        });
+        function replace() {
+          Buffer.from = function () { return 'second'; };
+          return ['value'];
+        }
+        console.log(Buffer.from(...replace()), Buffer.from('value'));
+    "#;
+    assert_eq!(
+        eval_console(source),
+        "7 get:true,arg,call:true\nfirst second"
+    );
+}
+
+#[test]
+fn deleted_buffer_members_and_getter_failures_follow_ordinary_call_order() {
+    let source = r#"
+        console.log(delete Buffer.isBuffer, typeof Buffer.isBuffer, 'isBuffer' in Buffer);
+        let ran = false;
+        try { Buffer.isBuffer((ran = true)); }
+        catch (error) { console.log(error instanceof TypeError, ran); }
+        const token = {};
+        Object.defineProperty(Buffer, 'alloc', {
+          configurable: true,
+          get() { throw token; }
+        });
+        ran = false;
+        try { Buffer.alloc((ran = true)); }
+        catch (error) { console.log(error === token, ran); }
+    "#;
+    assert_eq!(
+        eval_console(source),
+        "true undefined false\ntrue true\ntrue false"
+    );
+}
+
+#[test]
+fn saved_buffer_static_intrinsics_survive_member_replacement() {
+    let source = r#"
+        const from = Buffer.from;
+        const alloc = Buffer.alloc;
+        const byteLength = Buffer.byteLength;
+        const isBuffer = Buffer.isBuffer;
+        Buffer.from = function () { return 'replacement'; };
+        Buffer.alloc = function () { return 'replacement'; };
+        Buffer.byteLength = function () { return 'replacement'; };
+        Buffer.isBuffer = function () { return 'replacement'; };
+        const bytes = from('ab');
+        const zeros = alloc(2);
+        console.log(bytes[0], bytes[1], zeros[0], zeros[1]);
+        console.log(byteLength('é'), isBuffer(bytes), isBuffer(zeros));
+        console.log(Buffer.from('x'), Buffer.alloc(2),
+          Buffer.byteLength('x'), Buffer.isBuffer(bytes));
+    "#;
+    assert_eq!(
+        eval_console(source),
+        "97 98 0 0\n2 true true\nreplacement replacement replacement replacement"
+    );
+}
+
+#[test]
+fn replaced_buffer_factories_do_not_authenticate_guest_result_methods() {
+    let source = r#"
+        Buffer.from = function (value) {
+          return { toString() { return 'from:' + value; } };
+        };
+        Buffer.alloc = function (value) {
+          return { readUInt32LE() { return value + 10; } };
+        };
+        console.log(Buffer.from('direct').toString());
+        const named = Buffer.from('named');
+        console.log(named.toString());
+        console.log(Buffer.alloc(2).readUInt32LE(0));
+        const allocated = Buffer.alloc(3);
+        console.log(allocated.readUInt32LE(0));
+    "#;
+    assert_eq!(eval_console(source), "from:direct\nfrom:named\n12\n13");
+}
+
+#[test]
+fn mutable_buffer_members_keep_builtin_authority_explicit() {
+    use frankenengine_engine::baseline_interpreter::{
+        InterpreterConfig, InterpreterError, QuickJsLane,
+    };
+    use frankenengine_engine::capability::RuntimeCapability;
+    use frankenengine_engine::ir_contract::Ir0Module;
+    use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+    use frankenengine_engine::parser_api_stability::parse_script;
+
+    for (source, expected_capability) in [
+        ("Buffer.from('native');", "builtin:BufferFrom"),
+        ("Buffer.alloc(4);", "builtin:BufferAlloc"),
+        (
+            "function check() { return Buffer.isBuffer({}); } check();",
+            "builtin:BufferIsBuffer",
+        ),
+    ] {
+        let tree = parse_script(source).expect("Buffer member source parses");
+        let ir0 = Ir0Module::from_syntax_tree(tree, "mutable_buffer_authority.js");
+        let context = LoweringContext::new("buffer-authority", "buffer-call", "builtin-policy");
+        let lowered = lower_ir0_to_ir3(&ir0, &context).expect("Buffer member source lowers");
+        assert!(
+            lowered
+                .ir3
+                .required_capabilities
+                .iter()
+                .any(|tag| tag.0 == "builtin"),
+            "a live Buffer method must still declare builtin authority: {source}"
+        );
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.granted_capabilities = [
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+        ]
+        .into_iter()
+        .collect();
+        let error = QuickJsLane::with_config(config)
+            .execute(&lowered.ir3, "mutable-buffer-authority")
+            .expect_err("native Buffer invocation requires builtin authority");
+        assert!(
+            matches!(error, InterpreterError::CapabilityDenied { ref capability }
+                if capability == expected_capability),
+            "{source}: expected {expected_capability} denial, got {error:?}"
+        );
+    }
+}
+
+#[test]
+fn replaced_buffer_members_cannot_hide_sensitive_results_or_guest_observations() {
+    use frankenengine_engine::ifc_artifacts::Label;
+    use frankenengine_engine::ir_contract::Ir0Module;
+    use frankenengine_engine::lowering_pipeline::{
+        LoweringContext, LoweringPipelineError, lower_ir0_to_ir3,
+    };
+    use frankenengine_engine::parser_api_stability::parse_script;
+
+    for source in [
+        "const secret = hostcall('random_read'); \
+         Buffer.from = function () { return secret; }; console.log(Buffer.from('input'));",
+        "const secret = hostcall('random_read'); \
+         Buffer.alloc = function () { return secret; }; console.log(Buffer.alloc(1));",
+        "const secret = hostcall('random_read'); \
+         Buffer.isBuffer = function () { return secret; }; console.log(Buffer.isBuffer({}));",
+        "const secret = hostcall('random_read'); \
+         Buffer.from = function () { return { toString() { return secret; } }; }; \
+         console.log(Buffer.from('input').toString());",
+    ] {
+        let tree = parse_script(source).expect("sensitive Buffer replacement source parses");
+        let ir0 = Ir0Module::from_syntax_tree(tree, "mutable_buffer_sensitive_result.js");
+        let context = LoweringContext::new("buffer-flow", "patched-buffer", "secret-policy");
+        let error = lower_ir0_to_ir3(&ir0, &context)
+            .expect_err("mutable Buffer members must preserve captured sensitive provenance");
+        assert!(
+            matches!(error, LoweringPipelineError::UnauthorizedFlow {
+                ref source_label,
+                sink_clearance: Label::Internal,
+                ..
+            } if *source_label >= Label::Secret),
+            "{source}: expected a sensitive result to be denied, got {error:?}"
+        );
+    }
+}

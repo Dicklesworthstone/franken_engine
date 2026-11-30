@@ -8229,6 +8229,7 @@ pub(super) fn has_mutable_static_builtins(name: &str) -> bool {
             | "Proxy"
             | "Map"
             | "ArrayBuffer"
+            | "Buffer"
     )
 }
 
@@ -8696,6 +8697,13 @@ pub(super) fn buffer_factory_expression_is_authenticated(
     else {
         return false;
     };
+    // A source-level Buffer factory is a mutable property, not proof of the
+    // returned object's private brand. It can be replaced by a guest function
+    // or getter and return an arbitrary object with its own observation methods.
+    // Native HostCalls retain their BufferObject flow contract independently.
+    if is_mutable_static_builtin_receiver(object, binding_lookup) {
+        return false;
+    }
     matches!(object.as_ref(), Expression::Identifier(global)
         if global == "Buffer" && !is_lexically_shadowed(binding_lookup, global))
         && matches!(well_formed_static_name(property), Some("from" | "alloc"))

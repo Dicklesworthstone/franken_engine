@@ -6252,7 +6252,7 @@ fn builtin_construct_and_catch_provenance_stays_exact_bd_zyndq() {
 }
 
 #[test]
-fn authenticated_buffer_object_calls_lower_exact_product_shapes_bd_nx5cb() {
+fn mutable_buffer_factories_keep_source_observations_dynamic_bd_nx5cb() {
     for (case_name, source, capability, expected_arg_count) in [
         (
             "direct_to_string",
@@ -6310,23 +6310,23 @@ fn authenticated_buffer_object_calls_lower_exact_product_shapes_bd_nx5cb() {
         ),
     ] {
         let tree = crate::parser_api_stability::parse_script(source)
-            .expect("parse authenticated Buffer object source");
+            .expect("parse mutable Buffer factory source");
         let ir0 =
             Ir0Module::from_syntax_tree(tree, format!("buffer_object_{case_name}_bd_nx5cb.js"));
         let ir1 = lower_ir0_to_ir1(&ir0)
-            .expect("lower authenticated Buffer object source")
+            .expect("lower mutable Buffer factory source")
             .module;
         assert_eq!(
             count_hostcall_deep(&ir1.ops, capability),
-            1,
-            "{case_name} must emit one authenticated Buffer hostcall"
+            0,
+            "{case_name} must not infer a private Buffer brand from a mutable factory"
         );
+        assert_eq!(count_hostcall_deep(&ir1.ops, "builtin:BufferFrom"), 0);
+        assert_eq!(count_hostcall_deep(&ir1.ops, "builtin:BufferAlloc"), 0);
         assert!(ops_deep_match(&ir1.ops, &|op| matches!(
             op,
-            Ir1Op::HostCall {
-                capability: observed,
-                arg_count,
-            } if observed == capability && *arg_count == expected_arg_count
+            Ir1Op::CallMethod { arg_count }
+                if *arg_count + 1 == expected_arg_count
         )));
 
         if matches!(
@@ -6337,15 +6337,15 @@ fn authenticated_buffer_object_calls_lower_exact_product_shapes_bd_nx5cb() {
                 | "class_method_local_alias"
         ) {
             // Function bodies remain nested IR1 payloads at this stage;
-            // the checks above are the relevant scope-authentication
-            // proof. The top-level catch-flow assertions below exercise
-            // the same capabilities without pretending nested bodies
-            // carry top-level IR2 annotations.
+            // the checks above establish dynamic dispatch in every scope.
+            // The top-level catch-flow assertions below retain the public-only
+            // exception contract without pretending nested bodies carry
+            // top-level IR2 annotations.
             continue;
         }
 
         let ir2 = lower_ir1_to_ir2(&ir1)
-            .expect("authenticated Buffer catch must pass finite flow analysis")
+            .expect("public-only dynamic Buffer catch must pass finite flow analysis")
             .module;
         let console_flow = ir2
             .ops
@@ -6371,8 +6371,8 @@ fn authenticated_buffer_object_calls_lower_exact_product_shapes_bd_nx5cb() {
     );
     assert_eq!(
         count_hostcall_deep(&block_shadow, "builtin:BufferObjectReadUInt32LE"),
-        2,
-        "the outer authenticated alias must be restored after a block-local shadow"
+        0,
+        "neither the outer mutable factory nor the block-local shadow proves a native brand"
     );
     let invocation_routes = block_shadow
         .iter()
@@ -6388,9 +6388,68 @@ fn authenticated_buffer_object_calls_lower_exact_product_shapes_bd_nx5cb() {
         .collect::<Vec<_>>();
     assert_eq!(
         invocation_routes,
-        ["authenticated", "generic", "authenticated"],
-        "the block-local shadow must stay generic between two exact outer calls"
+        ["generic", "generic", "generic", "generic"],
+        "the factory and all three observations must resolve their actual callable values"
     );
+}
+
+#[test]
+fn explicit_native_buffer_hostcalls_keep_finite_flow_and_execute_bd_nx5cb() {
+    use crate::baseline_interpreter::{InterpreterConfig, QuickJsLane, Value};
+    use crate::capability::RuntimeCapability;
+
+    let mut ir1 = Ir1Module::new(
+        ContentHash::compute(b"explicit-native-buffer-observation"),
+        "explicit_native_buffer_observation.js",
+    );
+    ir1.ops.extend([
+        Ir1Op::LoadLiteral {
+            value: Ir1Literal::Integer(4),
+        },
+        Ir1Op::HostCall {
+            capability: "builtin:BufferAlloc".to_string(),
+            arg_count: 1,
+        },
+        Ir1Op::LoadLiteral {
+            value: Ir1Literal::Integer(0),
+        },
+        Ir1Op::HostCall {
+            capability: "builtin:BufferObjectReadUInt32LE".to_string(),
+            arg_count: 2,
+        },
+        Ir1Op::Return,
+    ]);
+    let ir2 = lower_ir1_to_ir2(&ir1)
+        .expect("explicit engine-owned Buffer operations retain their flow contract")
+        .module;
+    let flow = ir2
+        .ops
+        .iter()
+        .find(|op| {
+            matches!(&op.inner, Ir1Op::HostCall { capability, .. }
+                if capability == "builtin:BufferObjectReadUInt32LE")
+        })
+        .and_then(|op| op.flow.as_ref())
+        .expect("native Buffer observation has a flow annotation");
+    assert!(flow.data_label <= Label::Internal);
+    assert!(!flow.declassification_required);
+
+    let ir3 = lower_ir2_to_ir3(&ir2)
+        .expect("explicit native Buffer operations compile")
+        .module;
+    let mut config = InterpreterConfig::quickjs_defaults();
+    config.granted_capabilities = [
+        RuntimeCapability::VmDispatch,
+        RuntimeCapability::HeapAllocate,
+        RuntimeCapability::Builtin,
+    ]
+    .into_iter()
+    .collect();
+    let result = QuickJsLane::with_config(config)
+        .execute(&ir3, "explicit-native-buffer")
+        .expect("native allocation and observation execute under their existing authority");
+    assert_eq!(result.value, Value::Int(0));
+    assert!(result.completion_label <= Label::Internal);
 }
 
 #[test]

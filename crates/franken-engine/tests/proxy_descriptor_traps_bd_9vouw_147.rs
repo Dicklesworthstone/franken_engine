@@ -80,6 +80,120 @@ fn proxy_descriptor_callable() {
     );
 }
 
+/// Reflect.ownKeys consumes one [[OwnPropertyKeys]] result, including for
+/// callable proxies. Filtering names and symbols separately would run the
+/// trap twice and move symbols after strings. Expected values were checked
+/// against Node using these same programs.
+#[test]
+fn reflect_own_keys_preserves_callable_proxy_order_and_observes_the_trap_once() {
+    let source = r#"
+        const first = Symbol('same');
+        const second = Symbol('same');
+        const target = (value) => value;
+        const log = [];
+        const handler = {
+            get ownKeys() {
+                log.push('lookup');
+                return function (received) {
+                    log.push('trap:' + (received === target) + ':' + (this === handler));
+                    return {
+                        get length() { log.push('length'); return 5; },
+                        get 0() { log.push('0'); return first; },
+                        get 1() { log.push('1'); return 'z'; },
+                        get 2() { log.push('2'); return '0'; },
+                        get 3() { log.push('3'); return second; },
+                        get 4() { log.push('4'); return 'a'; }
+                    };
+                };
+            }
+        };
+        const keys = Reflect.ownKeys(new Proxy(target, handler));
+        [keys.length, keys[0] === first, keys[1], keys[2], keys[3] === second,
+         keys[4], log.join('|')].join(' ');
+    "#;
+    assert_eq!(
+        eval(source),
+        "5 true z 0 true a lookup|trap:true:true|length|0|1|2|3|4"
+    );
+}
+
+/// Revoking a callable proxy inside its ownKeys trap does not invalidate the
+/// already selected target and handler. A second, accidental lookup would
+/// throw and discard the successful first result.
+#[test]
+fn reflect_own_keys_finishes_a_callable_proxy_trap_that_revokes_itself() {
+    let source = r#"
+        const symbol = Symbol('key');
+        let calls = 0;
+        const pair = Proxy.revocable(() => 0, {
+            ownKeys() {
+                calls++;
+                pair.revoke();
+                return [symbol, 'visible'];
+            }
+        });
+        const keys = Reflect.ownKeys(pair.proxy);
+        let next = 'none';
+        try { Reflect.ownKeys(pair.proxy); } catch (error) { next = error.name; }
+        [keys.length, keys[0] === symbol, keys[1], calls, next].join(' ');
+    "#;
+    assert_eq!(eval(source), "2 true visible 1 TypeError");
+}
+
+/// A forwarding callable proxy must preserve its target's trap order. The
+/// target's independent ownKeys call for invariant validation is observable
+/// too: it is distinct from accidentally enumerating a public result twice.
+#[test]
+fn reflect_own_keys_keeps_callable_proxy_invariant_checks_in_spec_order() {
+    let source = r#"
+        const symbol = Symbol('key');
+        const log = [];
+        const target = () => 0;
+        const inner = new Proxy(target, {
+            ownKeys() { log.push('inner'); return [symbol, 'z']; },
+            isExtensible(t) { log.push('extensible'); return Reflect.isExtensible(t); },
+            getOwnPropertyDescriptor(t, key) {
+                log.push('descriptor:' + String(key));
+                return Reflect.getOwnPropertyDescriptor(t, key);
+            }
+        });
+        const outer = new Proxy(inner, {
+            ownKeys(t) { log.push('outer'); return Reflect.ownKeys(t); }
+        });
+        const keys = Reflect.ownKeys(outer);
+        [keys.length, keys[0] === symbol, keys[1], log.join('|')].join(' ');
+    "#;
+    assert_eq!(
+        eval(source),
+        "2 true z outer|inner|extensible|inner|descriptor:Symbol(key)|descriptor:z"
+    );
+}
+
+/// Ordinary and borrowed reflection agree; name/symbol filtering still runs
+/// one trap per requested operation and does not synthesize a prototype for
+/// a callable proxy over a function with a mandatory prototype property.
+#[test]
+fn reflect_own_keys_callable_proxy_keeps_locked_keys_and_borrowed_calls() {
+    let source = r#"
+        const symbol = Symbol('key');
+        let calls = 0;
+        function target() { 'use strict'; }
+        const proxy = new Proxy(target, {
+            ownKeys() { calls++; return [symbol, 'prototype', 'extra']; }
+        });
+        const ownKeys = Reflect.ownKeys;
+        const keys = ownKeys.call(null, proxy);
+        const names = Object.getOwnPropertyNames(proxy);
+        const symbols = Object.getOwnPropertySymbols(proxy);
+        [keys.length, keys[0] === symbol, keys[1], keys[2], names.join(','),
+         symbols.length, symbols[0] === symbol, calls].join(' ');
+    "#;
+    assert_eq!(
+        eval(source),
+        "3 true prototype extra prototype,extra 1 true 3"
+    );
+}
+
 /// bd-9vouw.236: HasOwnProperty of a Proxy is its [[GetOwnProperty]]: the
 /// getOwnPropertyDescriptor trap, else the target's own property (string or
 /// symbol key), and a revoked Proxy throws. Every key read false, so mobx's
@@ -925,5 +1039,8 @@ fn descriptor_entry_points_preserve_omitted_keys_and_conversion_order() {
          attempt(() => Object.getOwnPropertyDescriptor(null)),
          invalidDescriptor, invalidTarget, log.join(',')].join('|');
     "#;
-    assert_eq!(eval(source), "7|7|TypeError|TypeError|TypeError|TypeError|key");
+    assert_eq!(
+        eval(source),
+        "7|7|TypeError|TypeError|TypeError|TypeError|key"
+    );
 }

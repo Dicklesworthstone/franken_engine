@@ -8622,13 +8622,12 @@ impl InterpreterCore {
                 | "builtin:WeakSet"
                 | "builtin:ObjectFromEntries"
                 | "builtin:ObjectAssign" => self.observe_collection_seed(|core| {
-                    let end =
-                        args.start
-                            .checked_add(args.count)
-                            .ok_or(InterpreterError::RegisterOutOfBounds {
-                                register: args.start,
-                                max: core.config.max_registers,
-                            })?;
+                    let end = args.start.checked_add(args.count).ok_or(
+                        InterpreterError::RegisterOutOfBounds {
+                            register: args.start,
+                            max: core.config.max_registers,
+                        },
+                    )?;
                     let observation = core.begin_property_observation(args.start..end)?;
                     let outcome = core.dispatch_builtin_hostcall_inner(cap, args, module);
                     core.finish_property_read_observation(observation, outcome)
@@ -10280,9 +10279,9 @@ impl InterpreterCore {
                     },
                     _ => None,
                 };
-                Ok(Value::Bool(
-                    expected.is_some_and(|expected| callee == Value::BuiltinFunction(expected)),
-                ))
+                Ok(Value::Bool(expected.is_some_and(|expected| {
+                    callee == Value::BuiltinFunction(expected)
+                })))
             }
             "builtin:ToPropertyKey" => {
                 if args.count != 1 {
@@ -14285,8 +14284,7 @@ impl InterpreterCore {
                     }
                     let mut property_label = structural_label.join(&desc_value_label);
                     error_observed = error_observed.join(&property_label);
-                    let dynamic_mutation =
-                        self.join_arg_range_with_object_mutation_label(args)?;
+                    let dynamic_mutation = self.join_arg_range_with_object_mutation_label(args)?;
                     structural_label = structural_label.join(&dynamic_mutation);
                     property_label = property_label.join(&dynamic_mutation);
                     error_observed = error_observed.join(&dynamic_mutation);
@@ -14450,11 +14448,12 @@ impl InterpreterCore {
                 self.reflect_property_builtin(module, args, ReflectPropertyOperation::Has)
             }
             "builtin:ReflectOwnKeys" => {
-                // A function is an object: its names, then its symbols.
+                // A function is an object: consume its [[OwnPropertyKeys]]
+                // result once. A callable Proxy may interleave symbols and
+                // strings, and its trap/list conversion can have side effects.
                 let value = self.arg_or_undefined(args, 0)?;
                 if !matches!(value, Value::Object(_)) && value.is_callable() {
-                    let mut keys = self.function_own_property_names(module, &value)?;
-                    keys.extend(self.function_own_property_symbols(module, &value)?);
+                    let keys = self.function_own_property_keys(module, &value, 0)?;
                     if let Some(backing) = self.own_property_holder(module, &value, false)? {
                         self.join_pending_hostcall_object_state_label(backing)?;
                     }
@@ -14496,11 +14495,8 @@ impl InterpreterCore {
                 let iterable = self.arg_or_undefined(args, 0)?;
                 if !matches!(iterable, Value::Undefined | Value::Null) {
                     match self.collection_seed_adder(module, map_id, "Map")? {
-                        None => {
-                            self.seed_map_entries_from_iterable(
-                                module, map_id, entries_id, iterable,
-                            )?
-                        }
+                        None => self
+                            .seed_map_entries_from_iterable(module, map_id, entries_id, iterable)?,
                         Some(adder) => {
                             self.seed_collection_with_adder(module, map_id, adder, true, iterable)?
                         }

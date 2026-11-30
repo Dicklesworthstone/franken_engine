@@ -2802,6 +2802,38 @@
   }
 
   // ---- module object ----
+  // Async resource disposal owns destruction and waits for the same completion
+  // observer as finished/pipeline. Duplex inherits Readable's method. The two
+  // Node contracts differ for an already-aborted stream: Readable only
+  // suppresses the error it just created; Writable accepts any AbortError.
+  // Retain eos's propagation of a failing destruction callback, even after
+  // destroy recorded the disposal AbortError. Node 24 can suppress that later
+  // failure; an unsuccessful cleanup must remain observable here.
+  Readable.prototype[Symbol.asyncDispose] = async function () {
+    let expectedError;
+    if (!this.destroyed) {
+      expectedError = this.readableEnded ? null : makeAbortError();
+      this.destroy(expectedError);
+    }
+    await new PipelinePromise((resolve, reject) => {
+      eos(this, error => {
+        if (error && error !== expectedError) reject(error);
+        else resolve();
+      });
+    });
+  };
+  Writable.prototype[Symbol.asyncDispose] = async function () {
+    if (!this.destroyed) {
+      this.destroy(this.writableFinished ? null : makeAbortError());
+    }
+    await new PipelinePromise((resolve, reject) => {
+      eos(this, error => {
+        if (error && error.name !== 'AbortError') reject(error);
+        else resolve();
+      });
+    });
+  };
+
   const promises = { pipeline: pipelinePromise, finished: finishedPromise };
   Stream.Stream = Stream;
   Stream.Readable = Readable;

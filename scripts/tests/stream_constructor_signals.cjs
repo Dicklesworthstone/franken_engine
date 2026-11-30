@@ -659,3 +659,191 @@ test('Shared kernels: falsy source failures retain their cause after accepted ou
       assert.deepEqual(seen, ['prefix']);
     }
   });
+
+for (const [label, io] of [['candidate', candidate], ['node', node]]) {
+  test(`${label}: async disposal is inherited by duplex streams with Node descriptors`, () => {
+    for (const name of ['Readable', 'Writable']) {
+      const descriptor = Object.getOwnPropertyDescriptor(io[name].prototype, Symbol.asyncDispose);
+      assert.equal(typeof descriptor?.value, 'function');
+      assert.equal(descriptor.enumerable, true);
+      assert.equal(descriptor.configurable, true);
+      assert.equal(descriptor.writable, true);
+    }
+    for (const name of ['Duplex', 'Transform', 'PassThrough']) {
+      assert.equal(Object.hasOwn(io[name].prototype, Symbol.asyncDispose), false);
+      assert.equal(io[name].prototype[Symbol.asyncDispose], io.Readable.prototype[Symbol.asyncDispose]);
+    }
+  });
+
+  for (const name of ['Readable', 'Writable', 'Duplex', 'Transform', 'PassThrough']) {
+    test(`${label}: ${name} async disposal waits for destruction and close`, { timeout: 3000 }, async t => {
+      const cleanup = deferred(), trace = [];
+      let destroys = 0, settled = false;
+      const stream = new io[name]({
+        read() {}, write(chunk, encoding, callback) { callback(); },
+        destroy(error, callback) {
+          destroys++; trace.push('destroy');
+          assert.equal(error.name, 'AbortError'); assert.equal(error.code, 'ABORT_ERR');
+          cleanup.promise.then(() => { trace.push('cleanup'); callback(error); });
+        }
+      });
+      const observation = observed(stream, t);
+      stream.on('close', () => trace.push('close'));
+      const disposal = stream[Symbol.asyncDispose]().then(value => {
+        assert.equal(value, undefined); settled = true; trace.push('disposed');
+      });
+      assert.equal(stream.destroyed, true);
+      await tick();
+      assert.equal(settled, false); assert.deepEqual(trace, ['destroy']);
+      cleanup.resolve();
+      await disposal;
+      assert.deepEqual(trace, ['destroy', 'cleanup', 'close', 'disposed']);
+      assert.equal(destroys, 1); assert.equal(observation.errors.length, 1);
+      assert.equal(observation.errors[0], stream.errored);
+    });
+  }
+
+  test(`${label}: completed streams dispose without manufacturing an abort`, { timeout: 3000 }, async t => {
+    for (const name of ['Readable', 'Writable', 'Duplex']) {
+      const errors = [];
+      const stream = new io[name]({ autoDestroy: false,
+        read() { this.push(null); },
+        write(chunk, encoding, callback) { callback(); },
+        destroy(error, callback) { errors.push(error); callback(error); }
+      });
+      observed(stream, t);
+      const completions = [];
+      if (name !== 'Writable') {
+        completions.push(new Promise(resolve => stream.once('end', resolve)));
+        stream.resume();
+      }
+      if (name !== 'Readable') {
+        completions.push(new Promise(resolve => stream.once('finish', resolve)));
+        stream.end();
+      }
+      await Promise.all(completions);
+      assert.equal(stream.destroyed, false);
+      await stream[Symbol.asyncDispose]();
+      await stream[Symbol.asyncDispose]();
+      assert.deepEqual(errors, [null]); assert.equal(stream.closed, true);
+      assert.equal(stream.errored, null);
+    }
+  });
+
+  test(`${label}: repeated disposal destroys once and retains the readable abort`, { timeout: 3000 }, async t => {
+    for (const name of ['Readable', 'Writable', 'Duplex']) {
+      let destroys = 0;
+      const stream = new io[name]({ read() {}, write(chunk, encoding, callback) { callback(); },
+        destroy(error, callback) { destroys++; callback(error); }
+      });
+      observed(stream, t);
+      await stream[Symbol.asyncDispose]();
+      if (name === 'Writable') await stream[Symbol.asyncDispose]();
+      else await assert.rejects(stream[Symbol.asyncDispose](), error => error === stream.errored);
+      assert.equal(destroys, 1);
+    }
+  });
+
+  test(`${label}: disposal preserves an existing failure's identity`, { timeout: 3000 }, async t => {
+    for (const name of ['Readable', 'Writable', 'Duplex']) {
+      const failure = new Error('resource failed');
+      const stream = new io[name]({ read() {}, write(chunk, encoding, callback) { callback(); } });
+      const observation = observed(stream, t);
+      stream.destroy(failure);
+      await assert.rejects(stream[Symbol.asyncDispose](), error => error === failure);
+      await observation.closed;
+      assert.equal(stream.errored, failure); assert.deepEqual(observation.errors, [failure]);
+    }
+  });
+
+  test(`${label}: reference difference for a failed synchronous disposal destructor`, { timeout: 3000 }, async t => {
+    for (const name of ['Readable', 'Writable', 'Duplex']) {
+      const failure = new Error('owned cleanup failed');
+      let initialError;
+      const stream = new io[name]({ read() {}, write(chunk, encoding, callback) { callback(); },
+        destroy(error, callback) { initialError = error; callback(failure); }
+      });
+      const observation = observed(stream, t);
+      const disposal = stream[Symbol.asyncDispose]();
+      // Node 24 settles from the retained disposal AbortError and suppresses
+      // this callback failure. The shipped eos observer retains its existing
+      // stronger contract: unsuccessful cleanup rejects with its real error.
+      if (label === 'node') await disposal;
+      else await assert.rejects(disposal, error => error === failure);
+      await observation.closed;
+      assert.equal(initialError.name, 'AbortError');
+      assert.equal(initialError.code, 'ABORT_ERR');
+      assert.equal(stream.errored, initialError);
+      assert.deepEqual(observation.errors, [failure]);
+    }
+  });
+
+  test(`${label}: preexisting AbortError follows each stream disposal contract`, { timeout: 3000 }, async t => {
+    for (const name of ['Readable', 'Writable', 'Duplex']) {
+      const failure = Object.assign(new Error('already aborted'), { name: 'AbortError', code: 'ABORT_ERR' });
+      const stream = new io[name]({ read() {}, write(chunk, encoding, callback) { callback(); } });
+      observed(stream, t); stream.destroy(failure);
+      if (name === 'Writable') await stream[Symbol.asyncDispose]();
+      else await assert.rejects(stream[Symbol.asyncDispose](), error => error === failure);
+      assert.equal(stream.errored, failure);
+    }
+  });
+
+  test(`${label}: disposal during construction waits before releasing ownership`, { timeout: 3000 }, async t => {
+    let finishConstruct;
+    const ready = deferred(), trace = [];
+    const stream = new io.Writable({
+      construct(callback) { trace.push('construct'); finishConstruct = callback; ready.resolve(); },
+      write(chunk, encoding, callback) { trace.push('write'); callback(); },
+      destroy(error, callback) { trace.push('destroy'); callback(error); }
+    });
+    observed(stream, t);
+    await ready.promise;
+    let disposed = false;
+    const disposal = stream[Symbol.asyncDispose]().then(() => { disposed = true; trace.push('disposed'); });
+    await tick();
+    assert.equal(disposed, false); assert.deepEqual(trace, ['construct']);
+    finishConstruct();
+    await disposal;
+    assert.deepEqual(trace, ['construct', 'destroy', 'disposed']);
+  });
+
+  test(`${label}: writable disposal awaits the owner's pending write cleanup`, { timeout: 3000 }, async t => {
+    let pendingWrite;
+    const cleanup = deferred(), trace = [];
+    const stream = new io.Writable({
+      write(chunk, encoding, callback) { trace.push('write'); pendingWrite = callback; },
+      destroy(error, callback) {
+        trace.push('destroy');
+        cleanup.promise.then(() => {
+          trace.push('cleanup'); pendingWrite(error); callback(error);
+        });
+      }
+    });
+    observed(stream, t);
+    stream.write('held', error => { assert.equal(error.code, 'ABORT_ERR'); trace.push('written'); });
+    stream.on('close', () => trace.push('close'));
+    const disposal = stream[Symbol.asyncDispose]().then(() => trace.push('disposed'));
+    await tick(); assert.deepEqual(trace, ['write', 'destroy']);
+    cleanup.resolve(); await disposal;
+    assert.deepEqual(trace, ['write', 'destroy', 'cleanup', 'written', 'close', 'disposed']);
+  });
+
+  test(`${label}: async disposal scope waits for cleanup after a body exception`, { timeout: 3000 }, async t => {
+    // TypeScript's downlevel await-using protocol obtains this method before
+    // entering the body and awaits it in finally. Exercise that public path
+    // without requiring the host parser to accept the newer declaration.
+    const bodyError = new Error('scope failed'), trace = [];
+    const stream = new io.Readable({ read() {},
+      destroy(error, callback) { trace.push('destroy'); process.nextTick(() => callback(error)); }
+    });
+    observed(stream, t); stream.on('close', () => trace.push('close'));
+    async function scope() {
+      const dispose = stream[Symbol.asyncDispose];
+      try { trace.push('body'); throw bodyError; }
+      finally { await dispose.call(stream); trace.push('disposed'); }
+    }
+    await assert.rejects(scope(), error => error === bodyError);
+    assert.deepEqual(trace, ['body', 'destroy', 'close', 'disposed']);
+  });
+}

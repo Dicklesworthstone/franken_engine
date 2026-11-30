@@ -430,3 +430,274 @@ fn web_duplex_admitted_record_precedes_both_endpoint_failure_cleanup() {
         assert_eq!(lines, ["DUPLEX_ADMITTED true true true true true true"]);
     }
 }
+
+#[test]
+fn stream_async_disposal_preserves_prototype_contracts_and_duplex_inheritance() {
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let (_, lines) = run(
+            r#"const streams=require('node:stream');
+            for(const name of ['Readable','Writable']){
+              const descriptor=Object.getOwnPropertyDescriptor(streams[name].prototype,Symbol.asyncDispose);
+              console.log(name,typeof descriptor.value,descriptor.writable,
+                descriptor.enumerable,descriptor.configurable);
+            }
+            for(const name of ['Duplex','Transform','PassThrough']){
+              console.log(name,Object.hasOwn(streams[name].prototype,Symbol.asyncDispose),
+                streams[name].prototype[Symbol.asyncDispose]===streams.Readable.prototype[Symbol.asyncDispose]);
+            }"#,
+            lane,
+        );
+        assert_eq!(
+            lines,
+            [
+                "Readable function true true true",
+                "Writable function true true true",
+                "Duplex false true",
+                "Transform false true",
+                "PassThrough false true"
+            ]
+        );
+    }
+}
+
+#[test]
+fn stream_async_disposal_waits_for_owned_cleanup_and_close() {
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let (_, lines) = run(
+            r#"const streams=require('stream');
+            (async function(){
+              for(const name of ['Readable','Writable','Duplex','Transform','PassThrough']){
+                let release;let destroys=0;let result='pending';const trace=[];
+                const cleanup=new Promise(resolve=>release=resolve);
+                const stream=new streams[name]({read(){},write(x,e,done){done();},
+                  destroy(error,done){
+                    destroys++;trace.push(error.name+':'+error.code);
+                    cleanup.then(()=>{trace.push('cleanup');done(error);});
+                  }});
+                stream.on('close',()=>trace.push('close'));
+                const disposal=stream[Symbol.asyncDispose]().then(value=>{
+                  result=typeof value;trace.push('disposed');
+                });
+                await Promise.resolve();
+                console.log(name,stream.destroyed,result,trace.join(','));
+                release();await disposal;
+                console.log(destroys,result,trace.join(','));
+              }
+            })();"#,
+            lane,
+        );
+        assert_eq!(
+            lines,
+            [
+                "Readable true pending AbortError:ABORT_ERR",
+                "1 undefined AbortError:ABORT_ERR,cleanup,close,disposed",
+                "Writable true pending AbortError:ABORT_ERR",
+                "1 undefined AbortError:ABORT_ERR,cleanup,close,disposed",
+                "Duplex true pending AbortError:ABORT_ERR",
+                "1 undefined AbortError:ABORT_ERR,cleanup,close,disposed",
+                "Transform true pending AbortError:ABORT_ERR",
+                "1 undefined AbortError:ABORT_ERR,cleanup,close,disposed",
+                "PassThrough true pending AbortError:ABORT_ERR",
+                "1 undefined AbortError:ABORT_ERR,cleanup,close,disposed"
+            ]
+        );
+    }
+}
+
+#[test]
+fn finished_streams_dispose_repeatedly_without_an_abort() {
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let (_, lines) = run(
+            r#"const streams=require('node:stream');
+            (async function(){
+              for(const name of ['Readable','Writable','Duplex']){
+                let destroys=0;let clean=true;
+                const stream=new streams[name]({autoDestroy:false,
+                  read(){this.push(null);},write(x,e,done){done();},
+                  destroy(error,done){destroys++;clean=clean&&error===null;done(error);}});
+                const completions=[];
+                if(name!=='Writable'){
+                  completions.push(new Promise(resolve=>stream.once('end',resolve)));
+                  stream.resume();
+                }
+                if(name!=='Readable'){
+                  completions.push(new Promise(resolve=>stream.once('finish',resolve)));
+                  stream.end();
+                }
+                await Promise.all(completions);
+                await stream[Symbol.asyncDispose]();
+                await stream[Symbol.asyncDispose]();
+                console.log(name,destroys,clean,stream.closed,stream.errored===null);
+              }
+            })();"#,
+            lane,
+        );
+        assert_eq!(
+            lines,
+            [
+                "Readable 1 true true true",
+                "Writable 1 true true true",
+                "Duplex 1 true true true"
+            ]
+        );
+    }
+}
+
+#[test]
+fn stream_disposal_keeps_failure_identity_and_each_abort_contract() {
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let (_, lines) = run(
+            r#"const streams=require('stream');
+            (async function(){
+              for(const name of ['Readable','Writable','Duplex']){
+                let destroys=0;
+                const stream=new streams[name]({read(){},write(x,e,done){done();},
+                  destroy(error,done){destroys++;done(error);}});
+                await stream[Symbol.asyncDispose]();
+                let again;
+                try{await stream[Symbol.asyncDispose]();again='resolved';}
+                catch(error){again=error===stream.errored?'same-abort':'wrong-error';}
+                console.log(name,destroys,again);
+                for(const cleanupFailure of [false,true]){
+                  const failure=new Error('resource failure');
+                  const failed=new streams[name]({read(){},write(x,e,done){done();},
+                    destroy(error,done){done(cleanupFailure?failure:error);}});
+                  if(!cleanupFailure)failed.destroy(failure);
+                  try{await failed[Symbol.asyncDispose]();console.log('unexpected success');}
+                  catch(error){console.log(cleanupFailure,error===failure);}
+                }
+              }
+            })();"#,
+            lane,
+        );
+        assert_eq!(
+            lines,
+            [
+                "Readable 1 same-abort",
+                "false true",
+                "true true",
+                "Writable 1 resolved",
+                "false true",
+                "true true",
+                "Duplex 1 same-abort",
+                "false true",
+                "true true"
+            ]
+        );
+    }
+}
+
+#[test]
+fn stream_disposal_waits_for_construction_and_pending_write_cleanup() {
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let (_, lines) = run(
+            r#"const {Writable}=require('node:stream');
+            (async function(){
+              let finish;let started;const trace=[];
+              const ready=new Promise(resolve=>started=resolve);
+              const constructing=new Writable({
+                construct(done){trace.push('construct');finish=done;started();},
+                write(x,e,done){trace.push('unexpected-write');done();},
+                destroy(error,done){trace.push('destroy');done(error);}});
+              const disposal=constructing[Symbol.asyncDispose]().then(()=>trace.push('disposed'));
+              await ready;await Promise.resolve();
+              console.log(trace.join(','));finish();await disposal;
+              console.log(trace.join(','));
+              let release;let pendingWrite;const writes=[];
+              const cleanup=new Promise(resolve=>release=resolve);
+              const writing=new Writable({
+                write(x,e,done){writes.push('write');pendingWrite=done;},
+                destroy(error,done){
+                  writes.push('destroy');cleanup.then(()=>{
+                    writes.push('cleanup');pendingWrite(error);done(error);
+                  });
+                }});
+              writing.write('held',error=>writes.push('written:'+error.code));
+              writing.on('close',()=>writes.push('close'));
+              const pending=writing[Symbol.asyncDispose]().then(()=>writes.push('disposed'));
+              await Promise.resolve();console.log(writes.join(','));
+              release();await pending;console.log(writes.join(','));
+            })();"#,
+            lane,
+        );
+        assert_eq!(
+            lines,
+            [
+                "construct",
+                "construct,destroy,disposed",
+                "write,destroy",
+                "write,destroy,cleanup,written:ABORT_ERR,close,disposed"
+            ]
+        );
+    }
+}
+
+#[test]
+fn downlevel_await_using_streams_preserve_body_failure_after_cleanup() {
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let (_, lines) = run(
+            r#"const {Readable}=require('stream');
+            const trace=[];const failure=new Error('body failure');
+            const stream=new Readable({read(){},
+              destroy(error,done){trace.push('destroy');Promise.resolve().then(()=>done(error));}});
+            stream.on('close',()=>trace.push('close'));
+            async function scope(){
+              const dispose=stream[Symbol.asyncDispose];
+              try{trace.push('body');throw failure;}
+              finally{await dispose.call(stream);trace.push('disposed');}
+            }
+            scope().catch(error=>console.log(error===failure,trace.join(',')));"#,
+            lane,
+        );
+        assert_eq!(lines, ["true body,destroy,close,disposed"]);
+    }
+}
+
+#[test]
+fn stream_disposal_uses_existing_timer_authority_without_filesystem_or_module_grants() {
+    let source = r#"const {Readable}=require('stream');
+        const stream=new Readable({read(){}});
+        stream[Symbol.asyncDispose]().then(()=>console.log('disposed',stream.closed));"#;
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        for grant_timer in [false, true] {
+            let mut runtime = ExecutionOrchestrator::new(OrchestratorConfig {
+                force_lane: Some(lane),
+                ..OrchestratorConfig::default()
+            });
+            let mut capabilities: Vec<String> =
+                ["vm_dispatch", "heap_allocate", "builtin", "console"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
+            if grant_timer {
+                capabilities.push("timer".into());
+            }
+            let package = ExtensionPackage {
+                extension_id: "stream-async-disposal-authority".into(),
+                source: source.into(),
+                source_file: None,
+                module_root: None,
+                capabilities,
+                version: "1.0.0".into(),
+                metadata: BTreeMap::new(),
+            };
+            let result = runtime.execute(&package);
+            if grant_timer {
+                let result = result.expect("disposal needs no filesystem or module authority");
+                assert_eq!(
+                    result
+                        .console_output
+                        .iter()
+                        .map(|entry| entry.message.as_str())
+                        .collect::<Vec<_>>(),
+                    ["disposed true"]
+                );
+            } else {
+                let error = result.expect_err("disposal cannot grant next-tick authority");
+                assert!(matches!(error.primary_error(),
+                    OrchestratorError::Interpreter(InterpreterError::CapabilityDenied { capability })
+                        if capability == "builtin:ProcessNextTick"));
+            }
+        }
+    }
+}

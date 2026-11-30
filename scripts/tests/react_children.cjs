@@ -1,6 +1,6 @@
 'use strict';
 // Execute the exact engine-owned SSR JavaScript, not the Rust VM.
-// Optional live oracle: REACT_REFERENCE_ROOT=/path/to/node_modules (React 18.3.1).
+// Optional production oracle: NODE_ENV=production REACT_REFERENCE_ROOT=/path/to/node_modules (React 18.3.1).
 function fixtures(React) {
   const C = React.Children, h = React.createElement;
   const element = key => h('i', key === undefined ? null : { key }, 'x');
@@ -258,7 +258,190 @@ function renderFixtures(React, render) {
       } },
     { name: 'SSR omits unsupported primitive children',
       expected: '<div>tail</div>',
-      run() { return render(h('div', null, [1n, Symbol('x'), function() {}, 'tail'])); } }
+      run() { return render(h('div', null, [1n, Symbol('x'), function() {}, 'tail'])); } },
+    { name: 'SSR preserves adjacent text positions across empty and nested children',
+      expected: [
+        'a<!-- -->b<!-- -->c', 'a<!-- -->b', 'a<!-- -->0<!-- -->0<!-- -->b',
+        'plain', '', '0', 'a<!-- -->b<!-- -->c'
+      ],
+      run() {
+        return [
+          render(['a', ['b', ['c']]]),
+          render(['a', null, undefined, false, true, '', [], 'b']),
+          render(['a', 0, '', -0, 'b']),
+          render('plain'), render(''), render(0),
+          render(['a', new Set(['b', 'c'])])
+        ];
+      } },
+    { name: 'SSR carries text boundaries through functions classes fragments and context',
+      expected: '<main>a<!-- -->b<!-- -->c<!-- -->d<!-- -->e<!-- -->f<!-- -->g</main>',
+      run() {
+        function FunctionText(props) { return props.value; }
+        class ClassText extends React.Component { render() { return this.props.value; } }
+        const Scope = React.createContext('default');
+        function ContextText() { return React.useContext(Scope); }
+        const Wrapped = React.memo(React.forwardRef(props => props.value));
+        return render(h('main', null, [
+          'a', h(FunctionText, { value: 'b' }),
+          h(React.Fragment, null, '', 'c', false),
+          h(ClassText, { value: 'd' }),
+          h(Scope.Provider, { value: 'e' }, h(ContextText)),
+          h(Scope.Consumer, null, () => 'f'), h(Wrapped, { value: 'g' })
+        ]));
+      } },
+    { name: 'SSR host and raw HTML boundaries separate surrounding text streams',
+      expected: 'a<i></i>b<!-- -->c<br/>d<!-- -->e<div><b>raw</b>text</div>f<!-- -->g',
+      run() {
+        return render(['a', h('i'), 'b', 'c', h('br'), 'd', 'e',
+          h('div', { dangerouslySetInnerHTML: { __html: '<b>raw</b>text' } }), 'f', 'g']);
+      } },
+    { name: 'SSR escapes each text node without losing its boundary',
+      expected: '<div>&lt;&amp;<!-- -->&gt;&quot;&#x27;<!-- -->NaN<!-- -->Infinity</div>',
+      run() { return render(h('div', null, ['<&', '>"' + "'", NaN, Infinity])); } },
+    { name: 'SSR reads an own children getter once and in property order',
+      expected: ['<div id="one">a<!-- -->b</div>', ['id', 'children']],
+      run() {
+        const seen = [], props = {};
+        Object.defineProperty(props, 'id', { enumerable: true,
+          get() { seen.push('id'); return 'one'; } });
+        Object.defineProperty(props, 'children', { enumerable: true,
+          get() {
+            seen.push('children');
+            if (seen.length !== 2) throw new Error('children read more than once');
+            return ['a', 'b'];
+          } });
+        return [render(Object.assign({}, h('div'), { props })), seen];
+      } },
+    { name: 'SSR ignores inherited and nonenumerable host children',
+      expected: ['<div></div>', '<div></div>', '<textarea></textarea>'],
+      run() {
+        const hidden = {};
+        Object.defineProperty(hidden, 'children', { value: ['wrong', 'text'] });
+        return [
+          render(Object.assign({}, h('div'), { props: Object.create({ children: 'wrong' }) })),
+          render(Object.assign({}, h('div'), { props: hidden })),
+          render(Object.assign({}, h('textarea'), { props: Object.create({ children: 'wrong' }) }))
+        ];
+      } },
+    { name: 'SSR reentrant renders have independent text-boundary state',
+      expected: [
+        'a<!-- -->&lt;b&gt;x&lt;!-- --&gt;y&lt;/b&gt;<!-- -->c',
+        'a<!-- -->b<!-- -->c', 'a<!-- -->b'
+      ],
+      run() {
+        function Nested() { return render(h('b', null, ['x', 'y'])); }
+        function Recovery() {
+          try { render({}); } catch (error) {}
+          return 'b';
+        }
+        return [
+          render(['a', h(Nested), 'c']),
+          render(['a', h(Recovery), 'c']),
+          render(['a', 'b'])
+        ];
+      } },
+    { name: 'SSR text traversal observes later array reads after component rendering',
+      expected: ['<div>a<!-- -->b<!-- -->changed</div>', ['render', 'get:1', 'get:2']],
+      run() {
+        const log = [], children = [];
+        function First() {
+          log.push('render');
+          Object.defineProperty(children, 2, { configurable: true,
+            get() { log.push('get:2'); return 'changed'; } });
+          return 'a';
+        }
+        children.push(h(First), null, 'old');
+        Object.defineProperty(children, 1, { get() { log.push('get:1'); return 'b'; } });
+        return [render(h('div', null, children)), log];
+      } },
+    { name: 'SSR textarea emits one escaped value without text comments or value attributes',
+      expected: [
+        '<textarea>ab</textarea>', '<textarea>ab</textarea>', '<textarea>a,b</textarea>',
+        '<textarea>false</textarea>', '<textarea>3</textarea>', '<textarea></textarea>',
+        '<textarea></textarea>', '<textarea>default</textarea>', '<textarea>value</textarea>',
+        '<textarea>&lt;&amp;&gt;</textarea>'
+      ],
+      run() {
+        return [
+          render(h('textarea', null, 'ab')), render(h('textarea', null, ['ab'])),
+          render(h('textarea', null, [['a', 'b']])), render(h('textarea', null, false)),
+          render(h('textarea', null, 3)), render(h('textarea', null, [null])),
+          render(h('textarea')), render(h('textarea', { defaultValue: 'default' })),
+          render(h('textarea', { value: 'value', defaultValue: 'default' })),
+          render(h('textarea', { defaultValue: '<&>' }))
+        ];
+      } },
+    { name: 'SSR textarea rejects multiple children and conflicting value sources',
+      expected: [true, true, true, true, true, true],
+      run() {
+        const refused = element => { try { render(element); return false; } catch (error) { return true; } };
+        return [
+          refused(h('textarea', null, ['a', 'b'])),
+          refused(h('textarea', null, ['', ''])),
+          refused(h('textarea', { value: 'value' }, 'child')),
+          refused(h('textarea', { defaultValue: 'default' }, 'child')),
+          refused(h('textarea', { value: 0 }, '')),
+          refused(h('textarea', { value: Symbol('value') }))
+        ];
+      } },
+    { name: 'SSR textarea validation preserves getter order and skips raw HTML getters',
+      expected: [true, ['children', 'defaultValue', 'value', 'id'], true, ['danger']],
+      run() {
+        const values = { children: 'child', defaultValue: 'default', value: 'value', id: 'id' };
+        const seen = [], props = {};
+        for (const name of Object.keys(values)) {
+          Object.defineProperty(props, name, { enumerable: true,
+            get() { seen.push(name); return values[name]; } });
+        }
+        let conflicting = false;
+        try { render(Object.assign({}, h('textarea'), { props })); } catch (error) { conflicting = true; }
+        const dangerLog = [], dangerousProps = {};
+        Object.defineProperty(dangerousProps, 'dangerouslySetInnerHTML', { enumerable: true,
+          get() { dangerLog.push('danger'); return {
+            get __html() { dangerLog.push('html'); throw new Error('must not access raw HTML'); }
+          }; } });
+        Object.defineProperty(dangerousProps, 'children', { enumerable: true,
+          get() { dangerLog.push('children'); return 'child'; } });
+        let dangerous = false;
+        try { render(Object.assign({}, h('textarea'), { props: dangerousProps })); } catch (error) { dangerous = true; }
+        return [conflicting, seen, dangerous, dangerLog];
+      } },
+    { name: 'SSR textarea coerces with the default hint and preserves thrown values',
+      expected: ['<textarea>coerced</textarea>', ['default'], true],
+      run() {
+        const hints = [], value = { [Symbol.toPrimitive](hint) { hints.push(hint); return 'coerced'; } };
+        const html = render(h('textarea', { value }));
+        const marker = {}, throwing = { toString() { throw marker; } };
+        let exact = false;
+        try { render(h('textarea', { value: throwing })); } catch (error) { exact = error === marker; }
+        return [html, hints, exact];
+      } },
+    { name: 'SSR preserves textarea child coercion and initial newline distinctions',
+      expected: [
+        '<textarea>\n\nx</textarea>', '<textarea>\n\nx</textarea>',
+        '<textarea>\n\nx</textarea>', '<textarea>\n\nx,y</textarea>',
+        '<textarea>\n\nx</textarea>', '<textarea>\nx</textarea>',
+        '<textarea>\nx</textarea>', '<textarea>\nx</textarea>',
+        '<pre>\n\nx</pre>', '<listing>\n\nx</listing>',
+        '<pre>\n\nraw</pre>', '<listing>\n\nraw</listing>',
+        '<pre>\n<!-- -->x</pre>', '<TEXTAREA>a<!-- -->b</TEXTAREA>'
+      ],
+      run() {
+        return [
+          render(h('textarea', null, '\nx')),
+          render(h('textarea', null, new String('\nx'))),
+          render(h('textarea', null, { toString() { return '\nx'; } })),
+          render(h('textarea', null, [['\nx', 'y']])),
+          render(h('textarea', { defaultValue: '\nx' })),
+          render(h('textarea', { value: { toString() { return '\nx'; } } })),
+          render(h('textarea', { defaultValue: new String('\nx') })),
+          render(h('textarea', { value: ['\nx'] })),
+          render(h('pre', null, '\nx')), render(h('listing', null, '\nx')),
+          render(h('pre', { dangerouslySetInnerHTML: { __html: '\nraw' } })),
+          render(h('listing', { dangerouslySetInnerHTML: { __html: '\nraw' } })),
+          render(h('pre', null, ['\n', 'x'])), render(h('TEXTAREA', null, ['a', 'b']))
+        ];
+      } }
   ];
 }
 module.exports = { fixtures, renderFixtures };
@@ -274,6 +457,7 @@ if (typeof require === 'function' && require.main === module) {
     source.replace(/^export (const|function|class) /gm, '$1 ').replace('export default {', 'return {'))();
   const lanes = [['candidate', candidate, element => JSON.parse(candidate.__frankenRenderSsrEntry({ default: element })).html]];
   if (process.env.REACT_REFERENCE_ROOT) {
+    assert.equal(process.env.NODE_ENV, 'production', 'the React 18.3.1 oracle requires NODE_ENV=production');
     const reference = require(path.join(process.env.REACT_REFERENCE_ROOT, 'react'));
     const server = require(path.join(process.env.REACT_REFERENCE_ROOT, 'react-dom/server'));
     assert.equal(reference.version, '18.3.1');

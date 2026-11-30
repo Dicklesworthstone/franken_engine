@@ -2327,7 +2327,15 @@ function renderNode(node, depth, stats) {
     return "";
   }
   if (typeof node === "string" || typeof node === "number") {
-    return escapeHtml(node);
+    const text = escapeHtml(node);
+    if (text.length === 0) {
+      return "";
+    }
+    // Hydration needs a boundary between distinct adjacent text nodes.
+    // Empty children and component/fragment wrappers leave this state intact.
+    const separator = stats.lastText ? "<!-- -->" : "";
+    stats.lastText = true;
+    return separator + text;
   }
   if (Array.isArray(node)) {
     let out = "";
@@ -2410,17 +2418,37 @@ function renderNode(node, depth, stats) {
   }
   stats.elementCount += 1;
   const tag = type;
+  // An opening host tag separates the parent's text from its own child stream.
+  stats.lastText = false;
   let attrs = "";
   let dangerousHtml = null;
+  let children;
+  let textareaValue;
+  let textareaDefaultValue;
   const keys = Object.keys(props);
   for (let i = 0; i < keys.length; i++) {
     const rawKey = keys[i];
     const val = props[rawKey];
-    if (rawKey === "children" || rawKey === "key" || rawKey === "ref" || rawKey === "__source" || rawKey === "__self") {
+    if (rawKey === "children") {
+      children = val;
+      continue;
+    }
+    if (rawKey === "key" || rawKey === "ref" || rawKey === "__source" || rawKey === "__self") {
+      continue;
+    }
+    if (tag === "textarea" && rawKey === "value") {
+      textareaValue = val;
+      continue;
+    }
+    if (tag === "textarea" && rawKey === "defaultValue") {
+      textareaDefaultValue = val;
       continue;
     }
     if (rawKey === "dangerouslySetInnerHTML") {
       if (val !== null && val !== undefined) {
+        if (tag === "textarea") {
+          throw new Error("textarea must not use dangerouslySetInnerHTML");
+        }
         if (typeof val !== "object" || typeof val.__html !== "string") {
           throw new TypeError("dangerouslySetInnerHTML requires an object with string __html");
         }
@@ -2466,9 +2494,31 @@ function renderNode(node, depth, stats) {
     }
     attrs += " " + attrName + "=\"" + escapeHtml(val) + "\"";
   }
+  if (tag === "textarea") {
+    let value = textareaValue === null || textareaValue === undefined
+      ? textareaDefaultValue : textareaValue;
+    if (children !== null && children !== undefined) {
+      if (value !== null && value !== undefined) {
+        throw new Error("textarea must not combine value or defaultValue with children");
+      }
+      if (Array.isArray(children)) {
+        if (children.length > 1) {
+          throw new Error("textarea may have at most one child");
+        }
+        children = children[0];
+      }
+      value = children === null || children === undefined ? children : "" + children;
+    }
+    // A textarea has one RCDATA value, not a generic child-node stream:
+    // comment separators would become visible text in the HTML parser.
+    const leadingNewline = typeof value === "string" && value.charAt(0) === "\n"
+      ? "\n" : "";
+    const text = value === null || value === undefined ? "" : escapeHtml("" + value);
+    return "<" + tag + attrs + ">" + leadingNewline + text + "</" + tag + ">";
+  }
   const isVoid = Boolean(VOID_TAGS[tag.toLowerCase()]);
   if (isVoid) {
-    if (props.children !== undefined && props.children !== null) {
+    if (children !== undefined && children !== null) {
       throw new TypeError("Void HTML tag <" + tag + "> must not have children");
     }
     if (dangerousHtml !== null) {
@@ -2477,12 +2527,20 @@ function renderNode(node, depth, stats) {
     return "<" + tag + attrs + "/>";
   }
   if (dangerousHtml !== null) {
-    if (props.children !== undefined && props.children !== null) {
+    if (children !== undefined && children !== null) {
       throw new TypeError("Cannot set both children and dangerouslySetInnerHTML");
     }
-    return "<" + tag + attrs + ">" + dangerousHtml + "</" + tag + ">";
+    const leadingNewline = (tag === "pre" || tag === "listing") &&
+      dangerousHtml.charAt(0) === "\n" ? "\n" : "";
+    return "<" + tag + attrs + ">" + leadingNewline + dangerousHtml + "</" + tag + ">";
   }
-  const inner = renderNode(props.children, depth + 1, stats);
+  let inner = renderNode(children, depth + 1, stats);
+  if ((tag === "pre" || tag === "listing") &&
+      typeof children === "string" && children.charAt(0) === "\n") {
+    inner = "\n" + inner;
+  }
+  // Closing tags also separate this subtree from the parent's next text node.
+  stats.lastText = false;
   return "<" + tag + attrs + ">" + inner + "</" + tag + ">";
 }
 
@@ -2516,7 +2574,7 @@ export function __frankenRenderSsrEntry(entryNamespace) {
     } else {
       throw new TypeError("SSR entry must export a default React element/component or a named render/App function");
     }
-    const stats = { elementCount: 0 };
+    const stats = { elementCount: 0, lastText: false };
     const html = renderNode(target, 0, stats);
     return JSON.stringify({
       root_kind: rootKind,
@@ -7382,4 +7440,178 @@ export default React.createElement("b", null, "unreachable");
         }
     }
 
+    #[test]
+    fn react_ssr_adjacent_text_survives_multifile_wrappers_and_host_boundaries() {
+        let (_dir, config) = fixture(&[
+            (
+                "entry.jsx",
+                r#"
+import React from "react";
+import { Inline } from "./text.jsx";
+const h = React.createElement;
+export default h("main", null, "Hello", null, h(Inline, { name: "Ada & <team>" }), "!",
+  h("i"), "after", "host", h("div", { dangerouslySetInnerHTML: { __html: "<b>raw</b>text" } }),
+  "tail", "end", h("footer", null, new Set(["a", "b"])));
+"#,
+            ),
+            (
+                "text.jsx",
+                r#"
+import React from "react";
+const h = React.createElement;
+const Theme = React.createContext("default");
+class Name extends React.Component {
+  render() { return this.props.name; }
+}
+export function Inline(props) {
+  return h(Theme.Provider, { value: props.name },
+    h(React.Fragment, null, " ", h(Theme.Consumer, null, name => h(Name, { name })), false));
+}
+"#,
+            ),
+        ]);
+        let built = build_react_ssr(&config).expect("React server text and textarea semantics");
+        assert_eq!(
+            built.rendered_html,
+            "<main>Hello<!-- --> <!-- -->Ada &amp; &lt;team&gt;<!-- -->!<i></i>after<!-- -->host<div><b>raw</b>text</div>tail<!-- -->end<footer>a<!-- -->b</footer></main>"
+        );
+        built.verify_integrity().unwrap();
+    }
+
+    #[test]
+    fn react_ssr_text_state_is_local_and_host_children_are_read_once() {
+        let (_dir, config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import React from "react";
+const h = React.createElement;
+const html = node => JSON.parse(React.__frankenRenderSsrEntry({ default: node })).html;
+const seen = [], props = {};
+let childReads = 0;
+Object.defineProperty(props, "id", { enumerable: true, get() { seen.push("id"); return "one"; } });
+Object.defineProperty(props, "children", { enumerable: true, get() {
+  seen.push("children");
+  if (++childReads !== 1) { throw new Error("children read more than once"); }
+  return ["<", "&"];
+} });
+const once = html(Object.assign({}, h("div"), { props }));
+function Nested() { return html(h("b", null, "x", "y")); }
+const nested = html(["a", h(Nested), "c"]);
+const failure = {};
+function Boom() { throw failure; }
+let exact = false;
+function Recovered() {
+  try { html(["inner", h(Boom)]); } catch (error) { exact = error === failure; }
+  return "b";
+}
+const recovered = html(["a", h(Recovered), "c"]);
+const inherited = Object.create({ children: "hidden" });
+const hidden = {};
+Object.defineProperty(hidden, "children", { value: ["also", "hidden"] });
+export default h("output", null, [
+  seen.join(","),
+  once === '<div id="one">&lt;<!-- -->&amp;</div>',
+  nested === 'a<!-- -->&lt;b&gt;x&lt;!-- --&gt;y&lt;/b&gt;<!-- -->c',
+  exact && recovered === "a<!-- -->b<!-- -->c",
+  html(Object.assign({}, h("div"), { props: inherited })) === "<div></div>",
+  html(Object.assign({}, h("div"), { props: hidden })) === "<div></div>",
+  html(["a", "b"]) === "a<!-- -->b"
+].join("|"));
+"#,
+        )]);
+        let built = build_react_ssr(&config).expect("React server text and textarea semantics");
+        assert_eq!(
+            built.rendered_html,
+            "<output>id,children|true|true|true|true|true|true</output>"
+        );
+        built.verify_integrity().unwrap();
+    }
+
+    #[test]
+    fn react_ssr_textarea_scalar_values_validation_and_initial_newlines() {
+        let (_dir, config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import React from "react";
+const h = React.createElement;
+const html = node => JSON.parse(React.__frankenRenderSsrEntry({ default: node })).html;
+const refused = element => { try { html(element); return false; } catch (error) { return true; } };
+const checks = [
+  refused(h("textarea", null, ["a", "b"])),
+  refused(h("textarea", { value: "value" }, "child")),
+  refused(h("textarea", { defaultValue: "default" }, "child")),
+  refused(h("textarea", { value: 0 }, "")),
+  refused(h("textarea", { value: Symbol("value") }))
+];
+const hints = [];
+const coercible = { [Symbol.toPrimitive](hint) { hints.push(hint); return "coerced"; } };
+checks.push(html(h("textarea", { value: coercible })) === "<textarea>coerced</textarea>");
+checks.push(hints.join(",") === "default");
+const marker = {};
+try { html(h("textarea", { value: { toString() { throw marker; } } })); }
+catch (error) { checks.push(error === marker); }
+const log = [], dangerousProps = {};
+Object.defineProperty(dangerousProps, "dangerouslySetInnerHTML", { enumerable: true, get() {
+  log.push("danger");
+  return { get __html() { log.push("html"); throw new Error("unexpected raw HTML read"); } };
+} });
+Object.defineProperty(dangerousProps, "children", { enumerable: true, get() {
+  log.push("children"); return "child";
+} });
+checks.push(refused(Object.assign({}, h("textarea"), { props: dangerousProps })));
+checks.push(log.join(",") === "danger");
+export default h("section", null,
+  h("textarea", { defaultValue: "<&>" }),
+  h("textarea", null, "\nline"),
+  h("textarea", null, { toString() { return "\nchild"; } }),
+  h("textarea", { value: { toString() { return "\nprop"; } } }),
+  h("textarea", null, [["a", "b"]]),
+  h("pre", null, "\npre"), h("listing", null, "\nlisting"),
+  h("pre", { dangerouslySetInnerHTML: { __html: "\nraw" } }),
+  h("listing", { dangerouslySetInnerHTML: { __html: "\nraw" } }),
+  h("aside", null, checks.join("|")));
+"#,
+        )]);
+        let built = build_react_ssr(&config).expect("React server text and textarea semantics");
+        assert_eq!(
+            built.rendered_html,
+            "<section><textarea>&lt;&amp;&gt;</textarea><textarea>\n\nline</textarea><textarea>\n\nchild</textarea><textarea>\nprop</textarea><textarea>a,b</textarea><pre>\n\npre</pre><listing>\n\nlisting</listing><pre>\n\nraw</pre><listing>\n\nraw</listing><aside>true|true|true|true|true|true|true|true|true|true</aside></section>"
+        );
+        built.verify_integrity().unwrap();
+    }
+
+    #[test]
+    fn react_hydration_preserves_and_authenticates_adjacent_text_boundaries() {
+        let (_dir, mut config) = fixture(&[(
+            "entry.jsx",
+            r#"
+export default function Page() {
+  const suffix = "world";
+  return <p>Hello{" "}{suffix}{null}{0}</p>;
+}
+"#,
+        )]);
+        config.externals.insert(
+            "react/jsx-runtime".into(),
+            "https://example.test/react-jsx-runtime.mjs".into(),
+        );
+        config.externals.insert(
+            "react-dom/client".into(),
+            "https://example.test/react-dom-client.mjs".into(),
+        );
+        let hydration = build_react_hydration(&config).expect("hydration with adjacent text");
+        assert_eq!(
+            hydration.ssr.rendered_html,
+            "<p>Hello<!-- --> <!-- -->world<!-- -->0</p>"
+        );
+        assert!(hydration.index_html.contains(&format!(
+            "<div id=\"root\" data-franken-hydration-hash=\"{}\">{}</div>",
+            hydration.hydration_hash.to_hex(),
+            hydration.ssr.rendered_html
+        )));
+        hydration.verify_integrity().unwrap();
+        let mut tampered = hydration;
+        tampered.ssr.rendered_html = tampered.ssr.rendered_html.replace("<!-- -->", "");
+        assert!(tampered.verify_integrity().is_err());
+    }
 }

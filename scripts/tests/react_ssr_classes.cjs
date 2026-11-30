@@ -2,7 +2,7 @@
 // Differential checks for the exact engine-owned SSR JavaScript. This is a
 // host-language oracle suite, not native Rust interpreter or browser DOM proof.
 // Install react@18.3.1 and react-dom@18.3.1 into an external test directory, then:
-// REACT_REFERENCE_ROOT=/path/to/node_modules node scripts/tests/react_ssr_classes.cjs
+// NODE_ENV=production REACT_REFERENCE_ROOT=/path/to/node_modules node scripts/tests/react_ssr_classes.cjs
 // FRANKEN_REACT_SOURCE can select another react_client_build.rs for comparison.
 const fixtures = [
   {
@@ -357,6 +357,9 @@ function verifyClassSsr(React, server, source) {
 
 module.exports = { verifyClassSsr };
 if (require.main === module) {
+  if (process.env.NODE_ENV !== 'production') {
+    throw new Error('The React 18.3.1 oracle requires NODE_ENV=production');
+  }
   const fs = require('node:fs');
   const path = require('node:path');
   const referenceRoot = process.env.REACT_REFERENCE_ROOT;

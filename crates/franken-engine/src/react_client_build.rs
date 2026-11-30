@@ -1575,7 +1575,11 @@ let currentComponent = null;
 const contextRecords = new WeakMap();
 const contextTypes = new WeakMap();
 const componentWrappers = new WeakMap();
+const classUpdateQueues = new WeakMap();
+const emptyContext = {};
+const emptyRefs = {};
 let contextStack = [];
+let legacyContext = emptyContext;
 
 function renderingComponent() {
   if (currentComponent === null) {
@@ -1599,13 +1603,14 @@ function nextHook() {
 function renderComponent(type, props, ref, forwardReference) {
   const previous = currentComponent;
   const component = { hooks: [], cursor: 0, rerenders: 0, pending: false };
+  const context = forwardReference ? ref : maskedLegacyContext(type);
   currentComponent = component;
   try {
     let rendered;
     do {
       component.cursor = 0;
       component.pending = false;
-      rendered = forwardReference ? type(props, ref) : type(props);
+      rendered = type(props, context);
       if (component.pending) {
         component.rerenders += 1;
       }
@@ -1613,6 +1618,165 @@ function renderComponent(type, props, ref, forwardReference) {
     return rendered;
   } finally {
     currentComponent = previous;
+  }
+}
+
+const classUpdater = {
+  isMounted: function() { return false; },
+  enqueueSetState: function(instance, update) {
+    const queue = classUpdateQueues.get(instance);
+    if (queue !== undefined && queue.updates !== null) {
+      queue.updates.push(update);
+    }
+  },
+  enqueueReplaceState: function(instance, state) {
+    const queue = classUpdateQueues.get(instance);
+    if (queue !== undefined && queue.updates !== null) {
+      queue.updates = [state];
+      queue.replace = true;
+    }
+  },
+  enqueueForceUpdate: function() {}
+};
+
+const unmountedClassUpdater = {
+  isMounted: function() { return false; },
+  enqueueSetState: function() {},
+  enqueueReplaceState: function() {},
+  enqueueForceUpdate: function() {}
+};
+
+export function Component(props, context, updater) {
+  this.props = props;
+  this.context = context;
+  this.refs = emptyRefs;
+  this.updater = updater || unmountedClassUpdater;
+}
+Component.prototype.isReactComponent = {};
+Component.prototype.setState = function(update, callback) {
+  if (update !== null && update !== undefined &&
+      typeof update !== "object" && typeof update !== "function") {
+    throw new Error("setState requires an object, a function, or null");
+  }
+  this.updater.enqueueSetState(this, update, callback, "setState");
+};
+Component.prototype.forceUpdate = function(callback) {
+  this.updater.enqueueForceUpdate(this, callback, "forceUpdate");
+};
+
+export function PureComponent(props, context, updater) {
+  Component.call(this, props, context, updater);
+}
+PureComponent.prototype = Object.assign(Object.create(Component.prototype), Component.prototype);
+PureComponent.prototype.constructor = PureComponent;
+PureComponent.prototype.isPureReactComponent = true;
+
+function isClassComponent(type) {
+  return type.prototype && type.prototype.isReactComponent;
+}
+
+function maskedLegacyContext(type) {
+  const types = type.contextTypes;
+  if (types === undefined || types === null) {
+    return emptyContext;
+  }
+  const masked = {};
+  for (const name in types) {
+    masked[name] = legacyContext[name];
+  }
+  return masked;
+}
+
+function classContext(type, maskedContext) {
+  const contextType = type.contextType;
+  return contextType !== null && typeof contextType === "object"
+    ? readContext(contextType) : maskedContext;
+}
+
+function applyClassUpdates(instance, queue, props, context) {
+  const updates = queue.updates;
+  // A server mount has one update pass. Updates enqueued by an updater or
+  // render are not mounted client work and must not extend this queue.
+  queue.updates = null;
+  if (updates === null || updates.length === 0) {
+    return;
+  }
+  let state = queue.replace ? updates[0] : instance.state;
+  let copied = false;
+  for (let i = queue.replace ? 1 : 0; i < updates.length; i++) {
+    let partial = updates[i];
+    if (typeof partial === "function") {
+      partial = partial.call(instance, state, props, context);
+    }
+    if (partial !== null && partial !== undefined) {
+      if (!copied) {
+        state = Object.assign({}, state, partial);
+        copied = true;
+      } else {
+        Object.assign(state, partial);
+      }
+    }
+  }
+  instance.state = state;
+}
+
+function renderClassComponent(type, props, depth, stats) {
+  const previousComponent = currentComponent;
+  const previousLegacyContext = legacyContext;
+  currentComponent = null;
+  let instance;
+  try {
+    const maskedContext = maskedLegacyContext(type);
+    instance = new type(props, classContext(type, maskedContext));
+    instance.state = instance.state === undefined ? null : instance.state;
+    const queue = { updates: [], replace: false };
+    classUpdateQueues.set(instance, queue);
+    instance.updater = classUpdater;
+    instance.props = props;
+    instance.context = classContext(type, maskedContext);
+    const getDerivedStateFromProps = type.getDerivedStateFromProps;
+    if (typeof getDerivedStateFromProps === "function") {
+      const partial = getDerivedStateFromProps(props, instance.state);
+      if (partial !== null && partial !== undefined) {
+        instance.state = Object.assign({}, instance.state, partial);
+      }
+    } else if (typeof instance.getSnapshotBeforeUpdate !== "function" &&
+        (typeof instance.componentWillMount === "function" ||
+         typeof instance.UNSAFE_componentWillMount === "function")) {
+      const initialState = instance.state;
+      if (typeof instance.componentWillMount === "function") {
+        instance.componentWillMount();
+      }
+      if (typeof instance.UNSAFE_componentWillMount === "function") {
+        instance.UNSAFE_componentWillMount();
+      }
+      // Legacy direct state assignment replaces the whole pending mount
+      // queue, including updates already enqueued by either mount method.
+      if (instance.state !== initialState) {
+        classUpdater.enqueueReplaceState(instance, instance.state);
+      }
+      applyClassUpdates(instance, queue, props, maskedContext);
+    }
+    classUpdateQueues.delete(instance);
+    const rendered = instance.render();
+    const childTypes = type.childContextTypes;
+    if (childTypes !== undefined && childTypes !== null &&
+        typeof instance.getChildContext === "function") {
+      const childContext = instance.getChildContext();
+      for (const name in childContext) {
+        if (!(name in childTypes)) {
+          throw new Error("getChildContext returned undeclared context key " + name);
+        }
+      }
+      legacyContext = Object.assign({}, legacyContext, childContext);
+    }
+    return renderNode(rendered, depth + 1, stats);
+  } finally {
+    if (instance !== undefined) {
+      classUpdateQueues.delete(instance);
+    }
+    currentComponent = previousComponent;
+    legacyContext = previousLegacyContext;
   }
 }
 
@@ -2096,6 +2260,9 @@ function renderNode(node, depth, stats) {
     return renderNode(rendered, depth + 1, stats);
   }
   if (typeof type === "function") {
+    if (isClassComponent(type)) {
+      return renderClassComponent(type, props, depth, stats);
+    }
     const rendered = renderComponent(type, props);
     return renderNode(rendered, depth + 1, stats);
   }
@@ -2200,8 +2367,10 @@ function renderNode(node, depth, stats) {
 export function __frankenRenderSsrEntry(entryNamespace) {
   const previousComponent = currentComponent;
   const previousContexts = contextStack;
+  const previousLegacyContext = legacyContext;
   currentComponent = null;
   contextStack = [];
+  legacyContext = emptyContext;
   try {
     let target;
     let rootKind;
@@ -2235,6 +2404,7 @@ export function __frankenRenderSsrEntry(entryNamespace) {
   } finally {
     currentComponent = previousComponent;
     contextStack = previousContexts;
+    legacyContext = previousLegacyContext;
   }
 }
 
@@ -2247,6 +2417,8 @@ export default {
   cloneElement: cloneElement,
   isValidElement: isValidElement,
   Children: Children,
+  Component: Component,
+  PureComponent: PureComponent,
   createRef: createRef,
   forwardRef: forwardRef,
   memo: memo,
@@ -2291,6 +2463,8 @@ export const createElement = __rt.createElement;
 export const cloneElement = __rt.cloneElement;
 export const isValidElement = __rt.isValidElement;
 export const Children = __rt.Children;
+export const Component = __rt.Component;
+export const PureComponent = __rt.PureComponent;
 export const createRef = __rt.createRef;
 export const forwardRef = __rt.forwardRef;
 export const memo = __rt.memo;
@@ -2612,6 +2786,9 @@ if (typeof document !== "undefined") {
   const isComponent = SSR_ROOT_KIND === "function_component" || SSR_ROOT_KIND === "named_render" || SSR_ROOT_KIND === "named_app";
   if (isComponent && typeof exported !== "function") {
     throw new Error("Wrapped component hydration requires an explicit or captured React element factory");
+  }
+  if (isComponent && exported.prototype && exported.prototype.isReactComponent) {
+    throw new Error("Class component hydration requires an explicit or captured React element factory");
   }
   const rootElement = isComponent ? exported({}) : exported;
   return hydrateRoot(handoff.container, rootElement);
@@ -6473,4 +6650,477 @@ String(hydrated.type === selected && Object.keys(hydrated.props).length === 0);
         );
         assert!(client.import_map.is_empty());
     }
+
+    #[test]
+    fn react_ssr_class_roots_preserve_defaults_and_pure_component_inheritance() {
+        for (export, root_kind) in [
+            ("export default Page;", "function_component"),
+            ("export { Page as render };", "named_render"),
+            ("export { Page as App };", "named_app"),
+            ("export default h(Page);", "element"),
+            ("export default React.memo(Page);", "function_component"),
+        ] {
+            let source = r#"
+import React from "react";
+
+const h = React.createElement;
+class Page extends React.PureComponent {
+  constructor(props, context) {
+    super(props, context);
+    this.state = { value: props.start };
+    this.setState({ value: 99 });
+  }
+  render() {
+    return h("b", null, [this.props.label, this.state.value,
+      this instanceof React.Component, this instanceof React.PureComponent].join(":"));
+  }
+}
+Page.defaultProps = { label: "class", start: 4 };
+
+__ENTRY_EXPORT__
+"#
+            .replace("__ENTRY_EXPORT__", export);
+            let (_dir, config) = fixture(&[("entry.jsx", &source)]);
+            let built = build_react_ssr(&config).expect("native server class component root");
+            assert_eq!(built.rendered_root_kind, root_kind, "{export}");
+            assert_eq!(built.rendered_html, "<b>class:4:true:true</b>", "{export}");
+            built.verify_integrity().unwrap();
+        }
+    }
+
+    #[test]
+    fn react_ssr_class_mount_queues_state_and_skips_client_lifecycle_work() {
+        let (_dir, config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import React from "react";
+
+const h = React.createElement;
+const trace = [];
+class Page extends React.Component {
+  constructor(props, context) {
+    super(props, context);
+    this.state = { value: 1, retained: "keep" };
+    this.setState({ value: 99 });
+    trace.push("ctor");
+  }
+  componentWillMount() {
+    trace.push("mount:" + this.state.value);
+    this.setState({ value: 2 }, () => { throw new Error("server callback ran"); });
+    this.setState(function(state, props, context) {
+      trace.push("update:" + state.value + ":" + (props === this.props) + ":" +
+        (context === this.context) + ":" + arguments.length);
+      this.setState({ value: 99 });
+      return { value: state.value + 3 };
+    });
+    this.forceUpdate(() => { throw new Error("server force callback ran"); });
+  }
+  UNSAFE_componentWillMount() {
+    trace.push("unsafe:" + this.state.value);
+    this.setState(state => ({ value: state.value * 2 }));
+  }
+  shouldComponentUpdate() { throw new Error("server update check ran"); }
+  componentDidMount() { throw new Error("server did-mount ran"); }
+  componentDidUpdate() { throw new Error("server did-update ran"); }
+  componentWillUnmount() { throw new Error("server unmount ran"); }
+  render() {
+    this.setState(() => { throw new Error("render update ran"); });
+    this.forceUpdate(() => { throw new Error("render force callback ran"); });
+    trace.push("render:" + this.state.value);
+    return h("output", { ref: () => { throw new Error("server ref ran"); } },
+      this.state.value + ":" + this.state.retained + "|" + trace.join(","));
+  }
+}
+
+export default h(Page, { ref: () => { throw new Error('server class ref ran'); } });
+"#,
+        )]);
+        let built = build_react_ssr(&config).expect("server class mount semantics");
+        assert_eq!(
+            built.rendered_html,
+            r#"<output>10:keep|ctor,mount:1,unsafe:1,update:2:true:true:3,render:10</output>"#
+        );
+        built.verify_integrity().unwrap();
+    }
+
+    #[test]
+    fn react_ssr_class_state_assignment_and_modern_lifecycles_follow_server_order() {
+        let (_dir, config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import React from "react";
+
+const h = React.createElement;
+class Assigned extends React.Component {
+  constructor(props, context) { super(props, context); this.state = { value: 1 }; }
+  componentWillMount() {
+    this.setState({ value: 2 });
+    this.state = { value: 10 };
+    this.setState(state => ({ value: state.value + 1 }));
+  }
+  UNSAFE_componentWillMount() { this.setState({ value: 20 }); }
+  render() { return h("b", null, this.state.value); }
+}
+class Derived extends React.Component {
+  constructor(props, context) { super(props, context); this.state = { value: 1, retained: true }; }
+  static getDerivedStateFromProps(props, state) {
+    if (this !== undefined || arguments.length !== 2 || state.value !== 1) {
+      throw new Error("derived state invocation mismatch");
+    }
+    return { value: props.value + 1 };
+  }
+  componentWillMount() { throw new Error("derived mount ran"); }
+  UNSAFE_componentWillMount() { throw new Error("derived unsafe mount ran"); }
+  render() { return h("b", null, this.state.value + ":" + this.state.retained); }
+}
+class Snapshot extends React.Component {
+  constructor(props, context) { super(props, context); this.state = { value: 1 }; }
+  getSnapshotBeforeUpdate() { throw new Error("server snapshot ran"); }
+  componentWillMount() { throw new Error("snapshot mount ran"); }
+  UNSAFE_componentWillMount() { throw new Error("snapshot unsafe mount ran"); }
+  render() { return h("b", null, this.state.value); }
+}
+
+export default h("main", null, h(Assigned), h(Derived, { value: 4 }), h(Snapshot));
+"#,
+        )]);
+        let built = build_react_ssr(&config).expect("server class lifecycles semantics");
+        assert_eq!(
+            built.rendered_html,
+            r#"<main><b>10</b><b>5:true</b><b>1</b></main>"#
+        );
+        built.verify_integrity().unwrap();
+    }
+
+    #[test]
+    fn react_ssr_class_and_function_contexts_scope_modern_and_legacy_providers() {
+        let (_dir, config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import React from "react";
+
+const h = React.createElement;
+const Theme = React.createContext("base");
+const validate = () => null;
+class LegacyProvider extends React.Component {
+  getChildContext() { return { color: this.props.color }; }
+  render() { return this.props.children; }
+}
+LegacyProvider.childContextTypes = { color: validate };
+class Read extends React.Component {
+  constructor(props, context) {
+    super(props, context);
+    this.state = { initial: context };
+  }
+  componentWillMount() {
+    this.setState(function(state, props, context) { return { color: context.color }; });
+  }
+  render() {
+    return h("b", null, [this.state.initial, this.context, String(this.state.color)].join(":"));
+  }
+}
+Read.contextType = Theme;
+Read.contextTypes = { color: validate };
+function LegacyRead(props, context) {
+  const [value] = React.useState(context.color);
+  return h("i", null, value);
+}
+LegacyRead.contextTypes = { color: validate };
+
+export default h("main", null,
+  h(LegacyProvider, { color: "outer" },
+    h(Theme.Provider, { value: "scoped" },
+      h(Read), h(LegacyProvider, { color: "inner" }, h(Read)), h(LegacyRead))),
+  h(Read));
+"#,
+        )]);
+        let built = build_react_ssr(&config).expect("server class contexts semantics");
+        assert_eq!(
+            built.rendered_html,
+            r#"<main><b>scoped:scoped:outer</b><b>scoped:scoped:inner</b><i>outer</i><b>base:base:undefined</b></main>"#
+        );
+        built.verify_integrity().unwrap();
+    }
+
+    #[test]
+    fn react_ssr_class_base_api_supports_transpiled_subclasses_and_custom_updaters() {
+        let (_dir, config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import React from "react";
+
+const h = React.createElement;
+const events = [];
+const custom = {
+  enqueueSetState(instance, update, callback, name) {
+    events.push(name + ":" + (instance === injected) + ":" + (update === patch) + ":" + (callback === done));
+  },
+  enqueueForceUpdate(instance, callback, name) {
+    events.push(name + ":" + (instance === injected) + ":" + (callback === done));
+  }
+};
+const patch = { value: 3 };
+function done() { throw new Error("unmounted callback ran"); }
+const injected = new React.Component({}, {}, custom);
+injected.setState(patch, done);
+injected.forceUpdate(done);
+const plain = new React.Component({});
+plain.setState(null);
+plain.setState(undefined);
+let invalid = false;
+try { plain.setState(3); } catch (error) { invalid = true; }
+function Transpiled(props, context) {
+  React.Component.call(this, props, context);
+  this.state = { value: props.value };
+}
+Transpiled.prototype = Object.create(React.Component.prototype);
+Transpiled.prototype.constructor = Transpiled;
+Transpiled.prototype.render = function() {
+  return h("b", null, this.state.value + ":" + invalid + "|" + events.join(","));
+};
+
+export default h(Transpiled, { value: 7 });
+"#,
+        )]);
+        let built = build_react_ssr(&config).expect("server class base_api semantics");
+        assert_eq!(
+            built.rendered_html,
+            r#"<b>7:true|setState:true:true:true,forceUpdate:true:true</b>"#
+        );
+        built.verify_integrity().unwrap();
+    }
+
+    #[test]
+    fn react_ssr_class_errors_restore_context_and_do_not_mount_error_boundaries() {
+        let (_dir, config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import React from "react";
+
+const h = React.createElement;
+const render = React.__frankenRenderSsrEntry;
+const Theme = React.createContext("base");
+const validate = () => null;
+const failure = new Error("child failed");
+let saved;
+let lateUpdate = false;
+class LegacyProvider extends React.Component {
+  getChildContext() { return { color: "leaked" }; }
+  render() { return this.props.children; }
+}
+LegacyProvider.childContextTypes = { color: validate };
+class Boundary extends React.Component {
+  static getDerivedStateFromError() { throw new Error("server boundary derived state ran"); }
+  componentDidCatch() { throw new Error("server error boundary ran"); }
+  render() { return this.props.children; }
+}
+class Boom extends React.Component {
+  constructor(props, context) { super(props, context); saved = this; this.state = { value: 1 }; }
+  componentWillMount() { this.setState({ value: 2 }); }
+  render() { throw failure; }
+}
+let caught = false;
+try {
+  render({ default: h(Theme.Provider, { value: "leaked" },
+    h(LegacyProvider, null, h(Boundary, null, h(Boom)))) });
+} catch (error) { caught = error === failure; }
+saved.setState(() => { lateUpdate = true; return { value: 99 }; });
+let invalidHook = false;
+try { React.useState(0); } catch (error) { invalidHook = true; }
+class Good extends React.Component {
+  constructor(props, context) { super(props, context); this.state = { value: 7 }; }
+  render() { return h("b", null, this.context + ":" + this.state.value); }
+}
+Good.contextType = Theme;
+function LegacyRead(props, context) { return h("i", null, String(context.color)); }
+LegacyRead.contextTypes = { color: validate };
+const recovered = JSON.parse(render({ default: h("main", null, h(Good), h(LegacyRead)) })).html;
+
+export default h("output", null, [caught, invalidHook, !lateUpdate, saved.state.value === 2, recovered === "<main><b>base:7</b><i>undefined</i></main>"].join("|"));
+"#,
+        )]);
+        let built = build_react_ssr(&config).expect("server class cleanup semantics");
+        assert_eq!(
+            built.rendered_html,
+            r#"<output>true|true|true|true|true</output>"#
+        );
+        built.verify_integrity().unwrap();
+    }
+
+    #[test]
+    fn react_ssr_classes_reject_hooks_and_bound_recursive_rendering() {
+        for method in [
+            "constructor(props, context) { super(props, context); React.useState(0); } render() { return null; }",
+            "componentWillMount() { React.useState(0); } render() { return null; }",
+            "render() { React.useState(0); return null; }",
+        ] {
+            let source = r#"
+import React from "react";
+class Invalid extends React.Component { __METHOD__ }
+export default Invalid;
+"#
+            .replace("__METHOD__", method);
+            let (_dir, config) = fixture(&[("entry.jsx", &source)]);
+            let error = build_react_ssr(&config).expect_err("classes cannot call function hooks");
+            assert_eq!(error.code, "FE-REACT-SSR-EXECUTION");
+            assert!(error.message.contains("Invalid hook call"), "{error}");
+        }
+        let (_dir, config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import React from "react";
+class Recursive extends React.Component {
+  render() { return React.createElement(Recursive); }
+}
+export default Recursive;
+"#,
+        )]);
+        let error = build_react_ssr(&config).expect_err("class recursion retains render depth bound");
+        assert_eq!(error.code, "FE-REACT-SSR-EXECUTION");
+        assert!(error.message.contains("maximum element depth"), "{error}");
+    }
+
+    #[test]
+    fn react_ssr_classes_reject_undeclared_legacy_context_keys() {
+        let (_dir, config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import React from "react";
+class InvalidProvider extends React.Component {
+  getChildContext() { return { unexpected: 1 }; }
+  render() { return "unreachable"; }
+}
+InvalidProvider.childContextTypes = { declared: () => null };
+export default InvalidProvider;
+"#,
+        )]);
+        let error = build_react_ssr(&config).expect_err("legacy context must declare every key");
+        assert_eq!(error.code, "FE-REACT-SSR-EXECUTION");
+        assert!(error.message.contains("undeclared context key unexpected"), "{error}");
+    }
+
+    #[test]
+    fn react_hydration_constructs_class_roots_with_the_existing_factory() {
+        let (_dir, mut config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import React from "react";
+export default class Page extends React.Component {
+  render() { return React.createElement("b", null, "class"); }
+}
+"#,
+        )]);
+        config
+            .externals
+            .insert("react".into(), "https://example.test/react.mjs".into());
+        config.externals.insert(
+            "react-dom/client".into(),
+            "https://example.test/react-dom-client.mjs".into(),
+        );
+        let hydration = build_react_hydration(&config).expect("class hydration graph");
+        assert_eq!(hydration.ssr.rendered_root_kind, "function_component");
+        assert_eq!(hydration.ssr.rendered_html, "<b>class</b>");
+        hydration.verify_integrity().unwrap();
+        let bootstrap = hydration
+            .bootstrap_code
+            .lines()
+            .filter(|line| !line.starts_with("import "))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace("export const ", "const ")
+            .replace("export function ", "function ");
+        let mut probe = String::from(
+            r#"
+const document = undefined;
+class Selected {
+  constructor() { throw new Error("bootstrap constructed the component"); }
+}
+Selected.prototype.isReactComponent = {};
+const entryModule = { default: Selected };
+function createElement(type, props) { return { type: type, props: props }; }
+function hydrateRoot(container, element) { return element; }
+"#,
+        );
+        probe.push_str(&bootstrap);
+        probe.push_str(
+            r#"
+const payload = {
+  hydration_hash: "probe", client_graph_hash: EXPECTED_CLIENT_GRAPH_HASH,
+  ssr_graph_hash: EXPECTED_SSR_GRAPH_HASH, html_hash: EXPECTED_HTML_HASH
+};
+const doc = { getElementById(id) {
+  return id === "__FRANKEN_HYDRATION_DATA__"
+    ? { textContent: JSON.stringify(payload) }
+    : { getAttribute() { return "probe"; } };
+} };
+const hydrated = hydrateApplication(doc);
+String(hydrated.type === Selected && Object.keys(hydrated.props).length === 0);
+"#,
+        );
+        let result = crate::HybridRouter::default()
+            .eval(&probe)
+            .expect("execute generated class hydration bootstrap");
+        assert_eq!(result.value, "true");
+    }
+
+    #[test]
+    fn react_hydration_refuses_class_invocation_without_an_element_factory() {
+        let (_dir, mut config) = fixture(&[(
+            "entry.js",
+            r#"
+function Page() {}
+Page.prototype.isReactComponent = {};
+Page.prototype.render = function() { return "class"; };
+export default Page;
+"#,
+        )]);
+        config.externals.insert(
+            "react-dom/client".into(),
+            "https://example.test/react-dom-client.mjs".into(),
+        );
+        let hydration = build_react_hydration(&config).expect("factory-free class handoff");
+        assert_eq!(hydration.ssr.rendered_html, "class");
+        let bootstrap = hydration
+            .bootstrap_code
+            .lines()
+            .filter(|line| !line.starts_with("import "))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace("export const ", "const ")
+            .replace("export function ", "function ");
+        let mut probe = String::from(
+            r#"
+const document = undefined;
+let invoked = false;
+function Selected() { invoked = true; return "wrong"; }
+Selected.prototype.isReactComponent = {};
+const entryModule = { default: Selected };
+function hydrateRoot() { throw new Error("unexpected hydration"); }
+"#,
+        );
+        probe.push_str(&bootstrap);
+        probe.push_str(
+            r#"
+const payload = {
+  hydration_hash: "probe", client_graph_hash: EXPECTED_CLIENT_GRAPH_HASH,
+  ssr_graph_hash: EXPECTED_SSR_GRAPH_HASH, html_hash: EXPECTED_HTML_HASH
+};
+const doc = { getElementById(id) {
+  return id === "__FRANKEN_HYDRATION_DATA__"
+    ? { textContent: JSON.stringify(payload) }
+    : { getAttribute() { return "probe"; } };
+} };
+let refused = false;
+try { hydrateApplication(doc); } catch (error) {
+  refused = error.message.indexOf("Class component hydration requires") === 0;
+}
+String(refused && !invoked);
+"#,
+        );
+        let result = crate::HybridRouter::default()
+            .eval(&probe)
+            .expect("factory-free class hydration fails before guest invocation");
+        assert_eq!(result.value, "true");
+    }
+
 }

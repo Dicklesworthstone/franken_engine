@@ -12,6 +12,7 @@
 
 use super::*;
 
+mod mime;
 mod objects;
 mod request;
 
@@ -44,7 +45,8 @@ enum FetchResponseAction {
     },
 }
 
-pub(super) const RESPONSE_METHODS: [&str; 5] = ["text", "json", "arrayBuffer", "bytes", "clone"];
+pub(super) const RESPONSE_METHODS: [&str; 6] =
+    ["text", "json", "arrayBuffer", "blob", "bytes", "clone"];
 pub(super) const HEADERS_METHODS: [&str; 10] = [
     "get",
     "has",
@@ -1021,11 +1023,15 @@ impl InterpreterCore {
                 let promise = core.create_promise()?;
                 owned_promise = Some(promise);
                 core.gc_pin_network_values([Value::Promise(promise.0)]);
-                let consumed = match id {
-                    Some(id) => core.consume_fetch_body(id, method, &label),
-                    None => Err(fetch_type_error("a Response receiver")),
+                let completed = match id {
+                    Some(id) => core.consume_fetch_body_promise(module, id, method, promise, label),
+                    None => core.complete_fetch_promise(
+                        Some(module),
+                        promise,
+                        Err(fetch_type_error("a Response receiver")),
+                        label,
+                    ),
                 };
-                let completed = core.complete_fetch_promise(Some(module), promise, consumed, label);
                 resolution_committed = completed.is_ok();
                 completed
             })();
@@ -1044,21 +1050,147 @@ impl InterpreterCore {
         outcome
     }
 
+    /// A null body converts to a Blob immediately. For a non-null body,
+    /// including an empty buffer, blob() completes on a Fetch task after the
+    /// current microtask checkpoint and extracts the live MIME type then.
+    fn consume_fetch_body_promise(
+        &mut self,
+        module: &Ir3Module,
+        id: ObjectId,
+        method: &str,
+        promise: crate::promise_model::PromiseHandle,
+        label: Label,
+    ) -> Result<Value, InterpreterError> {
+        let defer_blob = method == "blob"
+            && match self.heap[id.0 as usize].host_slots.as_deref() {
+                Some(HostObjectSlots::FetchResponse(slots)) => {
+                    slots.body.is_some() && !slots.body_used
+                }
+                Some(HostObjectSlots::FetchRequest(slots)) => {
+                    slots.body.is_some() && !slots.body_used
+                }
+                _ => false,
+            };
+        if defer_blob {
+            let scheduled = self.schedule_fetch_blob_task(id, promise, &label);
+            return match scheduled {
+                Ok(()) => Ok(Value::Promise(promise.0)),
+                Err(error) => self.complete_fetch_promise(Some(module), promise, Err(error), label),
+            };
+        }
+        let result = self.consume_fetch_body(id, method, &label);
+        self.complete_fetch_promise(Some(module), promise, result, label)
+    }
+
+    fn schedule_fetch_blob_task(
+        &mut self,
+        id: ObjectId,
+        promise: crate::promise_model::PromiseHandle,
+        label: &Label,
+    ) -> Result<(), InterpreterError> {
+        // The registry roots its callables for the execution's lifetime. Reuse
+        // one unbound native callback; only the existing I/O task arguments
+        // retain each source and Promise until that task finishes.
+        self.fetch_charge_bytes(self.promise_reaction_callables.len().saturating_add(1))?;
+        let callback = Value::BuiltinFunction(BuiltinFunction::new_kind(
+            BuiltinFunctionKind::FetchBodyBlobComplete,
+        ));
+        let existing = self
+            .promise_reaction_callables
+            .iter()
+            .find_map(|(handle, candidate)| (candidate == &callback).then_some(*handle));
+        let handle = match existing {
+            Some(handle) => handle,
+            None => self.register_promise_reaction_callable(callback)?.0,
+        };
+        let existing_label_bytes = self
+            .object_mutation_labels
+            .get(&id)
+            .map_or(0, Self::estimate_label_bytes);
+        self.check_temporary_memory_budget(
+            existing_label_bytes.saturating_add(Self::estimate_label_bytes(label)),
+        )?;
+        self.join_object_mutation_label(id, label)?;
+        self.join_pending_promise_label(promise, label)?;
+        self.join_into_pending_hostcall_result_label(Some(label.clone()))?;
+        self.schedule_io_callback_with_label(
+            handle,
+            vec![Value::Object(id), Value::Promise(promise.0)],
+            label.clone(),
+        )?;
+        // No fallible work follows admission. The bytes stay in the native
+        // body slot, charged and rooted through the queued arguments, while
+        // every public read/clone already sees the body as disturbed.
+        self.mutate_heap(|heap| match heap[id.0 as usize].host_slots.as_deref_mut() {
+            Some(HostObjectSlots::FetchResponse(slots)) => slots.body_used = true,
+            Some(HostObjectSlots::FetchRequest(slots)) => slots.body_used = true,
+            _ => unreachable!("validated native Fetch body"),
+        });
+        Ok(())
+    }
+
+    pub(super) fn complete_fetch_blob_task(
+        &mut self,
+        module: &Ir3Module,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        let Value::Object(id) = self.arg_or_undefined(args, 0)? else {
+            return Err(InterpreterError::InternalError {
+                details: "Fetch Blob task lost its body".to_string(),
+            });
+        };
+        let Value::Promise(promise) = self.arg_or_undefined(args, 1)? else {
+            return Err(InterpreterError::InternalError {
+                details: "Fetch Blob task lost its Promise".to_string(),
+            });
+        };
+        self.scoped_conversion(|core| {
+            core.json_observe_label(core.join_arg_range_label(args)?)?;
+            // Header changes during the checkpoint can introduce new private
+            // provenance after blob() returned its pending Promise.
+            core.json_observe_reachable_value(&Value::Object(id))?;
+            let label = core.json_parse_context_label()?;
+            let result = core.consume_fetch_body_inner(id, "blob", &label, true);
+            core.complete_fetch_promise(
+                Some(module),
+                crate::promise_model::PromiseHandle(promise),
+                result,
+                label,
+            )?;
+            Ok(Value::Undefined)
+        })
+    }
+
     fn consume_fetch_body(
         &mut self,
         id: ObjectId,
         method: &str,
         label: &Label,
     ) -> Result<Value, InterpreterError> {
+        self.consume_fetch_body_inner(id, method, label, false)
+    }
+
+    fn consume_fetch_body_inner(
+        &mut self,
+        id: ObjectId,
+        method: &str,
+        label: &Label,
+        already_disturbed: bool,
+    ) -> Result<Value, InterpreterError> {
         let (body, body_used) = match self.heap[id.0 as usize].host_slots.as_deref() {
             Some(HostObjectSlots::FetchResponse(slots)) => (&slots.body, slots.body_used),
             Some(HostObjectSlots::FetchRequest(slots)) => (&slots.body, slots.body_used),
             _ => return Err(fetch_type_error("a Request or Response body")),
         };
-        if body_used {
+        if body_used && !already_disturbed {
             return Err(fetch_type_error("an unused Request or Response body"));
         }
         let has_body = body.is_some();
+        if already_disturbed && (!body_used || !has_body) {
+            return Err(InterpreterError::InternalError {
+                details: "Fetch Blob task requires its disturbed non-null body".to_string(),
+            });
+        }
         let length = body.as_ref().map_or(0, Vec::len);
         // Admission precedes disturbance. Move, do not clone, the retained
         // buffer into charged scratch for the duration of conversion.
@@ -1095,6 +1227,19 @@ impl InterpreterCore {
             self.apply_memory_component_delta(length as u64, 0)?;
             for _ in 0..bytes.len().div_ceil(64) {
                 self.json_charge_work()?;
+            }
+            if method == "blob" {
+                let mut type_scratch = 0;
+                let result = (|| {
+                    let content_type = self.fetch_body_mime_type(id, &mut type_scratch)?;
+                    let observed = self.json_parse_context_label()?;
+                    let label = label.join(&observed);
+                    let blob = self.alloc_blob(std::mem::take(&mut bytes), content_type)?;
+                    self.join_object_mutation_label(blob, &label)?;
+                    Ok(Value::Object(blob))
+                })();
+                self.json_release_temporary(type_scratch);
+                return result;
             }
             if matches!(method, "arrayBuffer" | "bytes") {
                 let buffer = if method == "bytes" {
@@ -1159,6 +1304,45 @@ impl InterpreterCore {
         drop(bytes);
         self.json_release_temporary(length as u64);
         outcome
+    }
+
+    /// Fetch's Body MIME extraction reads the authenticated header list, never
+    /// replaceable guest getters. Later header mutations still contribute to
+    /// the returned Blob's provenance and its Promise settlement.
+    fn fetch_body_mime_type(
+        &mut self,
+        id: ObjectId,
+        scratch: &mut u64,
+    ) -> Result<String, InterpreterError> {
+        let headers = match self.heap[id.0 as usize].host_slots.as_deref() {
+            Some(HostObjectSlots::FetchResponse(slots)) => slots.headers,
+            Some(HostObjectSlots::FetchRequest(slots)) => slots.headers,
+            _ => return Err(fetch_type_error("a Request or Response body")),
+        };
+        self.json_observe_reachable_value(&Value::Object(headers))?;
+        let fields = &self.heap[headers.0 as usize]
+            .fetch_headers_slots()
+            .expect("authenticated Fetch header list")
+            .fields;
+        let input_bytes = fields.iter().fold(0usize, |bytes, (name, value)| {
+            bytes.saturating_add(name.len()).saturating_add(value.len())
+        });
+        // The parser keeps ordered parameters and a tree for duplicate-name
+        // lookup. Admit their strings/nodes and serialization before parsing;
+        // meter the logarithmic lookup work as well as scanning every field.
+        self.fetch_reserve(
+            scratch,
+            (input_bytes as u64).saturating_mul(64).saturating_add(1024),
+        )?;
+        let lookup_depth = input_bytes.checked_ilog2().unwrap_or(0) as usize + 1;
+        self.fetch_charge_bytes(input_bytes.saturating_mul(lookup_depth))?;
+        let fields = &self.heap[headers.0 as usize]
+            .fetch_headers_slots()
+            .expect("authenticated Fetch header list")
+            .fields;
+        let serialized = mime::extract_mime_type(fields);
+        self.check_string_limit(serialized.encode_utf16().count())?;
+        Ok(blob::normalized_blob_type(&serialized))
     }
 
     fn clone_fetch_response(
@@ -1492,6 +1676,71 @@ mod tests {
     }
 
     #[test]
+    fn blob_body_keeps_exact_bytes_header_provenance_and_outer_scratch() {
+        let mut core = core();
+        let original = response(&mut core, Some(vec![0, 255, 239, 187, 191, 128]));
+        let headers = core.heap[original.0 as usize]
+            .fetch_response_slots()
+            .unwrap()
+            .headers;
+        core.join_object_mutation_label(headers, &Label::Secret)
+            .unwrap();
+        core.json_reserve_temporary(97).unwrap();
+        let Value::Object(blob) = core
+            .consume_fetch_body(original, "blob", &Label::Public)
+            .unwrap()
+        else {
+            panic!("Blob result");
+        };
+        let payload = core.heap[blob.0 as usize].blob.as_deref().unwrap();
+        assert_eq!(payload.bytes, [0, 255, 239, 187, 191, 128]);
+        assert_eq!(payload.content_type, "");
+        assert_eq!(core.object_mutation_labels.get(&blob), Some(&Label::Secret));
+        assert_eq!(core.json_parse_temporary_bytes, 97);
+        assert!(matches!(
+            core.consume_fetch_body(original, "blob", &Label::Public),
+            Err(InterpreterError::TypeError { .. })
+        ));
+        core.json_release_temporary(97);
+        assert_balanced(&core);
+    }
+
+    #[test]
+    fn blob_body_admission_refuses_before_disturbance_and_balances_mime_failure() {
+        let mut core = core();
+        let original = response(&mut core, Some(vec![42; 4096]));
+        core.json_reserve_temporary(97).unwrap();
+        let baseline = core.estimated_memory_bytes();
+        core.config.max_total_memory_bytes = baseline + 4095;
+        assert!(matches!(
+            core.consume_fetch_body(original, "blob", &Label::Public),
+            Err(InterpreterError::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(
+            core.fetch_response_getter(original, "bodyUsed").unwrap(),
+            Value::Bool(false)
+        );
+        assert_eq!(core.json_parse_temporary_bytes, 97);
+        core.json_release_temporary(97);
+        assert_balanced(&core);
+
+        // A null body has no byte staging. Its header parser still needs
+        // admission, and refusal must leave the null body reusable.
+        core.config.max_total_memory_bytes = u64::MAX;
+        let empty = response(&mut core, None);
+        core.config.max_total_memory_bytes = core.estimated_memory_bytes();
+        assert!(matches!(
+            core.consume_fetch_body(empty, "blob", &Label::Public),
+            Err(InterpreterError::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(
+            core.fetch_response_getter(empty, "bodyUsed").unwrap(),
+            Value::Bool(false)
+        );
+        assert_balanced(&core);
+    }
+
+    #[test]
     fn byte_body_admission_precedes_disturbance_and_preserves_outer_scratch() {
         let mut core = core();
         let id = response(&mut core, Some(vec![42; 4096]));
@@ -1514,8 +1763,58 @@ mod tests {
     }
 
     #[test]
+    fn blob_tasks_reuse_the_native_callback_and_release_their_argument_owners() {
+        let mut core = core();
+        let module = module("0;");
+        let handlers = core.promise_reaction_callables.len();
+        let mut promises = Vec::new();
+        for register in 0..8 {
+            let body = vec![register as u8; 32];
+            let id = response(&mut core, Some(body.clone()));
+            let result = core
+                .dispatch_fetch_response_method(
+                    &module,
+                    &BuiltinFunction::fetch_response_method("blob").unwrap(),
+                    RegRange {
+                        start: 16,
+                        count: 0,
+                    },
+                    Some(Value::Object(id)),
+                    None,
+                )
+                .unwrap();
+            let Value::Promise(handle) = result else {
+                panic!("blob returns a Promise");
+            };
+            core.seed_register(register, result).unwrap();
+            promises.push(crate::promise_model::PromiseHandle(handle));
+            let slots = core.heap[id.0 as usize].fetch_response_slots().unwrap();
+            assert!(slots.body_used);
+            assert_eq!(slots.body.as_deref(), Some(body.as_slice()));
+            assert!(matches!(
+                core.promise_state(handle),
+                Some(crate::promise_model::PromiseState::Pending)
+            ));
+            assert_balanced(&core);
+        }
+        assert_eq!(core.promise_reaction_callables.len(), handlers + 1);
+        assert_eq!(core.pending_io_callbacks.len(), 8);
+        core.run_event_loop_until_idle_with_module(Some(&module))
+            .unwrap();
+        for promise in promises {
+            assert!(matches!(
+                core.promise_store.get(promise).unwrap().state,
+                crate::promise_model::PromiseState::Fulfilled(_)
+            ));
+        }
+        assert!(core.pending_io_callbacks.is_empty());
+        assert_eq!(core.promise_reaction_callables.len(), handlers + 1);
+        assert_balanced(&core);
+    }
+
+    #[test]
     fn native_body_methods_publish_private_promise_settlement_labels() {
-        for method in ["text", "json", "arrayBuffer", "bytes"] {
+        for method in ["text", "json", "arrayBuffer", "blob", "bytes"] {
             let mut core = core();
             let id = response(&mut core, Some(br#"{"answer":42}"#.to_vec()));
             core.seed_register(11, Value::Object(id)).unwrap();

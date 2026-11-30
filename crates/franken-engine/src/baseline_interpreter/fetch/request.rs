@@ -3,8 +3,8 @@
 
 use super::*;
 
-pub(in crate::baseline_interpreter) const REQUEST_METHODS: [&str; 5] =
-    ["text", "json", "arrayBuffer", "bytes", "clone"];
+pub(in crate::baseline_interpreter) const REQUEST_METHODS: [&str; 6] =
+    ["text", "json", "arrayBuffer", "blob", "bytes", "clone"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::baseline_interpreter) struct FetchRequestSlots {
@@ -599,11 +599,15 @@ impl InterpreterCore {
                 let promise = core.create_promise()?;
                 owned_promise = Some(promise);
                 core.gc_pin_network_values([Value::Promise(promise.0)]);
-                let consumed = match id {
-                    Some(id) => core.consume_fetch_body(id, method, &label),
-                    None => Err(fetch_type_error("a Request receiver")),
+                let completed = match id {
+                    Some(id) => core.consume_fetch_body_promise(module, id, method, promise, label),
+                    None => core.complete_fetch_promise(
+                        Some(module),
+                        promise,
+                        Err(fetch_type_error("a Request receiver")),
+                        label,
+                    ),
                 };
-                let completed = core.complete_fetch_promise(Some(module), promise, consumed, label);
                 resolution_committed = completed.is_ok();
                 completed
             })();

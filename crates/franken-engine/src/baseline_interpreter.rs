@@ -4451,6 +4451,9 @@ pub enum BuiltinFunctionKind {
     /// Exact BigInt locale formatting. Append only: builtin ordinals
     /// participate in deterministic state hashes.
     BigIntToLocaleString,
+    /// Private buffered Fetch body completion on the I/O task lane. Append
+    /// only: builtin ordinals participate in deterministic state hashes.
+    FetchBodyBlobComplete,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -6543,6 +6546,7 @@ impl BuiltinFunction {
             | BuiltinFunctionKind::PromiseFinallyThrower
             | BuiltinFunctionKind::ArrayFromAsyncFulfilled
             | BuiltinFunctionKind::ArrayFromAsyncRejected
+            | BuiltinFunctionKind::FetchBodyBlobComplete
             | BuiltinFunctionKind::ThrowTypeError => "",
             BuiltinFunctionKind::ObjectPrototypeIsPrototypeOf => "isPrototypeOf",
             BuiltinFunctionKind::ObjectPrototypeToLocaleString => "toLocaleString",
@@ -6882,6 +6886,7 @@ impl BuiltinFunction {
             | K::StringIterator
             | K::PromiseFinallyValueThunk
             | K::PromiseFinallyThrower
+            | K::FetchBodyBlobComplete
             | K::ProxyRevoke
             | K::PrototypeGetter
             | K::FunctionPrototype

@@ -231,6 +231,37 @@ fn one_recorded_request(run: &Run) {
 }
 
 #[test]
+fn fetched_blob_preserves_binary_body_mime_type_and_the_recorded_effect() {
+    let run = run_case(
+        r#"
+        fetch('http://example.test/binary').then(async response => {
+            const copy = response.clone();
+            const blob = await response.blob();
+            console.log(blob instanceof Blob, blob.size, blob.type, response.bodyUsed);
+            console.log(Array.from(new Uint8Array(await blob.arrayBuffer())).join(','));
+            console.log(Array.from(new Uint8Array(await copy.arrayBuffer())).join(','));
+            try { await response.blob(); } catch (error) { console.log(error.name); }
+        });
+    "#,
+        response(
+            200,
+            "Content-Type: APPLICATION/Octet-Stream\r\n",
+            &[0, 255, 239, 187, 191, 128],
+        ),
+    );
+    assert_eq!(
+        messages(&run),
+        [
+            "true 6 application/octet-stream true",
+            "0,255,239,187,191,128",
+            "0,255,239,187,191,128",
+            "TypeError",
+        ]
+    );
+    one_recorded_request(&run);
+}
+
+#[test]
 fn response_metadata_headers_clone_and_single_consumption() {
     let run = run_case(
         r#"

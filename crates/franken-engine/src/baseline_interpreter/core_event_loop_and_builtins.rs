@@ -1736,7 +1736,9 @@ impl InterpreterCore {
         let retained_bytes = MEMORY_ESTIMATE_MAP_ENTRY_BYTES
             .saturating_add(Self::estimate_value_vec_bytes(&callback_args));
         let closure_id = macrotask.handler.0;
-        if self.closures.get(closure_id as usize).is_none() {
+        if closure_id < PROMISE_REACTION_CALLABLE_BASE
+            && self.closures.get(closure_id as usize).is_none()
+        {
             self.estimated_memory_bytes =
                 self.estimated_memory_bytes.saturating_sub(retained_bytes);
             return Some(Err(InterpreterError::TypeError {
@@ -1744,6 +1746,18 @@ impl InterpreterCore {
                 got: format!("closure#{closure_id} not found"),
             }));
         }
+        // I/O completions may use an internal native callable registered in
+        // the same synthetic handle table as Promise reactions. Its arguments
+        // remain owned by this task, so one reusable callable does not retain
+        // completed native operation state.
+        let callee = match self.promise_reaction_callee(macrotask.handler) {
+            Ok(callee) => callee,
+            Err(error) => {
+                self.estimated_memory_bytes =
+                    self.estimated_memory_bytes.saturating_sub(retained_bytes);
+                return Some(Err(error));
+            }
+        };
         self.deferred_callback_in_flight_bytes = self
             .deferred_callback_in_flight_bytes
             .saturating_add(retained_bytes);
@@ -1753,7 +1767,7 @@ impl InterpreterCore {
             Some(module) => self.with_event_job_gc_request(Vec::new(), |core| {
                 core.invoke_inline_method_call_with_argument_label(
                     Some(module),
-                    Value::Closure(closure_id),
+                    callee,
                     Value::Undefined,
                     callback_args,
                     Some(macrotask.label.clone()),

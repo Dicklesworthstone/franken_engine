@@ -658,3 +658,191 @@ fn fetch_reuses_iterable_headers_conversion_before_request_validation() {
         true,
     );
 }
+
+#[test]
+fn blob_body_methods_keep_exact_bytes_native_brands_and_consumption_rules() {
+    assert_script(
+        r#"
+        (async () => {
+            const NativeBlob = Blob;
+            const bytes = new Uint8Array([0, 255, 239, 187, 191, 128, 65]);
+            const response = new Response(bytes, {headers: {"Content-Type": "APPLICATION/Octet-Stream"}});
+            const copy = response.clone();
+            bytes.fill(7);
+            check(Response.prototype.blob.length === 0 && Request.prototype.blob.length === 0,
+                  "body method lengths");
+            const pending = response.blob();
+            check(response.bodyUsed, "consumption begins once the body method is called");
+            const blob = await pending;
+            check(blob instanceof NativeBlob && blob.size === 7, "native Blob result");
+            check(blob.type === "application/octet-stream", "MIME type");
+            check(Array.from(new Uint8Array(await blob.arrayBuffer())).join(",") ===
+                  "0,255,239,187,191,128,65", "body bytes are never decoded");
+            check(Array.from(new Uint8Array(await copy.arrayBuffer())).join(",") ===
+                  "0,255,239,187,191,128,65", "clone remains independent");
+            let consumed = false;
+            try { await response.blob(); } catch (error) { consumed = error.name === "TypeError"; }
+            check(consumed, "a second consumption rejects");
+
+            const request = new Request("https://example.test/upload", {
+                method: "POST", body: new NativeBlob(["payload"], {type: "text/plain"})
+            });
+            const requestCopy = request.clone();
+            const requestBlob = await request.blob();
+            check(requestBlob instanceof NativeBlob && request.bodyUsed, "Request Body mixin");
+            check(requestBlob.type === "text/plain" && await requestBlob.text() === "payload",
+                  "Request payload and content type");
+            check(await requestCopy.text() === "payload", "Request clone stays unconsumed");
+
+            const empty = new Response(null, {headers: {"Content-Type": "text/plain"}});
+            check((await empty.blob()).size === 0 && !empty.bodyUsed, "null body stays reusable");
+            check((await empty.blob()).type === "text/plain" && !empty.bodyUsed,
+                  "null body still extracts its MIME type");
+            const zero = new Response("");
+            check((await zero.blob()).size === 0 && zero.bodyUsed, "empty non-null body is consumed");
+            console.log("ok");
+        })().catch(error => console.log("failed: " + error.name + ": " + error.message));
+    "#,
+    );
+}
+
+#[test]
+fn blob_body_conversion_uses_the_native_intrinsic_after_global_replacement() {
+    // The Fetch Blob creation algorithm is independent of a writable global
+    // binding. Node v24.22.3 instead consults globalThis.Blob during conversion;
+    // this normative regression must not copy that implementation deviation.
+    assert_script(
+        r#"
+        (async () => {
+            const response = new Response("intrinsic");
+            const originalBlob = globalThis.Blob;
+            globalThis.Blob = function () { throw new Error("replaced global constructor"); };
+            try {
+                check(await (await response.blob()).text() === "intrinsic",
+                      "conversion uses the intrinsic native Blob");
+            } finally { globalThis.Blob = originalBlob; }
+            console.log("ok");
+        })().catch(error => console.log("failed: " + error.name + ": " + error.message));
+    "#,
+    );
+}
+
+#[test]
+fn blob_body_mime_extraction_uses_live_native_headers_and_forgiving_parser() {
+    assert_script(
+        r#"
+        (async () => {
+            const cases = [
+                ["Text/PLAIN ; CHARSET=UTF-8; Foo=BAR", "text/plain;charset=utf-8;foo=bar"],
+                ["text/plain;charset=gbk, text/html", "text/html"],
+                ["text/html;charset=gbk;a=b, text/html;x=y", "text/html;x=y;charset=gbk"],
+                ["text/html;charset=gbk, x/x, text/html;x=y", "text/html;x=y"],
+                ["text/html, cannot-parse, */*, ", "text/html"],
+                ['text/plain;a="x,y;z";b="a\\"b\\\\c";empty=""',
+                 'text/plain;a="x,y;z";b="a\\"b\\\\c";empty=""'],
+                ['text/html;charset="shift_jis"iso-2022-jp;x=1', "text/html;charset=shift_jis;x=1"],
+                ["text/plain;bad name=x;good=ok;missing;empty=;last=yes", "text/plain;good=ok;last=yes"],
+                ["text/plain;x=\"unterminated", "text/plain;x=unterminated"],
+                ["text/plain;x=\u00e9", ""],
+                ["text/", ""],
+                ["*/*", ""]
+            ];
+            for (const pair of cases) {
+                const response = new Response(new Uint8Array([1]), {headers: {"Content-Type": pair[0]}});
+                check((await response.blob()).type === pair[1], "MIME: " + pair[0]);
+            }
+            const response = new Response("x", {
+                headers: [["Content-Type", "text/html;charset=gbk"], ["Content-Type", "text/html;x=y"]]
+            });
+            const nativeHeaders = response.headers;
+            nativeHeaders.set("Content-Type", "Application/JSON; Charset=UTF-8");
+            nativeHeaders.get = function () { throw new Error("guest get must not run"); };
+            Object.defineProperty(response, "headers", {
+                get() { throw new Error("guest headers getter must not run"); }
+            });
+            check((await response.blob()).type === "application/json;charset=utf-8",
+                  "native mutated header list remains authoritative");
+            check((await new Response(new Uint8Array([0])).blob()).type === "",
+                  "absent type stays empty");
+            console.log("ok");
+        })().catch(error => console.log("failed: " + error.name + ": " + error.message));
+    "#,
+    );
+}
+
+#[test]
+fn blob_mime_conversion_waits_for_the_checkpoint_only_for_non_null_bodies() {
+    assert_script(
+        r#"
+        (async () => {
+            for (const request of [false, true]) {
+                for (const body of ["x", "", null]) {
+                    for (const microtask of [false, true]) {
+                        const init = {headers: {"content-type": "text/plain"}};
+                        let source;
+                        if (request) {
+                            init.method = "POST";
+                            init.body = body;
+                            source = new Request("https://example.test/body", init);
+                        } else {
+                            source = new Response(body, init);
+                        }
+                        const pending = source.blob();
+                        check(source.bodyUsed === (body !== null),
+                              "disturb non-null body before returning");
+                        const mutate = () => source.headers.set("content-type", "application/json");
+                        if (microtask) Promise.resolve().then(mutate);
+                        else mutate();
+                        const result = await pending;
+                        check(result.type === (body === null ? "text/plain" : "application/json"),
+                              "MIME extraction follows body conversion timing");
+                        check(result.size === (body === "x" ? 1 : 0), "body bytes preserved");
+                        if (body === null) {
+                            const again = await source.blob();
+                            check(again.type === "application/json" && !source.bodyUsed,
+                                  "null body remains reusable and reads new headers");
+                            check(source.clone().headers.get("content-type") === "application/json",
+                                  "null-body clone stays available");
+                        }
+                    }
+                }
+            }
+            console.log("ok");
+        })().catch(error => console.log("failed: " + error.name + ": " + error.message));
+    "#,
+    );
+}
+
+#[test]
+fn blob_body_methods_reject_unbranded_receivers_through_promises() {
+    // Web IDL operation exceptions with Promise return types become rejected
+    // promises, including failed receiver checks (Web IDL #es-operations).
+    // Node v24.22.3
+    // agrees for ordinary invalid receivers, but currently throws its private
+    // #state error synchronously for a Proxy around a Response. Keep that
+    // proxy case tied to the normative contract rather than its engine bug.
+    assert_script(
+        r#"
+        (async () => {
+            class CustomResponse extends Response {}
+            const native = new CustomResponse("subclass");
+            check((await native.blob()) instanceof Blob, "Response subclasses share native slots");
+            const invalid = [
+                () => Response.prototype.blob.call({}),
+                () => Response.prototype.blob.call(new Proxy(new Response("x"), {})),
+                () => Response.prototype.blob.call(new Request("https://example.test/")),
+                () => Request.prototype.blob.call(new Response("x")),
+                () => Request.prototype.blob.call(null)
+            ];
+            for (const invoke of invalid) {
+                const pending = invoke();
+                check(pending instanceof Promise, "invalid receiver returns a rejected Promise");
+                let rejected = false;
+                try { await pending; } catch (error) { rejected = error.name === "TypeError"; }
+                check(rejected, "receiver brand checked");
+            }
+            console.log("ok");
+        })().catch(error => console.log("failed: " + error.name + ": " + error.message));
+    "#,
+    );
+}

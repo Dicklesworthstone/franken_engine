@@ -5432,6 +5432,9 @@ impl InterpreterCore {
             BuiltinFunctionKind::FetchResponseMethod => {
                 self.dispatch_fetch_response_method(module, builtin, args, receiver, receiver_register)
             }
+            BuiltinFunctionKind::FetchBodyBlobComplete => {
+                self.complete_fetch_blob_task(module, args)
+            }
             BuiltinFunctionKind::FetchRequestMethod => {
                 self.dispatch_fetch_request_method(module, builtin, args, receiver, receiver_register)
             }

@@ -45,7 +45,7 @@ impl BuiltinFunction {
 
 /// The type a blob keeps (File API 4.1 step 3, 4.3.1 step 4.1): the type
 /// lowercased when every code unit is printable ASCII, else "".
-fn normalized_blob_type(text: &str) -> String {
+pub(super) fn normalized_blob_type(text: &str) -> String {
     if text.chars().all(|c| matches!(c, '\u{20}'..='\u{7e}')) {
         text.to_ascii_lowercase()
     } else {
@@ -327,7 +327,7 @@ impl InterpreterCore {
     }
 
     /// A fresh blob object holding `bytes`, its bytes charged.
-    fn alloc_blob(
+    pub(super) fn alloc_blob(
         &mut self,
         bytes: Vec<u8>,
         content_type: String,

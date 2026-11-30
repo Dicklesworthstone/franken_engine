@@ -3,8 +3,15 @@
 
 use super::*;
 
-pub(in crate::baseline_interpreter) const REQUEST_METHODS: [&str; 6] =
-    ["text", "json", "arrayBuffer", "blob", "bytes", "clone"];
+pub(in crate::baseline_interpreter) const REQUEST_METHODS: [&str; 7] = [
+    "text",
+    "json",
+    "arrayBuffer",
+    "blob",
+    "bytes",
+    "formData",
+    "clone",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::baseline_interpreter) struct FetchRequestSlots {

@@ -231,6 +231,143 @@ fn one_recorded_request(run: &Run) {
 }
 
 #[test]
+fn multipart_upload_and_response_forms_use_the_recorded_network_effect() {
+    let source = r#"
+        const form = new FormData();
+        form.append('field', 'first\nline');
+        form.append('field', 'second');
+        form.append('upload', new File([new Uint8Array([0, 255, 13, 10])], 'data.bin',
+                                     {type: 'application/octet-stream', lastModified: 1}));
+        fetch('http://example.test/upload', {method: 'POST', body: form})
+          .then(response => response.formData()).then(async result => {
+            console.log(result instanceof FormData, result.get('accepted'));
+            const file = result.get('receipt');
+            console.log(file instanceof File, file.name, file.type,
+                        Array.from(new Uint8Array(await file.arrayBuffer())).join(','));
+          });
+    "#;
+    let mut reply = b"--ReplyBOUNDARY\r\nContent-Disposition: form-data; name=\"accepted\"\r\n\r\nyes\r\n--ReplyBOUNDARY\r\nContent-Disposition: form-data; name=\"receipt\"; filename=\"receipt.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n".to_vec();
+    reply.extend_from_slice(&[0, 255]);
+    reply.extend_from_slice(b"\r\n--ReplyBOUNDARY--\r\n");
+    let mut form_config = config();
+    form_config.instruction_budget = 8_000_000;
+    let run = run_module(
+        &lower(source),
+        response(
+            200,
+            "Content-Type: multipart/form-data; boundary=ReplyBOUNDARY\r\n",
+            &reply,
+        ),
+        form_config.clone(),
+    );
+    assert_eq!(
+        messages(&run),
+        [
+            "true yes",
+            "true receipt.bin application/octet-stream 0,255"
+        ]
+    );
+    one_recorded_request(&run);
+    {
+        let requests = run.provider.requests.lock().unwrap();
+        let (head, body) = request_parts(&requests[0]);
+        let content_type = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-type: "))
+            .unwrap();
+        let boundary = content_type
+            .strip_prefix("multipart/form-data; boundary=")
+            .unwrap();
+        let mut expected = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nfirst\r\nline\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nsecond\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"data.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n").into_bytes();
+        expected.extend_from_slice(&[0, 255, 13, 10]);
+        expected.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        assert_eq!(body, expected);
+        assert!(
+            head.lines()
+                .any(|line| line == format!("content-length: {}", expected.len()))
+        );
+    }
+    assert_eq!(
+        run.core.estimated_memory_bytes(),
+        run.core.recompute_estimated_memory_bytes()
+    );
+
+    // The multipart boundary and complete body are deterministic. A replay
+    // authenticates the same request fingerprint and performs no live I/O.
+    let entries = run.transcript.finish_execution().unwrap();
+    let replay = Arc::new(InMemoryHostIoTranscript::replaying(entries.clone()));
+    replay.begin_execution().unwrap();
+    let provider = Arc::new(RecordedNetwork::new(Reply::Denied));
+    let mut core = InterpreterCore::new(form_config, "multipart-fetch-replay");
+    core.set_host_io(provider.clone(), Some(replay.clone()));
+    let replayed = core
+        .execute(&lower(source))
+        .expect("recorded multipart replay");
+    assert_eq!(
+        replayed
+            .console_output
+            .iter()
+            .map(|entry| entry.message.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "true yes",
+            "true receipt.bin application/octet-stream 0,255"
+        ]
+    );
+    assert_eq!(provider.count(), 0);
+    assert_eq!(replay.finish_execution().unwrap(), entries);
+}
+
+#[test]
+fn private_form_data_entries_cannot_be_uploaded_through_public_native_bytes() {
+    for setup in [
+        "form.append('field', privateValue);",
+        "form.append('file', new Blob(['public']), privateValue);",
+        "form.append('file', new Blob([privateValue]), 'public.txt');",
+    ] {
+        let mut module = lower(&format!(
+            r#"
+            const form = new FormData();
+            const privateValue = '__private_multipart_value__';
+            {setup}
+            fetch('http://example.test/upload', {{method:'POST', body:form}})
+                .catch(() => console.log('caught'));
+        "#
+        ));
+        let mut replaced = 0;
+        for instruction in &mut module.instructions {
+            if let Ir3Instruction::LoadStr { dst, pool_index } = *instruction
+                && module.constant_pool[pool_index as usize].as_str()
+                    == Some("__private_multipart_value__")
+            {
+                *instruction = Ir3Instruction::Move { dst, src: 255 };
+                replaced += 1;
+            }
+        }
+        assert_eq!(replaced, 1);
+        let provider = Arc::new(RecordedNetwork::new(response(200, "", b"")));
+        let mut form_config = config();
+        form_config.instruction_budget = 8_000_000;
+        let mut core = InterpreterCore::new(form_config, "private-multipart");
+        core.set_host_io(provider.clone(), None);
+        core.seed_register(255, Value::str("private payload"))
+            .unwrap();
+        core.set_register_label(255, Label::Secret).unwrap();
+        let result = core.execute(&module);
+        assert!(
+            matches!(result, Err(InterpreterError::CapabilityDenied { .. })),
+            "{setup}: {result:?}"
+        );
+        assert!(core.console_output().is_empty());
+        assert_eq!(provider.count(), 0);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+}
+
+#[test]
 fn fetched_blob_preserves_binary_body_mime_type_and_the_recorded_effect() {
     let run = run_case(
         r#"

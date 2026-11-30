@@ -12,6 +12,8 @@
 
 use super::*;
 
+mod form_data;
+mod form_data_codec;
 mod mime;
 mod objects;
 mod request;
@@ -45,8 +47,15 @@ enum FetchResponseAction {
     },
 }
 
-pub(super) const RESPONSE_METHODS: [&str; 6] =
-    ["text", "json", "arrayBuffer", "blob", "bytes", "clone"];
+pub(super) const RESPONSE_METHODS: [&str; 7] = [
+    "text",
+    "json",
+    "arrayBuffer",
+    "blob",
+    "bytes",
+    "formData",
+    "clone",
+];
 pub(super) const HEADERS_METHODS: [&str; 10] = [
     "get",
     "has",
@@ -299,6 +308,11 @@ impl InterpreterCore {
                 return Ok(input);
             }
         }
+        if self.is_authenticated_form_data(module, &input)? {
+            // Keep the original entry list until dictionary conversion has
+            // finished: later option getters may append, set or delete fields.
+            return Ok(input);
+        }
         self.fetch_string(module, input, scratch).map(Value::str)
     }
 
@@ -391,6 +405,9 @@ impl InterpreterCore {
                 }
                 return Ok((Some(self.text_codec_input_bytes(&input)?), None));
             }
+        }
+        if let Some(body) = self.extract_fetch_form_data(module, &input, scratch)? {
+            return Ok((Some(body.0), Some(body.1)));
         }
         let text = self.fetch_string(module, input, scratch)?;
         self.fetch_reserve(scratch, text.len() as u64)?;
@@ -1050,9 +1067,9 @@ impl InterpreterCore {
         outcome
     }
 
-    /// A null body converts to a Blob immediately. For a non-null body,
-    /// including an empty buffer, blob() completes on a Fetch task after the
-    /// current microtask checkpoint and extracts the live MIME type then.
+    /// MIME-dependent conversions complete on a Fetch task for non-null
+    /// bodies. The queued task extracts the live MIME type after the current
+    /// microtask checkpoint. A null body converts immediately.
     fn consume_fetch_body_promise(
         &mut self,
         module: &Ir3Module,
@@ -1061,7 +1078,7 @@ impl InterpreterCore {
         promise: crate::promise_model::PromiseHandle,
         label: Label,
     ) -> Result<Value, InterpreterError> {
-        let defer_blob = method == "blob"
+        let defer_conversion = matches!(method, "blob" | "formData")
             && match self.heap[id.0 as usize].host_slots.as_deref() {
                 Some(HostObjectSlots::FetchResponse(slots)) => {
                     slots.body.is_some() && !slots.body_used
@@ -1071,20 +1088,21 @@ impl InterpreterCore {
                 }
                 _ => false,
             };
-        if defer_blob {
-            let scheduled = self.schedule_fetch_blob_task(id, promise, &label);
+        if defer_conversion {
+            let scheduled = self.schedule_fetch_blob_task(id, method, promise, &label);
             return match scheduled {
                 Ok(()) => Ok(Value::Promise(promise.0)),
                 Err(error) => self.complete_fetch_promise(Some(module), promise, Err(error), label),
             };
         }
-        let result = self.consume_fetch_body(id, method, &label);
+        let result = self.consume_fetch_body_inner(Some(module), id, method, &label, false);
         self.complete_fetch_promise(Some(module), promise, result, label)
     }
 
     fn schedule_fetch_blob_task(
         &mut self,
         id: ObjectId,
+        method: &str,
         promise: crate::promise_model::PromiseHandle,
         label: &Label,
     ) -> Result<(), InterpreterError> {
@@ -1115,7 +1133,11 @@ impl InterpreterCore {
         self.join_into_pending_hostcall_result_label(Some(label.clone()))?;
         self.schedule_io_callback_with_label(
             handle,
-            vec![Value::Object(id), Value::Promise(promise.0)],
+            vec![
+                Value::Object(id),
+                Value::Promise(promise.0),
+                Value::str(method),
+            ],
             label.clone(),
         )?;
         // No fallible work follows admission. The bytes stay in the native
@@ -1136,13 +1158,24 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         let Value::Object(id) = self.arg_or_undefined(args, 0)? else {
             return Err(InterpreterError::InternalError {
-                details: "Fetch Blob task lost its body".to_string(),
+                details: "Fetch body task lost its body".to_string(),
             });
         };
         let Value::Promise(promise) = self.arg_or_undefined(args, 1)? else {
             return Err(InterpreterError::InternalError {
-                details: "Fetch Blob task lost its Promise".to_string(),
+                details: "Fetch body task lost its Promise".to_string(),
             });
+        };
+        let method = match self.arg_or_undefined(args, 2)? {
+            // Preserve compatibility with a task queued by an older snapshot.
+            Value::Undefined => "blob",
+            Value::Str(method) if method == "blob" => "blob",
+            Value::Str(method) if method == "formData" => "formData",
+            _ => {
+                return Err(InterpreterError::InternalError {
+                    details: "Fetch body task has an invalid conversion".to_string(),
+                });
+            }
         };
         self.scoped_conversion(|core| {
             core.json_observe_label(core.join_arg_range_label(args)?)?;
@@ -1150,7 +1183,7 @@ impl InterpreterCore {
             // provenance after blob() returned its pending Promise.
             core.json_observe_reachable_value(&Value::Object(id))?;
             let label = core.json_parse_context_label()?;
-            let result = core.consume_fetch_body_inner(id, "blob", &label, true);
+            let result = core.consume_fetch_body_inner(Some(module), id, method, &label, true);
             core.complete_fetch_promise(
                 Some(module),
                 crate::promise_model::PromiseHandle(promise),
@@ -1161,17 +1194,19 @@ impl InterpreterCore {
         })
     }
 
+    #[cfg(test)]
     fn consume_fetch_body(
         &mut self,
         id: ObjectId,
         method: &str,
         label: &Label,
     ) -> Result<Value, InterpreterError> {
-        self.consume_fetch_body_inner(id, method, label, false)
+        self.consume_fetch_body_inner(None, id, method, label, false)
     }
 
     fn consume_fetch_body_inner(
         &mut self,
+        module: Option<&Ir3Module>,
         id: ObjectId,
         method: &str,
         label: &Label,
@@ -1188,7 +1223,7 @@ impl InterpreterCore {
         let has_body = body.is_some();
         if already_disturbed && (!body_used || !has_body) {
             return Err(InterpreterError::InternalError {
-                details: "Fetch Blob task requires its disturbed non-null body".to_string(),
+                details: "Fetch body task requires its disturbed non-null body".to_string(),
             });
         }
         let length = body.as_ref().map_or(0, Vec::len);
@@ -1232,6 +1267,7 @@ impl InterpreterCore {
                 let mut type_scratch = 0;
                 let result = (|| {
                     let content_type = self.fetch_body_mime_type(id, &mut type_scratch)?;
+                    let content_type = blob::normalized_blob_type(&content_type);
                     let observed = self.json_parse_context_label()?;
                     let label = label.join(&observed);
                     let blob = self.alloc_blob(std::mem::take(&mut bytes), content_type)?;
@@ -1240,6 +1276,9 @@ impl InterpreterCore {
                 })();
                 self.json_release_temporary(type_scratch);
                 return result;
+            }
+            if method == "formData" {
+                return self.parse_fetch_form_data(module, id, &bytes, label);
             }
             if matches!(method, "arrayBuffer" | "bytes") {
                 let buffer = if method == "bytes" {
@@ -1342,7 +1381,9 @@ impl InterpreterCore {
             .fields;
         let serialized = mime::extract_mime_type(fields);
         self.check_string_limit(serialized.encode_utf16().count())?;
-        Ok(blob::normalized_blob_type(&serialized))
+        // Parameter values are case-sensitive (notably multipart boundaries).
+        // Blob.type performs its own normalization after this extraction.
+        Ok(serialized)
     }
 
     fn clone_fetch_response(

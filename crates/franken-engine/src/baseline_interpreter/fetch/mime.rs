@@ -11,16 +11,16 @@ use std::collections::BTreeSet;
 
 use super::http_token;
 
-struct MimeType {
-    essence: String,
-    parameters: Vec<(String, String)>,
+pub(super) struct MimeType {
+    pub essence: String,
+    pub parameters: Vec<(String, String)>,
 }
 
 fn http_whitespace(character: char) -> bool {
     matches!(character, '\t' | '\n' | '\r' | ' ')
 }
 
-fn parse_mime_type(input: &str) -> Option<MimeType> {
+pub(super) fn parse_mime_type(input: &str) -> Option<MimeType> {
     let input = input.trim_matches(http_whitespace);
     let (kind, remaining) = input.split_once('/')?;
     if !http_token(kind) {

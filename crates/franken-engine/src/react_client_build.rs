@@ -2079,55 +2079,153 @@ export function cloneElement(element, config) {
   return { "$$typeof": ELEMENT_TAG, type: element.type, key: key, ref: ref, props: merged };
 }
 
-function flattenChildren(input, out) {
-  if (input === null || input === undefined || typeof input === "boolean") {
+function childKeyPart(child, index) {
+  if (child !== null && typeof child === "object" && child.key != null) {
+    const key = "" + child.key;
+    let escaped = "$";
+    for (let i = 0; i < key.length; i++) {
+      const ch = key.charAt(i);
+      escaped += ch === "=" ? "=0" : ch === ":" ? "=2" : ch;
+    }
+    return escaped;
+  }
+  return index.toString(36);
+}
+
+function escapeMappedChildKey(key) {
+  // Slashes separate a mapped result's key from its source child's key.
+  // Escape each run once so repeated mapping preserves its boundaries.
+  let escaped = "";
+  for (let i = 0; i < key.length; i++) {
+    const ch = key.charAt(i);
+    escaped += ch;
+    if (ch === "/" && key.charAt(i + 1) !== "/") {
+      escaped += "/";
+    }
+  }
+  return escaped;
+}
+
+function visitChildren(children, path, depth, visit) {
+  if (depth > MAX_RENDER_DEPTH) {
+    throw new RangeError("React.Children traversal exceeded maximum depth");
+  }
+  const kind = typeof children;
+  if (children === undefined || kind === "boolean") {
+    children = null;
+  }
+  if (children === null || kind === "string" || kind === "number" || isValidElement(children)) {
+    visit(children, path, depth);
     return;
   }
-  if (Array.isArray(input)) {
-    for (let i = 0; i < input.length; i++) {
-      flattenChildren(input[i], out);
+  const prefix = path === "" ? "." : path + ":";
+  if (Array.isArray(children)) {
+    // Keep traversal live: callbacks can change later entries or append children.
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
+      visitChildren(child, prefix + childKeyPart(child, i), depth + 1, visit);
     }
     return;
   }
-  out.push(input);
+  if (kind === "object") {
+    const iteratorMethod = children[Symbol.iterator] || children["@@iterator"];
+    if (typeof iteratorMethod === "function") {
+      const iterator = iteratorMethod.call(children);
+      let index = 0;
+      while (true) {
+        const step = iterator.next();
+        if (step.done) {
+          return;
+        }
+        const child = step.value;
+        visitChildren(child, prefix + childKeyPart(child, index++), depth + 1, visit);
+      }
+    }
+    throw new Error("Objects are not valid as a React child");
+  }
+  // React 18 does not traverse function, symbol, or bigint children.
+}
+
+function appendMappedChild(mapped, child, path, prefix, depth, out) {
+  // A single root child obtains its key after the callback. Array/iterator
+  // positions already captured their path before visiting the child.
+  if (path === "") {
+    path = "." + childKeyPart(child, 0);
+  }
+  if (Array.isArray(mapped)) {
+    const nestedPrefix = prefix + escapeMappedChildKey(path) + "/";
+    visitChildren(mapped, "", depth + 1, function(value, nestedPath, nestedDepth) {
+      appendMappedChild(value, value, nestedPath, nestedPrefix, nestedDepth, out);
+    });
+  } else if (mapped !== null && mapped !== undefined) {
+    if (isValidElement(mapped)) {
+      let key = prefix;
+      if (mapped.key && (!child || child.key !== mapped.key)) {
+        key += escapeMappedChildKey("" + mapped.key) + "/";
+      }
+      key += path;
+      // Preserve the original props/ref without re-running default props or
+      // treating a retained ref as a newly supplied cloneElement override.
+      mapped = {
+        "$$typeof": ELEMENT_TAG,
+        type: mapped.type,
+        key: key,
+        ref: mapped.ref,
+        props: mapped.props
+      };
+    }
+    out.push(mapped);
+  }
 }
 
 export const Children = {
   toArray: function(children) {
     const out = [];
-    flattenChildren(children, out);
+    if (children !== null && children !== undefined) {
+      visitChildren(children, "", 0, function(child, path, depth) {
+        appendMappedChild(child, child, path, "", depth, out);
+      });
+    }
     return out;
   },
   count: function(children) {
-    const out = [];
-    flattenChildren(children, out);
-    return out.length;
+    let count = 0;
+    if (children !== null && children !== undefined) {
+      visitChildren(children, "", 0, function(child, path) {
+        count += 1;
+        if (path === "") {
+          childKeyPart(child, 0);
+        }
+      });
+    }
+    return count;
   },
-  map: function(children, fn) {
+  map: function(children, fn, thisArg) {
     if (children === null || children === undefined) {
       return children;
     }
-    const items = [];
-    flattenChildren(children, items);
     const out = [];
-    for (let i = 0; i < items.length; i++) {
-      out.push(fn(items[i], i));
-    }
+    let index = 0;
+    visitChildren(children, "", 0, function(child, path, depth) {
+      appendMappedChild(fn.call(thisArg, child, index++), child, path, "", depth, out);
+    });
     return out;
   },
-  forEach: function(children, fn) {
+  forEach: function(children, fn, thisArg) {
     if (children === null || children === undefined) {
       return;
     }
-    const items = [];
-    flattenChildren(children, items);
-    for (let i = 0; i < items.length; i++) {
-      fn(items[i], i);
-    }
+    let index = 0;
+    visitChildren(children, "", 0, function(child, path) {
+      fn.call(thisArg, child, index++);
+      if (path === "") {
+        childKeyPart(child, 0);
+      }
+    });
   },
   only: function(children) {
     if (!isValidElement(children)) {
-      throw new TypeError("React.Children.only expected to receive a single React element child");
+      throw new Error("React.Children.only expected to receive a single React element child");
     }
     return children;
   }
@@ -2224,20 +2322,44 @@ function renderNode(node, depth, stats) {
   if (depth > MAX_RENDER_DEPTH) {
     throw new RangeError("SSR render exceeded maximum element depth");
   }
-  if (node === null || node === undefined || typeof node === "boolean") {
+  if (node === null || node === undefined || typeof node === "boolean" ||
+      typeof node === "function" || typeof node === "symbol" || typeof node === "bigint") {
     return "";
   }
-  if (typeof node === "string" || typeof node === "number" || typeof node === "bigint") {
+  if (typeof node === "string" || typeof node === "number") {
     return escapeHtml(node);
   }
   if (Array.isArray(node)) {
     let out = "";
-    for (let i = 0; i < node.length; i++) {
+    // Rendering captures the array's length, unlike Children.map's live walk.
+    const length = node.length;
+    for (let i = 0; i < length; i++) {
       out += renderNode(node[i], depth + 1, stats);
     }
     return out;
   }
   if (!isValidElement(node)) {
+    if (typeof node === "object") {
+      const iteratorMethod = node[Symbol.iterator] || node["@@iterator"];
+      if (typeof iteratorMethod === "function") {
+        const iterator = iteratorMethod.call(node);
+        const children = [];
+        // Complete iteration before rendering any yielded component. An
+        // iteration error must not run children from a partially read stream.
+        while (true) {
+          const step = iterator.next();
+          if (step.done) {
+            break;
+          }
+          children.push(step.value);
+        }
+        let out = "";
+        for (let i = 0; i < children.length; i++) {
+          out += renderNode(children[i], depth + 1, stats);
+        }
+        return out;
+      }
+    }
     throw new TypeError("Objects are not valid as a React SSR child");
   }
   const type = node.type;
@@ -7121,6 +7243,143 @@ String(refused && !invoked);
             .eval(&probe)
             .expect("factory-free class hydration fails before guest invocation");
         assert_eq!(result.value, "true");
+    }
+
+    #[test]
+    fn react_ssr_children_preserve_empty_positions_and_mapped_key_paths() {
+        let (_dir, config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import React from "react";
+const h = React.createElement;
+const C = React.Children;
+const values = [null, false, [h("i", { key: "a=:b" }), undefined], "x"];
+const seen = [];
+C.forEach(values, function(child, index) {
+  seen.push((child === null ? "null" : React.isValidElement(child) ? "element" : child) + ":" + index);
+});
+const mapped = C.map(values, function(child, index) {
+  return [h("b", { key: "row/" + index }, index), null];
+});
+export default h("output", null, [
+  C.count(values), seen.join(","), mapped.length, mapped.map(child => child.key).join(",")
+].join("|"));
+"#,
+        )]);
+        let built = build_react_ssr(&config).expect("React child positions and mapped keys");
+        assert_eq!(
+            built.rendered_html,
+            "<output>5|null:0,null:1,element:2,null:3,x:4|5|.0/.$row/0,.1/.$row/1,.2:$a=0=2b/.$row/2,.2:1/.$row/3,.3/.$row/4</output>"
+        );
+        built.verify_integrity().unwrap();
+    }
+
+    #[test]
+    fn react_ssr_children_map_nested_multifile_rows() {
+        let (_dir, config) = fixture(&[
+            (
+                "entry.jsx",
+                r#"
+import React from "react";
+import { Rows } from "./rows.jsx";
+export default React.createElement(Rows, null, [
+  null, React.createElement("strong", { key: "one" }, "A < B"), [false, "tail"]
+]);
+"#,
+            ),
+            (
+                "rows.jsx",
+                r#"
+import React from "react";
+export function Rows(props) {
+  const rows = React.Children.map(props.children, function(child, index) {
+    return [React.createElement("li", { key: "row/" + index },
+      child === null ? "empty:" + index : child)];
+  });
+  return React.createElement("ul", { "data-count": React.Children.count(props.children) }, rows);
+}
+"#,
+            ),
+        ]);
+        let built = build_react_ssr(&config).expect("multi-file React child mapping");
+        assert_eq!(
+            built.rendered_html,
+            "<ul data-count=\"4\"><li>empty:0</li><li><strong>A &lt; B</strong></li><li>empty:2</li><li>tail</li></ul>"
+        );
+        built.verify_integrity().unwrap();
+    }
+
+    #[test]
+    fn react_ssr_iterable_children_materialize_before_render_and_arrays_capture_length() {
+        let (_dir, config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import React from "react";
+const h = React.createElement;
+const log = [];
+function Item(props) {
+  log.push("render:" + props.id);
+  return h("li", null, props.id);
+}
+const iterable = {
+  [Symbol.iterator]() {
+    log.push("iterator");
+    let index = 0;
+    return {
+      next() {
+        log.push("next:" + index);
+        return index < 2 ? { value: h(Item, { id: index++ }), done: false } : { done: true };
+      }
+    };
+  }
+};
+function Trace() { return h("aside", null, log.join(",")); }
+const children = [];
+function First() {
+  children[1] = h("em", null, "changed");
+  children.push(h("u", null, "extra"));
+  return h("b", null, "first");
+}
+children.push(h(First), h("em", null, "before"));
+export default h("main", null, h("ul", null, iterable), h(Trace), h("section", null, children),
+  h("footer", null, new Set([1n, Symbol("ignored"), function() {}, "tail"])));
+"#,
+        )]);
+        let built = build_react_ssr(&config).expect("ordered iterable and array server rendering");
+        assert_eq!(
+            built.rendered_html,
+            "<main><ul><li>0</li><li>1</li></ul><aside>iterator,next:0,next:1,next:2,render:0,render:1</aside><section><b>first</b><em>changed</em></section><footer>tail</footer></main>"
+        );
+        built.verify_integrity().unwrap();
+    }
+
+    #[test]
+    fn react_ssr_children_reject_invalid_objects_arrays_and_cycles() {
+        for (body, expected) in [
+            (
+                "React.Children.count({ invalid: true });",
+                "Objects are not valid as a React child",
+            ),
+            (
+                "React.Children.only([React.createElement('i')]);",
+                "React.Children.only expected",
+            ),
+            (
+                "const cycle = []; cycle.push(cycle); React.Children.toArray(cycle);",
+                "React.Children traversal exceeded maximum depth",
+            ),
+        ] {
+            let source = r#"
+import React from "react";
+__BODY__
+export default React.createElement("b", null, "unreachable");
+"#
+            .replace("__BODY__", body);
+            let (_dir, config) = fixture(&[("entry.jsx", &source)]);
+            let error = build_react_ssr(&config).expect_err("invalid child traversal must fail");
+            assert_eq!(error.code, "FE-REACT-SSR-EXECUTION");
+            assert!(error.message.contains(expected), "{error}");
+        }
     }
 
 }

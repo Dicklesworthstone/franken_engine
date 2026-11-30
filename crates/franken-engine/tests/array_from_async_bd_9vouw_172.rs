@@ -4,10 +4,11 @@
 //! awaited values of an async iterable, a sync iterable or an array-like,
 //! with an optional mapper whose results are awaited too.
 //!
-//! The expected lines are Node v22.2.0's output for the same programs (Bun
+//! The original expected lines are Node v22.2.0's output for the same programs (Bun
 //! 1.4.2 prints the same lines), except `closing_when_return_fails`, where
 //! V8 12.4 departs from the spec and the lines are Bun's. Constructor receiver
-//! traces were instead checked on Node v26.8.1. Each program runs on both
+//! traces were instead checked on Node v26.8.1; callable-result traces were
+//! checked on Node v24.22.3. Each program runs on both
 //! interpreter profiles, as written and with a collection at every
 //! (and every seventh) safe point, and the memory-accounting oracle must
 //! hold after each run.
@@ -290,5 +291,86 @@ fn many_values() {
     assert_lines(
         "(async () => {\n  async function* many() { for (let i = 0; i < 400; i++) { const junk = { i, pad: [i, i + 1, i + 2] }; yield junk.i; } }\n  const out = await Array.fromAsync(many(), x => ({ v: x * 2 }).v);\n  console.log(out.length, out[0], out[399], out.reduce((a, b) => a + b, 0));\n  const fromSync = await Array.fromAsync(Array.from({ length: 300 }, (_, i) => Promise.resolve(i)));\n  console.log(fromSync.length, fromSync[299]);\n})();\n",
         &["400 0 798 159600", "300 299"],
+    );
+}
+
+#[test]
+fn callable_constructor_results_survive_await_and_keep_identity() {
+    assert_lines(
+        r#"
+(async () => {
+    const captured = {value: 'retained'};
+    function target() { return captured.value; }
+    Object.defineProperty(target, 'length', {writable: true});
+    function C() { return target; }
+    const result = await Array.fromAsync.call(C,
+        {length: 2, 0: Promise.resolve('a'), 1: 'b'},
+        value => Promise.resolve(value.toUpperCase()));
+    console.log(result === target, typeof result, result(), result.length, result[0], result[1]);
+})();
+"#,
+        &["true function retained 2 A B"],
+    );
+}
+
+#[test]
+fn callable_proxy_results_preserve_async_definition_and_length_receivers() {
+    assert_lines(
+        r#"
+(async () => {
+    const trace = [];
+    function target() { return 'callable'; }
+    Object.defineProperty(target, 'length', {writable: true});
+    const proxy = new Proxy(target, {
+        defineProperty(object, key, descriptor) {
+            trace.push('define:' + key + ':' + descriptor.value);
+            return Reflect.defineProperty(object, key, descriptor);
+        },
+        set(object, key, value, receiver) {
+            trace.push('set:' + key + ':' + value + ':' + (receiver === proxy));
+            return Reflect.set(object, key, value, receiver);
+        }
+    });
+    function C() { return proxy; }
+    const result = await Array.fromAsync.call(C, [Promise.resolve(3), 4]);
+    console.log(result === proxy, result(), result.length, result[0], result[1]);
+    console.log(trace.join('|'));
+})();
+"#,
+        &[
+            "true callable 2 3 4",
+            "define:0:3|define:1:4|set:length:2:true|define:length:2",
+        ],
+    );
+}
+
+#[test]
+fn callable_async_definition_failure_closes_and_rejects() {
+    assert_lines(
+        r#"
+(async () => {
+    const trace = [];
+    const source = {
+        [Symbol.asyncIterator]() {
+            trace.push('iterator');
+            return {
+                next() { trace.push('next'); return Promise.resolve({value: 1, done: false}); },
+                return() { trace.push('return'); return Promise.resolve({done: true}); }
+            };
+        }
+    };
+    function C() {
+        trace.push('construct');
+        return new Proxy(function result() {}, {
+            defineProperty() { trace.push('define'); return false; }
+        });
+    }
+    try { await Array.fromAsync.call(C, source); } catch (error) {
+        trace.push(error instanceof TypeError);
+    }
+    console.log(trace.join(':'));
+})();
+"#,
+        &["iterator:construct:next:define:return:true"],
     );
 }

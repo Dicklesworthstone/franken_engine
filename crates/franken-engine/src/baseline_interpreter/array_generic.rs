@@ -1944,9 +1944,30 @@ impl InterpreterCore {
         object: ObjectId,
         length: u64,
     ) -> Result<(), InterpreterError> {
+        self.generic_species_set_length_with_receiver(
+            module,
+            object,
+            length,
+            self.generic_object_value(object),
+        )
+    }
+
+    pub(super) fn generic_species_set_length_with_receiver(
+        &mut self,
+        module: Option<&Ir3Module>,
+        object: ObjectId,
+        length: u64,
+        receiver: Value,
+    ) -> Result<(), InterpreterError> {
         let key = Self::generic_length_key();
         self.generic_species_output_write(object, &key, |core| {
-            core.generic_set(module, object, &key, Self::generic_length_value(length))
+            core.generic_set_with_receiver(
+                module,
+                object,
+                &key,
+                Self::generic_length_value(length),
+                receiver,
+            )
         })
     }
 
@@ -2072,14 +2093,21 @@ impl InterpreterCore {
         key: &RuntimePropertyKey,
         value: Value,
     ) -> Result<(), InterpreterError> {
-        if self.proxy_aware_set_runtime_property(
-            m,
-            o,
-            key,
-            value,
-            self.generic_object_value(o),
-            0,
-        )? {
+        self.generic_set_with_receiver(m, o, key, value, self.generic_object_value(o))
+    }
+
+    /// Keep a callable destination's actual identity separate from the object
+    /// holding its properties, including the receiver observed by Proxy traps
+    /// and inherited setters.
+    pub(super) fn generic_set_with_receiver(
+        &mut self,
+        m: Option<&Ir3Module>,
+        o: ObjectId,
+        key: &RuntimePropertyKey,
+        value: Value,
+        receiver: Value,
+    ) -> Result<(), InterpreterError> {
+        if self.proxy_aware_set_runtime_property(m, o, key, value, receiver, 0)? {
             Ok(())
         } else {
             Err(InterpreterError::TypeError {

@@ -869,3 +869,271 @@ caught + ':' + trace;
 "####,
     "RangeError:L"
 );
+
+source_case!(
+    callable_constructor_results_keep_closures_and_builtin_identity,
+    r####"
+function make(label) {
+    return function C() {
+        const captured = {label: label};
+        function result() { return captured.label; }
+        Object.defineProperty(result, 'length', {writable: true});
+        return result;
+    };
+}
+const from = Array.from.call(make('from'), ['a', 'b']);
+const of = Array.of.call(make('of'), 3, 4);
+const builtin = Math.max;
+Object.defineProperty(builtin, 'length', {writable: true});
+function BuiltinResult() { return builtin; }
+const native = Array.from.call(BuiltinResult, {length: 1, 0: 'native'});
+[typeof from, from(), from.length, from[0], from[1],
+        typeof of, of(), of.length, of[0], of[1],
+        native === builtin, native(5, 9), native[0], native.length].join(':');
+"####,
+    "function:from:2:a:b:function:of:2:3:4:true:9:native:1"
+);
+
+source_case!(
+    callable_proxy_constructor_results_observe_define_and_set_traps,
+    r####"
+const trace = [];
+function target() { return 'callable'; }
+Object.defineProperty(target, 'length', {writable: true});
+const proxy = new Proxy(target, {
+    defineProperty(object, key, descriptor) {
+        trace.push('define:' + key + ':' + descriptor.value);
+        return Reflect.defineProperty(object, key, descriptor);
+    },
+    set(object, key, value, receiver) {
+        trace.push('set:' + key + ':' + value + ':' + (receiver === proxy));
+        return Reflect.set(object, key, value, receiver);
+    }
+});
+function C() { return proxy; }
+const from = Array.from.call(C, ['x', 'y']);
+const of = Array.of.call(C, 'z');
+[from === proxy, of === proxy, of(), of[0], of[1], of.length,
+        trace.join('|')].join(';');
+"####,
+    "true;true;callable;z;y;1;define:0:x|define:1:y|set:length:2:true|define:length:2|define:0:z|set:length:1:true|define:length:1"
+);
+
+source_case!(
+    callable_constructor_length_setters_keep_the_original_receiver,
+    r####"
+const trace = [];
+let length = -1;
+function target() { return 'call'; }
+Object.defineProperty(target, 'length', {
+    configurable: true,
+    set(value) {
+        trace.push(this === target);
+        Array.of(1, 2);
+        trace.push(this === target);
+        length = value;
+    }
+});
+function C() { return target; }
+const from = Array.from.call(C, {length: 1, 0: 'a'});
+const of = Array.of.call(C, 'b', 'c');
+
+function inheritedTarget() { return 'inherited'; }
+delete inheritedTarget.length;
+Object.setPrototypeOf(inheritedTarget, {
+    set length(value) { trace.push(this === inheritedTarget); trace.push(value); }
+});
+function Inherited() { return inheritedTarget; }
+const inherited = Array.from.call(Inherited, ['d']);
+[from === target, of === target, length, target[0], target[1],
+        inherited === inheritedTarget, inherited(), inherited[0],
+        trace.join(',')].join(':');
+"####,
+    "true:true:2:b:c:true:inherited:d:true,true,true,true,true,1"
+);
+
+source_case!(
+    callable_constructor_definition_failure_closes_the_iterator,
+    r####"
+const trace = [];
+const closeError = {};
+const source = {
+    [Symbol.iterator]() {
+        trace.push('iterator');
+        return {
+            next() { trace.push('next'); return {value: 7, done: false}; },
+            return() { trace.push('return'); throw closeError; }
+        };
+    }
+};
+function C() {
+    return new Proxy(function target() {}, {
+        defineProperty() { trace.push('define'); return false; }
+    });
+}
+try { Array.from.call(C, source); } catch (error) {
+    trace.push(error instanceof TypeError ? 'TypeError' : 'wrong error');
+}
+trace.join(':');
+"####,
+    "iterator:next:define:return:TypeError"
+);
+
+source_case!(
+    callable_constructor_nonwritable_length_fails_after_elements,
+    r####"
+const trace = [];
+function target() {}
+function C() { return target; }
+const source = {
+    [Symbol.iterator]() {
+        let next = 0;
+        return {
+            next() {
+                trace.push('next');
+                return next++ === 0 ? {value: 'kept', done: false} : {done: true};
+            },
+            return() { trace.push('return'); return {}; }
+        };
+    }
+};
+let caught = false;
+try { Array.from.call(C, source); } catch (error) { caught = error instanceof TypeError; }
+[caught, target[0], target.length, trace.join(',')].join(':');
+"####,
+    "true:kept:0:next,next"
+);
+
+source_case!(
+    revoked_callable_constructor_results_close_after_iteration_starts,
+    r####"
+const trace = [];
+const pair = Proxy.revocable(function result() {}, {});
+pair.revoke();
+function C() { trace.push('construct'); return pair.proxy; }
+const source = {
+    [Symbol.iterator]() {
+        trace.push('iterator');
+        return {
+            next() { trace.push('next'); return {value: 1, done: false}; },
+            return() { trace.push('return'); return {}; }
+        };
+    }
+};
+try { Array.from.call(C, source); } catch (error) { trace.push(error instanceof TypeError); }
+trace.join(':');
+"####,
+    "construct:iterator:next:return:true"
+);
+
+#[test]
+fn constructed_callable_keeps_captured_state_across_mapper_collection() {
+    let module = lower(
+        r#"
+function C() {
+    const captured = {value: 'retained'};
+    function result() { return captured.value; }
+    Object.defineProperty(result, 'length', {writable: true});
+    return result;
+}
+const result = Array.from.call(C, ['a', 'b', 'c'], function(value, index) {
+    const temporary = [{value: value}, {index: index}];
+    return temporary[0].value + temporary[1].index;
+});
+result() + ':' + result.length + ':' + result[0] + ':' + result[2];
+"#,
+    );
+    for config in configurations() {
+        for interval in [None, Some(1), Some(7)] {
+            let mut core = InterpreterCore::new(config.clone(), "array-from-callable-gc");
+            core.set_gc_stress_interval(interval);
+            let execution = core
+                .execute(&module)
+                .expect("callable result must survive GC");
+            assert_eq!(execution.value, Value::str("retained:3:a0:c2"));
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes(),
+                "callable result accounting with GC interval {interval:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn callable_result_alias_retains_labelled_elements_for_from_and_of() {
+    for source in [
+        "function result() {} Object.defineProperty(result, 'length', {writable: true}); function C() { return result; } Array.from.call(C, ['label-marker']); result[0];",
+        "function result() {} Object.defineProperty(result, 'length', {writable: true}); function C() { return result; } Array.of.call(C, 'label-marker'); result[0];",
+    ] {
+        for config in configurations() {
+            let input_register = config.max_registers - 1;
+            let module = labelled_source(source, input_register);
+            let mut core = InterpreterCore::new(config, "array-from-callable-label");
+            core.seed_register(input_register, Value::str("secret"))
+                .unwrap();
+            core.set_register_label(input_register, Label::Secret)
+                .unwrap();
+            let execution = core.execute(&module).expect("labelled callable result");
+            assert_eq!(execution.value, Value::str("secret"));
+            assert_eq!(execution.completion_label, Label::Secret);
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+        }
+    }
+}
+
+#[test]
+fn callable_result_length_setter_cannot_publish_secret_control_flow() {
+    let source = "function result() {} Object.defineProperty(result, 'length', {set: function(value) { console.log(value); }}); function C() { return result; } Array.from.call(C, 'label-marker');";
+    for config in configurations() {
+        let input_register = config.max_registers - 1;
+        let module = labelled_source(source, input_register);
+        let mut core = InterpreterCore::new(config, "array-from-callable-sink");
+        core.seed_register(input_register, Value::str("secret"))
+            .unwrap();
+        core.set_register_label(input_register, Label::Secret)
+            .unwrap();
+        assert!(matches!(
+            core.execute(&module),
+            Err(InterpreterError::CapabilityDenied { .. })
+        ));
+        assert!(core.console_output().is_empty());
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+}
+
+#[test]
+fn callable_constructor_results_share_the_instruction_budget() {
+    let module = lower(
+        r#"
+function C() {
+    function result() {}
+    Object.defineProperty(result, 'length', {writable: true});
+    return result;
+}
+let caught = false;
+try {
+    Array.from.call(C, {length: 10000}, function(value, index) { return index; });
+} catch (error) { caught = true; }
+caught;
+"#,
+    );
+    for mut config in configurations() {
+        config.instruction_budget = 4096;
+        let mut core = InterpreterCore::new(config, "array-from-callable-budget");
+        assert!(matches!(
+            core.execute(&module),
+            Err(InterpreterError::BudgetExhausted { .. })
+        ));
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+}

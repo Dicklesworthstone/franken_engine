@@ -16,9 +16,9 @@ mod sync_protocol;
 /// returned for a constructor `this` (ES2020 22.1.2.1 steps 5.a and 12.a),
 /// which gets its elements through [[DefineOwnProperty]] and its length
 /// through [[Set]] (bd-9vouw.361).
-#[derive(Clone, Copy)]
 struct ArrayFromTarget {
     id: ObjectId,
+    value: Value,
     constructed: bool,
 }
 
@@ -80,12 +80,7 @@ impl InterpreterCore {
         if joined_pending != Label::Public {
             self.replace_pending_hostcall_result_label(Some(joined_pending))?;
         }
-        let Value::Object(instance_id) = instance else {
-            return Err(InterpreterError::TypeError {
-                expected: "object from the Array.of constructor".to_string(),
-                got: instance.type_name().to_string(),
-            });
-        };
+        let target = self.array_from_constructed_target(Some(module), instance)?;
         for offset in 0..args.count {
             let item = self.read_reg(args.start + offset)?;
             let elem_label = self
@@ -93,27 +88,27 @@ impl InterpreterCore {
                 .join(&base_label);
             self.generic_create_labeled_data_property(
                 Some(module),
-                instance_id,
+                target.id,
                 u64::from(offset),
                 item,
                 &elem_label,
             )?;
         }
-        self.generic_set(
+        self.generic_species_set_length_with_receiver(
             Some(module),
-            instance_id,
-            &Self::generic_length_key(),
-            Value::Int(length as i64),
+            target.id,
+            length,
+            target.value.clone(),
         )?;
         if base_label != Label::Public {
             self.set_own_runtime_property_label(
-                instance_id,
+                target.id,
                 &Self::generic_length_key(),
                 &base_label,
             )?;
-            self.join_object_mutation_label(instance_id, &base_label)?;
+            self.join_object_mutation_label(target.id, &base_label)?;
         }
-        Ok(Value::Object(instance_id))
+        Ok(target.value)
     }
 
     /// IterableToList + CreateArrayFromList for builtins that take an
@@ -283,7 +278,7 @@ impl InterpreterCore {
             self.observe_scoped_callback_result()?;
             let iterator = self.init_iterator_from_state(source, init, IterationKind::ForOf)?;
             let count =
-                self.array_from_iterator(Some(module), iterator, mapper, this_arg, target)?;
+                self.array_from_iterator(Some(module), iterator, mapper, this_arg, &target)?;
             (target, count)
         } else if module.is_none() && matches!(source, Value::Iterator(_) | Value::Generator(_)) {
             // Module-free internal callers cannot invoke guest hooks. Every
@@ -291,7 +286,7 @@ impl InterpreterCore {
             // its nullish result must select the array-like branch below.
             let target = self.array_from_target(module, constructor, None)?;
             let iterator = self.init_for_of_iterator(module, source)?;
-            let count = self.array_from_iterator(module, iterator, mapper, this_arg, target)?;
+            let count = self.array_from_iterator(module, iterator, mapper, this_arg, &target)?;
             (target, count)
         } else {
             let explicit_iterator = match backing {
@@ -319,7 +314,8 @@ impl InterpreterCore {
                         expected: "native collection storage".to_string(),
                         got: "missing collection storage".to_string(),
                     })?;
-                let count = self.array_from_iterator(module, iterator, mapper, this_arg, target)?;
+                let count =
+                    self.array_from_iterator(module, iterator, mapper, this_arg, &target)?;
                 (target, count)
             } else if let Value::Str(text) = source {
                 // The implicit native string iterator is code-point based.
@@ -330,7 +326,7 @@ impl InterpreterCore {
                 let length = (!code_points).then(|| text.encode_utf16().count() as u64);
                 let target = self.array_from_target(module, constructor, length)?;
                 let count =
-                    self.array_from_string(module, &text, mapper, this_arg, target, code_points)?;
+                    self.array_from_string(module, &text, mapper, this_arg, &target, code_points)?;
                 (target, count)
             } else if iterable_only {
                 return Err(InterpreterError::TypeError {
@@ -343,7 +339,12 @@ impl InterpreterCore {
         };
         if target.constructed {
             // Set(A, "length", len, true): a setter runs, a refusal throws.
-            self.generic_species_set_length(module, target.id, count)?;
+            self.generic_species_set_length_with_receiver(
+                module,
+                target.id,
+                count,
+                target.value.clone(),
+            )?;
         } else {
             self.json_store_parsed_property(
                 target.id,
@@ -351,7 +352,7 @@ impl InterpreterCore {
                 Value::Int(count as i64),
             )?;
         }
-        Ok(Value::Object(target.id))
+        Ok(target.value)
     }
 
     /// The object Array.from fills: `new C()` (an iterable) or `new C(len)`
@@ -363,8 +364,10 @@ impl InterpreterCore {
         length: Option<u64>,
     ) -> Result<ArrayFromTarget, InterpreterError> {
         let Some(constructor) = constructor else {
+            let id = self.alloc_array_with_prototype(None)?;
             return Ok(ArrayFromTarget {
-                id: self.alloc_array_with_prototype(None)?,
+                id,
+                value: Value::Object(id),
                 constructed: false,
             });
         };
@@ -380,14 +383,27 @@ impl InterpreterCore {
         )?;
         self.json_observe_label(label)?;
         self.observe_scoped_callback_result()?;
-        let Value::Object(id) = instance else {
-            return Err(InterpreterError::TypeError {
-                expected: "object from the Array.from constructor".to_string(),
-                got: instance.type_name().to_string(),
-            });
-        };
+        self.array_from_constructed_target(module, instance)
+    }
+
+    /// Construct may return any ECMAScript object, including a function,
+    /// callable Proxy, or another value with separate own-property storage.
+    /// Retain that value as well as its backing: returning the backing would
+    /// lose callability, and setters must receive the original object as this.
+    fn array_from_constructed_target(
+        &mut self,
+        module: Option<&Ir3Module>,
+        value: Value,
+    ) -> Result<ArrayFromTarget, InterpreterError> {
+        let id = self
+            .own_property_holder(module, &value, true)?
+            .ok_or_else(|| InterpreterError::TypeError {
+                expected: "object from the array constructor".to_string(),
+                got: value.type_name().to_string(),
+            })?;
         Ok(ArrayFromTarget {
             id,
+            value,
             constructed: true,
         })
     }
@@ -497,7 +513,7 @@ impl InterpreterCore {
         iterator: Value,
         mapper: &Value,
         this_arg: &Value,
-        target: ArrayFromTarget,
+        target: &ArrayFromTarget,
     ) -> Result<u64, InterpreterError> {
         let mut index = 0_u64;
         loop {
@@ -520,7 +536,7 @@ impl InterpreterCore {
             // Pin them while the mapper executes so a long mapper may collect
             // without reclaiming either side of the ongoing Array.from.
             if let Err(error) = self
-                .with_gc_nested_request(vec![iterator.clone(), Value::Object(target.id)], |core| {
+                .with_gc_nested_request(vec![iterator.clone(), target.value.clone()], |core| {
                     core.array_from_append(module, mapper, this_arg, target, index, element)
                 })
             {
@@ -634,10 +650,9 @@ impl InterpreterCore {
             self.observe_scoped_callback_result()?;
             // The source receiver and destination are live across the
             // mapper even when no JavaScript register holds the target yet.
-            self.with_gc_nested_request(
-                vec![receiver.clone(), Value::Object(target.id)],
-                |core| core.array_from_append(module, mapper, this_arg, target, index, element),
-            )?;
+            self.with_gc_nested_request(vec![receiver.clone(), target.value.clone()], |core| {
+                core.array_from_append(module, mapper, this_arg, &target, index, element)
+            })?;
         }
         Ok((target, length))
     }
@@ -648,7 +663,7 @@ impl InterpreterCore {
         text: &JsString,
         mapper: &Value,
         this_arg: &Value,
-        target: ArrayFromTarget,
+        target: &ArrayFromTarget,
         code_points: bool,
     ) -> Result<u64, InterpreterError> {
         // Stream exact UTF-16 code points. No source-sized vector, and no
@@ -672,7 +687,7 @@ impl InterpreterCore {
             // A single code point has a bounded constructor/Arc footprint.
             self.json_reserve_temporary(256)?;
             let element = Value::Str(JsString::from_code_units(&pair[..length]));
-            let outcome = self.with_gc_nested_request(vec![Value::Object(target.id)], |core| {
+            let outcome = self.with_gc_nested_request(vec![target.value.clone()], |core| {
                 core.array_from_append(module, mapper, this_arg, target, index, element)
             });
             self.json_release_temporary(256);
@@ -687,7 +702,7 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
         mapper: &Value,
         this_arg: &Value,
-        target: ArrayFromTarget,
+        target: &ArrayFromTarget,
         index: u64,
         element: Value,
     ) -> Result<(), InterpreterError> {
@@ -1088,7 +1103,7 @@ impl InterpreterCore {
     ) -> Result<ObjectId, InterpreterError> {
         let holder = self.alloc_object_with_properties(&[
             ("__promise", Value::Promise(promise.0)),
-            ("__target", Value::Object(target.id)),
+            ("__target", target.value),
             ("__constructed", Value::Bool(target.constructed)),
             ("__mapper", mapper),
             ("__this", this_arg),
@@ -1592,11 +1607,12 @@ impl InterpreterCore {
         value: Value,
         label: &Label,
     ) -> Result<(), InterpreterError> {
-        let Value::Object(target) = self.array_from_async_slot(holder, "__target")? else {
-            return Err(InterpreterError::InternalError {
+        let value_target = self.array_from_async_slot(holder, "__target")?;
+        let target = self
+            .own_property_holder(Some(module), &value_target, true)?
+            .ok_or_else(|| InterpreterError::InternalError {
                 details: "Array.fromAsync lost its result object".to_string(),
-            });
-        };
+            })?;
         let k = self.array_from_async_index(holder, "__k")?;
         let key = k.to_string();
         if self
@@ -1624,17 +1640,23 @@ impl InterpreterCore {
     ) -> Result<(), InterpreterError> {
         let final_label = self.array_from_async_control_label(holder).join(label);
         let target = self.array_from_async_slot(holder, "__target")?;
-        let Value::Object(target_id) = target else {
-            return Err(InterpreterError::InternalError {
-                details: "Array.fromAsync lost its result array".to_string(),
-            });
-        };
+        let target_id = self
+            .own_property_holder(Some(module), &target, true)?
+            .ok_or_else(|| InterpreterError::InternalError {
+                details: "Array.fromAsync lost its result object".to_string(),
+            })?;
         let k = self.array_from_async_slot(holder, "__k")?;
         if self
             .array_from_async_slot(holder, "__constructed")?
             .is_truthy()
         {
-            self.generic_set(Some(module), target_id, &Self::generic_length_key(), k)?;
+            self.generic_set_with_receiver(
+                Some(module),
+                target_id,
+                &Self::generic_length_key(),
+                k,
+                target.clone(),
+            )?;
         } else {
             self.set_object_property(target_id, "length".to_string(), k)?;
         }

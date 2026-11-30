@@ -1574,6 +1574,7 @@ const MAX_RENDER_PHASE_UPDATES = 25;
 let currentComponent = null;
 const contextRecords = new WeakMap();
 const contextTypes = new WeakMap();
+const componentWrappers = new WeakMap();
 let contextStack = [];
 
 function renderingComponent() {
@@ -1595,7 +1596,7 @@ function nextHook() {
   return component.hooks[index];
 }
 
-function renderComponent(type, props) {
+function renderComponent(type, props, ref, forwardReference) {
   const previous = currentComponent;
   const component = { hooks: [], cursor: 0, rerenders: 0, pending: false };
   currentComponent = component;
@@ -1604,7 +1605,7 @@ function renderComponent(type, props) {
     do {
       component.cursor = 0;
       component.pending = false;
-      rendered = type(props);
+      rendered = forwardReference ? type(props, ref) : type(props);
       if (component.pending) {
         component.rerenders += 1;
       }
@@ -1690,6 +1691,55 @@ export function useRef(value) {
   return hook.value;
 }
 
+export function createRef() {
+  return { current: null };
+}
+
+export function forwardRef(render) {
+  const component = { render: render };
+  componentWrappers.set(component, "forward_ref");
+  return component;
+}
+
+export function memo(type, compare) {
+  const component = { type: type, compare: compare === undefined ? null : compare };
+  componentWrappers.set(component, "memo");
+  return component;
+}
+
+function isComponentType(type) {
+  return typeof type === "function" || componentWrappers.has(type);
+}
+
+function componentDefaultProps(type) {
+  return type !== null && type !== undefined && type.defaultProps
+    ? type.defaultProps : undefined;
+}
+
+function applyDefaultProps(props, defaults) {
+  if (defaults !== null && defaults !== undefined) {
+    for (const name in defaults) {
+      if (props[name] === undefined) {
+        props[name] = defaults[name];
+      }
+    }
+  }
+}
+
+function resolveDefaultProps(type, props) {
+  const defaults = componentDefaultProps(type);
+  if (defaults === null || defaults === undefined) {
+    return props;
+  }
+  const resolved = {};
+  const keys = Object.keys(props);
+  for (let i = 0; i < keys.length; i++) {
+    resolved[keys[i]] = props[keys[i]];
+  }
+  applyDefaultProps(resolved, defaults);
+  return resolved;
+}
+
 export function createContext(defaultValue) {
   const context = {};
   const provider = {};
@@ -1759,20 +1809,24 @@ const UNITLESS_STYLES = {
 export function jsx(type, config, maybeKey) {
   const props = {};
   let key = maybeKey === undefined ? null : String(maybeKey);
+  let ref = null;
   if (config !== null && config !== undefined) {
+    if (config.key !== undefined) {
+      key = String(config.key);
+    }
+    if (config.ref !== undefined) {
+      ref = config.ref;
+    }
     const keys = Object.keys(config);
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
-      if (k === "key") {
-        if (config[k] !== undefined) {
-          key = String(config[k]);
-        }
-      } else if (k !== "ref") {
+      if (k !== "key" && k !== "ref" && k !== "__self" && k !== "__source") {
         props[k] = config[k];
       }
     }
   }
-  return { "$$typeof": ELEMENT_TAG, type: type, key: key, props: props };
+  applyDefaultProps(props, componentDefaultProps(type));
+  return { "$$typeof": ELEMENT_TAG, type: type, key: key, ref: ref, props: props };
 }
 
 export const jsxs = jsx;
@@ -1784,15 +1838,18 @@ export function jsxDEV(type, config, maybeKey) {
 export function createElement(type, config) {
   const props = {};
   let key = null;
+  let ref = null;
   if (config !== null && config !== undefined) {
+    if (config.ref !== undefined) {
+      ref = config.ref;
+    }
+    if (config.key !== undefined) {
+      key = String(config.key);
+    }
     const keys = Object.keys(config);
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
-      if (k === "key") {
-        if (config[k] !== undefined) {
-          key = String(config[k]);
-        }
-      } else if (k !== "ref") {
+      if (k !== "key" && k !== "ref" && k !== "__self" && k !== "__source") {
         props[k] = config[k];
       }
     }
@@ -1807,7 +1864,8 @@ export function createElement(type, config) {
     }
     props.children = childArray;
   }
-  return { "$$typeof": ELEMENT_TAG, type: type, key: key, props: props };
+  applyDefaultProps(props, componentDefaultProps(type));
+  return { "$$typeof": ELEMENT_TAG, type: type, key: key, ref: ref, props: props };
 }
 
 export function isValidElement(value) {
@@ -1826,14 +1884,21 @@ export function cloneElement(element, config) {
     }
   }
   let key = element.key;
+  let ref = element.ref;
   if (config !== null && config !== undefined) {
+    if (config.ref !== undefined) {
+      ref = config.ref;
+    }
+    if (config.key !== undefined) {
+      key = String(config.key);
+    }
+    const defaults = componentDefaultProps(element.type);
     const nextKeys = Object.keys(config);
     for (let i = 0; i < nextKeys.length; i++) {
       const k = nextKeys[i];
-      if (k === "key" && config[k] !== undefined) {
-        key = String(config[k]);
-      } else if (k !== "ref") {
-        merged[k] = config[k];
+      if (k !== "key" && k !== "ref" && k !== "__self" && k !== "__source") {
+        merged[k] = config[k] === undefined && defaults !== undefined
+          ? defaults[k] : config[k];
       }
     }
   }
@@ -1847,7 +1912,7 @@ export function cloneElement(element, config) {
     }
     merged.children = childArray;
   }
-  return { "$$typeof": ELEMENT_TAG, type: element.type, key: key, props: merged };
+  return { "$$typeof": ELEMENT_TAG, type: element.type, key: key, ref: ref, props: merged };
 }
 
 function flattenChildren(input, out) {
@@ -2016,6 +2081,20 @@ function renderNode(node, depth, stats) {
   if (type === Fragment) {
     return renderNode(props.children, depth + 1, stats);
   }
+  const wrapper = componentWrappers.get(type);
+  if (wrapper === "memo") {
+    // There is no mounted previous tree on the server, so comparators never
+    // run. Keep the ref while resolving each inner wrapper's default props.
+    const innerType = type.type;
+    return renderNode({
+      "$$typeof": ELEMENT_TAG, type: innerType, key: node.key, ref: node.ref,
+      props: resolveDefaultProps(innerType, props)
+    }, depth + 1, stats);
+  }
+  if (wrapper === "forward_ref") {
+    const rendered = renderComponent(type.render, props, node.ref, true);
+    return renderNode(rendered, depth + 1, stats);
+  }
   if (typeof type === "function") {
     const rendered = renderComponent(type, props);
     return renderNode(rendered, depth + 1, stats);
@@ -2127,7 +2206,7 @@ export function __frankenRenderSsrEntry(entryNamespace) {
     let target;
     let rootKind;
     if (entryNamespace !== null && entryNamespace !== undefined && entryNamespace.default !== undefined) {
-      if (typeof entryNamespace.default === "function") {
+      if (isComponentType(entryNamespace.default)) {
         rootKind = "function_component";
         target = jsx(entryNamespace.default, {});
       } else if (isValidElement(entryNamespace.default)) {
@@ -2137,10 +2216,10 @@ export function __frankenRenderSsrEntry(entryNamespace) {
         rootKind = "primitive";
         target = entryNamespace.default;
       }
-    } else if (entryNamespace !== null && entryNamespace !== undefined && typeof entryNamespace.render === "function") {
+    } else if (entryNamespace !== null && entryNamespace !== undefined && isComponentType(entryNamespace.render)) {
       rootKind = "named_render";
       target = jsx(entryNamespace.render, {});
-    } else if (entryNamespace !== null && entryNamespace !== undefined && typeof entryNamespace.App === "function") {
+    } else if (entryNamespace !== null && entryNamespace !== undefined && isComponentType(entryNamespace.App)) {
       rootKind = "named_app";
       target = jsx(entryNamespace.App, {});
     } else {
@@ -2168,6 +2247,9 @@ export default {
   cloneElement: cloneElement,
   isValidElement: isValidElement,
   Children: Children,
+  createRef: createRef,
+  forwardRef: forwardRef,
+  memo: memo,
   createContext: createContext,
   useContext: useContext,
   useState: useState,
@@ -2209,6 +2291,9 @@ export const createElement = __rt.createElement;
 export const cloneElement = __rt.cloneElement;
 export const isValidElement = __rt.isValidElement;
 export const Children = __rt.Children;
+export const createRef = __rt.createRef;
+export const forwardRef = __rt.forwardRef;
+export const memo = __rt.memo;
 export const createContext = __rt.createContext;
 export const useContext = __rt.useContext;
 export const useState = __rt.useState;
@@ -2384,6 +2469,51 @@ fn execute_ssr_module_graph(
     Ok(envelope)
 }
 
+fn hydration_element_factory(client: &ReactClientBuild) -> Option<(String, &'static str)> {
+    let providers = [
+        ("react", "createElement"),
+        ("react/jsx-runtime", "jsx"),
+        ("react/jsx-dev-runtime", "jsxDEV"),
+    ];
+    for (specifier, export) in providers {
+        if client.import_map.contains_key(specifier) {
+            return Some((specifier.to_string(), export));
+        }
+    }
+    // Prefer the entry's own runtime over a different copy used by a nested
+    // package. Captured modules are stored by path, not by dependency depth.
+    let modules: BTreeMap<_, _> = client
+        .modules
+        .iter()
+        .map(|module| (module.asset_path.as_str(), module))
+        .collect();
+    let mut pending = VecDeque::from([client.entry_asset.as_str()]);
+    let mut visited = BTreeSet::new();
+    while let Some(asset) = pending.pop_front() {
+        if !visited.insert(asset) {
+            continue;
+        }
+        let Some(module) = modules.get(asset) else {
+            continue;
+        };
+        for (specifier, export) in providers {
+            if let Some(dependency) = module
+                .dependencies
+                .iter()
+                .find(|dependency| dependency.specifier == specifier && !dependency.external)
+            {
+                return Some((format!("./{}", dependency.target), export));
+            }
+        }
+        for dependency in &module.dependencies {
+            if !dependency.external {
+                pending.push_back(dependency.target.as_str());
+            }
+        }
+    }
+    None
+}
+
 fn generate_hydration_bootstrap(
     client: &ReactClientBuild,
     ssr: &ReactSsrBuild,
@@ -2391,14 +2521,22 @@ fn generate_hydration_bootstrap(
     let entry_literal = js_string(&format!("./{}", client.entry_asset))?;
     let container_literal = js_string(HYDRATION_CONTAINER_ID)?;
     let has_react_dom_client = client.import_map.contains_key("react-dom/client");
-    let has_react = client.import_map.contains_key("react");
+    let element_factory = hydration_element_factory(client);
     let mut code = String::new();
     code.push_str(&format!("import * as entryModule from {entry_literal};\n"));
     if has_react_dom_client {
         code.push_str("import { hydrateRoot } from \"react-dom/client\";\n");
     }
-    if has_react {
-        code.push_str("import { createElement } from \"react\";\n");
+    if let Some((specifier, export)) = &element_factory {
+        let binding = if *export == "createElement" {
+            "createElement".to_string()
+        } else {
+            format!("{export} as createElement")
+        };
+        code.push_str(&format!(
+            "import {{ {binding} }} from {};\n",
+            js_string(specifier)?
+        ));
     }
     code.push_str(&format!(
         "export const HYDRATION_CONTAINER_ID = {container_literal};\n"
@@ -2414,6 +2552,10 @@ fn generate_hydration_bootstrap(
     code.push_str(&format!(
         "export const EXPECTED_HTML_HASH = {};\n",
         js_string(&ssr.html_hash.to_hex())?
+    ));
+    code.push_str(&format!(
+        "const SSR_ROOT_KIND = {};\n",
+        js_string(&ssr.rendered_root_kind)?
     ));
     code.push_str(
         r#"export function readHydrationPayload(doc) {
@@ -2446,12 +2588,14 @@ fn generate_hydration_bootstrap(
 "#,
     );
     if has_react_dom_client {
-        if has_react {
+        if element_factory.is_some() {
             code.push_str(
                 r#"export function hydrateApplication(doc) {
   const handoff = readHydrationPayload(doc);
-  const exported = handoff.entry.default !== undefined ? handoff.entry.default : (handoff.entry.App || handoff.entry.render);
-  const rootElement = typeof exported === "function" ? createElement(exported, {}) : exported;
+  const exported = SSR_ROOT_KIND === "named_render" ? handoff.entry.render :
+    (SSR_ROOT_KIND === "named_app" ? handoff.entry.App : handoff.entry.default);
+  const isComponent = SSR_ROOT_KIND === "function_component" || SSR_ROOT_KIND === "named_render" || SSR_ROOT_KIND === "named_app";
+  const rootElement = isComponent ? createElement(exported, {}) : exported;
   return hydrateRoot(handoff.container, rootElement);
 }
 if (typeof document !== "undefined") {
@@ -2463,8 +2607,13 @@ if (typeof document !== "undefined") {
             code.push_str(
                 r#"export function hydrateApplication(doc) {
   const handoff = readHydrationPayload(doc);
-  const exported = handoff.entry.default !== undefined ? handoff.entry.default : (handoff.entry.App || handoff.entry.render);
-  const rootElement = typeof exported === "function" ? exported({}) : exported;
+  const exported = SSR_ROOT_KIND === "named_render" ? handoff.entry.render :
+    (SSR_ROOT_KIND === "named_app" ? handoff.entry.App : handoff.entry.default);
+  const isComponent = SSR_ROOT_KIND === "function_component" || SSR_ROOT_KIND === "named_render" || SSR_ROOT_KIND === "named_app";
+  if (isComponent && typeof exported !== "function") {
+    throw new Error("Wrapped component hydration requires an explicit or captured React element factory");
+  }
+  const rootElement = isComponent ? exported({}) : exported;
   return hydrateRoot(handoff.container, rootElement);
 }
 if (typeof document !== "undefined") {
@@ -5989,5 +6138,339 @@ export default h("output", null, [
             built.rendered_html,
             "<output>true|true|true|true|true</output>"
         );
+    }
+
+    #[test]
+    fn react_ssr_wrapped_roots_preserve_hook_frames_and_layer_default_props() {
+        for (export, root_kind) in [
+            ("export default Wrapped;", "function_component"),
+            ("export { Wrapped as render };", "named_render"),
+            ("export { Wrapped as App };", "named_app"),
+            ("export default h(Wrapped);", "element"),
+        ] {
+            let source = r#"
+import { createElement as h, memo, forwardRef, useState } from "react";
+function Render(props, ref) {
+  const [value, setValue] = useState(0);
+  if (value === 0) setValue(1);
+  return h("b", null, [props.label, ref === null, value, String(props.ignored)].join(":"));
+}
+Render.defaultProps = { ignored: "render-function-default" };
+const Forward = forwardRef(Render);
+Forward.defaultProps = { label: "inner" };
+const Inner = memo(Forward, () => { throw new Error("server comparator called"); });
+Inner.defaultProps = { label: "outer" };
+const Wrapped = memo(Inner, () => { throw new Error("server comparator called"); });
+__ENTRY_EXPORT__
+"#
+            .replace("__ENTRY_EXPORT__", export);
+            let (_dir, config) = fixture(&[("entry.jsx", &source)]);
+            let built = build_react_ssr(&config).expect("memo and forwardRef entry component");
+            assert_eq!(built.rendered_root_kind, root_kind, "{export}");
+            assert_eq!(
+                built.rendered_html, "<b>outer:true:1:undefined</b>",
+                "{export}"
+            );
+            built.verify_integrity().unwrap();
+        }
+    }
+
+    #[test]
+    fn react_ssr_wrappers_forward_refs_without_mounting_refs_or_comparing_siblings() {
+        let (_dir, config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import {
+  createElement as h, memo, forwardRef, createRef, createContext,
+  useContext, useState, useImperativeHandle
+} from "react";
+const Scope = createContext("default");
+const objectRef = createRef();
+let refCalls = 0;
+function callbackRef() { refCalls += 1; }
+const Forward = forwardRef(function Item(props, ref) {
+  const [value, setValue] = useState(() => props.start);
+  if (value === props.start) setValue(previous => previous + 1);
+  useImperativeHandle(ref, () => { throw new Error("imperative handle mounted"); }, []);
+  const kind = ref === objectRef ? "object" : ref === callbackRef ? "callback" : ref === null ? "null" : "wrong";
+  return h("b", null, [kind, value, refCalls, String(objectRef.current), useContext(Scope)].join(":"));
+});
+const Wrapped = memo(memo(Forward, () => { throw new Error("inner comparator called"); }),
+  () => { throw new Error("outer comparator called"); });
+export default function App() {
+  return h(Scope.Provider, { value: "scoped" }, h("main", null,
+    h(Wrapped, { start: 1, ref: objectRef }),
+    h(Wrapped, { start: 10, ref: callbackRef }),
+    h(Wrapped, { start: 20 }),
+    h("i", { ref: callbackRef }, String(createRef() !== objectRef))
+  ));
+}
+"#,
+        )]);
+        let built =
+            build_react_ssr(&config).expect("forwarded server refs and isolated wrapper hooks");
+        assert_eq!(
+            built.rendered_html,
+            "<main><b>object:2:0:null:scoped</b><b>callback:11:0:null:scoped</b><b>null:21:0:null:scoped</b><i>true</i></main>"
+        );
+    }
+
+    #[test]
+    fn react_ssr_jsx_and_clone_preserve_refs_and_restore_explicit_undefined_defaults() {
+        let (_dir, config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import { createElement as h, cloneElement, createRef, forwardRef } from "react";
+import { jsx } from "react/jsx-runtime";
+import { jsxDEV } from "react/jsx-dev-runtime";
+const first = createRef();
+const second = createRef();
+const Item = forwardRef((props, ref) => h("b", null, [
+  ref === first ? "first" : ref === second ? "second" : ref === null ? "null" : "wrong",
+  props.color, String(props.size), String(props.children)
+].join(":")));
+Item.defaultProps = { color: "default", size: 5, children: "child" };
+const original = h(Item, { ref: first, key: "original", color: "blue", size: null }, "original-child");
+const replaced = cloneElement(original, { ref: second, color: undefined, key: undefined });
+const retained = cloneElement(original, { ref: undefined, color: undefined });
+const cleared = cloneElement(original, { ref: null });
+const automatic = jsx(Item, { ref: first, color: undefined });
+const development = jsxDEV(Item, { ref: second, color: "dev" }, undefined, false, undefined, undefined);
+export default h("main", null, original, replaced, retained, cleared, automatic, development,
+  h("i", null, [original.ref === first, replaced.ref === second, retained.ref === first,
+    cleared.ref === null, replaced.key === "original", original.props.color === "blue"].join("|")));
+"#,
+        )]);
+        let built = build_react_ssr(&config).expect("JSX and cloneElement forwarded refs");
+        assert_eq!(
+            built.rendered_html,
+            "<main><b>first:blue:null:original-child</b><b>second:default:null:original-child</b><b>first:default:null:original-child</b><b>null:blue:null:original-child</b><b>first:default:5:child</b><b>second:dev:5:child</b><i>true|true|true|true|true|true</i></main>"
+        );
+    }
+
+    #[test]
+    fn react_ssr_wrapper_default_and_clone_accessors_keep_react_observation_order() {
+        let (_dir, config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import { createElement as h, cloneElement, memo, forwardRef, createRef } from "react";
+let defaultsRead = 0;
+const Inner = props => h("b", null, props.value + ":" + defaultsRead);
+Object.defineProperty(Inner, "defaultProps", { get() {
+  defaultsRead += 1;
+  return { value: defaultsRead };
+} });
+const Wrapped = memo(Inner);
+let cloneReads = 0;
+function Plain(props) { return h("i", null, props.value + ":" + cloneReads); }
+const cloned = cloneElement(h(Plain), { get value() {
+  cloneReads += 1;
+  return cloneReads === 1 ? "first" : "second";
+} });
+const ref = createRef();
+const Forward = forwardRef((props, actualRef) => h("u", null, String(actualRef === ref)));
+const inherited = Object.create({ ref: ref, key: "inherited" });
+const withInheritedRef = h(Forward, inherited);
+export default h("main", null, h(Wrapped), cloned, withInheritedRef,
+  h("em", null, withInheritedRef.key));
+"#,
+        )]);
+        let built = build_react_ssr(&config).expect("wrapper defaults and element accessor order");
+        assert_eq!(
+            built.rendered_html,
+            "<main><b>2:2</b><i>second:2</i><u>true</u><em>inherited</em></main>"
+        );
+    }
+
+    #[test]
+    fn react_ssr_invalid_or_recursive_wrappers_fail_without_leaking_render_state() {
+        let (_dir, config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import { createElement as h, memo, forwardRef, useState } from "react";
+import { __frankenRenderSsrEntry as render } from "react/jsx-runtime";
+const recursive = memo(() => null);
+recursive.type = recursive;
+let bounded = false;
+try { render({ default: recursive }); } catch (error) { bounded = error instanceof RangeError; }
+let invalid = false;
+try { render({ default: forwardRef(null) }); } catch (error) { invalid = true; }
+let forged = false;
+try { render({ default: h({ render: () => h("b", null, "forged") }) }); } catch (error) { forged = true; }
+const Good = memo(forwardRef((props, ref) => {
+  const [value] = useState(7);
+  return h("b", null, value + ":" + (ref === null));
+}));
+const after = JSON.parse(render({ default: Good })).html;
+export default h("output", null, [bounded, invalid, forged, after === "<b>7:true</b>"].join("|"));
+"#,
+        )]);
+        let built =
+            build_react_ssr(&config).expect("wrapper failure cleanup and bounded recursion");
+        assert_eq!(built.rendered_html, "<output>true|true|true|true</output>");
+    }
+
+    #[test]
+    fn react_hydration_bootstrap_constructs_wrapped_named_render_instead_of_calling_app() {
+        let (_dir, mut config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import { createElement as h, memo, forwardRef, useState } from "react";
+const Wrapped = memo(forwardRef(() => {
+  const [value] = useState(7);
+  return h("b", null, value);
+}));
+export { Wrapped as render };
+export function App() { throw new Error("wrong entry selected"); }
+"#,
+        )]);
+        config
+            .externals
+            .insert("react".into(), "https://example.test/react.mjs".into());
+        config.externals.insert(
+            "react-dom/client".into(),
+            "https://example.test/react-dom-client.mjs".into(),
+        );
+        let hydration =
+            build_react_hydration(&config).expect("wrapped named-render hydration graph");
+        assert_eq!(hydration.ssr.rendered_root_kind, "named_render");
+        assert_eq!(hydration.ssr.rendered_html, "<b>7</b>");
+        hydration.verify_integrity().unwrap();
+
+        let bootstrap = hydration
+            .bootstrap_code
+            .lines()
+            .filter(|line| !line.starts_with("import "))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace("export const ", "const ")
+            .replace("export function ", "function ");
+        let mut probe = String::from(
+            r#"
+const document = undefined;
+const selected = { marker: "wrapped" };
+const entryModule = { render: selected, App: () => { throw new Error("wrong App"); } };
+function createElement(type, props) { return { type: type, props: props }; }
+function hydrateRoot(container, element) { return element; }
+"#,
+        );
+        probe.push_str(&bootstrap);
+        probe.push_str(
+            r#"
+const payload = {
+  hydration_hash: "probe", client_graph_hash: EXPECTED_CLIENT_GRAPH_HASH,
+  ssr_graph_hash: EXPECTED_SSR_GRAPH_HASH, html_hash: EXPECTED_HTML_HASH
+};
+const doc = { getElementById(id) {
+  return id === "__FRANKEN_HYDRATION_DATA__"
+    ? { textContent: JSON.stringify(payload) }
+    : { getAttribute() { return "probe"; } };
+} };
+const hydrated = hydrateApplication(doc);
+String(hydrated.type === selected && Object.keys(hydrated.props).length === 0);
+"#,
+        );
+        let result = crate::HybridRouter::default()
+            .eval(&probe)
+            .expect("execute generated hydration bootstrap");
+        assert_eq!(result.value, "true");
+    }
+
+    #[test]
+    fn react_hydration_resolves_existing_local_and_jsx_factories_without_adding_providers() {
+        let (_dir, config) = fixture(&[
+            (
+                "entry.js",
+                "import { createElement } from 'react'; export default createElement('b', null, 'local');",
+            ),
+            (
+                "node_modules/react/package.json",
+                r#"{"type":"module","exports":"./index.js"}"#,
+            ),
+            (
+                "node_modules/react/index.js",
+                "export function createElement(type, props, children) { return { type, props, children }; }",
+            ),
+        ]);
+        let client = build_react_client(&config).expect("captured local React provider");
+        let provider = client
+            .modules
+            .iter()
+            .find(|module| module.source_path.ends_with("react/index.js"))
+            .unwrap();
+        assert_eq!(
+            hydration_element_factory(&client),
+            Some((format!("./{}", provider.asset_path), "createElement"))
+        );
+        assert!(!client.import_map.contains_key("react"));
+
+        let (_dir, mut config) = fixture(&[(
+            "entry.jsx",
+            "export default function App() { return <b>jsx</b>; }",
+        )]);
+        config.externals.insert(
+            "react/jsx-runtime".into(),
+            "https://example.test/jsx-runtime.mjs".into(),
+        );
+        let client = build_react_client(&config).expect("explicit automatic JSX provider");
+        assert_eq!(
+            hydration_element_factory(&client),
+            Some(("react/jsx-runtime".into(), "jsx"))
+        );
+        assert!(!client.import_map.contains_key("react"));
+
+        let (_dir, config) = fixture(&[
+            ("entry.js", "import './cycle.js'; export default 'plain';"),
+            ("cycle.js", "import './entry.js'; export const value = 1;"),
+        ]);
+        let client = build_react_client(&config).expect("cyclic primitive graph needs no provider");
+        assert_eq!(hydration_element_factory(&client), None);
+    }
+
+    #[test]
+    fn react_hydration_uses_entry_jsx_factory_before_another_packages_react_copy() {
+        let (_dir, config) = fixture(&[
+            (
+                "entry.js",
+                "import './aaa/deep.js'; import { jsx } from 'react/jsx-runtime'; export default jsx('b', { children: 'entry' });",
+            ),
+            (
+                "node_modules/react/package.json",
+                r#"{"type":"module","exports":{"./jsx-runtime":"./jsx-runtime.js"}}"#,
+            ),
+            (
+                "node_modules/react/jsx-runtime.js",
+                "export function jsx(type, props) { return { type, props }; }",
+            ),
+            (
+                "aaa/deep.js",
+                "import { createElement } from 'react'; export const nested = createElement('i', null, 'nested');",
+            ),
+            (
+                "aaa/node_modules/react/package.json",
+                r#"{"type":"module","exports":"./index.js"}"#,
+            ),
+            (
+                "aaa/node_modules/react/index.js",
+                "export function createElement(type, props, children) { return { type, props, children }; }",
+            ),
+        ]);
+        let client = build_react_client(&config).expect("two captured runtime providers");
+        let entry_runtime = client
+            .modules
+            .iter()
+            .find(|module| module.source_path == "node_modules/react/jsx-runtime.js")
+            .unwrap();
+        assert_eq!(
+            hydration_element_factory(&client),
+            Some((format!("./{}", entry_runtime.asset_path), "jsx"))
+        );
+        assert!(
+            client
+                .modules
+                .iter()
+                .any(|module| module.source_path == "aaa/node_modules/react/index.js")
+        );
+        assert!(client.import_map.is_empty());
     }
 }

@@ -304,7 +304,7 @@
       "user_visible_diagnostic": {
         "error_code": "FE-RGC-016A-CAP-0007",
         "diagnostic_surface": "frankenctl react build",
-        "message_template": "The SSR-build preview compiles bounded local JS/JSX/TS/TSX/JSON ES-module graphs and executes deterministic synchronous server rendering natively inside FrankenEngine with built-in offline React JSX runtime semantics. Streaming Suspense, React Server Components, hooks/effects, CommonJS bundling, and remote external execution are outside this preview.",
+        "message_template": "The SSR-build preview compiles bounded local JS/JSX/TS/TSX/JSON ES-module graphs and executes deterministic synchronous server rendering natively inside FrankenEngine with built-in offline React JSX runtime semantics. Function components support state/reducer render-phase updates, memo/callback/ref hooks, nested context providers and consumers, and server snapshots through useSyncExternalStore. Server effect hooks do not execute callbacks or subscriptions. Streaming Suspense, React Server Components, useId, CommonJS bundling, and remote external execution are outside this preview.",
         "remediation_bead": "bd-1lsy.10.11.2"
       },
       "unsupported_surface_policy": {

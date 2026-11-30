@@ -1569,6 +1569,173 @@ const SSR_JSX_RUNTIME_SOURCE: &str = r#"
 export const Fragment = "__FRANKEN_REACT_FRAGMENT__";
 const ELEMENT_TAG = "__FRANKEN_REACT_ELEMENT__";
 const MAX_RENDER_DEPTH = 256;
+
+const MAX_RENDER_PHASE_UPDATES = 25;
+let currentComponent = null;
+const contextRecords = new WeakMap();
+const contextTypes = new WeakMap();
+let contextStack = [];
+
+function renderingComponent() {
+  if (currentComponent === null) {
+    throw new Error("Invalid hook call: hooks can only be called inside a function component");
+  }
+  return currentComponent;
+}
+
+function nextHook() {
+  const component = renderingComponent();
+  const index = component.cursor++;
+  if (index === component.hooks.length) {
+    if (component.rerenders > 0) {
+      throw new Error("Rendered more hooks than during the previous render");
+    }
+    component.hooks.push({ initialized: false });
+  }
+  return component.hooks[index];
+}
+
+function renderComponent(type, props) {
+  const previous = currentComponent;
+  const component = { hooks: [], cursor: 0, rerenders: 0, pending: false };
+  currentComponent = component;
+  try {
+    let rendered;
+    do {
+      component.cursor = 0;
+      component.pending = false;
+      rendered = type(props);
+      if (component.pending) {
+        component.rerenders += 1;
+      }
+    } while (component.pending);
+    return rendered;
+  } finally {
+    currentComponent = previous;
+  }
+}
+
+function stateReducer(state, action) {
+  return typeof action === "function" ? action(state) : action;
+}
+
+function initialState(value) {
+  return typeof value === "function" ? value() : value;
+}
+
+export function useState(value) {
+  return useReducer(stateReducer, value, initialState);
+}
+
+export function useReducer(reducer, value, initialize) {
+  const component = renderingComponent();
+  const hook = nextHook();
+  if (!hook.initialized) {
+    hook.state = initialize === undefined ? value : initialize(value);
+    hook.queue = [];
+    hook.dispatch = function(action) {
+      // Server renders have no mounted client state to update. Only an update
+      // scheduled by this component during its own render creates another pass.
+      if (currentComponent !== component) {
+        return;
+      }
+      if (component.rerenders >= MAX_RENDER_PHASE_UPDATES) {
+        throw new Error("Too many re-renders. React limits the number of renders to prevent an infinite loop.");
+      }
+      hook.queue.push(action);
+      component.pending = true;
+    };
+    hook.initialized = true;
+  } else {
+    // Detach before calling guest reducers: updates they schedule belong to
+    // the next pass and must not extend the queue currently being consumed.
+    const queued = hook.queue;
+    hook.queue = [];
+    for (let i = 0; i < queued.length; i++) {
+      hook.state = reducer(hook.state, queued[i]);
+    }
+  }
+  return [hook.state, hook.dispatch];
+}
+
+export function useMemo(create, dependencies) {
+  const hook = nextHook();
+  const deps = dependencies === undefined ? null : dependencies;
+  if (hook.initialized && deps !== null && hook.dependencies !== null) {
+    let equal = deps.length === hook.dependencies.length;
+    for (let i = 0; equal && i < deps.length; i++) {
+      equal = Object.is(deps[i], hook.dependencies[i]);
+    }
+    if (equal) {
+      return hook.value;
+    }
+  }
+  const value = create();
+  hook.value = value;
+  hook.dependencies = deps;
+  hook.initialized = true;
+  return value;
+}
+
+export function useCallback(callback, dependencies) {
+  return useMemo(function() { return callback; }, dependencies);
+}
+
+export function useRef(value) {
+  const hook = nextHook();
+  if (!hook.initialized) {
+    hook.value = { current: value };
+    hook.initialized = true;
+  }
+  return hook.value;
+}
+
+export function createContext(defaultValue) {
+  const context = {};
+  const provider = {};
+  const consumer = {};
+  context.Provider = provider;
+  context.Consumer = consumer;
+  contextRecords.set(context, { defaultValue: defaultValue });
+  contextTypes.set(provider, { context: context, provider: true });
+  contextTypes.set(consumer, { context: context, provider: false });
+  return context;
+}
+
+function readContext(context) {
+  const record = contextRecords.get(context);
+  if (record === undefined) {
+    throw new TypeError("useContext requires a context created by createContext");
+  }
+  for (let i = contextStack.length - 1; i >= 0; i--) {
+    if (contextStack[i].context === context) {
+      return contextStack[i].value;
+    }
+  }
+  return record.defaultValue;
+}
+
+export function useContext(context) {
+  renderingComponent();
+  return readContext(context);
+}
+
+// Server rendering never mounts effects, attaches imperative refs, or runs
+// cleanup callbacks. Keep the hook-call boundary without allocating hook slots.
+export function useEffect() { renderingComponent(); }
+export function useLayoutEffect() { renderingComponent(); }
+export function useInsertionEffect() { renderingComponent(); }
+export function useImperativeHandle() { renderingComponent(); }
+export function useDebugValue() { renderingComponent(); }
+
+export function useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot) {
+  renderingComponent();
+  if (getServerSnapshot === undefined) {
+    throw new Error("Missing getServerSnapshot, which is required for server-rendered content");
+  }
+  return getServerSnapshot();
+}
+
 const VOID_TAGS = {
   area: true, base: true, br: true, col: true, embed: true, hr: true,
   img: true, input: true, link: true, meta: true, param: true,
@@ -1850,7 +2017,24 @@ function renderNode(node, depth, stats) {
     return renderNode(props.children, depth + 1, stats);
   }
   if (typeof type === "function") {
-    const rendered = type(props);
+    const rendered = renderComponent(type, props);
+    return renderNode(rendered, depth + 1, stats);
+  }
+  const contextType = contextTypes.get(type);
+  if (contextType !== undefined) {
+    if (contextType.provider) {
+      contextStack.push({ context: contextType.context, value: props.value });
+      try {
+        return renderNode(props.children, depth + 1, stats);
+      } finally {
+        contextStack.pop();
+      }
+    }
+    const render = props.children;
+    if (typeof render !== "function") {
+      throw new TypeError("A context Consumer requires a function child");
+    }
+    const rendered = render(readContext(contextType.context));
     return renderNode(rendered, depth + 1, stats);
   }
   if (typeof type !== "string" || !isValidTagOrAttrName(type)) {
@@ -1935,35 +2119,44 @@ function renderNode(node, depth, stats) {
 }
 
 export function __frankenRenderSsrEntry(entryNamespace) {
-  let target;
-  let rootKind;
-  if (entryNamespace !== null && entryNamespace !== undefined && entryNamespace.default !== undefined) {
-    if (typeof entryNamespace.default === "function") {
-      rootKind = "function_component";
-      target = entryNamespace.default({});
-    } else if (isValidElement(entryNamespace.default)) {
-      rootKind = "element";
-      target = entryNamespace.default;
+  const previousComponent = currentComponent;
+  const previousContexts = contextStack;
+  currentComponent = null;
+  contextStack = [];
+  try {
+    let target;
+    let rootKind;
+    if (entryNamespace !== null && entryNamespace !== undefined && entryNamespace.default !== undefined) {
+      if (typeof entryNamespace.default === "function") {
+        rootKind = "function_component";
+        target = jsx(entryNamespace.default, {});
+      } else if (isValidElement(entryNamespace.default)) {
+        rootKind = "element";
+        target = entryNamespace.default;
+      } else {
+        rootKind = "primitive";
+        target = entryNamespace.default;
+      }
+    } else if (entryNamespace !== null && entryNamespace !== undefined && typeof entryNamespace.render === "function") {
+      rootKind = "named_render";
+      target = jsx(entryNamespace.render, {});
+    } else if (entryNamespace !== null && entryNamespace !== undefined && typeof entryNamespace.App === "function") {
+      rootKind = "named_app";
+      target = jsx(entryNamespace.App, {});
     } else {
-      rootKind = "primitive";
-      target = entryNamespace.default;
+      throw new TypeError("SSR entry must export a default React element/component or a named render/App function");
     }
-  } else if (entryNamespace !== null && entryNamespace !== undefined && typeof entryNamespace.render === "function") {
-    rootKind = "named_render";
-    target = entryNamespace.render({});
-  } else if (entryNamespace !== null && entryNamespace !== undefined && typeof entryNamespace.App === "function") {
-    rootKind = "named_app";
-    target = entryNamespace.App({});
-  } else {
-    throw new TypeError("SSR entry must export a default React element/component or a named render/App function");
+    const stats = { elementCount: 0 };
+    const html = renderNode(target, 0, stats);
+    return JSON.stringify({
+      root_kind: rootKind,
+      html: html,
+      element_count: stats.elementCount
+    });
+  } finally {
+    currentComponent = previousComponent;
+    contextStack = previousContexts;
   }
-  const stats = { elementCount: 0 };
-  const html = renderNode(target, 0, stats);
-  return JSON.stringify({
-    root_kind: rootKind,
-    html: html,
-    element_count: stats.elementCount
-  });
 }
 
 export default {
@@ -1975,6 +2168,19 @@ export default {
   cloneElement: cloneElement,
   isValidElement: isValidElement,
   Children: Children,
+  createContext: createContext,
+  useContext: useContext,
+  useState: useState,
+  useReducer: useReducer,
+  useMemo: useMemo,
+  useCallback: useCallback,
+  useRef: useRef,
+  useEffect: useEffect,
+  useLayoutEffect: useLayoutEffect,
+  useInsertionEffect: useInsertionEffect,
+  useImperativeHandle: useImperativeHandle,
+  useDebugValue: useDebugValue,
+  useSyncExternalStore: useSyncExternalStore,
   __frankenRenderSsrEntry: __frankenRenderSsrEntry
 };
 "#;
@@ -2003,6 +2209,19 @@ export const createElement = __rt.createElement;
 export const cloneElement = __rt.cloneElement;
 export const isValidElement = __rt.isValidElement;
 export const Children = __rt.Children;
+export const createContext = __rt.createContext;
+export const useContext = __rt.useContext;
+export const useState = __rt.useState;
+export const useReducer = __rt.useReducer;
+export const useMemo = __rt.useMemo;
+export const useCallback = __rt.useCallback;
+export const useRef = __rt.useRef;
+export const useEffect = __rt.useEffect;
+export const useLayoutEffect = __rt.useLayoutEffect;
+export const useInsertionEffect = __rt.useInsertionEffect;
+export const useImperativeHandle = __rt.useImperativeHandle;
+export const useDebugValue = __rt.useDebugValue;
+export const useSyncExternalStore = __rt.useSyncExternalStore;
 export default __rt;
 "#;
 
@@ -5437,5 +5656,338 @@ export function Header(props) {
             .index_html
             .replace("data-franken-hydration-hash", "data-wrong-hash");
         assert!(tampered_html.verify_integrity().is_err());
+    }
+
+    #[test]
+    fn react_ssr_hooks_queue_updates_with_current_reducer_and_initialize_once() {
+        let (_dir, config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import { createElement as h, useState, useReducer } from "react";
+let stateInitializations = 0;
+let reducerInitializations = 0;
+const observations = [];
+export default function Counter() {
+  const [count, setCount] = useState(() => {
+    stateInitializations += 1;
+    return 0;
+  });
+  const [total, dispatch] = useReducer(
+    (value, action) => value * 10 + action + count,
+    2,
+    value => {
+      reducerInitializations += 1;
+      return value * 2;
+    }
+  );
+  const before = count + ":" + total;
+  if (count === 0) {
+    setCount(value => value + 1);
+    setCount(value => value * 3);
+    dispatch(5);
+    dispatch(7);
+  }
+  observations.push(before + ":" + count + ":" + total);
+  return h("output", null, [
+    count, total, stateInitializations, reducerInitializations, observations.join(",")
+  ].join("|"));
+}
+"#,
+        )]);
+        let built = build_react_ssr(&config).expect("queued server render updates");
+        assert_eq!(
+            built.rendered_html,
+            "<output>3|490|1|1|0:4:0:4,3:490:3:490</output>"
+        );
+        built.verify_integrity().unwrap();
+        assert_eq!(built, build_react_ssr(&config).unwrap());
+    }
+
+    #[test]
+    fn react_ssr_hooks_isolate_roots_nested_components_and_siblings() {
+        for (export, root_kind) in [
+            ("export default Page;", "function_component"),
+            ("export { Page as render };", "named_render"),
+            ("export { Page as App };", "named_app"),
+            ("export default h(Page);", "element"),
+        ] {
+            let source = r#"
+import { createElement as h, useState } from "react";
+let parentRenders = 0;
+function Leaf(props) {
+  const [value, setValue] = useState(() => props.start);
+  if (value === props.start) setValue(previous => previous + 1);
+  if (props.updateParent) props.updateParent(99);
+  return h("b", null, value);
+}
+function Page() {
+  parentRenders += 1;
+  const [value, setValue] = useState(1);
+  if (value === 1) setValue(2);
+  return h("main", null,
+    h("span", null, value + ":" + parentRenders),
+    h(Leaf, { start: 10, updateParent: setValue }),
+    h(Leaf, { start: 20 })
+  );
+}
+__ENTRY_EXPORT__
+"#
+            .replace("__ENTRY_EXPORT__", export);
+            let (_dir, config) = fixture(&[("entry.jsx", &source)]);
+            let built = build_react_ssr(&config).expect("root and nested component hook frames");
+            assert_eq!(built.rendered_root_kind, root_kind, "{export}");
+            assert_eq!(
+                built.rendered_html, "<main><span>2:2</span><b>11</b><b>21</b></main>",
+                "{export}"
+            );
+        }
+    }
+
+    #[test]
+    fn react_ssr_hooks_preserve_ref_callback_and_memo_identity_with_exact_dependencies() {
+        let (_dir, config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import { createElement as h, useState, useRef, useMemo, useCallback } from "react";
+let stableMemoCalls = 0;
+let signedZeroMemoCalls = 0;
+let untrackedMemoCalls = 0;
+let firstRef;
+let firstMemo;
+let firstCallback;
+let firstSetter;
+let identitiesMatch = true;
+export default function Memoized() {
+  const [pass, setPass] = useState(0);
+  const ref = useRef({ renders: 0 });
+  ref.current.renders += 1;
+  const stable = useMemo(() => ({ id: ++stableMemoCalls }), [NaN]);
+  useMemo(() => ++signedZeroMemoCalls, [pass === 0 ? 0 : -0]);
+  useMemo(() => ++untrackedMemoCalls);
+  const callback = useCallback(() => stable.id, [stable]);
+  if (pass === 0) {
+    firstRef = ref;
+    firstMemo = stable;
+    firstCallback = callback;
+    firstSetter = setPass;
+  } else {
+    identitiesMatch = identitiesMatch && ref === firstRef && stable === firstMemo
+      && callback === firstCallback && setPass === firstSetter;
+  }
+  if (pass < 2) setPass(pass + 1);
+  return h("output", null, [
+    stableMemoCalls, signedZeroMemoCalls, untrackedMemoCalls,
+    ref.current.renders, identitiesMatch, callback(), pass
+  ].join("|"));
+}
+"#,
+        )]);
+        let built = build_react_ssr(&config).expect("server memo and ref identities");
+        assert_eq!(built.rendered_html, "<output>1|2|3|3|true|1|2</output>");
+    }
+
+    #[test]
+    fn react_ssr_context_scopes_nested_providers_consumers_and_undefined_values() {
+        let (_dir, config) = fixture(&[
+            (
+                "entry.jsx",
+                r#"
+import { useContext } from "react";
+import { Theme, Scale } from "./contexts.js";
+function Read(props) {
+  return <b>{props.label + ":" + String(useContext(Theme)) + ":" + useContext(Scale)}</b>;
+}
+export default function App() {
+  return <main>
+    <Read label="default" />
+    <Theme.Provider value="outer">
+      <Read label="outer" />
+      <Scale.Provider value={9}>
+        <Theme.Provider value="inner">
+          <Read label="inner" />
+          <Theme.Consumer>{value => <i>{value}</i>}</Theme.Consumer>
+        </Theme.Provider>
+        <Read label="restored" />
+        <Theme.Provider value={undefined}><Read label="undefined" /></Theme.Provider>
+      </Scale.Provider>
+      <Read label="outer-again" />
+    </Theme.Provider>
+    <Read label="final" />
+  </main>;
+}
+"#,
+            ),
+            (
+                "contexts.js",
+                r#"
+import { createContext } from "react";
+export const Theme = createContext("base");
+export const Scale = createContext(7);
+"#,
+            ),
+        ]);
+        let built = build_react_ssr(&config).expect("scoped cross-module server context");
+        assert_eq!(
+            built.rendered_html,
+            "<main><b>default:base:7</b><b>outer:outer:7</b><b>inner:inner:9</b><i>inner</i><b>restored:outer:9</b><b>undefined:undefined:9</b><b>outer-again:outer:7</b><b>final:base:7</b></main>"
+        );
+        assert_eq!(built.rendered_element_count, 9);
+        built.verify_integrity().unwrap();
+    }
+
+    #[test]
+    fn react_ssr_server_hooks_skip_effects_subscriptions_and_client_snapshots() {
+        let (_dir, config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import {
+  createElement as h, useState, useRef, useEffect, useLayoutEffect,
+  useInsertionEffect, useImperativeHandle, useDebugValue, useSyncExternalStore
+} from "react";
+let clientCalls = 0;
+let serverReads = 0;
+function forbiddenClientCallback() {
+  clientCalls += 1;
+  throw new Error("client callback executed during SSR");
+}
+export default function Snapshot() {
+  const [pass, setPass] = useState(0);
+  const ref = useRef(null);
+  useEffect(forbiddenClientCallback, []);
+  useLayoutEffect(forbiddenClientCallback, []);
+  useInsertionEffect(forbiddenClientCallback, []);
+  useImperativeHandle(ref, forbiddenClientCallback, []);
+  useDebugValue("snapshot", forbiddenClientCallback);
+  const snapshot = useSyncExternalStore(
+    forbiddenClientCallback, forbiddenClientCallback, () => {
+      serverReads += 1;
+      return "server";
+    }
+  );
+  if (pass === 0) setPass(1);
+  return h("output", null, [
+    snapshot, clientCalls, serverReads, String(ref.current)
+  ].join("|"));
+}
+"#,
+        )]);
+        let built = build_react_ssr(&config).expect("server snapshot and inert client effects");
+        assert_eq!(built.rendered_html, "<output>server|0|2|null</output>");
+    }
+
+    #[test]
+    fn react_ssr_hooks_bound_render_phase_retries_and_reject_new_hook_slots() {
+        // React 18's server counter permits the initial pass plus 25 retries
+        // when the last pass converges without scheduling another update.
+        for limit in [25, 26] {
+            let source = r#"
+import { createElement as h, useState } from "react";
+export default function Retry() {
+  const [value, setValue] = useState(0);
+  if (value < __LIMIT__) setValue(value + 1);
+  return h("b", null, value);
+}
+"#
+            .replace("__LIMIT__", &limit.to_string());
+            let (_dir, config) = fixture(&[("entry.jsx", &source)]);
+            if limit == 25 {
+                let built = build_react_ssr(&config).expect("bounded server rerenders converge");
+                assert_eq!(built.rendered_html, "<b>25</b>");
+            } else {
+                let error =
+                    build_react_ssr(&config).expect_err("unbounded server rerender refused");
+                assert_eq!(error.code, "FE-REACT-SSR-EXECUTION");
+                assert!(error.message.contains("Too many re-renders"), "{error}");
+            }
+        }
+        let (_dir, config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import { createElement as h, useState, useRef } from "react";
+export default function ExtraHook() {
+  const [value, setValue] = useState(0);
+  if (value === 0) setValue(1);
+  if (value === 1) useRef(null);
+  return h("b", null, value);
+}
+"#,
+        )]);
+        let error = build_react_ssr(&config).expect_err("new server hook slot on rerender refused");
+        assert_eq!(error.code, "FE-REACT-SSR-EXECUTION");
+        assert!(error.message.contains("more hooks"), "{error}");
+    }
+
+    #[test]
+    fn react_ssr_hooks_reject_calls_outside_components_and_missing_server_snapshots() {
+        for source in [
+            r#"
+import { createElement as h, useState } from "react";
+useState(0);
+export default h("b", null, "unreachable");
+"#,
+            r#"
+import { createElement as h, useEffect } from "react";
+useEffect(() => {});
+export default h("b", null, "unreachable");
+"#,
+            r#"
+import { createElement as h, useSyncExternalStore } from "react";
+export default function MissingSnapshot() {
+  return h("b", null, useSyncExternalStore(() => () => {}, () => "client"));
+}
+"#,
+        ] {
+            let (_dir, config) = fixture(&[("entry.jsx", source)]);
+            let error = build_react_ssr(&config).expect_err("invalid server hook use refused");
+            assert_eq!(error.code, "FE-REACT-SSR-EXECUTION");
+        }
+    }
+
+    #[test]
+    fn react_ssr_throw_restores_context_and_hooks_before_next_render_in_same_realm() {
+        let (_dir, config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import { createElement as h, createContext, useContext, useState } from "react";
+import { __frankenRenderSsrEntry as render } from "react/jsx-runtime";
+const Scope = createContext("default");
+let savedSetter;
+function Boom() {
+  const [value, setValue] = useState(0);
+  savedSetter = setValue;
+  if (value === 0) setValue(1);
+  throw new Error("render failed");
+}
+let caught = false;
+try {
+  render({ default: h(Scope.Provider, { value: "leaked" }, h(Boom)) });
+} catch (error) {
+  caught = error.message === "render failed";
+}
+let outsideRejected = false;
+try { useState(99); } catch (error) { outsideRejected = true; }
+savedSetter(123);
+function Good() {
+  const [value] = useState(5);
+  return h("b", null, useContext(Scope) + ":" + value);
+}
+const afterFailure = JSON.parse(render({ default: Good })).html;
+const underProvider = JSON.parse(render({
+  default: h(Scope.Provider, { value: "scoped" }, h(Good))
+})).html;
+const afterSuccess = JSON.parse(render({ default: Good })).html;
+export default h("output", null, [
+  caught, outsideRejected,
+  afterFailure === "<b>default:5</b>",
+  underProvider === "<b>scoped:5</b>",
+  afterSuccess === "<b>default:5</b>"
+].join("|"));
+"#,
+        )]);
+        let built = build_react_ssr(&config).expect("same-realm render failure cleanup");
+        assert_eq!(
+            built.rendered_html,
+            "<output>true|true|true|true|true</output>"
+        );
     }
 }

@@ -10193,6 +10193,83 @@ impl InterpreterCore {
         Ok(Value::Undefined)
     }
 
+    /// ES2020 21.1.2.4 String.raw: ToObject and Get retain each carrier's
+    /// identity, while string assembly preserves exact UTF-16 code units.
+    pub(super) fn string_raw_builtin(
+        &mut self,
+        module: Option<&Ir3Module>,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        let end =
+            args.start
+                .checked_add(args.count)
+                .ok_or(InterpreterError::RegisterOutOfBounds {
+                    register: args.start,
+                    max: self.config.max_registers,
+                })?;
+        let observation = self.begin_property_observation(args.start..end)?;
+        // A raw getter can return an object retained only by this native
+        // frame. Its later getters/conversions must not collect that carrier.
+        self.gc_nested_request = None;
+        let mut output = StringOutputBuffer::default();
+        let outcome = (|| {
+            let to_object = |core: &mut Self, value: Value| match value {
+                Value::Undefined | Value::Null => Err(core.throw_js_error(
+                    "TypeError",
+                    "Cannot convert undefined or null to object".to_string(),
+                )),
+                object if object.is_object_like() => Ok(object),
+                primitive => core.alloc_primitive_wrapper(primitive).map(Value::Object),
+            };
+            let get = |core: &mut Self, value: Value, key: RuntimePropertyKey| match module {
+                Some(module) => core.get_v(module, &value, &key),
+                None => core.iterator_protocol_value_property(None, value, &key),
+            };
+            let template = self.arg_or_undefined(args, 0)?;
+            let template = to_object(self, template)?;
+            let raw = get(
+                self,
+                template,
+                RuntimePropertyKey::String(JsString::from("raw")),
+            )?;
+            self.observe_scoped_callback_result()?;
+            let raw = to_object(self, raw)?;
+            let length = get(
+                self,
+                raw.clone(),
+                RuntimePropertyKey::String(JsString::from("length")),
+            )?;
+            self.observe_scoped_callback_result()?;
+            let length = self.conversion_to_number(module, length, false)?;
+            self.observe_scoped_callback_result()?;
+            let length = if length.is_nan() || length <= 0.0 {
+                0
+            } else {
+                length.min(9_007_199_254_740_991.0).floor() as u64
+            };
+            for index in 0..length {
+                self.json_charge_work()?;
+                let segment = get(self, raw.clone(), Self::generic_index_key(index))?;
+                self.observe_scoped_callback_result()?;
+                let segment = self.conversion_to_string(module, segment)?;
+                self.observe_scoped_callback_result()?;
+                output.push(self, &segment)?;
+                // Missing substitutions contribute no text; an explicitly
+                // supplied undefined still undergoes ToString. Never inspect
+                // surplus substitutions after the last raw segment.
+                if index + 1 < length && index < u64::from(args.count.saturating_sub(1)) {
+                    let substitution = self.arg_or_undefined(args, index as u32 + 1)?;
+                    let substitution = self.conversion_to_string(module, substitution)?;
+                    self.observe_scoped_callback_result()?;
+                    output.push(self, &substitution)?;
+                }
+            }
+            output.finish(self).map(Value::Str)
+        })();
+        output.release(self);
+        self.finish_property_read_observation(observation, outcome)
+    }
+
     #[inline(never)]
     pub(super) fn dispatch_builtin_hostcall_inner(
         &mut self,
@@ -14962,97 +15039,7 @@ impl InterpreterCore {
                 self.string_from_char_code(module, values)
             }
 
-            "builtin:StringRaw" => {
-                // String.raw(template, ...substitutions) (bd-bl591, ES2020
-                // 21.1.2.4): raw = ToObject(Get(ToObject(template), "raw")),
-                // LengthOfArrayLike(raw) segments, each ToString(Get(raw, i)),
-                // with ToString(substitutions[i]) between consecutive ones.
-                // Every step is observable: an undefined / null template or
-                // raw is a TypeError, as is a Symbol length, segment or
-                // substitution, and getters and conversion hooks run in that
-                // order. It returned "" for a missing template or raw and
-                // stringified Symbols.
-                let template = self.arg_or_undefined(args, 0)?;
-                let raw = match template {
-                    Value::Undefined | Value::Null => {
-                        return Err(self.throw_js_error(
-                            "TypeError",
-                            "Cannot convert undefined or null to object".to_string(),
-                        ));
-                    }
-                    Value::Object(template_id) => self.proxy_aware_get_property(
-                        module,
-                        template_id,
-                        "raw",
-                        template.clone(),
-                        0,
-                    )?,
-                    _ => Value::Undefined,
-                };
-                let raw_id = match raw {
-                    Value::Object(raw_id) => raw_id,
-                    // A string's code units are a String wrapper's elements.
-                    Value::Str(text) => {
-                        let units = self
-                            .string_index_entries(&text)?
-                            .into_iter()
-                            .map(|(_, unit)| unit)
-                            .collect::<Vec<_>>();
-                        self.alloc_array_from_values(&units)?
-                    }
-                    Value::Undefined | Value::Null => {
-                        return Err(self.throw_js_error(
-                            "TypeError",
-                            "Cannot convert undefined or null to object".to_string(),
-                        ));
-                    }
-                    // Other primitives' wrappers have no length: no segments.
-                    _ => return Ok(Value::str(String::new())),
-                };
-                let length = self.proxy_aware_get_property(
-                    module,
-                    raw_id,
-                    "length",
-                    Value::Object(raw_id),
-                    0,
-                )?;
-                let length = self
-                    .scoped_conversion(|this| this.conversion_to_number(module, length, false))?;
-                // ToLength.
-                let length = if length.is_nan() || length <= 0.0 {
-                    0
-                } else {
-                    length.min(9_007_199_254_740_991.0).floor() as u64
-                };
-                let mut result = String::new();
-                for index in 0..length {
-                    let segment = self.proxy_aware_get_property(
-                        module,
-                        raw_id,
-                        &index.to_string(),
-                        Value::Object(raw_id),
-                        0,
-                    )?;
-                    let segment =
-                        self.scoped_conversion(|this| this.conversion_to_string(module, segment))?;
-                    result.push_str(segment.as_ref());
-                    self.check_string_limit(result.len())?;
-                    if index + 1 == length {
-                        break;
-                    }
-                    // Substitutions occupy argument slots 1.. (slot 0 is the
-                    // template); past the last one the separator is "".
-                    let slot = u32::try_from(index).unwrap_or(u32::MAX).saturating_add(1);
-                    if slot < args.count {
-                        let substitution = self.arg_or_undefined(args, slot)?;
-                        let substitution = self.scoped_conversion(|this| {
-                            this.conversion_to_string(module, substitution)
-                        })?;
-                        result.push_str(substitution.as_ref());
-                    }
-                }
-                Ok(Value::str(result))
-            }
+            "builtin:StringRaw" => self.string_raw_builtin(module, args),
 
             "builtin:ObjectGetOwnPropertyNames" => {
                 // Object.getOwnPropertyNames(obj) implementation

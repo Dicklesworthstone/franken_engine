@@ -10255,6 +10255,35 @@ impl InterpreterCore {
         }
 
         match cap {
+            "builtin:IsConsoleIntrinsic" => {
+                if args.count != 2 {
+                    return Err(InterpreterError::TypeError {
+                        expected: "callee and console intrinsic tag".to_string(),
+                        got: format!("{} arguments", args.count),
+                    });
+                }
+                let callee = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+                let tag = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
+                // Inspect only the primitive tag and internal callable identity.
+                // A proxy or a guest toString/valueOf hook is never invoked.
+                let expected = match &tag {
+                    Value::Str(tag) => match tag.as_str() {
+                        Some("console:log") => Some(BuiltinFunction::console_log()),
+                        Some("console:error") => Some(BuiltinFunction::console_error()),
+                        Some("console:warn") => Some(BuiltinFunction::console_warn()),
+                        Some("console:info") => Some(BuiltinFunction::console_info()),
+                        Some(tag) => tag
+                            .strip_prefix("console:")
+                            .filter(|method| CONSOLE_EXTRA_METHODS.contains(method))
+                            .map(BuiltinFunction::console_method),
+                        None => None,
+                    },
+                    _ => None,
+                };
+                Ok(Value::Bool(
+                    expected.is_some_and(|expected| callee == Value::BuiltinFunction(expected)),
+                ))
+            }
             "builtin:ToPropertyKey" => {
                 if args.count != 1 {
                     return Err(InterpreterError::TypeError {

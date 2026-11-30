@@ -267,6 +267,9 @@ pub fn is_language_operation_tag(tag: &str) -> bool {
             "builtin:RequireObjectCoercible"
                 | "builtin:ObjectRest"
                 | "builtin:ToPropertyKey"
+                // Pure identity metadata; invoking the console function still
+                // requires Console authority at the actual call boundary.
+                | "builtin:IsConsoleIntrinsic"
                 | "builtin:DestructureIteratorInit"
                 | "builtin:DestructureIteratorNext"
                 | "builtin:DestructureIteratorElide"

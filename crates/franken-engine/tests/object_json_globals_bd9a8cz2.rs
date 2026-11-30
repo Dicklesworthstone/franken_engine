@@ -587,3 +587,331 @@ fn replaced_constructor_members_do_not_hide_sensitive_callback_results() {
         );
     }
 }
+
+#[cfg(test)]
+mod mutable_console {
+    use super::check_console;
+    use frankenengine_engine::baseline_interpreter::{
+        InterpreterConfig, InterpreterCore, InterpreterError, Value,
+    };
+    use frankenengine_engine::capability::RuntimeCapability;
+    use frankenengine_engine::ifc_artifacts::Label;
+    use frankenengine_engine::ir_contract::{
+        CapabilityTag, Ir0Module, Ir3Instruction, Ir3Module, RegRange,
+    };
+    use frankenengine_engine::lowering_pipeline::{
+        LoweringContext, LoweringPipelineError, lower_ir0_to_ir3,
+    };
+    use frankenengine_engine::parser_api_stability::parse_script;
+
+    fn lower(source: &str) -> Ir3Module {
+        let tree = parse_script(source).expect("console mutation source parses");
+        let ir0 = Ir0Module::from_syntax_tree(tree, "mutable_console.js");
+        lower_ir0_to_ir3(
+            &ir0,
+            &LoweringContext::new("console-trace", "console-decision", "console-policy"),
+        )
+        .expect("public console mutation source lowers")
+        .ir3
+    }
+
+    fn configs() -> impl Iterator<Item = InterpreterConfig> {
+        [
+            InterpreterConfig::quickjs_defaults(),
+            InterpreterConfig::v8_defaults(),
+        ]
+        .into_iter()
+        .map(|mut config| {
+            config.granted_capabilities = [
+                RuntimeCapability::VmDispatch,
+                RuntimeCapability::HeapAllocate,
+                RuntimeCapability::Builtin,
+                RuntimeCapability::Console,
+            ]
+            .into_iter()
+            .collect();
+            config
+        })
+    }
+
+    #[test]
+    fn console_wrappers_call_saved_natives_and_preserve_the_receiver() {
+        check_console(
+            r#"
+const write = console.log;
+let calls = 0;
+console.log = function (message) {
+    calls++;
+    write('[pre]', message);
+    return this === console;
+};
+write(console.log('direct'), console['log']('computed'), calls);
+function nested() { return console.log('nested'); }
+write(nested(), calls);
+"#,
+            &[
+                "[pre] direct",
+                "[pre] computed",
+                "true true 2",
+                "[pre] nested",
+                "true 3",
+            ],
+        );
+    }
+
+    #[test]
+    fn console_methods_share_live_member_semantics() {
+        check_console(
+            r#"
+const write = console.log;
+function replacement(value) { return (this === console) + ':' + value; }
+console.error = replacement; console.warn = replacement; console.info = replacement;
+console.debug = replacement; console.trace = replacement; console.dir = replacement;
+console.dirxml = replacement; console.time = replacement; console.timeEnd = replacement;
+console.timeLog = replacement; console.count = replacement; console.countReset = replacement;
+console.group = replacement; console.groupCollapsed = replacement; console.groupEnd = replacement;
+console.assert = replacement; console.clear = replacement; console.table = replacement;
+write(console.error('error'), console.warn('warn'), console.info('info'),
+    console.debug('debug'), console.trace('trace'), console.dir('dir'),
+    console.dirxml('dirxml'), console.time('time'), console.timeEnd('timeEnd'),
+    console.timeLog('timeLog'), console.count('count'), console.countReset('countReset'),
+    console.group('group'), console.groupCollapsed('groupCollapsed'), console.groupEnd('groupEnd'),
+    console.assert('assert'), console.clear('clear'), console.table('table'));
+"#,
+            &["true:error true:warn true:info true:debug true:trace true:dir true:dirxml true:time true:timeEnd true:timeLog true:count true:countReset true:group true:groupCollapsed true:groupEnd true:assert true:clear true:table"],
+        );
+    }
+
+    #[test]
+    fn console_getters_precede_arguments_and_run_once() {
+        check_console(
+            r#"
+const write = console.log;
+const events = [];
+Object.defineProperty(console, 'log', {
+    configurable: true,
+    get() {
+        events.push('get:' + (this === console));
+        return function (left, right) {
+            events.push('call:' + (this === console));
+            return left + right;
+        };
+    }
+});
+function arg(value) { events.push('arg:' + value); return value; }
+write(console.log(arg(2), arg(3)), events.join(','));
+events.length = 0;
+write(console.log(...[arg(4), arg(5)]), events.join(','));
+"#,
+            &[
+                "5 get:true,arg:2,arg:3,call:true",
+                "9 get:true,arg:4,arg:5,call:true",
+            ],
+        );
+    }
+
+    #[test]
+    fn console_callee_is_saved_before_arguments_replace_the_member() {
+        check_console(
+            r#"
+const write = console.log;
+let calls = 0;
+function replace() {
+    calls++;
+    console.log = function (value) { return 'replacement:' + value; };
+    return 'native';
+}
+console.log(replace());
+write(console.log('later'), calls);
+const first = function (value) { return 'first:' + value + ':' + (this === console); };
+const second = function (value) { return 'second:' + value; };
+console.warn = first;
+function replaceSpread() { calls++; console.warn = second; return ['spread']; }
+write(console.warn(...replaceSpread()), console.warn('later'), calls);
+"#,
+            &["native", "replacement:later 1", "first:spread:true second:later 2"],
+        );
+    }
+
+    #[test]
+    fn deleted_console_members_use_inheritance_and_noncallable_errors() {
+        check_console(
+            r#"
+const write = console.log;
+write(delete console.log, typeof console.log);
+let argumentRan = false;
+try { console.log((argumentRan = true)); }
+catch (error) { write(error instanceof TypeError, argumentRan); }
+Object.setPrototypeOf(console, {
+    log(value) { return (this === console) + ':' + value; }
+});
+write(console.log('inherited'));
+console.log = 3;
+argumentRan = false;
+try { console.log((argumentRan = true)); }
+catch (error) { write(error instanceof TypeError, argumentRan); }
+const token = {};
+Object.defineProperty(console, 'log', {
+    configurable: true,
+    get() { throw token; }
+});
+argumentRan = false;
+try { console.log((argumentRan = true)); }
+catch (error) { write(error === token, argumentRan); }
+"#,
+            &["true undefined", "true true", "true:inherited", "true true", "true false"],
+        );
+    }
+
+    #[test]
+    fn console_lexical_shadows_keep_ordinary_method_calls() {
+        check_console(
+            r#"
+const write = console.log;
+function run(console) { return console.log('value'); }
+write(run({ prefix: 'shadow:', log(value) { return this.prefix + value; } }));
+"#,
+            &["shadow:value"],
+        );
+    }
+
+    #[test]
+    fn intrinsic_guard_keeps_console_authority_and_requires_no_builtin_grant() {
+        for source in [
+            "console.log('native');",
+            "function run() { console.log('native'); } run();",
+            "const write = console.log; write('native');",
+        ] {
+            let module = lower(source);
+            for mut config in configs() {
+                config.granted_capabilities.remove(&RuntimeCapability::Builtin);
+                let mut core = InterpreterCore::new(config.clone(), "console-authority");
+                let result = core.execute(&module).expect("Console alone permits native logging");
+                assert_eq!(result.console_output.len(), 1);
+                assert_eq!(result.console_output[0].message, "native");
+
+                config.granted_capabilities.remove(&RuntimeCapability::Console);
+                let mut core = InterpreterCore::new(config, "console-denial");
+                assert!(matches!(
+                    core.execute(&module),
+                    Err(InterpreterError::CapabilityDenied { capability })
+                        if capability == "console:log"
+                ));
+                assert!(core.console_output().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn console_native_branch_retains_static_sensitive_flow_rejection() {
+        let tree = parse_script(
+            "const secret = hostcall('random_read'); console.log(secret);",
+        )
+        .expect("sensitive console source parses");
+        let ir0 = Ir0Module::from_syntax_tree(tree, "console_static_sensitive.js");
+        let error = lower_ir0_to_ir3(
+            &ir0,
+            &LoweringContext::new("console-flow", "console-call", "secret-policy"),
+        )
+        .expect_err("the native branch must retain static console sink checks");
+        assert!(matches!(
+            error,
+            LoweringPipelineError::UnauthorizedFlow {
+                source_label,
+                sink_clearance: Label::Internal,
+                ..
+            } if source_label >= Label::Secret
+        ));
+    }
+
+    #[test]
+    fn console_guest_wrapper_cannot_launder_sensitive_captured_values() {
+        for source in [
+            "const write = console.log; const secret = 'console-label-marker'; \
+             console.log = function () { write(secret); }; console.log('public');",
+            "const write = console.log; const box = { value: 'console-label-marker' }; \
+             console.log = function () { write(box); }; console.log(...['public']);",
+        ] {
+            for config in configs() {
+                let input = config.max_registers - 1;
+                let mut module = lower(source);
+                let pool_index = module
+                    .constant_pool
+                    .iter()
+                    .position(|text| text == "console-label-marker")
+                    .expect("unique sensitive input") as u32;
+                let mut replaced = 0;
+                for instruction in &mut module.instructions {
+                    if let Ir3Instruction::LoadStr { dst, pool_index: index } = instruction
+                        && *index == pool_index
+                    {
+                        *instruction = Ir3Instruction::Move { dst: *dst, src: input };
+                        replaced += 1;
+                    }
+                }
+                assert_eq!(replaced, 1, "replace only the host-labelled input");
+                let mut core = InterpreterCore::new(config, "console-wrapper-sensitive");
+                core.seed_register(input, Value::str("secret")).unwrap();
+                core.set_register_label(input, Label::Secret).unwrap();
+                assert!(matches!(
+                    core.execute(&module),
+                    Err(InterpreterError::CapabilityDenied { capability })
+                        if capability == "console:log:confidentiality"
+                ));
+                assert!(core.console_output().is_empty());
+                assert_eq!(
+                    core.estimated_memory_bytes(),
+                    core.recompute_estimated_memory_bytes()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn console_identity_metadata_retains_its_input_label_without_coercion() {
+        for (source, tag, expected) in [
+            ("console.log;", "console:log", true),
+            ("console.warn;", "console:log", false),
+            ("console.table;", "console:table", true),
+            ("'not a callable';", "console:log", false),
+        ] {
+            for config in configs() {
+                let value = InterpreterCore::new(config.clone(), "console-identity-source")
+                    .execute(&lower(source))
+                    .expect("read the real console callable")
+                    .value;
+                let mut core = InterpreterCore::new(config, "console-identity-label");
+                let mut module = lower("0;");
+                module.function_table[0].frame_size = 3;
+                module.instructions = vec![
+                    Ir3Instruction::HostCall {
+                        capability: CapabilityTag("builtin:IsConsoleIntrinsic".into()),
+                        args: RegRange { start: 0, count: 2 },
+                        dst: 2,
+                    },
+                    Ir3Instruction::Return { value: 2 },
+                ];
+                core.seed_register(0, value).unwrap();
+                core.set_register_label(0, Label::Secret).unwrap();
+                core.seed_register(1, Value::str(tag)).unwrap();
+                let result = core.execute(&module).expect("pure identity metadata");
+                assert_eq!(result.value, Value::Bool(expected), "{source}: {tag}");
+                assert_eq!(result.completion_label, Label::Secret);
+                assert!(core.console_output().is_empty());
+            }
+        }
+        check_console(
+            r#"
+const write = console.log;
+let coerced = false;
+console.log = {
+    toString() { coerced = true; return 'console:log'; },
+    valueOf() { coerced = true; return write; }
+};
+try { console.log('value'); }
+catch (error) { write(error instanceof TypeError, coerced); }
+"#,
+            &["true false"],
+        );
+    }
+}

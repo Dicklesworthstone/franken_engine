@@ -15289,6 +15289,9 @@ fn lower_ir2_to_ir3_with_input_hash(
                     if has_mutable_static_builtins(name) {
                         required_capabilities.insert("builtin".to_string());
                     }
+                    if name == "console" {
+                        required_capabilities.insert("console".to_string());
+                    }
                 }
             }
             _ => {}
@@ -17279,6 +17282,214 @@ fn check_global_object_assignment_pattern(
             }
         }
     }
+    Ok(())
+}
+
+/// Resolve a source console method once, then preserve the direct native sink
+/// only when that exact function value still names its intrinsic. A replaced
+/// method is an ordinary guest call, including its receiver and IFC effects.
+#[allow(clippy::too_many_arguments)]
+fn lower_console_call_to_ir1(
+    callee: &Expression,
+    capability: &str,
+    arguments: &[Expression],
+    ops: &mut Vec<Ir1Op>,
+    bindings: &mut Vec<ResolvedBinding>,
+    binding_lookup: &mut BTreeMap<String, BindingId>,
+    binding_index: &mut BindingId,
+    root_scope_id: ScopeId,
+    label_counter: &mut u32,
+    span_table: &mut Ir1SpanCollector,
+) -> Result<(), LoweringPipelineError> {
+    let Expression::Member {
+        object,
+        property,
+        computed,
+        ..
+    } = callee
+    else {
+        return Err(LoweringPipelineError::InvariantViolation {
+            detail: "console intrinsic guard requires a member reference",
+        });
+    };
+    let arg_count =
+        u32::try_from(arguments.len()).map_err(|_| LoweringPipelineError::TooManyArguments {
+            count: arguments.len(),
+            max: u32::MAX as usize,
+        })?;
+    let receiver_binding = alloc_internal_binding(
+        bindings,
+        binding_lookup,
+        binding_index,
+        root_scope_id,
+        "console_receiver",
+    )?;
+    let callee_binding = alloc_internal_binding(
+        bindings,
+        binding_lookup,
+        binding_index,
+        root_scope_id,
+        "console_callee",
+    )?;
+    let result_binding = alloc_internal_binding(
+        bindings,
+        binding_lookup,
+        binding_index,
+        root_scope_id,
+        "console_result",
+    )?;
+
+    lower_expression_to_ir1(
+        object,
+        ops,
+        bindings,
+        binding_lookup,
+        binding_index,
+        root_scope_id,
+        label_counter,
+        span_table,
+    )?;
+    ops.push(Ir1Op::StoreBinding {
+        binding_id: receiver_binding,
+    });
+    let key = lower_member_property_key_to_ir1(
+        property,
+        *computed,
+        ops,
+        bindings,
+        binding_lookup,
+        binding_index,
+        root_scope_id,
+        label_counter,
+        span_table,
+    )?;
+    ops.push(Ir1Op::GetProperty { key });
+    ops.push(Ir1Op::StoreBinding {
+        binding_id: callee_binding,
+    });
+    ops.push(Ir1Op::Discard);
+
+    // Reading the member precedes all argument effects. Both branches consume
+    // the same saved values; neither a getter nor an argument runs twice.
+    let spread = stages_argument_array(arguments);
+    let mut argument_bindings = Vec::with_capacity(if spread { 1 } else { arguments.len() });
+    if spread {
+        let array = Expression::ArrayLiteral(arguments.iter().cloned().map(Some).collect());
+        lower_expression_to_ir1(
+            &array,
+            ops,
+            bindings,
+            binding_lookup,
+            binding_index,
+            root_scope_id,
+            label_counter,
+            span_table,
+        )?;
+        let binding = alloc_internal_binding(
+            bindings,
+            binding_lookup,
+            binding_index,
+            root_scope_id,
+            "console_arguments",
+        )?;
+        ops.push(Ir1Op::StoreBinding { binding_id: binding });
+        ops.push(Ir1Op::Discard);
+        argument_bindings.push(binding);
+    } else {
+        for argument in arguments {
+            lower_expression_to_ir1(
+                argument,
+                ops,
+                bindings,
+                binding_lookup,
+                binding_index,
+                root_scope_id,
+                label_counter,
+                span_table,
+            )?;
+            let binding = alloc_internal_binding(
+                bindings,
+                binding_lookup,
+                binding_index,
+                root_scope_id,
+                "console_argument",
+            )?;
+            ops.push(Ir1Op::StoreBinding { binding_id: binding });
+            ops.push(Ir1Op::Discard);
+            argument_bindings.push(binding);
+        }
+    }
+
+    let guest_label = alloc_label(label_counter);
+    let end_label = alloc_label(label_counter);
+    ops.push(Ir1Op::LoadBinding {
+        binding_id: callee_binding,
+    });
+    ops.push(Ir1Op::LoadLiteral {
+        value: Ir1Literal::String(capability.into()),
+    });
+    ops.push(Ir1Op::HostCall {
+        capability: "builtin:IsConsoleIntrinsic".to_string(),
+        arg_count: 2,
+    });
+    ops.push(Ir1Op::JumpIfFalsyConsume {
+        label_id: guest_label,
+    });
+
+    if spread {
+        ops.push(Ir1Op::LoadLiteral {
+            value: Ir1Literal::String(capability.into()),
+        });
+    }
+    for binding in &argument_bindings {
+        ops.push(Ir1Op::LoadBinding {
+            binding_id: *binding,
+        });
+    }
+    ops.push(Ir1Op::HostCall {
+        capability: if spread {
+            format!("{APPLY_HOSTCALL_TARGET_PREFIX}{capability}")
+        } else {
+            capability.to_string()
+        },
+        arg_count: if spread { 2 } else { arg_count },
+    });
+    ops.push(Ir1Op::StoreBinding {
+        binding_id: result_binding,
+    });
+    ops.push(Ir1Op::Discard);
+    ops.push(Ir1Op::Jump {
+        label_id: end_label,
+    });
+
+    ops.push(Ir1Op::Label { id: guest_label });
+    ops.push(Ir1Op::LoadBinding {
+        binding_id: callee_binding,
+    });
+    ops.push(Ir1Op::LoadBinding {
+        binding_id: receiver_binding,
+    });
+    for binding in &argument_bindings {
+        ops.push(Ir1Op::LoadBinding {
+            binding_id: *binding,
+        });
+    }
+    if spread {
+        ops.push(Ir1Op::HostCall {
+            capability: "builtin:ReflectApply".to_string(),
+            arg_count: 3,
+        });
+    } else {
+        ops.push(Ir1Op::CallMethod { arg_count });
+    }
+    ops.push(Ir1Op::StoreBinding {
+        binding_id: result_binding,
+    });
+    ops.push(Ir1Op::Discard);
+    ops.push(Ir1Op::Label { id: end_label });
+    ops.push(Ir1Op::LoadBinding {
+        binding_id: result_binding,
+    });
     Ok(())
 }
 
@@ -20910,6 +21121,22 @@ fn lower_expression_to_ir1_inner(
                 });
                 return Ok(());
             }
+            // Keep the native sink explicit for static IFC analysis, while
+            // respecting source-level replacements, getters and deletions.
+            if let Some(capability) = console_builtin_call_capability(callee, binding_lookup) {
+                return lower_console_call_to_ir1(
+                    callee,
+                    capability,
+                    arguments,
+                    ops,
+                    bindings,
+                    binding_lookup,
+                    binding_index,
+                    root_scope_id,
+                    label_counter,
+                    span_table,
+                );
+            }
             // bd-9vouw.366: read the live property before the argument list.
             // A replaced method, getter, or saved native alias must retain
             // the same behavior as an ordinary JavaScript member reference.
@@ -21072,21 +21299,6 @@ fn lower_expression_to_ir1_inner(
                     return Ok(());
                 }
                 if let Some(capability) = os_builtin_call_capability(callee, binding_lookup) {
-                    lower_spread_apply_hostcall_to_ir1(
-                        capability,
-                        &[],
-                        arguments,
-                        ops,
-                        bindings,
-                        binding_lookup,
-                        binding_index,
-                        root_scope_id,
-                        label_counter,
-                        span_table,
-                    )?;
-                    return Ok(());
-                }
-                if let Some(capability) = console_builtin_call_capability(callee, binding_lookup) {
                     lower_spread_apply_hostcall_to_ir1(
                         capability,
                         &[],
@@ -21764,32 +21976,6 @@ fn lower_expression_to_ir1_inner(
                 // Fetch owns its Promise completion; the native adapter shares
                 // the authorized network effect and builds a buffered Response.
                 // Evaluate every supplied argument, including ignored extras.
-                let arg_count = arguments.len();
-                if arg_count > u32::MAX as usize {
-                    return Err(LoweringPipelineError::TooManyArguments {
-                        count: arg_count,
-                        max: u32::MAX as usize,
-                    });
-                }
-                for arg in arguments {
-                    lower_expression_to_ir1(
-                        arg,
-                        ops,
-                        bindings,
-                        binding_lookup,
-                        binding_index,
-                        root_scope_id,
-                        label_counter,
-                        span_table,
-                    )?;
-                }
-                ops.push(Ir1Op::HostCall {
-                    capability: capability.to_string(),
-                    arg_count: arg_count as u32,
-                });
-                return Ok(());
-            }
-            if let Some(capability) = console_builtin_call_capability(callee, binding_lookup) {
                 let arg_count = arguments.len();
                 if arg_count > u32::MAX as usize {
                     return Err(LoweringPipelineError::TooManyArguments {

@@ -8991,7 +8991,8 @@ pub(super) fn classify_ir1_op(
                 .map(|_| CapabilityTag("timer".to_string()))
                 .or_else(|| {
                     has_mutable_static_builtins(name).then(|| CapabilityTag("builtin".to_string()))
-                });
+                })
+                .or_else(|| (name == "console").then(|| CapabilityTag("console".to_string())));
             (EffectBoundary::ReadEffect, capability, None)
         }
         Ir1Op::ResolveNameStatus { .. } => (EffectBoundary::ReadEffect, None, None),
@@ -10707,6 +10708,13 @@ pub(super) fn hostcall_exception_is_operand_derived(
     host_io_exception_provenance: HostIoExceptionProvenance,
 ) -> bool {
     let all_inputs_are_closed = || inputs.iter().all(|value| value.shape.is_closed());
+
+    // The console guard reads only internal callable identity and a primitive
+    // tag. It cannot invoke guest hooks, even when its callee is an object.
+    // The ordinary JoinInputs contract still preserves every input label.
+    if capability == "builtin:IsConsoleIntrinsic" {
+        return inputs.len() == 2;
+    }
 
     // bd-dign3: entropy completion callbacks stay inside the interpreter's
     // deterministic bd-opsnv macrotask lane; the typed random-read request
@@ -13165,7 +13173,12 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 {
                     result_shape = FlowValueShape::BufferObject;
                 }
-                if hostcall_is_operand_derived && capability == "builtin:BufferIsBuffer" {
+                if hostcall_is_operand_derived
+                    && matches!(
+                        capability.as_str(),
+                        "builtin:BufferIsBuffer" | "builtin:IsConsoleIntrinsic"
+                    )
+                {
                     result_shape = FlowValueShape::Primitive;
                 }
                 if hostcall_is_operand_derived && capability.starts_with("builtin:instanceof:") {
@@ -14607,6 +14620,7 @@ pub(crate) fn sink_clearance_from_capability(capability: &str) -> Label {
     if matches!(
         capability,
         "builtin:ToPropertyKey"
+            | "builtin:IsConsoleIntrinsic"
             | "builtin:ReflectGet"
             | "builtin:ReflectSet"
             | "builtin:ReflectHas"

@@ -264,6 +264,12 @@ impl InterpreterCore {
         match builtin.kind {
             BuiltinFunctionKind::WasmExport => self.dispatch_wasm_export(module, builtin, args),
             BuiltinFunctionKind::FunctionPrototype => Ok(Value::Undefined),
+            BuiltinFunctionKind::NativeWebConstructorGetter => {
+                self.native_web_constructor_getter(module, builtin)
+            }
+            BuiltinFunctionKind::NativeWebConstructorSetter => {
+                self.native_web_constructor_setter(builtin, args)
+            }
             BuiltinFunctionKind::NativeTimerPromisesGetter => {
                 let holder = builtin
                     .bound_object

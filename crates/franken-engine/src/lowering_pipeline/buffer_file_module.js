@@ -3,31 +3,36 @@
   // File metadata is interpreter-owned state; payload storage and copying stay
   // in the realm's native Blob. No filesystem access, second byte store, or
   // external implementation is introduced by constructing a File.
+  const primordials = __franken_buffer_primordials;
   const BlobClass = module.Blob;
-  const apply = Reflect.apply;
-  const define = Object.defineProperty;
-  const descriptor = Object.getOwnPropertyDescriptor;
-  const own = Object.prototype.hasOwnProperty;
-  const create = Object.create;
-  const WeakMapClass = WeakMap;
-  const weakGet = WeakMap.prototype.get;
-  const weakSet = WeakMap.prototype.set;
-  const iterator = Symbol.iterator;
-  const tag = Symbol.toStringTag;
-  const StringClass = String;
-  const wellFormed = String.prototype.toWellFormed;
-  const replace = String.prototype.replace;
-  const now = Date.now;
+  const apply = primordials.apply;
+  const define = primordials.define;
+  const descriptor = primordials.descriptor;
+  const own = primordials.own;
+  const create = primordials.create;
+  const setPrototype = primordials.setPrototype;
+  const WeakMapClass = primordials.WeakMap;
+  const weakGet = primordials.weakGet;
+  const weakSet = primordials.weakSet;
+  const iterator = primordials.iterator;
+  const tag = primordials.tag;
+  const StringClass = primordials.String;
+  const TypeError = primordials.TypeError;
+  const wellFormed = primordials.wellFormed;
+  const replace = primordials.replace;
+  const now = primordials.now;
   const nativeEol = process.platform === 'win32' ? '\r\n' : '\n';
-  const isView = ArrayBuffer.isView;
-  const bufferLength = descriptor(ArrayBuffer.prototype, 'byteLength').get;
-  const blobSize = descriptor(BlobClass.prototype, 'size').get;
-  const blobSlice = BlobClass.prototype.slice;
-  const blobArrayBuffer = BlobClass.prototype.arrayBuffer;
-  const Bytes = Uint8Array;
-  const byteSet = Bytes.prototype.set;
-  const typedLength = descriptor(Object.getPrototypeOf(Bytes.prototype), 'byteLength').get;
+  const isView = primordials.isView;
+  const bufferLength = primordials.bufferLength;
+  const blobSize = primordials.blobSize;
+  const blobType = primordials.blobType;
+  const blobSlice = primordials.blobSlice;
+  const blobArrayBuffer = primordials.blobArrayBuffer;
+  const Bytes = primordials.Uint8Array;
+  const byteSet = primordials.byteSet;
+  const typedLength = primordials.typedLength;
   let metadata;
+  let filePrototype;
 
   function error(code, message) {
     const value = new TypeError(message);
@@ -132,8 +137,28 @@
     const attributes = create(null);
     attributes.value = 'File'; attributes.configurable = true;
     define(RuntimeFile.prototype, tag, attributes);
+    filePrototype = RuntimeFile.prototype;
     property(module, 'File', RuntimeFile);
   }
+  function fileFromBlob(payload, name, lastModified) {
+    if (filePrototype === undefined) throw new TypeError('Canonical File constructor is unavailable');
+    // Internal FormData wrapping uses the same Blob storage and File metadata,
+    // without invoking the public class whose superclass can be replaced.
+    const size = apply(blobSize, payload, []);
+    const type = apply(blobType, payload, []);
+    const file = apply(blobSlice, payload, [0, size, type]);
+    setPrototype(file, filePrototype);
+    if (metadata === undefined) metadata = new WeakMapClass();
+    const timestamp = lastModified === undefined ? now() : lastModified;
+    apply(weakSet, metadata, [file, { name: name, lastModified: timestamp }]);
+    return file;
+  }
+  // The immediately composed FormData installer consumes this helper before
+  // the module loader can publish the Buffer namespace.
+  const internal = create(null);
+  internal.value = fileFromBlob;
+  internal.configurable = true;
+  define(module, '__franken_file_from_blob', internal);
   // The byte-stream machinery is the same private module as stream/web. Its
   // constructor/protocols are acquired on first stream(), not on a Buffer
   // import or File construction. Loading that dependency confers no I/O.
@@ -200,7 +225,7 @@
       cancel() { cancelled = true; payload = undefined; }
     }, { highWaterMark: 0 });
   }
-  if (typeof BlobClass.prototype.stream !== 'function') {
+  if (descriptor(BlobClass.prototype, 'stream') === undefined) {
     property(BlobClass.prototype, 'stream', function stream() {
       // Authenticate before acquiring the stream dependency. Own size/slice/
       // arrayBuffer properties cannot substitute bytes or redirect the reader.

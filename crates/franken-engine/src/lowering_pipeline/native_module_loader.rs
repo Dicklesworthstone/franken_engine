@@ -124,7 +124,8 @@ impl Walk for ModuleReferences<'_> {
 /// must survive the transform. The source template is never guest-controlled.
 pub(super) fn deferred(initializer: Expression) -> Result<Expression, LoweringPipelineError> {
     if matches!(&initializer, Expression::Call { callee, arguments, .. }
-        if matches!(callee.as_ref(), Expression::Identifier(name) if name == "%NativeWebStreamsModule")
+        if matches!(callee.as_ref(), Expression::Identifier(name)
+            if matches!(name.as_str(), "%NativeWebStreamsModule" | "%NativeBufferModule"))
             && arguments.is_empty())
     {
         // This provider already owns the realm cache and authenticates every

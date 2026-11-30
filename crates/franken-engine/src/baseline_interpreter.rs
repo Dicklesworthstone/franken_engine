@@ -91,6 +91,7 @@ mod collector;
 mod date_locale;
 mod event_target;
 mod fetch;
+mod form_data_intrinsics;
 mod inspect;
 mod intl;
 mod intl_segmenter;
@@ -4454,6 +4455,10 @@ pub enum BuiltinFunctionKind {
     /// Private buffered Fetch body completion on the I/O task lane. Append
     /// only: builtin ordinals participate in deterministic state hashes.
     FetchBodyBlobComplete,
+    /// Lazy realm globals backed by the authenticated binary factory. Append
+    /// only: builtin ordinals participate in deterministic state hashes.
+    NativeWebConstructorGetter,
+    NativeWebConstructorSetter,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -4628,6 +4633,19 @@ impl BuiltinFunction {
             module_specifier: BuiltinModuleSpecifier::from_nonempty(name),
             iterator_handle: None,
             bound_object: None,
+        }
+    }
+
+    fn native_web_constructor_accessor(name: &'static str, global: ObjectId, setter: bool) -> Self {
+        Self {
+            kind: if setter {
+                BuiltinFunctionKind::NativeWebConstructorSetter
+            } else {
+                BuiltinFunctionKind::NativeWebConstructorGetter
+            },
+            module_specifier: BuiltinModuleSpecifier::from_nonempty(name),
+            iterator_handle: None,
+            bound_object: Some(global.0),
         }
     }
 
@@ -5968,6 +5986,20 @@ impl BuiltinFunction {
             BuiltinFunctionKind::FunctionConstructor => "Function",
             BuiltinFunctionKind::FunctionPrototype => "",
             BuiltinFunctionKind::NativeTimerPromisesGetter => "get",
+            BuiltinFunctionKind::NativeWebConstructorGetter => {
+                if self.module_specifier.0.as_deref() == Some("File") {
+                    "get File"
+                } else {
+                    "get FormData"
+                }
+            }
+            BuiltinFunctionKind::NativeWebConstructorSetter => {
+                if self.module_specifier.0.as_deref() == Some("File") {
+                    "set File"
+                } else {
+                    "set FormData"
+                }
+            }
             BuiltinFunctionKind::GeneratedFunction => "anonymous",
             BuiltinFunctionKind::IteratorNext
             | BuiltinFunctionKind::GeneratorNext
@@ -6877,6 +6909,7 @@ impl BuiltinFunction {
             | K::ModuleCreateRequire
             | K::ImportMetaResolve
             | K::RequireResolvePaths
+            | K::NativeWebConstructorSetter
             | K::ObjectProtoSetter => Some(1),
             K::PromiseCapabilityExecutor | K::RequireResolve => Some(2),
             K::IteratorNext
@@ -6892,6 +6925,7 @@ impl BuiltinFunction {
             | K::FunctionPrototype
             | K::WasmExport
             | K::NativeTimerPromisesGetter
+            | K::NativeWebConstructorGetter
             | K::ThrowTypeError => Some(0),
             _ => None,
         };

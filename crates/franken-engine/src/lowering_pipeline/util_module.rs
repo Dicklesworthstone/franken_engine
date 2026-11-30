@@ -186,6 +186,8 @@ pub(super) fn intrinsic_capability(name: &str) -> Option<&'static str> {
         "%NativeBufferPlatform" => Some("builtin:OsPlatform"),
         "%NativeBufferConstructor" => Some("builtin:NativeBufferConstructor"),
         "%NativeBlobConstructor" => Some("builtin:NativeBlobConstructor"),
+        "%NativeBinaryPrimordials" => Some("builtin:NativeBinaryPrimordials"),
+        "%NativeBufferModule" => Some("builtin:NativeBufferModule"),
         "%BufferResolveObjectUrl" => Some("builtin:UrlResolveObjectUrl"),
         "%NativeStreamModule" => Some("builtin:NativeStreamModule"),
         "%NativeWebStreamsModule" => Some("builtin:NativeWebStreamsModule"),
@@ -227,17 +229,20 @@ const WEB_STREAMS_SOURCE: &str = concat!(
 // module owns demand, BYOB transfer and cancellation. Parsing is still eager.
 const BUFFER_SOURCE: &str = concat!(
     "(",
+    include_str!("form_data_module.js"),
+    ")((",
     include_str!("buffer_file_module.js"),
     ")(",
     include_str!("buffer_module.js"),
-    ")",
+    "))",
 );
 // The runtime provider keeps the intrinsic binary constructors even if a
 // package replaces realm globals before its first require. File belongs to
 // this retained factory; a guest global must not become its implementation.
-const NATIVE_BUFFER_BINDINGS_SOURCE: &str = "(function (Buffer, Blob, File) { \
+const NATIVE_BUFFER_BINDINGS_SOURCE: &str = "(function (Buffer, Blob, File, __franken_buffer_primordials) { \
     return __franken_native_buffer_source; \
-    })(__franken_native_buffer_constructor(), __franken_native_blob_constructor(), undefined)";
+    })(__franken_native_buffer_constructor(), __franken_native_blob_constructor(), undefined, \
+       __franken_native_binary_primordials())";
 const BUFFER_PLACEHOLDERS: [(&str, &str); 2] = [
     ("__franken_buffer_web_streams", WEB_STREAMS_BINDING),
     (
@@ -484,26 +489,7 @@ const DIAGNOSTICS_CHANNEL_GLOBALS: [&str; 7] = [
 
 const VM_GLOBALS: [&str; 2] = ["EvalError", "TypeError"];
 
-const BUFFER_GLOBALS: [&str; 18] = [
-    "ArrayBuffer",
-    "Blob",
-    "Buffer",
-    "DataView",
-    "Date",
-    "Error",
-    "File",
-    "Object",
-    "Reflect",
-    "String",
-    "Symbol",
-    "TextDecoder",
-    "TypeError",
-    "Uint8Array",
-    "WeakMap",
-    "atob",
-    "btoa",
-    "process",
-];
+const BUFFER_GLOBALS: [&str; 5] = ["Blob", "Buffer", "File", "TextDecoder", "process"];
 
 const STREAM_CONSUMERS_GLOBALS: [&str; 8] = [
     "Array",
@@ -1630,14 +1616,18 @@ fn module_source_with_runtime_sources(
     module: PureModule,
     retain_runtime_sources: bool,
 ) -> Result<Expression, LoweringPipelineError> {
-    if module == PureModule::WebStreams && !retain_runtime_sources {
+    if matches!(module, PureModule::WebStreams | PureModule::Buffer) && !retain_runtime_sources {
         // Every public and bridge-private load must share the retained
         // factory. Its native publication captures the private stream brand
         // before exports escape and checks module authority on each load.
         // The authenticated factory itself retains source below, so this
         // forwarding path cannot recursively initialize the same provider.
         return Ok(Expression::Call {
-            callee: Box::new(Expression::Identifier("%NativeWebStreamsModule".into())),
+            callee: Box::new(Expression::Identifier(if module == PureModule::Buffer {
+                "%NativeBufferModule".into()
+            } else {
+                "%NativeWebStreamsModule".into()
+            })),
             arguments: Vec::new(),
             span: None,
             diagnostic_site: Default::default(),
@@ -1684,6 +1674,14 @@ fn module_source_with_runtime_sources(
         through_global_object: globals
             .iter()
             .filter(|name| program_names.contains(**name))
+            // These identifiers are private lexical parameters in the
+            // authenticated Buffer factory. Never redirect its originals to
+            // user-replaceable globals while protecting other realm names.
+            .filter(|name| {
+                !(module == PureModule::Buffer
+                    && retain_runtime_sources
+                    && matches!(**name, "Buffer" | "Blob" | "File"))
+            })
             .map(|name| (*name).to_string())
             .collect(),
     };
@@ -1726,6 +1724,10 @@ fn native_buffer_bindings(initializer: Expression) -> Result<Expression, Lowerin
                         *name = "%NativeBlobConstructor".into();
                         self.constructors += 1;
                     }
+                    "__franken_native_binary_primordials" => {
+                        *name = "%NativeBinaryPrimordials".into();
+                        self.constructors += 1;
+                    }
                     _ => {}
                 }
             }
@@ -1737,7 +1739,7 @@ fn native_buffer_bindings(initializer: Expression) -> Result<Expression, Lowerin
         constructors: 0,
     };
     bindings.expression(&mut expression)?;
-    if bindings.initializer.is_some() || bindings.constructors != 2 {
+    if bindings.initializer.is_some() || bindings.constructors != 3 {
         return Err(invalid());
     }
     Ok(expression)
@@ -2300,6 +2302,7 @@ mod tests {
             "builtin:OsPlatform",
             "builtin:NativeBufferConstructor",
             "builtin:NativeBlobConstructor",
+            "builtin:NativeBinaryPrimordials",
         ] {
             assert!(module.instructions.iter().any(|instruction| matches!(
                 instruction,
@@ -2506,25 +2509,33 @@ mod tests {
         assert_eq!(protected, BTreeSet::from(["globalThis".to_string()]));
     }
 
-    /// BUFFER_SOURCE reads only BUFFER_GLOBALS (bd-305gi.3), and with all
-    /// of them declared by the program (`var Buffer = require('buffer')
-    /// .Buffer`) is read through `globalThis`. The private Web Streams
-    /// dependency is a module value, not an ambient name or HostCall.
+    /// Public Buffer loads enter one authenticated retained factory. Its
+    /// private binary operations are lexically supplied native references;
+    /// remaining ambient dependencies retain their normal realm lookup.
     #[test]
     fn buffer_source_reads_only_its_globals() {
         let names: BTreeSet<String> = BUFFER_GLOBALS.iter().map(|name| name.to_string()).collect();
         let mut expected = names.clone();
         expected.extend(BUFFER_PLACEHOLDERS.iter().map(|(name, _)| name.to_string()));
         expected.insert("arguments".to_string());
+        expected.insert("__franken_buffer_primordials".to_string());
         let free = free_names(&mut parse_module_source(PureModule::Buffer).expect("parses"));
         assert_eq!(free, expected);
-        let protected = free_names(&mut module_source(&names, PureModule::Buffer).expect("builds"));
+        let public = free_names(&mut module_source(&names, PureModule::Buffer).expect("builds"));
+        assert_eq!(public, BTreeSet::from(["%NativeBufferModule".to_string()]));
+        let protected = free_names(
+            &mut module_source_with_runtime_sources(&names, PureModule::Buffer, true)
+                .expect("builds"),
+        );
         assert_eq!(
             protected,
             BTreeSet::from([
                 "globalThis".to_string(),
                 "arguments".to_string(),
                 "%NativeBufferPlatform".to_string(),
+                "%NativeBufferConstructor".to_string(),
+                "%NativeBlobConstructor".to_string(),
+                "%NativeBinaryPrimordials".to_string(),
                 "%BufferResolveObjectUrl".to_string(),
                 WEB_STREAMS_BINDING.to_string(),
             ])

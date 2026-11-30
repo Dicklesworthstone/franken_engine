@@ -11575,6 +11575,7 @@ impl InterpreterCore {
             ("global", Value::Object(global)),
         ])?;
         self.seed_read_only_global_values(global)?;
+        self.seed_native_web_constructor_globals(global)?;
         self.realm_global_object = Some(global);
         Ok(())
     }
@@ -15885,6 +15886,9 @@ impl InterpreterCore {
                 self.run_pre_allocation_hook(module, AllocKind::Object, 0)?;
                 let carrier = self.alloc_object_with_prototype(None)?;
                 self.json_store_parsed_property(carrier, JsString::from("exports"), value.clone())?;
+                if matches!(factory, NativeBuiltinModule::Buffer) {
+                    self.capture_form_data_intrinsics(carrier, &value)?;
+                }
                 if matches!(factory, NativeBuiltinModule::StreamWeb) {
                     let Value::Object(exports) = &value else {
                         return Err(InterpreterError::InternalError {

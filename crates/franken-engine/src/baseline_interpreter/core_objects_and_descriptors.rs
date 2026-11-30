@@ -12649,6 +12649,15 @@ impl InterpreterCore {
             // semantics pinned against bun 1.3.14.
             // Fixed primitive references for the retained binary factory.
             // These never consult replaceable guest realm bindings.
+            "builtin:NativeBinaryPrimordials" => {
+                if args.count != 0 {
+                    return Err(InterpreterError::TypeError {
+                        expected: "zero native binary primordial arguments".to_string(),
+                        got: format!("{} argument(s)", args.count),
+                    });
+                }
+                self.native_binary_primordials()
+            }
             "builtin:NativeBufferConstructor" | "builtin:NativeBlobConstructor" => {
                 if args.count != 0 {
                     return Err(InterpreterError::TypeError {
@@ -12669,6 +12678,7 @@ impl InterpreterCore {
             // These private calls share public module state and retain normal
             // runtime observation labels; they are not pure fresh aggregates.
             "builtin:NativeEventsModule"
+            | "builtin:NativeBufferModule"
             | "builtin:NativeStringDecoderModule"
             | "builtin:NativeStreamModule"
             | "builtin:NativeWebStreamsModule" => {
@@ -12683,8 +12693,16 @@ impl InterpreterCore {
                 })?;
                 if cap == "builtin:NativeEventsModule" {
                     self.source_builtin_module(module, NativeBuiltinModule::Events, None)
-                } else if cap == "builtin:NativeWebStreamsModule" {
-                    let descriptor = NativeBuiltinModule::StreamWeb.record("native-web-dependency");
+                } else if matches!(
+                    cap,
+                    "builtin:NativeWebStreamsModule" | "builtin:NativeBufferModule"
+                ) {
+                    let native = if cap == "builtin:NativeBufferModule" {
+                        NativeBuiltinModule::Buffer
+                    } else {
+                        NativeBuiltinModule::StreamWeb
+                    };
+                    let descriptor = native.record("native-binary-or-web-dependency");
                     if let Some(missing) = descriptor
                         .required_capabilities
                         .difference(&self.config.granted_capabilities)
@@ -12694,7 +12712,7 @@ impl InterpreterCore {
                             capability: missing.to_string(),
                         });
                     }
-                    self.source_builtin_module(module, NativeBuiltinModule::StreamWeb, None)
+                    self.source_builtin_module(module, native, None)
                 } else if cap == "builtin:NativeStreamModule" {
                     // The filesystem factory may load its canonical Stream
                     // dependency lazily. This private intrinsic preserves the

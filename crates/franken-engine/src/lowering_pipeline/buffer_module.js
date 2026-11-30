@@ -1,26 +1,27 @@
 (function () {
   'use strict';
   // Node's buffer module over the realm's Buffer, atob, btoa and Blob
-  // (bd-305gi.3). It reads only standard globals and needs no authority.
+  // (bd-305gi.3). Initialization uses private native operations even when a
+  // program replaced public prototype methods before its first Buffer load.
+  var primordials = __franken_buffer_primordials;
   var MAX_LENGTH = 9007199254740991;
   var MAX_STRING_LENGTH = 536870888;
-  var typedPrototype = Object.getPrototypeOf(Uint8Array.prototype);
-  var typedBuffer = Object.getOwnPropertyDescriptor(typedPrototype, 'buffer').get;
-  var typedOffset = Object.getOwnPropertyDescriptor(typedPrototype, 'byteOffset').get;
-  var typedLength = Object.getOwnPropertyDescriptor(typedPrototype, 'byteLength').get;
-  var arrayBufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
-  var isView = ArrayBuffer.isView;
-  var ByteView = Uint8Array;
-  var WordView = DataView;
-  var readWord = DataView.prototype.getUint32;
-  var defineWord = Object.defineProperty;
-  var wordDescriptor = Object.create(null);
+  var typedBuffer = primordials.typedBuffer;
+  var typedOffset = primordials.typedOffset;
+  var typedLength = primordials.typedLength;
+  var arrayBufferLength = primordials.bufferLength;
+  var isView = primordials.isView;
+  var ByteView = primordials.Uint8Array;
+  var WordView = primordials.DataView;
+  var readWord = primordials.readWord;
+  var defineWord = primordials.define;
+  var wordDescriptor = primordials.create(null);
   wordDescriptor.value = readWord;
-  var apply = Reflect.apply;
-  var NativeError = Error;
-  var NativeTypeError = TypeError;
+  var apply = primordials.apply;
+  var NativeError = primordials.Error;
+  var NativeTypeError = primordials.TypeError;
   function invalidArgument(name, value) {
-    var error = new TypeError('The "' + name + '" argument must be an instance of ' +
+    var error = new NativeTypeError('The "' + name + '" argument must be an instance of ' +
       'Buffer, TypedArray, or ArrayBuffer. Received ' + (value === null ? 'null' : typeof value));
     error.code = 'ERR_INVALID_ARG_TYPE';
     return error;
@@ -87,13 +88,13 @@
     }
   }
   function transcodeError(code, errno) {
-    var error = new Error('Unable to transcode Buffer [' + code + ']');
+    var error = new NativeError('Unable to transcode Buffer [' + code + ']');
     error.code = code;
     error.errno = errno;
     return error;
   }
   function transcode(source, fromEncoding, toEncoding) {
-    if (!ArrayBuffer.isView(source) || !(source instanceof Uint8Array)) {
+    if (!isView(source) || !(source instanceof ByteView)) {
       throw invalidArgument('source', source);
     }
     // The source is a byte view, not an array-like. Own buffer/offset/length
@@ -223,8 +224,11 @@
     return __franken_buffer_resolve_object_url(id);
   }
   var constants = {};
-  Object.defineProperty(constants, 'MAX_LENGTH', { value: MAX_LENGTH, enumerable: true });
-  Object.defineProperty(constants, 'MAX_STRING_LENGTH', { value: MAX_STRING_LENGTH, enumerable: true });
+  var constantDescriptor = primordials.create(null);
+  constantDescriptor.value = MAX_LENGTH; constantDescriptor.enumerable = true;
+  defineWord(constants, 'MAX_LENGTH', constantDescriptor);
+  constantDescriptor.value = MAX_STRING_LENGTH;
+  defineWord(constants, 'MAX_STRING_LENGTH', constantDescriptor);
   var module = {
     Buffer: Buffer,
     SlowBuffer: SlowBuffer,
@@ -233,8 +237,8 @@
     isAscii: isAscii,
     kMaxLength: MAX_LENGTH,
     kStringMaxLength: MAX_STRING_LENGTH,
-    btoa: btoa,
-    atob: atob,
+    btoa: primordials.btoa,
+    atob: primordials.atob,
     constants: constants,
     INSPECT_MAX_BYTES: 50,
     Blob: Blob,

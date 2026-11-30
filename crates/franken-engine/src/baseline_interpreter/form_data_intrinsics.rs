@@ -1,0 +1,444 @@
+//! Private FormData state and lazy realm constructors from the native Buffer
+//! factory. Public module exports and guest globals never select the helpers.
+
+use super::*;
+
+const BUFFER_CARRIER_KEY: &str = "\0franken-engine/native-buffer";
+const FORM_DATA_INTRINSICS_KEY: &str = "__franken_form_data_intrinsics";
+
+impl InterpreterCore {
+    /// The retained File/FormData factory receives these through an
+    /// authenticated private lowering binding. Construct native references
+    /// directly: capturing public prototype properties on first use would
+    /// let a prior WeakMap/Reflect replacement forge the private brands.
+    pub(super) fn native_binary_primordials(&mut self) -> Result<Value, InterpreterError> {
+        let iterator_prototype = self.ensure_builtin_prototype(ITERATOR_PROTOTYPE)?;
+        let members = [
+            (
+                "apply",
+                BuiltinFunction::static_hostcall("builtin:ReflectApply"),
+            ),
+            (
+                "define",
+                BuiltinFunction::static_hostcall("builtin:ObjectDefineProperty"),
+            ),
+            (
+                "descriptor",
+                BuiltinFunction::static_hostcall("builtin:ObjectGetOwnPropertyDescriptor"),
+            ),
+            ("own", BuiltinFunction::object_has_own_property()),
+            (
+                "create",
+                BuiltinFunction::static_hostcall("builtin:ObjectCreate"),
+            ),
+            (
+                "getPrototype",
+                BuiltinFunction::static_hostcall("builtin:ObjectGetPrototypeOf"),
+            ),
+            (
+                "setPrototype",
+                BuiltinFunction::static_hostcall("builtin:ObjectSetPrototypeOf"),
+            ),
+            ("WeakMap", BuiltinFunction::standard_constructor("WeakMap")),
+            (
+                "weakGet",
+                Self::collection_prototype_method("WeakMap", "get")
+                    .expect("WeakMap has a native get method"),
+            ),
+            (
+                "weakSet",
+                Self::collection_prototype_method("WeakMap", "set")
+                    .expect("WeakMap has a native set method"),
+            ),
+            ("String", BuiltinFunction::standard_constructor("String")),
+            ("wellFormed", BuiltinFunction::string_to_well_formed()),
+            ("replace", BuiltinFunction::string_replace()),
+            (
+                "now",
+                BuiltinFunction::new_kind(BuiltinFunctionKind::DateNow),
+            ),
+            (
+                "isView",
+                BuiltinFunction::static_hostcall("builtin:ArrayBufferIsView"),
+            ),
+            (
+                "bufferLength",
+                BuiltinFunction::prototype_getter("ArrayBuffer", "byteLength"),
+            ),
+            (
+                "blobSize",
+                BuiltinFunction::prototype_getter("Blob", "size"),
+            ),
+            (
+                "blobType",
+                BuiltinFunction::prototype_getter("Blob", "type"),
+            ),
+            (
+                "blobSlice",
+                BuiltinFunction::blob_method("slice").expect("Blob has a native slice method"),
+            ),
+            (
+                "blobArrayBuffer",
+                BuiltinFunction::blob_method("arrayBuffer")
+                    .expect("Blob has a native arrayBuffer method"),
+            ),
+            (
+                "Uint8Array",
+                BuiltinFunction::standard_constructor("Uint8Array"),
+            ),
+            ("byteSet", BuiltinFunction::typed_array_set()),
+            (
+                "typedLength",
+                BuiltinFunction::prototype_getter("TypedArray", "byteLength"),
+            ),
+            (
+                "typedBuffer",
+                BuiltinFunction::prototype_getter("TypedArray", "buffer"),
+            ),
+            (
+                "typedOffset",
+                BuiltinFunction::prototype_getter("TypedArray", "byteOffset"),
+            ),
+            (
+                "DataView",
+                BuiltinFunction::standard_constructor("DataView"),
+            ),
+            (
+                "readWord",
+                Self::collection_prototype_method("DataView", "getUint32")
+                    .expect("DataView has a native getUint32 method"),
+            ),
+            ("Error", BuiltinFunction::standard_constructor("Error")),
+            (
+                "TypeError",
+                BuiltinFunction::standard_constructor("TypeError"),
+            ),
+            ("atob", BuiltinFunction::static_hostcall("builtin:Atob")),
+            ("btoa", BuiltinFunction::static_hostcall("builtin:Btoa")),
+        ];
+        let bundle = self.alloc_object_with_prototype(None)?;
+        for (name, builtin) in members {
+            self.json_store_parsed_property(
+                bundle,
+                JsString::from(name),
+                Value::BuiltinFunction(builtin),
+            )?;
+        }
+        for (name, value) in [
+            ("iteratorPrototype", Value::Object(iterator_prototype)),
+            ("iterator", Value::Symbol(WellKnownSymbol::Iterator.id())),
+            ("tag", Value::Symbol(WellKnownSymbol::ToStringTag.id())),
+        ] {
+            self.json_store_parsed_property(bundle, JsString::from(name), value)?;
+        }
+        Ok(Value::Object(bundle))
+    }
+
+    /// Capture the source-authenticated factory's own data export before any
+    /// require/import can expose it. The private carrier roots the closures and
+    /// original constructors independently of replaceable public exports.
+    pub(super) fn capture_form_data_intrinsics(
+        &mut self,
+        carrier: ObjectId,
+        exports: &Value,
+    ) -> Result<(), InterpreterError> {
+        let Value::Object(exports) = exports else {
+            return Err(InterpreterError::InternalError {
+                details: "native binary factory exported a non-object".to_string(),
+            });
+        };
+        let key = RuntimePropertyKey::String(JsString::from(FORM_DATA_INTRINSICS_KEY));
+        let intrinsics = match self
+            .heap
+            .get(exports.0 as usize)
+            .and_then(|object| object.own_runtime_property_descriptor(&key))
+        {
+            Some(BaselineSymbolProperty::Data(Value::Object(intrinsics))) => intrinsics,
+            _ => {
+                return Err(InterpreterError::InternalError {
+                    details: "native binary factory omitted its private FormData intrinsics"
+                        .to_string(),
+                });
+            }
+        };
+        for name in ["File", "FormData", "isFormData", "snapshot", "fromEntries"] {
+            self.form_data_intrinsic_member(intrinsics, name)?;
+        }
+        self.json_store_parsed_property(
+            carrier,
+            JsString::from(FORM_DATA_INTRINSICS_KEY),
+            Value::Object(intrinsics),
+        )?;
+        if !self.remove_object_property(*exports, FORM_DATA_INTRINSICS_KEY)? {
+            return Err(InterpreterError::InternalError {
+                details: "private FormData intrinsics could not be hidden".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Brand tests can refuse non-FormData values without initializing an
+    /// unused source factory. Every authentic FormData already owns a carrier.
+    pub(super) fn cached_form_data_intrinsics(&self) -> Result<Option<ObjectId>, InterpreterError> {
+        let Some(carrier) = self.builtin_prototypes.get(BUFFER_CARRIER_KEY).copied() else {
+            return Ok(None);
+        };
+        let key = RuntimePropertyKey::String(JsString::from(FORM_DATA_INTRINSICS_KEY));
+        match self
+            .heap
+            .get(carrier.0 as usize)
+            .and_then(|object| object.own_runtime_property_descriptor(&key))
+        {
+            Some(BaselineSymbolProperty::Data(Value::Object(intrinsics))) => Ok(Some(intrinsics)),
+            _ => Err(InterpreterError::InternalError {
+                details: "native binary carrier lost its private FormData intrinsics".to_string(),
+            }),
+        }
+    }
+
+    pub(super) fn form_data_intrinsics(
+        &mut self,
+        module: Option<&Ir3Module>,
+    ) -> Result<ObjectId, InterpreterError> {
+        let intrinsics = if let Some(intrinsics) = self.cached_form_data_intrinsics()? {
+            intrinsics
+        } else {
+            let module = module.ok_or_else(|| InterpreterError::InternalError {
+                details: "native FormData initialization requires an executable caller".to_string(),
+            })?;
+            // This is the realm's canonical, authenticated pure binary
+            // factory. It is not a public module resolution request and adds
+            // no ModuleLoad or network authority to ordinary web objects.
+            self.source_builtin_module(module, NativeBuiltinModule::Buffer, None)?;
+            self.observe_scoped_callback_result()?;
+            self.cached_form_data_intrinsics()?
+                .ok_or_else(|| InterpreterError::InternalError {
+                    details: "native binary factory did not retain its FormData intrinsics"
+                        .to_string(),
+                })?
+        };
+        let carrier = self.builtin_prototypes[BUFFER_CARRIER_KEY];
+        let key = RuntimePropertyKey::String(JsString::from(FORM_DATA_INTRINSICS_KEY));
+        self.json_observe_label(self.own_stored_runtime_property_label(carrier, &key))?;
+        Ok(intrinsics)
+    }
+
+    fn form_data_intrinsic_member(
+        &self,
+        intrinsics: ObjectId,
+        name: &str,
+    ) -> Result<Value, InterpreterError> {
+        let key = RuntimePropertyKey::String(JsString::from(name));
+        match self
+            .heap
+            .get(intrinsics.0 as usize)
+            .and_then(|object| object.own_runtime_property_descriptor(&key))
+        {
+            Some(BaselineSymbolProperty::Data(value)) if value.is_callable() => Ok(value),
+            _ => Err(InterpreterError::InternalError {
+                details: format!("private FormData intrinsic {name} is not an own callable"),
+            }),
+        }
+    }
+
+    fn with_form_data_observation<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> Result<T, InterpreterError>,
+    ) -> Result<T, InterpreterError> {
+        // First-use factory execution may overwrite the pending result slot.
+        // Move its caller's body/header provenance into an owned scope first.
+        let selected = self.json_parse_context_label()?;
+        let selected_bytes = Self::estimate_label_bytes(&selected);
+        self.json_reserve_temporary(selected_bytes)?;
+        let observation = self.begin_property_observation([]);
+        self.json_release_temporary(selected_bytes);
+        let observation = observation?;
+        let outcome = self
+            .json_observe_label(selected)
+            .and_then(|()| operation(self));
+        self.finish_property_read_observation(observation, outcome)
+    }
+
+    pub(super) fn call_form_data_intrinsic(
+        &mut self,
+        module: Option<&Ir3Module>,
+        method: &str,
+        args: Vec<Value>,
+    ) -> Result<Value, InterpreterError> {
+        let pins = self.gc_pin_network_values(args.iter().cloned());
+        let outcome = self.with_form_data_observation(|core| {
+            for value in &args {
+                core.json_observe_reachable_value(value)?;
+            }
+            // The loader preserves its normal conservative collection guard
+            // while the caller's execution is suspended. The scoped pins keep
+            // parsed rows live across all first-use callbacks without arming
+            // that module loop using only a subset of its caller's roots.
+            let intrinsics = core.form_data_intrinsics(module)?;
+            let callee = core.form_data_intrinsic_member(intrinsics, method)?;
+            let key = RuntimePropertyKey::String(JsString::from(method));
+            core.json_observe_label(core.own_stored_runtime_property_label(intrinsics, &key))?;
+            let label = core.json_parse_context_label()?;
+            core.preflight_inline_method_call_with_argument_label(
+                module,
+                &callee,
+                args.len(),
+                Some(&label),
+            )?;
+            let outcome = core.with_gc_nested_request(vec![Value::Object(intrinsics)], |core| {
+                core.invoke_inline_method_call_with_argument_label_preflighted(
+                    module,
+                    callee,
+                    Value::Undefined,
+                    args,
+                    Some(label),
+                )
+            });
+            if let Err(error) = &outcome
+                && Self::js_catchable_error_name(error).is_none()
+                && !matches!(error, InterpreterError::UncaughtException { .. })
+            {
+                return outcome.map(|(value, _)| value);
+            }
+            // Observe callback failures before the outer read scope seals
+            // their label, as well as the successful returned row/object.
+            core.observe_scoped_callback_result()?;
+            let (value, label) = outcome?;
+            core.json_observe_label(label)?;
+            core.json_observe_reachable_value(&value)?;
+            Ok(value)
+        });
+        self.gc_unpin_network_values(pins);
+        outcome
+    }
+
+    pub(super) fn seed_native_web_constructor_globals(
+        &mut self,
+        global: ObjectId,
+    ) -> Result<(), InterpreterError> {
+        for name in ["File", "FormData"] {
+            self.set_object_property(
+                global,
+                name.to_string(),
+                Value::Accessor {
+                    get: Some(Arc::new(Value::BuiltinFunction(
+                        BuiltinFunction::native_web_constructor_accessor(name, global, false),
+                    ))),
+                    set: Some(Arc::new(Value::BuiltinFunction(
+                        BuiltinFunction::native_web_constructor_accessor(name, global, true),
+                    ))),
+                },
+            )?;
+            self.set_own_property_attributes(
+                global,
+                &RuntimePropertyKey::String(JsString::from(name)),
+                NON_ENUMERABLE_DATA_ATTRIBUTES,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn native_web_constructor_owner(
+        &self,
+        builtin: &BuiltinFunction,
+    ) -> Result<(&'static str, ObjectId), InterpreterError> {
+        let name = match builtin.module_specifier.0.as_deref() {
+            Some("File") => "File",
+            Some("FormData") => "FormData",
+            _ => {
+                return Err(InterpreterError::InternalError {
+                    details: "unknown lazy native web constructor".to_string(),
+                });
+            }
+        };
+        let global = builtin
+            .bound_object
+            .map(ObjectId)
+            .filter(|global| self.realm_global_object == Some(*global))
+            .ok_or_else(|| InterpreterError::InternalError {
+                details: "lazy native web constructor has no authenticated realm global"
+                    .to_string(),
+            })?;
+        Ok((name, global))
+    }
+
+    fn native_web_constructor_attributes(
+        &self,
+        global: ObjectId,
+        name: &'static str,
+    ) -> Option<PropertyAttributes> {
+        let key = RuntimePropertyKey::String(JsString::from(name));
+        let object = self.heap.get(global.0 as usize)?;
+        let Some(BaselineSymbolProperty::Accessor { get, set }) =
+            object.own_runtime_property_descriptor(&key)
+        else {
+            return None;
+        };
+        (get == Some(Value::BuiltinFunction(
+            BuiltinFunction::native_web_constructor_accessor(name, global, false),
+        )) && set
+            == Some(Value::BuiltinFunction(
+                BuiltinFunction::native_web_constructor_accessor(name, global, true),
+            )))
+        .then(|| object.own_property_attributes(&key))
+    }
+
+    pub(super) fn native_web_constructor_getter(
+        &mut self,
+        module: &Ir3Module,
+        builtin: &BuiltinFunction,
+    ) -> Result<Value, InterpreterError> {
+        self.with_form_data_observation(|core| {
+            let (name, global) = core.native_web_constructor_owner(builtin)?;
+            let intrinsics = core.form_data_intrinsics(Some(module))?;
+            let value = core.form_data_intrinsic_member(intrinsics, name)?;
+            let key = RuntimePropertyKey::String(JsString::from(name));
+            core.json_observe_label(core.own_stored_runtime_property_label(intrinsics, &key))?;
+            // A captured getter remains usable after deletion or replacement,
+            // but must never resurrect or overwrite the guest's global. A
+            // non-configurable accessor remains readable without memoization.
+            if let Some(mut attributes) = core.native_web_constructor_attributes(global, name)
+                && attributes.configurable
+            {
+                attributes.writable = true;
+                core.json_store_parsed_property(global, JsString::from(name), value.clone())?;
+                core.set_own_property_attributes(global, &key, attributes)?;
+            }
+            Ok(value)
+        })
+    }
+
+    pub(super) fn native_web_constructor_setter(
+        &mut self,
+        builtin: &BuiltinFunction,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        let observation =
+            self.begin_property_observation((args.count != 0).then_some(args.start))?;
+        let outcome = (|| {
+            let (name, global) = self.native_web_constructor_owner(builtin)?;
+            let Some(mut attributes) = self.native_web_constructor_attributes(global, name) else {
+                return Ok(Value::Undefined);
+            };
+            if !attributes.configurable {
+                return Err(InterpreterError::TypeError {
+                    expected: "configurable native web constructor global".to_string(),
+                    got: format!("non-configurable {name}"),
+                });
+            }
+            let value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+            self.json_observe_reachable_value(&value)?;
+            attributes.writable = true;
+            // Assignment before first access replaces the lazy accessor
+            // directly, without initializing either source-backed class.
+            self.json_store_parsed_property(global, JsString::from(name), value)?;
+            self.set_own_property_attributes(
+                global,
+                &RuntimePropertyKey::String(JsString::from(name)),
+                attributes,
+            )?;
+            Ok(Value::Undefined)
+        })();
+        self.finish_property_read_observation(observation, outcome)
+    }
+}

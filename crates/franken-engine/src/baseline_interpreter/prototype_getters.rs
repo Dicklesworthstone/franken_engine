@@ -19,7 +19,7 @@ use super::*;
 /// are real own properties of the prototype, installed when it is created.
 /// The [`SPECIES_GETTER_KEY`] rows are the constructors' own
 /// `get [Symbol.species]` (bd-9vouw.278), installed on the constructor.
-pub(super) const PROTOTYPE_GETTERS: [(&str, &str, &str); 85] = [
+pub(super) const PROTOTYPE_GETTERS: [(&str, &str, &str); 87] = [
     // Annex B.2.2.1 (bd-9vouw.284): the one accessor here with a setter
     // ([`InterpreterCore::prototype_accessor_setter`]). Ordinary `o.__proto__`
     // reads and writes keep their direct path while they reach it.
@@ -90,12 +90,14 @@ pub(super) const PROTOTYPE_GETTERS: [(&str, &str, &str); 85] = [
     ("Response", "url", "get url"),
     ("Response", "ok", "get ok"),
     ("Response", "headers", "get headers"),
+    ("Response", "body", "get body"),
     ("Response", "bodyUsed", "get bodyUsed"),
     ("Response", "redirected", "get redirected"),
     ("Response", "type", "get type"),
     ("Request", "url", "get url"),
     ("Request", "method", "get method"),
     ("Request", "headers", "get headers"),
+    ("Request", "body", "get body"),
     ("Request", "bodyUsed", "get bodyUsed"),
     ("Request", "redirect", "get redirect"),
     ("Request", "signal", "get signal"),
@@ -436,9 +438,15 @@ impl InterpreterCore {
             return Ok(value);
         }
         if owner == "Response" {
+            if matches!(key, "body" | "bodyUsed") {
+                return self.fetch_stream_body_getter(module, id, key);
+            }
             return self.fetch_response_getter(id, key);
         }
         if owner == "Request" {
+            if matches!(key, "body" | "bodyUsed") {
+                return self.fetch_stream_body_getter(module, id, key);
+            }
             return self.fetch_request_getter(id, key);
         }
         if owner == "TextEncoder" && key == "encoding" {

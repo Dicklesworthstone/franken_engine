@@ -21,6 +21,8 @@ pub(in crate::baseline_interpreter) struct FetchRequestSlots {
     // A null body remains reusable; an empty non-null body is consumable.
     pub body: Option<Vec<u8>>,
     pub body_used: bool,
+    #[serde(default)]
+    pub body_stream: Option<ObjectId>,
     pub redirect: FetchRedirectMode,
     pub signal: ObjectId,
     #[serde(default, skip_serializing_if = "JsString::is_empty")]
@@ -363,6 +365,7 @@ impl InterpreterCore {
                     headers: ObjectId(0),
                     body: None,
                     body_used: false,
+                    body_stream: None,
                     redirect: FetchRedirectMode::Follow,
                     signal: ObjectId(0),
                     integrity: JsString::empty(),
@@ -404,6 +407,9 @@ impl InterpreterCore {
             }
             let inherits_body = matches!(init.body, Value::Null | Value::Undefined);
             if inherits_body {
+                if let Some(source) = source {
+                    self.ensure_fetch_body_usable(module, source)?;
+                }
                 if slots.body_used {
                     return Err(fetch_type_error("an unused Request body"));
                 }
@@ -411,6 +417,7 @@ impl InterpreterCore {
                 let (body, content_type) = self.fetch_request_body(module, init.body, scratch)?;
                 slots.body = body;
                 slots.body_used = false;
+                slots.body_stream = None;
                 if let Some(content_type) = content_type
                     && !fields.iter().any(|(name, _)| name == "content-type")
                 {
@@ -430,8 +437,21 @@ impl InterpreterCore {
                 self.json_observe_reachable_value(&Value::Object(signal))?;
             }
             slots.signal = self.alloc_fetch_dependent_signal(source_signal)?;
+            self.gc_pin_network_values([Value::Object(slots.signal)]);
             let label = self.json_parse_context_label()?;
             self.join_object_mutation_label(slots.signal, &label)?;
+            if inherits_body
+                && slots.body.is_some()
+                && let (Some(source), Some(module)) = (source, module)
+            {
+                // Request construction transfers through an identity proxy,
+                // even if the source's byte stream has never been observed.
+                // Promote before accounting the transfer so the original's
+                // buffered bytes are released exactly once.
+                self.fetch_stream_body_getter(module, source, "body")?;
+                slots.body_stream = self.fetch_body_stream_id(source)?;
+                slots.body = Some(Vec::new());
+            }
             let transferred_bytes = if inherits_body && source.is_some() {
                 slots.body.as_ref().map(Vec::len)
             } else {
@@ -443,6 +463,7 @@ impl InterpreterCore {
             self.join_into_pending_hostcall_result_label(Some(label.clone()))?;
             if let (Some(source), Some(bytes)) = (source, transferred_bytes) {
                 self.join_object_mutation_label(source, &label)?;
+                self.transfer_fetch_body_stream(module, source, request, &label)?;
                 self.mutate_heap(|heap| {
                     if let Some(HostObjectSlots::FetchRequest(slots)) =
                         heap[source.0 as usize].host_slots.as_deref_mut()
@@ -621,13 +642,24 @@ impl InterpreterCore {
             let result = (|| {
                 if method == "clone" {
                     let id = id.ok_or_else(|| fetch_type_error("a Request receiver"))?;
-                    return core.clone_fetch_request(id, &label).map(Value::Object);
+                    core.ensure_fetch_body_usable(Some(module), id)?;
+                    let copy = core.clone_fetch_request(id, &label)?;
+                    core.gc_pin_network_values([Value::Object(copy)]);
+                    core.clone_fetch_body_stream(Some(module), id, copy, &label)?;
+                    return Ok(Value::Object(copy));
                 }
                 let promise = core.create_promise()?;
                 owned_promise = Some(promise);
                 core.gc_pin_network_values([Value::Promise(promise.0)]);
                 let completed = match id {
-                    Some(id) => core.consume_fetch_body_promise(module, id, method, promise, label),
+                    Some(id) => core.consume_fetch_body_promise(
+                        module,
+                        id,
+                        method,
+                        promise,
+                        label,
+                        &mut resolution_committed,
+                    ),
                     None => core.complete_fetch_promise(
                         Some(module),
                         promise,
@@ -635,7 +667,7 @@ impl InterpreterCore {
                         label,
                     ),
                 };
-                resolution_committed = completed.is_ok();
+                resolution_committed |= completed.is_ok();
                 completed
             })();
             let result = core.finish_fetch_object_result(result);

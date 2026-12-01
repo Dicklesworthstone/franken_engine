@@ -14294,10 +14294,16 @@ impl InterpreterCore {
                         }
                         HostObjectSlots::FetchResponse(response) => {
                             visit_child(response.headers);
+                            if let Some(stream) = response.body_stream {
+                                visit_child(stream);
+                            }
                         }
                         HostObjectSlots::FetchRequest(request) => {
                             visit_child(request.headers);
                             visit_child(request.signal);
+                            if let Some(stream) = request.body_stream {
+                                visit_child(stream);
+                            }
                         }
                         HostObjectSlots::FetchHeadersIterator(iterator) => {
                             visit_child(iterator.headers);

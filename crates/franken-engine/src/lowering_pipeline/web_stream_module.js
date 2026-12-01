@@ -758,7 +758,7 @@
   // standard, a slow branch can therefore accumulate data from a fast sibling.
   // The private reader intentionally keeps the original stream locked even
   // after completion. No public getReader/read/enqueue override participates.
-  function teeReadable(source) {
+  function teeReadable(source, cloneChunk) {
     const s = get(streams, source, 'ReadableStream');
     if (s.byte) return teeBytes(source, s);
     const reader = new ReadableStreamDefaultReader(source);
@@ -781,10 +781,11 @@
       // cleanup result, not this synchronous close of a pending upstream read.
       if (!cancelled1 || !cancelled2) cancellation.resolve();
     }
-    function failBranches(error) {
+    function failBranches(error, cancelSource) {
       reading = false; ended = true;
       errorReadable(first, error); errorReadable(second, error);
-      if (!cancelled1 || !cancelled2) cancellation.resolve();
+      if (cancelSource) cancellation.resolve(cancelReadable(s, error));
+      else if (!cancelled1 || !cancelled2) cancellation.resolve();
     }
     function pullBranches() {
       if (ended || (cancelled1 && cancelled2)) return resolved();
@@ -797,8 +798,16 @@
         // a queued close, in contrast, must not discard the final chunk.
         then(resolved(), function () {
           readAgain = false;
+          let secondValue = item.value;
+          if (!cancelled2 && cloneChunk !== undefined) {
+            // Fetch's specification-facing tee clones the second branch.
+            // Its native caller supplies the authenticated structuredClone
+            // intrinsic; public stream.tee() still shares default chunks.
+            try { secondValue = apply(cloneChunk, undefined, [secondValue]); }
+            catch (error) { failBranches(error, true); return; }
+          }
           if (!cancelled1 && canEnqueue(first)) enqueue(first, item.value);
-          if (!cancelled2 && canEnqueue(second)) enqueue(second, item.value);
+          if (!cancelled2 && canEnqueue(second)) enqueue(second, secondValue);
           reading = false;
           if (readAgain) pullBranches();
         });
@@ -995,6 +1004,155 @@
   const readableValues = ReadableStream.prototype.values;
   property(ReadableStream.prototype, asyncIteratorKey, readableValues);
   completionGetter(ReadableStream.prototype, streams, 'ReadableStream');
+
+  // The native Fetch body owns one canonical stream once exposed. These
+  // operations are retained privately by the native loader, never installed
+  // on a public constructor, prototype or namespace. They consult the same
+  // WeakMap state as readers, cancellation, piping and teeing, so native body
+  // readers cannot bypass a guest-held lock or resurrect consumed bytes.
+  function fetchBodyUsable(value) {
+    const s = get(streams, value, 'ReadableStream');
+    if (s.reader !== undefined || s.disturbed) throw invalid('Body is unusable');
+    return s;
+  }
+  function createFetchBody(value, alreadyUsed) {
+    if (apply(typedName, value, []) !== 'Uint8Array') throw invalid('Expected Uint8Array body bytes');
+    // The native caller transfers ownership of this unpublished payload.
+    // A default read can move its final allocation; partial BYOB reads copy
+    // directly into the destination rather than allocating an entire chunk.
+    let bytes = viewInfo(value), offset = 0, state;
+    const source = create(null), config = create(null);
+    source.type = 'bytes'; config.highWaterMark = 0;
+    source.pull = function () {
+      if (bytes === undefined) return;
+      let count = bytes.length - offset;
+      const into = state.pullIntos.head;
+      if (count !== 0) {
+        if (count > 65536) count = 65536;
+        if (into !== undefined) {
+          const d = into.value;
+          if (count > d.length - d.filled) count = d.length - d.filled;
+          apply(copyBytes, new Bytes(d.buffer, d.offset + d.filled, count),
+            [new Bytes(bytes.buffer, bytes.offset + offset, count)]);
+          offset += count;
+          respondBytes(state, count);
+        } else {
+          const last = count === bytes.length - offset;
+          const chunk = last ? new Bytes(bytes.buffer, bytes.offset + offset, count) :
+            byteValue(cloneBytes(bytes.buffer, bytes.offset + offset, count));
+          offset += count;
+          enqueueByte(state, chunk);
+        }
+      }
+      if (offset === bytes.length) {
+        bytes = undefined;
+        closeByte(state);
+        // Closing alone does not settle an outstanding BYOB descriptor,
+        // including a final partial min-read or an empty body's first read.
+        if (state.pullIntos.length !== 0) respondBytes(state, 0);
+      }
+    };
+    source.cancel = function () { bytes = undefined; };
+    const stream = new ReadableStream(source, config);
+    state = get(streams, stream, 'ReadableStream');
+    if (alreadyUsed === true) {
+      bytes = undefined; closeByte(state);
+      const reader = new ReadableStreamDefaultReader(stream);
+      read(get(readers, reader, 'ReadableStreamDefaultReader'));
+    }
+    return stream;
+  }
+  function fetchBodyChunk(value) {
+    // Buffer is a Uint8Array too. Other views, proxies and tag spoofs are
+    // rejected without invoking .buffer/.byteOffset/.byteLength getters.
+    // Shared Uint8Array backing is valid for Fetch's read-all-bytes operation.
+    if (apply(typedName, value, []) !== 'Uint8Array') throw invalid('Received non-Uint8Array chunk');
+    const buffer = apply(typedBuffer, value, []), offset = apply(typedOffset, value, []);
+    const length = apply(typedLength, value, []);
+    return cloneBytes(buffer, offset, length);
+  }
+  function consumeFetchBody(stream, complete, owner, method, promise) {
+    const chunks = queue();
+    let total = 0, r, finished = false;
+    function finish(success, value) {
+      if (finished) return;
+      finished = true; clear(chunks);
+      // Drop the continuation's retained state before publishing the result.
+      // The shared native callable is not registered separately for each body.
+      const callback = complete, receiver = owner, target = promise;
+      complete = undefined; owner = undefined; promise = undefined;
+      apply(callback, undefined, [receiver, method, target, success, value]);
+    }
+    function fail(error) { finish(false, error); }
+    function collect() {
+      if (chunks.length === 1) return byteValue(shift(chunks));
+      const bytes = new Bytes(total);
+      let offset = 0;
+      while (chunks.length !== 0) {
+        const chunk = shift(chunks);
+        apply(copyBytes, bytes, [byteValue(chunk), offset]); offset += chunk.length;
+      }
+      return bytes;
+    }
+    function step() {
+      let failed = false, failure, pending;
+      try {
+        pending = read(r, function (item) {
+          if (item.done) return;
+          // Snapshot at the read-request's chunk step, before a producer can
+          // reuse or mutate its view. A rejection must not escape through an
+          // underlying source's enqueue call or leave its read unsettled.
+          try {
+            const chunk = fetchBodyChunk(item.value);
+            if (chunk.length > 9007199254740991 - total) throw new NativeRangeError('Fetch body is too large');
+            if (chunk.length !== 0) { push(chunks, chunk, chunk.length); total += chunk.length; }
+          } catch (error) { failed = true; failure = error; }
+        });
+      } catch (error) { then(resolved(), function () { fail(error); }); return; }
+      then(pending, function (item) {
+        if (failed) { fail(failure); return; }
+        if (!item.done) { step(); return; }
+        let bytes;
+        try { bytes = collect(); } catch (error) { fail(error); return; }
+        finish(true, bytes);
+      }, fail);
+    }
+    try {
+      fetchBodyUsable(stream);
+      const reader = new ReadableStreamDefaultReader(stream);
+      r = get(readers, reader, 'ReadableStreamDefaultReader');
+      // Fetch retains this reader lock after success or failure. Starting the
+      // first read now makes bodyUsed true before the native method returns;
+      // completion always runs through a Promise job, including empty bodies.
+      step();
+    } catch (error) { then(resolved(), function () { fail(error); }); }
+  }
+  function fetchBodyStream(operation, value, extra, owner, method, promise) {
+    if (operation === 'create') return createFetchBody(value, extra);
+    if (operation === 'state') {
+      const s = get(streams, value, 'ReadableStream');
+      return (s.reader !== undefined ? 1 : 0) + (s.disturbed ? 2 : 0) +
+        (s.state === 'errored' ? 4 : 0) + (s.state === 'closed' ? 8 : 0);
+    }
+    if (operation === 'consume') return consumeFetchBody(value, extra, owner, method, promise);
+    if (operation === 'tee') {
+      fetchBodyUsable(value);
+      if (typeof extra !== 'function') throw invalid('Missing Fetch clone intrinsic');
+      return teeReadable(value, extra);
+    }
+    if (operation === 'transfer') {
+      fetchBodyUsable(value);
+      const proxy = new TransformStream();
+      const t = get(transforms, proxy, 'TransformStream');
+      handled(pipe(value, t.writable, pipeOptions(undefined)));
+      return t.readable;
+    }
+    if (operation === 'error') {
+      errorReadable(get(streams, value, 'ReadableStream'), extra);
+      return;
+    }
+    throw invalid('Unknown Fetch body operation');
+  }
 
   // A queued write remains counted while its sink callback is in flight.
   // Only one callback is active; erroring waits for it (and start) before
@@ -1499,5 +1657,6 @@
     // mutable prototypes, constructor bindings and Symbol.toStringTag.
     '\u0000franken-engine/readable-stream-brand': function (value) {
       return apply(weakGet, streams, [value]) !== undefined;
-    } };
+    },
+    '\u0000franken-engine/fetch-body-stream': fetchBodyStream };
 })()

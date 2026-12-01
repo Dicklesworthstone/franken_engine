@@ -2,6 +2,7 @@ use super::*;
 
 const CONSOLE_MODULE_KEY: &str = "\0franken-engine/native-console";
 const READABLE_STREAM_BRAND_KEY: &str = "\0franken-engine/readable-stream-brand";
+const FETCH_BODY_STREAM_KEY: &str = "\0franken-engine/fetch-body-stream";
 
 impl InterpreterCore {
     pub(super) fn allocate_readable_with_state(
@@ -9380,9 +9381,19 @@ impl InterpreterCore {
                                 &mut frontier,
                                 &mut queued,
                             );
+                            if let Some(stream) = response.body_stream {
+                                Self::queue_object_id_from_value(
+                                    &Value::Object(stream),
+                                    &mut frontier,
+                                    &mut queued,
+                                );
+                            }
                         }
                         HostObjectSlots::FetchRequest(request) => {
-                            for id in [request.headers, request.signal] {
+                            for id in [Some(request.headers), Some(request.signal), request.body_stream]
+                                .into_iter()
+                                .flatten()
+                            {
                                 Self::queue_object_id_from_value(
                                     &Value::Object(id),
                                     &mut frontier,
@@ -15923,37 +15934,32 @@ impl InterpreterCore {
                             details: "native stream factory exported a non-object".to_string(),
                         });
                     };
-                    let key = RuntimePropertyKey::String(JsString::from(READABLE_STREAM_BRAND_KEY));
-                    let predicate = match self
-                        .heap
-                        .get(exports.0 as usize)
-                        .and_then(|object| object.own_runtime_property_descriptor(&key))
-                    {
-                        Some(BaselineSymbolProperty::Data(predicate))
-                            if predicate.is_callable() =>
+                    for name in [READABLE_STREAM_BRAND_KEY, FETCH_BODY_STREAM_KEY] {
+                        let key = RuntimePropertyKey::String(JsString::from(name));
+                        let predicate = match self
+                            .heap
+                            .get(exports.0 as usize)
+                            .and_then(|object| object.own_runtime_property_descriptor(&key))
                         {
-                            predicate
-                        }
-                        _ => {
-                            return Err(InterpreterError::InternalError {
-                                details:
-                                    "native stream factory omitted its private brand predicate"
+                            Some(BaselineSymbolProperty::Data(predicate))
+                                if predicate.is_callable() =>
+                            {
+                                predicate
+                            }
+                            _ => {
+                                return Err(InterpreterError::InternalError {
+                                    details: "native stream factory omitted its private protocol"
                                         .to_string(),
+                                });
+                            }
+                        };
+                        // Capture private algorithms before any export escapes.
+                        self.json_store_parsed_property(carrier, JsString::from(name), predicate)?;
+                        if !self.remove_object_property(*exports, name)? {
+                            return Err(InterpreterError::InternalError {
+                                details: "native stream protocol could not be hidden".to_string(),
                             });
                         }
-                    };
-                    // Retain the authenticated closure before removing its
-                    // temporary factory export. The carrier is never public.
-                    self.json_store_parsed_property(
-                        carrier,
-                        JsString::from(READABLE_STREAM_BRAND_KEY),
-                        predicate,
-                    )?;
-                    if !self.remove_object_property(*exports, READABLE_STREAM_BRAND_KEY)? {
-                        return Err(InterpreterError::InternalError {
-                            details: "native stream brand predicate could not be hidden"
-                                .to_string(),
-                        });
                     }
                 }
                 // These submodules retain their original objects even when

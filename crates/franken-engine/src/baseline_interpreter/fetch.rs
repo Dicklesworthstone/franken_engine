@@ -5,7 +5,8 @@
 //! path for each hop. Received Location and status carry the network source label,
 //! so following requires the existing IFC policy to authorize the next sink.
 //! Native Request objects share the same buffered body and authorization path.
-//! Streaming bodies are not yet supported.
+//! Exposed bodies share the canonical Web Streams lifecycle. ReadableStream
+//! input bodies are not yet supported.
 //! Request header values are restricted to ASCII because the shared native
 //! sender frames String headers as UTF-8; received headers preserve Latin-1.
 //! Fetch Standard: https://fetch.spec.whatwg.org/#body-mixin
@@ -21,6 +22,7 @@ mod local_url_codec;
 mod mime;
 mod objects;
 mod request;
+mod streams;
 
 pub(super) use objects::FetchHeadersIteratorSlots;
 pub(super) use request::{FetchRequestSlots, REQUEST_METHODS};
@@ -49,6 +51,7 @@ struct FetchRequestControl {
 
 enum FetchRequestDispatch {
     Immediate(Value),
+    Pending,
     Local {
         result: Result<Value, InterpreterError>,
         signal: ObjectId,
@@ -96,6 +99,10 @@ pub(super) struct FetchResponseSlots {
     // None is a null body. Some(empty) is an empty but consumable body.
     pub body: Option<Vec<u8>>,
     pub body_used: bool,
+    // Once materialized, the canonical stream owns the bytes. `body` keeps
+    // only the null/non-null distinction until a private read completes.
+    #[serde(default)]
+    pub body_stream: Option<ObjectId>,
     #[serde(default)]
     pub redirected: bool,
     #[serde(default = "default_fetch_response_type")]
@@ -471,28 +478,31 @@ impl InterpreterCore {
                     let init = core.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
                     let request = core.prepare_fetch_request(module, input, init, &mut scratch)?;
                     core.gc_pin_network_values([Value::Object(request)]);
-                    core.send_fetch_request_object(request, &mut scratch)
+                    if core.fetch_body_stream_id(request)?.is_some() {
+                        let module = module.ok_or_else(|| InterpreterError::InternalError {
+                            details: "Fetch stream upload requires its executing module"
+                                .to_string(),
+                        })?;
+                        let signal = core.heap[request.0 as usize]
+                            .fetch_request_slots()
+                            .expect("authenticated Request")
+                            .signal;
+                        core.check_fetch_abort_signal(signal)?;
+                        let label = core.json_parse_context_label()?.join(&Label::Internal);
+                        // The private protocol can enqueue before a fallible
+                        // call epilogue returns. Preserve its Promise target.
+                        resolution_committed = true;
+                        core.start_fetch_stream_read(module, request, "@fetch", promise, &label)?;
+                        return Ok(FetchRequestDispatch::Pending);
+                    }
+                    core.send_fetch_request_object(request, &mut scratch, false)
                 })();
                 let label = core.json_parse_context_label()?.join(&Label::Internal);
-                match request_result {
-                    Ok(FetchRequestDispatch::Local { result, signal }) => {
-                        core.schedule_local_fetch_completion(promise, result, signal, label)?;
-                        Ok(Value::Promise(promise.0))
-                    }
-                    result => {
-                        let result = result.map(|dispatch| match dispatch {
-                            FetchRequestDispatch::Immediate(value) => value,
-                            FetchRequestDispatch::Local { .. } => {
-                                unreachable!("local dispatch handled above")
-                            }
-                        });
-                        core.complete_fetch_promise(module, promise, result, label)
-                    }
-                }
+                core.finish_fetch_request_dispatch(module, promise, request_result, label)
             })();
             core.json_release_temporary(scratch);
             core.gc_unpin_network_values(pins);
-            resolution_committed = completed.is_ok();
+            resolution_committed |= completed.is_ok();
             completed
         });
         let cleanup = if outcome.is_err() && !resolution_committed {
@@ -514,6 +524,7 @@ impl InterpreterCore {
         &mut self,
         request: ObjectId,
         scratch: &mut u64,
+        already_disturbed: bool,
     ) -> Result<FetchRequestDispatch, InterpreterError> {
         self.json_observe_reachable_value(&Value::Object(request))?;
         let slots = self.heap[request.0 as usize]
@@ -523,7 +534,7 @@ impl InterpreterCore {
         self.check_fetch_abort_signal(signal)?;
         let object = &self.heap[request.0 as usize];
         let slots = object.fetch_request_slots().expect("authenticated Request");
-        if slots.body_used {
+        if slots.body_used && !already_disturbed {
             return Err(fetch_type_error("an unused Request body"));
         }
         let headers_id = slots.headers;
@@ -664,6 +675,26 @@ impl InterpreterCore {
             self.remove_pending_promise_at_execution_boundary(promise)?;
         }
         Ok(())
+    }
+
+    fn finish_fetch_request_dispatch(
+        &mut self,
+        module: Option<&Ir3Module>,
+        promise: crate::promise_model::PromiseHandle,
+        result: Result<FetchRequestDispatch, InterpreterError>,
+        label: Label,
+    ) -> Result<Value, InterpreterError> {
+        match result {
+            Ok(FetchRequestDispatch::Pending) => Ok(Value::Promise(promise.0)),
+            Ok(FetchRequestDispatch::Local { result, signal }) => {
+                self.schedule_local_fetch_completion(promise, result, signal, label)?;
+                Ok(Value::Promise(promise.0))
+            }
+            Ok(FetchRequestDispatch::Immediate(value)) => {
+                self.complete_fetch_promise(module, promise, Ok(value), label)
+            }
+            Err(error) => self.complete_fetch_promise(module, promise, Err(error), label),
+        }
     }
 
     fn complete_fetch_promise(
@@ -1115,6 +1146,7 @@ impl InterpreterCore {
                     headers: ObjectId(0),
                     body,
                     body_used: false,
+                    body_stream: None,
                     redirected: redirect_count != 0,
                     response_type: default_fetch_response_type(),
                 },
@@ -1251,13 +1283,24 @@ impl InterpreterCore {
             let result = (|| {
                 if method == "clone" {
                     let id = id.ok_or_else(|| fetch_type_error("a Response receiver"))?;
-                    return core.clone_fetch_response(id, &label).map(Value::Object);
+                    core.ensure_fetch_body_usable(Some(module), id)?;
+                    let copy = core.clone_fetch_response(id, &label)?;
+                    core.gc_pin_network_values([Value::Object(copy)]);
+                    core.clone_fetch_body_stream(Some(module), id, copy, &label)?;
+                    return Ok(Value::Object(copy));
                 }
                 let promise = core.create_promise()?;
                 owned_promise = Some(promise);
                 core.gc_pin_network_values([Value::Promise(promise.0)]);
                 let completed = match id {
-                    Some(id) => core.consume_fetch_body_promise(module, id, method, promise, label),
+                    Some(id) => core.consume_fetch_body_promise(
+                        module,
+                        id,
+                        method,
+                        promise,
+                        label,
+                        &mut resolution_committed,
+                    ),
                     None => core.complete_fetch_promise(
                         Some(module),
                         promise,
@@ -1265,7 +1308,7 @@ impl InterpreterCore {
                         label,
                     ),
                 };
-                resolution_committed = completed.is_ok();
+                resolution_committed |= completed.is_ok();
                 completed
             })();
             // clone() fails synchronously. Seal the observed body state into
@@ -1293,7 +1336,16 @@ impl InterpreterCore {
         method: &str,
         promise: crate::promise_model::PromiseHandle,
         label: Label,
+        resolution_committed: &mut bool,
     ) -> Result<Value, InterpreterError> {
+        if self.fetch_body_stream_id(id)?.is_some() {
+            *resolution_committed = true;
+            let scheduled = self.start_fetch_stream_read(module, id, method, promise, &label);
+            return match scheduled {
+                Ok(()) => Ok(Value::Promise(promise.0)),
+                Err(error) => self.complete_fetch_promise(Some(module), promise, Err(error), label),
+            };
+        }
         let defer_conversion = matches!(method, "blob" | "formData")
             && match self.heap[id.0 as usize].host_slots.as_deref() {
                 Some(HostObjectSlots::FetchResponse(slots)) => {
@@ -1803,6 +1855,7 @@ mod tests {
                 headers: ObjectId(0),
                 body,
                 body_used: false,
+                body_stream: None,
                 redirected: false,
                 response_type: default_fetch_response_type(),
             },

@@ -5459,6 +5459,9 @@ impl InterpreterCore {
             BuiltinFunctionKind::FetchLocalResponseComplete => {
                 self.complete_local_fetch_task(module, args)
             }
+            BuiltinFunctionKind::FetchBodyStreamComplete => {
+                self.complete_fetch_stream_read(module, args)
+            }
             BuiltinFunctionKind::FetchRequestMethod => {
                 self.dispatch_fetch_request_method(module, builtin, args, receiver, receiver_register)
             }

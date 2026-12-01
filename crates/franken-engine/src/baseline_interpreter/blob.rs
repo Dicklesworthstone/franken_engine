@@ -352,7 +352,7 @@ impl InterpreterCore {
     }
 
     /// The `blob` slot of `value`, if it is a blob.
-    fn blob_data(&self, value: &Value) -> Option<&BlobData> {
+    pub(super) fn blob_data(&self, value: &Value) -> Option<&BlobData> {
         match value {
             Value::Object(id) => self.heap.get(id.0 as usize)?.blob.as_deref(),
             _ => None,

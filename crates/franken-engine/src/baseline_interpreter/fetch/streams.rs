@@ -1,0 +1,409 @@
+//! Fetch owns a canonical Web Stream once its body is exposed. The private
+//! factory protocol reads the same lock, disturbance and queue state as public
+//! readers, BYOB, tee and pipe operations; guest properties are never consulted.
+
+use super::*;
+
+const BODY_PROTOCOL: &str = "\0franken-engine/fetch-body-stream";
+const STREAM_FACTORY: &str = "\0franken-engine/native-stream/web";
+
+impl InterpreterCore {
+    fn fetch_body_parts(
+        &self,
+        id: ObjectId,
+    ) -> Result<(&Option<Vec<u8>>, bool, Option<ObjectId>), InterpreterError> {
+        match self
+            .heap
+            .get(id.0 as usize)
+            .and_then(|object| object.host_slots.as_deref())
+        {
+            Some(HostObjectSlots::FetchResponse(slots)) => {
+                Ok((&slots.body, slots.body_used, slots.body_stream))
+            }
+            Some(HostObjectSlots::FetchRequest(slots)) => {
+                Ok((&slots.body, slots.body_used, slots.body_stream))
+            }
+            _ => Err(fetch_type_error("a Request or Response body")),
+        }
+    }
+
+    pub(in crate::baseline_interpreter) fn fetch_body_stream_id(
+        &self,
+        id: ObjectId,
+    ) -> Result<Option<ObjectId>, InterpreterError> {
+        self.fetch_body_parts(id).map(|(_, _, stream)| stream)
+    }
+
+    fn set_fetch_body_stream(&mut self, id: ObjectId, stream: ObjectId) {
+        self.mutate_heap(|heap| match heap[id.0 as usize].host_slots.as_deref_mut() {
+            Some(HostObjectSlots::FetchResponse(slots)) => slots.body_stream = Some(stream),
+            Some(HostObjectSlots::FetchRequest(slots)) => slots.body_stream = Some(stream),
+            _ => unreachable!("authenticated Fetch body"),
+        });
+        self.gc_write_barrier(id);
+    }
+
+    fn fetch_stream_operation(
+        &mut self,
+        module: Option<&Ir3Module>,
+        arguments: Vec<Value>,
+    ) -> Result<Value, InterpreterError> {
+        let module = module.ok_or_else(|| InterpreterError::InternalError {
+            details: "Fetch stream operation requires its executing module".to_string(),
+        })?;
+        self.with_gc_nested_request(arguments.clone(), |core| {
+            core.source_builtin_module(module, NativeBuiltinModule::StreamWeb, None)?;
+            let carrier = core
+                .builtin_prototypes
+                .get(STREAM_FACTORY)
+                .copied()
+                .ok_or_else(|| InterpreterError::InternalError {
+                    details: "native stream factory lost its private carrier".to_string(),
+                })?;
+            let key = RuntimePropertyKey::String(JsString::from(BODY_PROTOCOL));
+            let protocol = core.heap[carrier.0 as usize]
+                .own_runtime_property_value(&key)
+                .filter(Value::is_callable)
+                .ok_or_else(|| InterpreterError::InternalError {
+                    details: "native stream factory lost its Fetch protocol".to_string(),
+                })?;
+            let retained = core.own_stored_runtime_property_label(carrier, &key);
+            core.json_observe_label(retained)?;
+            let label = core.json_parse_context_label()?;
+            core.preflight_inline_method_call_with_argument_label(
+                Some(module),
+                &protocol,
+                arguments.len(),
+                Some(&label),
+            )?;
+            let (result, label) = core.invoke_inline_method_call_with_argument_label_preflighted(
+                Some(module),
+                protocol,
+                Value::Undefined,
+                arguments,
+                Some(label),
+            )?;
+            core.json_observe_label(label)?;
+            core.observe_scoped_callback_result()?;
+            Ok(result)
+        })
+    }
+
+    fn fetch_stream_state(
+        &mut self,
+        module: Option<&Ir3Module>,
+        stream: ObjectId,
+    ) -> Result<i64, InterpreterError> {
+        match self
+            .fetch_stream_operation(module, vec![Value::str("state"), Value::Object(stream)])?
+        {
+            Value::Int(state) => Ok(state),
+            _ => Err(InterpreterError::InternalError {
+                details: "private Fetch stream state is not an integer".to_string(),
+            }),
+        }
+    }
+
+    pub(in crate::baseline_interpreter) fn ensure_fetch_body_usable(
+        &mut self,
+        module: Option<&Ir3Module>,
+        id: ObjectId,
+    ) -> Result<(), InterpreterError> {
+        self.json_observe_reachable_value(&Value::Object(id))?;
+        let (_, used, stream) = self.fetch_body_parts(id)?;
+        // Observe stream state even when the native flag is already set: the
+        // lock/disturbance decision can have acquired newer private provenance.
+        let state = match stream {
+            Some(stream) => self.fetch_stream_state(module, stream)?,
+            None => 0,
+        };
+        if used || state & 3 != 0 {
+            return Err(fetch_type_error("an unlocked, undisturbed Fetch body"));
+        }
+        Ok(())
+    }
+
+    pub(in crate::baseline_interpreter) fn fetch_stream_body_getter(
+        &mut self,
+        module: &Ir3Module,
+        id: ObjectId,
+        name: &str,
+    ) -> Result<Value, InterpreterError> {
+        self.scoped_conversion(|core| {
+            let pins = core.gc_pin_network_values([Value::Object(id)]);
+            let result = (|| {
+                core.json_observe_reachable_value(&Value::Object(id))?;
+                let (body, used, stream) = core.fetch_body_parts(id)?;
+                if name == "bodyUsed" {
+                    let disturbed = match stream {
+                        Some(stream) => core.fetch_stream_state(Some(module), stream)? & 2 != 0,
+                        None => false,
+                    };
+                    return Ok(Value::Bool(used || disturbed));
+                }
+                if let Some(stream) = stream {
+                    return Ok(Value::Object(stream));
+                }
+                let Some(body) = body else {
+                    return Ok(Value::Null);
+                };
+                // A used buffered body can still have an admitted MIME task.
+                // Materialize its closed, locked stream without stealing the
+                // bytes retained by that task.
+                let length = if used { 0 } else { body.len() };
+                core.fetch_charge_bytes(length)?;
+                core.json_reserve_temporary(length as u64)?;
+                let result = (|| {
+                    let bytes = if used {
+                        Vec::new()
+                    } else {
+                        core.fetch_body_parts(id)?
+                            .0
+                            .as_ref()
+                            .expect("non-null body")
+                            .clone()
+                    };
+                    let payload = core.alloc_uint8_array_from_bytes(&bytes)?;
+                    core.gc_pin_network_values([Value::Object(payload)]);
+                    let label = core.json_parse_context_label()?;
+                    core.join_object_mutation_label(payload, &label)?;
+                    core.join_binary_storage_label(payload, &label)?;
+                    let value = core.fetch_stream_operation(
+                        Some(module),
+                        vec![
+                            Value::str("create"),
+                            Value::Object(payload),
+                            Value::Bool(used),
+                        ],
+                    )?;
+                    let Value::Object(stream) = value else {
+                        return Err(InterpreterError::InternalError {
+                            details: "private Fetch stream creation returned a non-object"
+                                .to_string(),
+                        });
+                    };
+                    core.gc_pin_network_values([Value::Object(stream)]);
+                    let label = core.json_parse_context_label()?;
+                    core.join_object_mutation_label(stream, &label)?;
+                    core.join_object_mutation_label(id, &label)?;
+                    // All allocation and guest execution precede publication.
+                    if !used {
+                        core.apply_memory_component_delta(length as u64, 0)?;
+                        core.mutate_heap(|heap| {
+                            match heap[id.0 as usize].host_slots.as_deref_mut() {
+                                Some(HostObjectSlots::FetchResponse(slots)) => {
+                                    slots.body = Some(Vec::new())
+                                }
+                                Some(HostObjectSlots::FetchRequest(slots)) => {
+                                    slots.body = Some(Vec::new())
+                                }
+                                _ => unreachable!("authenticated Fetch body"),
+                            }
+                        });
+                    }
+                    core.set_fetch_body_stream(id, stream);
+                    Ok(Value::Object(stream))
+                })();
+                core.json_release_temporary(length as u64);
+                result
+            })();
+            let result = core.finish_fetch_object_result(result);
+            core.gc_unpin_network_values(pins);
+            result
+        })
+    }
+
+    pub(in crate::baseline_interpreter) fn clone_fetch_body_stream(
+        &mut self,
+        module: Option<&Ir3Module>,
+        original: ObjectId,
+        copy: ObjectId,
+        label: &Label,
+    ) -> Result<(), InterpreterError> {
+        let Some(stream) = self.fetch_body_stream_id(original)? else {
+            return Ok(());
+        };
+        let observed = self.json_parse_context_label()?;
+        let label = self.clone_dominant_label_with_temporary_budget(label, &observed, 0)?;
+        self.join_object_mutation_label(original, &label)?;
+        self.join_object_mutation_label(copy, &label)?;
+        let pair = self.fetch_stream_operation(
+            module,
+            vec![
+                Value::str("tee"),
+                Value::Object(stream),
+                Value::BuiltinFunction(BuiltinFunction::static_hostcall("builtin:StructuredClone")),
+            ],
+        )?;
+        let Value::Object(pair) = pair else {
+            return Err(InterpreterError::InternalError {
+                details: "private Fetch tee returned a non-object".to_string(),
+            });
+        };
+        let left =
+            self.heap[pair.0 as usize].own_runtime_property_value(&RuntimePropertyKey::from("0"));
+        let right =
+            self.heap[pair.0 as usize].own_runtime_property_value(&RuntimePropertyKey::from("1"));
+        let (Some(Value::Object(left)), Some(Value::Object(right))) = (left, right) else {
+            return Err(InterpreterError::InternalError {
+                details: "private Fetch tee omitted its branches".to_string(),
+            });
+        };
+        self.set_fetch_body_stream(original, left);
+        self.set_fetch_body_stream(copy, right);
+        Ok(())
+    }
+
+    pub(in crate::baseline_interpreter) fn transfer_fetch_body_stream(
+        &mut self,
+        module: Option<&Ir3Module>,
+        original: ObjectId,
+        copy: ObjectId,
+        label: &Label,
+    ) -> Result<(), InterpreterError> {
+        let Some(stream) = self.fetch_body_stream_id(original)? else {
+            return Ok(());
+        };
+        let observed = self.json_parse_context_label()?;
+        let label = self.clone_dominant_label_with_temporary_budget(label, &observed, 0)?;
+        self.join_object_mutation_label(original, &label)?;
+        self.join_object_mutation_label(copy, &label)?;
+        let value = self
+            .fetch_stream_operation(module, vec![Value::str("transfer"), Value::Object(stream)])?;
+        let Value::Object(stream) = value else {
+            return Err(InterpreterError::InternalError {
+                details: "private Fetch transfer returned a non-object".to_string(),
+            });
+        };
+        self.set_fetch_body_stream(copy, stream);
+        Ok(())
+    }
+
+    pub(in crate::baseline_interpreter) fn start_fetch_stream_read(
+        &mut self,
+        module: &Ir3Module,
+        id: ObjectId,
+        method: &str,
+        promise: crate::promise_model::PromiseHandle,
+        label: &Label,
+    ) -> Result<(), InterpreterError> {
+        self.ensure_fetch_body_usable(Some(module), id)?;
+        let stream =
+            self.fetch_body_stream_id(id)?
+                .ok_or_else(|| InterpreterError::InternalError {
+                    details: "Fetch stream read has no stream".to_string(),
+                })?;
+        self.join_object_mutation_label(id, label)?;
+        self.join_pending_promise_label(promise, label)?;
+        self.join_into_pending_hostcall_result_label(Some(label.clone()))?;
+        self.fetch_stream_operation(
+            Some(module),
+            vec![
+                Value::str("consume"),
+                Value::Object(stream),
+                Value::BuiltinFunction(BuiltinFunction::new_kind(
+                    BuiltinFunctionKind::FetchBodyStreamComplete,
+                )),
+                Value::Object(id),
+                Value::str(method),
+                Value::Promise(promise.0),
+            ],
+        )?;
+        self.mutate_heap(|heap| match heap[id.0 as usize].host_slots.as_deref_mut() {
+            Some(HostObjectSlots::FetchResponse(slots)) => slots.body_used = true,
+            Some(HostObjectSlots::FetchRequest(slots)) => slots.body_used = true,
+            _ => unreachable!("authenticated Fetch body"),
+        });
+        Ok(())
+    }
+
+    pub(in crate::baseline_interpreter) fn complete_fetch_stream_read(
+        &mut self,
+        module: &Ir3Module,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        let (Value::Object(id), Value::Str(method), Value::Promise(promise), Value::Bool(success)) = (
+            self.arg_or_undefined(args, 0)?,
+            self.arg_or_undefined(args, 1)?,
+            self.arg_or_undefined(args, 2)?,
+            self.arg_or_undefined(args, 3)?,
+        ) else {
+            return Err(InterpreterError::InternalError {
+                details: "private Fetch stream completion lost its continuation".to_string(),
+            });
+        };
+        let value = self.arg_or_undefined(args, 4)?;
+        let method = method
+            .as_str()
+            .ok_or_else(|| InterpreterError::InternalError {
+                details: "private Fetch stream completion has an invalid method".to_string(),
+            })?;
+        self.scoped_conversion(|core| {
+            core.json_observe_label(core.join_arg_range_label(args)?)?;
+            core.json_observe_reachable_value(&Value::Object(id))?;
+            core.json_observe_reachable_value(&value)?;
+            let label = core.json_parse_context_label()?;
+            let promise = crate::promise_model::PromiseHandle(promise);
+            if !success {
+                let error = core.throw_guest_value(value, label.clone())?;
+                core.complete_fetch_promise(Some(module), promise, Err(error), label)?;
+                return Ok(Value::Undefined);
+            }
+            let mut scratch = 0;
+            let completed = (|| {
+                // The private reader returns its own authentic Uint8Array.
+                let Value::Object(bytes) = value else {
+                    return Err(InterpreterError::InternalError {
+                        details: "private Fetch stream reader returned non-bytes".to_string(),
+                    });
+                };
+                if !core.heap[bytes.0 as usize]
+                    .typed_array
+                    .as_deref()
+                    .is_some_and(|view| view.kind.type_name() == "Uint8Array")
+                {
+                    return Err(InterpreterError::InternalError {
+                        details: "private Fetch stream reader returned a non-byte view".to_string(),
+                    });
+                }
+                let (bytes, _) =
+                    core.fetch_request_body(Some(module), Value::Object(bytes), &mut scratch)?;
+                let bytes = bytes.expect("non-null internal byte view");
+                let length = bytes.len() as u64;
+                core.fetch_charge_bytes(bytes.len())?;
+                let previous = core
+                    .fetch_body_parts(id)?
+                    .0
+                    .as_ref()
+                    .map_or(0, |body| body.len() as u64);
+                core.join_object_mutation_label(id, &label)?;
+                core.apply_memory_component_delta(previous, length)?;
+                core.mutate_heap(|heap| match heap[id.0 as usize].host_slots.as_deref_mut() {
+                    Some(HostObjectSlots::FetchResponse(slots)) => slots.body = Some(bytes),
+                    Some(HostObjectSlots::FetchRequest(slots)) => slots.body = Some(bytes),
+                    _ => unreachable!("authenticated Fetch body"),
+                });
+                if method == "@fetch" {
+                    let result = core.send_fetch_request_object(id, &mut scratch, true);
+                    return core.finish_fetch_request_dispatch(
+                        Some(module),
+                        promise,
+                        result,
+                        label.clone(),
+                    );
+                }
+                if matches!(method, "blob" | "formData") {
+                    core.schedule_fetch_blob_task(id, method, promise, &label)?;
+                    return Ok(Value::Promise(promise.0));
+                }
+                let result = core.consume_fetch_body_inner(Some(module), id, method, &label, true);
+                core.complete_fetch_promise(Some(module), promise, result, label.clone())
+            })();
+            core.json_release_temporary(scratch);
+            if let Err(error) = completed {
+                core.complete_fetch_promise(Some(module), promise, Err(error), label)?;
+            }
+            Ok(Value::Undefined)
+        })
+    }
+}

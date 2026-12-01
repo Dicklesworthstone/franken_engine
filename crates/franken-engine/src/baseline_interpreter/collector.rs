@@ -1895,10 +1895,16 @@ impl InterpreterCore {
                     }
                     HostObjectSlots::FetchResponse(response) => {
                         marker.object(response.headers);
+                        if let Some(stream) = response.body_stream {
+                            marker.object(stream);
+                        }
                     }
                     HostObjectSlots::FetchRequest(request) => {
                         marker.object(request.headers);
                         marker.object(request.signal);
+                        if let Some(stream) = request.body_stream {
+                            marker.object(stream);
+                        }
                     }
                     HostObjectSlots::FetchHeadersIterator(iterator) => {
                         marker.object(iterator.headers);

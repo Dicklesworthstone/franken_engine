@@ -4469,6 +4469,8 @@ pub enum BuiltinFunctionKind {
     WebCryptoDigestComplete,
     /// Deferred local Fetch response delivery and post-dispatch abort checks.
     FetchLocalResponseComplete,
+    /// Private continuation from the canonical Fetch body stream reader.
+    FetchBodyStreamComplete,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -6605,6 +6607,7 @@ impl BuiltinFunction {
             | BuiltinFunctionKind::FetchBodyBlobComplete
             | BuiltinFunctionKind::WebCryptoDigestComplete
             | BuiltinFunctionKind::FetchLocalResponseComplete
+            | BuiltinFunctionKind::FetchBodyStreamComplete
             | BuiltinFunctionKind::ThrowTypeError => "",
             BuiltinFunctionKind::ObjectPrototypeIsPrototypeOf => "isPrototypeOf",
             BuiltinFunctionKind::ObjectPrototypeToLocaleString => "toLocaleString",
@@ -6953,6 +6956,7 @@ impl BuiltinFunction {
             | K::FetchBodyBlobComplete
             | K::WebCryptoDigestComplete
             | K::FetchLocalResponseComplete
+            | K::FetchBodyStreamComplete
             | K::WebCryptoGetter
             | K::ProxyRevoke
             | K::PrototypeGetter

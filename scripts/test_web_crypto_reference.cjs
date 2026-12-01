@@ -49,6 +49,12 @@ const cases = [
   ['AES_KEY_LIFECYCLE', ['AES keys preserve material policy and clone identity']],
   ['AES_GCM_ERRORS', ['AES validation rejects before entropy and authenticates keys']],
   ['AES_GCM_SNAPSHOTS', ['AES snapshots follow getters and preserve async rejection identity']],
+  ['PBKDF_VECTORS', ['PBKDF2 independent vectors cover every hash empty inputs and multiple blocks']],
+  ['HKDF_VECTORS', ['HKDF RFC5869 and independent hash vectors cover empty inputs and expansion limit']],
+  ['KDF_KEY_LIFECYCLE', ['KDF raw-only base keys preserve private material usages and clone identity']],
+  ['KDF_DERIVED_KEYS', ['PBKDF2 and HKDF derive functional AES and HMAC keys with enforced policy']],
+  ['KDF_ERRORS', ['derivation validation authenticates keys parameters bounds and target policy']],
+  ['KDF_SNAPSHOTS', ['derivation snapshots honor getter order source isolation and Promise identity']],
 ];
 
 let passed = 0;

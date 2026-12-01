@@ -18017,6 +18017,8 @@ impl InterpreterCore {
                 "verify" => "builtin:SubtleCryptoVerify",
                 "encrypt" => "builtin:SubtleCryptoEncrypt",
                 "decrypt" => "builtin:SubtleCryptoDecrypt",
+                "deriveBits" => "builtin:SubtleCryptoDeriveBits",
+                "deriveKey" => "builtin:SubtleCryptoDeriveKey",
                 _ => return None,
             },
             BuiltinFunctionKind::ConsoleLog => "console:log",

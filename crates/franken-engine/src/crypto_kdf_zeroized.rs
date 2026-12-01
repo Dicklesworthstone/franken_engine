@@ -1,4 +1,4 @@
-//! Zeroized KDF internals for the crypto builtins (bd-acwe9).
+//! Zeroized KDF internals shared by Node crypto and WebCrypto (bd-acwe9).
 //!
 //! The upstream RustCrypto `scrypt` crate allocates its memory-hard ROMix
 //! workspace (`b`, `v`, `t`) as ordinary `vec![]` allocations holding
@@ -40,12 +40,13 @@ pub(crate) struct HmacPrfZeroized {
     opad_base: H,
 }
 
-/// Supported PRF hash families, mirroring `CryptoHashAlgorithm`.
+/// Supported PRF hash families for Node crypto and WebCrypto derivation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PrfHash {
     Md5,
     Sha1,
     Sha256,
+    Sha384,
     Sha512,
 }
 
@@ -53,20 +54,22 @@ mod hashes {
     pub type Md5 = md5::Md5;
     pub type Sha1 = sha1::Sha1;
     pub type Sha256 = sha2::Sha256;
+    pub type Sha384 = sha2::Sha384;
     pub type Sha512 = sha2::Sha512;
 }
 
-use hashes::{Md5, Sha1, Sha256, Sha512};
+use hashes::{Md5, Sha1, Sha256, Sha384, Sha512};
 
 use digest::Digest;
 
-/// Internal unified hasher handle so one implementation covers all four
+/// Internal unified hasher handle so one implementation covers all supported
 /// digests without trait gymnastics over differing block sizes.
 #[derive(Clone)]
 enum H {
     Md5(Md5),
     Sha1(Sha1),
     Sha256(Sha256),
+    Sha384(Sha384),
     Sha512(Sha512),
 }
 
@@ -76,6 +79,7 @@ impl H {
             PrfHash::Md5 => H::Md5(Md5::new()),
             PrfHash::Sha1 => H::Sha1(Sha1::new()),
             PrfHash::Sha256 => H::Sha256(Sha256::new()),
+            PrfHash::Sha384 => H::Sha384(Sha384::new()),
             PrfHash::Sha512 => H::Sha512(Sha512::new()),
         }
     }
@@ -85,6 +89,7 @@ impl H {
             H::Md5(h) => h.update(data),
             H::Sha1(h) => h.update(data),
             H::Sha256(h) => h.update(data),
+            H::Sha384(h) => h.update(data),
             H::Sha512(h) => h.update(data),
         }
         self
@@ -95,6 +100,7 @@ impl H {
             H::Md5(h) => h.update(data),
             H::Sha1(h) => h.update(data),
             H::Sha256(h) => h.update(data),
+            H::Sha384(h) => h.update(data),
             H::Sha512(h) => h.update(data),
         }
     }
@@ -104,6 +110,7 @@ impl H {
             H::Md5(h) => out.copy_from_slice(&h.finalize()),
             H::Sha1(h) => out.copy_from_slice(&h.finalize()),
             H::Sha256(h) => out.copy_from_slice(&h.finalize()),
+            H::Sha384(h) => out.copy_from_slice(&h.finalize()),
             H::Sha512(h) => out.copy_from_slice(&h.finalize()),
         }
     }
@@ -113,6 +120,7 @@ impl H {
             PrfHash::Md5 => 16,
             PrfHash::Sha1 => 20,
             PrfHash::Sha256 => 32,
+            PrfHash::Sha384 => 48,
             PrfHash::Sha512 => 64,
         }
     }
@@ -120,38 +128,35 @@ impl H {
     fn block_len(kind: PrfHash) -> usize {
         match kind {
             PrfHash::Md5 | PrfHash::Sha1 | PrfHash::Sha256 => 64,
-            PrfHash::Sha512 => 128,
+            PrfHash::Sha384 | PrfHash::Sha512 => 128,
         }
     }
 }
 
 impl HmacPrfZeroized {
     /// Build a keyed PRF state. The raw ipad/opad key patterns exist only
-    /// inside `Zeroizing` stack-boxed arrays and are wiped immediately after
+    /// inside fixed-size `Zeroizing` arrays and are wiped immediately after
     /// the two base mid-states are constructed.
     pub(crate) fn new(kind: PrfHash, key: &[u8]) -> Self {
         let block = H::block_len(kind);
-        let mut key_block = Zeroizing::new(vec![0u8; block]);
+        let mut key_block = Zeroizing::new([0u8; 128]);
         if key.len() > block {
             // Key longer than the block: HMAC hashes it down first.
-            let digest = Zeroizing::new(match kind {
-                PrfHash::Md5 => Md5::digest(key).to_vec(),
-                PrfHash::Sha1 => Sha1::digest(key).to_vec(),
-                PrfHash::Sha256 => Sha256::digest(key).to_vec(),
-                PrfHash::Sha512 => Sha512::digest(key).to_vec(),
-            });
-            key_block[..digest.len()].copy_from_slice(&digest);
+            let mut digest = Zeroizing::new([0u8; 64]);
+            let length = H::output_len(kind);
+            H::new(kind).chain(key).finalize_into(&mut digest[..length]);
+            key_block[..length].copy_from_slice(&digest[..length]);
         } else {
             key_block[..key.len()].copy_from_slice(key);
         }
-        let mut ipad = Zeroizing::new(vec![0x36u8; block]);
-        let mut opad = Zeroizing::new(vec![0x5cu8; block]);
+        let mut ipad = Zeroizing::new([0x36u8; 128]);
+        let mut opad = Zeroizing::new([0x5cu8; 128]);
         for index in 0..block {
             ipad[index] ^= key_block[index];
             opad[index] ^= key_block[index];
         }
-        let inner_base = H::new(kind).chain(&ipad);
-        let opad_base = H::new(kind).chain(&opad);
+        let inner_base = H::new(kind).chain(&ipad[..block]);
+        let opad_base = H::new(kind).chain(&opad[..block]);
         // `Zeroizing` Drop wipes ipad/opad/key_block here.
         drop(ipad);
         drop(opad);
@@ -164,12 +169,19 @@ impl HmacPrfZeroized {
 
     /// MAC one message under the pre-keyed state.
     pub(crate) fn mac(&self, message: &[u8], out: &mut [u8]) {
+        self.mac_parts(&[message], out);
+    }
+
+    /// Feed domain components without allocating secret concatenations.
+    fn mac_parts(&self, parts: &[&[u8]], out: &mut [u8]) {
         let mut inner = self.inner_base.clone();
-        inner.update(message);
-        let mut inner_digest = Zeroizing::new(vec![0u8; out.len()]);
-        inner.finalize_into(&mut inner_digest);
+        for part in parts {
+            inner.update(part);
+        }
+        let mut inner_digest = Zeroizing::new([0u8; 64]);
+        inner.finalize_into(&mut inner_digest[..out.len()]);
         let mut outer = self.opad_base.clone();
-        outer.update(&inner_digest);
+        outer.update(&inner_digest[..out.len()]);
         outer.finalize_into(out);
     }
 }
@@ -189,36 +201,134 @@ pub(crate) fn pbkdf2_zeroized(
     rounds: u32,
     output: &mut [u8],
 ) {
+    // Node/scrypt validate their public parameters before this legacy entry.
+    // Its no-op checkpoint preserves their existing return type and behavior.
+    match pbkdf2_kernel(kind, password, salt, rounds, output, || {
+        Ok::<(), std::convert::Infallible>(())
+    }) {
+        Ok(()) => {}
+        Err(never) => match never {},
+    }
+}
+
+/// Parameter refusals are distinct from the runtime's cancellation/resource
+/// error. Callers must not turn an interrupted derivation into a guest result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KdfError<E> {
+    InvalidIterations,
+    InvalidLength,
+    Interrupted(E),
+}
+
+/// PBKDF2 with fixed-size wiped workspace and bounded interruption latency.
+/// Callers precharge the full rounds-times-blocks cost and admit output before
+/// entering; checkpoints run on entry, at each block, every 128 rounds, and
+/// before success. A refused checkpoint wipes any partially derived output.
+pub(crate) fn pbkdf2_zeroized_with_checkpoint<E>(
+    kind: PrfHash,
+    password: &[u8],
+    salt: &[u8],
+    rounds: u32,
+    output: &mut [u8],
+    checkpoint: impl FnMut() -> Result<(), E>,
+) -> Result<(), KdfError<E>> {
+    if rounds == 0 {
+        return Err(KdfError::InvalidIterations);
+    }
+    if output.len().div_ceil(H::output_len(kind)) > u32::MAX as usize {
+        return Err(KdfError::InvalidLength);
+    }
+    let result = pbkdf2_kernel(kind, password, salt, rounds, output, checkpoint)
+        .map_err(KdfError::Interrupted);
+    if result.is_err() {
+        zeroize::Zeroize::zeroize(output);
+    }
+    result
+}
+
+fn pbkdf2_kernel<E>(
+    kind: PrfHash,
+    password: &[u8],
+    salt: &[u8],
+    rounds: u32,
+    output: &mut [u8],
+    mut checkpoint: impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    checkpoint()?;
+    if output.is_empty() {
+        return Ok(());
+    }
     let hash_len = H::output_len(kind);
-    let blocks = output.len().div_ceil(hash_len).max(1);
     let prf = HmacPrfZeroized::new(kind, password);
-    for block_index in 1..=blocks {
-        let mut u = Zeroizing::new(vec![0u8; hash_len]);
-        let mut accumulated = Zeroizing::new(vec![0u8; hash_len]);
+    for (block_index, target) in output.chunks_mut(hash_len).enumerate() {
+        checkpoint()?;
+        let mut u = Zeroizing::new([0u8; 64]);
+        let mut accumulated = Zeroizing::new([0u8; 64]);
         // U_1 = PRF(password, salt || INT_32_BE(block_index))
-        let mut salt_block = Zeroizing::new(Vec::with_capacity(salt.len() + 4));
-        salt_block.extend_from_slice(salt);
-        salt_block.extend_from_slice(&(block_index as u32).to_be_bytes());
-        prf.mac(&salt_block, &mut u);
-        // Wipe the per-block salt composite immediately.
-        drop(salt_block);
-        accumulated.as_mut_slice().copy_from_slice(&u);
-        for _ in 1..rounds {
-            let previous = Zeroizing::new(u.to_vec());
-            prf.mac(&previous, &mut u);
-            for (acc, u_byte) in accumulated.iter_mut().zip(u.iter()) {
+        let counter = ((block_index + 1) as u32).to_be_bytes();
+        prf.mac_parts(&[salt, &counter], &mut u[..hash_len]);
+        accumulated[..hash_len].copy_from_slice(&u[..hash_len]);
+        for round in 1..rounds {
+            if round % 128 == 0 {
+                checkpoint()?;
+            }
+            let previous = Zeroizing::new(*u);
+            prf.mac(&previous[..hash_len], &mut u[..hash_len]);
+            for (acc, u_byte) in accumulated[..hash_len].iter_mut().zip(u[..hash_len].iter()) {
                 *acc ^= u_byte;
             }
         }
-        let start = (block_index - 1) * hash_len;
-        let end = start
-            .checked_add(hash_len)
-            .map(|end| end.min(output.len()))
-            .unwrap_or(output.len());
-        if start < output.len() {
-            output[start..end].copy_from_slice(&accumulated[..end - start]);
-        }
+        target.copy_from_slice(&accumulated[..target.len()]);
     }
+    checkpoint()
+}
+
+/// RFC 5869 extract-and-expand with zeroizing PRK and expansion blocks.
+/// The output limit prevents the one-octet block counter from wrapping.
+/// Message components feed the PRF separately, so workspace is fixed even
+/// when the caller's salt, input key material or context is large.
+pub(crate) fn hkdf_zeroized_with_checkpoint<E>(
+    kind: PrfHash,
+    ikm: &[u8],
+    salt: &[u8],
+    info: &[u8],
+    output: &mut [u8],
+    mut checkpoint: impl FnMut() -> Result<(), E>,
+) -> Result<(), KdfError<E>> {
+    let hash_len = H::output_len(kind);
+    if output.len() > 255 * hash_len {
+        return Err(KdfError::InvalidLength);
+    }
+    let result = (|| {
+        checkpoint()?;
+        if output.is_empty() {
+            return Ok(());
+        }
+        // Empty salt is equivalent to HashLen zero bytes under HMAC padding.
+        let mut prk = Zeroizing::new([0u8; 64]);
+        HmacPrfZeroized::new(kind, salt).mac(ikm, &mut prk[..hash_len]);
+        let expand = HmacPrfZeroized::new(kind, &prk[..hash_len]);
+        let mut previous = Zeroizing::new([0u8; 64]);
+        let mut previous_len = 0;
+        for (index, target) in output.chunks_mut(hash_len).enumerate() {
+            checkpoint()?;
+            let counter = [(index + 1) as u8];
+            let mut block = Zeroizing::new([0u8; 64]);
+            expand.mac_parts(
+                &[&previous[..previous_len], info, &counter],
+                &mut block[..hash_len],
+            );
+            target.copy_from_slice(&block[..target.len()]);
+            previous[..hash_len].copy_from_slice(&block[..hash_len]);
+            previous_len = hash_len;
+        }
+        checkpoint()
+    })()
+    .map_err(KdfError::Interrupted);
+    if result.is_err() {
+        zeroize::Zeroize::zeroize(output);
+    }
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -361,9 +471,16 @@ mod tests {
             PrfHash::Md5 => pbkdf2::pbkdf2_hmac::<Md5>(pw, salt, rounds, &mut theirs),
             PrfHash::Sha1 => pbkdf2::pbkdf2_hmac::<Sha1>(pw, salt, rounds, &mut theirs),
             PrfHash::Sha256 => pbkdf2::pbkdf2_hmac::<Sha256>(pw, salt, rounds, &mut theirs),
+            PrfHash::Sha384 => pbkdf2::pbkdf2_hmac::<Sha384>(pw, salt, rounds, &mut theirs),
             PrfHash::Sha512 => pbkdf2::pbkdf2_hmac::<Sha512>(pw, salt, rounds, &mut theirs),
         };
         assert_eq!(ours, theirs, "pbkdf2 divergence for {kind:?}");
+        let mut interrupted_api = vec![0xa5u8; len];
+        pbkdf2_zeroized_with_checkpoint(kind, pw, salt, rounds, &mut interrupted_api, || {
+            Ok::<(), ()>(())
+        })
+        .expect("valid PBKDF2 parameters");
+        assert_eq!(interrupted_api, theirs, "checkpointed PBKDF2 {kind:?}");
     }
 
     #[test]
@@ -372,8 +489,10 @@ mod tests {
             PrfHash::Md5,
             PrfHash::Sha1,
             PrfHash::Sha256,
+            PrfHash::Sha384,
             PrfHash::Sha512,
         ] {
+            assert_pbkdf2_matches_upstream(kind, b"password", b"salt", 1, 0);
             assert_pbkdf2_matches_upstream(kind, b"password", b"salt", 1, 32);
             assert_pbkdf2_matches_upstream(kind, b"password", b"salt", 2, 20);
             assert_pbkdf2_matches_upstream(kind, b"", b"", 3, 64);
@@ -385,6 +504,205 @@ mod tests {
                 16,
             );
             assert_pbkdf2_matches_upstream(kind, b"password", b"salt", 2, 100);
+            assert_pbkdf2_matches_upstream(kind, &[0x42; 200], &[0x73; 260], 129, 131);
+        }
+    }
+
+    fn hex_bytes(value: &str) -> Vec<u8> {
+        assert!(value.len().is_multiple_of(2), "complete hexadecimal bytes");
+        value
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn hkdf_matches_rfc5869_and_sha384_sha512_reference_vectors() {
+        // RFC 5869 Appendix A cases 1, 3 and 4. The SHA-384/512 cases use
+        // Node/OpenSSL hkdfSync with a 200-byte input key and 100-byte output,
+        // exercising long HMAC keys and expansion over multiple blocks.
+        let vectors = [
+            (
+                PrfHash::Sha256,
+                vec![0x0b; 22],
+                hex_bytes("000102030405060708090a0b0c"),
+                hex_bytes("f0f1f2f3f4f5f6f7f8f9"),
+                concat!(
+                    "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf",
+                    "34007208d5b887185865"
+                ),
+            ),
+            (
+                PrfHash::Sha256,
+                vec![0x0b; 22],
+                vec![],
+                vec![],
+                concat!(
+                    "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d",
+                    "201395faa4b61a96c8"
+                ),
+            ),
+            (
+                PrfHash::Sha1,
+                vec![0x0b; 11],
+                hex_bytes("000102030405060708090a0b0c"),
+                hex_bytes("f0f1f2f3f4f5f6f7f8f9"),
+                concat!(
+                    "085a01ea1b10f36933068b56efa5ad81a4f14b822f5b091568a9cdd4f155fda2c",
+                    "22e422478d305f3f896"
+                ),
+            ),
+            (
+                PrfHash::Sha384,
+                vec![0x42; 200],
+                b"context salt".to_vec(),
+                b"application key separation".to_vec(),
+                concat!(
+                    "8d248845aa844048e5fce923b92a8e1d5ba86461ad95ad78758bb7532af311963",
+                    "fc88b39fdcbc9124451a163822c74b854189d9b25ea480af6aca92872b81956f85",
+                    "1128324b09ff616b59e973a1a2f5edb4436b2032de1a44739a878c25c639e12904824"
+                ),
+            ),
+            (
+                PrfHash::Sha512,
+                vec![0x42; 200],
+                b"context salt".to_vec(),
+                b"application key separation".to_vec(),
+                concat!(
+                    "47028f1adb7a40d44d97cf55df08c3a1431ee17384beae60d55bdb7d5bf4b13a7",
+                    "4246af8359c19d9301620c8a179741614eac8d9e1bae5f3b067bbcd8bb672d500",
+                    "5d7c03c21c531f4645c207b1feb8a1ef65b687c022b2fd003336006d0aea49cc94a38a"
+                ),
+            ),
+        ];
+        for (kind, ikm, salt, info, expected) in vectors {
+            let expected = hex_bytes(expected);
+            let mut actual = vec![0u8; expected.len()];
+            hkdf_zeroized_with_checkpoint(kind, &ikm, &salt, &info, &mut actual, || {
+                Ok::<(), ()>(())
+            })
+            .expect("valid HKDF parameters");
+            assert_eq!(actual, expected, "HKDF vector for {kind:?}");
+        }
+    }
+
+    #[test]
+    fn hkdf_enforces_counter_bound_and_allows_empty_output() {
+        for kind in [
+            PrfHash::Sha1,
+            PrfHash::Sha256,
+            PrfHash::Sha384,
+            PrfHash::Sha512,
+        ] {
+            let maximum = 255 * H::output_len(kind);
+            let mut output = vec![0xa5u8; maximum];
+            let mut checkpoints = 0;
+            hkdf_zeroized_with_checkpoint(kind, b"ikm", b"salt", b"info", &mut output, || {
+                checkpoints += 1;
+                Ok::<(), ()>(())
+            })
+            .expect("maximum permitted HKDF length");
+            assert_eq!(checkpoints, 257, "entry, 255 blocks, completion");
+            assert_ne!(
+                &output[maximum - H::output_len(kind)..],
+                vec![0xa5; H::output_len(kind)]
+            );
+
+            let mut excessive = vec![0u8; maximum + 1];
+            let mut called = false;
+            assert_eq!(
+                hkdf_zeroized_with_checkpoint(
+                    kind,
+                    b"ikm",
+                    b"salt",
+                    b"info",
+                    &mut excessive,
+                    || {
+                        called = true;
+                        Ok::<(), ()>(())
+                    }
+                ),
+                Err(KdfError::InvalidLength)
+            );
+            assert!(!called, "invalid HKDF length must be refused before work");
+            hkdf_zeroized_with_checkpoint(kind, b"", b"", b"", &mut [], || Ok::<(), ()>(()))
+                .expect("empty output is valid");
+        }
+    }
+
+    #[test]
+    fn pbkdf2_interruption_wipes_partial_and_complete_output() {
+        // The third block and the final check include previously completed
+        // output. Refusal must wipe that output as well as intermediate blocks.
+        for refuse_at in [1, 3, 5, 8, 11] {
+            let mut checkpoints = 0;
+            let mut output = [0xa5u8; 80];
+            let result = pbkdf2_zeroized_with_checkpoint(
+                PrfHash::Sha256,
+                b"password",
+                b"salt",
+                257,
+                &mut output,
+                || {
+                    checkpoints += 1;
+                    if checkpoints == refuse_at {
+                        Err("cancelled")
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert_eq!(result, Err(KdfError::Interrupted("cancelled")));
+            assert_eq!(checkpoints, refuse_at, "no further work after refusal");
+            assert_eq!(output, [0u8; 80], "partial PBKDF2 output survived refusal");
+        }
+        let mut called = false;
+        assert_eq!(
+            pbkdf2_zeroized_with_checkpoint(
+                PrfHash::Sha256,
+                b"pw",
+                b"salt",
+                0,
+                &mut [0u8; 32],
+                || {
+                    called = true;
+                    Ok::<(), ()>(())
+                }
+            ),
+            Err(KdfError::InvalidIterations)
+        );
+        assert!(
+            !called,
+            "invalid iteration count must be refused before work"
+        );
+    }
+
+    #[test]
+    fn hkdf_interruption_wipes_partial_and_complete_output() {
+        for refuse_at in 1..=5 {
+            let mut checkpoints = 0;
+            let mut output = [0xa5u8; 80];
+            let result = hkdf_zeroized_with_checkpoint(
+                PrfHash::Sha256,
+                b"ikm",
+                b"salt",
+                b"info",
+                &mut output,
+                || {
+                    checkpoints += 1;
+                    if checkpoints == refuse_at {
+                        Err("cancelled")
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert_eq!(result, Err(KdfError::Interrupted("cancelled")));
+            assert_eq!(checkpoints, refuse_at);
+            assert_eq!(output, [0u8; 80], "partial HKDF output survived refusal");
         }
     }
 

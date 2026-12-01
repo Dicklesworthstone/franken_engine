@@ -6036,6 +6036,8 @@ impl BuiltinFunction {
                 "verify" => "verify",
                 "encrypt" => "encrypt",
                 "decrypt" => "decrypt",
+                "deriveBits" => "deriveBits",
+                "deriveKey" => "deriveKey",
                 _ => "",
             },
             BuiltinFunctionKind::WebCryptoGetter => match self.module_specifier.as_ref() {
@@ -6663,7 +6665,7 @@ impl BuiltinFunction {
         Some(match self.kind {
             K::WebCryptoMethod => match self.module_specifier.as_ref() {
                 "digest" | "importKey" | "generateKey" | "exportKey" | "sign" | "verify"
-                | "encrypt" | "decrypt" => "SubtleCrypto.prototype",
+                | "encrypt" | "decrypt" | "deriveBits" | "deriveKey" => "SubtleCrypto.prototype",
                 "getRandomValues" | "randomUUID" => "Crypto.prototype",
                 _ => return None,
             },
@@ -7216,7 +7218,7 @@ impl DynamicFunctionKind {
 /// Every name has a canonical builtin prototype (`ensure_builtin_prototype`),
 /// which is also the prototype engine-created instances use, so `instanceof`,
 /// `x.constructor === X` and `class E extends X` agree with the instances.
-pub(crate) const STANDARD_CONSTRUCTOR_GLOBALS: [&str; 55] = [
+pub(crate) const STANDARD_CONSTRUCTOR_GLOBALS: [&str; 56] = [
     "Object",
     "Array",
     "Number",

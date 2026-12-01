@@ -9,6 +9,7 @@ use super::*;
 use sha2::Sha384;
 
 mod aes_gcm;
+mod derive;
 mod keys;
 pub(super) use keys::WebCryptoKeyAlgorithm;
 
@@ -225,6 +226,8 @@ impl InterpreterCore {
                 "verify",
                 "encrypt",
                 "decrypt",
+                "deriveBits",
+                "deriveKey",
             ],
             "CryptoKey" => &[],
             _ => return Ok(false),
@@ -396,7 +399,15 @@ impl InterpreterCore {
         }
         if matches!(
             method,
-            "importKey" | "generateKey" | "exportKey" | "sign" | "verify" | "encrypt" | "decrypt"
+            "importKey"
+                | "generateKey"
+                | "exportKey"
+                | "sign"
+                | "verify"
+                | "encrypt"
+                | "decrypt"
+                | "deriveBits"
+                | "deriveKey"
         ) {
             return self.web_crypto_key_operation(module, method, args, receiver, invocation);
         }
@@ -753,6 +764,14 @@ impl InterpreterCore {
                         ("name", Value::str("AES-GCM")),
                         ("length", Value::Int(i64::from(length_bits))),
                     ])?,
+                WebCryptoKeyAlgorithm::Pbkdf2 | WebCryptoKeyAlgorithm::Hkdf => {
+                    let name = if algorithm == WebCryptoKeyAlgorithm::Pbkdf2 {
+                        "PBKDF2"
+                    } else {
+                        "HKDF"
+                    };
+                    self.alloc_object_with_properties(&[("name", Value::str(name))])?
+                }
             };
             self.gc_pin_network_values([Value::Object(algorithm_object)]);
             self.join_object_mutation_label(algorithm_object, &label)?;
@@ -841,6 +860,12 @@ impl InterpreterCore {
             }
             if usages & keys::WEB_CRYPTO_USAGE_VERIFY != 0 {
                 names.push("verify".to_string());
+            }
+            if usages & keys::WEB_CRYPTO_USAGE_DERIVE_KEY != 0 {
+                names.push("deriveKey".to_string());
+            }
+            if usages & keys::WEB_CRYPTO_USAGE_DERIVE_BITS != 0 {
+                names.push("deriveBits".to_string());
             }
             if usages & keys::WEB_CRYPTO_USAGE_WRAP_KEY != 0 {
                 names.push("wrapKey".to_string());

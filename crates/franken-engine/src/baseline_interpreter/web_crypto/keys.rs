@@ -1,4 +1,4 @@
-//! WebCrypto secret keys for HMAC and AES-GCM. The key's immutable native
+//! WebCrypto secret keys and derivation bases. The key's immutable native
 //! state is authoritative; the mutable algorithm/usages views are metadata.
 
 use super::*;
@@ -9,6 +9,8 @@ pub(in crate::baseline_interpreter) const WEB_CRYPTO_USAGE_SIGN: u8 = 1;
 pub(in crate::baseline_interpreter) const WEB_CRYPTO_USAGE_VERIFY: u8 = 2;
 pub(in crate::baseline_interpreter) const WEB_CRYPTO_USAGE_ENCRYPT: u8 = 4;
 pub(in crate::baseline_interpreter) const WEB_CRYPTO_USAGE_DECRYPT: u8 = 8;
+pub(in crate::baseline_interpreter) const WEB_CRYPTO_USAGE_DERIVE_KEY: u8 = 16;
+pub(in crate::baseline_interpreter) const WEB_CRYPTO_USAGE_DERIVE_BITS: u8 = 32;
 pub(in crate::baseline_interpreter) const WEB_CRYPTO_USAGE_WRAP_KEY: u8 = 64;
 pub(in crate::baseline_interpreter) const WEB_CRYPTO_USAGE_UNWRAP_KEY: u8 = 128;
 
@@ -21,17 +23,21 @@ pub(in crate::baseline_interpreter) enum WebCryptoKeyAlgorithm {
     AesGcm {
         length_bits: u32,
     },
+    Pbkdf2,
+    Hkdf,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum WebCryptoKeyKind {
     Hmac,
     AesGcm,
+    Pbkdf2,
+    Hkdf,
 }
 
-struct HmacParameters {
-    hash: WebCryptoHash,
-    length: Option<u32>,
+pub(super) struct HmacParameters {
+    pub(super) hash: WebCryptoHash,
+    pub(super) length: Option<u32>,
 }
 
 #[derive(Default)]
@@ -58,15 +64,15 @@ fn usage_bit(name: &str) -> Option<u8> {
         "verify" => Some(WEB_CRYPTO_USAGE_VERIFY),
         "encrypt" => Some(WEB_CRYPTO_USAGE_ENCRYPT),
         "decrypt" => Some(WEB_CRYPTO_USAGE_DECRYPT),
-        "deriveKey" => Some(16),
-        "deriveBits" => Some(32),
+        "deriveKey" => Some(WEB_CRYPTO_USAGE_DERIVE_KEY),
+        "deriveBits" => Some(WEB_CRYPTO_USAGE_DERIVE_BITS),
         "wrapKey" => Some(WEB_CRYPTO_USAGE_WRAP_KEY),
         "unwrapKey" => Some(WEB_CRYPTO_USAGE_UNWRAP_KEY),
         _ => None,
     }
 }
 
-fn key_usage_names(usages: u8) -> Vec<String> {
+pub(super) fn key_usage_names(usages: u8) -> Vec<String> {
     let mut names = Vec::with_capacity(usages.count_ones() as usize);
     for name in [
         "encrypt",
@@ -96,11 +102,13 @@ fn key_jwk_algorithm(algorithm: WebCryptoKeyAlgorithm) -> Option<&'static str> {
         WebCryptoKeyAlgorithm::AesGcm { length_bits: 128 } => Some("A128GCM"),
         WebCryptoKeyAlgorithm::AesGcm { length_bits: 192 } => Some("A192GCM"),
         WebCryptoKeyAlgorithm::AesGcm { length_bits: 256 } => Some("A256GCM"),
-        WebCryptoKeyAlgorithm::AesGcm { .. } => None,
+        WebCryptoKeyAlgorithm::AesGcm { .. }
+        | WebCryptoKeyAlgorithm::Pbkdf2
+        | WebCryptoKeyAlgorithm::Hkdf => None,
     }
 }
 
-fn mask_partial_key_byte(bytes: &mut [u8], length_bits: u32) {
+pub(super) fn mask_partial_key_byte(bytes: &mut [u8], length_bits: u32) {
     let remainder = length_bits % 8;
     if remainder != 0
         && let Some(last) = bytes.last_mut()
@@ -141,7 +149,7 @@ impl InterpreterCore {
         Ok(value)
     }
 
-    fn web_crypto_key_string(
+    pub(super) fn web_crypto_key_string(
         &mut self,
         module: &Ir3Module,
         value: Value,
@@ -223,7 +231,7 @@ impl InterpreterCore {
         result
     }
 
-    fn web_crypto_key_usages(
+    pub(super) fn web_crypto_key_usages(
         &mut self,
         module: &Ir3Module,
         value: Value,
@@ -332,11 +340,13 @@ impl InterpreterCore {
         match name.as_str() {
             Some(name) if name.eq_ignore_ascii_case("HMAC") => Ok(WebCryptoKeyKind::Hmac),
             Some(name) if name.eq_ignore_ascii_case("AES-GCM") => Ok(WebCryptoKeyKind::AesGcm),
+            Some(name) if name.eq_ignore_ascii_case("PBKDF2") => Ok(WebCryptoKeyKind::Pbkdf2),
+            Some(name) if name.eq_ignore_ascii_case("HKDF") => Ok(WebCryptoKeyKind::Hkdf),
             _ => Err(self.web_crypto_dom_error("NotSupportedError", "Unrecognized algorithm name")),
         }
     }
 
-    fn web_crypto_hmac_parameters(
+    pub(super) fn web_crypto_hmac_parameters(
         &mut self,
         module: &Ir3Module,
         algorithm: Value,
@@ -375,7 +385,7 @@ impl InterpreterCore {
         Ok(HmacParameters { hash, length })
     }
 
-    fn web_crypto_aes_key_length(
+    pub(super) fn web_crypto_aes_key_length(
         &mut self,
         module: &Ir3Module,
         algorithm: &Value,
@@ -396,14 +406,20 @@ impl InterpreterCore {
         Ok(integer as u32)
     }
 
-    fn web_crypto_validate_hmac_usages(&mut self, usages: u8) -> Result<(), InterpreterError> {
+    pub(super) fn web_crypto_validate_hmac_usages(
+        &mut self,
+        usages: u8,
+    ) -> Result<(), InterpreterError> {
         if usages & !(WEB_CRYPTO_USAGE_SIGN | WEB_CRYPTO_USAGE_VERIFY) != 0 {
             return Err(self.web_crypto_dom_error("SyntaxError", "Unsupported HMAC key usage"));
         }
         Ok(())
     }
 
-    fn web_crypto_validate_aes_usages(&mut self, usages: u8) -> Result<(), InterpreterError> {
+    pub(super) fn web_crypto_validate_aes_usages(
+        &mut self,
+        usages: u8,
+    ) -> Result<(), InterpreterError> {
         if usages
             & !(WEB_CRYPTO_USAGE_ENCRYPT
                 | WEB_CRYPTO_USAGE_DECRYPT
@@ -416,7 +432,22 @@ impl InterpreterCore {
         Ok(())
     }
 
-    fn web_crypto_require_nonempty_usages(&mut self, usages: u8) -> Result<(), InterpreterError> {
+    pub(super) fn web_crypto_validate_derivation_usages(
+        &mut self,
+        usages: u8,
+    ) -> Result<(), InterpreterError> {
+        if usages & !(WEB_CRYPTO_USAGE_DERIVE_KEY | WEB_CRYPTO_USAGE_DERIVE_BITS) != 0 {
+            return Err(
+                self.web_crypto_dom_error("SyntaxError", "Unsupported derivation key usage")
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn web_crypto_require_nonempty_usages(
+        &mut self,
+        usages: u8,
+    ) -> Result<(), InterpreterError> {
         if usages == 0 {
             return Err(
                 self.web_crypto_dom_error("SyntaxError", "Secret key usages must not be empty")
@@ -529,6 +560,22 @@ impl InterpreterCore {
                 self.web_crypto_validate_aes_usages(usages)?;
                 None
             }
+            WebCryptoKeyKind::Pbkdf2 | WebCryptoKeyKind::Hkdf => {
+                if format.as_str() != Some("raw") {
+                    return Err(self.web_crypto_dom_error(
+                        "NotSupportedError",
+                        "Derivation base keys only support raw import",
+                    ));
+                }
+                self.web_crypto_validate_derivation_usages(usages)?;
+                if extractable {
+                    return Err(self.web_crypto_dom_error(
+                        "SyntaxError",
+                        "Derivation base keys must not be extractable",
+                    ));
+                }
+                None
+            }
         };
         let mut material = if format.as_str() == Some("raw") {
             self.web_crypto_snapshot_buffer_source(&input, scratch)?
@@ -573,14 +620,26 @@ impl InterpreterCore {
                 length_bits,
             }
         } else {
-            if !matches!(material.len(), 16 | 24 | 32) {
-                return Err(self.web_crypto_dom_error(
-                    "DataError",
-                    "AES-GCM key must contain 128, 192 or 256 bits",
-                ));
-            }
-            WebCryptoKeyAlgorithm::AesGcm {
-                length_bits: (material.len() as u32) * 8,
+            match kind {
+                WebCryptoKeyKind::AesGcm => {
+                    if !matches!(material.len(), 16 | 24 | 32) {
+                        return Err(self.web_crypto_dom_error(
+                            "DataError",
+                            "AES-GCM key must contain 128, 192 or 256 bits",
+                        ));
+                    }
+                    WebCryptoKeyAlgorithm::AesGcm {
+                        length_bits: (material.len() as u32) * 8,
+                    }
+                }
+                // Empty passwords and input key material are valid bases.
+                WebCryptoKeyKind::Pbkdf2 => WebCryptoKeyAlgorithm::Pbkdf2,
+                WebCryptoKeyKind::Hkdf => WebCryptoKeyAlgorithm::Hkdf,
+                WebCryptoKeyKind::Hmac => {
+                    return Err(InterpreterError::InternalError {
+                        details: "missing normalized HMAC import parameters".to_string(),
+                    });
+                }
             }
         };
         if let Some(jwk) = jwk {
@@ -596,6 +655,12 @@ impl InterpreterCore {
             let intended_use = match kind {
                 WebCryptoKeyKind::Hmac => "sig",
                 WebCryptoKeyKind::AesGcm => "enc",
+                WebCryptoKeyKind::Pbkdf2 | WebCryptoKeyKind::Hkdf => {
+                    return Err(self.web_crypto_dom_error(
+                        "NotSupportedError",
+                        "Derivation base keys only support raw import",
+                    ));
+                }
             };
             if usages != 0
                 && jwk
@@ -691,6 +756,12 @@ impl InterpreterCore {
                     length_bits,
                     3,
                 )
+            }
+            WebCryptoKeyKind::Pbkdf2 | WebCryptoKeyKind::Hkdf => {
+                return Err(self.web_crypto_dom_error(
+                    "NotSupportedError",
+                    "Derivation base keys cannot be generated",
+                ));
             }
         };
         self.web_crypto_require_nonempty_usages(usages)?;
@@ -866,6 +937,15 @@ impl InterpreterCore {
         self.gc_pin_network_values([key.clone()]);
         let key = self.web_crypto_require_key(&key)?;
         let (algorithm, extractable, usages) = self.web_crypto_key_metadata(key)?;
+        if matches!(
+            algorithm,
+            WebCryptoKeyAlgorithm::Pbkdf2 | WebCryptoKeyAlgorithm::Hkdf
+        ) {
+            return Err(self.web_crypto_dom_error(
+                "NotSupportedError",
+                "Derivation base keys cannot be exported",
+            ));
+        }
         if !extractable {
             return Err(
                 self.web_crypto_dom_error("InvalidAccessError", "CryptoKey is not extractable")
@@ -939,6 +1019,9 @@ impl InterpreterCore {
                 }
                 "encrypt" | "decrypt" => {
                     self.prepare_web_crypto_aes_gcm(module, method, args, &mut scratch)
+                }
+                "deriveBits" | "deriveKey" => {
+                    self.prepare_web_crypto_derive(module, method, args, &mut scratch)
                 }
                 _ => Err(InterpreterError::InternalError {
                     details: "invalid Web Crypto key operation".to_string(),

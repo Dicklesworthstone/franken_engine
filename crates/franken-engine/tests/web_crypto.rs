@@ -1821,6 +1821,729 @@ fn aes_first_class_call_and_apply_recheck_the_live_host_effect_boundary() {
     }
 }
 
+// RFC 6070 section 2 supplies the SHA-1 and embedded-NUL vectors. The SHA-2
+// and empty-input vectors were independently checked with Node's PBKDF2 API.
+// https://www.rfc-editor.org/rfc/rfc6070#section-2
+const PBKDF_VECTORS: &str = r#"
+(async function () {
+  const encoder = new TextEncoder();
+  const password = new Uint8Array(10); password.set(encoder.encode('password'), 1);
+  const key = await crypto.subtle.importKey('raw', new DataView(password.buffer, 1, 8), 'pBkDf2', false, ['deriveBits']);
+  const salt = new Uint8Array(6); salt.set(encoder.encode('salt'), 1);
+  for (const [hash, expected, empty] of [
+    ['SHA-1', 'ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957cae93136266537a8d7bf4b76c51094cc1ae010b19923ddc4395cd064acb023ffd1edd5ef4be8ffe61426c28efa158b83ac873b4d3c4ebb33c11463fe', '1e437a1c79d75be61e91141dae20affc'],
+    ['SHA-256', 'ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43830651afcb5c862f0b249bd031f7a67520d136470f5ec271ece91c07773253d93e676b079cae1219a000f8b4b1a0a3ba', 'f7ce0b653d2d72a4108cf5abe912ffdd'],
+    ['SHA-384', '54f775c6d790f21930459162fc535dbf04a939185127016a04176a0730c6f1f4fb48832ad1261baadd2cedd50814b1c806ad1bbf43ebdc9d047904bf7ceafe1ebeeba01a91d12a600a7606046edeaaae', '4bb042a5c28cee6f66f991c717fd7702'],
+    ['SHA-512', 'e1d9c16aa681708a45f5c7c4e215ceb66e011a2e9f0040713f18aefdb866d53cf76cab2868a39b9f7840edce4fef5a82be67335c77a6068e04112754f27ccf4e473e311ad827b68945f4e2dddb204c78', '6d2ecbbbfb2e6dcd7056faf9af6aa06e']
+  ]) {
+    const parameters = {name: 'PBKDF2', hash: hash.toLowerCase(), salt: new DataView(salt.buffer, 1, 4), iterations: 2};
+    const bits = await crypto.subtle.deriveBits(parameters, key, 640);
+    check(bits instanceof ArrayBuffer && hex(bits) === expected, hash + ' multiblock independent vector');
+    check(hex(await crypto.subtle.deriveBits(parameters, key, 8.9)) === expected.slice(0, 2), 'length truncation and partial final block');
+    check((await crypto.subtle.deriveBits(parameters, key, 0)).byteLength === 0, 'zero-bit PBKDF2 output');
+    const emptyKey = await crypto.subtle.importKey('raw', new Uint8Array(), 'PBKDF2', false, ['deriveBits']);
+    check(hex(await crypto.subtle.deriveBits({name: 'PBKDF2', hash, salt: new Uint8Array(), iterations: 1}, emptyKey, 128)) === empty,
+      hash + ' empty password and salt');
+  }
+  check(hex(await crypto.subtle.deriveBits({name: 'PBKDF2', hash: 'SHA-1', salt: encoder.encode('salt'), iterations: 1}, key, 160)) ===
+    '0c60c80f961f0e71f3a9b524af6012062fe037a6', 'RFC6070 first iteration');
+  const nul = await crypto.subtle.importKey('raw', encoder.encode('pass\0word'), 'PBKDF2', false, ['deriveBits']);
+  check(hex(await crypto.subtle.deriveBits({name: 'PBKDF2', hash: 'SHA-1', salt: encoder.encode('sa\0lt'), iterations: 4096}, nul, 128)) ===
+    '56fa6aa75548099dcc37d7f03425e0c3', 'RFC6070 embedded NUL input');
+  console.log('PBKDF2 independent vectors cover every hash empty inputs and multiple blocks');
+})();
+"#;
+
+#[test]
+fn pbkdf2_vectors_cover_all_hashes_exact_views_empty_inputs_and_multiple_blocks() {
+    public_case(
+        PBKDF_VECTORS,
+        &["PBKDF2 independent vectors cover every hash empty inputs and multiple blocks"],
+    );
+}
+
+// RFC 5869 Appendix A cases 1, 3 and 4; additional hashes and the final legal
+// expansion block were independently checked with Node's HKDF API.
+// https://www.rfc-editor.org/rfc/rfc5869#appendix-A
+const HKDF_VECTORS: &str = r#"
+(async function () {
+  for (const [hash, count, salt, info, expected] of [
+    ['SHA-256', 22, '000102030405060708090a0b0c', 'f0f1f2f3f4f5f6f7f8f9', '3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865'],
+    ['SHA-256', 22, '', '', '8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8'],
+    ['SHA-1', 11, '000102030405060708090a0b0c', 'f0f1f2f3f4f5f6f7f8f9', '085a01ea1b10f36933068b56efa5ad81a4f14b822f5b091568a9cdd4f155fda2c22e422478d305f3f896']
+  ]) {
+    const framed = new Uint8Array(count + 2).fill(255); framed.fill(11, 1, count + 1);
+    const key = await crypto.subtle.importKey('raw', new DataView(framed.buffer, 1, count), 'hKdF', false, ['deriveBits']);
+    const parameters = {name: 'hkdf', hash, salt: unhex(salt), info: unhex(info)};
+    const bits = await crypto.subtle.deriveBits(parameters, key, 336);
+    check(bits instanceof ArrayBuffer && hex(bits) === expected, 'RFC5869 extract and expand vector');
+    new Uint8Array(bits).fill(0);
+    check(hex(await crypto.subtle.deriveBits(parameters, key, 336)) === expected, 'output buffers do not alias the base key');
+  }
+  const empty = await crypto.subtle.importKey('raw', new Uint8Array(), 'HKDF', false, ['deriveBits']);
+  for (const [hash, expected] of [
+    ['SHA-1', '885fc029b3224b896e09e0bbe5eb347ec59e6827c8e857b394f54ff49b88a8f65344749c342e356c47fc'],
+    ['SHA-256', 'eb70f01dede9afafa449eee1b1286504e1f62388b3f7dd4f956697b0e828fe181e59c2ec0fe6e7e7ac26'],
+    ['SHA-384', '470cc65387ca4a10c7a68a3b5148c8e513daa63101000739c4c6659b8611888413b4617b1e75cf30370c'],
+    ['SHA-512', '9d73c98e791e80ebe5b4cb45693aa32fdd44b5fa3edab3ec82f9d0f4d66905e2215ad0d4ac20fe570da5']
+  ]) {
+    const parameters = {name: 'HKDF', hash: {name: hash.toLowerCase()}, salt: new Uint8Array(), info: new Uint8Array()};
+    check(hex(await crypto.subtle.deriveBits(parameters, empty, 336)) === expected, hash + ' empty IKM salt and info');
+    check((await crypto.subtle.deriveBits(parameters, empty, 0)).byteLength === 0, 'zero-bit HKDF output');
+    check(hex(await crypto.subtle.deriveBits(parameters, empty, 8.9)) === expected.slice(0, 2), 'partial HKDF final block');
+  }
+  const maximum = new Uint8Array(await crypto.subtle.deriveBits({name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(), info: new Uint8Array()}, empty, 255 * 32 * 8));
+  check(maximum.length === 8160 && hex(maximum.subarray(8128)) === 'd088fc3911508c67b985be209d5e5720b9e9d4d98c145952a1aa4362caf53fce',
+    'HKDF final legal counter block is 255');
+  console.log('HKDF RFC5869 and independent hash vectors cover empty inputs and expansion limit');
+})();
+"#;
+
+#[test]
+fn hkdf_vectors_cover_extract_expand_hashes_and_the_final_counter_block() {
+    public_case(
+        HKDF_VECTORS,
+        &["HKDF RFC5869 and independent hash vectors cover empty inputs and expansion limit"],
+    );
+}
+
+const KDF_KEY_LIFECYCLE: &str = r#"
+(async function () {
+  for (const [name, expected] of [
+    ['PBKDF2', 'ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43'],
+    ['HKDF', '064a9f5b670fa9d96ef9d2f3e89336ed129f989b75115c0dde61dbf83ef21760']
+  ]) {
+    const input = new Uint8Array(10); input.set(new TextEncoder().encode('password'), 1);
+    const imported = crypto.subtle.importKey('raw', new DataView(input.buffer, 1, 8), {
+      name: name.toLowerCase(), get hash() { throw new Error('KDF base key has no hash'); },
+      get length() { throw new Error('KDF base key has no length'); }
+    }, false, ['deriveBits', 'deriveKey', 'deriveBits']);
+    input.fill(255);
+    const key = await imported;
+    check(key instanceof CryptoKey && key.type === 'secret' && !key.extractable && key.algorithm.name === name &&
+      Object.keys(key.algorithm).join(',') === 'name' && key.usages.join(',') === 'deriveKey,deriveBits', 'canonical KDF base key metadata');
+    const parameters = {name, hash: 'SHA-256', salt: new TextEncoder().encode('salt'), info: new Uint8Array(), iterations: 2};
+    check(hex(await crypto.subtle.deriveBits(parameters, key, 256)) === expected, 'KDF import snapshots exact raw view');
+    const shownAlgorithm = key.algorithm, shownUsages = key.usages;
+    shownAlgorithm.name = 'HMAC'; shownUsages.length = 0; key.extra = 'ignored';
+    const poison = () => { throw new Error('public key metadata consulted'); };
+    Object.defineProperties(key, {algorithm: {get: poison}, usages: {get: poison}, type: {get: poison}, extractable: {get: poison}});
+    const pair = structuredClone({a: key, b: key}), copy = pair.a;
+    check(copy !== key && copy === pair.b && copy instanceof CryptoKey && copy.extra === undefined && !copy.extractable &&
+      copy.algorithm !== shownAlgorithm && copy.usages !== shownUsages && copy.algorithm.name === name &&
+      copy.usages.join(',') === 'deriveKey,deriveBits', 'clone preserves opaque KDF material policy and aliases');
+    for (const current of [key, copy]) {
+      check(hex(await crypto.subtle.deriveBits(parameters, current, 256)) === expected, 'derivation ignores poisoned visible metadata');
+      for (const format of ['raw', 'jwk'])
+        await rejectsCrypto(() => crypto.subtle.exportKey(format, current), 'NotSupportedError', 'KDF does not register export');
+    }
+    const bitsOnly = await crypto.subtle.importKey('raw', new TextEncoder().encode('password'), name, false, ['deriveBits']);
+    bitsOnly.usages.push('deriveKey'); Object.defineProperty(bitsOnly, 'extractable', {value: true});
+    const restricted = structuredClone(bitsOnly);
+    check(!restricted.extractable && restricted.usages.join(',') === 'deriveBits', 'cloned KDF retains actual limited usages');
+    for (const current of [bitsOnly, restricted])
+      await rejectsCrypto(() => crypto.subtle.deriveKey(parameters, current, {name: 'AES-GCM', length: 128}, true, ['encrypt']),
+        'InvalidAccessError', 'mutable usages cannot authorize deriveKey');
+    const keysOnly = await crypto.subtle.importKey('raw', new Uint8Array([1]), name, false, ['deriveKey']);
+    await rejectsCrypto(() => crypto.subtle.deriveBits(parameters, keysOnly, 128), 'InvalidAccessError', 'deriveKey cannot authorize deriveBits');
+  }
+  console.log('KDF raw-only base keys preserve private material usages and clone identity');
+})();
+"#;
+
+#[test]
+fn kdf_base_key_import_clone_and_usage_checks_preserve_private_policy() {
+    public_case(
+        KDF_KEY_LIFECYCLE,
+        &["KDF raw-only base keys preserve private material usages and clone identity"],
+    );
+}
+
+const KDF_DERIVED_KEYS: &str = r#"
+(async function () {
+  const encoder = new TextEncoder();
+  for (const [name, material, signature] of [
+    ['PBKDF2', 'ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43', 'ddfaa062e9afdf001ed9cfcca653782bac442ea8ce0311767d8aaecd6be9be7d'],
+    ['HKDF', '064a9f5b670fa9d96ef9d2f3e89336ed129f989b75115c0dde61dbf83ef21760', '25722aa94bf02c8c63788c288cb98a4f8c0ca90dd8292fa4cec45b0207d782c6']
+  ]) {
+    const base = await crypto.subtle.importKey('raw', encoder.encode('password'), name, false, ['deriveKey']);
+    const parameters = {name, hash: 'SHA-256', salt: encoder.encode('salt'), info: new Uint8Array(), iterations: 2};
+    for (const length of [128, 192, 256]) {
+      const derived = await crypto.subtle.deriveKey(parameters, base, {name: 'aes-gcm', length}, true, ['decrypt', 'encrypt']);
+      check(derived instanceof CryptoKey && derived.type === 'secret' && derived.extractable && derived.algorithm.name === 'AES-GCM' &&
+        derived.algorithm.length === length && derived.usages.join(',') === 'encrypt,decrypt', 'derived AES metadata');
+      check(hex(await crypto.subtle.exportKey('raw', derived)) === material.slice(0, length / 4), 'derived AES uses independent known material');
+      const cipher = {name: 'AES-GCM', iv: new Uint8Array(12), additionalData: encoder.encode('context')};
+      const ciphertext = await crypto.subtle.encrypt(cipher, derived, encoder.encode('derived encryption'));
+      check(new TextDecoder().decode(await crypto.subtle.decrypt(cipher, structuredClone(derived), ciphertext)) === 'derived encryption',
+        'derived AES key encrypts and cloned key decrypts');
+    }
+    const hmac = await crypto.subtle.deriveKey(parameters, base, {name: 'HMAC', hash: 'SHA-256', length: 128}, true, ['verify', 'sign']);
+    check(hmac.algorithm.hash.name === 'SHA-256' && hmac.algorithm.length === 128 && hmac.usages.join(',') === 'sign,verify', 'derived HMAC metadata');
+    check(hex(await crypto.subtle.exportKey('raw', hmac)) === material.slice(0, 32), 'derived HMAC material');
+    const message = encoder.encode('derived authentication');
+    check(hex(await crypto.subtle.sign('HMAC', hmac, message)) === signature, 'derived HMAC independent signature');
+    check(await crypto.subtle.verify('HMAC', structuredClone(hmac), unhex(signature), message), 'derived HMAC clone verifies');
+    for (const [hash, expectedBits] of [['SHA-1', 512], ['SHA-256', 512], ['SHA-384', 1024], ['SHA-512', 1024]]) {
+      const defaultKey = await crypto.subtle.deriveKey(parameters, base, {name: 'HMAC', hash}, true, ['sign']);
+      check(defaultKey.algorithm.length === expectedBits && (await crypto.subtle.exportKey('raw', defaultKey)).byteLength === expectedBits / 8,
+        'HMAC derives the target hash block size by default');
+    }
+    const hidden = await crypto.subtle.deriveKey(parameters, base, {name: 'AES-GCM', length: 128}, false, ['encrypt']);
+    hidden.usages.push('decrypt'); Object.defineProperty(hidden, 'extractable', {value: true});
+    for (const current of [hidden, structuredClone(hidden)]) {
+      await rejectsCrypto(() => crypto.subtle.exportKey('raw', current), 'InvalidAccessError', 'derived nonextractability cannot be forged');
+      await rejectsCrypto(() => crypto.subtle.decrypt({name: 'AES-GCM', iv: new Uint8Array(12)}, current, new Uint8Array(16)),
+        'InvalidAccessError', 'derived key usage cannot be expanded');
+    }
+  }
+  console.log('PBKDF2 and HKDF derive functional AES and HMAC keys with enforced policy');
+})();
+"#;
+
+#[test]
+fn derived_aes_and_hmac_keys_complete_real_operations_and_retain_export_policy() {
+    public_case(
+        KDF_DERIVED_KEYS,
+        &["PBKDF2 and HKDF derive functional AES and HMAC keys with enforced policy"],
+    );
+}
+
+const KDF_ERRORS: &str = r#"
+(async function () {
+  check(crypto.subtle.deriveBits.length === 2 && crypto.subtle.deriveKey.length === 5, 'derivation function arity');
+  for (const name of ['PBKDF2', 'HKDF']) {
+    const input = new Uint8Array([1, 2, 3]);
+    const key = await crypto.subtle.importKey('raw', input, name, false, ['deriveBits', 'deriveKey']);
+    const parameters = {name, hash: 'SHA-256', salt: new Uint8Array(), info: new Uint8Array(), iterations: 1};
+    for (const usages of [[], ['sign'], ['deriveBits', 'encrypt']])
+      await rejectsCrypto(() => crypto.subtle.importKey('raw', input, name, false, usages), 'SyntaxError', 'KDF valid usage subset');
+    await rejectsCrypto(() => crypto.subtle.importKey('raw', input, name, true, ['deriveBits']), 'SyntaxError', 'base key must be nonextractable');
+    for (const format of ['spki', 'pkcs8'])
+      await rejectsCrypto(() => crypto.subtle.importKey(format, input, name, false, ['deriveBits']), 'NotSupportedError', 'KDF raw-only import');
+    await rejectsCrypto(() => crypto.subtle.importKey('jwk', {kty: 'oct', k: 'AQ'}, name, false, ['deriveBits']), 'NotSupportedError', 'KDF JWK import unsupported');
+    await rejectsCrypto(() => crypto.subtle.generateKey(name, false, ['deriveBits']), 'NotSupportedError', 'KDF base keys cannot be generated');
+    for (const length of [null, undefined, 1, 7, 9])
+      await rejectsCrypto(() => crypto.subtle.deriveBits(parameters, key, length), 'OperationError', 'derivation requires a byte length');
+    for (const length of [-1, NaN, Infinity, 4294967296])
+      await rejectsCrypto(() => crypto.subtle.deriveBits(parameters, key, length), 'TypeError', 'bit length EnforceRange');
+    await rejectsCrypto(() => crypto.subtle.deriveBits(parameters, key), 'OperationError', 'nullable omitted length');
+    await rejectsCrypto(() => crypto.subtle.deriveBits(parameters), 'TypeError', 'required base key');
+    for (const hash of ['SHA-3-256', 'MD5'])
+      await rejectsCrypto(() => crypto.subtle.deriveBits({...parameters, hash}, key, 128), 'NotSupportedError', 'unsupported derivation hash');
+    for (const salt of [null, {}, new SharedArrayBuffer(1), new Uint8Array(new SharedArrayBuffer(1))])
+      await rejectsCrypto(() => crypto.subtle.deriveBits({...parameters, salt}, key, 128), 'TypeError', 'salt BufferSource is required and nonshared');
+    for (const [method, rest] of [['deriveBits', [128]], ['deriveKey', [{name: 'AES-GCM', length: 128}, false, ['encrypt']]]]) {
+      await rejectsCrypto(() => crypto.subtle[method].call({}, parameters, key, ...rest), 'TypeError', 'derivation receiver brand');
+      for (const fake of [{}, Object.create(CryptoKey.prototype), new Proxy(key, {})])
+        await rejectsCrypto(() => crypto.subtle[method](parameters, fake, ...rest), 'TypeError', 'derivation key brand');
+      let getters = 0;
+      await rejectsCrypto(() => crypto.subtle[method]({get name() { getters++; return name; }}, {}, ...rest),
+        'TypeError', 'key conversion precedes algorithm normalization');
+      check(getters === 0, 'invalid key cannot run algorithm getters');
+    }
+    const other = await crypto.subtle.importKey('raw', input, name === 'HKDF' ? 'PBKDF2' : 'HKDF', false, ['deriveBits']);
+    await rejectsCrypto(() => crypto.subtle.deriveBits(parameters, other, 128), 'InvalidAccessError', 'source algorithm must match immutable key');
+    for (const length of [0, 64, 129])
+      await rejectsCrypto(() => crypto.subtle.deriveKey(parameters, key, {name: 'AES-GCM', length}, true, ['encrypt']), 'OperationError', 'derived AES key length');
+    await rejectsCrypto(() => crypto.subtle.deriveKey(parameters, key, {name: 'AES-GCM', length: 128}, true, []), 'SyntaxError', 'derived secret needs usages');
+    await rejectsCrypto(() => crypto.subtle.deriveKey(parameters, key, {name: 'AES-GCM', length: 128}, true, ['sign']), 'SyntaxError', 'derived key algorithm usages');
+    for (const length of [1, 7, 9, 129])
+      await rejectsCrypto(() => crypto.subtle.deriveKey(parameters, key, {name: 'HMAC', hash: 'SHA-256', length}, true, ['sign']), 'OperationError', 'derivation cannot produce partial-byte HMAC material');
+    if (name === 'PBKDF2') {
+      await rejectsCrypto(() => crypto.subtle.deriveBits({...parameters, iterations: 0}, key, 128), 'OperationError', 'positive PBKDF2 iteration count');
+      for (const iterations of [undefined, -1, NaN, 4294967296])
+        await rejectsCrypto(() => crypto.subtle.deriveBits({...parameters, iterations}, key, 128), 'TypeError', 'PBKDF2 iteration EnforceRange');
+    } else {
+      for (const info of [undefined, null, {}, new Uint8Array(new SharedArrayBuffer(1))])
+        await rejectsCrypto(() => crypto.subtle.deriveBits({...parameters, info}, key, 128), 'TypeError', 'HKDF info BufferSource');
+      for (const [hash, bytes] of [['SHA-1', 20], ['SHA-256', 32], ['SHA-384', 48], ['SHA-512', 64]])
+        await rejectsCrypto(() => crypto.subtle.deriveBits({...parameters, hash}, key, (255 * bytes + 1) * 8), 'OperationError', 'HKDF output counter limit');
+    }
+  }
+  console.log('derivation validation authenticates keys parameters bounds and target policy');
+})();
+"#;
+
+#[test]
+fn kdf_validation_rejects_invalid_parameters_and_key_policy_without_entropy() {
+    public_case_with_authority(
+        KDF_ERRORS,
+        &["derivation validation authenticates keys parameters bounds and target policy"],
+        true,
+    );
+}
+
+const KDF_SNAPSHOTS: &str = r#"
+(async function () {
+  const password = await crypto.subtle.importKey('raw', new TextEncoder().encode('password'), 'PBKDF2', false, ['deriveBits', 'deriveKey']);
+  let trace = [];
+  const salt = new Uint8Array(5);
+  const parameters = {
+    get name() { trace.push('name'); return 'PBKDF2'; },
+    get hash() { trace.push('hash'); return {get name() { trace.push('hash.name'); salt.set([4, 5, 6], 1); return 'sha-256'; }}; },
+    get iterations() { trace.push('iterations'); return {valueOf() { trace.push('iterations.number'); return 2.9; }}; },
+    get salt() { trace.push('salt'); return new DataView(salt.buffer, 1, 3); }
+  };
+  let synchronous = true, asynchronous = false;
+  const operation = crypto.subtle.deriveBits;
+  const pending = operation.call(crypto.subtle, parameters, password, {valueOf() { trace.push('length'); return 256.9; }});
+  check(pending instanceof Promise && trace.join(',') === 'length,name,hash,hash.name,iterations,iterations.number,salt,hash.name',
+    'deriveBits IDL conversion and nested hash normalization order');
+  const observed = pending.then(value => { asynchronous = !synchronous; return value; });
+  salt.fill(255); synchronous = false;
+  check(hex(await observed) === 'b3a0b90cc20fd094a004d96277d2fe5d637cf4447e7a9f99e4ff01164a327ae1' && asynchronous,
+    'PBKDF2 snapshots exact salt view after source normalization before return');
+  const hkdf = await crypto.subtle.importKey('raw', new Uint8Array([1, 2, 3]), 'HKDF', false, ['deriveKey']);
+  const hkdfSalt = new Uint8Array([4, 5, 6]), info = new Uint8Array([7, 8, 9]);
+  trace = [];
+  const source = {
+    get name() { trace.push('source.name'); return 'HKDF'; },
+    get hash() { trace.push('source.hash'); return 'SHA-256'; },
+    get info() { trace.push('source.info'); return info; },
+    get salt() { trace.push('source.salt'); info[0] = 10; return hkdfSalt; }
+  };
+  const target = {
+    get name() { trace.push('target.name'); hkdfSalt[0] = 11; info[0] = 12; return 'AES-GCM'; },
+    get length() { trace.push('target.length'); hkdfSalt[1] = 13; info[1] = 14; return 128; }
+  };
+  const usages = {[Symbol.iterator]() { trace.push('usages'); return ['encrypt'][Symbol.iterator](); }};
+  const derived = Reflect.apply(crypto.subtle.deriveKey, crypto.subtle, [source, hkdf, target, true, usages]);
+  check(derived instanceof Promise && trace.join(',') === 'usages,source.name,source.hash,source.info,source.salt,target.name,target.name,target.length',
+    'deriveKey converts usages then source then target import and key-length algorithms');
+  hkdfSalt.fill(255); info.fill(255);
+  check(hex(await crypto.subtle.exportKey('raw', await derived)) === '2450fb600787f603cf92a991042ea29c',
+    'source salt and info snapshot after source getters but before target getters');
+  trace = [];
+  let lengths = 0;
+  const hmacTarget = {
+    get name() { trace.push('name'); return 'HMAC'; },
+    get hash() { trace.push('hash'); return {get name() { trace.push('hash.name'); return 'SHA-256'; }}; },
+    get length() { trace.push('length'); return ++lengths === 1 ? 7 : 8; }
+  };
+  const sevenBits = await crypto.subtle.deriveKey({name: 'PBKDF2', hash: 'SHA-256', salt: new Uint8Array([9]), iterations: 1},
+    password, hmacTarget, true, ['sign']);
+  check(trace.join(',') === 'name,hash,hash.name,length,hash.name,name,hash,hash.name,length,hash.name' &&
+    sevenBits.algorithm.length === 7 && hex(await crypto.subtle.exportKey('raw', sevenBits)) === '42',
+    'independent target normalizations derive eight bits then import seven with unused bit cleared');
+  const normal = {name: 'PBKDF2', hash: 'SHA-256', salt: new Uint8Array(), iterations: 1};
+  for (const call of [
+    reason => crypto.subtle.deriveBits({get name() { throw reason; }}, password, 128),
+    reason => crypto.subtle.deriveBits(normal, password, {valueOf() { throw reason; }}),
+    reason => crypto.subtle.deriveKey(normal, password, {get name() { throw reason; }}, false, ['encrypt']),
+    reason => crypto.subtle.deriveKey(normal, password, {name: 'AES-GCM', length: 128}, false, {[Symbol.iterator]() { throw reason; }})
+  ]) {
+    const reason = {exact: 'derivation conversion'}, failed = call(reason);
+    check(failed instanceof Promise, 'derivation conversion errors reject asynchronously');
+    let caught = false;
+    try { await failed; } catch (error) { caught = error === reason; }
+    check(caught, 'exact thrown getter and conversion rejection identity');
+  }
+  console.log('derivation snapshots honor getter order source isolation and Promise identity');
+})();
+"#;
+
+#[test]
+fn kdf_getter_order_source_snapshots_and_rejections_follow_webcrypto_conversion() {
+    public_case(
+        KDF_SNAPSHOTS,
+        &["derivation snapshots honor getter order source isolation and Promise identity"],
+    );
+}
+
+#[test]
+fn kdf_semantic_error_precedence_follows_webcrypto_where_node_differs() {
+    // Current WebCrypto 14.3.7 checks base-key authorization before performing
+    // the target's Get key length operation; 31.6.6 specifies TypeError for a
+    // zero HMAC length. Node 24 instead reports OperationError and DataError.
+    // https://w3c.github.io/webcrypto/#SubtleCrypto-method-deriveKey
+    // https://w3c.github.io/webcrypto/#hmac-operations
+    public_case(
+        r#"
+        (async function () {
+          for (const name of ['PBKDF2', 'HKDF']) {
+            const input = new Uint8Array([1]);
+            const key = await crypto.subtle.importKey('raw', input, name, false, ['deriveKey']);
+            const bitsOnly = await crypto.subtle.importKey('raw', input, name, false, ['deriveBits']);
+            const parameters = {name, hash: 'SHA-256', salt: new Uint8Array(), info: new Uint8Array(), iterations: 1};
+            await rejectsCrypto(() => crypto.subtle.deriveKey(parameters, key, {name: 'HMAC', hash: 'SHA-256', length: 0}, true, ['sign']),
+              'TypeError', 'HMAC get-key-length rejects zero');
+            await rejectsCrypto(() => crypto.subtle.deriveKey(parameters, bitsOnly, {name: 'AES-GCM', length: 7}, true, ['encrypt']),
+              'InvalidAccessError', 'source authorization precedes target key-length operation');
+            await rejectsCrypto(() => crypto.subtle.deriveKey(parameters, bitsOnly, {name: 'AES-GCM'}, true, ['encrypt']),
+              'TypeError', 'target dictionary conversion precedes source authorization');
+            await rejectsCrypto(() => crypto.subtle.importKey('spki', input, name, true, ['sign']),
+              'NotSupportedError', 'KDF import format check precedes extractability and usage policy');
+          }
+          console.log('KDF normative semantic error precedence');
+        })();
+        "#,
+        &["KDF normative semantic error precedence"],
+    );
+}
+
+#[test]
+fn kdf_bits_keys_parameters_and_rejections_preserve_secret_provenance() {
+    for name in ["PBKDF2", "HKDF"] {
+        for (secret, key_data, mutate_parameters, operation) in [
+            (
+                "classified password",
+                "new TextEncoder().encode(secret)",
+                "",
+                "console.log(hex(await crypto.subtle.deriveBits(parameters, structuredClone(base), 256)));",
+            ),
+            (
+                "classified salt",
+                "new Uint8Array([1,2,3])",
+                "parameters.salt = new TextEncoder().encode(secret);",
+                "console.log(hex(await crypto.subtle.deriveBits(parameters, base, 256)));",
+            ),
+            (
+                "SHA-256",
+                "new Uint8Array([1,2,3])",
+                "parameters.hash = {get name() { return secret; }};",
+                "console.log((await crypto.subtle.deriveBits(parameters, base, 256)).byteLength);",
+            ),
+            (
+                "256",
+                "new Uint8Array([1,2,3])",
+                "",
+                "console.log(hex(await crypto.subtle.deriveBits(parameters, base, Number(secret))));",
+            ),
+            (
+                "classified password",
+                "new TextEncoder().encode(secret)",
+                "",
+                "const key = await crypto.subtle.deriveKey(parameters, base, {name:'AES-GCM',length:128}, true, ['encrypt']); console.log(hex(await crypto.subtle.exportKey('raw', structuredClone(key))));",
+            ),
+            (
+                "classified password",
+                "new TextEncoder().encode(secret)",
+                "",
+                "const key = await crypto.subtle.deriveKey(parameters, base, {name:'HMAC',hash:'SHA-256',length:128}, true, ['sign']); console.log(hex(await crypto.subtle.exportKey('raw', structuredClone(key))));",
+            ),
+            (
+                "classified password",
+                "new TextEncoder().encode(secret)",
+                "",
+                "const key = await crypto.subtle.deriveKey(parameters, base, {name:'AES-GCM',length:128}, false, ['encrypt']); console.log(hex(await crypto.subtle.encrypt({name:'AES-GCM',iv:new Uint8Array(12)}, key, new Uint8Array())));",
+            ),
+            (
+                "unsupported-secret-hash",
+                "new Uint8Array([1,2,3])",
+                "parameters.hash = {get name() { return secret; }};",
+                "await crypto.subtle.deriveBits(parameters, base, 128).then(() => { throw new Error('unexpected fulfillment'); }, error => { check(error.name === 'NotSupportedError', 'expected classified rejection'); console.log(error.name); });",
+            ),
+        ] {
+            let module = lower_with_secret_key_input(&format!(
+                "const secret = '__web_crypto_key_secret__'; (async function () {{\
+                 const base = await crypto.subtle.importKey('raw', {key_data}, '{name}', false, ['deriveBits','deriveKey']);\
+                 const parameters = {{name:'{name}',hash:'SHA-256',salt:new Uint8Array([4]),info:new Uint8Array([5]),iterations:2}};\
+                 {mutate_parameters} {operation} }})();"
+            ));
+            for v8_profile in [false, true] {
+                let provider = Arc::new(ScriptedRandomHostIo::never());
+                let recorder = recording();
+                let mut core =
+                    InterpreterCore::new(config(v8_profile, false), "web-crypto-kdf-secret");
+                core.set_gc_stress_interval(Some(7));
+                core.set_host_io(provider.clone(), Some(recorder.clone()));
+                core.seed_register(255, Value::str(secret)).unwrap();
+                core.set_register_label(255, Label::Secret).unwrap();
+                let error = core
+                    .execute(&module)
+                    .expect_err("KDF results and rejections retain source confidentiality");
+                assert!(
+                    matches!(&error, InterpreterError::CapabilityDenied { capability }
+                    if capability == "console:log:confidentiality"),
+                    "{name}: {error}"
+                );
+                assert!(core.console_output().is_empty());
+                assert!(core.ifc_runtime_flow_audit().iter().any(|entry| {
+                    entry.capability == "console:log"
+                        && entry.source_label == Label::Secret
+                        && entry.decision == IfcRuntimeFlowDecision::Denied
+                }));
+                assert_eq!(provider.calls.load(Ordering::Acquire), 0);
+                assert!(recorder.finish_execution().unwrap().is_empty());
+                assert_accounting(&core);
+            }
+        }
+    }
+    for (name, mutate_parameters) in [
+        (
+            "HKDF",
+            "parameters.info = new TextEncoder().encode(secret);",
+        ),
+        ("PBKDF2", "parameters.iterations = Number(secret);"),
+    ] {
+        let module = lower_with_secret_key_input(&format!(
+            "const secret = '__web_crypto_key_secret__'; (async function () {{\
+             const base = await crypto.subtle.importKey('raw', new Uint8Array([1]), '{name}', false, ['deriveBits']);\
+             const parameters = {{name:'{name}',hash:'SHA-256',salt:new Uint8Array(),info:new Uint8Array(),iterations:2}};\
+             {mutate_parameters} console.log(hex(await crypto.subtle.deriveBits(parameters, base, 128))); }})();"
+        ));
+        for v8_profile in [false, true] {
+            let mut core =
+                InterpreterCore::new(config(v8_profile, false), "web-crypto-kdf-secret-parameter");
+            core.seed_register(255, Value::str("2")).unwrap();
+            core.set_register_label(255, Label::Secret).unwrap();
+            let error = core
+                .execute(&module)
+                .expect_err("algorithm-specific parameters preserve provenance");
+            assert!(
+                matches!(&error, InterpreterError::CapabilityDenied { capability }
+                if capability == "console:log:confidentiality"),
+                "{name}: {error}"
+            );
+            assert!(core.console_output().is_empty());
+            assert!(core.ifc_runtime_flow_audit().iter().any(|entry| {
+                entry.capability == "console:log"
+                    && entry.source_label == Label::Secret
+                    && entry.decision == IfcRuntimeFlowDecision::Denied
+            }));
+            assert_accounting(&core);
+        }
+    }
+}
+
+#[test]
+fn secret_derived_aes_keys_finish_private_roundtrips_without_entropy() {
+    for name in ["PBKDF2", "HKDF"] {
+        let module = lower_with_secret_key_input(&format!(
+            "const secret = '__web_crypto_key_secret__'; (async function () {{\
+             const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), '{name}', false, ['deriveKey']);\
+             const parameters = {{name:'{name}',hash:'SHA-384',salt:new Uint8Array([1]),info:new Uint8Array([2]),iterations:2}};\
+             const key = await crypto.subtle.deriveKey(parameters, structuredClone(base), {{name:'AES-GCM',length:256}}, false, ['encrypt','decrypt']);\
+             const cipher = {{name:'AES-GCM',iv:new Uint8Array(12),additionalData:new Uint8Array([3])}};\
+             const encrypted = await crypto.subtle.encrypt(cipher, key, new Uint8Array([0,255,65]));\
+             return hex(await crypto.subtle.decrypt(cipher, structuredClone(key), encrypted)); }})();"
+        ));
+        for v8_profile in [false, true] {
+            let provider = Arc::new(ScriptedRandomHostIo::never());
+            let recorder = recording();
+            let mut core =
+                InterpreterCore::new(config(v8_profile, false), "web-crypto-private-kdf-aes");
+            core.set_gc_stress_interval(Some(7));
+            core.set_host_io(provider.clone(), Some(recorder.clone()));
+            core.seed_register(255, Value::str("classified password"))
+                .unwrap();
+            core.set_register_label(255, Label::Secret).unwrap();
+            let result = core.execute(&module).expect("private KDF and AES succeed");
+            assert_fulfilled_crypto_result(&core, &result.value, "00ff41");
+            assert!(result.console_output.is_empty());
+            assert_eq!(provider.calls.load(Ordering::Acquire), 0);
+            assert!(recorder.finish_execution().unwrap().is_empty());
+            assert_accounting(&core);
+        }
+    }
+}
+
+#[test]
+fn secret_derived_hmac_keys_cannot_bypass_the_authenticator_ingress_gate() {
+    for name in ["PBKDF2", "HKDF"] {
+        let module = lower_with_secret_key_input(&format!(
+            "const secret = '__web_crypto_key_secret__'; (async function () {{\
+             const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), '{name}', false, ['deriveKey']);\
+             const parameters = {{name:'{name}',hash:'SHA-512',salt:new Uint8Array(),info:new Uint8Array(),iterations:2}};\
+             const key = await crypto.subtle.deriveKey(parameters, base, {{name:'HMAC',hash:'SHA-256'}}, false, ['sign']);\
+             try {{ await crypto.subtle.sign('HMAC', structuredClone(key), new Uint8Array([1])); }} catch (error) {{ console.log('caught'); }}\
+             console.log('escaped'); }})();"
+        ));
+        for v8_profile in [false, true] {
+            let provider = Arc::new(ScriptedRandomHostIo::never());
+            let recorder = recording();
+            let mut core =
+                InterpreterCore::new(config(v8_profile, false), "web-crypto-derived-hmac-ingress");
+            core.set_gc_stress_interval(Some(7));
+            core.set_host_io(provider.clone(), Some(recorder.clone()));
+            core.seed_register(255, Value::str("classified password"))
+                .unwrap();
+            core.set_register_label(255, Label::Secret).unwrap();
+            let error = core
+                .execute(&module)
+                .expect_err("derivation must not declassify HMAC material");
+            assert!(
+                matches!(&error, InterpreterError::CapabilityDenied { capability }
+                if capability == "builtin:SubtleCryptoSign:confidentiality"),
+                "{name}: {error}"
+            );
+            assert!(core.console_output().is_empty());
+            assert!(core.ifc_runtime_flow_audit().iter().any(|entry| {
+                entry.capability == "builtin:SubtleCryptoSign"
+                    && entry.source_label == Label::Secret
+                    && entry.sink_clearance == Label::Internal
+                    && entry.decision == IfcRuntimeFlowDecision::Denied
+            }));
+            assert_eq!(provider.calls.load(Ordering::Acquire), 0);
+            assert!(recorder.finish_execution().unwrap().is_empty());
+            assert_accounting(&core);
+        }
+    }
+}
+
+#[test]
+fn kdf_work_and_snapshot_memory_exhaustion_are_fatal_before_guest_handlers() {
+    for v8_profile in [false, true] {
+        for memory_limit in [false, true] {
+            for derive_key in [false, true] {
+                let mut settings = config(v8_profile, false);
+                settings.instruction_budget = 10_000;
+                if memory_limit {
+                    settings.max_total_memory_bytes = 6_291_456;
+                }
+                let salt_length = if memory_limit { 4_194_304 } else { 1 };
+                let iterations = if memory_limit { 1 } else { u32::MAX };
+                let setup = format!(
+                    "const base = await crypto.subtle.importKey('raw', new Uint8Array([1]), 'PBKDF2', false, ['deriveBits','deriveKey']);\
+                     const parameters = {{name:'PBKDF2',hash:'SHA-256',salt:new ArrayBuffer({salt_length}),iterations:{iterations}}};"
+                );
+                let invocation = if derive_key {
+                    "crypto.subtle.deriveKey(parameters, base, {name:'AES-GCM',length:128}, false, ['encrypt'])"
+                } else {
+                    "crypto.subtle.deriveBits(parameters, base, 128)"
+                };
+                let mut control =
+                    InterpreterCore::new(settings.clone(), "web-crypto-kdf-resource-control");
+                let prepared = control
+                    .execute(&lower(&format!(
+                        "(async function () {{ {setup} return 'prepared'; }})();"
+                    )))
+                    .expect("key and parameters fit the same resource limits");
+                assert_fulfilled_crypto_result(&control, &prepared.value, "prepared");
+                assert_accounting(&control);
+                let module = lower(&format!(
+                    "(async function () {{ {setup} try {{ await {invocation}.catch(() => console.log('promise caught')); }}\
+                     catch (error) {{ console.log('caught'); }} console.log('continued'); }})();"
+                ));
+                let provider = Arc::new(ScriptedRandomHostIo::never());
+                let recorder = recording();
+                let mut core = InterpreterCore::new(settings, "web-crypto-kdf-resource-bound");
+                core.set_host_io(provider.clone(), Some(recorder.clone()));
+                let error = core
+                    .execute(&module)
+                    .expect_err("derivation resources terminate execution before native work");
+                if memory_limit {
+                    assert!(
+                        matches!(error, InterpreterError::MemoryBudgetExceeded { .. }),
+                        "{error}"
+                    );
+                } else {
+                    assert!(
+                        matches!(error, InterpreterError::BudgetExhausted { .. }),
+                        "{error}"
+                    );
+                }
+                assert!(core.console_output().is_empty());
+                assert_eq!(provider.calls.load(Ordering::Acquire), 0);
+                assert!(recorder.finish_execution().unwrap().is_empty());
+                assert_accounting(&core);
+            }
+        }
+    }
+}
+
+#[test]
+fn kdf_first_class_calls_recheck_the_host_boundary_and_cancellation() {
+    struct CancelDerivation {
+        token: CancellationToken,
+        calls: AtomicUsize,
+    }
+
+    impl InterpreterHook for CancelDerivation {
+        fn instruction_hooks_enabled(&self) -> bool {
+            false
+        }
+
+        fn pre_property_access(
+            &self,
+            _ctx: &HookContext,
+            _target: &ObjectRef,
+            _key: &PropertyKey,
+        ) -> HookAction {
+            HookAction::Allow
+        }
+
+        fn pre_call(
+            &self,
+            _ctx: &HookContext,
+            _callee: &FunctionRef,
+            _args: &[Value],
+        ) -> HookAction {
+            HookAction::Allow
+        }
+
+        fn pre_allocation(
+            &self,
+            _ctx: &HookContext,
+            _kind: AllocKind,
+            _size_hint: usize,
+        ) -> HookAction {
+            HookAction::Allow
+        }
+
+        fn pre_import(&self, _ctx: &HookContext, _specifier: &str) -> HookAction {
+            HookAction::Allow
+        }
+
+        fn pre_hostcall(&self, _ctx: &HookContext, capability: &str, _allowed: bool) -> HookAction {
+            if matches!(
+                capability,
+                "builtin:SubtleCryptoDeriveBits" | "builtin:SubtleCryptoDeriveKey"
+            ) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.token.cancel();
+            }
+            HookAction::Allow
+        }
+    }
+
+    for (method, invocation) in [
+        (
+            "deriveBits",
+            "operation.call(crypto.subtle, parameters, base, 256)",
+        ),
+        (
+            "deriveKey",
+            "Reflect.apply(operation, crypto.subtle, [parameters, base, {name:'AES-GCM',length:128}, false, ['encrypt']])",
+        ),
+    ] {
+        for name in ["PBKDF2", "HKDF"] {
+            let module = lower(&format!(
+                "(async function () {{ const base = await crypto.subtle.importKey('raw', new Uint8Array([1]), '{name}', false, ['{method}']);\
+                 const parameters = {{name:'{name}',hash:'SHA-256',salt:new Uint8Array(),info:new Uint8Array(),iterations:2}};\
+                 const operation = crypto.subtle.{method};\
+                 try {{ await {invocation}; }} catch (error) {{ console.log('caught'); }} console.log('escaped'); }})();"
+            ));
+            for v8_profile in [false, true] {
+                let token = CancellationToken::new();
+                let hook = Arc::new(CancelDerivation {
+                    token: token.clone(),
+                    calls: AtomicUsize::new(0),
+                });
+                let mut settings = config(v8_profile, false);
+                settings.checkpoint_density = 1;
+                settings.cancellation_token = Some(token);
+                let provider = Arc::new(ScriptedRandomHostIo::never());
+                let recorder = recording();
+                let mut core = InterpreterCore::new(settings, "web-crypto-kdf-cancellation");
+                core.set_gc_stress_interval(Some(7));
+                core.set_hook(hook.clone());
+                core.set_host_io(provider.clone(), Some(recorder.clone()));
+                let error = core
+                    .execute(&module)
+                    .expect_err("cancellation remains fatal through first-class derivation calls");
+                assert!(matches!(error, InterpreterError::Cancelled), "{error}");
+                assert_eq!(hook.calls.load(Ordering::SeqCst), 1);
+                assert!(core.console_output().is_empty());
+                assert_eq!(provider.calls.load(Ordering::Acquire), 0);
+                assert!(recorder.finish_execution().unwrap().is_empty());
+                assert_accounting(&core);
+            }
+        }
+    }
+}
+
 #[test]
 fn random_mutation_aliases_and_digest_outputs_keep_secret_provenance() {
     for source in [

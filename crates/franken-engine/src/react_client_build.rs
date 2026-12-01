@@ -1952,16 +1952,31 @@ export function useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot) 
 
 const VOID_TAGS = {
   area: true, base: true, br: true, col: true, embed: true, hr: true,
-  img: true, input: true, link: true, meta: true, param: true,
+  img: true, input: true, keygen: true, link: true, meta: true, param: true,
   source: true, track: true, wbr: true
 };
 const BOOLEAN_ATTRS = {
-  allowfullscreen: true, async: true, autofocus: true, autoplay: true,
+  allowFullScreen: true, async: true, autoFocus: true, autoPlay: true,
   checked: true, controls: true, default: true, defer: true, disabled: true,
-  formnovalidate: true, hidden: true, ismap: true, itemscope: true, loop: true,
-  multiple: true, muted: true, nomodule: true, novalidate: true, open: true,
-  playsinline: true, readonly: true, required: true, reversed: true,
-  selected: true
+  disablePictureInPicture: true, disableRemotePlayback: true,
+  formNoValidate: true, hidden: true, itemScope: true, loop: true,
+  multiple: true, muted: true, noModule: true, noValidate: true, open: true,
+  playsInline: true, readOnly: true, required: true, reversed: true,
+  scoped: true, seamless: true, selected: true
+};
+const BOOLEAN_STRING_ATTRS = {
+  contentEditable: "contenteditable", draggable: "draggable",
+  spellCheck: "spellcheck", value: "value", autoReverse: "autoReverse",
+  externalResourcesRequired: "externalResourcesRequired",
+  focusable: "focusable", preserveAlpha: "preserveAlpha"
+};
+const ATTRIBUTE_ALIASES = {
+  acceptCharset: "accept-charset", className: "class", htmlFor: "for",
+  httpEquiv: "http-equiv", tabIndex: "tabindex", crossOrigin: "crossorigin",
+  formAction: "formaction", xlinkHref: "xlink:href"
+};
+const NUMERIC_ATTRS = {
+  cols: true, rows: true, size: true, span: true, rowSpan: false, start: false
 };
 const UNITLESS_STYLES = {
   animationIterationCount: true, columnCount: true, flex: true,
@@ -2318,6 +2333,77 @@ function renderStyleObject(styleObj) {
   return out;
 }
 
+// React's ordinary DOM props and custom-element attributes have different
+// contracts. In particular, escaping an ordinary on* prop does not make it
+// safe: the browser would still compile its value as an event handler.
+function hasAttributeKind(table, name) {
+  return Object.prototype.hasOwnProperty.call(table, name);
+}
+
+function isCustomSsrElement(tag, props) {
+  if (hasAttributeKind(VOID_TAGS, tag)) {
+    return false;
+  }
+  switch (tag) {
+    case "select": case "option": case "textarea": case "menuitem":
+    case "title": case "listing": case "pre": case "html":
+    case "annotation-xml": case "color-profile": case "font-face":
+    case "font-face-src": case "font-face-uri": case "font-face-format":
+    case "font-face-name": case "missing-glyph":
+      return false;
+    default:
+      return tag.indexOf("-") !== -1 || typeof props.is === "string";
+  }
+}
+
+function renderAttribute(name, value, customElement) {
+  if (value === null || value === undefined ||
+      typeof value === "function" || typeof value === "symbol" ||
+      name === "suppressContentEditableWarning" || name === "suppressHydrationWarning") {
+    return "";
+  }
+  let attrName = name;
+  if (!customElement) {
+    const lowerName = name.toLowerCase();
+    if ((name.length > 2 && lowerName.indexOf("on") === 0) ||
+        name === "defaultValue" || name === "defaultChecked" || name === "innerHTML") {
+      return "";
+    }
+    if (hasAttributeKind(BOOLEAN_ATTRS, name)) {
+      return value ? " " + lowerName + "=\"\"" : "";
+    }
+    if (name === "capture" || name === "download") {
+      if (value === false) {
+        return "";
+      }
+      if (value === true) {
+        return " " + name + "=\"\"";
+      }
+    } else if (hasAttributeKind(BOOLEAN_STRING_ATTRS, name)) {
+      attrName = BOOLEAN_STRING_ATTRS[name];
+    } else {
+      if (typeof value === "boolean" &&
+          lowerName.indexOf("aria-") !== 0 && lowerName.indexOf("data-") !== 0) {
+        return "";
+      }
+      if (hasAttributeKind(NUMERIC_ATTRS, name)) {
+        if (isNaN(value) || (NUMERIC_ATTRS[name] && !(value >= 1))) {
+          return "";
+        }
+        attrName = lowerName;
+      } else if (hasAttributeKind(ATTRIBUTE_ALIASES, name)) {
+        attrName = ATTRIBUTE_ALIASES[name];
+      }
+    }
+  }
+  if (!isValidTagOrAttrName(attrName)) {
+    return "";
+  }
+  // Attribute coercion uses the default hint. Do not coerce omitted props:
+  // event objects and symbols must never run guest conversion hooks here.
+  return " " + attrName + "=\"" + escapeHtml("" + value) + "\"";
+}
+
 function renderNode(node, depth, stats) {
   if (depth > MAX_RENDER_DEPTH) {
     throw new RangeError("SSR render exceeded maximum element depth");
@@ -2418,6 +2504,7 @@ function renderNode(node, depth, stats) {
   }
   stats.elementCount += 1;
   const tag = type;
+  const customElement = isCustomSsrElement(tag, props);
   // An opening host tag separates the parent's text from its own child stream.
   stats.lastText = false;
   let attrs = "";
@@ -2466,33 +2553,7 @@ function renderNode(node, depth, stats) {
       }
       continue;
     }
-    let attrName = rawKey;
-    if (rawKey === "className") {
-      attrName = "class";
-    } else if (rawKey === "htmlFor") {
-      attrName = "for";
-    } else if (rawKey === "readOnly") {
-      attrName = "readonly";
-    } else if (rawKey === "tabIndex") {
-      attrName = "tabindex";
-    }
-    if (!isValidTagOrAttrName(attrName)) {
-      continue;
-    }
-    const lowerAttr = attrName.toLowerCase();
-    if (BOOLEAN_ATTRS[lowerAttr]) {
-      if (val === true || val === "" || val === attrName) {
-        attrs += " " + lowerAttr + "=\"\"";
-      }
-      continue;
-    }
-    if (typeof val === "boolean") {
-      if (lowerAttr.indexOf("aria-") === 0 || lowerAttr.indexOf("data-") === 0) {
-        attrs += " " + attrName + "=\"" + (val ? "true" : "false") + "\"";
-      }
-      continue;
-    }
-    attrs += " " + attrName + "=\"" + escapeHtml(val) + "\"";
+    attrs += renderAttribute(rawKey, val, customElement);
   }
   if (tag === "textarea") {
     let value = textareaValue === null || textareaValue === undefined
@@ -2516,7 +2577,7 @@ function renderNode(node, depth, stats) {
     const text = value === null || value === undefined ? "" : escapeHtml("" + value);
     return "<" + tag + attrs + ">" + leadingNewline + text + "</" + tag + ">";
   }
-  const isVoid = Boolean(VOID_TAGS[tag.toLowerCase()]);
+  const isVoid = hasAttributeKind(VOID_TAGS, tag);
   if (isVoid) {
     if (children !== undefined && children !== null) {
       throw new TypeError("Void HTML tag <" + tag + "> must not have children");
@@ -7712,4 +7773,129 @@ export default function Page() {
         tampered.ssr.rendered_html = tampered.ssr.rendered_html.replace("<!-- -->", "");
         assert!(tampered.verify_integrity().is_err());
     }
+    #[test]
+    fn react_ssr_omits_ordinary_event_handlers_and_reserved_dom_props() {
+        let (_dir, config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import { createElement as h } from "react";
+const omitted = { toString() { throw new Error("omitted prop must not be coerced"); } };
+export default h("main", {
+  onClick: omitted, innerHTML: omitted, defaultValue: omitted,
+  defaultChecked: omitted, suppressHydrationWarning: "yes",
+  suppressContentEditableWarning: "yes", id: "safe", on: "kept"
+},
+  h("img", { src: "/avatar.png", onError: "alert(1)", ONCLICK: "alert(2)", OnLoad: "alert(3)" }),
+  h("button", { onClick() { throw new Error("server event"); }, disabled: 1 }, "ok"),
+  h("span", { "data-note": '"><&', "aria-hidden": false, title: Symbol("private") }, "safe")
+);
+"#,
+        )]);
+        let built = build_react_ssr(&config).expect("native SSR DOM attribute semantics");
+        assert_eq!(
+            built.rendered_html,
+            "<main id=\"safe\" on=\"kept\"><img src=\"/avatar.png\"/><button disabled=\"\">ok</button><span data-note=\"&quot;&gt;&lt;&amp;\" aria-hidden=\"false\">safe</span></main>"
+        );
+        built.verify_integrity().unwrap();
+    }
+
+    #[test]
+    fn react_ssr_serializes_dom_attribute_value_kinds() {
+        let (_dir, config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import { createElement as h } from "react";
+export default h("section", {
+  hidden: "false", contentEditable: false, draggable: true, spellCheck: false,
+  "data-ready": true, "aria-pressed": false
+},
+  h("a", { download: true, capture: "user", href: "/file" }, "get"),
+  h("button", { disabled: "", autoFocus: 0, required: NaN, download: false }, "ready"),
+  h("input", { disabled: {}, readOnly: 1, value: false }),
+  h("col", { span: 0 }),
+  h("td", { rowSpan: 0 }),
+  h("meter", { start: NaN, size: -1, rows: "2", cols: 1 }),
+  h("label", { htmlFor: "field", className: "caption", tabIndex: 0 }, "name")
+);
+"#,
+        )]);
+        let built = build_react_ssr(&config).expect("native SSR DOM attribute semantics");
+        assert_eq!(
+            built.rendered_html,
+            "<section hidden=\"\" contenteditable=\"false\" draggable=\"true\" spellcheck=\"false\" data-ready=\"true\" aria-pressed=\"false\"><a download=\"\" capture=\"user\" href=\"/file\">get</a><button>ready</button><input disabled=\"\" readonly=\"\" value=\"false\"/><col/><td rowspan=\"0\"></td><meter rows=\"2\" cols=\"1\"></meter><label for=\"field\" class=\"caption\" tabindex=\"0\">name</label></section>"
+        );
+        built.verify_integrity().unwrap();
+    }
+
+    #[test]
+    fn react_ssr_preserves_custom_attributes_without_bypassing_special_tag_rules() {
+        let (_dir, config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import { createElement as h } from "react";
+export default h("section", null,
+  h("x-control", {
+    className: "custom", disabled: false, checked: true, onClick: "customEvent()",
+    defaultValue: "initial", suppressHydrationWarning: "ignored", title: Symbol("omit")
+  }),
+  h("button", { is: "x-button", onClick: "customClick()", disabled: false }, "custom"),
+  h("img", { is: "x-image", onError: "forbidden()", alt: "safe" }),
+  h("font-face", { onLoad: "forbidden()", "data-name": "font" }),
+  h("keygen", { onFocus: "forbidden()" }),
+  h("constructor", { constructor: "own", toString: "text" })
+);
+"#,
+        )]);
+        let built = build_react_ssr(&config).expect("native SSR DOM attribute semantics");
+        assert_eq!(
+            built.rendered_html,
+            "<section><x-control className=\"custom\" disabled=\"false\" checked=\"true\" onClick=\"customEvent()\" defaultValue=\"initial\"></x-control><button is=\"x-button\" onClick=\"customClick()\" disabled=\"false\">custom</button><img is=\"x-image\" alt=\"safe\"/><font-face data-name=\"font\"></font-face><keygen/><constructor constructor=\"own\" toString=\"text\"></constructor></section>"
+        );
+        built.verify_integrity().unwrap();
+    }
+
+    #[test]
+    fn react_ssr_attribute_coercion_uses_default_hint_and_preserves_failures() {
+        let (_dir, config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import { createElement as h } from "react";
+import { __frankenRenderSsrEntry } from "react/jsx-runtime";
+const html = node => JSON.parse(__frankenRenderSsrEntry({ default: node })).html;
+const hints = [];
+const value = { [Symbol.toPrimitive](hint) { hints.push(hint); return "<&"; } };
+const rendered = html(h("div", { "data-value": value }));
+const marker = {};
+let preserved = false;
+try {
+  html(h("div", { title: { [Symbol.toPrimitive]() { throw marker; } } }));
+} catch (error) {
+  preserved = error === marker;
+}
+let invalidStyleRejected = false;
+try {
+  html(h("div", { style: Symbol("not a style object") }));
+} catch (error) {
+  invalidStyleRejected = error instanceof TypeError;
+}
+const numericHints = [];
+const numeric = { [Symbol.toPrimitive](hint) {
+  numericHints.push(hint);
+  return numericHints.length === 1 ? 2 : NaN;
+} };
+const numericHtml = html(h("col", { span: numeric }));
+export default h("p", null,
+  rendered + "|" + hints.join(",") + "|" + preserved + "|" +
+  numericHtml + "|" + numericHints.join(",") + "|" + invalidStyleRejected
+);
+"#,
+        )]);
+        let built = build_react_ssr(&config).expect("native SSR DOM attribute semantics");
+        assert_eq!(
+            built.rendered_html,
+            "<p>&lt;div data-value=&quot;&amp;lt;&amp;amp;&quot;&gt;&lt;/div&gt;|default|true|&lt;col/&gt;|number,number|true</p>"
+        );
+        built.verify_integrity().unwrap();
+    }
+
 }

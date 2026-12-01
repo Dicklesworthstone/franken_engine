@@ -9,9 +9,10 @@ const file = fs.readFileSync(path.join(__dirname,
   '../crates/franken-engine/tests/structured_clone_graph.rs'), 'utf8');
 const programs = new Map([...file.matchAll(/const ([A-Z_]+): &str = r#"([\s\S]*?)"#;/g)]
   .map(match => [match[1], match[2]]));
-const expectations = [...file.matchAll(/check\(([A-Z_]+), &(\[[^\n]+\])\);/g)]
-  .map(match => [match[1], JSON.parse(match[2])]);
-assert.equal(programs.size, 12, 'fixture discovery');
+const expectations = [...file.matchAll(/check\(\s*([A-Z_]+),\s*&(\[[\s\S]*?\])\s*,?\s*\);/g)]
+  .map(match => [match[1], [...match[2].matchAll(/"(?:\\.|[^"\\])*"/g)]
+    .map(value => JSON.parse(value[0]))]);
+assert.equal(programs.size, 17, 'fixture discovery');
 assert.equal(expectations.length, programs.size, 'every fixture has expected output');
 for (const [name, expected] of expectations) {
   assert.ok(programs.has(name), name);

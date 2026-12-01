@@ -31,20 +31,44 @@ function factory(options = {}) {
         Reflect.apply(nativeArrayBuffer, this, []);
     }
   }
-  // Hide the reference stream so inherited Node support cannot fake success.
+  // Leave stream without an own descriptor so the production installer
+  // defines it. The post-install assertion rejects an inherited Node fallback.
   Object.defineProperties(PayloadBlob.prototype, {
-    stream: { value: undefined, writable: true, configurable: true },
     size: nativeSize, type: nativeType,
   });
   const context = { Reflect, Object, WeakMap, Symbol, String, ArrayBuffer, Uint8Array,
     TypeError, Date: options.Date || Date,
     process: { platform: options.platform || process.platform } };
+  // Supply the same captured native operations as the authenticated runtime
+  // factory. Blob wrappers retain this harness's byte-copy instrumentation.
+  const typed = Object.getPrototypeOf(Uint8Array.prototype);
+  context.__franken_buffer_primordials = {
+    apply: Reflect.apply, define: Object.defineProperty,
+    descriptor: Object.getOwnPropertyDescriptor, own: Object.prototype.hasOwnProperty,
+    create: Object.create, getPrototype: Object.getPrototypeOf, setPrototype: Object.setPrototypeOf,
+    WeakMap, weakGet: WeakMap.prototype.get, weakSet: WeakMap.prototype.set,
+    String, wellFormed: String.prototype.toWellFormed, replace: String.prototype.replace,
+    now: context.Date.now, isView: ArrayBuffer.isView,
+    bufferLength: Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get,
+    blobSize: nativeSize.get, blobType: nativeType.get,
+    blobSlice: PayloadBlob.prototype.slice, blobArrayBuffer: PayloadBlob.prototype.arrayBuffer,
+    Uint8Array, byteSet: Uint8Array.prototype.set,
+    typedLength: Object.getOwnPropertyDescriptor(typed, 'byteLength').get,
+    typedBuffer: Object.getOwnPropertyDescriptor(typed, 'buffer').get,
+    typedOffset: Object.getOwnPropertyDescriptor(typed, 'byteOffset').get,
+    DataView, readWord: DataView.prototype.getUint32, Error, TypeError, atob, btoa,
+    iterator: Symbol.iterator, tag: Symbol.toStringTag,
+    iteratorPrototype: Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())),
+  };
   Object.defineProperty(context, '__franken_buffer_web_streams', {
     get() { stats.dependencies++; return options.web || web; },
   });
   const module = { Blob: PayloadBlob };
   const install = vm.runInNewContext(source, context, { filename: 'buffer_file_module.js' });
   install(module);
+  assert.equal(Object.hasOwn(PayloadBlob.prototype, 'stream'), true,
+    'the production installer must supply its own Blob stream');
+  assert.equal(typeof PayloadBlob.prototype.stream, 'function');
   return { module, stats, install, context };
 }
 const microtasks = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
@@ -283,12 +307,13 @@ test('already supplied File and Blob streaming implementations are retained', ()
 
 test('full buffer-source composition exports File without replacing Buffer or initializing streams', async () => {
   const { module, stats, context } = factory();
-  Object.defineProperty(module.Blob.prototype, 'stream', { value: undefined, configurable: true, writable: true });
+  delete module.Blob.prototype.stream;
   const base = fs.readFileSync(path.join(__dirname,
     '../../crates/franken-engine/src/lowering_pipeline/buffer_module.js'), 'utf8');
   Object.assign(context, { Blob: module.Blob, Buffer, File: undefined, atob, btoa, TextDecoder });
   const composite = vm.runInNewContext('(' + source + ')(' + base + ')', context);
   assert.equal(composite.Buffer, Buffer);
+  assert.equal(Object.hasOwn(composite.Blob.prototype, 'stream'), true);
   assert.equal(stats.dependencies, 0);
   const file = new composite.File(['composed'], 'x', { lastModified: 0 });
   assert.equal((await contents(file.stream())).toString(), 'composed');
@@ -309,4 +334,90 @@ test('bounded slices match independent Node bytes for deterministic partition si
     assert.deepEqual(actual, expected);
     assert(stats.reads.every(size => size <= 65536));
   }
+});
+
+
+test('private File clone preserves metadata without a second Blob copy', async () => {
+  const { module, stats } = factory();
+  const bytes = new Uint8Array([0, 65, 255]);
+  const original = new module.File([bytes], 'a\ud800.bin',
+    { type: 'APPLICATION/X-DATA', lastModified: -1.5 });
+  const target = new module.Blob([bytes], { type: original.type });
+  const before = stats.constructed;
+  const clone = module.__franken_clone_file(original, target);
+  assert.equal(clone, target);
+  assert.equal(clone instanceof module.File, true);
+  assert.equal(clone.name, 'a\ufffd.bin');
+  assert.equal(clone.lastModified, -1.5);
+  assert.equal(clone.type, 'application/x-data');
+  assert.equal(clone.size, 3);
+  assert.equal(stats.constructed, before, 'the native walker already copied storage');
+  assert.deepEqual(stats.ranges, []);
+  assert.deepEqual(stats.reads, []);
+  assert.deepEqual(Object.keys(clone), []);
+  assert.deepEqual(new Uint8Array(await Reflect.apply(nativeArrayBuffer, clone, [])), bytes);
+});
+
+test('private File clone ignores mutable prototypes, getters and public constructors', async () => {
+  const { module, context } = factory();
+  const File = module.File;
+  const getName = Object.getOwnPropertyDescriptor(File.prototype, 'name').get;
+  const getTime = Object.getOwnPropertyDescriptor(File.prototype, 'lastModified').get;
+  const original = new File(['retained'], 'private.txt', { lastModified: 17 });
+  const target = new module.Blob(['retained']);
+  const cloneFile = module.__franken_clone_file;
+  let reads = 0;
+  function forbidden() { reads++; throw Error('guest property evaluated'); }
+  for (const key of ['name', 'lastModified', 'size', 'type', 'constructor', 'extra']) {
+    Object.defineProperty(original, key, { get: forbidden, enumerable: true });
+  }
+  Object.setPrototypeOf(original, null);
+  Object.defineProperty(File.prototype, 'name', { get: forbidden });
+  Object.defineProperty(File.prototype, 'lastModified', { get: forbidden });
+  module.File = module.Blob = context.WeakMap = forbidden;
+  context.Reflect = { apply: forbidden };
+  const clone = cloneFile(original, target);
+  assert.equal(reads, 0);
+  assert.equal(clone, target);
+  assert.equal(Object.getPrototypeOf(clone), File.prototype);
+  assert.equal(Reflect.apply(getName, clone, []), 'private.txt');
+  assert.equal(Reflect.apply(getTime, clone, []), 17);
+  assert.equal(Buffer.from(await Reflect.apply(nativeArrayBuffer, clone, [])).toString(), 'retained');
+  assert.deepEqual(Object.keys(clone), []);
+  assert.equal(reads, 0);
+});
+
+test('private File cloning authenticates WeakMap metadata instead of the prototype', () => {
+  const { module } = factory();
+  const getName = Object.getOwnPropertyDescriptor(module.File.prototype, 'name').get;
+  // Initialize the metadata table so the absent-entry path is also exercised.
+  new module.File([], 'real', { lastModified: 0 });
+  const blob = new module.Blob(['body']);
+  Object.setPrototypeOf(blob, module.File.prototype);
+  const forged = Object.create(module.File.prototype);
+  Object.defineProperty(forged, 'name', { value: 'forged', enumerable: true });
+  for (const original of [blob, forged, new module.Blob()]) {
+    const target = new module.Blob(['body']);
+    assert.equal(module.__franken_clone_file(original, target), target);
+    assert.equal(Object.getPrototypeOf(target), module.Blob.prototype);
+    assert.throws(() => Reflect.apply(getName, target, []), TypeError);
+  }
+});
+
+test('FormData composition consumes private File helpers before public module exports', () => {
+  const { module, context } = factory();
+  const cloneFile = module.__franken_clone_file;
+  const formDataSource = fs.readFileSync(path.join(__dirname,
+    '../../crates/franken-engine/src/lowering_pipeline/form_data_module.js'), 'utf8');
+  const install = vm.runInNewContext(formDataSource, context, { filename: 'form_data_module.js' });
+  assert.equal(install(module), module);
+  assert.equal(Object.hasOwn(module, '__franken_file_from_blob'), false);
+  assert.equal(Object.hasOwn(module, '__franken_clone_file'), false);
+  assert.equal(module.__franken_form_data_intrinsics.cloneFile, cloneFile);
+  assert.equal(Object.keys(module).includes('__franken_form_data_intrinsics'), false);
+  const file = new module.File(['kept'], 'kept.txt', { lastModified: 3 });
+  const target = new module.Blob(['kept']);
+  assert.equal(module.__franken_form_data_intrinsics.cloneFile(file, target), target);
+  assert.equal(target.name, 'kept.txt');
+  assert.equal(target.lastModified, 3);
 });

@@ -153,12 +153,27 @@
     apply(weakSet, metadata, [file, { name: name, lastModified: timestamp }]);
     return file;
   }
-  // The immediately composed FormData installer consumes this helper before
+  function cloneFile(source, copiedBlob) {
+    const original = metadata === undefined ? undefined : apply(weakGet, metadata, [source]);
+    if (original === undefined) return copiedBlob;
+    // The native clone walker has copied the authenticated Blob payload once.
+    // Preserve File identity from private metadata, never replaceable getters,
+    // constructors, or the source's mutable prototype. Do not copy bytes again.
+    apply(blobSize, copiedBlob, []);
+    setPrototype(copiedBlob, filePrototype);
+    apply(weakSet, metadata, [copiedBlob, {
+      name: original.name, lastModified: original.lastModified
+    }]);
+    return copiedBlob;
+  }
+  // The immediately composed FormData installer consumes these helpers before
   // the module loader can publish the Buffer namespace.
   const internal = create(null);
   internal.value = fileFromBlob;
   internal.configurable = true;
   define(module, '__franken_file_from_blob', internal);
+  internal.value = cloneFile;
+  define(module, '__franken_clone_file', internal);
   // The byte-stream machinery is the same private module as stream/web. Its
   // constructor/protocols are acquired on first stream(), not on a Buffer
   // import or File construction. Loading that dependency confers no I/O.

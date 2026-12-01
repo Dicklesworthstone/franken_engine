@@ -161,7 +161,14 @@ impl InterpreterCore {
                 });
             }
         };
-        for name in ["File", "FormData", "isFormData", "snapshot", "fromEntries"] {
+        for name in [
+            "File",
+            "cloneFile",
+            "FormData",
+            "isFormData",
+            "snapshot",
+            "fromEntries",
+        ] {
             self.form_data_intrinsic_member(intrinsics, name)?;
         }
         self.json_store_parsed_property(

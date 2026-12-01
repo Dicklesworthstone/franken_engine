@@ -298,3 +298,184 @@ console.log(bytes[2], new Uint8Array(clone.buffer)[2]);
 fn binary_scratch_does_not_break_shared_backing_buffer_identity() {
     check(BINARY_GRAPH, &["true true true", "2 3 42 1 4", "42 99"]);
 }
+
+const BLOB_GRAPH: &str = r#"
+const source = new Blob([new Uint8Array([0, 255, 65])], { type: 'APPLICATION/OCTET-STREAM' });
+const graph = { first: source, second: source };
+graph.self = graph;
+graph.map = new Map([[source, graph]]);
+const clone = structuredClone(graph);
+console.log(clone.first instanceof Blob, clone.first !== source, clone.first === clone.second,
+  clone.self === clone, clone.map.get(clone.first) === clone);
+console.log(clone.first.size, clone.first.type, Object.keys(clone.first).length);
+(async function() {
+  const bytes = await clone.first.bytes();
+  console.log(Array.from(bytes).join(','));
+  bytes[0] = 99;
+  console.log(Array.from(await source.bytes()).join(','), Array.from(await clone.first.bytes()).join(','));
+})();
+"#;
+
+#[test]
+fn blob_payloads_survive_shared_graphs_without_exposing_mutable_storage() {
+    check(
+        BLOB_GRAPH,
+        &[
+            "true true true true true",
+            "3 application/octet-stream 0",
+            "0,255,65",
+            "0,255,65 0,255,65",
+        ],
+    );
+}
+
+const BLOB_SHADOW: &str = r#"
+let reads = 0;
+const source = new Blob(['retained'], { type: 'TEXT/PLAIN' });
+for (const name of ['size', 'type', 'arrayBuffer', 'constructor', 'extra']) {
+  Object.defineProperty(source, name, {
+    enumerable: true,
+    get() { reads++; throw new Error('public Blob property was read'); }
+  });
+}
+const clone = structuredClone(source);
+console.log(reads, clone instanceof Blob, clone.size, clone.type, Object.keys(clone).length);
+(async function() { console.log(await clone.text()); })();
+"#;
+
+#[test]
+fn blob_serialization_ignores_own_getters_and_expando_properties() {
+    check(BLOB_SHADOW, &["0 true 8 text/plain 0", "retained"]);
+}
+
+const FILE_GRAPH: &str = r#"
+let constructors = 0;
+class Document extends File {
+  constructor(parts, name, options) { super(parts, name, options); constructors++; }
+}
+const source = new Document([new Uint8Array([0, 65, 255])], 'a\ud800.bin',
+  { type: 'APPLICATION/X-DATA', lastModified: -1.5 });
+const empty = new File([], '', { lastModified: 0 });
+const graph = { first: source, second: source, empty };
+graph.self = graph;
+graph.set = new Set([source, graph]);
+const clone = structuredClone(graph);
+console.log(clone.first instanceof File, clone.first instanceof Blob,
+  clone.first instanceof Document, clone.first !== source, clone.first === clone.second);
+console.log(clone.first.name.charCodeAt(1), clone.first.lastModified, clone.first.type,
+  clone.first.size, constructors);
+console.log(clone.self === clone, clone.set.has(clone.first), clone.set.has(clone),
+  clone.empty instanceof File, clone.empty.name.length, clone.empty.size, clone.empty.lastModified);
+(async function() { console.log(Array.from(await clone.first.bytes()).join(',')); })();
+"#;
+
+#[test]
+fn file_clones_keep_private_metadata_and_normalize_subclasses() {
+    check(
+        FILE_GRAPH,
+        &[
+            "true true false true true",
+            "65533 -1.5 application/x-data 3 1",
+            "true true true true 0 0 0",
+            "0,65,255",
+        ],
+    );
+}
+
+const FILE_SHADOW: &str = r#"
+const NativeFile = File;
+const NativeBlob = Blob;
+const nameGetter = Object.getOwnPropertyDescriptor(NativeFile.prototype, 'name').get;
+const timeGetter = Object.getOwnPropertyDescriptor(NativeFile.prototype, 'lastModified').get;
+const typeGetter = Object.getOwnPropertyDescriptor(NativeBlob.prototype, 'type').get;
+const source = new NativeFile(['safe'], 'private.txt', { type: 'TEXT/PLAIN', lastModified: 17 });
+let reads = 0;
+function forbidden() { reads++; throw new Error('public File metadata was read'); }
+for (const key of ['name', 'lastModified', 'size', 'type', 'constructor', 'extra']) {
+  Object.defineProperty(source, key, { get: forbidden, enumerable: true });
+}
+Object.defineProperty(NativeFile.prototype, 'name', { get: forbidden });
+Object.defineProperty(NativeFile.prototype, 'lastModified', { get: forbidden });
+globalThis.File = forbidden;
+globalThis.Blob = forbidden;
+const clone = structuredClone({ first: source, second: source });
+console.log(reads, clone.first === clone.second, clone.first instanceof NativeFile,
+  Object.getPrototypeOf(clone.first) === NativeFile.prototype, Object.keys(clone.first).length);
+console.log(nameGetter.call(clone.first), timeGetter.call(clone.first), typeGetter.call(clone.first));
+(async function() { console.log(await clone.first.text(), reads); })();
+"#;
+
+#[test]
+fn file_cloning_uses_retained_intrinsics_after_public_replacement() {
+    check(
+        FILE_SHADOW,
+        &["0 true true true 0", "private.txt 17 text/plain", "safe 0"],
+    );
+}
+
+const FILE_TRANSFER: &str = r#"
+const file = new File(['body'], 'packet.bin', { lastModified: 23 });
+const buffer = new ArrayBuffer(4);
+const bytes = new Uint8Array(buffer);
+bytes[0] = 37;
+try { structuredClone({ file, buffer, forbidden() {} }, { transfer: [buffer] }); }
+catch (error) { console.log(error.name, buffer.byteLength, bytes[0]); }
+for (const bad of [file, new Blob(['body'])]) {
+  try { structuredClone({ file, buffer }, { transfer: [buffer, bad] }); }
+  catch (error) { console.log(error.name, buffer.byteLength, bytes[0]); }
+}
+const clone = structuredClone({ first: file, second: file, buffer, bytes }, { transfer: [buffer] });
+console.log(buffer.byteLength, clone.buffer.byteLength, clone.bytes.buffer === clone.buffer,
+  clone.bytes[0], clone.first === clone.second);
+console.log(clone.first instanceof File, clone.first.name, clone.first.lastModified, clone.first.size);
+(async function() { console.log(await clone.first.text()); })();
+"#;
+
+#[test]
+fn file_serialization_preserves_transfer_failure_atomicity() {
+    check(
+        FILE_TRANSFER,
+        &[
+            "DataCloneError 4 37",
+            "DataCloneError 4 37",
+            "DataCloneError 4 37",
+            "0 4 true 37 true",
+            "true packet.bin 23 4",
+            "body",
+        ],
+    );
+}
+
+#[test]
+fn private_file_brand_survives_prototype_removal_and_rejects_forgery() {
+    // The engine authenticates its private File metadata independently of a
+    // mutable prototype. Node's JS transferable hook lookup is not this test.
+    let source = r#"
+const NativeFile = File;
+const nameGetter = Object.getOwnPropertyDescriptor(NativeFile.prototype, 'name').get;
+const file = new NativeFile(['kept'], 'kept.txt', { lastModified: 41 });
+Object.setPrototypeOf(file, null);
+const clone = structuredClone(file);
+console.log(clone instanceof NativeFile, nameGetter.call(clone), clone.lastModified, clone.size);
+const blob = new Blob(['blob']);
+Object.setPrototypeOf(blob, NativeFile.prototype);
+const ordinaryBlob = structuredClone(blob);
+console.log(ordinaryBlob instanceof Blob, ordinaryBlob instanceof NativeFile, ordinaryBlob.size);
+try { nameGetter.call(ordinaryBlob); } catch (error) { console.log(error.name); }
+const forged = Object.create(NativeFile.prototype);
+Object.defineProperty(forged, 'name', { value: 'forged', enumerable: true });
+const ordinary = structuredClone(forged);
+console.log(ordinary instanceof NativeFile, Object.getPrototypeOf(ordinary) === Object.prototype, ordinary.name);
+(async function() { console.log(await clone.text(), await ordinaryBlob.text()); })();
+"#;
+    check(
+        source,
+        &[
+            "true kept.txt 41 4",
+            "true false 4",
+            "TypeError",
+            "false true forged",
+            "kept blob",
+        ],
+    );
+}

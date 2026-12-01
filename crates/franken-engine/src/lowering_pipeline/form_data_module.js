@@ -6,7 +6,9 @@
   const primordials = __franken_buffer_primordials;
   const FileClass = module.File;
   const fileFromBlob = module.__franken_file_from_blob;
+  const cloneFile = module.__franken_clone_file;
   delete module.__franken_file_from_blob;
+  delete module.__franken_clone_file;
   const apply = primordials.apply;
   const define = primordials.define;
   const descriptor = primordials.descriptor;
@@ -246,6 +248,7 @@
   }
   const intrinsics = create(null);
   data(intrinsics, 'File', FileClass);
+  data(intrinsics, 'cloneFile', cloneFile);
   data(intrinsics, 'FormData', RuntimeFormData);
   data(intrinsics, 'isFormData', isFormData);
   data(intrinsics, 'snapshot', snapshot);

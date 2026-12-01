@@ -12,6 +12,8 @@
 //! - Date, RegExp (`lastIndex` restarts at 0), Map, Set;
 //! - ArrayBuffer (bytes copied), typed arrays and DataView over a cloned
 //!   buffer (a Node Buffer clones to a plain Uint8Array);
+//! - Blob and File: exact immutable bytes, MIME type, and authenticated File
+//!   metadata, without invoking public constructors or metadata getters;
 //! - Error objects: the standard constructor named by `name` (else Error),
 //!   an own `message`, `stack` and `cause`.
 //!
@@ -521,6 +523,7 @@ impl InterpreterCore {
             .as_ref()
             .and_then(|backing| backing.max_byte_length);
         let primitive = object.primitive_value.as_deref().cloned();
+        let blob = object.blob.is_some();
 
         if detached || out_of_bounds {
             return Err(
@@ -529,6 +532,11 @@ impl InterpreterCore {
         }
 
         let item_label = object_label.join(context_label);
+        if blob {
+            let clone = self.structured_clone_blob(module, id, &item_label, state)?;
+            state.memory.insert(id, clone);
+            return Ok(Some(Value::Object(clone)));
+        }
         if let Some(primitive) = primitive {
             if matches!(primitive, Value::Symbol(_)) {
                 return Err(self.throw_data_clone_error("[object Symbol]", &state.label));
@@ -693,6 +701,71 @@ impl InterpreterCore {
             next: 0,
         });
         Ok(Some(Value::Object(clone)))
+    }
+
+    /// Preserve native Blob payloads and the private File metadata layered on
+    /// them. These serializable platform objects do not enumerate expandos or
+    /// consult a guest-visible constructor, prototype, size, type or filename.
+    fn structured_clone_blob(
+        &mut self,
+        module: Option<&Ir3Module>,
+        source: ObjectId,
+        item_label: &Label,
+        state: &mut CloneState,
+    ) -> Result<ObjectId, InterpreterError> {
+        let data = self.heap[source.0 as usize]
+            .blob
+            .as_deref()
+            .expect("structured clone authenticated its Blob source");
+        let bytes = (data.bytes.len() as u64)
+            .saturating_add(Self::estimate_string_bytes(&data.content_type));
+        let work = data.bytes.len().saturating_add(data.content_type.len());
+        // Admit and charge the complete copy before cloning either allocation.
+        // The temporary reservation survives alloc_blob's retained-state gate.
+        for _ in 0..work.div_ceil(64).max(1) {
+            self.json_charge_work()?;
+        }
+        state.reserve(self, bytes)?;
+        let (payload, content_type) = {
+            let data = self.heap[source.0 as usize]
+                .blob
+                .as_deref()
+                .expect("Blob source remains live during native admission");
+            (data.bytes.clone(), data.content_type.clone())
+        };
+        let outcome = self.alloc_blob(payload, content_type);
+        state.release(self, bytes);
+        let clone = outcome?;
+        let mut label = item_label.clone();
+        if self.cached_form_data_intrinsics()?.is_some() {
+            // Every authentic File already owns this realm's retained private
+            // factory. Plain Blob cloning must not initialize it or resolve a
+            // module. The walk's snapshots/results live in Rust locals, so
+            // retain its conservative nested-GC guard during this helper.
+            self.gc_enter_builtin();
+            let outcome = self.scoped_conversion(|core| {
+                core.json_observe_label(item_label.clone())?;
+                core.call_form_data_intrinsic(
+                    module,
+                    "cloneFile",
+                    vec![Value::Object(source), Value::Object(clone)],
+                )
+            });
+            self.gc_exit_builtin();
+            if let Some(observed) = self.take_pending_hostcall_result_label() {
+                label = label.join(&observed);
+                state.label = state.label.join(&observed);
+            }
+            if outcome? != Value::Object(clone) {
+                return Err(InterpreterError::InternalError {
+                    details: "private File clone replaced its native Blob destination".to_string(),
+                });
+            }
+        }
+        if label != Label::Public {
+            self.join_object_mutation_label(clone, &label)?;
+        }
+        Ok(clone)
     }
 
     /// What an object's own storage carries: its mutation label and, for
@@ -1092,6 +1165,256 @@ mod resource_tests {
         assert!(core.pending_exception.is_none());
         assert_eq!(core.json_parse_temporary_bytes, 0);
         assert_eq!(core.estimated_memory_bytes(), before);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
+    fn blob_clones_keep_native_payload_and_do_not_initialize_the_file_factory() {
+        for payload in [Vec::new(), vec![0, 255, 65], vec![0xA5; 4097]] {
+            let mut core = runtime();
+            let source = core
+                .alloc_blob(payload.clone(), "application/x-test".to_string())
+                .unwrap();
+            let Value::Object(clone) = clone_value(&mut core, Value::Object(source)).unwrap()
+            else {
+                panic!("Blob clone must remain an object");
+            };
+            assert_ne!(clone, source);
+            let original = core.heap[source.0 as usize].blob.as_deref().unwrap();
+            let copied = core.heap[clone.0 as usize].blob.as_deref().unwrap();
+            assert_eq!(copied.bytes, payload);
+            assert_eq!(copied.content_type, "application/x-test");
+            assert_eq!(original.bytes, payload);
+            if !payload.is_empty() {
+                assert_ne!(original.bytes.as_ptr(), copied.bytes.as_ptr());
+            }
+            assert_eq!(
+                core.heap[clone.0 as usize].prototype,
+                core.heap[source.0 as usize].prototype
+            );
+            assert_eq!(core.cached_form_data_intrinsics().unwrap(), None);
+            assert_eq!(core.json_parse_temporary_bytes, 0);
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn blob_copy_admission_preserves_source_and_caller_scratch_on_refusal() {
+        let mut core = runtime();
+        let source = core.alloc_blob(vec![0xA5; 1024], String::new()).unwrap();
+        core.set_register(0, Value::Object(source)).unwrap();
+        core.json_reserve_temporary(37).unwrap();
+        let heap_before = core.heap_size();
+        let before = core.estimated_memory_bytes();
+        core.config.max_total_memory_bytes = before + CLONE_MEMO_ENTRY_BYTES + 1023;
+        assert!(matches!(
+            core.structured_clone_builtin(None, RegRange { start: 0, count: 1 }),
+            Err(InterpreterError::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(core.heap_size(), heap_before);
+        assert_eq!(
+            core.heap[source.0 as usize].blob.as_deref().unwrap().bytes,
+            vec![0xA5; 1024]
+        );
+        assert!(core.pending_exception.is_none());
+        assert_eq!(core.json_parse_temporary_bytes, 37);
+        assert_eq!(core.estimated_memory_bytes(), before);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+        core.json_release_temporary(37);
+    }
+
+    #[test]
+    fn blob_copy_charges_work_before_allocating_its_payload() {
+        let mut core = runtime();
+        let source = core.alloc_blob(vec![37; 16_384], String::new()).unwrap();
+        core.set_register(0, Value::Object(source)).unwrap();
+        let heap_before = core.heap_size();
+        let before = core.estimated_memory_bytes();
+        core.config.instruction_budget = core.instructions_executed + 8;
+        assert!(matches!(
+            core.structured_clone_builtin(None, RegRange { start: 0, count: 1 }),
+            Err(InterpreterError::BudgetExhausted { .. })
+        ));
+        assert_eq!(core.heap_size(), heap_before);
+        assert_eq!(core.estimated_memory_bytes(), before);
+        assert!(core.pending_exception.is_none());
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+        assert_eq!(
+            core.heap[source.0 as usize]
+                .blob
+                .as_deref()
+                .unwrap()
+                .bytes
+                .len(),
+            16_384
+        );
+        core.config.instruction_budget = 1_000_000;
+        assert!(matches!(
+            clone_value(&mut core, Value::Object(source)),
+            Ok(Value::Object(_))
+        ));
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
+    fn blob_copy_budget_failure_does_not_detach_an_admitted_transfer() {
+        let mut core = runtime();
+        let blob = core.alloc_blob(vec![37; 16_384], String::new()).unwrap();
+        let buffer = core.alloc_array_buffer_object(4).unwrap();
+        core.with_array_buffer_bytes_mut(buffer, |bytes| bytes[0] = 19)
+            .unwrap();
+        let graph = core
+            .alloc_object_with_properties(&[
+                ("blob", Value::Object(blob)),
+                ("buffer", Value::Object(buffer)),
+            ])
+            .unwrap();
+        let transfers = core
+            .alloc_array_from_values(&[Value::Object(buffer)])
+            .unwrap();
+        let options = core
+            .alloc_object_with_properties(&[("transfer", Value::Object(transfers))])
+            .unwrap();
+        core.set_register(0, Value::Object(graph)).unwrap();
+        core.set_register(1, Value::Object(options)).unwrap();
+        core.json_reserve_temporary(37).unwrap();
+        core.config.instruction_budget = core.instructions_executed + 64;
+        assert!(matches!(
+            core.structured_clone_builtin(None, RegRange { start: 0, count: 2 }),
+            Err(InterpreterError::BudgetExhausted { .. })
+        ));
+        let backing = core.buffer_backing(buffer).unwrap();
+        assert!(!backing.detached);
+        assert_eq!(backing.bytes, [19, 0, 0, 0]);
+        assert!(core.pending_exception.is_none());
+        assert_eq!(core.json_parse_temporary_bytes, 37);
+        core.json_release_temporary(37);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
+    fn blob_storage_provenance_survives_a_public_register_alias() {
+        let mut core = runtime();
+        let source = core
+            .alloc_blob(vec![0, 255, 65], "application/x-secret".to_string())
+            .unwrap();
+        core.join_object_mutation_label(source, &Label::Secret)
+            .unwrap();
+        core.set_register(0, Value::Object(source)).unwrap();
+        core.set_register_label(0, Label::Public).unwrap();
+        core.clear_pending_hostcall_result_label();
+        let Value::Object(clone) = core
+            .structured_clone_builtin(None, RegRange { start: 0, count: 1 })
+            .unwrap()
+        else {
+            panic!("secret Blob clone must remain an object");
+        };
+        assert_eq!(core.structured_clone_object_label(clone), Label::Secret);
+        assert_eq!(
+            core.take_pending_hostcall_result_label(),
+            Some(Label::Secret)
+        );
+        assert_eq!(
+            core.heap[clone.0 as usize].blob.as_deref().unwrap().bytes,
+            [0, 255, 65]
+        );
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
+    fn file_private_metadata_provenance_reaches_the_clone_and_its_new_metadata() {
+        use crate::ast::ParseGoal;
+        use crate::ir_contract::Ir0Module;
+        use crate::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+        use crate::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
+
+        let tree = CanonicalEs2020Parser
+            .parse_with_options(
+                ParserSource {
+                    label: "file-clone-labels.js".into(),
+                    text: "new File(['bytes'], 'private.txt', { lastModified: 17 })".into(),
+                },
+                ParseGoal::Script,
+                &ParserOptions::default(),
+            )
+            .unwrap();
+        let module = lower_ir0_to_ir3(
+            &Ir0Module::from_syntax_tree(tree, "file-clone-labels.js"),
+            &LoweringContext::new("file-clone", "labels", "builtin-only"),
+        )
+        .unwrap()
+        .ir3;
+        let mut core = runtime();
+        let Value::Object(source) = core.execute(&module).unwrap().value else {
+            panic!("File fixture must construct its native object");
+        };
+        // Seed only the authentic private metadata, leaving the public File
+        // object and the argument register Public. A source-label-only copy
+        // would lose this provenance even if the cloned bytes were correct.
+        let (owner, metadata) = core
+            .weakmap_storage
+            .iter()
+            .find_map(|(owner, storage)| match storage.get(source.0) {
+                Some(Value::Object(metadata)) => Some((*owner, *metadata)),
+                _ => None,
+            })
+            .expect("native File owns private WeakMap metadata");
+        core.set_own_property_label(metadata, "name", &Label::Secret)
+            .unwrap();
+        assert_eq!(core.structured_clone_object_label(source), Label::Public);
+        core.set_register(0, Value::Object(source)).unwrap();
+        core.set_register_label(0, Label::Public).unwrap();
+        core.clear_pending_hostcall_result_label();
+        let Value::Object(clone) = core
+            .structured_clone_builtin(Some(&module), RegRange { start: 0, count: 1 })
+            .unwrap()
+        else {
+            panic!("File clone must remain an object");
+        };
+        assert_ne!(clone, source);
+        assert_eq!(core.structured_clone_object_label(clone), Label::Secret);
+        assert_eq!(
+            core.take_pending_hostcall_result_label(),
+            Some(Label::Secret)
+        );
+        let Some(Value::Object(copied_metadata)) =
+            core.weakmap_storage[&owner].get(clone.0).cloned()
+        else {
+            panic!("cloned File must own a separate metadata entry");
+        };
+        assert_ne!(copied_metadata, metadata);
+        assert_eq!(
+            core.runtime_property_label(
+                copied_metadata,
+                &RuntimePropertyKey::String(JsString::from("name")),
+            ),
+            Label::Secret
+        );
+        assert_eq!(
+            core.heap[copied_metadata.0 as usize].properties.get("name"),
+            Some(&Value::str("private.txt"))
+        );
+        assert_eq!(core.json_parse_temporary_bytes, 0);
         assert_eq!(
             core.estimated_memory_bytes(),
             core.recompute_estimated_memory_bytes()

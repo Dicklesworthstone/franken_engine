@@ -339,6 +339,15 @@ impl InterpreterCore {
         {
             visit(ReachableNode::Object(*child))?;
         }
+        if let Some(metadata) = self
+            .crypto_objects
+            .get(&object)
+            .and_then(CryptoObjectState::web_crypto_metadata)
+        {
+            for child in metadata {
+                visit(ReachableNode::Object(child))?;
+            }
+        }
         match edges {
             ReachableEdges::Data => {
                 for value in heap_object.properties.values_unordered() {
@@ -574,6 +583,11 @@ impl InterpreterCore {
                         .chain(self.url_state_label_ref(object))
                         .chain(self.cluster_state_label_ref(object))
                         .chain(self.stream_state_label_ref(object))
+                        .chain(
+                            self.crypto_objects
+                                .get(&object)
+                                .map(CryptoObjectState::lifecycle_label),
+                        )
                         .chain(
                             heap_object
                                 .and_then(|object| object.weak_ref_target.as_deref())

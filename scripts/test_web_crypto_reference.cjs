@@ -36,6 +36,14 @@ const cases = [
   ['DIGEST_NORMALIZATION', ['get:name,name,string ' + abc]],
   ['DIGEST_ERRORS', ['rejected promises preserve errors']],
   ['DIGEST_TURNS', ['sync,reject,promise,microtask']],
+  ['KEY_IDENTITY', ['CryptoKey identity and authenticated receivers']],
+  ['HMAC_VECTORS', ['HMAC SHA1 SHA256 SHA384 SHA512 known vectors']],
+  ['KEY_ROUNDTRIPS', ['HMAC raw and JWK roundtrips preserve material and bit lengths']],
+  ['KEY_PRIVATE_STATE', ['CryptoKey internal permissions survive metadata tampering']],
+  ['KEY_CLONE', ['structuredClone preserves opaque CryptoKey policy and aliases']],
+  ['KEY_ERRORS', ['key validation rejects native Promises before entropy']],
+  ['KEY_JWK_ERRORS', ['JWK policy and key material validation']],
+  ['KEY_CONVERSION_SNAPSHOTS', ['key and HMAC conversions snapshot after observable getters']],
 ];
 
 let passed = 0;
@@ -57,6 +65,9 @@ function run(name, body, expected, goal = 'commonjs') {
 }
 for (const [name, expected] of cases) run(name, fixtures.get(name), expected);
 
+run('GENERATED_HMAC_MATERIAL', fixtures.get('GENERATED_HMAC_MATERIAL') +
+  '\ngeneratedHmacMaterial().then(() => console.log("HMAC key generation shape"));',
+  ['HMAC key generation shape']);
 
 for (const [name, goal] of [['MODULE_CJS', 'commonjs'], ['MODULE_ESM', 'module']]) {
   const source = fixtures.get(name) + '\n' + fixtures.get('MODULE_IDENTITIES') +

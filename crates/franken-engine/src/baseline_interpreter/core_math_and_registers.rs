@@ -5853,6 +5853,7 @@ impl InterpreterCore {
                 ..
             } => private_key.capacity().saturating_add(public_key.capacity()),
             CryptoObjectState::PublicKey { public_key, .. } => public_key.capacity(),
+            CryptoObjectState::WebCryptoKey { material, .. } => material.capacity(),
         };
         CRYPTO_STATE_BASE_BYTES
             .saturating_add(MEMORY_ESTIMATE_MAP_ENTRY_BYTES)
@@ -8757,7 +8758,7 @@ impl InterpreterCore {
         let standard_name = (builtin.kind == BuiltinFunctionKind::StandardConstructor)
             .then(|| Self::standard_constructor_name(builtin).ok())
             .flatten();
-        if matches!(standard_name, Some("Crypto" | "SubtleCrypto")) {
+        if matches!(standard_name, Some("Crypto" | "SubtleCrypto" | "CryptoKey")) {
             return Err(self.throw_js_error("TypeError", "Illegal constructor".to_string()));
         }
         if let Some(name @ ("Symbol" | "BigInt")) = standard_name {
@@ -10717,7 +10718,7 @@ impl InterpreterCore {
 
         let parent = match canonical {
             "BigInt" | "Number" | "String" | "Boolean" | "Symbol" | "Function" | "Response"
-            | "Headers" | "Request" | "Crypto" | "SubtleCrypto" => {
+            | "Headers" | "Request" | "Crypto" | "SubtleCrypto" | "CryptoKey" => {
                 Some(self.ensure_builtin_prototype("Object")?)
             }
             // ES2020 25.2.3, 25.7.3; ES2018 25.3.3: their [[Prototype]] is
@@ -13417,7 +13418,7 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         let name = Self::standard_constructor_name(builtin)?;
         match name {
-            "Crypto" | "SubtleCrypto" => {
+            "Crypto" | "SubtleCrypto" | "CryptoKey" => {
                 Err(self.throw_js_error("TypeError", "Illegal constructor".to_string()))
             }
             "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError"

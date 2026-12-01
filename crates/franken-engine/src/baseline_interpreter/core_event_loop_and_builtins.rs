@@ -14262,12 +14262,28 @@ impl InterpreterCore {
                 .get(&object_id)
                 .into_iter()
                 .chain(self.binary_storage_label_ref(object_id))
+                .chain(
+                    self.crypto_objects
+                        .get(&object_id)
+                        .map(CryptoObjectState::lifecycle_label),
+                )
             {
                 if winner.is_none_or(|current| candidate > current) {
                     winner = Some(candidate);
                 }
             }
             if let Some(object) = self.heap.get(object_id.0 as usize) {
+                if let Some(metadata) = self
+                    .crypto_objects
+                    .get(&object_id)
+                    .and_then(CryptoObjectState::web_crypto_metadata)
+                {
+                    for child in metadata {
+                        if visited.insert(child) {
+                            pending.extend(next.replace(child));
+                        }
+                    }
+                }
                 // The largest label wins whatever the order (bd-9vouw.333).
                 for property in object.properties.values_unordered() {
                     if let Value::Object(child_id) = property

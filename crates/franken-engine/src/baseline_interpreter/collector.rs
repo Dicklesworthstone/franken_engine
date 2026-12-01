@@ -1443,8 +1443,8 @@ impl InterpreterCore {
             }
             live
         });
-        // So can a reclaimed crypto Hash, Hmac, Cipher or key pair's
-        // (bytes and a label, no heap references).
+        // Reclaimed crypto owners release their zeroizing native state too.
+        // Web Crypto metadata is traced only through a live owner below.
         self.crypto_objects.retain(|id, state| {
             let live = !heap.is_reclaimed(id.0 as usize);
             if !live {
@@ -1800,6 +1800,15 @@ impl InterpreterCore {
                 continue;
             };
             self.gc_trace_network_object(marker, ObjectId(index));
+            if let Some(metadata) = self
+                .crypto_objects
+                .get(&ObjectId(index))
+                .and_then(CryptoObjectState::web_crypto_metadata)
+            {
+                for child in metadata {
+                    marker.object(child);
+                }
+            }
             if let Some(bindings) = self.mapped_argument_bindings.get(&ObjectId(index)) {
                 for binding in bindings.values() {
                     marker.binding(binding);
@@ -2799,6 +2808,137 @@ mod tests {
         .into_iter()
         .collect();
         InterpreterCore::new(config, "gc-carriers")
+    }
+
+    fn web_crypto_key_fixture(
+        core: &mut InterpreterCore,
+        lifecycle_label: Label,
+    ) -> (ObjectId, [ObjectId; 2]) {
+        let algorithm = core.alloc_object_with_prototype(None).expect("algorithm");
+        let usages = core.alloc_object_with_prototype(None).expect("usages");
+        let key = core
+            .crypto_alloc_object(CryptoObjectState::WebCryptoKey {
+                algorithm: web_crypto::WebCryptoKeyAlgorithm::Hmac {
+                    hash: web_crypto::WebCryptoHash::Sha256,
+                    length_bits: 256,
+                },
+                material: Zeroizing::new(vec![0x42; 32]),
+                extractable: false,
+                usages: 0,
+                algorithm_object: algorithm,
+                usages_object: usages,
+                lifecycle_label,
+            })
+            .expect("native key");
+        let Value::Object(key) = key else {
+            panic!("crypto allocator did not return an object");
+        };
+        core.gc_write_barrier(key);
+        core.replace_pending_hostcall_result_label(None)
+            .expect("clear allocation result provenance");
+        (key, [algorithm, usages])
+    }
+
+    #[test]
+    fn web_crypto_metadata_lives_with_its_owner_and_unreachable_cycles_are_reclaimed() {
+        let mut core = carrier_core();
+        let (key, metadata) = web_crypto_key_fixture(&mut core, Label::Public);
+        core.set_object_property(metadata[0], "owner".into(), Value::Object(key))
+            .expect("metadata cycle");
+        core.set_reg(0, Value::Object(key));
+
+        core.collect_garbage();
+        for object in [key, metadata[0], metadata[1]] {
+            assert!(core.heap.get(object.0 as usize).is_some(), "{object:?}");
+        }
+        assert!(core.crypto_objects.contains_key(&key));
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+
+        core.clear_current_register_frame();
+        core.collect_garbage();
+        for object in [key, metadata[0], metadata[1]] {
+            assert!(core.heap.is_reclaimed(object.0 as usize), "{object:?}");
+        }
+        assert!(!core.crypto_objects.contains_key(&key));
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
+    fn web_crypto_private_state_and_metadata_remain_visible_through_aliases() {
+        let module = carrier_module("0");
+        for private_label in [false, true] {
+            for inspect in [false, true] {
+                let mut core = carrier_core();
+                let lifecycle_label = if private_label {
+                    Label::Secret
+                } else {
+                    Label::Public
+                };
+                let (key, metadata) = web_crypto_key_fixture(&mut core, lifecycle_label);
+                if !private_label {
+                    core.join_direct_object_mutation_label(metadata[1], &Label::Secret)
+                        .expect("metadata provenance");
+                }
+                let alias = core
+                    .alloc_object_with_properties(&[("key", Value::Object(key))])
+                    .expect("unlabeled alias");
+                let alias_value = Value::Object(alias);
+                assert_eq!(
+                    core.process_dynamic_value_label_ref(&alias_value, &mut BTreeSet::new()),
+                    Some(&Label::Secret)
+                );
+                assert_eq!(
+                    core.native_builtin_state_label_with_floor(&module, alias, Label::Public)
+                        .expect("native export state"),
+                    Label::Secret
+                );
+                core.set_reg(0, alias_value.clone());
+                core.set_register_label(0, Label::Secret)
+                    .expect("register label");
+                let sources = core.capture_heap_label_sources();
+                for object in [alias, key, metadata[0], metadata[1]] {
+                    assert_eq!(sources[object.0 as usize], Some(0), "{object:?}");
+                }
+                if inspect {
+                    core.console_observe_reachable_value(&alias_value)
+                        .expect("console state");
+                } else {
+                    core.json_observe_reachable_value(&alias_value)
+                        .expect("JSON state");
+                }
+                assert_eq!(
+                    core.active_inline_callback_context_label,
+                    Some(Label::Secret)
+                );
+                assert_eq!(core.json_parse_temporary_bytes, 0);
+                assert_eq!(
+                    core.estimated_memory_bytes(),
+                    core.recompute_estimated_memory_bytes()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_export_crypto_metadata_edges_are_admitted_before_traversal() {
+        let module = carrier_module("0");
+        let mut core = carrier_core();
+        let (key, _) = web_crypto_key_fixture(&mut core, Label::Public);
+        let before = core.instructions_executed;
+        // Popping the owner costs one unit; its two private edges must also
+        // fit before either child is added to the native-export worklist.
+        core.config.instruction_budget = before + 6;
+        assert!(matches!(
+            core.native_builtin_state_label_with_floor(&module, key, Label::Public),
+            Err(InterpreterError::BudgetExhausted { .. })
+        ));
+        assert_eq!(core.instructions_executed, before + 1);
     }
 
     #[test]

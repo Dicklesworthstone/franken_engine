@@ -9341,6 +9341,19 @@ impl InterpreterCore {
                     heap_label_sources[object_index] = Some(register_index);
                 }
                 let object = &self.heap[object_index];
+                if let Some(metadata) = self
+                    .crypto_objects
+                    .get(&object_id)
+                    .and_then(CryptoObjectState::web_crypto_metadata)
+                {
+                    for child in metadata {
+                        Self::queue_object_id_from_value(
+                            &Value::Object(child),
+                            &mut frontier,
+                            &mut queued,
+                        );
+                    }
+                }
                 for property_value in object.properties.all_data_values() {
                     Self::queue_object_id_from_value(property_value, &mut frontier, &mut queued);
                 }
@@ -14858,12 +14871,17 @@ impl InterpreterCore {
                 .heap
                 .get(object_id.0 as usize)
                 .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?;
+            let crypto_metadata = self
+                .crypto_objects
+                .get(&object_id)
+                .and_then(CryptoObjectState::web_crypto_metadata);
             let edges = object
                 .properties
                 .exact_len()
                 .saturating_add(object.properties.baseline_symbol_key_order().len())
                 .saturating_add(usize::from(object.callable_identity().is_some()))
-                .saturating_add(usize::from(object.exotic_identity().is_some()));
+                .saturating_add(usize::from(object.exotic_identity().is_some()))
+                .saturating_add(crypto_metadata.map_or(0, |metadata| metadata.len()));
             let work = u64::try_from(edges).unwrap_or(u64::MAX).saturating_mul(3);
             if work
                 > self
@@ -14914,6 +14932,11 @@ impl InterpreterCore {
                 .chain(self.url_state_label_ref(object_id))
                 .chain(self.cluster_state_label_ref(object_id))
                 .chain(self.stream_state_label_ref(object_id))
+                .chain(
+                    self.crypto_objects
+                        .get(&object_id)
+                        .map(CryptoObjectState::lifecycle_label),
+                )
                 .chain(object.property_labels.values_unordered())
             {
                 self.check_temporary_memory_budget(
@@ -14985,6 +15008,11 @@ impl InterpreterCore {
                             &mut pending,
                         )?;
                     }
+                }
+            }
+            if let Some(metadata) = crypto_metadata {
+                for child in metadata {
+                    pending.push((child, false, true));
                 }
             }
             if follow_prototype
@@ -17982,6 +18010,11 @@ impl InterpreterCore {
                 "getRandomValues" => "builtin:CryptoRandomFillSync",
                 "randomUUID" => "builtin:CryptoRandomUUID",
                 "digest" => "builtin:SubtleCryptoDigest",
+                "importKey" => "builtin:SubtleCryptoImportKey",
+                "exportKey" => "builtin:SubtleCryptoExportKey",
+                "generateKey" => "builtin:SubtleCryptoGenerateKey",
+                "sign" => "builtin:SubtleCryptoSign",
+                "verify" => "builtin:SubtleCryptoVerify",
                 _ => return None,
             },
             BuiltinFunctionKind::ConsoleLog => "console:log",

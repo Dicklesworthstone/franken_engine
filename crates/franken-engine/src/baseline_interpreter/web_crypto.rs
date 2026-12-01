@@ -2,11 +2,14 @@
 //! provenance and Promise machinery. Crypto and SubtleCrypto are realm
 //! singletons; their brands are private cache identities, never guest fields.
 //!
-//! This module deliberately implements the useful digest/randomness slice.
-//! Key import, generation, signing and encryption are not advertised.
+//! Opaque keys share the zeroizing native crypto side table. Public metadata
+//! never authorizes an operation or exposes key bytes.
 
 use super::*;
 use sha2::Sha384;
+
+mod keys;
+pub(super) use keys::WebCryptoKeyAlgorithm;
 
 const CRYPTO_SINGLETON: &str = "\0franken-engine/web-crypto";
 const SUBTLE_SINGLETON: &str = "\0franken-engine/subtle-crypto";
@@ -14,12 +17,23 @@ const GENERATED_CRYPTO_SINGLETON: &str = "\0franken-engine/generated-web-crypto"
 const GENERATED_SUBTLE_SINGLETON: &str = "\0franken-engine/generated-subtle-crypto";
 const MAX_RANDOM_VALUES_BYTES: usize = 65_536;
 
-#[derive(Clone, Copy)]
-enum WebCryptoHash {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WebCryptoHash {
     Sha1,
     Sha256,
     Sha384,
     Sha512,
+}
+
+impl WebCryptoHash {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Sha1 => "SHA-1",
+            Self::Sha256 => "SHA-256",
+            Self::Sha384 => "SHA-384",
+            Self::Sha512 => "SHA-512",
+        }
+    }
 }
 
 impl BuiltinFunction {
@@ -90,6 +104,11 @@ impl InterpreterCore {
                 target(SUBTLE_SINGLETON, "SubtleCrypto"),
                 target(GENERATED_SUBTLE_SINGLETON, "SubtleCrypto"),
             ]),
+            // These canonical getters retain no independent state. The owner
+            // walk follows the authenticated key's metadata and lifecycle label.
+            (Some("key-type" | "key-extractable" | "key-algorithm" | "key-usages"), None) => {
+                Some([None, None])
+            }
             _ => None,
         }
     }
@@ -196,7 +215,15 @@ impl InterpreterCore {
     ) -> Result<bool, InterpreterError> {
         let methods: &[&'static str] = match name {
             "Crypto" => &["getRandomValues", "randomUUID"],
-            "SubtleCrypto" => &["digest"],
+            "SubtleCrypto" => &[
+                "digest",
+                "importKey",
+                "generateKey",
+                "exportKey",
+                "sign",
+                "verify",
+            ],
+            "CryptoKey" => &[],
             _ => return Ok(false),
         };
         for &method in methods {
@@ -218,6 +245,15 @@ impl InterpreterCore {
         }
         if name == "Crypto" {
             self.install_web_crypto_accessor(prototype, "subtle", "subtle", true, None)?;
+        } else if name == "CryptoKey" {
+            for (property, getter) in [
+                ("type", "key-type"),
+                ("extractable", "key-extractable"),
+                ("algorithm", "key-algorithm"),
+                ("usages", "key-usages"),
+            ] {
+                self.install_web_crypto_accessor(prototype, property, getter, true, None)?;
+            }
         }
         let tag = RuntimePropertyKey::Symbol(WellKnownSymbol::ToStringTag.id());
         self.set_object_runtime_property(prototype, tag.clone(), Value::str(name))?;
@@ -300,6 +336,36 @@ impl InterpreterCore {
                     core.ensure_subtle_crypto().map(Value::Object)
                 }
             }),
+            Some(property @ ("key-type" | "key-extractable" | "key-algorithm" | "key-usages")) => {
+                self.scoped_conversion(|core| {
+                    core.json_observe_reachable_value(&receiver)?;
+                    let Value::Object(id) = receiver else {
+                        return Err(InterpreterError::TypeError {
+                            expected: "a CryptoKey receiver".to_string(),
+                            got: receiver.type_name().to_string(),
+                        });
+                    };
+                    let Some(CryptoObjectState::WebCryptoKey {
+                        extractable,
+                        algorithm_object,
+                        usages_object,
+                        ..
+                    }) = core.crypto_objects.get(&id)
+                    else {
+                        return Err(InterpreterError::TypeError {
+                            expected: "an authenticated CryptoKey receiver".to_string(),
+                            got: "incompatible object".to_string(),
+                        });
+                    };
+                    Ok(match property {
+                        "key-type" => Value::str("secret"),
+                        "key-extractable" => Value::Bool(*extractable),
+                        "key-algorithm" => Value::Object(*algorithm_object),
+                        "key-usages" => Value::Object(*usages_object),
+                        _ => unreachable!("validated CryptoKey getter"),
+                    })
+                })
+            }
             _ => Err(InterpreterError::InternalError {
                 details: "invalid native Web Crypto getter".to_string(),
             }),
@@ -324,6 +390,12 @@ impl InterpreterCore {
         }
         if method == "digest" {
             return self.web_crypto_digest(module, args, receiver, invocation);
+        }
+        if matches!(
+            method,
+            "importKey" | "generateKey" | "exportKey" | "sign" | "verify"
+        ) {
+            return self.web_crypto_key_operation(module, method, args, receiver, invocation);
         }
         let receiver = builtin
             .bound_object
@@ -616,6 +688,159 @@ impl InterpreterCore {
         Ok(hash.finalize().to_vec())
     }
 
+    fn web_crypto_snapshot_buffer_source(
+        &mut self,
+        source: &Value,
+        scratch: &mut u64,
+    ) -> Result<Zeroizing<Vec<u8>>, InterpreterError> {
+        self.web_crypto_validate_buffer_source(source)?;
+        self.json_observe_reachable_value(source)?;
+        let (buffer, offset, length) = self.web_crypto_digest_range(source)?;
+        self.json_observe_label(self.binary_storage_label(buffer))?;
+        self.web_crypto_charge_bytes(length)?;
+        self.json_reserve_temporary(length as u64)?;
+        *scratch = scratch.saturating_add(length as u64);
+        let mut bytes = Zeroizing::new(Vec::new());
+        bytes
+            .try_reserve_exact(length)
+            .map_err(|_| self.memory_budget_error(u64::MAX, self.heap_object_count_u32()))?;
+        self.with_array_buffer_bytes(buffer, |storage| {
+            bytes.extend_from_slice(&storage[offset..offset + length]);
+        })?;
+        Ok(bytes)
+    }
+
+    fn web_crypto_output_buffer(
+        &mut self,
+        bytes: &[u8],
+        label: &Label,
+    ) -> Result<Value, InterpreterError> {
+        self.web_crypto_charge_bytes(bytes.len())?;
+        let buffer = self.alloc_array_buffer_object(bytes.len())?;
+        self.join_binary_storage_label(buffer, label)?;
+        self.with_array_buffer_bytes_mut(buffer, |storage| storage.copy_from_slice(bytes))?;
+        Ok(Value::Object(buffer))
+    }
+
+    fn alloc_web_crypto_key(
+        &mut self,
+        algorithm: WebCryptoKeyAlgorithm,
+        material: Zeroizing<Vec<u8>>,
+        extractable: bool,
+        usages: u8,
+        usage_names: &[String],
+        label: Label,
+    ) -> Result<Value, InterpreterError> {
+        let pins = self.gc_pin_network_values(std::iter::empty());
+        let result = (|| {
+            let algorithm_object = match algorithm {
+                WebCryptoKeyAlgorithm::Hmac { hash, length_bits } => {
+                    let hash =
+                        self.alloc_object_with_properties(&[("name", Value::str(hash.name()))])?;
+                    self.gc_pin_network_values([Value::Object(hash)]);
+                    self.join_object_mutation_label(hash, &label)?;
+                    self.alloc_object_with_properties(&[
+                        ("name", Value::str("HMAC")),
+                        ("hash", Value::Object(hash)),
+                        ("length", Value::Int(i64::from(length_bits))),
+                    ])?
+                }
+            };
+            self.gc_pin_network_values([Value::Object(algorithm_object)]);
+            self.join_object_mutation_label(algorithm_object, &label)?;
+            let usage_values: Vec<Value> = usage_names
+                .iter()
+                .map(|name| Value::str(name.as_str()))
+                .collect();
+            let usages_object = self.alloc_array_from_values(&usage_values)?;
+            self.gc_pin_network_values([Value::Object(usages_object)]);
+            self.join_object_mutation_label(usages_object, &label)?;
+            let prototype = self.ensure_builtin_prototype("CryptoKey")?;
+            let key = self.alloc_object_with_prototype(Some(prototype))?;
+            self.gc_pin_network_values([Value::Object(key)]);
+            self.set_object_brand(key, "CryptoKey")?;
+            self.join_object_mutation_label(key, &label)?;
+            let state = CryptoObjectState::WebCryptoKey {
+                algorithm,
+                material,
+                extractable,
+                usages,
+                algorithm_object,
+                usages_object,
+                lifecycle_label: label.clone(),
+            };
+            self.apply_memory_component_delta(0, Self::estimate_crypto_object_state_bytes(&state))?;
+            self.crypto_objects.insert(key, state);
+            self.gc_write_barrier(key);
+            self.join_into_pending_hostcall_result_label(Some(label))?;
+            Ok(Value::Object(key))
+        })();
+        self.gc_unpin_network_values(pins);
+        result
+    }
+
+    pub(super) fn clone_web_crypto_key(
+        &mut self,
+        source: ObjectId,
+        context: &Label,
+    ) -> Result<ObjectId, InterpreterError> {
+        let state =
+            self.crypto_objects
+                .get(&source)
+                .ok_or_else(|| InterpreterError::TypeError {
+                    expected: "an authenticated CryptoKey".to_string(),
+                    got: "incompatible object".to_string(),
+                })?;
+        let CryptoObjectState::WebCryptoKey { material, .. } = state else {
+            return Err(InterpreterError::TypeError {
+                expected: "an authenticated CryptoKey".to_string(),
+                got: "incompatible crypto object".to_string(),
+            });
+        };
+        let material_length = material.len();
+        let scratch = Self::estimate_crypto_object_state_bytes(state)
+            .saturating_add(Self::estimate_label_bytes(context).saturating_mul(2));
+        self.json_reserve_temporary(scratch)?;
+        let pins = self.gc_pin_network_values([Value::Object(source)]);
+        let result = (|| {
+            self.web_crypto_charge_bytes(material_length)?;
+            let Some(CryptoObjectState::WebCryptoKey {
+                algorithm,
+                material,
+                extractable,
+                usages,
+                lifecycle_label,
+                ..
+            }) = self.crypto_objects.get(&source).cloned()
+            else {
+                return Err(InterpreterError::TypeError {
+                    expected: "an authenticated CryptoKey".to_string(),
+                    got: "incompatible crypto object".to_string(),
+                });
+            };
+            // Serialize the internal algorithm and policy, not mutable cached
+            // metadata or user-added properties. Material remains opaque even
+            // for a non-extractable key and is zeroized with the clone's state.
+            let mut names = Vec::new();
+            if usages & keys::WEB_CRYPTO_USAGE_SIGN != 0 {
+                names.push("sign".to_string());
+            }
+            if usages & keys::WEB_CRYPTO_USAGE_VERIFY != 0 {
+                names.push("verify".to_string());
+            }
+            let label = lifecycle_label.join(context);
+            let Value::Object(clone) =
+                self.alloc_web_crypto_key(algorithm, material, extractable, usages, &names, label)?
+            else {
+                unreachable!("native CryptoKey allocation")
+            };
+            Ok(clone)
+        })();
+        self.gc_unpin_network_values(pins);
+        self.json_release_temporary(scratch);
+        result
+    }
+
     fn prepare_web_crypto_digest(
         &mut self,
         module: &Ir3Module,
@@ -713,51 +938,95 @@ impl InterpreterCore {
         invocation: Label,
     ) -> Result<Value, InterpreterError> {
         let promise = self.create_promise()?;
+        let pins = self.gc_pin_network_values([Value::Promise(promise.0), receiver.clone()]);
         let result = self.scoped_conversion(|core| {
             core.json_observe_label(invocation)?;
             core.json_observe_reachable_value(&receiver)?;
             match core.prepare_web_crypto_digest(module, args, receiver) {
                 Ok((buffer, label)) => {
-                    core.schedule_web_crypto_digest(promise, buffer, label)?;
+                    core.schedule_web_crypto_result(promise, Value::Object(buffer), label)?;
                     Ok(Value::Promise(promise.0))
                 }
                 Err(error) => core.reject_web_crypto_promise(promise, error),
             }
         });
-        if result.is_err() {
-            self.discard_pending_web_crypto_promise(promise)?;
-        }
+        let cleanup = if result.is_err() {
+            self.discard_pending_web_crypto_promise(promise)
+        } else {
+            Ok(())
+        };
+        self.gc_unpin_network_values(pins);
+        cleanup?;
         result
     }
 
-    fn schedule_web_crypto_digest(
+    fn web_crypto_key_operation(
+        &mut self,
+        module: &Ir3Module,
+        method: &str,
+        args: RegRange,
+        receiver: Value,
+        invocation: Label,
+    ) -> Result<Value, InterpreterError> {
+        let promise = self.create_promise()?;
+        let pins = self.gc_pin_network_values([Value::Promise(promise.0), receiver.clone()]);
+        let result = self.scoped_conversion(|core| {
+            core.json_observe_label(invocation)?;
+            core.json_observe_reachable_value(&receiver)?;
+            let prepared = core
+                .require_web_crypto_receiver(&receiver, true)
+                .and_then(|()| core.prepare_web_crypto_key_operation(module, method, args));
+            match prepared {
+                Ok((value, label)) => {
+                    core.schedule_web_crypto_result(promise, value, label)?;
+                    Ok(Value::Promise(promise.0))
+                }
+                Err(error) => core.reject_web_crypto_promise(promise, error),
+            }
+        });
+        let cleanup = if result.is_err() {
+            self.discard_pending_web_crypto_promise(promise)
+        } else {
+            Ok(())
+        };
+        self.gc_unpin_network_values(pins);
+        cleanup?;
+        result
+    }
+
+    fn schedule_web_crypto_result(
         &mut self,
         promise: crate::promise_model::PromiseHandle,
-        buffer: ObjectId,
+        value: Value,
         label: Label,
     ) -> Result<(), InterpreterError> {
         // One reusable private callback; queued arguments own the result and
         // the pending Promise until completion. No per-operation closure is
         // retained forever in the reaction-callable registry.
-        self.web_crypto_charge_bytes(self.promise_reaction_callables.len().saturating_add(1))?;
-        let callable = Value::BuiltinFunction(BuiltinFunction::new_kind(
-            BuiltinFunctionKind::WebCryptoDigestComplete,
-        ));
-        let existing = self
-            .promise_reaction_callables
-            .iter()
-            .find_map(|(handle, candidate)| (candidate == &callable).then_some(*handle));
-        let handle = match existing {
-            Some(handle) => handle,
-            None => self.register_promise_reaction_callable(callable)?.0,
-        };
-        self.join_pending_promise_label(promise, &label)?;
-        self.join_into_pending_hostcall_result_label(Some(label.clone()))?;
-        self.schedule_io_callback_with_label(
-            handle,
-            vec![Value::Object(buffer), Value::Promise(promise.0)],
-            label,
-        )
+        let pins = self.gc_pin_network_values([value.clone(), Value::Promise(promise.0)]);
+        let result = (|| {
+            self.web_crypto_charge_bytes(self.promise_reaction_callables.len().saturating_add(1))?;
+            let callable = Value::BuiltinFunction(BuiltinFunction::new_kind(
+                BuiltinFunctionKind::WebCryptoDigestComplete,
+            ));
+            let existing = self
+                .promise_reaction_callables
+                .iter()
+                .find_map(|(handle, candidate)| (candidate == &callable).then_some(*handle));
+            let handle = match existing {
+                Some(handle) => handle,
+                None => self.register_promise_reaction_callable(callable)?.0,
+            };
+            self.join_pending_promise_label(promise, &label)?;
+            self.join_into_pending_hostcall_result_label(Some(label.clone()))?;
+            self.schedule_io_callback_with_label(
+                handle,
+                vec![value, Value::Promise(promise.0)],
+                label,
+            )
+        })();
+        self.gc_unpin_network_values(pins);
+        result
     }
 
     pub(super) fn complete_web_crypto_digest_task(
@@ -765,11 +1034,7 @@ impl InterpreterCore {
         module: &Ir3Module,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
-        let Value::Object(buffer) = self.arg_or_undefined(args, 0)? else {
-            return Err(InterpreterError::InternalError {
-                details: "Web Crypto task lost its digest buffer".to_string(),
-            });
-        };
+        let value = self.arg_or_undefined(args, 0)?;
         let Value::Promise(promise) = self.arg_or_undefined(args, 1)? else {
             return Err(InterpreterError::InternalError {
                 details: "Web Crypto task lost its Promise".to_string(),
@@ -778,13 +1043,13 @@ impl InterpreterCore {
         let promise = crate::promise_model::PromiseHandle(promise);
         let result = self.scoped_conversion(|core| {
             core.json_observe_label(core.join_arg_range_label(args)?)?;
-            core.json_observe_label(core.binary_storage_label(buffer))?;
+            core.json_observe_reachable_value(&value)?;
             core.json_charge_work()?;
             let label = core.json_parse_context_label()?;
             // Promise resolution observes an inherited then getter exactly as
-            // native resolution does. An ArrayBuffer remains the actual result,
-            // not an array/string carrier or a synchronously fulfilled Promise.
-            core.resolve_promise_with_value(Some(module), promise, Value::Object(buffer), label)?;
+            // native resolution does. Keys, buffers, JWK objects and verification
+            // booleans remain their actual values through the shared task source.
+            core.resolve_promise_with_value(Some(module), promise, value, label)?;
             Ok(Value::Undefined)
         });
         if result.is_err() {
@@ -891,6 +1156,43 @@ mod resource_tests {
                 "the import walker must not invoke a lazy getter"
             );
         }
+    }
+
+    #[test]
+    fn bounded_native_imports_authenticate_key_accessors_and_follow_metadata() {
+        let (mut core, module) = runtime();
+        let Value::Object(key) = core
+            .alloc_web_crypto_key(
+                WebCryptoKeyAlgorithm::Hmac {
+                    hash: WebCryptoHash::Sha256,
+                    length_bits: 256,
+                },
+                Zeroizing::new(vec![0x42; 32]),
+                false,
+                keys::WEB_CRYPTO_USAGE_SIGN,
+                &["sign".to_string()],
+                Label::Public,
+            )
+            .unwrap()
+        else {
+            panic!("native key allocator must return an object");
+        };
+        assert_eq!(
+            core.native_builtin_state_label(&module, key).unwrap(),
+            Label::Internal
+        );
+        let Some(CryptoObjectState::WebCryptoKey { usages_object, .. }) =
+            core.crypto_objects.get(&key)
+        else {
+            panic!("native key lost its state");
+        };
+        let usages = *usages_object;
+        core.join_direct_object_mutation_label(usages, &Label::Secret)
+            .unwrap();
+        assert_eq!(
+            core.native_builtin_state_label(&module, key).unwrap(),
+            Label::Secret
+        );
     }
 
     #[test]

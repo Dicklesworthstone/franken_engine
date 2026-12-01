@@ -16092,6 +16092,7 @@ const PREDECLARED_RUNTIME_GLOBALS: &[&str] = &[
     "crypto",
     "Crypto",
     "SubtleCrypto",
+    "CryptoKey",
     // bd-suwvw: timer globals injected as first-class `BuiltinFunction`
     // values — bare references (`typeof setTimeout`, `const f = setTimeout`,
     // identity comparisons) resolve through the runtime scope chain. Direct
@@ -17399,7 +17400,9 @@ fn lower_console_call_to_ir1(
             root_scope_id,
             "console_arguments",
         )?;
-        ops.push(Ir1Op::StoreBinding { binding_id: binding });
+        ops.push(Ir1Op::StoreBinding {
+            binding_id: binding,
+        });
         ops.push(Ir1Op::Discard);
         argument_bindings.push(binding);
     } else {
@@ -17421,7 +17424,9 @@ fn lower_console_call_to_ir1(
                 root_scope_id,
                 "console_argument",
             )?;
-            ops.push(Ir1Op::StoreBinding { binding_id: binding });
+            ops.push(Ir1Op::StoreBinding {
+                binding_id: binding,
+            });
             ops.push(Ir1Op::Discard);
             argument_bindings.push(binding);
         }

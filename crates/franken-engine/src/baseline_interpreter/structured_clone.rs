@@ -532,6 +532,14 @@ impl InterpreterCore {
         }
 
         let item_label = object_label.join(context_label);
+        if matches!(
+            self.crypto_objects.get(&id),
+            Some(CryptoObjectState::WebCryptoKey { .. })
+        ) {
+            let clone = self.clone_web_crypto_key(id, &item_label)?;
+            state.memory.insert(id, clone);
+            return Ok(Some(Value::Object(clone)));
+        }
         if blob {
             let clone = self.structured_clone_blob(module, id, &item_label, state)?;
             state.memory.insert(id, clone);
@@ -769,13 +777,18 @@ impl InterpreterCore {
     }
 
     /// What an object's own storage carries: its mutation label and, for
-    /// binary data, its bytes' label.
+    /// binary data and opaque keys, their retained material's label.
     fn structured_clone_object_label(&self, id: ObjectId) -> Label {
         self.object_mutation_labels
             .get(&id)
             .cloned()
             .unwrap_or(Label::Public)
             .join(&self.binary_storage_label(id))
+            .join(
+                self.crypto_objects
+                    .get(&id)
+                    .map_or(&Label::Public, CryptoObjectState::lifecycle_label),
+            )
     }
 
     /// Snapshot collection entries before visiting getters. Admission precedes

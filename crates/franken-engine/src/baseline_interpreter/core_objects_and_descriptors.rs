@@ -5044,6 +5044,7 @@ impl InterpreterCore {
             // bd-53l89: key pair and sign/verify handles expose no digest lifecycle.
             | CryptoObjectState::PrivateKey { .. }
             | CryptoObjectState::PublicKey { .. }
+            | CryptoObjectState::WebCryptoKey { .. }
             | CryptoObjectState::SignActive { .. }
             | CryptoObjectState::SignFinalized { .. }
             | CryptoObjectState::VerifyActive { .. }
@@ -5122,6 +5123,7 @@ impl InterpreterCore {
             // bd-53l89: digest/final is not a key pair or sign/verify operation.
             CryptoObjectState::PrivateKey { .. }
             | CryptoObjectState::PublicKey { .. }
+            | CryptoObjectState::WebCryptoKey { .. }
             | CryptoObjectState::SignActive { .. }
             | CryptoObjectState::SignFinalized { .. }
             | CryptoObjectState::VerifyActive { .. }
@@ -8341,7 +8343,9 @@ impl InterpreterCore {
                     BuiltinFunctionKind::CryptoCipherUpdate
                 }
                 // Asymmetric keys never have a hash/HMAC/cipher lifecycle.
-                CryptoObjectState::PrivateKey { .. } | CryptoObjectState::PublicKey { .. } => {
+                CryptoObjectState::PrivateKey { .. }
+                | CryptoObjectState::PublicKey { .. }
+                | CryptoObjectState::WebCryptoKey { .. } => {
                     return Err(InterpreterError::TypeError {
                         expected: "hash, HMAC, sign, verify, or cipher receiver".to_string(),
                         got: "key pair receiver".to_string(),

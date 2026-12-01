@@ -1262,6 +1262,16 @@ enum CryptoObjectState {
         public_key: Vec<u8>,
         lifecycle_label: Label,
     },
+    /// Web Crypto policy and key material stay outside guest-visible metadata.
+    WebCryptoKey {
+        algorithm: web_crypto::WebCryptoKeyAlgorithm,
+        material: Zeroizing<Vec<u8>>,
+        extractable: bool,
+        usages: u8,
+        algorithm_object: ObjectId,
+        usages_object: ObjectId,
+        lifecycle_label: Label,
+    },
     /// Streaming asymmetric signer created by `crypto.createSign(algorithm)`
     /// (bd-53l89; contract §§1,3,5,6,7,8,9).
     SignActive {
@@ -1325,6 +1335,9 @@ impl CryptoObjectState {
                 lifecycle_label, ..
             }
             | Self::PublicKey {
+                lifecycle_label, ..
+            }
+            | Self::WebCryptoKey {
                 lifecycle_label, ..
             }
             | Self::SignActive {
@@ -1397,7 +1410,18 @@ impl CryptoObjectState {
             },
             // Asymmetric keys are consumed by module-level sign/verify. They
             // never acquire the hash/HMAC/cipher lifecycle through properties.
-            Self::PrivateKey { .. } | Self::PublicKey { .. } => false,
+            Self::PrivateKey { .. } | Self::PublicKey { .. } | Self::WebCryptoKey { .. } => false,
+        }
+    }
+
+    fn web_crypto_metadata(&self) -> Option<[ObjectId; 2]> {
+        match self {
+            Self::WebCryptoKey {
+                algorithm_object,
+                usages_object,
+                ..
+            } => Some([*algorithm_object, *usages_object]),
+            _ => None,
         }
     }
 }
@@ -1557,6 +1581,7 @@ fn canonical_builtin_prototype_name(name: &str) -> Option<&'static str> {
         "DOMException" => Some("DOMException"),
         "Crypto" => Some("Crypto"),
         "SubtleCrypto" => Some("SubtleCrypto"),
+        "CryptoKey" => Some("CryptoKey"),
         "Blob" => Some("Blob"),
         "Response" => Some("Response"),
         "Request" => Some("Request"),
@@ -1699,7 +1724,8 @@ pub(crate) fn capability_gate_key(tag: &str) -> &str {
         "builtin:CryptoRandomBytes"
         | "builtin:CryptoRandomUUID"
         | "builtin:CryptoRandomInt"
-        | "builtin:CryptoRandomFillSync" => "random_read",
+        | "builtin:CryptoRandomFillSync"
+        | "builtin:SubtleCryptoGenerateKey" => "random_read",
         "env:read" | "env:has" => "env_read",
         crate::capability::FS_READ_PROMISE_CAPABILITY => "fs:read",
         "net:fetch" | "net.fetch" => "net:request",
@@ -4462,7 +4488,7 @@ pub enum BuiltinFunctionKind {
     /// only: builtin ordinals participate in deterministic state hashes.
     NativeWebConstructorGetter,
     NativeWebConstructorSetter,
-    /// Native WebCrypto methods, realm getters and digest completion tasks.
+    /// Native WebCrypto methods, realm/key getters and completion tasks.
     /// Append only: builtin ordinals participate in deterministic state hashes.
     WebCryptoMethod,
     WebCryptoGetter,
@@ -6005,11 +6031,20 @@ impl BuiltinFunction {
                 "getRandomValues" => "getRandomValues",
                 "randomUUID" => "randomUUID",
                 "digest" => "digest",
+                "importKey" => "importKey",
+                "generateKey" => "generateKey",
+                "exportKey" => "exportKey",
+                "sign" => "sign",
+                "verify" => "verify",
                 _ => "",
             },
             BuiltinFunctionKind::WebCryptoGetter => match self.module_specifier.as_ref() {
                 "crypto" => "get crypto",
                 "subtle" | "module-subtle" => "get subtle",
+                "key-type" => "get type",
+                "key-extractable" => "get extractable",
+                "key-algorithm" => "get algorithm",
+                "key-usages" => "get usages",
                 _ => "",
             },
             BuiltinFunctionKind::NativeWebConstructorGetter => {
@@ -6627,7 +6662,9 @@ impl BuiltinFunction {
         use BuiltinFunctionKind as K;
         Some(match self.kind {
             K::WebCryptoMethod => match self.module_specifier.as_ref() {
-                "digest" => "SubtleCrypto.prototype",
+                "digest" | "importKey" | "generateKey" | "exportKey" | "sign" | "verify" => {
+                    "SubtleCrypto.prototype"
+                }
                 "getRandomValues" | "randomUUID" => "Crypto.prototype",
                 _ => return None,
             },
@@ -7248,6 +7285,7 @@ pub(crate) const STANDARD_CONSTRUCTOR_GLOBALS: [&str; 55] = [
     // WebCrypto interfaces are exposed for branding; direct construction throws.
     "Crypto",
     "SubtleCrypto",
+    "CryptoKey",
     // WHATWG File API Blob (bd-9vouw.226): a Node global since v18.
     "Blob",
     // Buffered Fetch objects share the native response and header slots.

@@ -22,7 +22,9 @@ use frankenengine_engine::execution_orchestrator::{
 use frankenengine_engine::ifc_artifacts::Label;
 use frankenengine_engine::ir_contract::{Ir0Module, Ir3Instruction, Ir3Module};
 use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+use frankenengine_engine::object_model::JsValue;
 use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
+use frankenengine_engine::promise_model::PromiseState;
 use frankenengine_extension_host::host_io::{
     HostIoCapability, HostIoError, HostIoOutcome, HostIoProvider, HostIoRecorder, HostIoRequest,
     HostIoResponse, InMemoryHostIoTranscript,
@@ -32,6 +34,22 @@ const JS_HELPERS: &str = r#"
 function check(value, message) { if (!value) throw new Error(message); }
 function hex(value) {
   return Array.from(new Uint8Array(value), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+function unhex(value) {
+  const result = new Uint8Array(value.length / 2);
+  for (let index = 0; index < result.length; index++) result[index] = parseInt(value.slice(index * 2, index * 2 + 2), 16);
+  return result;
+}
+function rejectsCrypto(call, name, message) {
+  const promise = call();
+  check(promise instanceof Promise, message + ': returns a Promise');
+  return promise.then(
+    () => { throw new Error(message + ': unexpectedly fulfilled'); },
+    error => {
+      check(error.name === name, message + ': expected ' + name + ', received ' + error.name);
+      check(error instanceof (name === 'TypeError' ? TypeError : DOMException), message + ': error brand');
+    }
+  );
 }
 "#;
 
@@ -594,6 +612,660 @@ order.push('sync');
 #[test]
 fn successful_digest_completion_runs_after_current_microtasks() {
     public_case(DIGEST_TURNS, &["sync,reject,promise,microtask"]);
+}
+
+const KEY_IDENTITY: &str = r#"
+(async function () {
+  const key = await crypto.subtle.importKey('raw', new Uint8Array([1, 2, 3]),
+    {name: 'hMaC', hash: 'sHa-256'}, true, ['verify', 'sign', 'verify']);
+  check(key instanceof CryptoKey && CryptoKey.prototype.isPrototypeOf(key), 'native CryptoKey identity');
+  check(Object.prototype.toString.call(key) === '[object CryptoKey]', 'CryptoKey tag');
+  check(key.type === 'secret' && key.extractable, 'secret key attributes');
+  check(key.algorithm.name === 'HMAC' && key.algorithm.hash.name === 'SHA-256' && key.algorithm.length === 24,
+    'canonical key algorithm');
+  check(key.usages.join(',') === 'sign,verify', 'usages are canonical and deduplicated');
+  check(key.algorithm === key.algorithm && key.usages === key.usages, 'stable metadata identities');
+  let illegal = false;
+  try { new CryptoKey(); } catch (error) { illegal = error instanceof TypeError; }
+  check(illegal, 'CryptoKey cannot be constructed by script');
+  for (const receiver of [{}, Object.create(CryptoKey.prototype), {[Symbol.toStringTag]: 'CryptoKey'}, new Proxy(key, {})]) {
+    for (const name of ['type', 'extractable', 'algorithm', 'usages']) {
+      const descriptor = Object.getOwnPropertyDescriptor(CryptoKey.prototype, name);
+      check(descriptor.enumerable && descriptor.configurable && descriptor.set === undefined, 'key accessor descriptor');
+      let failed = false;
+      try { descriptor.get.call(receiver); } catch (error) { failed = error instanceof TypeError; }
+      check(failed, 'key accessor rejects forged receiver');
+    }
+    await rejectsCrypto(() => crypto.subtle.exportKey('raw', receiver), 'TypeError', 'export authenticates key');
+    await rejectsCrypto(() => crypto.subtle.sign('HMAC', receiver, new Uint8Array()), 'TypeError', 'sign authenticates key');
+    await rejectsCrypto(() => crypto.subtle.verify('HMAC', receiver, new Uint8Array(), new Uint8Array()),
+      'TypeError', 'verify authenticates key');
+  }
+  await rejectsCrypto(() => crypto.subtle.sign.call({}, 'HMAC', key, new Uint8Array()), 'TypeError', 'SubtleCrypto receiver');
+  console.log('CryptoKey identity and authenticated receivers');
+})();
+"#;
+
+#[test]
+fn crypto_keys_have_nonforgeable_brands_and_stable_native_metadata() {
+    public_case(
+        KEY_IDENTITY,
+        &["CryptoKey identity and authenticated receivers"],
+    );
+}
+
+// RFC 2202 section 3 and RFC 4231 section 4.2, case 1. The SHA-256
+// long-key case is RFC 4231 section 4.7, case 6.
+// https://www.rfc-editor.org/rfc/rfc2202#section-3
+// https://www.rfc-editor.org/rfc/rfc4231#section-4.2
+const HMAC_VECTORS: &str = r#"
+(async function () {
+  const vectors = [
+    ['SHA-1', 'b617318655057264e28bc0b6fb378c8ef146be00'],
+    ['SHA-256', 'b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7'],
+    ['SHA-384', 'afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6'],
+    ['SHA-512', '87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854']
+  ];
+  const bytes = new Uint8Array([0, 72, 105, 32, 84, 104, 101, 114, 101, 255]);
+  const data = new DataView(bytes.buffer, 1, 8);
+  for (const [hash, expected] of vectors) {
+    const key = await crypto.subtle.importKey('raw', new Uint8Array(20).fill(11), {name: 'HMAC', hash}, false, ['sign', 'verify']);
+    const signed = await crypto.subtle.sign({name: 'hmac'}, key, data);
+    check(signed instanceof ArrayBuffer && hex(signed) === expected, hash + ' published HMAC vector');
+    const framed = new Uint8Array(signed.byteLength + 2); framed.set(new Uint8Array(signed), 1);
+    const signature = new DataView(framed.buffer, 1, signed.byteLength);
+    check(await crypto.subtle.verify('HMAC', key, signature, data), hash + ' exact signature range');
+    framed[1] ^= 1;
+    check(!await crypto.subtle.verify('HMAC', key, signature, data), hash + ' altered signature');
+    check(!await crypto.subtle.verify('HMAC', key, new Uint8Array(signed).subarray(1), data), hash + ' truncated signature');
+    check(!await crypto.subtle.verify('HMAC', key, signed, new Uint8Array()), hash + ' changed message');
+  }
+  const long = await crypto.subtle.importKey('raw', new Uint8Array(131).fill(170),
+    {name: 'HMAC', hash: 'SHA-256'}, false, ['sign']);
+  check(hex(await crypto.subtle.sign('HMAC', long,
+    new TextEncoder().encode('Test Using Larger Than Block-Size Key - Hash Key First'))) ===
+    '60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54', 'oversized key is hashed first');
+  console.log('HMAC SHA1 SHA256 SHA384 SHA512 known vectors');
+})();
+"#;
+
+#[test]
+fn hmac_known_vectors_authenticate_exact_views_and_reject_mismatched_tags() {
+    public_case(
+        HMAC_VECTORS,
+        &["HMAC SHA1 SHA256 SHA384 SHA512 known vectors"],
+    );
+}
+
+const KEY_ROUNDTRIPS: &str = r#"
+(async function () {
+  for (const [hash, alg] of [['SHA-1', 'HS1'], ['SHA-256', 'HS256'], ['SHA-384', 'HS384'], ['SHA-512', 'HS512']]) {
+    const backing = new Uint8Array([9, 1, 2, 3, 9]);
+    const imported = crypto.subtle.importKey('raw', new DataView(backing.buffer, 1, 3),
+      {name: 'HMAC', hash}, true, ['verify', 'sign', 'sign']);
+    backing.fill(0);
+    const key = await imported, first = await crypto.subtle.exportKey('raw', key);
+    check(first instanceof ArrayBuffer && hex(first) === '010203', 'import snapshots exact byte range');
+    new Uint8Array(first).fill(0);
+    check(hex(await crypto.subtle.exportKey('raw', key)) === '010203', 'raw export does not expose key storage');
+    const jwk = await crypto.subtle.exportKey('jwk', key);
+    check(jwk.kty === 'oct' && jwk.k === 'AQID' && jwk.alg === alg && jwk.ext === true &&
+      jwk.key_ops.join(',') === 'sign,verify', 'canonical JWK export');
+    const again = await crypto.subtle.importKey('jwk', jwk, {name: 'HMAC', hash}, true, ['sign']);
+    jwk.k = 'AA'; jwk.key_ops.length = 0;
+    check(hex(await crypto.subtle.exportKey('raw', again)) === '010203' && again.usages.join(',') === 'sign',
+      'JWK roundtrip retains independent key material and usages');
+  }
+  for (const [length, expected] of [[9, 'ff80'], [15, 'fffe'], [16, 'ffff']]) {
+    const key = await crypto.subtle.importKey('raw', new Uint8Array([255, 255]),
+      {name: 'HMAC', hash: 'SHA-256', length}, true, ['sign']);
+    check(key.algorithm.length === length && hex(await crypto.subtle.exportKey('raw', key)) === expected,
+      'partial-byte import masks unused low bits');
+  }
+  console.log('HMAC raw and JWK roundtrips preserve material and bit lengths');
+})();
+"#;
+
+#[test]
+fn hmac_raw_and_jwk_import_export_preserve_snapshots_and_partial_bit_lengths() {
+    public_case(
+        KEY_ROUNDTRIPS,
+        &["HMAC raw and JWK roundtrips preserve material and bit lengths"],
+    );
+}
+
+const KEY_PRIVATE_STATE: &str = r#"
+(async function () {
+  const key = await crypto.subtle.importKey('raw', new Uint8Array([1, 2, 3]),
+    {name: 'HMAC', hash: 'SHA-256'}, true, ['sign']);
+  const expected = '368ac05cd81d972174a46fd54daa74ed0e808c09b0cc86f0c3fc342bef66f405';
+  const shownAlgorithm = key.algorithm, shownUsages = key.usages;
+  shownAlgorithm.name = 'AES-GCM'; shownAlgorithm.hash.name = 'SHA-1'; shownAlgorithm.length = 8;
+  shownUsages.push('verify');
+  check(key.algorithm === shownAlgorithm && key.usages === shownUsages, 'metadata stays an ordinary cached object');
+  check(hex(await crypto.subtle.sign('HMAC', key, new Uint8Array())) === expected, 'metadata cannot change authenticated hash');
+  await rejectsCrypto(() => crypto.subtle.verify('HMAC', key, unhex(expected), new Uint8Array()),
+    'InvalidAccessError', 'mutable metadata cannot grant verify');
+  let getters = 0;
+  const poison = () => { getters++; throw new Error('public key metadata consulted'); };
+  Object.defineProperties(key, {algorithm: {get: poison}, usages: {get: poison}, type: {get: poison}, extractable: {get: poison}});
+  check(hex(await crypto.subtle.sign('HMAC', key, new Uint8Array())) === expected, 'sign ignores public metadata getters');
+  const jwk = await crypto.subtle.exportKey('jwk', key);
+  check(jwk.alg === 'HS256' && jwk.key_ops.join(',') === 'sign' && jwk.ext === true && getters === 0,
+    'export uses immutable native metadata');
+  const hidden = await crypto.subtle.importKey('raw', new Uint8Array([1]), {name: 'HMAC', hash: 'SHA-256'}, false, ['verify']);
+  Object.defineProperties(hidden, {extractable: {value: true}, usages: {value: ['sign']}});
+  await rejectsCrypto(() => crypto.subtle.exportKey('raw', hidden), 'InvalidAccessError', 'nonextractability survives shadowing');
+  await rejectsCrypto(() => crypto.subtle.exportKey('jwk', hidden), 'InvalidAccessError', 'nonextractable JWK stays private');
+  await rejectsCrypto(() => crypto.subtle.sign('HMAC', hidden, new Uint8Array()), 'InvalidAccessError', 'usage cannot be shadowed');
+  console.log('CryptoKey internal permissions survive metadata tampering');
+})();
+"#;
+
+#[test]
+fn crypto_key_metadata_cannot_change_algorithm_usages_or_extractability() {
+    public_case(
+        KEY_PRIVATE_STATE,
+        &["CryptoKey internal permissions survive metadata tampering"],
+    );
+}
+
+const KEY_CLONE: &str = r#"
+(async function () {
+  const key = await crypto.subtle.importKey('raw', new Uint8Array([1, 2, 3]),
+    {name: 'HMAC', hash: 'SHA-256'}, false, ['sign']);
+  key.algorithm.name = 'AES-GCM'; key.algorithm.hash.name = 'SHA-1'; key.algorithm.length = 8;
+  key.usages.push('verify'); key.extra = 'ordinary property';
+  const pair = structuredClone({a: key, b: key}), copy = pair.a;
+  check(copy instanceof CryptoKey && copy !== key && copy === pair.b, 'clone preserves key aliases and brand');
+  check(copy.algorithm !== key.algorithm && copy.usages !== key.usages && copy.extra === undefined, 'fresh canonical clone metadata');
+  check(copy.type === 'secret' && copy.extractable === false && copy.algorithm.name === 'HMAC' &&
+    copy.algorithm.hash.name === 'SHA-256' && copy.algorithm.length === 24 && copy.usages.join(',') === 'sign',
+    'clone preserves native slots instead of modified public metadata');
+  check(hex(await crypto.subtle.sign('HMAC', copy, new Uint8Array())) ===
+    '368ac05cd81d972174a46fd54daa74ed0e808c09b0cc86f0c3fc342bef66f405', 'nonextractable clone remains usable');
+  await rejectsCrypto(() => crypto.subtle.exportKey('raw', copy), 'InvalidAccessError', 'clone remains nonextractable');
+  await rejectsCrypto(() => crypto.subtle.verify('HMAC', copy, new Uint8Array(32), new Uint8Array()),
+    'InvalidAccessError', 'clone does not grant mutable displayed usages');
+  console.log('structuredClone preserves opaque CryptoKey policy and aliases');
+})();
+"#;
+
+#[test]
+fn structured_clone_preserves_key_aliases_material_and_nonextractability() {
+    public_case(
+        KEY_CLONE,
+        &["structuredClone preserves opaque CryptoKey policy and aliases"],
+    );
+}
+
+const KEY_ERRORS: &str = r#"
+(async function () {
+  const algorithm = {name: 'HMAC', hash: 'SHA-256'}, bytes = new Uint8Array([1, 2]);
+  const errors = [
+    [() => crypto.subtle.importKey(), 'TypeError'],
+    [() => crypto.subtle.importKey('invalid', bytes, algorithm, true, ['sign']), 'TypeError'],
+    [() => crypto.subtle.importKey('raw', {}, algorithm, true, ['sign']), 'TypeError'],
+    [() => crypto.subtle.importKey('raw', new SharedArrayBuffer(2), algorithm, true, ['sign']), 'TypeError'],
+    [() => crypto.subtle.importKey('raw', new Uint8Array(new SharedArrayBuffer(2)), algorithm, true, ['sign']), 'TypeError'],
+    [() => crypto.subtle.importKey('raw', new Proxy(bytes, {}), algorithm, true, ['sign']), 'TypeError'],
+    [() => crypto.subtle.importKey('raw', bytes, {name: 'HMAC'}, true, ['sign']), 'TypeError'],
+    [() => crypto.subtle.importKey('raw', bytes, algorithm, true, ['unknown']), 'TypeError'],
+    [() => crypto.subtle.importKey('raw', bytes, algorithm, true, []), 'SyntaxError'],
+    [() => crypto.subtle.importKey('raw', bytes, algorithm, true, ['encrypt']), 'SyntaxError'],
+    [() => crypto.subtle.importKey('raw', bytes, {name: 'not-an-algorithm'}, true, ['sign']), 'NotSupportedError'],
+    [() => crypto.subtle.importKey('raw', bytes, {name: 'HMAC', hash: 'SHA-224'}, true, ['sign']), 'NotSupportedError'],
+    [() => crypto.subtle.importKey('spki', bytes, algorithm, true, ['sign']), 'NotSupportedError'],
+    [() => crypto.subtle.importKey('pkcs8', bytes, algorithm, true, ['sign']), 'NotSupportedError'],
+    [() => crypto.subtle.importKey('raw', new Uint8Array(), algorithm, true, ['sign']), 'DataError'],
+    [() => crypto.subtle.importKey('raw', bytes, {...algorithm, length: 0}, true, ['sign']), 'DataError'],
+    [() => crypto.subtle.importKey('raw', bytes, {...algorithm, length: 8}, true, ['sign']), 'DataError'],
+    [() => crypto.subtle.importKey('raw', bytes, {...algorithm, length: 17}, true, ['sign']), 'DataError'],
+    [() => crypto.subtle.importKey('raw', bytes, {...algorithm, length: -1}, true, ['sign']), 'TypeError'],
+    [() => crypto.subtle.generateKey({...algorithm, length: 0}, true, ['sign']), 'OperationError'],
+    [() => crypto.subtle.generateKey({...algorithm, length: Infinity}, true, ['sign']), 'TypeError'],
+    [() => crypto.subtle.generateKey(algorithm, true, ['encrypt']), 'SyntaxError']
+  ];
+  for (const [call, name] of errors) await rejectsCrypto(call, name, 'invalid key operation');
+  const key = await crypto.subtle.importKey('raw', bytes, algorithm, true, ['sign']);
+  await rejectsCrypto(() => crypto.subtle.exportKey('spki', key), 'NotSupportedError', 'unsupported HMAC export');
+  await rejectsCrypto(() => crypto.subtle.sign('SHA-256', key, bytes), 'NotSupportedError', 'unsupported signing algorithm');
+  await rejectsCrypto(() => crypto.subtle.sign('HMAC', key, new Uint8Array(new SharedArrayBuffer(1))),
+    'TypeError', 'shared sign input rejected');
+  let readName = false;
+  const observed = {get name() { readName = true; return 'HMAC'; }, hash: 'SHA-256'};
+  await rejectsCrypto(() => crypto.subtle.importKey('raw', {}, observed, true, ['sign']), 'TypeError', 'IDL key data conversion');
+  await rejectsCrypto(() => crypto.subtle.sign(observed, {}, bytes), 'TypeError', 'IDL key brand conversion');
+  check(!readName, 'invalid arguments precede algorithm normalization');
+  const reason = {getter: true};
+  const promise = crypto.subtle.importKey('raw', bytes, {get name() { throw reason; }}, true, ['sign']);
+  check(promise instanceof Promise, 'getter exceptions return rejected Promises');
+  let exact = false;
+  try { await promise; } catch (error) { exact = error === reason; }
+  check(exact, 'algorithm getter rejection identity');
+  console.log('key validation rejects native Promises before entropy');
+})();
+"#;
+
+#[test]
+fn key_validation_failures_preserve_promise_errors_and_never_request_entropy() {
+    public_case_with_authority(
+        KEY_ERRORS,
+        &["key validation rejects native Promises before entropy"],
+        true,
+    );
+}
+
+const KEY_JWK_ERRORS: &str = r#"
+(async function () {
+  const algorithm = {name: 'HMAC', hash: 'SHA-256'};
+  const base = {kty: 'oct', k: 'AQID', alg: 'HS256', ext: true, key_ops: ['sign']};
+  for (const change of [
+    {kty: 'RSA'}, {k: undefined}, {k: ''}, {k: '***'}, {alg: 'HS512'}, {use: 'enc'},
+    {ext: false}, {key_ops: ['verify']}, {key_ops: ['sign', 'sign']}
+  ]) {
+    await rejectsCrypto(() => crypto.subtle.importKey('jwk', {...base, ...change}, algorithm, true, ['sign']),
+      'DataError', 'invalid JWK');
+  }
+  const restricted = await crypto.subtle.importKey('jwk', {...base, ext: false, use: 'sig'}, algorithm, false, ['sign']);
+  check(!restricted.extractable && restricted.usages.join(',') === 'sign', 'JWK allows a restrictive import');
+  const minimal = await crypto.subtle.importKey('jwk', {kty: 'oct', k: 'AQID'}, algorithm, true, ['verify']);
+  check(hex(await crypto.subtle.exportKey('raw', minimal)) === '010203', 'optional JWK policy fields may be absent');
+  const future = await crypto.subtle.importKey('jwk', {...base, key_ops: ['sign', 'future-operation']}, algorithm, true, ['sign']);
+  check(future.usages.join(',') === 'sign', 'unknown JWK key_ops do not grant unknown usages');
+  console.log('JWK policy and key material validation');
+})();
+"#;
+
+#[test]
+fn jwk_algorithm_usage_and_extractability_constraints_are_enforced() {
+    public_case(KEY_JWK_ERRORS, &["JWK policy and key material validation"]);
+}
+
+const KEY_CONVERSION_SNAPSHOTS: &str = r#"
+(async function () {
+  const trace = [], bytes = new Uint8Array([9, 9, 9, 9, 9]);
+  const algorithm = {
+    get name() { trace.push('name'); bytes[1] = 1; return 'HMAC'; },
+    get hash() { trace.push('hash'); bytes[2] = 2; return 'SHA-256'; },
+    get length() { trace.push('length'); bytes[3] = 3; return 24; }
+  };
+  const usages = {[Symbol.iterator]() { trace.push('usages'); return ['sign'][Symbol.iterator](); }};
+  const imported = crypto.subtle.importKey({toString() { trace.push('format'); return 'raw'; }},
+    new DataView(bytes.buffer, 1, 3), algorithm, true, usages);
+  check(trace.join(',') === 'format,usages,name,hash,length', 'IDL conversions precede algorithm normalization');
+  bytes.fill(0);
+  const key = await imported;
+  check(hex(await crypto.subtle.exportKey('raw', key)) === '010203', 'raw bytes copied after algorithm getters and before return');
+  const jwk = {kty: 'oct', k: 'AQID', key_ops: ['sign'], alg: 'HS256', ext: true};
+  const fromJwk = crypto.subtle.importKey('jwk', jwk, {get name() {
+    jwk.k = 'BAUG'; jwk.key_ops[0] = 'verify'; return 'HMAC';
+  }, hash: 'SHA-256'}, true, ['sign']);
+  jwk.k = 'AA';
+  check(hex(await crypto.subtle.exportKey('raw', await fromJwk)) === '010203', 'JWK dictionary is captured before algorithm callbacks');
+  const both = await crypto.subtle.importKey('raw', new Uint8Array([1, 2, 3]),
+    {name: 'HMAC', hash: 'SHA-256'}, true, ['sign', 'verify']);
+  const data = new Uint8Array([0, 1, 2, 3, 0]), view = new DataView(data.buffer, 1, 3);
+  const expected = await crypto.subtle.sign('HMAC', both, view);
+  data[1] = 9;
+  const signed = crypto.subtle.sign({get name() { data[1] = 1; return 'HMAC'; }}, both, view);
+  data.fill(0);
+  check(hex(await signed) === hex(expected), 'sign copies data after algorithm callbacks');
+  const signature = new Uint8Array(expected.byteLength + 2);
+  const verified = crypto.subtle.verify({get name() {
+    data.set([1, 2, 3], 1); signature.set(new Uint8Array(expected), 1); return 'HMAC';
+  }}, both, new DataView(signature.buffer, 1, expected.byteLength), view);
+  data.fill(0); signature.fill(0);
+  check(await verified, 'verify snapshots both signature and message');
+  console.log('key and HMAC conversions snapshot after observable getters');
+})();
+"#;
+
+#[test]
+fn key_and_authenticator_conversions_capture_bytes_at_the_correct_boundary() {
+    public_case(
+        KEY_CONVERSION_SNAPSHOTS,
+        &["key and HMAC conversions snapshot after observable getters"],
+    );
+}
+
+const GENERATED_HMAC_MATERIAL: &str = r#"
+async function generatedHmacMaterial() {
+  const result = [];
+  for (const [hash, length, expectedBits, alg] of [
+    ['SHA-1', undefined, 512, 'HS1'], ['SHA-256', 9, 9, 'HS256'],
+    ['SHA-384', undefined, 1024, 'HS384'], ['SHA-512', 257, 257, 'HS512']
+  ]) {
+    let synchronous = true;
+    const pending = crypto.subtle.generateKey({name: 'HMAC', hash, length}, true, ['verify', 'sign', 'verify']);
+    check(pending instanceof Promise, 'key generation returns a Promise');
+    const observed = pending.then(value => { check(!synchronous, 'key observers run asynchronously'); return value; });
+    synchronous = false;
+    const key = await observed;
+    check(key instanceof CryptoKey && key.type === 'secret' && key.extractable &&
+      key.algorithm.name === 'HMAC' && key.algorithm.hash.name === hash && key.algorithm.length === expectedBits &&
+      key.usages.join(',') === 'sign,verify', 'generated key metadata');
+    const raw = await crypto.subtle.exportKey('raw', key), bytes = new Uint8Array(raw);
+    check(raw instanceof ArrayBuffer && bytes.length === Math.ceil(expectedBits / 8), 'generated material length');
+    const remainder = expectedBits % 8;
+    if (remainder !== 0) check((bytes[bytes.length - 1] & ((1 << (8 - remainder)) - 1)) === 0, 'unused generated bits are cleared');
+    const jwk = await crypto.subtle.exportKey('jwk', key);
+    check(jwk.kty === 'oct' && jwk.alg === alg && jwk.ext === true && jwk.key_ops.join(',') === 'sign,verify',
+      'generated JWK metadata');
+    result.push(hex(raw));
+  }
+  return result.join(':');
+}
+"#;
+
+fn assert_fulfilled_crypto_result(core: &InterpreterCore, value: &Value, expected: &str) {
+    let Value::Promise(handle) = value else {
+        panic!("async WebCrypto fixture must return its result Promise, got {value:?}");
+    };
+    assert_eq!(
+        core.promise_state(*handle),
+        Some(PromiseState::Fulfilled(JsValue::Str(expected.to_string()))),
+        "the entire async fixture must complete, not leave a pending or rejected Promise"
+    );
+}
+
+#[test]
+fn generated_hmac_keys_consume_exact_entropy_and_replay_without_live_randomness() {
+    // Generated keys and exports retain Secret provenance. Inspect the final
+    // settled Promise through the Rust harness instead of sending key bytes to
+    // a public console sink. This also rejects vacuous async non-completion.
+    let module = lower(&format!(
+        "{GENERATED_HMAC_MATERIAL}\ngeneratedHmacMaterial();"
+    ));
+    let material = vec![
+        vec![0xa5; 64],
+        vec![0xff; 2],
+        vec![0x3c; 128],
+        vec![0xff; 33],
+    ];
+    let expected = format!(
+        "{}:ff80:{}:{}80",
+        "a5".repeat(64),
+        "3c".repeat(128),
+        "ff".repeat(32)
+    );
+    for v8_profile in [false, true] {
+        let provider = Arc::new(ScriptedRandomHostIo::bytes(material.clone()));
+        let recorder = recording();
+        let mut core = InterpreterCore::new(config(v8_profile, true), "web-crypto-key-generation");
+        core.set_gc_stress_interval(Some(7));
+        core.set_host_io(provider.clone(), Some(recorder.clone()));
+        let result = core
+            .execute(&module)
+            .expect("generated key lifecycle completes");
+        assert_fulfilled_crypto_result(&core, &result.value, &expected);
+        assert!(result.console_output.is_empty());
+        assert_accounting(&core);
+        assert_eq!(provider.calls.load(Ordering::Acquire), 4);
+        let entries = recorder.finish_execution().unwrap();
+        let expected_entries: Vec<_> = material
+            .iter()
+            .map(|bytes| {
+                (
+                    HostIoRequest::RandomRead {
+                        byte_len: bytes.len() as u64,
+                    },
+                    Ok(HostIoResponse::RandomRead {
+                        bytes: bytes.clone(),
+                    }),
+                )
+            })
+            .collect();
+        assert_eq!(entries, expected_entries);
+
+        let never = Arc::new(ScriptedRandomHostIo::never());
+        let replay = Arc::new(InMemoryHostIoTranscript::replaying(entries.clone()));
+        replay.begin_execution().unwrap();
+        let mut replayed = InterpreterCore::new(config(v8_profile, true), "web-crypto-key-replay");
+        replayed.set_gc_stress_interval(Some(7));
+        replayed.set_host_io(never.clone(), Some(replay.clone()));
+        let outcome = replayed
+            .execute(&module)
+            .expect("generated key lifecycle replays");
+        assert_fulfilled_crypto_result(&replayed, &outcome.value, &expected);
+        assert!(outcome.console_output.is_empty());
+        assert_eq!(never.calls.load(Ordering::Acquire), 0);
+        assert_eq!(replay.finish_execution().unwrap(), entries);
+        assert_eq!(outcome.instructions_executed, result.instructions_executed);
+        assert_accounting(&replayed);
+    }
+}
+
+#[test]
+fn key_generation_requires_entropy_authority_and_redacts_provider_failure() {
+    let denied = lower(
+        "(async function () { try { await crypto.subtle.generateKey({name:'HMAC',hash:'SHA-256',length:256}, true, ['sign']); }\
+         catch (error) { console.log('caught'); } console.log('continued'); })();",
+    );
+    let failure = lower(
+        "(async function () { try { await crypto.subtle.generateKey({name:'HMAC',hash:'SHA-256',length:256}, true, ['sign']);\
+         throw new Error('failed entropy published a key'); } catch (error) {\
+         check(error instanceof DOMException && error.name === 'OperationError', 'redacted generation failure');\
+         check(!error.message.includes('private'), 'provider diagnostic stays private'); return 'generation failure observed'; } })();",
+    );
+    for v8_profile in [false, true] {
+        let never = Arc::new(ScriptedRandomHostIo::never());
+        let mut core = InterpreterCore::new(config(v8_profile, false), "web-crypto-key-denied");
+        core.set_host_io(never.clone(), None);
+        let error = core
+            .execute(&denied)
+            .expect_err("key generation cannot create entropy authority");
+        assert!(
+            matches!(&error, InterpreterError::CapabilityDenied { capability } if capability == "random_read"),
+            "{error}"
+        );
+        assert!(core.console_output().is_empty());
+        assert_eq!(never.calls.load(Ordering::Acquire), 0);
+        for malformed in [false, true] {
+            let provider = Arc::new(if malformed {
+                ScriptedRandomHostIo::bytes([vec![7; 31]])
+            } else {
+                ScriptedRandomHostIo::denied()
+            });
+            let recorder = recording();
+            let mut core = InterpreterCore::new(config(v8_profile, true), "web-crypto-key-failure");
+            core.set_gc_stress_interval(Some(7));
+            core.set_host_io(provider.clone(), Some(recorder.clone()));
+            let result = core
+                .execute(&failure)
+                .expect("key generation failure is a rejected Promise");
+            assert_fulfilled_crypto_result(&core, &result.value, "generation failure observed");
+            assert_eq!(provider.calls.load(Ordering::Acquire), 1);
+            assert_eq!(recorder.finish_execution().unwrap().len(), 1);
+            assert_accounting(&core);
+        }
+    }
+}
+
+#[test]
+fn jwk_key_material_requires_canonical_unpadded_base64url() {
+    // JWA section 6.4 encodes octet keys as unpadded base64url. Node's Buffer
+    // decoder accepts some malformed encodings; this is a native/spec check.
+    // https://www.rfc-editor.org/rfc/rfc7518#section-6.4
+    public_case(
+        r#"
+        (async function () {
+          for (const k of ['AQ==', 'AQID=', 'AB', 'AQ+/', 'AQ ID']) {
+            await rejectsCrypto(() => crypto.subtle.importKey('jwk', {kty:'oct',k},
+              {name:'HMAC',hash:'SHA-256'}, true, ['sign']), 'DataError', 'canonical JWK base64url');
+          }
+          console.log('noncanonical JWK key material rejected');
+        })();
+        "#,
+        &["noncanonical JWK key material rejected"],
+    );
+}
+
+fn lower_with_secret_key_input(source: &str) -> Ir3Module {
+    let mut module = lower(source);
+    let mut replacements = 0;
+    for instruction in &mut module.instructions {
+        if let Ir3Instruction::LoadStr { dst, pool_index } = *instruction
+            && module.constant_pool[pool_index as usize].as_str()
+                == Some("__web_crypto_key_secret__")
+        {
+            *instruction = Ir3Instruction::Move { dst, src: 255 };
+            replacements += 1;
+        }
+    }
+    assert_eq!(replacements, 1, "one authenticated classified input");
+    module
+}
+
+#[test]
+fn hmac_key_message_signature_and_control_flow_inputs_retain_the_strict_ingress_policy() {
+    // The repository's bd-vw7s1 policy forbids deriving authenticators from
+    // above-Internal inputs. These cases deliberately differ from ordinary
+    // WebCrypto and must fail at the authenticator gate, before any JS handler.
+    for (key_data, operation, capability) in [
+        (
+            "new TextEncoder().encode(secret)",
+            "await crypto.subtle.sign('HMAC', key, new Uint8Array([1]));",
+            "builtin:SubtleCryptoSign",
+        ),
+        (
+            "new TextEncoder().encode(secret)",
+            "await crypto.subtle.sign('HMAC', structuredClone(key), new Uint8Array([1]));",
+            "builtin:SubtleCryptoSign",
+        ),
+        (
+            "new Uint8Array([1,2,3])",
+            "await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(secret));",
+            "builtin:SubtleCryptoSign",
+        ),
+        (
+            "new Uint8Array([1,2,3])",
+            "await crypto.subtle.verify('HMAC', key, new TextEncoder().encode(secret), new Uint8Array([1]));",
+            "builtin:SubtleCryptoVerify",
+        ),
+        (
+            "new Uint8Array([1,2,3])",
+            "if (secret) await crypto.subtle.sign('HMAC', key, new Uint8Array([1]));",
+            "builtin:SubtleCryptoSign",
+        ),
+    ] {
+        let module = lower_with_secret_key_input(&format!(
+            "const secret = '__web_crypto_key_secret__'; (async function () {{\
+             const key = await crypto.subtle.importKey('raw', {key_data}, {{name:'HMAC',hash:'SHA-256'}}, true, ['sign','verify']);\
+             try {{ {operation} }} catch (error) {{ console.log('caught'); }} console.log('escaped'); }})();"
+        ));
+        for v8_profile in [false, true] {
+            let mut core = InterpreterCore::new(
+                config(v8_profile, false),
+                "web-crypto-authenticator-ingress",
+            );
+            core.set_gc_stress_interval(Some(7));
+            core.seed_register(255, Value::str("classified material"))
+                .unwrap();
+            core.set_register_label(255, Label::Secret).unwrap();
+            let error = core
+                .execute(&module)
+                .expect_err("classified authenticator ingress is fatal");
+            assert!(
+                matches!(&error, InterpreterError::CapabilityDenied { capability: actual }
+                if actual == &format!("{capability}:confidentiality")),
+                "{error}"
+            );
+            assert!(core.console_output().is_empty());
+            assert!(core.ifc_runtime_flow_audit().iter().any(|entry| {
+                entry.capability == capability
+                    && entry.source_label == Label::Secret
+                    && entry.sink_clearance == Label::Internal
+                    && entry.decision == IfcRuntimeFlowDecision::Denied
+            }));
+            assert_accounting(&core);
+        }
+    }
+}
+
+#[test]
+fn generated_hmac_keys_remain_secret_and_cannot_bypass_authenticator_ingress() {
+    for (method, arguments, capability) in [
+        ("sign", "new Uint8Array([1])", "builtin:SubtleCryptoSign"),
+        (
+            "verify",
+            "new Uint8Array(32), new Uint8Array([1])",
+            "builtin:SubtleCryptoVerify",
+        ),
+    ] {
+        let module = lower(&format!(
+            "(async function () {{ const key = await crypto.subtle.generateKey(\
+             {{name:'HMAC',hash:'SHA-256',length:256}}, false, ['sign','verify']);\
+             try {{ await crypto.subtle.{method}('HMAC', key, {arguments}); }}\
+             catch (error) {{ console.log('caught'); }} console.log('escaped'); }})();"
+        ));
+        for v8_profile in [false, true] {
+            let provider = Arc::new(ScriptedRandomHostIo::bytes([vec![7; 32]]));
+            let recorder = recording();
+            let mut core = InterpreterCore::new(
+                config(v8_profile, true),
+                "web-crypto-generated-authenticator-ingress",
+            );
+            core.set_gc_stress_interval(Some(7));
+            core.set_host_io(provider.clone(), Some(recorder.clone()));
+            let error = core
+                .execute(&module)
+                .expect_err("generated entropy retains authenticator restriction");
+            assert!(
+                matches!(&error, InterpreterError::CapabilityDenied { capability: actual }
+                if actual == &format!("{capability}:confidentiality")),
+                "{error}"
+            );
+            assert!(core.console_output().is_empty());
+            assert!(core.ifc_runtime_flow_audit().iter().any(|entry| {
+                entry.capability == capability
+                    && entry.source_label == Label::Secret
+                    && entry.sink_clearance == Label::Internal
+                    && entry.decision == IfcRuntimeFlowDecision::Denied
+            }));
+            assert_eq!(provider.calls.load(Ordering::Acquire), 1);
+            assert_eq!(recorder.finish_execution().unwrap().len(), 1);
+            assert_accounting(&core);
+        }
+    }
+}
+
+#[test]
+fn secret_crypto_key_raw_jwk_and_cloned_exports_keep_confidentiality() {
+    for continuation in [
+        "crypto.subtle.exportKey('raw', key).then(value => console.log(hex(value)))",
+        "crypto.subtle.exportKey('jwk', key).then(value => console.log(value.k))",
+        "crypto.subtle.exportKey('raw', structuredClone(key)).then(value => console.log(hex(value)))",
+    ] {
+        let module = lower_with_secret_key_input(&format!(
+            "const secret = '__web_crypto_key_secret__';\
+             crypto.subtle.importKey('raw', new TextEncoder().encode(secret),\
+             {{name:'HMAC',hash:'SHA-256'}}, true, ['sign']).then(key => {continuation});"
+        ));
+        for v8_profile in [false, true] {
+            let mut core =
+                InterpreterCore::new(config(v8_profile, false), "web-crypto-private-key-export");
+            core.set_gc_stress_interval(Some(7));
+            core.seed_register(255, Value::str("classified material"))
+                .unwrap();
+            core.set_register_label(255, Label::Secret).unwrap();
+            let error = core
+                .execute(&module)
+                .expect_err("key export retains source provenance");
+            assert!(
+                matches!(&error, InterpreterError::CapabilityDenied { capability }
+                if capability == "console:log:confidentiality"),
+                "{error}"
+            );
+            assert!(core.console_output().is_empty());
+            assert!(core.ifc_runtime_flow_audit().iter().any(|entry| {
+                entry.capability == "console:log"
+                    && entry.source_label == Label::Secret
+                    && entry.decision == IfcRuntimeFlowDecision::Denied
+            }));
+            assert_accounting(&core);
+        }
+    }
 }
 
 #[test]

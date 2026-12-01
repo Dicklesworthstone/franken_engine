@@ -14,6 +14,7 @@ use super::*;
 
 mod form_data;
 mod form_data_codec;
+mod integrity;
 mod mime;
 mod objects;
 mod request;
@@ -35,6 +36,12 @@ pub(super) enum FetchRedirectMode {
     Follow,
     Error,
     Manual,
+}
+
+struct FetchRequestControl {
+    redirect: FetchRedirectMode,
+    signal: ObjectId,
+    integrity: JsString,
 }
 
 enum FetchResponseAction {
@@ -515,7 +522,11 @@ impl InterpreterCore {
         }
         url.set_fragment(None);
         let method = slots.method.clone();
-        let redirect = slots.redirect;
+        let control = FetchRequestControl {
+            redirect: slots.redirect,
+            signal,
+            integrity: slots.integrity.clone(),
+        };
         let headers = self.heap[headers_id.0 as usize]
             .fetch_headers_slots()
             .ok_or_else(|| fetch_type_error("native Request headers"))?;
@@ -538,7 +549,7 @@ impl InterpreterCore {
             }
         });
         self.apply_memory_component_delta(body.as_ref().map_or(0, |bytes| bytes.len() as u64), 0)?;
-        self.perform_fetch_request(url, method, headers, body, redirect, signal)
+        self.perform_fetch_request(url, method, headers, body, control)
     }
 
     fn check_fetch_abort_signal(&mut self, signal: ObjectId) -> Result<(), InterpreterError> {
@@ -618,8 +629,7 @@ impl InterpreterCore {
         mut method: String,
         mut headers: Vec<(String, String)>,
         mut body: Option<Vec<u8>>,
-        redirect: FetchRedirectMode,
-        signal: ObjectId,
+        control: FetchRequestControl,
     ) -> Result<Value, InterpreterError> {
         let mut redirect_count = 0u8;
         let mut url_reserved_bytes = 0;
@@ -628,7 +638,7 @@ impl InterpreterCore {
                 let mut scratch = 0;
                 let hop = (|| {
                     self.json_charge_work()?;
-                    self.check_fetch_abort_signal(signal)?;
+                    self.check_fetch_abort_signal(control.signal)?;
                     // Argument conversion can execute guest code after the
                     // outer dispatch gate. Recheck that decision at egress,
                     // including the initial request.
@@ -707,11 +717,14 @@ impl InterpreterCore {
                         &bytes,
                         &method,
                         &url,
-                        redirect,
+                        control.redirect,
                         redirect_count,
                         &response_label,
                     )? {
-                        FetchResponseAction::Response(value) => Ok(Some(value)),
+                        FetchResponseAction::Response(value) => {
+                            self.verify_fetch_response_integrity(&value, &control.integrity)?;
+                            Ok(Some(value))
+                        }
                         FetchResponseAction::Redirect {
                             status,
                             url: next_url,
@@ -775,6 +788,55 @@ impl InterpreterCore {
         })();
         self.json_release_temporary(url_reserved_bytes);
         result
+    }
+
+    /// Verify before a Response reaches the Fetch promise. The transport's
+    /// source label is already observed, so both match and mismatch preserve
+    /// the same confidentiality and replay boundary as body consumption.
+    fn verify_fetch_response_integrity(
+        &mut self,
+        response: &Value,
+        metadata: &JsString,
+    ) -> Result<(), InterpreterError> {
+        if metadata.is_empty() {
+            return Ok(());
+        }
+        let Value::Object(id) = response else {
+            return Err(InterpreterError::InternalError {
+                details: "Fetch integrity requires its native Response".to_string(),
+            });
+        };
+        let slots = self.heap[id.0 as usize]
+            .fetch_response_slots()
+            .expect("Fetch created its native Response");
+        let body_len = slots
+            .body
+            .as_ref()
+            .ok_or_else(|| fetch_type_error("a non-null body for response integrity"))?
+            .len();
+        // Parsing and matching each scan the metadata once. Admission precedes
+        // hashing; the verifier retains only fixed-size digest/encoding buffers.
+        self.fetch_charge_bytes(metadata.len().saturating_mul(2))?;
+        // The request snapshot admitted the string's retained storage before
+        // this possible rope flattening. Only ASCII algorithm names and
+        // digests can match: projecting lone surrogates cannot turn a mismatch
+        // into a match. The Request getter/clone retain the exact DOMString.
+        let metadata = integrity::Metadata::parse(metadata.as_utf8_projection());
+        if metadata.requires_hash() {
+            self.fetch_charge_bytes(body_len)?;
+        }
+        let body = self.heap[id.0 as usize]
+            .fetch_response_slots()
+            .expect("native Response after work admission")
+            .body
+            .as_deref()
+            .expect("non-null body after work admission");
+        if !metadata.matches(body) {
+            return Err(fetch_type_error(
+                "a response matching its integrity metadata",
+            ));
+        }
+        Ok(())
     }
 
     fn build_fetch_response(
@@ -1626,6 +1688,37 @@ mod tests {
             core.estimated_memory_bytes(),
             core.recompute_estimated_memory_bytes()
         );
+    }
+
+    #[test]
+    fn integrity_work_limits_are_host_failures_and_leave_body_and_scratch_untouched() {
+        for large_metadata in [false, true] {
+            let mut core = core();
+            let original = response(&mut core, Some(vec![7; 4096]));
+            let metadata = JsString::from(if large_metadata {
+                format!("sha256-{}", "A".repeat(4096))
+            } else {
+                "sha256-AAAA".to_string()
+            });
+            core.json_reserve_temporary(97).unwrap();
+            core.config.instruction_budget = core.instructions_executed + 2;
+            let error = core
+                .verify_fetch_response_integrity(&Value::Object(original), &metadata)
+                .expect_err("both metadata scans and body hashing require work admission");
+            assert!(
+                matches!(&error, InterpreterError::BudgetExhausted { .. }),
+                "{error:?}"
+            );
+            assert!(InterpreterCore::js_catchable_error_name(&error).is_none());
+            let slots = core.heap[original.0 as usize]
+                .fetch_response_slots()
+                .unwrap();
+            assert!(!slots.body_used);
+            assert_eq!(slots.body.as_deref(), Some(vec![7; 4096].as_slice()));
+            assert_eq!(core.json_parse_temporary_bytes, 97);
+            core.json_release_temporary(97);
+            assert_balanced(&core);
+        }
     }
 
     #[test]

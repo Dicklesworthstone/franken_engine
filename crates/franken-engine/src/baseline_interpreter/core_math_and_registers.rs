@@ -4776,6 +4776,7 @@ impl InterpreterCore {
                 (std::mem::size_of::<fetch::FetchRequestSlots>() as u64)
                     .saturating_add(Self::estimate_string_bytes(&request.url))
                     .saturating_add(Self::estimate_string_bytes(&request.method))
+                    .saturating_add(Self::estimate_js_string_bytes(&request.integrity))
                     .saturating_add(request.body.as_ref().map_or(0, |bytes| bytes.len() as u64))
             }
             HostObjectSlots::FetchHeaders(headers) => headers.fields.iter().fold(

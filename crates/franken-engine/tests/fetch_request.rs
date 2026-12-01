@@ -198,7 +198,10 @@ fn request_dictionary_conversion_is_ordered_and_snapshots_after_getters() {
                 get credentials() { seen.push("credentials"); return "same-origin"; },
                 get duplex() { seen.push("duplex"); return "half"; },
                 get headers() { seen.push("headers"); return new Headers([["x", "one"]]); },
-                get integrity() { seen.push("integrity"); return ""; },
+                get integrity() {
+                    seen.push("integrity");
+                    return {toString() { seen.push("integrity-string"); return "sha256-unchecked"; }};
+                },
                 get keepalive() { seen.push("keepalive"); return false; },
                 get method() { seen.push("method"); return {toString() { seen.push("method-string"); return "pOsT"; }}; },
                 get mode() { seen.push("mode"); return "cors"; },
@@ -210,7 +213,8 @@ fn request_dictionary_conversion_is_ordered_and_snapshots_after_getters() {
                 get window() { seen.push("window"); bytes[0] = 66; return null; }
             };
             const request = new Request({toString() { seen.push("input"); return "https://example.com"; }}, init);
-            check(seen.join(",") === "input,body,cache,credentials,duplex,headers,integrity,keepalive,method,method-string,mode,priority,redirect,referrer,referrerPolicy,signal,window", "dictionary order");
+            check(seen.join(",") === "input,body,cache,credentials,duplex,headers,integrity,integrity-string,keepalive,method,method-string,mode,priority,redirect,referrer,referrerPolicy,signal,window", "dictionary order");
+            check(request.integrity === "sha256-unchecked", "integrity converts once before method");
             check(request.method === "POST" && await request.text() === "B", "native body extracted after dictionary");
             let later = false;
             let abrupt = false;
@@ -221,6 +225,70 @@ fn request_dictionary_conversion_is_ordered_and_snapshots_after_getters() {
             console.log("ok");
         }
         run().catch(error => console.log("failed: " + error.message));
+        "#,
+    );
+}
+
+#[test]
+fn request_integrity_uses_native_metadata_and_webidl_string_conversion() {
+    assert_script(
+        r#"
+        const source = new Request("https://example.com/asset", {
+            integrity: "sha256-unchecked \ud800X\udc00\ud83d\ude00"
+        });
+        const expected = "sha256-unchecked \ud800X\udc00\ud83d\ude00";
+        check(source.integrity === expected, "DOMString preserves every UTF-16 code unit");
+        const suffix = source.integrity.slice(-5);
+        check(suffix.charCodeAt(0) === 55296 && suffix.charCodeAt(2) === 56320,
+              "integrity retains lone surrogate code units");
+        const descriptor = Object.getOwnPropertyDescriptor(Request.prototype, "integrity");
+        check(descriptor.enumerable && descriptor.configurable && descriptor.set === undefined,
+              "integrity is a Web IDL accessor");
+        check(descriptor.get.call(source) === expected, "native integrity getter");
+        Object.defineProperty(source, "integrity", {
+            get() { throw new Error("public integrity getter must not be used"); }
+        });
+        check(source.clone().integrity === expected, "clone copies the internal metadata");
+        check(new Request(source).integrity === expected, "Request copies internal metadata");
+        check(new Request(source, {integrity: undefined}).integrity === expected,
+              "undefined preserves inherited metadata");
+        check(new Request(source, {integrity: ""}).integrity === "", "empty clears inherited metadata");
+        check(new Request(source, {integrity: null}).integrity === "null", "null is stringified");
+        check(new Request(source, Object.create({integrity: 42})).integrity === "42",
+              "inherited dictionary value is stringified");
+        let branded = 0;
+        for (const receiver of [{}, Object.create(Request.prototype)]) {
+            try { descriptor.get.call(receiver); }
+            catch (error) { if (error.name === "TypeError") branded++; }
+        }
+        check(branded === 2, "integrity getter requires native Request slots");
+        console.log("ok");
+        "#,
+    );
+}
+
+#[test]
+fn request_integrity_conversion_failure_preserves_reason_and_source_body() {
+    assert_script(
+        r#"
+        const source = new Request("https://example.com", {method: "POST", body: "payload"});
+        const reason = {marker: "integrity conversion"};
+        let conversions = 0;
+        let later = 0;
+        let same = false;
+        try {
+            new Request(source, {
+                integrity: {toString() { conversions++; throw reason; }},
+                get method() { later++; return "POST"; }
+            });
+        } catch (error) { same = error === reason; }
+        check(same && conversions === 1 && later === 0, "abrupt conversion preserves order and identity");
+        check(!source.bodyUsed, "failed conversion does not consume the source body");
+        let symbol = false;
+        try { new Request(source, {integrity: Symbol("digest")}); }
+        catch (error) { symbol = error.name === "TypeError"; }
+        check(symbol && !source.bodyUsed, "Symbol conversion fails without transferring the source");
+        console.log("ok");
         "#,
     );
 }
@@ -268,7 +336,6 @@ fn request_rejects_malformed_inputs_and_explicitly_unsupported_policy_options() 
             () => new Request("https://example.com", {signal: {aborted: false}}),
             () => new Request("https://example.com", {window: {}}),
             () => new Request("https://example.com", {duplex: "full"}),
-            () => new Request("https://example.com", {integrity: "sha256-unchecked"}),
             () => new Request("https://example.com", {mode: "no-cors"}),
             () => new Request("https://example.com", {credentials: "include"}),
             () => new Request("https://example.com", {cache: "only-if-cached"}),

@@ -230,6 +230,214 @@ fn one_recorded_request(run: &Run) {
     }
 }
 
+// Independently calculated with Python hashlib over b"abc".
+const INTEGRITY_SHA256_ABC: &str = "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=";
+const INTEGRITY_SHA384_ABC: &str =
+    "sha384-ywB1P0WjXou1oD1pmsZQBycsMqsO3tFjGotgWkP/W+2AhgcroefMI1i67KE0yCWn";
+const INTEGRITY_SHA512_ABC: &str = concat!(
+    "sha512-3a81oZNherrMQXNJriBBMRLm+k6JqX6iCp7u5ktV05ohkp",
+    "kqJ0/BqDa6PCOj/uu9RU1EI2Q86A4qmslPpUyknw=="
+);
+
+#[test]
+fn integrity_selects_the_strongest_hash_before_exposing_a_response() {
+    for (metadata, accepted) in [
+        (INTEGRITY_SHA256_ABC.to_string(), true),
+        (INTEGRITY_SHA384_ABC.to_string(), true),
+        (INTEGRITY_SHA512_ABC.to_string(), true),
+        (format!("sha256-AAAA {INTEGRITY_SHA384_ABC}"), true),
+        (format!("{INTEGRITY_SHA256_ABC} sha512-AAAA"), false),
+        (format!("sha512-AAAA {INTEGRITY_SHA256_ABC}"), false),
+        (format!("sha512-AAAA {INTEGRITY_SHA512_ABC}"), true),
+        ("sha256-AAAA".to_string(), false),
+        ("sha1-AAAA unknown".to_string(), true),
+        ("sha1-AAAA sha256-... unknown".to_string(), false),
+        (format!("sha512-... {INTEGRITY_SHA256_ABC}"), false),
+        (
+            INTEGRITY_SHA256_ABC
+                .trim_end_matches('=')
+                .replace('+', "-")
+                .replace('/', "_"),
+            true,
+        ),
+    ] {
+        let source = format!(
+            r#"
+            let exposed = false;
+            const pending = fetch('http://example.test/asset', {{integrity: {metadata:?}}});
+            console.log(pending instanceof Promise);
+            pending.then(async response => {{
+                exposed = true;
+                console.log(response.bodyUsed, await response.text(), response.bodyUsed);
+            }}, error => console.log(error.name, exposed));
+            "#
+        );
+        let run = run_case(&source, response(200, "", b"abc"));
+        assert_eq!(
+            messages(&run),
+            if accepted {
+                vec!["true", "false abc true"]
+            } else {
+                vec!["true", "TypeError false"]
+            },
+            "{metadata}"
+        );
+        one_recorded_request(&run);
+        assert_eq!(
+            run.core.estimated_memory_bytes(),
+            run.core.recompute_estimated_memory_bytes()
+        );
+    }
+}
+
+#[test]
+fn integrity_hashes_exact_bytes_before_text_decoding_and_does_not_consume_them() {
+    // The first hash covers the original BOM, invalid UTF-8 byte and NUL.
+    // The second covers UTF-8 encoding of the decoded text "A\u{fffd}\0".
+    for (metadata, accepted) in [
+        ("sha256-eGMSEipMPRIQmOc5X4fQR1z93lJoxzMvUDDurB7FAeQ=", true),
+        ("sha256-j6WU8Ex0Y4Lrzehv69XDdFEmMZWhYfqq1kVk+XMHg/A=", false),
+    ] {
+        let source = format!(
+            r#"
+            fetch('http://example.test/raw', {{integrity: {metadata:?}}}).then(async response => {{
+                console.log(response.bodyUsed);
+                const copy = response.clone();
+                console.log(Array.from(new Uint8Array(await copy.arrayBuffer())).join(','));
+                const text = await response.text();
+                console.log(text.charCodeAt(0), text.charCodeAt(1), text.charCodeAt(2));
+                console.log(response.bodyUsed, copy.bodyUsed);
+            }}, error => console.log(error.name));
+            "#
+        );
+        let run = run_case(&source, response(200, "", b"\xef\xbb\xbfA\xff\0"));
+        assert_eq!(
+            messages(&run),
+            if accepted {
+                vec!["false", "239,187,191,65,255,0", "65 65533 0", "true true"]
+            } else {
+                vec!["TypeError"]
+            },
+            "{metadata}"
+        );
+        one_recorded_request(&run);
+    }
+}
+
+#[test]
+fn integrity_distinguishes_an_empty_response_body_from_a_null_body() {
+    let empty_hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    for (status, method, metadata, expected) in [
+        (200, "GET", empty_hash, "0 true"),
+        (200, "HEAD", empty_hash, "TypeError"),
+        (204, "GET", empty_hash, "TypeError"),
+        (304, "GET", empty_hash, "TypeError"),
+        (204, "GET", "sha1-ignored", "TypeError"),
+        (204, "GET", "", "0 false"),
+    ] {
+        let source = format!(
+            r#"
+            fetch('http://example.test/empty', {{method: '{method}', integrity: {metadata:?}}})
+                .then(async response => console.log((await response.bytes()).length, response.bodyUsed),
+                      error => console.log(error.name));
+            "#
+        );
+        let run = run_case(&source, response(status, "", b""));
+        assert_eq!(messages(&run), [expected], "{status} {method} {metadata}");
+        one_recorded_request(&run);
+    }
+}
+
+#[test]
+fn integrity_checks_the_final_redirect_body_and_cannot_be_satisfied_by_an_intermediate_body() {
+    let final_hash = "sha256-JENjC0YgFlyLFz5yZeF1Jv4nh65ZQ2TdbYOa1Y8vwAc=";
+    for (metadata, expected) in [
+        (final_hash, "200 http://example.test/final true final"),
+        (INTEGRITY_SHA256_ABC, "TypeError"),
+    ] {
+        let source = format!(
+            r#"
+            fetch('http://example.test/start', {{integrity: {metadata:?}}}).then(async response =>
+                console.log(response.status, response.url, response.redirected, await response.text()),
+                error => console.log(error.name));
+            "#
+        );
+        let run = run_module(
+            &lower(&source),
+            Reply::Sequence(vec![
+                response(302, "Location: /final\r\n", b"abc"),
+                response(200, "", b"final"),
+            ]),
+            redirect_config(),
+        );
+        assert_eq!(messages(&run), [expected], "{metadata}");
+        assert_recorded_hops(&run, 2);
+    }
+}
+
+#[test]
+fn integrity_match_and_mismatch_keep_response_provenance_at_console_sinks() {
+    use frankenengine_engine::baseline_interpreter::IfcRuntimeFlowDecision;
+
+    // Network results carry an Internal source floor. This policy permits
+    // Public egress but explicitly prevents received data reaching console's
+    // Internal sink, including the one-bit result of an integrity comparison.
+    let mut private_response_config = config();
+    private_response_config.ifc_flow_policy = Some(FlowPolicy {
+        policy_id: "fetch-integrity-response".into(),
+        extension_id: "fetch-integrity-response".into(),
+        label_classes: [Label::Public, Label::Internal].into_iter().collect(),
+        clearance_classes: [Label::Public, Label::Internal].into_iter().collect(),
+        allowed_flows: vec![],
+        prohibited_flows: vec![FlowRule {
+            source_label: Label::Internal,
+            sink_clearance: Label::Internal,
+        }],
+        declassification_routes: vec![],
+        enforcement_mode: FlowPolicyEnforcement::LatticeOpen,
+        epoch_id: 1,
+        schema_version: IfcSchemaVersion::CURRENT,
+        signature: Signature::from_bytes(SIGNATURE_SENTINEL),
+    });
+    let public = run_module(
+        &lower("console.log('public');"),
+        Reply::Denied,
+        private_response_config.clone(),
+    );
+    assert_eq!(messages(&public), ["public"]);
+    assert_eq!(public.provider.count(), 0);
+
+    for metadata in [INTEGRITY_SHA256_ABC, "sha256-AAAA"] {
+        let source = format!(
+            r#"
+            fetch('http://example.test/private-response', {{integrity: {metadata:?}}})
+                .then(response => console.log(response.status))
+                .catch(error => console.log(error.name));
+            "#
+        );
+        let run = run_module(
+            &lower(&source),
+            response(200, "", b"abc"),
+            private_response_config.clone(),
+        );
+        assert!(
+            matches!(&run.result,
+                Err(InterpreterError::CapabilityDenied { capability })
+                    if capability == "console:log:confidentiality"),
+            "{metadata}: {:?}",
+            run.result
+        );
+        assert!(run.core.console_output().is_empty(), "{metadata}");
+        one_recorded_request(&run);
+        assert!(run.core.ifc_runtime_flow_audit().iter().any(|entry| {
+            entry.capability == "console:log"
+                && entry.source_label == Label::Internal
+                && entry.sink_clearance == Label::Internal
+                && entry.decision == IfcRuntimeFlowDecision::Denied
+        }));
+    }
+}
+
 #[test]
 fn multipart_upload_and_response_forms_use_the_recorded_network_effect() {
     let source = r#"

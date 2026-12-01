@@ -23,6 +23,8 @@ pub(in crate::baseline_interpreter) struct FetchRequestSlots {
     pub body_used: bool,
     pub redirect: FetchRedirectMode,
     pub signal: ObjectId,
+    #[serde(default, skip_serializing_if = "JsString::is_empty")]
+    pub integrity: JsString,
 }
 
 impl BuiltinFunction {
@@ -50,6 +52,7 @@ impl HeapObject {
 struct RequestInit {
     body: Value,
     headers: Option<Vec<(String, String)>>,
+    integrity: Option<JsString>,
     method: Option<String>,
     redirect: Option<FetchRedirectMode>,
     // None means absent; Some(None) explicitly disconnects an inherited signal.
@@ -131,11 +134,17 @@ impl InterpreterCore {
             Some(self.fetch_request_headers(module, headers, scratch)?)
         };
         let integrity = self.fetch_property(module, init, "integrity")?;
-        if !matches!(integrity, Value::Undefined)
-            && !self.fetch_string(module, integrity, scratch)?.is_empty()
-        {
-            unsupported.get_or_insert("integrity");
-        }
+        let integrity = if matches!(integrity, Value::Undefined) {
+            None
+        } else {
+            // Integrity is a DOMString, so retain exact UTF-16 code units.
+            // Unlike URLs and body text, lone surrogates are not replaced.
+            self.json_observe_reachable_value(&integrity)?;
+            let text = self.conversion_to_string(module, integrity)?;
+            self.fetch_reserve(scratch, Self::estimate_js_string_bytes(&text))?;
+            self.fetch_charge_bytes(text.len())?;
+            Some(text)
+        };
         let keepalive = self.fetch_property(module, init, "keepalive")?;
         self.json_observe_reachable_value(&keepalive)?;
         if keepalive.is_truthy() {
@@ -227,6 +236,7 @@ impl InterpreterCore {
         Ok(RequestInit {
             body,
             headers,
+            integrity,
             method,
             redirect,
             signal,
@@ -355,6 +365,7 @@ impl InterpreterCore {
                     body_used: false,
                     redirect: FetchRedirectMode::Follow,
                     signal: ObjectId(0),
+                    integrity: JsString::empty(),
                 };
                 fields = Vec::new();
             }
@@ -384,6 +395,9 @@ impl InterpreterCore {
             }
             if let Some(redirect) = init.redirect {
                 slots.redirect = redirect;
+            }
+            if let Some(integrity) = init.integrity {
+                slots.integrity = integrity;
             }
             if let Some(headers) = init.headers {
                 fields = self.fetch_fill_header_fields(headers, scratch)?;
@@ -492,6 +506,12 @@ impl InterpreterCore {
                 self.check_temporary_memory_budget(Self::estimate_string_bytes(text))?;
                 Value::str(text.as_str())
             }
+            "integrity" => {
+                self.check_temporary_memory_budget(Self::estimate_js_string_bytes(
+                    &slots.integrity,
+                ))?;
+                Value::Str(slots.integrity.clone())
+            }
             "headers" => Value::Object(slots.headers),
             "signal" => Value::Object(slots.signal),
             "bodyUsed" => Value::Bool(slots.body_used),
@@ -500,7 +520,7 @@ impl InterpreterCore {
                 FetchRedirectMode::Error => "error",
                 FetchRedirectMode::Manual => "manual",
             }),
-            "destination" | "referrerPolicy" | "integrity" => Value::str(""),
+            "destination" | "referrerPolicy" => Value::str(""),
             "referrer" => Value::str("about:client"),
             "mode" => Value::str("cors"),
             "credentials" => Value::str("same-origin"),

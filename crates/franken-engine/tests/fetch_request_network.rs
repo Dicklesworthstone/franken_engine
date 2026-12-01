@@ -218,6 +218,95 @@ fn request_posts_private_native_bytes_once_and_replays_without_a_live_socket() {
 }
 
 #[test]
+fn request_integrity_checks_real_response_bytes_and_rechecks_them_during_offline_replay() {
+    // Independent hashlib SHA-256 vectors for b"stored" and b"abc".
+    let stored_hash = "sha256-h7BOWJYfmpnYU9QEagtbeT58Pku9IfWsqPsXwgzbHYs=";
+    let other_hash = "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=";
+    for (metadata, expected) in [(stored_hash, "verified"), (other_hash, "rejected")] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = serve_once(listener);
+        let (_root, provider) = provider(address);
+        let source = format!(
+            r#"
+            const request = new Request('http://{address}/integrity', {{integrity: '{metadata}'}});
+            Object.defineProperty(request, 'integrity', {{
+                get() {{ throw new Error('fetch must use native integrity metadata'); }}
+            }});
+            fetch(request).then(async response => {{
+                check(response.status === 201, 'live response status');
+                check(!response.bodyUsed, 'verification preserves the response body');
+                check(await response.text() === 'stored', 'verified live response bytes');
+                console.log('verified');
+            }}, error => {{
+                check(error.name === 'TypeError', 'integrity mismatch is a network TypeError');
+                console.log('rejected');
+            }}).catch(error => console.log('failed: ' + error.message));
+            "#
+        );
+        let module = lower(&source);
+        let transcript = recording();
+        let mut core = InterpreterCore::new(config(), "request-integrity-live");
+        core.set_host_io(provider.clone(), Some(transcript.clone()));
+        let outcome = core.execute(&module);
+        let wire = server.join().unwrap();
+        let result = outcome.expect("Request integrity is a guest-visible Fetch outcome");
+        assert_eq!(
+            result
+                .console_output
+                .iter()
+                .map(|entry| entry.message.as_str())
+                .collect::<Vec<_>>(),
+            [expected]
+        );
+        let head = std::str::from_utf8(&wire).unwrap().to_ascii_lowercase();
+        assert!(head.starts_with("get /integrity http/1.1\r\n"));
+        assert!(
+            !head.contains("sha256-"),
+            "integrity metadata stays client-side"
+        );
+        let entries = transcript.finish_execution().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(matches!(
+            &entries[0].1,
+            Ok(HostIoResponse::NetworkRequest { response }) if response.ends_with(b"stored")
+        ));
+
+        // Both a match and a mismatch must be reproduced from the recorded
+        // HTTP bytes after the real server has exited and egress is revoked.
+        provider.network_revocation().revoke();
+        let replay = Arc::new(InMemoryHostIoTranscript::replaying(entries.clone()));
+        replay.begin_execution().unwrap();
+        let mut core = InterpreterCore::new(config(), "request-integrity-offline");
+        core.set_host_io(provider.clone(), Some(replay.clone()));
+        let replayed = core.execute(&module).unwrap();
+        assert_eq!(replayed.console_output, result.console_output);
+        assert_eq!(replay.finish_execution().unwrap(), entries);
+
+        if metadata == stored_hash {
+            // Integrity is local policy, not a recorded response verdict.
+            // The same authenticated HTTP exchange must fail with a new hash.
+            let changed_source = source.replace(stored_hash, other_hash);
+            assert_ne!(changed_source, source);
+            let replay = Arc::new(InMemoryHostIoTranscript::replaying(entries.clone()));
+            replay.begin_execution().unwrap();
+            let mut core = InterpreterCore::new(config(), "request-integrity-changed-policy");
+            core.set_host_io(provider.clone(), Some(replay.clone()));
+            let result = core.execute(&lower(&changed_source)).unwrap();
+            assert_eq!(
+                result
+                    .console_output
+                    .iter()
+                    .map(|entry| entry.message.as_str())
+                    .collect::<Vec<_>>(),
+                ["rejected"]
+            );
+            assert_eq!(replay.finish_execution().unwrap(), entries);
+        }
+    }
+}
+
+#[test]
 fn dependent_request_abort_cannot_be_suppressed_and_opens_no_socket() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();

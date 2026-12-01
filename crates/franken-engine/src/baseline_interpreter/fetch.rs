@@ -10,6 +10,7 @@
 //! sender frames String headers as UTF-8; received headers preserve Latin-1.
 //! Fetch Standard: https://fetch.spec.whatwg.org/#body-mixin
 
+use super::core_objects_and_descriptors::brotli_codec;
 use super::*;
 
 mod form_data;
@@ -149,6 +150,16 @@ fn fetch_type_error(message: &str) -> InterpreterError {
         expected: message.to_string(),
         got: "invalid Fetch input or response state".to_string(),
     }
+}
+
+fn fetch_content_codings(
+    headers: &[(String, String)],
+) -> impl DoubleEndedIterator<Item = &str> {
+    headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+        .flat_map(|(_, value)| value.split(','))
+        .map(|coding| coding.trim_matches([' ', '\t']))
 }
 
 fn http_token(value: &str) -> bool {
@@ -535,7 +546,33 @@ impl InterpreterCore {
                 "ASCII request header values (Latin-1 wire values are not supported)",
             ));
         }
-        let headers = headers.fields.clone();
+        let mut headers = headers.fields.clone();
+        if !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("accept-encoding"))
+        {
+            let encoding = if headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("range"))
+            {
+                "identity"
+            } else {
+                "gzip, deflate, br"
+            };
+            // Transport negotiation belongs to this private request snapshot,
+            // not the observable Request.headers. Admit the vector growth and
+            // both strings before adding the header.
+            self.fetch_reserve(
+                scratch,
+                (headers.len() as u64)
+                    .saturating_add(1)
+                    .saturating_mul(std::mem::size_of::<(String, String)>() as u64)
+                    .saturating_add(Self::estimate_string_bytes("accept-encoding"))
+                    .saturating_add(Self::estimate_string_bytes(encoding)),
+            )?;
+            headers.reserve_exact(1);
+            headers.push(("accept-encoding".to_string(), encoding.to_string()));
+        }
         let label = self.json_parse_context_label()?;
         self.join_object_mutation_label(request, &label)?;
         let mut body = None;
@@ -839,6 +876,89 @@ impl InterpreterCore {
         Ok(())
     }
 
+    /// Decode the network representation before body readers or integrity
+    /// verification can observe it. Headers and the recorded HTTP exchange
+    /// retain their original wire representation.
+    fn decode_fetch_response_body(
+        &mut self,
+        mut bytes: Vec<u8>,
+        headers: &[(String, String)],
+        scratch: &mut u64,
+    ) -> Result<Vec<u8>, InterpreterError> {
+        let mut encoded = false;
+        for coding in fetch_content_codings(headers) {
+            self.fetch_charge_bytes(coding.len())?;
+            // Fetch's content-coding algorithm leaves the entire byte
+            // sequence untouched if any coding is unsupported. Never decode
+            // only a known prefix or suffix of an unknown representation.
+            if !brotli_codec::supports_http_coding(coding) {
+                return Ok(bytes);
+            }
+            encoded = true;
+        }
+        if !encoded || bytes.is_empty() {
+            return Ok(bytes);
+        }
+        // Keep the old and new decoded buffers admitted while each layer is
+        // running. Codec workspaces have their own per-layer admission; in
+        // particular strict Brotli's bounded 24-bit window is much larger
+        // than the flate workspace.
+        let output_reserve = MAX_ARRAY_BUFFER_BYTE_LENGTH.saturating_mul(2);
+        self.fetch_reserve(scratch, output_reserve)?;
+        for coding in fetch_content_codings(headers).rev() {
+            self.fetch_charge_bytes(bytes.len())?;
+            let workspace = brotli_codec::http_workspace_bytes(coding);
+            self.fetch_reserve(scratch, workspace)?;
+            let decoded = brotli_codec::decode_http(
+                coding,
+                &bytes,
+                MAX_ARRAY_BUFFER_BYTE_LENGTH as usize,
+                &mut |produced| {
+                    self.fetch_charge_bytes(produced)
+                        .map_err(ZlibOperationFailure::Resource)
+                },
+            );
+            // The decoder and its workspace have been dropped, even when a
+            // chunk callback stopped it for fuel or cancellation.
+            self.json_release_temporary(workspace);
+            *scratch = scratch.saturating_sub(workspace);
+            bytes = match decoded {
+                Ok(decoded) => decoded,
+                Err(ZlibOperationFailure::Data { .. }) => {
+                    return Err(fetch_type_error("a valid compressed HTTP response body"));
+                }
+                Err(ZlibOperationFailure::OutputLimit) => {
+                    return Err(InterpreterError::InternalError {
+                        details: format!(
+                            "Fetch decoded body exceeds the engine's bounded capacity of {MAX_ARRAY_BUFFER_BYTE_LENGTH} bytes"
+                        ),
+                    });
+                }
+                Err(ZlibOperationFailure::Resource(error)) => return Err(error),
+            };
+        }
+        // Each HTTP decoder preallocates its admitted output limit to avoid
+        // geometric Vec growth exceeding the two-buffer peak. The previous
+        // layer and decoder are now gone, so the same allowance covers an
+        // exact-length retained copy. Response heap accounting measures body
+        // length; a tiny response must not retain the full output allowance.
+        if bytes.capacity() != bytes.len() {
+            self.fetch_charge_bytes(bytes.len())?;
+            let mut retained = Vec::new();
+            retained.try_reserve_exact(bytes.len()).map_err(|_| {
+                InterpreterError::InternalError {
+                    details: "failed to allocate admitted Fetch response body".to_string(),
+                }
+            })?;
+            retained.extend_from_slice(&bytes);
+            bytes = retained;
+        }
+        let released = output_reserve.saturating_sub(bytes.capacity() as u64);
+        self.json_release_temporary(released);
+        *scratch = scratch.saturating_sub(released);
+        Ok(bytes)
+    }
+
     fn build_fetch_response(
         &mut self,
         raw: &[u8],
@@ -946,12 +1066,11 @@ impl InterpreterCore {
             let body = if method == "HEAD" || matches!(status, 101 | 103 | 204 | 205 | 304) {
                 None
             } else {
-                Some(
-                    parsed
-                        .body_bytes()
-                        .map_err(|_| fetch_type_error("a complete HTTP body"))?
-                        .into_owned(),
-                )
+                let bytes = parsed
+                    .body_bytes()
+                    .map_err(|_| fetch_type_error("a complete HTTP body"))?
+                    .into_owned();
+                Some(self.decode_fetch_response_body(bytes, &fields, &mut scratch)?)
             };
             self.alloc_fetch_response(
                 FetchResponseSlots {
@@ -1688,6 +1807,131 @@ mod tests {
             core.estimated_memory_bytes(),
             core.recompute_estimated_memory_bytes()
         );
+    }
+
+
+    fn gzip_fixture(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn stacked_decoding_publishes_exact_storage_and_preserves_parent_scratch() {
+        let mut core = core();
+        core.json_reserve_temporary(97).unwrap();
+        let body = vec![42; 4096];
+        let encoded = gzip_fixture(&gzip_fixture(&body));
+        let headers = vec![
+            ("Content-Encoding".into(), "gzip".into()),
+            ("content-encoding".into(), "\tGZIP ".into()),
+        ];
+        let mut scratch = 0;
+        let decoded = core
+            .decode_fetch_response_body(encoded, &headers, &mut scratch)
+            .unwrap();
+        assert_eq!(decoded, body);
+        assert_eq!(decoded.capacity(), decoded.len());
+        assert_eq!(scratch, decoded.len() as u64);
+        assert_eq!(core.json_parse_temporary_bytes, 97 + scratch);
+        drop(decoded);
+        core.json_release_temporary(scratch);
+        assert_eq!(core.json_parse_temporary_bytes, 97);
+        core.json_release_temporary(97);
+        assert_balanced(&core);
+    }
+
+    #[test]
+    fn decoding_resource_refusal_releases_workspace_and_preserves_host_failure() {
+        for memory_limited in [true, false] {
+            let mut core = core();
+            core.json_reserve_temporary(97).unwrap();
+            let objects = core.heap.len();
+            let encoded = gzip_fixture(&[42; 4096]);
+            let headers = vec![("content-encoding".into(), "gzip".into())];
+            let output_reserve = MAX_ARRAY_BUFFER_BYTE_LENGTH * 2;
+            if memory_limited {
+                // Admit both output buffers, but refuse the codec workspace.
+                core.config.max_total_memory_bytes = core.estimated_memory_bytes()
+                    + output_reserve
+                    + brotli_codec::http_workspace_bytes("gzip")
+                    - 1;
+            } else {
+                // Admit the small header/input scans and codec entry.
+                // Expansion must still consume the instruction budget.
+                core.config.instruction_budget = core.instructions_executed + 16;
+            }
+            let mut scratch = 0;
+            let error = core
+                .decode_fetch_response_body(encoded, &headers, &mut scratch)
+                .expect_err("decoding requires memory and expansion work admission");
+            if memory_limited {
+                assert!(
+                    matches!(&error, InterpreterError::MemoryBudgetExceeded { .. }),
+                    "{error:?}"
+                );
+            } else {
+                assert!(
+                    matches!(&error, InterpreterError::BudgetExhausted { .. }),
+                    "{error:?}"
+                );
+            }
+            assert!(InterpreterCore::js_catchable_error_name(&error).is_none());
+            assert_eq!(core.heap.len(), objects);
+            assert_eq!(scratch, output_reserve);
+            assert_eq!(core.json_parse_temporary_bytes, 97 + output_reserve);
+            core.json_release_temporary(scratch);
+            assert_eq!(core.json_parse_temporary_bytes, 97);
+            core.json_release_temporary(97);
+            assert_balanced(&core);
+        }
+    }
+
+    #[test]
+    fn cancelled_decoding_does_not_admit_or_publish_native_buffers() {
+        for coding in ["gzip", "deflate", "br"] {
+            let mut core = core();
+            core.json_reserve_temporary(97).unwrap();
+            let token = CancellationToken::new();
+            token.cancel();
+            core.config.cancellation_token = Some(token);
+            let headers = vec![("content-encoding".into(), coding.into())];
+            let mut scratch = 0;
+            let error = core
+                .decode_fetch_response_body(vec![1, 2, 3], &headers, &mut scratch)
+                .expect_err("host cancellation precedes codec allocation");
+            assert!(matches!(&error, InterpreterError::Cancelled), "{error:?}");
+            assert!(InterpreterCore::js_catchable_error_name(&error).is_none());
+            assert_eq!(scratch, 0);
+            assert_eq!(core.json_parse_temporary_bytes, 97);
+            core.json_release_temporary(97);
+            assert_balanced(&core);
+        }
+    }
+
+    #[test]
+    fn corrupt_decoding_releases_workspace_without_publishing_response_state() {
+        let mut core = core();
+        core.json_reserve_temporary(97).unwrap();
+        let objects = core.heap.len();
+        let encoded = gzip_fixture(b"body with a truncated gzip trailer");
+        let headers = vec![("content-encoding".into(), "gzip".into())];
+        let mut scratch = 0;
+        let error = core
+            .decode_fetch_response_body(
+                encoded[..encoded.len() - 1].to_vec(),
+                &headers,
+                &mut scratch,
+            )
+            .expect_err("a truncated compressed representation is a Fetch failure");
+        assert!(matches!(&error, InterpreterError::TypeError { .. }), "{error:?}");
+        assert_eq!(core.heap.len(), objects);
+        assert_eq!(scratch, MAX_ARRAY_BUFFER_BYTE_LENGTH * 2);
+        assert_eq!(core.json_parse_temporary_bytes, 97 + scratch);
+        core.json_release_temporary(scratch);
+        core.json_release_temporary(97);
+        assert_balanced(&core);
     }
 
     #[test]

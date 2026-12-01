@@ -1,4 +1,4 @@
-mod brotli_codec;
+pub(super) mod brotli_codec;
 
 use super::core_math_and_registers::PreparedDataView;
 use super::*;

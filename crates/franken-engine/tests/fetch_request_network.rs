@@ -92,6 +92,16 @@ fn assert_no_connection(listener: &TcpListener) {
 }
 
 fn serve_once(listener: TcpListener) -> std::thread::JoinHandle<Vec<u8>> {
+    serve_response_once(
+        listener,
+        b"HTTP/1.1 201 Created\r\nContent-Length: 6\r\nConnection: close\r\n\r\nstored".to_vec(),
+    )
+}
+
+fn serve_response_once(
+    listener: TcpListener,
+    response: Vec<u8>,
+) -> std::thread::JoinHandle<Vec<u8>> {
     listener.set_nonblocking(true).unwrap();
     std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(4);
@@ -130,10 +140,7 @@ fn serve_once(listener: TcpListener) -> std::thread::JoinHandle<Vec<u8>> {
                 }
             }
         }
-        peer.write_all(
-            b"HTTP/1.1 201 Created\r\nContent-Length: 6\r\nConnection: close\r\n\r\nstored",
-        )
-        .unwrap();
+        peer.write_all(&response).unwrap();
         request
     })
 }
@@ -304,6 +311,143 @@ fn request_integrity_checks_real_response_bytes_and_rechecks_them_during_offline
             assert_eq!(replay.finish_execution().unwrap(), entries);
         }
     }
+}
+
+
+#[test]
+fn compressed_real_response_replays_wire_bytes_and_rechecks_decoded_integrity() {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+
+    let mut encoder =
+        flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(b"stored").unwrap();
+    let encoded = encoder.finish().unwrap();
+    let stored_hash = "sha256-h7BOWJYfmpnYU9QEagtbeT58Pku9IfWsqPsXwgzbHYs=";
+    let wire_hash = format!(
+        "sha256-{}",
+        base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(&encoded))
+    );
+    let mut response = format!(
+        "HTTP/1.1 201 Created\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        encoded.len()
+    )
+    .into_bytes();
+    response.extend_from_slice(&encoded);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = serve_response_once(listener, response.clone());
+    let (_root, provider) = provider(address);
+    let source = format!(
+        r#"
+        const request = new Request('http://{address}/compressed', {{integrity: '{stored_hash}'}});
+        check(!request.headers.has('accept-encoding'), 'public headers start without negotiation');
+        fetch(request).then(async response => {{
+            check(!request.headers.has('accept-encoding'), 'transport does not mutate public headers');
+            check(response.status === 201, 'live compressed status');
+            check(response.headers.get('content-encoding') === 'gzip', 'wire encoding survives');
+            check(response.headers.get('content-length') === '{encoded_length}', 'wire length survives');
+            check(!response.bodyUsed, 'decoding and integrity leave the body unused');
+            check(await response.text() === 'stored', 'verified decoded response bytes');
+            console.log('verified');
+        }}, error => {{
+            check(error.name === 'TypeError', 'integrity or decoding failure is a TypeError');
+            console.log('rejected');
+        }}).catch(error => console.log('failed: ' + error.message));
+        "#,
+        encoded_length = encoded.len()
+    );
+    let module = lower(&source);
+    let transcript = recording();
+    let mut core = InterpreterCore::new(config(), "request-compressed-live");
+    core.set_host_io(provider.clone(), Some(transcript.clone()));
+    let outcome = core.execute(&module);
+    let request_wire = server.join().unwrap();
+    let result = outcome.expect("compressed Fetch completes at the real authorized boundary");
+    assert_eq!(
+        result
+            .console_output
+            .iter()
+            .map(|entry| entry.message.as_str())
+            .collect::<Vec<_>>(),
+        ["verified"]
+    );
+    let head = std::str::from_utf8(&request_wire).unwrap();
+    assert!(head.starts_with("GET /compressed HTTP/1.1\r\n"));
+    let negotiation: Vec<_> = head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.eq_ignore_ascii_case("accept-encoding"))
+        .map(|(_, value)| value.trim())
+        .collect();
+    assert_eq!(negotiation, ["gzip, deflate, br"]);
+    assert!(!head.contains("sha256-"), "integrity metadata stays client-side");
+
+    let entries = transcript.finish_execution().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(matches!(
+        &entries[0].1,
+        Ok(HostIoResponse::NetworkRequest { response: recorded }) if recorded == &response
+    ));
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+
+    // Re-execute decoding and integrity from the original compressed exchange,
+    // after the only server exits and live network authority is revoked.
+    provider.network_revocation().revoke();
+    let replay = Arc::new(InMemoryHostIoTranscript::replaying(entries.clone()));
+    replay.begin_execution().unwrap();
+    let mut core = InterpreterCore::new(config(), "request-compressed-offline");
+    core.set_host_io(provider.clone(), Some(replay.clone()));
+    let replayed = core.execute(&module).unwrap();
+    assert_eq!(replayed.console_output, result.console_output);
+    assert_eq!(replay.finish_execution().unwrap(), entries);
+
+    // A digest of the wire representation must fail against the same replay:
+    // success is recomputed from decoded bytes, never replayed as a verdict.
+    let changed_source = source.replace(stored_hash, &wire_hash);
+    assert_ne!(changed_source, source);
+    let replay = Arc::new(InMemoryHostIoTranscript::replaying(entries.clone()));
+    replay.begin_execution().unwrap();
+    let mut core = InterpreterCore::new(config(), "request-compressed-wire-integrity");
+    core.set_host_io(provider.clone(), Some(replay.clone()));
+    let outcome = core.execute(&lower(&changed_source)).unwrap();
+    assert_eq!(
+        outcome
+            .console_output
+            .iter()
+            .map(|entry| entry.message.as_str())
+            .collect::<Vec<_>>(),
+        ["rejected"]
+    );
+    assert_eq!(replay.finish_execution().unwrap(), entries);
+
+    // A separately supplied transcript containing a corrupt gzip trailer is
+    // parsed and rejected too; no previously accepted decompression is cached.
+    let mut corrupt_entries = entries.clone();
+    let Ok(HostIoResponse::NetworkRequest { response: corrupted }) = &mut corrupt_entries[0].1 else {
+        panic!("recorded compressed response");
+    };
+    let crc_index = corrupted.len() - 8;
+    corrupted[crc_index] ^= 1;
+    let replay = Arc::new(InMemoryHostIoTranscript::replaying(corrupt_entries.clone()));
+    replay.begin_execution().unwrap();
+    let mut core = InterpreterCore::new(config(), "request-compressed-corrupt-replay");
+    core.set_host_io(provider, Some(replay.clone()));
+    let outcome = core.execute(&module).unwrap();
+    assert_eq!(
+        outcome
+            .console_output
+            .iter()
+            .map(|entry| entry.message.as_str())
+            .collect::<Vec<_>>(),
+        ["rejected"]
+    );
+    assert_eq!(replay.finish_execution().unwrap(), corrupt_entries);
 }
 
 #[test]
@@ -531,6 +675,7 @@ fn initial_request_getter_denial_records_exact_bytes_and_replays_offline() {
         format!(
             "POST /private?part=1 HTTP/1.1\r\nHost: {address}\r\n\
              x-public: kept\r\ncontent-type: text/plain;charset=UTF-8\r\n\
+             accept-encoding: gzip, deflate, br\r\n\
              Content-Length: 23\r\nConnection: close\r\n\r\nclassified request data"
         )
         .as_bytes()

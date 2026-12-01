@@ -438,6 +438,394 @@ fn integrity_match_and_mismatch_keep_response_provenance_at_console_sinks() {
     }
 }
 
+
+fn encode_fetch_fixture(coding: &str, body: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+
+    match coding {
+        "gzip" => {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(body).unwrap();
+            encoder.finish().unwrap()
+        }
+        "deflate" => {
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(body).unwrap();
+            encoder.finish().unwrap()
+        }
+        "deflate-raw" => {
+            let mut encoder =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(body).unwrap();
+            encoder.finish().unwrap()
+        }
+        "br" => {
+            let mut encoded = Vec::new();
+            {
+                let mut encoder = brotli::CompressorWriter::new(&mut encoded, 4096, 4, 24);
+                encoder.write_all(body).unwrap();
+            }
+            encoded
+        }
+        _ => panic!("unknown fixture content coding"),
+    }
+}
+
+fn recorded_header_values(run: &Run, name: &str) -> Vec<String> {
+    let requests = run.provider.requests.lock().unwrap();
+    let (headers, _) = request_parts(&requests[0]);
+    headers
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim().to_string())
+        .collect()
+}
+
+#[test]
+fn fetch_negotiates_content_codings_without_mutating_request_headers() {
+    for (headers, expected, public_present) in [
+        ("{}", "gzip, deflate, br", false),
+        ("{Range: 'bytes=0-7'}", "identity", false),
+        ("{'Accept-Encoding': 'gzip'}", "gzip", true),
+        ("{Range: 'bytes=0-7', 'Accept-Encoding': 'br'}", "br", true),
+        ("{'Accept-Encoding': ''}", "", true),
+    ] {
+        let source = format!(
+            r#"
+            const request = new Request('http://example.test/negotiation', {{headers: {headers}}});
+            const before = request.headers.get('accept-encoding');
+            fetch(request).then(async response => console.log(
+                before === request.headers.get('accept-encoding'),
+                request.headers.has('accept-encoding'), await response.text()));
+            "#
+        );
+        let run = run_case(&source, response(200, "", b"accepted"));
+        assert_eq!(
+            messages(&run),
+            [format!("true {public_present} accepted")],
+            "{headers}"
+        );
+        assert_eq!(
+            recorded_header_values(&run, "accept-encoding"),
+            [expected],
+            "one private negotiation header: {headers}"
+        );
+        one_recorded_request(&run);
+    }
+}
+
+#[test]
+fn compressed_response_decoding_preserves_exact_bytes_headers_clone_and_body_use() {
+    let plain = b"\xef\xbb\xbfA\xff\0";
+    for (fixture_coding, header_coding) in [
+        ("gzip", "gzip"),
+        ("gzip", "GZip"),
+        ("gzip", "x-gzip"),
+        ("deflate", "deflate"),
+        ("deflate-raw", "deflate"),
+        ("br", "br"),
+    ] {
+        let encoded = encode_fetch_fixture(fixture_coding, plain);
+        let source = r#"
+            fetch('http://example.test/encoded').then(async response => {
+                const copy = response.clone();
+                console.log(response.headers.get('content-encoding'),
+                            response.headers.get('content-length'), response.bodyUsed);
+                const bytes = await response.bytes();
+                console.log(Array.from(bytes).join(','), response.bodyUsed, copy.bodyUsed);
+                const text = await copy.text();
+                console.log(text.charCodeAt(0), text.charCodeAt(1), text.charCodeAt(2), copy.bodyUsed);
+            }, error => console.log('unexpected: ' + error.name));
+        "#;
+        let run = run_case(
+            source,
+            response(
+                200,
+                &format!("Content-Encoding: {header_coding}\r\n"),
+                &encoded,
+            ),
+        );
+        assert_eq!(
+            messages(&run),
+            [
+                format!("{header_coding} {} false", encoded.len()),
+                "239,187,191,65,255,0 true false".into(),
+                "65 65533 0 true".into(),
+            ],
+            "{fixture_coding}/{header_coding}"
+        );
+        one_recorded_request(&run);
+        assert_eq!(
+            run.core.estimated_memory_bytes(),
+            run.core.recompute_estimated_memory_bytes()
+        );
+    }
+}
+
+#[test]
+fn supported_content_coding_layers_decode_in_reverse_order_and_gzip_members_concatenate() {
+    for layers in [
+        &["gzip", "deflate"][..],
+        &["br", "gzip"][..],
+        &["gzip", "gzip"][..],
+    ] {
+        let mut body = b"abc".to_vec();
+        for coding in layers {
+            body = encode_fetch_fixture(coding, &body);
+        }
+        let combined = format!("Content-Encoding: {}\r\n", layers.join(", "));
+        let separate = layers
+            .iter()
+            .map(|coding| format!("Content-Encoding: {coding}\r\n"))
+            .collect::<String>();
+        for headers in [combined, separate] {
+            let run = run_case(
+                "fetch('http://example.test/layers').then(r => r.text()).then(console.log);",
+                response(200, &headers, &body),
+            );
+            assert_eq!(messages(&run), ["abc"], "{headers}");
+            one_recorded_request(&run);
+        }
+    }
+
+    let mut members = encode_fetch_fixture("gzip", b"ab");
+    members.extend_from_slice(&encode_fetch_fixture("gzip", b"c"));
+    let run = run_case(
+        "fetch('http://example.test/members').then(r => r.text()).then(console.log);",
+        response(200, "Content-Encoding: gzip\r\n", &members),
+    );
+    assert_eq!(messages(&run), ["abc"]);
+    one_recorded_request(&run);
+
+    // HTTP framing is removed before the content coding: split a gzip header
+    // across transfer chunks to exercise that ordering through the shared parser.
+    let encoded = encode_fetch_fixture("gzip", b"chunked");
+    let mut chunked =
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\r\n"
+            .to_vec();
+    for part in [&encoded[..3], &encoded[3..]] {
+        chunked.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+        chunked.extend_from_slice(part);
+        chunked.extend_from_slice(b"\r\n");
+    }
+    chunked.extend_from_slice(b"0\r\n\r\n");
+    let run = run_case(
+        "fetch('http://example.test/chunked').then(r => r.text()).then(console.log);",
+        Reply::Raw(chunked),
+    );
+    assert_eq!(messages(&run), ["chunked"]);
+    one_recorded_request(&run);
+}
+
+#[test]
+fn an_unknown_content_coding_preserves_the_entire_original_representation() {
+    let encoded = encode_fetch_fixture("gzip", b"abc");
+    let expected = encoded.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
+    for codings in ["unknown", "gzip, unknown", "unknown, gzip", "identity"] {
+        let run = run_case(
+            "fetch('http://example.test/unknown').then(r => r.bytes())\
+             .then(bytes => console.log(Array.from(bytes).join(',')));",
+            response(200, &format!("Content-Encoding: {codings}\r\n"), &encoded),
+        );
+        assert_eq!(messages(&run), [expected.as_str()], "{codings}");
+        one_recorded_request(&run);
+    }
+}
+
+#[test]
+fn compressed_empty_and_null_bodies_keep_distinct_consumption_semantics() {
+    for coding in ["gzip", "deflate", "br"] {
+        let encoded = encode_fetch_fixture(coding, b"");
+        for wire_body in [&encoded[..], &[][..]] {
+            let run = run_case(
+                "fetch('http://example.test/empty').then(async r => \
+                 console.log((await r.bytes()).length, r.bodyUsed));",
+                response(200, &format!("Content-Encoding: {coding}\r\n"), wire_body),
+            );
+            assert_eq!(messages(&run), ["0 true"], "{coding}");
+            one_recorded_request(&run);
+        }
+    }
+    for (status, method) in [(200, "HEAD"), (204, "GET"), (205, "GET"), (304, "GET")] {
+        let source = format!(
+            "fetch('http://example.test/null', {{method: '{method}'}}).then(async r => \
+             console.log((await r.bytes()).length, r.bodyUsed, (await r.text()).length, r.bodyUsed));"
+        );
+        let run = run_case(
+            &source,
+            response(status, "Content-Encoding: gzip\r\n", b""),
+        );
+        assert_eq!(messages(&run), ["0 false 0 false"], "{status} {method}");
+        one_recorded_request(&run);
+    }
+}
+
+#[test]
+fn followed_redirects_ignore_intermediate_content_codings_before_final_decoding_and_integrity() {
+    let encoded = encode_fetch_fixture("br", b"abc");
+    let source = format!(
+        "fetch('http://example.test/start', {{integrity: '{INTEGRITY_SHA256_ABC}'}})\
+         .then(async r => console.log(r.status, r.redirected, r.url, await r.text()), \
+         error => console.log(error.name));"
+    );
+    let run = run_module(
+        &lower(&source),
+        Reply::Sequence(vec![
+            response(302, "Location: /final\r\nContent-Encoding: gzip\r\n", b"not gzip"),
+            response(200, "Content-Encoding: br\r\n", &encoded),
+        ]),
+        redirect_config(),
+    );
+    assert_eq!(messages(&run), ["200 true http://example.test/final abc"]);
+    assert_recorded_hops(&run, 2);
+}
+
+#[test]
+fn corrupt_or_truncated_supported_codings_reject_before_exposing_a_response() {
+    let gzip = encode_fetch_fixture("gzip", b"verified body");
+    let mut bad_crc = gzip.clone();
+    let crc_index = bad_crc.len() - 8;
+    bad_crc[crc_index] ^= 1;
+    let mut bad_size = gzip.clone();
+    let size_index = bad_size.len() - 4;
+    bad_size[size_index] ^= 1;
+    let mut cases = vec![
+        ("gzip", b"not gzip".to_vec()),
+        ("gzip", bad_crc),
+        ("gzip", bad_size),
+    ];
+    for coding in ["gzip", "deflate", "deflate-raw", "br"] {
+        let mut encoded = encode_fetch_fixture(coding, b"verified body");
+        encoded.pop();
+        cases.push((if coding == "deflate-raw" { "deflate" } else { coding }, encoded));
+    }
+    let mut bad_adler = encode_fetch_fixture("deflate", b"verified body");
+    *bad_adler.last_mut().unwrap() ^= 1;
+    cases.push(("deflate", bad_adler));
+    cases.push(("br", b"not brotli".to_vec()));
+    for (coding, bytes) in cases {
+        let run = run_case(
+            "let exposed = false; fetch('http://example.test/broken')\
+             .then(r => { exposed = true; console.log('exposed'); }, \
+             error => console.log(error.name, exposed));",
+            response(200, &format!("Content-Encoding: {coding}\r\n"), &bytes),
+        );
+        assert_eq!(messages(&run), ["TypeError false"], "{coding}: {bytes:?}");
+        one_recorded_request(&run);
+        assert_eq!(
+            run.core.estimated_memory_bytes(),
+            run.core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    let manual = run_case(
+        "fetch('http://example.test/manual', {redirect: 'manual'})\
+         .then(() => console.log('exposed'), error => console.log(error.name));",
+        response(302, "Location: /unused\r\nContent-Encoding: gzip\r\n", b"not gzip"),
+    );
+    assert_eq!(messages(&manual), ["TypeError"]);
+    one_recorded_request(&manual);
+}
+
+#[test]
+fn integrity_verifies_decoded_bytes_instead_of_the_compressed_wire_representation() {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+
+    for coding in ["gzip", "deflate", "br"] {
+        let encoded = encode_fetch_fixture(coding, b"abc");
+        let wire_hash = format!(
+            "sha256-{}",
+            base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(&encoded))
+        );
+        for (metadata, expected) in [
+            (INTEGRITY_SHA256_ABC, "abc true"),
+            (wire_hash.as_str(), "TypeError"),
+        ] {
+            let source = format!(
+                "fetch('http://example.test/integrity', {{integrity: '{metadata}'}})\
+                 .then(async r => console.log(await r.text(), r.bodyUsed), \
+                 error => console.log(error.name));"
+            );
+            let run = run_case(
+                &source,
+                response(200, &format!("Content-Encoding: {coding}\r\n"), &encoded),
+            );
+            assert_eq!(messages(&run), [expected], "{coding} {metadata}");
+            one_recorded_request(&run);
+        }
+    }
+}
+
+#[test]
+fn decompression_capacity_and_configured_work_and_memory_limits_remain_host_failures() {
+    let source = "try { fetch('http://example.test/bounded')\
+                  .then(() => console.log('resolved'), () => console.log('rejected')); }\
+                  catch (error) { console.log('caught'); } console.log('continued');";
+    let module = lower(source);
+
+    let too_large = encode_fetch_fixture("gzip", &vec![b'a'; 8 * 1024 * 1024 + 1]);
+    let run = run_module(
+        &module,
+        response(200, "Content-Encoding: gzip\r\n", &too_large),
+        config(),
+    );
+    assert!(
+        matches!(&run.result, Err(InterpreterError::InternalError { details })
+            if details.contains("decoded") && details.contains("capacity")),
+        "decoded-size refusal stays fatal: {:?}",
+        run.result
+    );
+    assert!(run.core.console_output().is_empty());
+    one_recorded_request(&run);
+
+    let mut memory_config = config();
+    memory_config.max_total_memory_bytes = 20 * 1024 * 1024;
+    let control = run_module(
+        &lower("fetch('http://example.test/small').then(r => r.text()).then(console.log);"),
+        response(200, "Content-Encoding: gzip\r\n", &encode_fetch_fixture("gzip", b"abc")),
+        memory_config.clone(),
+    );
+    assert_eq!(messages(&control), ["abc"], "the bounded flate workspace fits");
+    let run = run_module(
+        &module,
+        response(200, "Content-Encoding: br\r\n", &encode_fetch_fixture("br", b"abc")),
+        memory_config,
+    );
+    assert!(
+        matches!(&run.result, Err(InterpreterError::MemoryBudgetExceeded { .. })),
+        "Brotli workspace must be admitted before construction: {:?}",
+        run.result
+    );
+    assert!(run.core.console_output().is_empty());
+    one_recorded_request(&run);
+
+    let mut work_config = config();
+    work_config.instruction_budget = 5_000;
+    let control = run_module(
+        &lower("fetch('http://example.test/small').then(r => r.text()).then(console.log);"),
+        response(200, "Content-Encoding: gzip\r\n", &encode_fetch_fixture("gzip", b"abc")),
+        work_config.clone(),
+    );
+    assert_eq!(messages(&control), ["abc"]);
+    let expanded = encode_fetch_fixture("gzip", &vec![b'a'; 1024 * 1024]);
+    let run = run_module(
+        &module,
+        response(200, "Content-Encoding: gzip\r\n", &expanded),
+        work_config,
+    );
+    assert!(
+        matches!(&run.result, Err(InterpreterError::BudgetExhausted { .. })),
+        "decoded output must consume work budget: {:?}",
+        run.result
+    );
+    assert!(run.core.console_output().is_empty());
+    one_recorded_request(&run);
+}
+
 #[test]
 fn multipart_upload_and_response_forms_use_the_recorded_network_effect() {
     let source = r#"

@@ -877,7 +877,6 @@ struct PackageLookup<'a> {
 
 struct PackageFileSelection<'a> {
     root: &'a Path,
-    mode: PackageLookupMode,
     module_entry: bool,
     browser_format: Option<&'a std::cell::Cell<BrowserModuleFormat>>,
 }
@@ -921,7 +920,6 @@ fn resolve_named_package_from<E>(
             target,
             PackageFileSelection {
                 root,
-                mode,
                 module_entry: false,
                 browser_format,
             },
@@ -945,10 +943,18 @@ fn resolve_named_package_from<E>(
             continue;
         }
         let package_dir = modules_dir.join(name);
-        if mode != PackageLookupMode::CommonJs && !package_dir.is_dir() {
+        let legacy_require = matches!(
+            mode,
+            PackageLookupMode::CommonJs | PackageLookupMode::BrowserCommonJs
+        );
+        if !legacy_require && !package_dir.is_dir() {
             continue;
         }
-        let manifest = read_manifest(&package_dir)?;
+        let manifest = if package_dir.is_dir() {
+            read_manifest(&package_dir)?
+        } else {
+            None
+        };
         if let Some(exports) = manifest
             .as_ref()
             .and_then(|manifest| manifest.exports.as_ref())
@@ -960,7 +966,6 @@ fn resolve_named_package_from<E>(
                 target,
                 PackageFileSelection {
                     root,
-                    mode,
                     module_entry: false,
                     browser_format,
                 },
@@ -969,7 +974,29 @@ fn resolve_named_package_from<E>(
                 failed,
             );
         }
-        if mode != PackageLookupMode::CommonJs {
+        if mode == PackageLookupMode::BrowserCommonJs {
+            // LOAD_AS_FILE precedes LOAD_AS_DIRECTORY even for bare names.
+            // A miss in a nested installation may still resolve at an ancestor.
+            let force_directory =
+                specifier.ends_with('/') || specifier.ends_with("/.") || specifier.ends_with("/..");
+            if let Some(path) =
+                probe_browser_require_file(&modules_dir.join(specifier), force_directory, read_manifest)?
+            {
+                return resolved_package_file(
+                    path,
+                    PackageFileSelection {
+                        root,
+                        module_entry: false,
+                        browser_format,
+                    },
+                    read_manifest,
+                    confine_browser_file,
+                    failed,
+                );
+            }
+            continue;
+        }
+        if !legacy_require {
             let module_entry = if mode == PackageLookupMode::BrowserEsm && subpath.is_empty() {
                 manifest.as_ref().and_then(PackageManifest::module)
             } else {
@@ -1003,22 +1030,12 @@ fn resolve_named_package_from<E>(
                     .map_err(|reason| failed(ModuleResolutionFailureReason::Other(reason)))?;
                 Some(package_dir.join(format!("./{decoded}")))
             };
-            let mut target =
+            let target =
                 found.ok_or_else(|| failed(ModuleResolutionFailureReason::ModuleNotFound))?;
-            if mode == PackageLookupMode::BrowserCommonJs {
-                target = resolve_browser_require_file(
-                    &target,
-                    !subpath.is_empty() && specifier.ends_with('/'),
-                    read_manifest,
-                    confine_browser_file,
-                    failed,
-                )?;
-            }
             return resolved_package_file(
                 target,
                 PackageFileSelection {
                     root,
-                    mode,
                     module_entry: module_entry.is_some(),
                     browser_format,
                 },
@@ -1044,17 +1061,13 @@ fn resolved_package_file<E>(
 ) -> Result<ModuleResolutionTarget, E> {
     let PackageFileSelection {
         root,
-        mode,
         module_entry,
         browser_format,
     } = selection;
     if !target.is_file() {
         return Err(failed(ModuleResolutionFailureReason::ModuleNotFound));
     }
-    if matches!(
-        mode,
-        PackageLookupMode::BrowserEsm | PackageLookupMode::BrowserCommonJs
-    ) {
+    if let Some(selected) = browser_format {
         // Format belongs to the canonical target's nearest package scope,
         // which may differ from the manifest that selected this export.
         // Admit the target before consulting any of that scope's metadata.
@@ -1074,9 +1087,7 @@ fn resolved_package_file<E>(
         } else {
             BrowserModuleFormat::Unspecified
         };
-        if let Some(selected) = browser_format {
-            selected.set(format);
-        }
+        selected.set(format);
     }
     Ok(ModuleResolutionTarget::File(target))
 }
@@ -1090,14 +1101,24 @@ pub(crate) fn resolve_browser_require_file<E>(
     confine_file: &impl Fn(&Path) -> Result<PathBuf, E>,
     failed: &impl Fn(ModuleResolutionFailureReason) -> E,
 ) -> Result<PathBuf, E> {
+    let path = probe_browser_require_file(candidate, force_directory, read_manifest)?
+        .ok_or_else(|| failed(ModuleResolutionFailureReason::ModuleNotFound))?;
+    confine_file(&path)
+}
+
+fn probe_browser_require_file<E>(
+    candidate: &Path,
+    force_directory: bool,
+    read_manifest: &mut impl FnMut(&Path) -> Result<Option<PackageManifest>, E>,
+) -> Result<Option<PathBuf>, E> {
     if !force_directory {
         if candidate.is_file() {
-            return confine_file(candidate);
+            return Ok(Some(candidate.to_path_buf()));
         }
         for extension in ["js", "json", "node"] {
             let path = with_appended_extension(candidate, extension);
             if path.is_file() {
-                return confine_file(&path);
+                return Ok(Some(path));
             }
         }
     }
@@ -1107,16 +1128,16 @@ pub(crate) fn resolve_browser_require_file<E>(
         if let Some(manifest) = read_manifest(candidate)?
             && let Some(path) = resolve_manifest_main(candidate, &manifest)
         {
-            return confine_file(&path);
+            return Ok(Some(path));
         }
         for index in ["index.js", "index.json", "index.node"] {
             let path = candidate.join(index);
             if path.is_file() {
-                return confine_file(&path);
+                return Ok(Some(path));
             }
         }
     }
-    Err(failed(ModuleResolutionFailureReason::ModuleNotFound))
+    Ok(None)
 }
 
 /// Resolve a browser package with canonical exports/imports semantics, using
@@ -1170,7 +1191,6 @@ pub(crate) fn resolve_browser_package<E>(
                 path,
                 PackageFileSelection {
                     root,
-                    mode,
                     module_entry: false,
                     browser_format: Some(&format),
                 },
@@ -1184,7 +1204,13 @@ pub(crate) fn resolve_browser_package<E>(
                     start: &scope,
                     root,
                     conditions: &conditions,
-                    mode,
+                    // Package imports always resolve external targets as
+                    // package URLs, including when selected by require.
+                    mode: if require {
+                        PackageLookupMode::PackageUrl
+                    } else {
+                        mode
+                    },
                     browser_format: Some(&format),
                 },
                 read_manifest,

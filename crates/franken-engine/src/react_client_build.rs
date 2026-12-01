@@ -4403,6 +4403,104 @@ mod tests {
     }
 
     #[test]
+    fn client_commonjs_bare_requires_capture_the_same_files_as_node() {
+        let (_directory, config) = fixture(&[
+            ("app.mjs", "export { default } from './nested/entry.cjs';"),
+            (
+                "nested/entry.cjs",
+                "'use strict'; module.exports = [require('flat'), require('choice'), require('choice/'), require('partial/data'), require('escaped/a%20b'), require('mapped')];",
+            ),
+            ("node_modules/flat.json", "1"),
+            (
+                "node_modules/choice.js",
+                "'use strict'; module.exports = 2;",
+            ),
+            ("node_modules/choice/package.json", r#"{"main":"main.cjs"}"#),
+            (
+                "node_modules/choice/main.cjs",
+                "'use strict'; module.exports = 3;",
+            ),
+            ("nested/node_modules/partial/package.json", "{}"),
+            ("node_modules/partial/data.json", "4"),
+            ("node_modules/escaped/a%20b.json", "5"),
+            ("node_modules/escaped/a b.json", "0"),
+            (
+                "node_modules/mapped.js",
+                "'use strict'; throw 'exports precedes legacy file';",
+            ),
+            (
+                "node_modules/mapped/package.json",
+                r#"{"exports":{"require":"./entry.cjs"}}"#,
+            ),
+            (
+                "node_modules/mapped/entry.cjs",
+                "'use strict'; module.exports = 6;",
+            ),
+        ]);
+        let build = build_react_client(&config).expect("capture legacy bare CommonJS dependencies");
+        let entry = build
+            .modules
+            .iter()
+            .find(|m| m.source_path == "nested/entry.cjs")
+            .unwrap();
+        for (request, selected) in [
+            ("flat", "node_modules/flat.json"),
+            ("choice", "node_modules/choice.js"),
+            ("choice/", "node_modules/choice/main.cjs"),
+            ("partial/data", "node_modules/partial/data.json"),
+            ("escaped/a%20b", "node_modules/escaped/a%20b.json"),
+            ("mapped", "node_modules/mapped/entry.cjs"),
+        ] {
+            assert!(
+                entry
+                    .dependencies
+                    .iter()
+                    .any(|d| d.specifier == request && d.target == asset_path(selected)),
+                "{request}: expected {selected}"
+            );
+        }
+    }
+
+    #[test]
+    fn client_commonjs_imports_map_external_targets_require_exact_subpaths() {
+        for (request, exact) in [
+            ("#exact", true),
+            ("#extension", false),
+            ("#directory", false),
+        ] {
+            let entry = format!("'use strict'; module.exports = require('{request}');");
+            let (_directory, config) = fixture(&[
+                ("app.mjs", "export { default } from './entry.cjs';"),
+                ("entry.cjs", &entry),
+                (
+                    "package.json",
+                    r##"{"imports":{"#exact":"pkg/value.js","#extension":"pkg/value","#directory":"pkg/dir"}}"##,
+                ),
+                (
+                    "node_modules/pkg/value.js",
+                    "'use strict'; module.exports = 1;",
+                ),
+                (
+                    "node_modules/pkg/dir/index.js",
+                    "'use strict'; module.exports = 2;",
+                ),
+            ]);
+            let result = build_react_client(&config);
+            if exact {
+                assert!(
+                    result
+                        .unwrap()
+                        .modules
+                        .iter()
+                        .any(|m| m.source_path == "node_modules/pkg/value.js")
+                );
+            } else {
+                assert_eq!(result.unwrap_err().code, "FE-REACT-BUILD-EXTERNAL");
+            }
+        }
+    }
+
+    #[test]
     fn client_commonjs_directory_requests_do_not_probe_files() {
         for request in ["./directory/", "./directory/."] {
             let source = format!("'use strict'; module.exports = require('{request}');");

@@ -18,7 +18,7 @@ async function protocolCases() {
   let passed = 0;
   const tests = [];
   function test(name, body) { tests.push([name, body]); }
-  function consume(op, stream) {
+  function consume(op, stream, signal) {
     const owner = {}, target = {};
     return new Promise((resolve, reject) => {
       try {
@@ -29,7 +29,7 @@ async function protocolCases() {
             assert.equal(actualTarget, target);
             resolve({success, value});
           } catch (error) { reject(error); }
-        }, owner, 'bytes', target);
+        }, owner, 'bytes', target, signal);
         assert.equal(result, undefined);
       } catch (error) { reject(error); }
     });
@@ -174,6 +174,125 @@ async function protocolCases() {
     await Promise.resolve();
     assert.equal(calls, 1);
   });
+  test('upload abort completes once without awaiting source cancellation', async (web, op) => {
+    const controller = new AbortController(), reason = {stalled: true};
+    let started, pulls = 0, cancels = 0, completions = 0, synchronous = false;
+    const began = new Promise(resolve => { started = resolve; });
+    const stream = new web.ReadableStream({
+      pull() { pulls++; started(); return new Promise(() => {}); },
+      cancel(value) { assert.equal(value, reason); cancels++; return new Promise(() => {}); }
+    }, {highWaterMark: 0});
+    const completion = new Promise((resolve, reject) => {
+      op('consume', stream, (owner, method, target, success, value) => {
+        try {
+          completions++;
+          assert.equal(synchronous, false);
+          assert.equal(success, false);
+          assert.equal(value, reason);
+          resolve();
+        } catch (error) { reject(error); }
+      }, null, 'text', null, controller.signal);
+    });
+    await began;
+    synchronous = true;
+    controller.abort(reason);
+    synchronous = false;
+    await completion;
+    controller.abort({ignored: true});
+    await Promise.resolve();
+    assert.equal(pulls, 1);
+    assert.equal(cancels, 1);
+    assert.equal(completions, 1);
+    assert.equal(op('state', stream), 11);
+  });
+  test('already aborted uploads preserve falsy reasons without pulling', async (web, op) => {
+    for (const reason of [null, 0, false, '']) {
+      const controller = new AbortController(); controller.abort(reason);
+      let pulls = 0, cancels = 0;
+      const stream = new web.ReadableStream({
+        pull() { pulls++; },
+        cancel(value) { assert.equal(value, reason); cancels++; }
+      }, {highWaterMark: 0});
+      const completion = await consume(op, stream, controller.signal);
+      assert.equal(completion.success, false);
+      assert.equal(completion.value, reason);
+      assert.equal(pulls, 0);
+      assert.equal(cancels, 1);
+      assert.equal(stream.locked, false);
+    }
+  });
+  test('signal following authenticates aborts despite listener interference', async (web, op) => {
+    const controller = new AbortController(), reason = {real: true};
+    controller.signal.addEventListener('abort', event => event.stopImmediatePropagation());
+    let cancels = 0, settled = false;
+    const stream = new web.ReadableStream({cancel(value) {
+      assert.equal(value, reason); cancels++;
+    }}, {highWaterMark: 0});
+    const completion = consume(op, stream, controller.signal).then(value => { settled = true; return value; });
+    controller.signal.dispatchEvent(new Event('abort'));
+    await Promise.resolve(); await Promise.resolve();
+    assert.equal(settled, false);
+    assert.equal(cancels, 0);
+    controller.abort(reason);
+    assert.deepEqual(await completion, {success: false, value: reason});
+    assert.equal(cancels, 1);
+  });
+  test('response watching errors pending default and BYOB reads exactly', async (web, op) => {
+    for (const byteStream of [false, true]) {
+      const controller = new AbortController(), reason = {byteStream};
+      const source = byteStream ? {type: 'bytes'} : {};
+      const stream = new web.ReadableStream(source, {highWaterMark: 0});
+      assert.equal(op('watch', stream, controller.signal), undefined);
+      op('watch', stream, controller.signal);
+      const reader = stream.getReader(byteStream ? {mode: 'byob'} : undefined);
+      const read = byteStream ? reader.read(new Uint8Array(8), {min: 8}) : reader.read();
+      controller.abort(reason);
+      await assert.rejects(read, error => error === reason);
+      assert.equal(op('state', stream), 7);
+    }
+  });
+  test('unread cloned response follows abort after original reaches EOF', async (web, op) => {
+    const controller = new AbortController(), reason = {clone: true};
+    const source = op('create', new Uint8Array([1, 2, 3]));
+    op('watch', source, controller.signal);
+    const [left, right] = op('tee', source, structuredClone);
+    op('watch', left, controller.signal); op('watch', right, controller.signal);
+    assert.deepEqual([...(await consume(op, left)).value], [1, 2, 3]);
+    controller.abort(reason);
+    const completion = await consume(op, right);
+    assert.equal(completion.success, false);
+    assert.equal(completion.value, reason);
+    assert.equal(op('state', left), 11, 'finished branch remains closed');
+    assert.equal(op('state', right), 7, 'unread branch errors despite source EOF');
+  });
+  test('ignored uploads follow every request signal without pulling or locking', async (web, op) => {
+    for (const first of [0, 1]) {
+      const controllers = [new AbortController(), new AbortController()], reason = {first};
+      let pulls = 0, cancels = 0, observed;
+      const stream = new web.ReadableStream({
+        pull() { pulls++; },
+        cancel(value) { cancels++; observed = value; return new Promise(() => {}); }
+      }, {highWaterMark: 0});
+      assert.equal(op('watchUpload', stream, controllers[0].signal), undefined);
+      op('watchUpload', stream, controllers[0].signal);
+      op('watchUpload', stream, controllers[1].signal);
+      await Promise.resolve();
+      assert.equal(op('state', stream), 0);
+      assert.equal(pulls, 0);
+      assert.equal(cancels, 0);
+      controllers[first].abort(reason);
+      assert.equal(cancels, 1);
+      assert.equal(observed, reason);
+      assert.equal(op('state', stream), 10);
+      controllers[1 - first].abort({later: true});
+      const reader = stream.getReader();
+      assert.equal((await reader.read()).done, true);
+      assert.equal(cancels, 1);
+      assert.equal(observed, reason);
+      assert.equal(pulls, 0);
+      reader.releaseLock();
+    }
+  });
   try {
     for (const [name, body] of tests) {
       const web = factory.runInThisContext();
@@ -210,6 +329,11 @@ const cases = [
   ['BODY_CONVERSIONS', 'native body conversions consume streams'],
   ['LOCAL_FETCH_STREAMS', 'local Fetch responses expose byte streams'],
   ['STREAM_CONSUMERS', 'Fetch interoperates with stream consumers'],
+  ['RESPONSE_STREAM_INPUT', 'Response accepts asynchronous stream bodies'],
+  ['REQUEST_STREAM_INPUT', 'Request stream duplex and inheritance'],
+  ['STREAM_CONSTRUCTION_ORDER', 'stream extraction preserves conversion order'],
+  ['STREAM_CHUNK_VALIDATION', 'stream chunks authenticate bytes and errors'],
+  ['LOCAL_IGNORES_STREAM_UPLOAD', 'local schemes do not drain ignored uploads'],
 ];
 let passed = 0;
 for (const [name, expected] of cases) {

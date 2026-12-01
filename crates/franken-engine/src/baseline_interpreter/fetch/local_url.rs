@@ -25,6 +25,7 @@ impl InterpreterCore {
             }
         };
         self.verify_fetch_response_integrity(&response, &control.integrity)?;
+        self.retain_fetch_response_signal(&response, control.signal)?;
         Ok(response)
     }
 
@@ -80,6 +81,7 @@ impl InterpreterCore {
                     body: (method != "HEAD").then_some(bytes),
                     body_used: false,
                     body_stream: None,
+                    signal: None,
                     redirected: false,
                     response_type: default_fetch_response_type(),
                 },
@@ -178,6 +180,7 @@ impl InterpreterCore {
                     body: Some(bytes),
                     body_used: false,
                     body_stream: None,
+                    signal: None,
                     redirected: false,
                     response_type: default_fetch_response_type(),
                 },

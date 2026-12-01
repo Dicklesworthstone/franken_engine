@@ -781,10 +781,14 @@ impl InterpreterCore {
     fn finish_constructed_fetch_response(
         &mut self,
         init: ResponseInit,
-        body: Option<Vec<u8>>,
-        content_type: Option<String>,
+        extracted: ExtractedFetchBody,
         scratch: &mut u64,
     ) -> Result<Value, InterpreterError> {
+        let ExtractedFetchBody {
+            bytes: body,
+            content_type,
+            stream,
+        } = extracted;
         if !(200..=599).contains(&init.status) {
             return Err(self.throw_js_error(
                 "RangeError",
@@ -819,7 +823,8 @@ impl InterpreterCore {
                 headers: ObjectId(0),
                 body,
                 body_used: false,
-                body_stream: None,
+                body_stream: stream,
+                signal: None,
                 redirected: false,
                 response_type: "default".to_string(),
             },
@@ -849,9 +854,8 @@ impl InterpreterCore {
                 let init = core.fetch_response_init(module, init, &mut scratch)?;
                 // Extract native buffer/Blob/URLSearchParams data after init
                 // conversion, just as Request does. Getter mutations are real.
-                let (body, content_type) =
-                    core.fetch_request_body(Some(module), body, &mut scratch)?;
-                core.finish_constructed_fetch_response(init, body, content_type, &mut scratch)
+                let body = core.extract_fetch_body(Some(module), body, &mut scratch)?;
+                core.finish_constructed_fetch_response(init, body, &mut scratch)
             })();
             let result = core.finish_fetch_object_result(result);
             core.json_release_temporary(scratch);
@@ -902,8 +906,11 @@ impl InterpreterCore {
                         let bytes = text.as_utf8_projection().as_bytes().to_vec();
                         core.finish_constructed_fetch_response(
                             init,
-                            Some(bytes),
-                            Some("application/json".to_string()),
+                            ExtractedFetchBody {
+                                bytes: Some(bytes),
+                                content_type: Some("application/json".to_string()),
+                                stream: None,
+                            },
                             &mut scratch,
                         )
                     }
@@ -964,6 +971,7 @@ impl InterpreterCore {
                                 body: None,
                                 body_used: false,
                                 body_stream: None,
+                                signal: None,
                                 redirected: false,
                                 response_type: response_type.to_string(),
                             },
@@ -1379,6 +1387,7 @@ mod tests {
                     body: None,
                     body_used: false,
                     body_stream: None,
+                    signal: None,
                     redirected: false,
                     response_type: "default".to_string(),
                 },
@@ -1439,6 +1448,7 @@ mod tests {
                     body: Some(Vec::new()),
                     body_used: true,
                     body_stream: None,
+                    signal: None,
                     redirected: false,
                     response_type: "default".to_string(),
                 },

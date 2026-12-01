@@ -9381,9 +9381,9 @@ impl InterpreterCore {
                                 &mut frontier,
                                 &mut queued,
                             );
-                            if let Some(stream) = response.body_stream {
+                            for child in [response.body_stream, response.signal].into_iter().flatten() {
                                 Self::queue_object_id_from_value(
-                                    &Value::Object(stream),
+                                    &Value::Object(child),
                                     &mut frontier,
                                     &mut queued,
                                 );

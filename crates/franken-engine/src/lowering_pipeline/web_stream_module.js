@@ -857,6 +857,7 @@
       }
       const s = { state: 'readable', error: undefined, reader: undefined,
         completion: undefined, completionRecord: undefined, completionDone: false,
+        fetchAbortWatchers: undefined,
         queue: queue(), closeRequested: false, started: false, pulling: false,
         pullAgain: false, disturbed: false, source: source, cancel: cancel,
         pull: pullAlgorithm, size: config.size, highWaterMark: config.highWaterMark,
@@ -1015,6 +1016,83 @@
     if (s.reader !== undefined || s.disturbed) throw invalid('Body is unusable');
     return s;
   }
+  function followFetchAbort(signal, action) {
+    const watcher = create(null);
+    let active = true, tracked, ownAbort;
+    watcher.signal = signal;
+    function onAbort() {
+      if (!active || !apply(signalAborted, tracked, [])) return false;
+      action(apply(signalReason, signal, []));
+      return true;
+    }
+    watcher.check = onAbort;
+    watcher.stop = function () {
+      if (!active) return;
+      active = false;
+      const target = tracked, controller = ownAbort;
+      tracked = undefined; ownAbort = undefined; signal = undefined;
+      action = undefined; watcher.signal = undefined;
+      if (target !== undefined) apply(unlisten, target, ['abort', onAbort]);
+      // Disconnect the dependent signal even on ordinary stream completion.
+      // Its private reason is never published and needs no new DOMException.
+      if (controller !== undefined) apply(abortController, controller, [null]);
+    };
+    try {
+      // A private dependent signal sees the actual abort state, independently
+      // of public listener ordering, stopImmediatePropagation and fake events.
+      apply(signalAborted, signal, []);
+      ownAbort = new Abort();
+      const own = apply(controllerSignal, ownAbort, []);
+      const dependencies = [signal, own];
+      property(dependencies, iteratorKey, function () {
+        let index = 0;
+        return { next: function () {
+          if (index++ === 0) return result(signal, false);
+          if (index === 2) return result(own, false);
+          return result(undefined, true);
+        } };
+      });
+      tracked = apply(anySignal, Signals, [dependencies]);
+      apply(listen, tracked, ['abort', onAbort]);
+      return watcher;
+    } catch (error) { watcher.stop(); throw error; }
+  }
+  function stopFetchBodyWatchers(s) {
+    const watchers = s.fetchAbortWatchers;
+    if (watchers === undefined) return;
+    s.fetchAbortWatchers = undefined;
+    while (watchers.length !== 0) shift(watchers).stop();
+  }
+  function watchFetchBody(stream, signal, upload) {
+    const s = get(streams, stream, 'ReadableStream');
+    apply(signalAborted, signal, []);
+    if (s.state !== 'readable') return;
+    let watchers = s.fetchAbortWatchers;
+    if (watchers !== undefined) {
+      let entry = watchers.head;
+      while (entry !== undefined) {
+        const previous = entry.value;
+        if (previous.signal === signal && previous.upload === upload) return;
+        entry = entry.next;
+      }
+    } else {
+      watchers = queue();
+      s.fetchAbortWatchers = watchers;
+      function stop() { stopFetchBodyWatchers(s); }
+      then(closedRecord(s).promise, stop, stop);
+    }
+    const watcher = followFetchAbort(signal, function (reason) {
+      // A body can be shared by independent requests without being read yet.
+      // Preserve every signal registration until a terminal transition wins.
+      stopFetchBodyWatchers(s);
+      if (s.state !== 'readable') return;
+      if (upload) handled(cancelReadable(s, reason));
+      else errorReadable(s, reason);
+    });
+    watcher.upload = upload;
+    push(watchers, watcher, 0);
+    watcher.check();
+  }
   function createFetchBody(value, alreadyUsed) {
     if (apply(typedName, value, []) !== 'Uint8Array') throw invalid('Expected Uint8Array body bytes');
     // The native caller transfers ownership of this unpublished payload.
@@ -1071,19 +1149,30 @@
     const length = apply(typedLength, value, []);
     return cloneBytes(buffer, offset, length);
   }
-  function consumeFetchBody(stream, complete, owner, method, promise) {
+  function consumeFetchBody(stream, complete, owner, method, promise, signal) {
     const chunks = queue();
-    let total = 0, r, finished = false;
+    let total = 0, r, state, watcher, finished = false, aborting = false;
     function finish(success, value) {
       if (finished) return;
       finished = true; clear(chunks);
+      if (watcher !== undefined) { watcher.stop(); watcher = undefined; }
+      signal = undefined;
       // Drop the continuation's retained state before publishing the result.
       // The shared native callable is not registered separately for each body.
       const callback = complete, receiver = owner, target = promise;
       complete = undefined; owner = undefined; promise = undefined;
       apply(callback, undefined, [receiver, method, target, success, value]);
     }
-    function fail(error) { finish(false, error); }
+    function fail(error) { if (!aborting) finish(false, error); }
+    function abort(reason) {
+      if (finished || aborting) return;
+      aborting = true; clear(chunks);
+      // Reject the fetch without awaiting a producer's cancellation promise.
+      // Cancellation synchronously settles the outstanding read, but neither
+      // its later completion nor cleanup failure may replace this reason.
+      then(resolved(), function () { finish(false, reason); });
+      if (state.state === 'readable') handled(cancelReadable(state, reason));
+    }
     function collect() {
       if (chunks.length === 1) return byteValue(shift(chunks));
       const bytes = new Bytes(total);
@@ -1095,10 +1184,11 @@
       return bytes;
     }
     function step() {
+      if (finished || aborting) return;
       let failed = false, failure, pending;
       try {
         pending = read(r, function (item) {
-          if (item.done) return;
+          if (finished || aborting || item.done) return;
           // Snapshot at the read-request's chunk step, before a producer can
           // reuse or mutate its view. A rejection must not escape through an
           // underlying source's enqueue call or leave its read unsettled.
@@ -1110,6 +1200,7 @@
         });
       } catch (error) { then(resolved(), function () { fail(error); }); return; }
       then(pending, function (item) {
+        if (finished || aborting) return;
         if (failed) { fail(failure); return; }
         if (!item.done) { step(); return; }
         let bytes;
@@ -1118,7 +1209,11 @@
       }, fail);
     }
     try {
-      fetchBodyUsable(stream);
+      state = fetchBodyUsable(stream);
+      if (signal !== undefined) {
+        watcher = followFetchAbort(signal, abort);
+        if (watcher.check()) return;
+      }
       const reader = new ReadableStreamDefaultReader(stream);
       r = get(readers, reader, 'ReadableStreamDefaultReader');
       // Fetch retains this reader lock after success or failure. Starting the
@@ -1127,14 +1222,16 @@
       step();
     } catch (error) { then(resolved(), function () { fail(error); }); }
   }
-  function fetchBodyStream(operation, value, extra, owner, method, promise) {
+  function fetchBodyStream(operation, value, extra, owner, method, promise, signal) {
     if (operation === 'create') return createFetchBody(value, extra);
     if (operation === 'state') {
       const s = get(streams, value, 'ReadableStream');
       return (s.reader !== undefined ? 1 : 0) + (s.disturbed ? 2 : 0) +
         (s.state === 'errored' ? 4 : 0) + (s.state === 'closed' ? 8 : 0);
     }
-    if (operation === 'consume') return consumeFetchBody(value, extra, owner, method, promise);
+    if (operation === 'consume') return consumeFetchBody(value, extra, owner, method, promise, signal);
+    if (operation === 'watch') return watchFetchBody(value, extra);
+    if (operation === 'watchUpload') return watchFetchBody(value, extra, true);
     if (operation === 'tee') {
       fetchBodyUsable(value);
       if (typeof extra !== 'function') throw invalid('Missing Fetch clone intrinsic');

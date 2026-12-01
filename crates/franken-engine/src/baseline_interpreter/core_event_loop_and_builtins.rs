@@ -14297,6 +14297,9 @@ impl InterpreterCore {
                             if let Some(stream) = response.body_stream {
                                 visit_child(stream);
                             }
+                            if let Some(signal) = response.signal {
+                                visit_child(signal);
+                            }
                         }
                         HostObjectSlots::FetchRequest(request) => {
                             visit_child(request.headers);

@@ -23,6 +23,9 @@ pub(in crate::baseline_interpreter) struct FetchRequestSlots {
     pub body_used: bool,
     #[serde(default)]
     pub body_stream: Option<ObjectId>,
+    // A stream BodyInit has no replayable source for HTTP redirect purposes.
+    #[serde(default)]
+    pub body_from_stream: bool,
     pub redirect: FetchRedirectMode,
     pub signal: ObjectId,
     #[serde(default, skip_serializing_if = "JsString::is_empty")]
@@ -53,6 +56,7 @@ impl HeapObject {
 
 struct RequestInit {
     body: Value,
+    duplex_given: bool,
     headers: Option<Vec<(String, String)>>,
     integrity: Option<JsString>,
     method: Option<String>,
@@ -102,6 +106,7 @@ impl InterpreterCore {
         self.gc_pin_network_values([body.clone()]);
         let body = self.normalize_fetch_body(module, body, scratch)?;
         self.gc_pin_network_values([body.clone()]);
+        let mut duplex_given = false;
         for (name, choices, supported) in [
             (
                 "cache",
@@ -122,10 +127,11 @@ impl InterpreterCore {
             ),
             ("duplex", &["half"][..], "half"),
         ] {
-            if self
-                .fetch_request_enum(module, init, name, choices, scratch)?
-                .is_some_and(|value| value != supported)
-            {
+            let value = self.fetch_request_enum(module, init, name, choices, scratch)?;
+            if name == "duplex" {
+                duplex_given = value.is_some();
+            }
+            if value.is_some_and(|value| value != supported) {
                 unsupported.get_or_insert(name);
             }
         }
@@ -237,6 +243,7 @@ impl InterpreterCore {
         self.json_observe_reachable_value(&window)?;
         Ok(RequestInit {
             body,
+            duplex_given,
             headers,
             integrity,
             method,
@@ -253,7 +260,12 @@ impl InterpreterCore {
         fields: Vec<(String, String)>,
         label: &Label,
     ) -> Result<ObjectId, InterpreterError> {
-        let pins = self.gc_pin_network_values([Value::Object(slots.signal)]);
+        let pins = self.gc_pin_network_values(
+            [Some(slots.signal), slots.body_stream]
+                .into_iter()
+                .flatten()
+                .map(Value::Object),
+        );
         let result = (|| {
             let prototype = self.ensure_builtin_prototype("Headers")?;
             let headers = self.alloc_object_with_prototype(Some(prototype))?;
@@ -366,6 +378,7 @@ impl InterpreterCore {
                     body: None,
                     body_used: false,
                     body_stream: None,
+                    body_from_stream: false,
                     redirect: FetchRedirectMode::Follow,
                     signal: ObjectId(0),
                     integrity: JsString::empty(),
@@ -406,6 +419,11 @@ impl InterpreterCore {
                 fields = self.fetch_fill_header_fields(headers, scratch)?;
             }
             let inherits_body = matches!(init.body, Value::Null | Value::Undefined);
+            if matches!(slots.method.as_str(), "GET" | "HEAD")
+                && (!inherits_body || slots.body.is_some())
+            {
+                return Err(fetch_type_error("a GET or HEAD request without a body"));
+            }
             if inherits_body {
                 if let Some(source) = source {
                     self.ensure_fetch_body_usable(module, source)?;
@@ -414,11 +432,17 @@ impl InterpreterCore {
                     return Err(fetch_type_error("an unused Request body"));
                 }
             } else {
-                let (body, content_type) = self.fetch_request_body(module, init.body, scratch)?;
-                slots.body = body;
+                let body = self.extract_fetch_body(module, init.body, scratch)?;
+                if body.stream.is_some() && !init.duplex_given {
+                    return Err(fetch_type_error(
+                        "duplex: half for a ReadableStream request body",
+                    ));
+                }
+                slots.body = body.bytes;
                 slots.body_used = false;
-                slots.body_stream = None;
-                if let Some(content_type) = content_type
+                slots.body_stream = body.stream;
+                slots.body_from_stream = body.stream.is_some();
+                if let Some(content_type) = body.content_type
                     && !fields.iter().any(|(name, _)| name == "content-type")
                 {
                     self.fetch_stage_header_pair(

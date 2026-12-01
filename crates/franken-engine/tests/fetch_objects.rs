@@ -494,7 +494,8 @@ fn response_factories_use_intrinsic_json_and_preserve_mutable_or_immutable_guard
 }
 
 #[test]
-fn known_streams_reject_after_init_conversion_without_exposing_private_brand_or_using_prototypes() {
+fn known_streams_extract_after_init_conversion_without_exposing_private_brand_or_using_prototypes()
+{
     assert_script_with_capabilities(
         r#"
         (async () => {
@@ -503,21 +504,35 @@ fn known_streams_reject_after_init_conversion_without_exposing_private_brand_or_
             check(Object.getOwnPropertyNames(web).every(name => name.charCodeAt(0) !== 0),
                   "engine-private stream predicate is not exported");
             const ReadableStream = web.ReadableStream;
-            const stream = new ReadableStream();
+            const stream = new ReadableStream({start(controller) {
+                controller.enqueue(new Uint8Array([115, 116, 114, 101, 97, 109]));
+                controller.close();
+            }});
             const trace = [];
             stream.toString = () => { trace.push("stringified"); return "wrong"; };
             Object.setPrototypeOf(stream, Object.prototype);
             web.ReadableStream = function Fake() {};
-            let rejected = false;
-            try {
-                new Response(stream, {
+            const response = new Response(stream, {
                     get headers() { trace.push("headers"); return {}; },
                     get status() { trace.push("status"); return 200; },
                     get statusText() { trace.push("statusText"); return ""; }
                 });
-            } catch (error) { rejected = error.name === "TypeError"; }
-            check(rejected && trace.join("|") === "headers|status|statusText",
+            check(response.body === stream && trace.join("|") === "headers|status|statusText",
                   "native stream brand survives prototype/export changes and waits for init");
+            check(await response.text() === "stream", "private reader consumes the authenticated source");
+            const locked = new ReadableStream();
+            let reader, rejected = false;
+            trace.length = 0;
+            try {
+                new Response(locked, {
+                    get headers() { reader = locked.getReader(); trace.push("headers"); return {}; },
+                    get status() { trace.push("status"); return 200; },
+                    get statusText() { trace.push("statusText"); return ""; }
+                });
+            } catch (error) { rejected = error instanceof TypeError; }
+            check(rejected && trace.join("|") === "headers|status|statusText",
+                  "extraction observes a lock acquired during dictionary conversion");
+            reader.releaseLock();
             const spoof = Object.create(ReadableStream.prototype);
             Object.defineProperty(spoof, Symbol.toStringTag, {value: "ReadableStream"});
             spoof.toString = () => "ordinary buffered object";

@@ -1898,6 +1898,9 @@ impl InterpreterCore {
                         if let Some(stream) = response.body_stream {
                             marker.object(stream);
                         }
+                        if let Some(signal) = response.signal {
+                            marker.object(signal);
+                        }
                     }
                     HostObjectSlots::FetchRequest(request) => {
                         marker.object(request.headers);

@@ -8,6 +8,99 @@ const BODY_PROTOCOL: &str = "\0franken-engine/fetch-body-stream";
 const STREAM_FACTORY: &str = "\0franken-engine/native-stream/web";
 
 impl InterpreterCore {
+    pub(in crate::baseline_interpreter) fn fetch_response_signal(
+        &self,
+        id: ObjectId,
+    ) -> Option<ObjectId> {
+        self.heap
+            .get(id.0 as usize)
+            .and_then(HeapObject::fetch_response_slots)
+            .and_then(|slots| slots.signal)
+    }
+
+    pub(in crate::baseline_interpreter) fn retain_fetch_response_signal(
+        &mut self,
+        response: &Value,
+        signal: ObjectId,
+    ) -> Result<(), InterpreterError> {
+        let Value::Object(id) = response else {
+            return Err(InterpreterError::InternalError {
+                details: "Fetch response lost its native object".to_string(),
+            });
+        };
+        if self.heap[id.0 as usize].fetch_response_slots().is_none() {
+            return Err(fetch_type_error("a native Fetch response"));
+        }
+        self.mutate_heap(|heap| {
+            if let Some(HostObjectSlots::FetchResponse(slots)) =
+                heap[id.0 as usize].host_slots.as_deref_mut()
+            {
+                slots.signal = Some(signal);
+            }
+        });
+        self.gc_write_barrier(*id);
+        Ok(())
+    }
+
+    fn watch_fetch_response_stream(
+        &mut self,
+        module: Option<&Ir3Module>,
+        owner: ObjectId,
+        stream: ObjectId,
+    ) -> Result<(), InterpreterError> {
+        if let Some(signal) = self.fetch_response_signal(owner) {
+            self.json_observe_reachable_value(&Value::Object(signal))?;
+            self.fetch_stream_operation(
+                module,
+                vec![
+                    Value::str("watch"),
+                    Value::Object(stream),
+                    Value::Object(signal),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::baseline_interpreter) fn watch_fetch_upload_stream(
+        &mut self,
+        module: Option<&Ir3Module>,
+        stream: ObjectId,
+        signal: ObjectId,
+    ) -> Result<(), InterpreterError> {
+        self.json_observe_reachable_value(&Value::Object(signal))?;
+        self.fetch_stream_operation(
+            module,
+            vec![
+                Value::str("watchUpload"),
+                Value::Object(stream),
+                Value::Object(signal),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(in crate::baseline_interpreter) fn extract_fetch_stream_body(
+        &mut self,
+        module: Option<&Ir3Module>,
+        value: &Value,
+    ) -> Result<Option<ObjectId>, InterpreterError> {
+        if !self.is_authenticated_readable_stream_body(module, value)? {
+            return Ok(None);
+        }
+        let Value::Object(stream) = value else {
+            return Err(InterpreterError::InternalError {
+                details: "authenticated ReadableStream is not an object".to_string(),
+            });
+        };
+        if self.fetch_stream_state(module, *stream)? & 3 != 0 {
+            return Err(fetch_type_error(
+                "an unlocked, undisturbed ReadableStream body",
+            ));
+        }
+        Ok(Some(*stream))
+    }
+
     fn fetch_body_parts(
         &self,
         id: ObjectId,
@@ -142,6 +235,7 @@ impl InterpreterCore {
                     return Ok(Value::Bool(used || disturbed));
                 }
                 if let Some(stream) = stream {
+                    core.watch_fetch_response_stream(Some(module), id, stream)?;
                     return Ok(Value::Object(stream));
                 }
                 let Some(body) = body else {
@@ -186,6 +280,7 @@ impl InterpreterCore {
                     let label = core.json_parse_context_label()?;
                     core.join_object_mutation_label(stream, &label)?;
                     core.join_object_mutation_label(id, &label)?;
+                    core.watch_fetch_response_stream(Some(module), id, stream)?;
                     // All allocation and guest execution precede publication.
                     if !used {
                         core.apply_memory_component_delta(length as u64, 0)?;
@@ -240,6 +335,7 @@ impl InterpreterCore {
                 details: "private Fetch tee returned a non-object".to_string(),
             });
         };
+        self.gc_pin_network_values([Value::Object(pair)]);
         let left =
             self.heap[pair.0 as usize].own_runtime_property_value(&RuntimePropertyKey::from("0"));
         let right =
@@ -249,6 +345,8 @@ impl InterpreterCore {
                 details: "private Fetch tee omitted its branches".to_string(),
             });
         };
+        self.watch_fetch_response_stream(module, original, left)?;
+        self.watch_fetch_response_stream(module, copy, right)?;
         self.set_fetch_body_stream(original, left);
         self.set_fetch_body_stream(copy, right);
         Ok(())
@@ -293,6 +391,14 @@ impl InterpreterCore {
                 .ok_or_else(|| InterpreterError::InternalError {
                     details: "Fetch stream read has no stream".to_string(),
                 })?;
+        self.watch_fetch_response_stream(Some(module), id, stream)?;
+        let signal = if method == "@fetch" {
+            self.heap[id.0 as usize]
+                .fetch_request_slots()
+                .map(|slots| slots.signal)
+        } else {
+            None
+        };
         self.join_object_mutation_label(id, label)?;
         self.join_pending_promise_label(promise, label)?;
         self.join_into_pending_hostcall_result_label(Some(label.clone()))?;
@@ -307,6 +413,7 @@ impl InterpreterCore {
                 Value::Object(id),
                 Value::str(method),
                 Value::Promise(promise.0),
+                signal.map_or(Value::Undefined, Value::Object),
             ],
         )?;
         self.mutate_heap(|heap| match heap[id.0 as usize].host_slots.as_deref_mut() {

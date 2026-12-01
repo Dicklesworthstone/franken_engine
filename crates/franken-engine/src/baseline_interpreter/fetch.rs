@@ -5,8 +5,8 @@
 //! path for each hop. Received Location and status carry the network source label,
 //! so following requires the existing IFC policy to authorize the next sink.
 //! Native Request objects share the same buffered body and authorization path.
-//! Exposed bodies share the canonical Web Streams lifecycle. ReadableStream
-//! input bodies are not yet supported.
+//! Exposed and input bodies share the canonical Web Streams lifecycle. Stream
+//! uploads are collected under runtime budgets before the buffered HTTP effect.
 //! Request header values are restricted to ASCII because the shared native
 //! sender frames String headers as UTF-8; received headers preserve Latin-1.
 //! Fetch Standard: https://fetch.spec.whatwg.org/#body-mixin
@@ -47,6 +47,13 @@ struct FetchRequestControl {
     redirect: FetchRedirectMode,
     signal: ObjectId,
     integrity: JsString,
+    body_replayable: bool,
+}
+
+struct ExtractedFetchBody {
+    bytes: Option<Vec<u8>>,
+    content_type: Option<String>,
+    stream: Option<ObjectId>,
 }
 
 enum FetchRequestDispatch {
@@ -103,6 +110,9 @@ pub(super) struct FetchResponseSlots {
     // only the null/non-null distinction until a private read completes.
     #[serde(default)]
     pub body_stream: Option<ObjectId>,
+    /// Only fetched responses follow a request's abort lifetime.
+    #[serde(default)]
+    pub signal: Option<ObjectId>,
     #[serde(default)]
     pub redirected: bool,
     #[serde(default = "default_fetch_response_type")]
@@ -319,8 +329,8 @@ impl InterpreterCore {
         }
         if self.is_authenticated_readable_stream_body(module, &input)? {
             // BodyInit conversion must keep stream identity through the whole
-            // init dictionary. Extraction below rejects this unsupported body
-            // only after later getters have had their required effects.
+            // init dictionary. Extraction observes lock and disturbance only
+            // after later getters have had their required effects.
             return Ok(input);
         }
         if let Value::Object(id) = &input {
@@ -450,6 +460,27 @@ impl InterpreterCore {
         ))
     }
 
+    fn extract_fetch_body(
+        &mut self,
+        module: Option<&Ir3Module>,
+        input: Value,
+        scratch: &mut u64,
+    ) -> Result<ExtractedFetchBody, InterpreterError> {
+        if let Some(stream) = self.extract_fetch_stream_body(module, &input)? {
+            return Ok(ExtractedFetchBody {
+                bytes: Some(Vec::new()),
+                content_type: None,
+                stream: Some(stream),
+            });
+        }
+        let (bytes, content_type) = self.fetch_request_body(module, input, scratch)?;
+        Ok(ExtractedFetchBody {
+            bytes,
+            content_type,
+            stream: None,
+        })
+    }
+
     /// IR and first-class calls have already checked the operation gate.
     /// Conversion hooks can introduce new data, so concrete request provenance
     /// is checked again after conversion and immediately before egress.
@@ -478,22 +509,36 @@ impl InterpreterCore {
                     let init = core.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
                     let request = core.prepare_fetch_request(module, input, init, &mut scratch)?;
                     core.gc_pin_network_values([Value::Object(request)]);
-                    if core.fetch_body_stream_id(request)?.is_some() {
+                    core.json_observe_reachable_value(&Value::Object(request))?;
+                    let slots = core.heap[request.0 as usize]
+                        .fetch_request_slots()
+                        .expect("authenticated Request");
+                    let signal = slots.signal;
+                    let aborted = core.heap[signal.0 as usize]
+                        .abort_signal_slots()
+                        .expect("authenticated AbortSignal")
+                        .aborted;
+                    let needs_upload =
+                        slots.url.starts_with("http:") || slots.url.starts_with("https:");
+                    let stream = core.fetch_body_stream_id(request)?;
+                    // Local schemes do not read request bodies. A pre-aborted
+                    // stream still enters cancellation before rejection.
+                    if stream.is_some() && (needs_upload || aborted) {
                         let module = module.ok_or_else(|| InterpreterError::InternalError {
                             details: "Fetch stream upload requires its executing module"
                                 .to_string(),
                         })?;
-                        let signal = core.heap[request.0 as usize]
-                            .fetch_request_slots()
-                            .expect("authenticated Request")
-                            .signal;
-                        core.check_fetch_abort_signal(signal)?;
                         let label = core.json_parse_context_label()?.join(&Label::Internal);
                         // The private protocol can enqueue before a fallible
                         // call epilogue returns. Preserve its Promise target.
                         resolution_committed = true;
                         core.start_fetch_stream_read(module, request, "@fetch", promise, &label)?;
                         return Ok(FetchRequestDispatch::Pending);
+                    }
+                    if let Some(stream) = stream {
+                        // Ignored local uploads remain unread, but their source
+                        // still follows aborts after the response is delivered.
+                        core.watch_fetch_upload_stream(module, stream, signal)?;
                     }
                     core.send_fetch_request_object(request, &mut scratch, false)
                 })();
@@ -571,6 +616,7 @@ impl InterpreterCore {
             redirect: slots.redirect,
             signal,
             integrity: slots.integrity.clone(),
+            body_replayable: !slots.body_from_stream,
         };
         let headers = self.heap[headers_id.0 as usize]
             .fetch_headers_slots()
@@ -826,6 +872,7 @@ impl InterpreterCore {
                     )? {
                         FetchResponseAction::Response(value) => {
                             self.verify_fetch_response_integrity(&value, &control.integrity)?;
+                            self.retain_fetch_response_signal(&value, control.signal)?;
                             Ok(Some(value))
                         }
                         FetchResponseAction::Redirect {
@@ -833,6 +880,14 @@ impl InterpreterCore {
                             url: next_url,
                             reserved_bytes,
                         } => {
+                            // A caller-supplied stream has no replayable Body
+                            // source, even though this transport collected it.
+                            if status != 303 && body.is_some() && !control.body_replayable {
+                                self.json_release_temporary(reserved_bytes);
+                                return Err(fetch_type_error(
+                                    "a replayable request body for a redirect",
+                                ));
+                            }
                             // URL parsing has already normalized host casing,
                             // IDNA and default ports. Compare without allocating
                             // another owned origin while staging the next hop.
@@ -1147,6 +1202,7 @@ impl InterpreterCore {
                     body,
                     body_used: false,
                     body_stream: None,
+                    signal: None,
                     redirected: redirect_count != 0,
                     response_type: default_fetch_response_type(),
                 },
@@ -1167,15 +1223,21 @@ impl InterpreterCore {
         immutable: bool,
         label: &Label,
     ) -> Result<ObjectId, InterpreterError> {
-        let headers_prototype = self.ensure_builtin_prototype("Headers")?;
-        let headers = self.alloc_object_with_prototype(Some(headers_prototype))?;
-        self.set_host_slots(
-            headers,
-            HostObjectSlots::FetchHeaders(FetchHeadersSlots { fields, immutable }),
-        )?;
-        self.join_object_mutation_label(headers, label)?;
-        let pins = self.gc_pin_network_values([Value::Object(headers)]);
+        let pins = self.gc_pin_network_values(
+            [slots.body_stream, slots.signal]
+                .into_iter()
+                .flatten()
+                .map(Value::Object),
+        );
         let result = (|| {
+            let headers_prototype = self.ensure_builtin_prototype("Headers")?;
+            let headers = self.alloc_object_with_prototype(Some(headers_prototype))?;
+            self.gc_pin_network_values([Value::Object(headers)]);
+            self.set_host_slots(
+                headers,
+                HostObjectSlots::FetchHeaders(FetchHeadersSlots { fields, immutable }),
+            )?;
+            self.join_object_mutation_label(headers, label)?;
             let prototype = self.ensure_builtin_prototype("Response")?;
             let response = self.alloc_object_with_prototype(Some(prototype))?;
             slots.headers = headers;
@@ -1338,6 +1400,14 @@ impl InterpreterCore {
         label: Label,
         resolution_committed: &mut bool,
     ) -> Result<Value, InterpreterError> {
+        // A fetched body must follow aborts after response delivery, including
+        // callers that use text()/json() without first observing .body.
+        if self.fetch_response_signal(id).is_some() {
+            let materialized = self.fetch_stream_body_getter(module, id, "body");
+            if let Err(error) = materialized {
+                return self.complete_fetch_promise(Some(module), promise, Err(error), label);
+            }
+        }
         if self.fetch_body_stream_id(id)?.is_some() {
             *resolution_committed = true;
             let scheduled = self.start_fetch_stream_read(module, id, method, promise, &label);
@@ -1856,6 +1926,7 @@ mod tests {
                 body,
                 body_used: false,
                 body_stream: None,
+                signal: None,
                 redirected: false,
                 response_type: default_fetch_response_type(),
             },

@@ -1,0 +1,83 @@
+#!/usr/bin/env node
+'use strict';
+
+// Reference behavior only. This runner uses Node's WebCrypto implementation;
+// native coverage lives in crates/franken-engine/tests/web_crypto.rs.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+const nativePath = path.resolve(__dirname, '../crates/franken-engine/tests/web_crypto.rs');
+const native = fs.readFileSync(nativePath, 'utf8');
+const fixtures = new Map();
+for (const match of native.matchAll(/\bconst\s+([A-Z_]+):\s*&str\s*=\s*r#"([\s\S]*?)"#;/g)) {
+  fixtures.set(match[1], match[2]);
+}
+const helpers = fixtures.get('JS_HELPERS');
+assert.ok(helpers, 'native fixture helper must exist');
+const abc = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
+const empty = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+const cases = [
+  ['GLOBALS', [
+    'true true function function function',
+    'true true true true',
+    '[object Crypto] [object SubtleCrypto]',
+    'brands',
+  ]],
+  ['INVALID_ENTROPY', ['invalid inputs rejected before entropy']],
+  ['DIGEST_VECTORS', [
+    'a9993e364706816aba3e25717850c26c9cd0d89d',
+    abc,
+    'cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7',
+    'ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f',
+  ]],
+  ['DIGEST_RANGES', [[abc, abc, abc].join(','), empty + ' true']],
+  ['DIGEST_NORMALIZATION', ['get:name,name,string ' + abc]],
+  ['DIGEST_ERRORS', ['rejected promises preserve errors']],
+  ['DIGEST_TURNS', ['sync,reject,promise,microtask']],
+];
+
+let passed = 0;
+function run(name, body, expected, goal = 'commonjs') {
+  assert.equal(typeof body, 'string', name + ' fixture must exist');
+  // Node's CommonJS -e mode injects a legacy node:crypto binding that
+  // shadows globalThis.crypto. Standard-input scripts keep the real global.
+  const result = spawnSync(process.execPath, ['--input-type=' + goal], {
+    input: helpers + '\n' + body,
+    encoding: 'utf8',
+    timeout: 15_000,
+    maxBuffer: 1024 * 1024,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, name + ' failed:\n' + result.stderr);
+  assert.equal(result.stdout.trimEnd(), expected.join('\n'), name + ' observations differ');
+  passed++;
+  console.log('PASS reference ' + name);
+}
+for (const [name, expected] of cases) run(name, fixtures.get(name), expected);
+
+
+for (const [name, goal] of [['MODULE_CJS', 'commonjs'], ['MODULE_ESM', 'module']]) {
+  const source = fixtures.get(name) + '\n' + fixtures.get('MODULE_IDENTITIES') +
+    '\n' + fixtures.get('MODULE_DIGEST');
+  run(name, source, ['module digest ' + abc], goal);
+}
+
+run('ENTROPY_SHAPE', [
+  'for (const C of [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, BigInt64Array, BigUint64Array]) {',
+  '  const bytes = new Uint8Array(40); bytes.fill(17);',
+  '  const view = new C(bytes.buffer, 8, 2);',
+  '  check(crypto.getRandomValues(view) === view, "same typed view");',
+  '  for (let i = 0; i < 8; i++) check(bytes[i] === 17, "prefix unchanged");',
+  '  for (let i = 8 + view.byteLength; i < bytes.length; i++) check(bytes[i] === 17, "suffix unchanged");',
+  '}',
+  'const empty = new Uint8Array(0); check(crypto.getRandomValues(empty) === empty, "empty view identity");',
+  'const limit = new Uint8Array(65536); check(crypto.getRandomValues(limit) === limit, "inclusive quota");',
+  'const uuid = crypto.randomUUID({get disableEntropyCache() { throw new Error("extra argument observed"); }});',
+  'check(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(uuid), "UUID v4");',
+  'console.log("entropy shape");',
+].join('\n'), ['entropy shape']);
+
+console.log(passed + '/' + passed + ' Node ' + process.version +
+  ' reference cases passed; native Rust tests are a separate validation step.');

@@ -11020,6 +11020,7 @@ impl InterpreterCore {
             let json = self.alloc_json_global()?;
             let reflect = self.alloc_reflect_global()?;
             let atomics = self.alloc_atomics_global()?;
+            let crypto = self.ensure_generated_web_crypto()?;
             let mut entries = vec![
                 ("console", console),
                 ("performance", performance),
@@ -11029,6 +11030,7 @@ impl InterpreterCore {
                 ("JSON", Value::Object(json)),
                 ("Reflect", Value::Object(reflect)),
                 ("Atomics", Value::Object(atomics)),
+                ("crypto", Value::Object(crypto)),
             ];
             entries.extend(Self::generated_realm_stateless_values());
             let global = self.alloc_object_with_properties(&entries)?;
@@ -11047,6 +11049,7 @@ impl InterpreterCore {
                 )?;
             }
             self.seed_read_only_global_values(global)?;
+            self.seed_generated_web_crypto_global(global, crypto)?;
             entries.push(("globalThis", Value::Object(global)));
             entries.push(("global", Value::Object(global)));
             let registry_bytes = Self::projected_generated_function_realm_registry_bytes();
@@ -11073,8 +11076,10 @@ impl InterpreterCore {
 
         if let Err(error) = result {
             self.generated_function_realm_globals = None;
-            self.rollback_heap_to_len(previous_heap_len);
-            self.estimated_memory_bytes = previous_estimated_memory_bytes;
+            self.rollback_heap_and_new_prototypes(
+                previous_heap_len,
+                previous_estimated_memory_bytes,
+            );
             return Err(error);
         }
 
@@ -11576,6 +11581,7 @@ impl InterpreterCore {
         ])?;
         self.seed_read_only_global_values(global)?;
         self.seed_native_web_constructor_globals(global)?;
+        self.seed_web_crypto_global(global)?;
         self.realm_global_object = Some(global);
         Ok(())
     }
@@ -13698,24 +13704,33 @@ impl InterpreterCore {
         if let Some(object) = self.builtin_prototypes.get(CRYPTO_MODULE_KEY) {
             return Ok(Value::Object(*object));
         }
-        let constants = self.crypto_constants(RegRange { start: 0, count: 0 })?;
-        let mut members: Vec<(&str, Value)> = crate::lowering_pipeline::CRYPTO_METHOD_NAMES
-            .iter()
-            .map(|&name| {
-                let tag = crate::lowering_pipeline::crypto_method_capability(name)
-                    .expect("native crypto exports share the lowering inventory");
-                (
-                    name,
-                    Value::BuiltinFunction(BuiltinFunction::static_hostcall(tag)),
-                )
-            })
-            .collect();
-        members.push(("constants", constants));
-        let object = self.alloc_object_with_properties(&members)?;
-        self.mutate_builtin_prototypes(|prototypes| {
-            prototypes.insert(CRYPTO_MODULE_KEY.to_string(), object);
-        });
-        Ok(Value::Object(object))
+        let previous_heap_len = self.heap.len();
+        let previous_estimated_bytes = self.estimated_memory_bytes;
+        let result = (|| {
+            let constants = self.crypto_constants(RegRange { start: 0, count: 0 })?;
+            let mut members: Vec<(&str, Value)> = crate::lowering_pipeline::CRYPTO_METHOD_NAMES
+                .iter()
+                .map(|&name| {
+                    let tag = crate::lowering_pipeline::crypto_method_capability(name)
+                        .expect("native crypto exports share the lowering inventory");
+                    (
+                        name,
+                        Value::BuiltinFunction(BuiltinFunction::static_hostcall(tag)),
+                    )
+                })
+                .collect();
+            members.push(("constants", constants));
+            let object = self.alloc_object_with_properties(&members)?;
+            self.install_web_crypto_module_exports(object)?;
+            self.mutate_builtin_prototypes(|prototypes| {
+                prototypes.insert(CRYPTO_MODULE_KEY.to_string(), object);
+            });
+            Ok(Value::Object(object))
+        })();
+        if result.is_err() {
+            self.rollback_heap_and_new_prototypes(previous_heap_len, previous_estimated_bytes);
+        }
+        result
     }
 
     /// Loading child_process only creates realm-owned callable values. The
@@ -14589,7 +14604,7 @@ impl InterpreterCore {
             NativeBuiltinModule::Module => vec!["createRequire"],
             NativeBuiltinModule::Crypto => crate::lowering_pipeline::CRYPTO_METHOD_NAMES
                 .into_iter()
-                .chain(["constants"])
+                .chain(["constants", "webcrypto", "subtle", "getRandomValues"])
                 .collect(),
             NativeBuiltinModule::Zlib => crate::lowering_pipeline::ZLIB_METHOD_NAMES
                 .into_iter()
@@ -15297,6 +15312,17 @@ impl InterpreterCore {
             let Value::BuiltinFunction(builtin) = function else {
                 return Ok(true);
             };
+            // Native WebCrypto getters expose private singleton state without
+            // guest callbacks. Traverse that state as well as the getter's own
+            // properties so a later classified mutation cannot hide behind a
+            // lazy module export or Crypto.prototype.subtle accessor.
+            if !setter && let Some(targets) = self.web_crypto_getter_targets(builtin) {
+                pending.extend(targets.into_iter().flatten().map(|id| (id, false, true)));
+                if self.queue_native_builtin_value(module, function, true, pending)? {
+                    return Ok(true);
+                }
+                continue;
+            }
             let inert = builtin.kind == BuiltinFunctionKind::ThrowTypeError
                 || (!setter
                     && builtin.kind == BuiltinFunctionKind::NativeTimerPromisesGetter
@@ -17946,6 +17972,12 @@ impl InterpreterCore {
                 native_net_function_metadata(&builtin.module_specifier)?.0
             }
             BuiltinFunctionKind::NativeChildProcessFunction => "process_spawn",
+            BuiltinFunctionKind::WebCryptoMethod => match builtin.module_specifier.as_ref() {
+                "getRandomValues" => "builtin:CryptoRandomFillSync",
+                "randomUUID" => "builtin:CryptoRandomUUID",
+                "digest" => "builtin:SubtleCryptoDigest",
+                _ => return None,
+            },
             BuiltinFunctionKind::ConsoleLog => "console:log",
             BuiltinFunctionKind::ConsoleError => "console:error",
             BuiltinFunctionKind::ConsoleWarn => "console:warn",

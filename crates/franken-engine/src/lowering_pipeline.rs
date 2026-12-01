@@ -16089,6 +16089,9 @@ const PREDECLARED_RUNTIME_GLOBALS: &[&str] = &[
     "console",
     "performance",
     "process",
+    "crypto",
+    "Crypto",
+    "SubtleCrypto",
     // bd-suwvw: timer globals injected as first-class `BuiltinFunction`
     // values — bare references (`typeof setTimeout`, `const f = setTimeout`,
     // identity comparisons) resolve through the runtime scope chain. Direct
@@ -16632,7 +16635,9 @@ fn required_effect_for_ambient_authority(
                 Some(EffectKind::FsRead)
             }
             Some("WebSocket" | "XMLHttpRequest" | "EventSource") => Some(EffectKind::NetConnect),
-            Some("crypto") => Some(EffectKind::RandomRead), // crypto uses CSPRNG
+            // Namespace access is pure. Native entropy methods check
+            // RandomRead at invocation, including aliases and indirect calls.
+            Some("crypto") => None,
             _ => None,
         },
         "require" => Some(EffectKind::FsRead), // Node.js require
@@ -16663,7 +16668,9 @@ fn required_effect_for_ambient_authority(
             // shape grant.
             Some(_) => Some(EffectKind::EnvRead),
         },
-        "crypto" => Some(EffectKind::RandomRead), // Crypto API
+        // Digest and namespace access do not consume entropy. The native
+        // getRandomValues/randomUUID dispatch retains the RandomRead gate.
+        "crypto" => None,
         _ => None,
     }
 }

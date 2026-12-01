@@ -8757,6 +8757,9 @@ impl InterpreterCore {
         let standard_name = (builtin.kind == BuiltinFunctionKind::StandardConstructor)
             .then(|| Self::standard_constructor_name(builtin).ok())
             .flatten();
+        if matches!(standard_name, Some("Crypto" | "SubtleCrypto")) {
+            return Err(self.throw_js_error("TypeError", "Illegal constructor".to_string()));
+        }
         if let Some(name @ ("Symbol" | "BigInt")) = standard_name {
             return Err(InterpreterError::TypeError {
                 expected: "constructor".to_string(),
@@ -10714,7 +10717,9 @@ impl InterpreterCore {
 
         let parent = match canonical {
             "BigInt" | "Number" | "String" | "Boolean" | "Symbol" | "Function" | "Response"
-            | "Headers" | "Request" => Some(self.ensure_builtin_prototype("Object")?),
+            | "Headers" | "Request" | "Crypto" | "SubtleCrypto" => {
+                Some(self.ensure_builtin_prototype("Object")?)
+            }
             // ES2020 25.2.3, 25.7.3; ES2018 25.3.3: their [[Prototype]] is
             // %Function.prototype%.
             "GeneratorFunction" | "AsyncFunction" | "AsyncGeneratorFunction" => {
@@ -10971,6 +10976,7 @@ impl InterpreterCore {
         self.install_intl_prototype_members(canonical, prototype)?;
         self.install_fetch_prototype_members(canonical, prototype)?;
         self.install_public_fetch_prototype_members(canonical, prototype)?;
+        self.install_web_crypto_prototype(canonical, prototype)?;
         if canonical == "Array" {
             self.install_array_unscopables(prototype)?;
         }
@@ -13411,6 +13417,9 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         let name = Self::standard_constructor_name(builtin)?;
         match name {
+            "Crypto" | "SubtleCrypto" => {
+                Err(self.throw_js_error("TypeError", "Illegal constructor".to_string()))
+            }
             "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError"
             | "EvalError" | "URIError" => self.construct_error_object(Some(module), name, args),
             "AggregateError" => self.construct_aggregate_error(Some(module), args),

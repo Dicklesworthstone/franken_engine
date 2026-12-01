@@ -833,7 +833,7 @@ impl InterpreterCore {
 
     /// `new DOMException(message, name)`: an Error with the name, the
     /// message and the legacy code.
-    fn alloc_dom_exception(
+    pub(super) fn alloc_dom_exception(
         &mut self,
         message: &str,
         name: &str,

@@ -127,6 +127,7 @@ mod resizable_buffers;
 mod set_algebra;
 mod structured_clone;
 mod text_codec;
+mod web_crypto;
 #[cfg(test)]
 use async_generator::AsyncGeneratorPhase;
 use async_generator::{AsyncGeneratorObject, AsyncGeneratorRuntime};
@@ -1554,6 +1555,8 @@ fn canonical_builtin_prototype_name(name: &str) -> Option<&'static str> {
         "AbortController" => Some("AbortController"),
         "AbortSignal" => Some("AbortSignal"),
         "DOMException" => Some("DOMException"),
+        "Crypto" => Some("Crypto"),
+        "SubtleCrypto" => Some("SubtleCrypto"),
         "Blob" => Some("Blob"),
         "Response" => Some("Response"),
         "Request" => Some("Request"),
@@ -4459,6 +4462,11 @@ pub enum BuiltinFunctionKind {
     /// only: builtin ordinals participate in deterministic state hashes.
     NativeWebConstructorGetter,
     NativeWebConstructorSetter,
+    /// Native WebCrypto methods, realm getters and digest completion tasks.
+    /// Append only: builtin ordinals participate in deterministic state hashes.
+    WebCryptoMethod,
+    WebCryptoGetter,
+    WebCryptoDigestComplete,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -4511,7 +4519,10 @@ impl BuiltinFunctionKind {
     const fn observes_host_effect_selection(self) -> bool {
         matches!(
             self,
-            Self::NativeHttpFunction | Self::NativeChildProcessFunction | Self::NativeNetFunction
+            Self::NativeHttpFunction
+                | Self::NativeChildProcessFunction
+                | Self::NativeNetFunction
+                | Self::WebCryptoMethod
         )
     }
 }
@@ -5986,6 +5997,17 @@ impl BuiltinFunction {
             BuiltinFunctionKind::FunctionConstructor => "Function",
             BuiltinFunctionKind::FunctionPrototype => "",
             BuiltinFunctionKind::NativeTimerPromisesGetter => "get",
+            BuiltinFunctionKind::WebCryptoMethod => match self.module_specifier.as_ref() {
+                "getRandomValues" => "getRandomValues",
+                "randomUUID" => "randomUUID",
+                "digest" => "digest",
+                _ => "",
+            },
+            BuiltinFunctionKind::WebCryptoGetter => match self.module_specifier.as_ref() {
+                "crypto" => "get crypto",
+                "subtle" | "module-subtle" => "get subtle",
+                _ => "",
+            },
             BuiltinFunctionKind::NativeWebConstructorGetter => {
                 if self.module_specifier.0.as_deref() == Some("File") {
                     "get File"
@@ -6579,6 +6601,7 @@ impl BuiltinFunction {
             | BuiltinFunctionKind::ArrayFromAsyncFulfilled
             | BuiltinFunctionKind::ArrayFromAsyncRejected
             | BuiltinFunctionKind::FetchBodyBlobComplete
+            | BuiltinFunctionKind::WebCryptoDigestComplete
             | BuiltinFunctionKind::ThrowTypeError => "",
             BuiltinFunctionKind::ObjectPrototypeIsPrototypeOf => "isPrototypeOf",
             BuiltinFunctionKind::ObjectPrototypeToLocaleString => "toLocaleString",
@@ -6597,6 +6620,11 @@ impl BuiltinFunction {
     fn spec_owner(&self) -> Option<&'static str> {
         use BuiltinFunctionKind as K;
         Some(match self.kind {
+            K::WebCryptoMethod => match self.module_specifier.as_ref() {
+                "digest" => "SubtleCrypto.prototype",
+                "getRandomValues" | "randomUUID" => "Crypto.prototype",
+                _ => return None,
+            },
             K::ArrayAt
             | K::ArrayConcat
             | K::ArrayCopyWithin
@@ -6920,6 +6948,8 @@ impl BuiltinFunction {
             | K::PromiseFinallyValueThunk
             | K::PromiseFinallyThrower
             | K::FetchBodyBlobComplete
+            | K::WebCryptoDigestComplete
+            | K::WebCryptoGetter
             | K::ProxyRevoke
             | K::PrototypeGetter
             | K::FunctionPrototype
@@ -7142,7 +7172,7 @@ impl DynamicFunctionKind {
 /// Every name has a canonical builtin prototype (`ensure_builtin_prototype`),
 /// which is also the prototype engine-created instances use, so `instanceof`,
 /// `x.constructor === X` and `class E extends X` agree with the instances.
-pub(crate) const STANDARD_CONSTRUCTOR_GLOBALS: [&str; 53] = [
+pub(crate) const STANDARD_CONSTRUCTOR_GLOBALS: [&str; 55] = [
     "Object",
     "Array",
     "Number",
@@ -7207,6 +7237,9 @@ pub(crate) const STANDARD_CONSTRUCTOR_GLOBALS: [&str; 53] = [
     "AbortController",
     "AbortSignal",
     "DOMException",
+    // WebCrypto interfaces are exposed for branding; direct construction throws.
+    "Crypto",
+    "SubtleCrypto",
     // WHATWG File API Blob (bd-9vouw.226): a Node global since v18.
     "Blob",
     // Buffered Fetch objects share the native response and header slots.
@@ -7255,15 +7288,16 @@ const REGEXP_FLAG_ORDER: &str = "dgimsuvy";
 
 /// The generated Function realm's bindings to objects of its own
 /// (bd-fw7zd.8.3, bd-9vouw.133): its console, performance, Math, JSON,
-/// Reflect and Atomics (bd-9vouw.245), and its global object under both
+/// Reflect and Atomics (bd-9vouw.245), its WebCrypto namespace, and its global object under both
 /// names. The registry's memory projection counts these.
-const GENERATED_REALM_OBJECT_GLOBALS: [&str; 8] = [
+const GENERATED_REALM_OBJECT_GLOBALS: [&str; 9] = [
     "console",
     "performance",
     "Math",
     "JSON",
     "Reflect",
     "Atomics",
+    "crypto",
     "globalThis",
     "global",
 ];

@@ -5441,6 +5441,21 @@ impl InterpreterCore {
             BuiltinFunctionKind::FetchBodyBlobComplete => {
                 self.complete_fetch_blob_task(module, args)
             }
+            BuiltinFunctionKind::WebCryptoMethod => self.dispatch_web_crypto_method(
+                module,
+                builtin,
+                args,
+                receiver.unwrap_or(Value::Undefined),
+                receiver_register,
+            ),
+            BuiltinFunctionKind::WebCryptoGetter => self.dispatch_web_crypto_getter(
+                builtin,
+                receiver.unwrap_or(Value::Undefined),
+                receiver_register,
+            ),
+            BuiltinFunctionKind::WebCryptoDigestComplete => {
+                self.complete_web_crypto_digest_task(module, args)
+            }
             BuiltinFunctionKind::FetchRequestMethod => {
                 self.dispatch_fetch_request_method(module, builtin, args, receiver, receiver_register)
             }

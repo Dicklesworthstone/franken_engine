@@ -17762,10 +17762,8 @@ impl InterpreterCore {
 
             // Removed duplicate ObjectGetOwnPropertyNames - implementation at line ~10883 has correct argument handling
             "builtin:StringPrototypeSplit" => {
-                // String.prototype.split(separator, limit), ES2020 21.1.3.19
-                // and 21.2.5.13: string and RegExp separators (RegExp capture
-                // groups are spliced into the result), and `limit` caps the
-                // number of elements (bd-9vouw.40).
+                // The capability bridge shares the bounded exact-unit
+                // literal splitter with the live StringSplit builtin.
                 let this_val = self.read_reg(args.start)?;
                 let str_text = match this_val {
                     Value::Str(s) => s.clone(),
@@ -17773,28 +17771,24 @@ impl InterpreterCore {
                 };
                 let separator = self.arg_or_undefined(args, 1)?;
                 let limit = Self::split_limit(self.arg_or_undefined(args, 2)?);
-                let regexp_separator = self.regexp_source_flags_from_value(&separator);
-                let mut pieces: Vec<Value> = Vec::new();
                 if limit == 0 {
-                    // `split(sep, 0)` is always empty.
-                } else if let Some((source, flags)) = regexp_separator {
-                    pieces = self.regexp_split_pieces(&str_text, &source, &flags)?;
-                } else if matches!(separator, Value::Undefined) {
-                    pieces.push(Value::Str(str_text));
-                } else {
-                    let separator_text = match &separator {
-                        Value::Str(text) => text.to_string(),
-                        other => self.value_to_string(other),
-                    };
-                    if separator_text.is_empty() {
-                        pieces.extend(str_text.chars().map(|ch| Value::str(ch.to_string())));
-                    } else {
-                        pieces.extend(str_text.split(separator_text.as_str()).map(Value::str));
-                    }
+                    return Ok(Value::Object(self.alloc_array_from_values(&[])?));
                 }
-                pieces.truncate(limit);
-                let result_array_id = self.alloc_array_from_values(&pieces)?;
-                Ok(Value::Object(result_array_id))
+                if let Some((source, flags)) = self.regexp_source_flags_from_value(&separator) {
+                    let mut pieces = self.regexp_split_pieces(&str_text, &source, &flags)?;
+                    pieces.truncate(limit);
+                    return Ok(Value::Object(self.alloc_array_from_values(&pieces)?));
+                }
+                let separator = match separator {
+                    Value::Undefined => {
+                        return Ok(Value::Object(
+                            self.alloc_array_from_values(&[Value::Str(str_text)])?,
+                        ));
+                    }
+                    Value::Str(text) => text,
+                    other => JsString::from(self.value_to_string(&other)),
+                };
+                self.string_split_literal(&str_text, &separator, limit)
             }
 
             "builtin:ArrayPrototypeMap" => {

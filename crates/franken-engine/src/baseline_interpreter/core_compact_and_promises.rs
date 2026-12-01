@@ -1,5 +1,397 @@
 use super::*;
 
+#[cfg(test)]
+mod split_resource_tests {
+    use super::*;
+    use crate::ir_contract::Ir0Module;
+    use crate::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+    use crate::parser_api_stability::parse_script;
+
+    fn module(source: &str) -> Ir3Module {
+        let tree = parse_script(source).expect("split regression parses");
+        lower_ir0_to_ir3(
+            &Ir0Module::from_syntax_tree(tree, "string-split-resources.js"),
+            &LoweringContext::new("string-split", "bounded-literal-split", "native"),
+        )
+        .expect("split regression lowers")
+        .ir3
+    }
+
+    fn core() -> InterpreterCore {
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.granted_capabilities.extend(RuntimeCapability::ALL);
+        InterpreterCore::new(config, "string-split-resources")
+    }
+
+    fn operands(
+        core: &mut InterpreterCore,
+        subject: &JsString,
+        separator: &JsString,
+        limit: usize,
+    ) {
+        core.set_reg(0, Value::Str(separator.clone()));
+        core.set_reg(1, Value::Int(limit as i64));
+        // Keep the subject in the runtime's memory estimate during direct
+        // builtin calls, just as the receiver register does during execution.
+        core.set_reg(2, Value::Str(subject.clone()));
+    }
+
+    fn split(
+        core: &mut InterpreterCore,
+        module: &Ir3Module,
+        subject: &JsString,
+    ) -> Result<Value, InterpreterError> {
+        core.string_split_impl(module, subject, RegRange { start: 0, count: 2 })
+    }
+
+    fn pieces(core: &InterpreterCore, value: Value) -> Vec<JsString> {
+        let Value::Object(array) = value else {
+            panic!("split must return an array");
+        };
+        let properties = &core.heap[array.0 as usize].properties;
+        let Value::Int(length) = properties.get("length").expect("array length") else {
+            panic!("split length must be an integer");
+        };
+        (0..*length)
+            .map(|index| {
+                let Value::Str(piece) = properties.get(&index.to_string()).expect("split piece")
+                else {
+                    panic!("split elements must be strings");
+                };
+                piece.clone()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn literal_split_honors_limit_without_visiting_an_unjoined_suffix() {
+        let module = module("0");
+        let leaf = JsString::from("z".repeat(2048));
+        let mut suffix = leaf.clone();
+        for _ in 0..128 {
+            suffix = suffix.concat(&leaf);
+        }
+        let subject = JsString::from("first,").concat(&suffix);
+        assert!(suffix.unjoined_concat_children().is_some());
+        assert!(subject.unjoined_concat_children().is_some());
+
+        for (separator, expected) in [(",", "first"), ("", "f")] {
+            let mut core = core();
+            operands(&mut core, &subject, &JsString::from(separator), 1);
+            core.json_reserve_temporary(17).unwrap();
+            core.config.instruction_budget = core.instructions_executed + 64;
+            let result = split(&mut core, &module, &subject).unwrap();
+            assert_eq!(pieces(&core, result), vec![JsString::from(expected)]);
+            assert_eq!(core.json_parse_temporary_bytes, 17);
+            assert!(subject.unjoined_concat_children().is_some());
+            assert!(suffix.unjoined_concat_children().is_some());
+            core.json_release_temporary(17);
+        }
+
+        // A longer needle cannot match: admit only the one-element result,
+        // even when preparing its KMP table would exceed the work allowance.
+        let mut core = core();
+        let short = JsString::from("x");
+        operands(&mut core, &short, &subject, 1);
+        core.config.instruction_budget = core.instructions_executed + 8;
+        let result = split(&mut core, &module, &short).unwrap();
+        assert_eq!(pieces(&core, result), vec![short]);
+        assert!(subject.unjoined_concat_children().is_some());
+    }
+
+    #[test]
+    fn literal_split_charges_scan_work_and_cancellation_and_releases_scratch() {
+        let module = module("0");
+        let subject = JsString::from("x".repeat(32768));
+        for cancelled in [false, true] {
+            let mut core = core();
+            operands(&mut core, &subject, &JsString::from(","), 1);
+            core.json_reserve_temporary(17).unwrap();
+            let budget = core.config.instruction_budget;
+            if cancelled {
+                let token = CancellationToken::new();
+                token.cancel();
+                core.config.cancellation_token = Some(token);
+            } else {
+                core.config.instruction_budget = core.instructions_executed + 128;
+            }
+            let outcome = split(&mut core, &module, &subject);
+            if cancelled {
+                assert!(matches!(outcome, Err(InterpreterError::Cancelled)));
+            } else {
+                assert!(matches!(
+                    outcome,
+                    Err(InterpreterError::BudgetExhausted { .. })
+                ));
+            }
+            assert_eq!(core.json_parse_temporary_bytes, 17);
+
+            core.config.instruction_budget = budget;
+            core.config.cancellation_token = None;
+            let short = JsString::from("a,b");
+            operands(&mut core, &short, &JsString::from(","), 1);
+            let result = split(&mut core, &module, &short).unwrap();
+            assert_eq!(pieces(&core, result), vec![JsString::from("a")]);
+            assert_eq!(core.json_parse_temporary_bytes, 17);
+            core.json_release_temporary(17);
+        }
+    }
+
+    #[test]
+    fn literal_split_admits_needle_output_and_rope_frontier_before_growth() {
+        let module = module("0");
+        for mode in 0..3 {
+            let mut core = core();
+            core.alloc_array_with_prototype(None).unwrap();
+            let leaf = JsString::from("x".repeat(2048));
+            let subject = if mode == 2 {
+                let mut rope = leaf.clone();
+                for _ in 0..512 {
+                    rope = rope.concat(&leaf);
+                }
+                rope
+            } else {
+                JsString::from("x".repeat(32768))
+            };
+            let separator = match mode {
+                0 => JsString::from(format!("{}y", "x".repeat(8192))),
+                1 => JsString::from(","),
+                _ => JsString::empty(),
+            };
+            operands(&mut core, &subject, &separator, 1);
+            core.json_reserve_temporary(17).unwrap();
+            let memory_budget = core.config.max_total_memory_bytes;
+            core.config.max_total_memory_bytes = core.estimated_memory_bytes() + 8192;
+            let started = core.instructions_executed;
+            let outcome = split(&mut core, &module, &subject);
+            assert!(
+                matches!(outcome, Err(InterpreterError::MemoryBudgetExceeded { .. })),
+                "mode {mode}: {outcome:?}"
+            );
+            assert!(
+                core.instructions_executed - started < 16384,
+                "mode {mode} must refuse before scanning the full subject"
+            );
+            assert_eq!(core.json_parse_temporary_bytes, 17);
+
+            core.config.max_total_memory_bytes = memory_budget;
+            let short = JsString::from("ok,tail");
+            operands(&mut core, &short, &JsString::from(","), 1);
+            let result = split(&mut core, &module, &short).unwrap();
+            assert_eq!(pieces(&core, result), vec![JsString::from("ok")]);
+            assert_eq!(core.json_parse_temporary_bytes, 17);
+            core.json_release_temporary(17);
+        }
+    }
+
+    #[test]
+    fn literal_split_preserves_empty_trailing_overlapping_and_exact_utf16_pieces() {
+        let module = module("0");
+        let mut core = core();
+        for (subject, separator, limit, expected) in [
+            ("a,,b,", ",", 10, vec!["a", "", "b", ""]),
+            (",a,", ",", 2, vec!["", "a"]),
+            ("", "", 10, vec![]),
+            ("", ",", 10, vec![""]),
+            ("abc", "", 2, vec!["a", "b"]),
+            ("aaa", "aa", 10, vec!["", "a"]),
+            ("aaab", "aab", 10, vec!["a", ""]),
+            ("ababaxababac", "ababac", 10, vec!["ababax", ""]),
+            ("ababab", "abab", 10, vec!["", "ab"]),
+            ("xab", "abc", 10, vec!["xab"]),
+        ] {
+            let subject = JsString::from(subject);
+            operands(&mut core, &subject, &JsString::from(separator), limit);
+            let result = split(&mut core, &module, &subject).unwrap();
+            assert_eq!(
+                pieces(&core, result),
+                expected.into_iter().map(JsString::from).collect::<Vec<_>>()
+            );
+            assert_eq!(core.json_parse_temporary_bytes, 0);
+        }
+
+        for (units, separator, limit, expected) in [
+            (
+                vec![0x61, 0xd83d, 0xde00, 0x62, 0xd800, 0x63],
+                vec![],
+                4,
+                vec![vec![0x61], vec![0xd83d], vec![0xde00], vec![0x62]],
+            ),
+            (
+                vec![0x61, 0xd83d, 0xde00, 0x62],
+                vec![0xd83d],
+                10,
+                vec![vec![0x61], vec![0xde00, 0x62]],
+            ),
+            (
+                vec![0x61, 0xd83d, 0xde00, 0x62],
+                vec![0xde00],
+                10,
+                vec![vec![0x61, 0xd83d], vec![0x62]],
+            ),
+            (
+                vec![0xd83d, 0xde00, 0xd83d, 0xde00],
+                vec![0xd83d, 0xde00],
+                3,
+                vec![vec![], vec![], vec![]],
+            ),
+        ] {
+            let subject = JsString::from_code_units(&units);
+            let separator = JsString::from_code_units(&separator);
+            operands(&mut core, &subject, &separator, limit);
+            let result = split(&mut core, &module, &subject).unwrap();
+            assert_eq!(
+                pieces(&core, result),
+                expected
+                    .iter()
+                    .map(|units| JsString::from_code_units(units))
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        // Exercise the legacy capability bridge, which previously split
+        // empty separators by Unicode scalars and projected lone surrogates.
+        core.set_reg(
+            0,
+            Value::Str(JsString::from_code_units(&[0xd83d, 0xde00, 0xd800])),
+        );
+        core.set_reg(1, Value::str(""));
+        core.set_reg(2, Value::Int(2));
+        let result = core
+            .call_builtin(
+                "builtin:StringPrototypeSplit",
+                RegRange { start: 0, count: 3 },
+            )
+            .unwrap();
+        assert_eq!(
+            pieces(&core, result),
+            vec![
+                JsString::from_code_units(&[0xd83d]),
+                JsString::from_code_units(&[0xde00]),
+            ]
+        );
+    }
+
+    #[test]
+    fn literal_split_keeps_protocol_and_conversion_order_at_zero_limit() {
+        let source = r#"
+            const log = [];
+            const receiver = { toString() { log.push("receiver"); return "a,b"; } };
+            const separator = {
+                get [Symbol.split]() { log.push("hook"); return undefined; },
+                toString() { log.push("separator"); return ","; }
+            };
+            const limit = { valueOf() { log.push("limit"); return 0; } };
+            const result = String.prototype.split.call(receiver, separator, limit);
+            const observations = [log.join(","), String(result.length)];
+            const marker = {};
+            log.length = 0;
+            separator.toString = function() { log.push("separator"); throw marker; };
+            let caught = false;
+            try { String.prototype.split.call(receiver, separator, limit); }
+            catch (error) { caught = error === marker; }
+            observations.push(String(caught), log.join(","));
+            log.length = 0;
+            limit.valueOf = function() { log.push("limit"); throw marker; };
+            caught = false;
+            try { String.prototype.split.call(receiver, separator, limit); }
+            catch (error) { caught = error === marker; }
+            observations.push(String(caught), log.join(","));
+            observations.join("|");
+        "#;
+        let mut core = core();
+        let result = core.execute(&module(source)).unwrap();
+        assert_eq!(
+            result.value,
+            Value::str(
+                "hook,receiver,limit,separator|0|true|hook,receiver,limit,separator|true|hook,receiver,limit"
+            )
+        );
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+    }
+}
+
+/// Exact, sequential UTF-16 traversal with an admitted rope frontier.
+/// Decoding each flat leaf by byte offset avoids both whole-rope joins and
+/// the sparse-index initialization that repeated indexed reads can trigger.
+struct StringSplitUnits {
+    current: Option<JsString>,
+    offset: usize,
+    second: Option<u16>,
+    pending: Vec<JsString>,
+    charged: u64,
+}
+
+impl StringSplitUnits {
+    fn new(value: &JsString) -> Self {
+        Self {
+            current: Some(value.clone()),
+            offset: 0,
+            second: None,
+            pending: Vec::new(),
+            charged: 0,
+        }
+    }
+
+    fn next(&mut self, core: &mut InterpreterCore) -> Result<Option<u16>, InterpreterError> {
+        loop {
+            core.json_charge_work()?;
+            if let Some(unit) = self.second.take() {
+                return Ok(Some(unit));
+            }
+            let Some(current) = self.current.as_ref() else {
+                return Ok(None);
+            };
+            if let Some([left, right]) = current.unjoined_concat_children() {
+                let required = self.pending.len().checked_add(1).ok_or_else(|| {
+                    core.memory_budget_error(u64::MAX, core.heap_object_count_u32())
+                })?;
+                StringOutputBuffer::grow_vec(
+                    core,
+                    &mut self.pending,
+                    required,
+                    usize::MAX,
+                    &mut self.charged,
+                )?;
+                self.pending.push(right);
+                self.current = Some(left);
+                self.offset = 0;
+                continue;
+            }
+            let unit = if current.is_well_formed() {
+                let text = current.as_str().expect("well-formed split leaf");
+                match text[self.offset..].chars().next() {
+                    Some(scalar) => {
+                        self.offset += scalar.len_utf8();
+                        let mut units = [0; 2];
+                        let encoded = scalar.encode_utf16(&mut units);
+                        self.second = encoded.get(1).copied();
+                        Some(encoded[0])
+                    }
+                    None => None,
+                }
+            } else {
+                // An ill-formed leaf already owns exact units, so this read
+                // neither scans a UTF-8 prefix nor constructs an index.
+                let unit = current.code_unit_at(self.offset);
+                self.offset += usize::from(unit.is_some());
+                unit
+            };
+            if unit.is_some() {
+                return Ok(unit);
+            }
+            self.current = self.pending.pop();
+            self.offset = 0;
+        }
+    }
+
+    fn release(self, core: &mut InterpreterCore) {
+        let charged = self.charged;
+        drop(self);
+        core.json_release_temporary(charged);
+    }
+}
+
 enum RequireResolveSearchPaths {
     Default,
     Directories(Vec<String>),
@@ -3869,6 +4261,133 @@ impl InterpreterCore {
         Ok(pieces)
     }
 
+    fn string_split_emit_piece(
+        &mut self,
+        result: ObjectId,
+        index: usize,
+        output: &mut StringOutputBuffer,
+    ) -> Result<(), InterpreterError> {
+        self.json_charge_work()?;
+        let piece = output.finish(self)?;
+        self.set_object_property(result, index.to_string(), Value::Str(piece))?;
+        // Keep the assembly lease live until the heap owns the piece.
+        std::mem::take(output).release(self);
+        Ok(())
+    }
+
+    /// Split literal strings without materializing the subject or retaining
+    /// discarded result pieces. Pending KMP matches stay in the admitted
+    /// needle; only confirmed content enters the current output buffer.
+    pub(super) fn string_split_literal(
+        &mut self,
+        subject: &JsString,
+        separator: &JsString,
+        limit: usize,
+    ) -> Result<Value, InterpreterError> {
+        self.json_charge_work()?;
+        if limit == 0 {
+            return Ok(Value::Object(self.alloc_array_from_values(&[])?));
+        }
+        let needle_len = separator.utf16_len();
+        if needle_len > subject.utf16_len() {
+            return Ok(Value::Object(
+                self.alloc_array_from_values(&[Value::Str(subject.clone())])?,
+            ));
+        }
+
+        let mut input = StringSplitUnits::new(subject);
+        let mut pattern = StringSplitUnits::new(separator);
+        let mut needle = Vec::new();
+        let mut failure: Vec<usize> = Vec::new();
+        let mut charged = 0;
+        let mut output = StringOutputBuffer::default();
+        let outcome = (|| {
+            let result = self.alloc_array_with_prototype(None)?;
+            let mut count = 0usize;
+            if needle_len == 0 {
+                while count < limit {
+                    let Some(unit) = input.next(self)? else {
+                        break;
+                    };
+                    output.push_units(self, std::iter::once(unit))?;
+                    self.string_split_emit_piece(result, count, &mut output)?;
+                    count += 1;
+                }
+            } else {
+                while let Some(unit) = pattern.next(self)? {
+                    let required = needle.len().checked_add(1).ok_or_else(|| {
+                        self.memory_budget_error(u64::MAX, self.heap_object_count_u32())
+                    })?;
+                    StringOutputBuffer::grow_vec(
+                        self,
+                        &mut needle,
+                        required,
+                        needle_len,
+                        &mut charged,
+                    )?;
+                    StringOutputBuffer::grow_vec(
+                        self,
+                        &mut failure,
+                        required,
+                        needle_len,
+                        &mut charged,
+                    )?;
+                    let mut matched = failure.last().copied().unwrap_or(0);
+                    while matched > 0 && needle[matched] != unit {
+                        self.json_charge_work()?;
+                        matched = failure[matched - 1];
+                    }
+                    if !needle.is_empty() && needle[matched] == unit {
+                        matched += 1;
+                    }
+                    needle.push(unit);
+                    failure.push(matched);
+                }
+
+                let mut matched = 0usize;
+                while let Some(unit) = input.next(self)? {
+                    while matched > 0 && needle[matched] != unit {
+                        self.json_charge_work()?;
+                        let fallback = failure[matched - 1];
+                        output.push_units(self, needle[..matched - fallback].iter().copied())?;
+                        matched = fallback;
+                    }
+                    if needle[matched] == unit {
+                        matched += 1;
+                        if matched == needle_len {
+                            self.string_split_emit_piece(result, count, &mut output)?;
+                            count += 1;
+                            matched = 0;
+                            if count == limit {
+                                break;
+                            }
+                        }
+                    } else {
+                        output.push_units(self, std::iter::once(unit))?;
+                    }
+                }
+                if count < limit {
+                    output.push_units(self, needle[..matched].iter().copied())?;
+                    self.string_split_emit_piece(result, count, &mut output)?;
+                    count += 1;
+                }
+            }
+            self.set_object_property(
+                result,
+                "length".to_string(),
+                Value::Int(i64::try_from(count).unwrap_or(i64::MAX)),
+            )?;
+            Ok(Value::Object(result))
+        })();
+        drop(needle);
+        drop(failure);
+        self.json_release_temporary(charged);
+        input.release(self);
+        pattern.release(self);
+        output.release(self);
+        outcome
+    }
+
     pub(super) fn string_split_impl(
         &mut self,
         module: &Ir3Module,
@@ -3904,50 +4423,20 @@ impl InterpreterCore {
             pieces.truncate(limit);
             return Ok(Value::Object(self.alloc_array_from_values(&pieces)?));
         }
-        let pieces: Vec<JsString> = match separator_value {
-            Value::Undefined => vec![this_str.clone()],
+        match separator_value {
+            Value::Undefined => {
+                Ok(Value::Object(self.alloc_array_from_values(&[
+                    Value::Str(this_str.clone()),
+                ])?))
+            }
             separator_value => {
                 let separator = match separator_value {
                     Value::Str(s) => s,
                     other => JsString::from(self.value_to_string(&other)),
                 };
-                let units = this_str.code_units_vec();
-                let needle = separator.code_units_vec();
-                if needle.is_empty() {
-                    units
-                        .iter()
-                        .map(|unit| JsString::from_code_units(std::slice::from_ref(unit)))
-                        .collect()
-                } else {
-                    let mut split_pieces = Vec::new();
-                    let mut piece_start = 0usize;
-                    let mut cursor = 0usize;
-                    while cursor + needle.len() <= units.len() {
-                        if units[cursor..cursor + needle.len()] == needle[..] {
-                            split_pieces
-                                .push(JsString::from_code_units(&units[piece_start..cursor]));
-                            cursor += needle.len();
-                            piece_start = cursor;
-                        } else {
-                            cursor += 1;
-                        }
-                    }
-                    split_pieces.push(JsString::from_code_units(&units[piece_start..]));
-                    split_pieces
-                }
+                self.string_split_literal(this_str, &separator, limit)
             }
-        };
-        let pieces = &pieces[..pieces.len().min(limit)];
-        let result = self.alloc_array_with_prototype(None)?;
-        for (index, piece) in pieces.iter().enumerate() {
-            self.set_object_property(result, index.to_string(), Value::Str(piece.clone()))?;
         }
-        self.set_object_property(
-            result,
-            "length".to_string(),
-            Value::Int(i64::try_from(pieces.len()).unwrap_or(i64::MAX)),
-        )?;
-        Ok(Value::Object(result))
     }
 
     pub(super) fn string_includes_impl(

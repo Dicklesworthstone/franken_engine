@@ -7053,9 +7053,9 @@ fn emit_exact_nested_capture_scope(
     function_binding_registers: &mut BTreeMap<BindingId, Reg>,
     function_capture_names: &BTreeMap<BindingId, String>,
     register_cursor: &mut Reg,
+    registers: &mut StatementRegisters,
     names: &[String],
-    body_ids: &[BindingId],
-    outer_ids: &[BindingId],
+    (body_ids, outer_ids): (&[BindingId], &[BindingId]),
 ) -> Result<bool, LoweringPipelineError> {
     if names.len() != body_ids.len() || names.len() != outer_ids.len() {
         return Err(LoweringPipelineError::InvariantViolation {
@@ -7089,7 +7089,7 @@ fn emit_exact_nested_capture_scope(
             Some(
                 *function_binding_registers
                     .entry(*outer_id)
-                    .or_insert_with(|| alloc_register(register_cursor)),
+                    .or_insert_with(|| registers.pin(*outer_id, register_cursor)),
             )
         };
         sources.push((name, source));
@@ -7399,6 +7399,14 @@ fn lower_ir2_to_ir3_internal(
         }
     }
 
+    let mut registers = StatementRegisters::plan(
+        &mut register_cursor,
+        ir2.ops
+            .iter()
+            .filter(|op| op.effect != EffectBoundary::HostcallEffect)
+            .map(|op| &op.inner),
+        |id| !scoped_binding_ids.contains(id),
+    );
     for op in &ir2.ops {
         if matches!(op.effect, EffectBoundary::HostcallEffect) {
             let capability = op
@@ -7500,7 +7508,7 @@ fn lower_ir2_to_ir3_internal(
                 } else {
                     let source_reg = *binding_registers
                         .entry(*binding_id)
-                        .or_insert_with(|| alloc_register(&mut register_cursor));
+                        .or_insert_with(|| registers.pin(*binding_id, &mut register_cursor));
                     let dst = alloc_register(&mut register_cursor);
                     ir3.instructions.push(Ir3Instruction::Move {
                         dst,
@@ -7540,7 +7548,7 @@ fn lower_ir2_to_ir3_internal(
                 } else {
                     let dst = *binding_registers
                         .entry(*binding_id)
-                        .or_insert_with(|| alloc_register(&mut register_cursor));
+                        .or_insert_with(|| registers.pin(*binding_id, &mut register_cursor));
                     ir3.instructions.push(Ir3Instruction::Move { dst, src });
                     value_stack.push(dst);
                 }
@@ -7687,6 +7695,9 @@ fn lower_ir2_to_ir3_internal(
                         dst: 0,
                         src: register,
                     });
+                    if value_stack.is_empty() && iterator_cleanup_labels.is_empty() {
+                        registers.finish_statement(&mut register_cursor);
+                    }
                 } else {
                     ir3.instructions.push(Ir3Instruction::Move {
                         dst: register,
@@ -7837,7 +7848,7 @@ fn lower_ir2_to_ir3_internal(
                 }
                 let dst = *binding_registers
                     .entry(*binding_id)
-                    .or_insert_with(|| alloc_register(&mut register_cursor));
+                    .or_insert_with(|| registers.pin(*binding_id, &mut register_cursor));
                 let src = value_stack.pop().unwrap_or(0);
                 match operator {
                     AssignmentOperator::Assign => {
@@ -7958,8 +7969,8 @@ fn lower_ir2_to_ir3_internal(
                     value_stack.push(dst);
                 }
                 if iterator_cleanup_labels
-                    .get(id)
-                    .is_some_and(|expected| value_stack.last() == Some(expected))
+                    .remove(id)
+                    .is_some_and(|expected| value_stack.last() == Some(&expected))
                 {
                     value_stack.pop();
                 }
@@ -8357,7 +8368,7 @@ fn lower_ir2_to_ir3_internal(
                 }
                 let dst = *binding_registers
                     .entry(*binding_id)
-                    .or_insert_with(|| alloc_register(&mut register_cursor));
+                    .or_insert_with(|| registers.pin(*binding_id, &mut register_cursor));
                 let runtime_free_vars: Vec<String> = free_vars
                     .iter()
                     .zip(free_var_outer_ids.iter())
@@ -8945,7 +8956,7 @@ fn lower_ir2_to_ir3_internal(
     ir3.function_table.push(Ir3FunctionDesc {
         entry: 0,
         arity: 0,
-        frame_size: register_cursor.max(1),
+        frame_size: registers.frame_size(register_cursor),
         name: Some("main".to_string()),
         is_generator: false,
         rest_param_index: None,
@@ -9172,6 +9183,14 @@ fn lower_ir2_to_ir3_internal(
         // Borrowing `&'a Ir1Op` avoids cloning nested function bodies on every
         // deferred emission (bd-qzf31).
         let body_ir2_ops = classify_and_infer_ir1_body_flow(body_ops);
+        let mut fn_registers = StatementRegisters::plan(
+            &mut fn_reg,
+            body_ir2_ops
+                .iter()
+                .filter(|op| op.effect != EffectBoundary::HostcallEffect)
+                .map(|op| op.inner),
+            |id| !fn_binding_regs.contains_key(id) && !function_capture_names.contains_key(id),
+        );
         for ir2_op in &body_ir2_ops {
             let body_ir1 = ir2_op.inner;
             // An explicit source return is encoded as `[value, Pop, Return]`.
@@ -9290,7 +9309,7 @@ fn lower_ir2_to_ir3_internal(
                     } else {
                         let src = *fn_binding_regs
                             .entry(*binding_id)
-                            .or_insert_with(|| alloc_register(&mut fn_reg));
+                            .or_insert_with(|| fn_registers.pin(*binding_id, &mut fn_reg));
                         let dst = alloc_register(&mut fn_reg);
                         ir3.instructions.push(Ir3Instruction::Move { dst, src });
                         fn_value_stack.push(dst);
@@ -9335,7 +9354,7 @@ fn lower_ir2_to_ir3_internal(
                     }
                     let dst = *fn_binding_regs
                         .entry(*binding_id)
-                        .or_insert_with(|| alloc_register(&mut fn_reg));
+                        .or_insert_with(|| fn_registers.pin(*binding_id, &mut fn_reg));
                     let src = fn_value_stack.pop().unwrap_or(0);
                     ir3.instructions.push(Ir3Instruction::Move { dst, src });
                     fn_value_stack.push(dst);
@@ -9440,8 +9459,8 @@ fn lower_ir2_to_ir3_internal(
                     // stack stays balanced (bd-ddloz; mirrors the
                     // top-level pass).
                     if fn_iterator_cleanup_labels
-                        .get(id)
-                        .is_some_and(|expected| fn_value_stack.last() == Some(expected))
+                        .remove(id)
+                        .is_some_and(|expected| fn_value_stack.last() == Some(&expected))
                     {
                         fn_value_stack.pop();
                     }
@@ -9538,6 +9557,11 @@ fn lower_ir2_to_ir3_internal(
                         // r0); only this deferred function-body loop changes. The
                         // engine lane already discards here (bd-62un6).
                         fn_last_popped = Some(reg);
+                        // Return consumes this saved slot immediately, before
+                        // emitting any instruction that could overwrite it.
+                        if fn_value_stack.is_empty() && fn_iterator_cleanup_labels.is_empty() {
+                            fn_registers.finish_statement(&mut fn_reg);
+                        }
                     }
                 }
                 Ir1Op::AssignOp {
@@ -9594,7 +9618,7 @@ fn lower_ir2_to_ir3_internal(
                     }
                     let dst = *fn_binding_regs
                         .entry(*binding_id)
-                        .or_insert_with(|| alloc_register(&mut fn_reg));
+                        .or_insert_with(|| fn_registers.pin(*binding_id, &mut fn_reg));
                     if *operator == AssignmentOperator::Assign {
                         ir3.instructions.push(Ir3Instruction::Move { dst, src });
                     } else {
@@ -10004,7 +10028,7 @@ fn lower_ir2_to_ir3_internal(
                 } if !inner_body.is_empty() => {
                     let dst = *fn_binding_regs
                         .entry(*inner_bid)
-                        .or_insert_with(|| alloc_register(&mut fn_reg));
+                        .or_insert_with(|| fn_registers.pin(*inner_bid, &mut fn_reg));
                     let inner_runtime_fv: Vec<String> = inner_fv
                         .iter()
                         .zip(inner_fv_outer_ids.iter())
@@ -10028,9 +10052,9 @@ fn lower_ir2_to_ir3_internal(
                         &mut fn_binding_regs,
                         &function_capture_names,
                         &mut fn_reg,
+                        &mut fn_registers,
                         &inner_runtime_fv,
-                        inner_fv_ids,
-                        inner_fv_outer_ids,
+                        (inner_fv_ids, inner_fv_outer_ids),
                     )?;
                     deferred_functions.push(DeferredFunction {
                         body_ops: inner_body.as_slice(),
@@ -10131,9 +10155,9 @@ fn lower_ir2_to_ir3_internal(
                         &mut fn_binding_regs,
                         &function_capture_names,
                         &mut fn_reg,
+                        &mut fn_registers,
                         &inner_runtime_fv,
-                        inner_fv_ids,
-                        inner_fv_outer_ids,
+                        (inner_fv_ids, inner_fv_outer_ids),
                     )?;
                     deferred_functions.push(DeferredFunction {
                         body_ops: inner_body.as_slice(),
@@ -10618,7 +10642,7 @@ fn lower_ir2_to_ir3_internal(
         ir3.function_table.push(Ir3FunctionDesc {
             entry,
             arity,
-            frame_size: fn_reg.max(1),
+            frame_size: fn_registers.frame_size(fn_reg),
             name: fn_name.map(str::to_string),
             is_generator: fn_is_generator,
             rest_param_index: fn_rest_param_index,
@@ -14923,6 +14947,66 @@ fn push_constant(pool: &mut Vec<JsString>, value: impl Into<JsString>) -> u32 {
 
     pool.push(value);
     u32::try_from(pool.len() - 1).unwrap_or(u32::MAX)
+}
+
+// Only a Pop that empties the value stack releases expression temporaries.
+// In particular an enclosing iterator, switch discriminant, or expression
+// operand prevents a nested Pop from reclaiming its slot. Bindings are still
+// created lazily so forward and cyclic closure captures retain their semantics.
+struct StatementRegisters {
+    reserved: BTreeMap<BindingId, Reg>,
+    pinned_end: Reg,
+    high_water: Reg,
+}
+
+impl StatementRegisters {
+    fn plan<'a>(
+        cursor: &mut Reg,
+        ops: impl Iterator<Item = &'a Ir1Op>,
+        is_local: impl Fn(&BindingId) -> bool,
+    ) -> Self {
+        // Reserve definitely register-backed locals below expression scratch.
+        // Publishing them in the live binding map still waits until first use,
+        // preserving whether a forward capture can see an initialized binding.
+        let mut reserved = BTreeMap::new();
+        for op in ops {
+            if let Ir1Op::LoadBinding { binding_id }
+            | Ir1Op::StoreBinding { binding_id }
+            | Ir1Op::AssignOp { binding_id, .. } = op
+                && is_local(binding_id)
+            {
+                reserved
+                    .entry(*binding_id)
+                    .or_insert_with(|| alloc_register(cursor));
+            }
+        }
+        Self {
+            reserved,
+            pinned_end: *cursor,
+            high_water: *cursor,
+        }
+    }
+
+    fn pin(&mut self, id: BindingId, cursor: &mut Reg) -> Reg {
+        if let Some(register) = self.reserved.remove(&id) {
+            return register;
+        }
+        // A newly encountered binding can be read before its first store, or
+        // reached only on one arm of a branch. Give it a never-used slot.
+        *cursor = (*cursor).max(self.high_water);
+        let register = alloc_register(cursor);
+        self.pinned_end = *cursor;
+        register
+    }
+
+    fn finish_statement(&mut self, cursor: &mut Reg) {
+        self.high_water = self.high_water.max(*cursor);
+        *cursor = self.pinned_end;
+    }
+
+    fn frame_size(&self, cursor: Reg) -> Reg {
+        self.high_water.max(cursor).max(1)
+    }
 }
 
 fn alloc_register(cursor: &mut Reg) -> Reg {

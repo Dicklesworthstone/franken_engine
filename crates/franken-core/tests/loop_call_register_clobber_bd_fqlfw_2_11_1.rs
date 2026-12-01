@@ -103,3 +103,34 @@ fn control_bare_call_still_works() {
     let src = "function add(a,b){return a+b;} add(2,3);";
     assert_eq!(completion(src), Value::Int(5));
 }
+
+#[test]
+fn sequential_statements_share_temporaries_but_keep_module_and_function_bindings() {
+    let statements = "sum = sum + 1;".repeat(100);
+    let source = format!(
+        "var sum = 1; {statements} var outer = sum; \
+         function count(start) {{ var sum = start; {statements} return sum; }} \
+         outer + count(2);"
+    );
+    assert_eq!(completion(&source), Value::Int(203));
+}
+
+#[test]
+fn statement_temporaries_preserve_control_flow_captures_and_completion() {
+    let statements = "total = total + 1;".repeat(70);
+    let source = format!(
+        "function make(start) {{ var total = start; \
+         function read() {{ return total; }} \
+         {statements} \
+         for (var i = 0; i < 3; i++) {{ \
+             try {{ switch (i) {{ case 1: throw 7; default: total += i; }} }} \
+             catch (err) {{ total += err; }} finally {{ total += 1; }} \
+         }} return read; }} make(5)();"
+    );
+    let first = run(&source);
+    let replay = run(&source);
+    assert_eq!(first.value, Value::Int(87));
+    assert_eq!(first.value, replay.value);
+    assert_eq!(first.completion_label, replay.completion_label);
+    assert_eq!(first.witness_events, replay.witness_events);
+}

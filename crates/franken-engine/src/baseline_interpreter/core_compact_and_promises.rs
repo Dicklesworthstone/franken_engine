@@ -6175,14 +6175,14 @@ impl InterpreterCore {
         let mut current = value.clone();
         for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
             let next = match &current {
-                // A proxy answers [[GetPrototypeOf]] through its trap or its
-                // target (ES2020 9.5.1): `new Proxy([], {}) instanceof Array`.
-                Value::Object(id) if self.active_proxy_record(*id)?.is_some() => {
-                    self.object_get_prototype(module, *id, 0)?
+                // Membership observes [[GetPrototypeOf]], including callable
+                // Proxy traps, revocation and the provenance of ordinary links.
+                Value::Object(id) => self.object_get_prototype(module, *id, 0)?,
+                Value::BuiltinFunction(builtin)
+                    if builtin.kind == BuiltinFunctionKind::CallableProxy =>
+                {
+                    self.object_get_prototype(module, Self::callable_proxy_record_id(builtin)?, 0)?
                 }
-                Value::Object(id) => self
-                    .observable_prototype_of(*id)
-                    .map_or(Value::Null, Value::Object),
                 callable if callable.is_callable() => {
                     self.function_value_prototype(module, callable)?
                 }

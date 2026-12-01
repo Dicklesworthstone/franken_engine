@@ -1296,18 +1296,15 @@ impl InterpreterCore {
                 got: value.type_name().to_string(),
             });
         }
-        // A string iterates with String.prototype's @@iterator, which `get_v`
-        // does not reach on a primitive.
+        // GetMethod observes String.prototype too, retaining the primitive as
+        // the getter/call receiver and honoring replacement or missing hooks.
         self.clear_pending_hostcall_result_label();
-        let method = if matches!(value, Value::Str(_)) {
-            Value::BuiltinFunction(BuiltinFunction::string_iterator())
-        } else {
-            self.get_v(
-                module,
-                &value,
-                &RuntimePropertyKey::Symbol(WellKnownSymbol::Iterator.id()),
-            )?
-        };
+        let method = self.get_v(
+            module,
+            &value,
+            &RuntimePropertyKey::Symbol(WellKnownSymbol::Iterator.id()),
+        )?;
+        self.observe_scoped_callback_result()?;
         if let Some(get_label) = self.take_pending_hostcall_result_label() {
             label = label.join(&get_label);
         }
@@ -1322,6 +1319,8 @@ impl InterpreterCore {
                 (label != Label::Public).then(|| label.clone()),
             )?;
             label = label.join(&iter_call_label);
+            self.join_pending_array_result_label(&iter_call_label)?;
+            self.observe_scoped_callback_result()?;
             iter
         };
         if !iterator.is_object_like() {
@@ -1332,6 +1331,7 @@ impl InterpreterCore {
         }
         self.clear_pending_hostcall_result_label();
         let next = self.iterator_direct_next(module, &iterator)?;
+        self.observe_scoped_callback_result()?;
         if let Some(next_label) = self.take_pending_hostcall_result_label() {
             label = label.join(&next_label);
         }
@@ -1340,12 +1340,13 @@ impl InterpreterCore {
 
     /// Whether `value` inherits from %IteratorPrototype% (OrdinaryHasInstance
     /// with %Iterator%).
-    fn inherits_iterator_prototype(&self, value: &Value) -> bool {
-        match value {
-            Value::Iterator(_) | Value::Generator(_) => true,
-            Value::Object(id) => self.chain_reaches_canonical_prototype(*id, ITERATOR_PROTOTYPE),
-            _ => false,
-        }
+    fn inherits_iterator_prototype(
+        &mut self,
+        module: &Ir3Module,
+        value: &Value,
+    ) -> Result<bool, InterpreterError> {
+        let prototype = self.ensure_builtin_prototype(ITERATOR_PROTOTYPE)?;
+        self.value_prototype_chain_contains(Some(module), value, &Value::Object(prototype))
     }
 
     /// Iterator.from(O): the iterator itself when it already inherits from
@@ -1356,39 +1357,53 @@ impl InterpreterCore {
         object: Value,
         call_label: &Label,
     ) -> Result<Value, InterpreterError> {
-        let (iterator, next, label) =
-            self.iterator_flattenable(module, object, true, call_label)?;
-        if self.inherits_iterator_prototype(&iterator) {
-            if label != Label::Public {
-                if let Value::Object(iter_id) = iterator {
-                    self.join_object_mutation_label(iter_id, &label)?;
+        // Hook lookup, calling it, reading next and testing the prototype
+        // chain form one observable operation. Keep their labels across later
+        // public callbacks and retain them on both normal and abrupt exits.
+        let observation = self.begin_property_observation([])?;
+        let outcome = (|| {
+            let call_context =
+                self.clone_dominant_label_with_temporary_budget(call_label, &Label::Public, 0)?;
+            self.json_observe_label(call_context)?;
+            let (iterator, next, label) =
+                self.iterator_flattenable(module, object, true, call_label)?;
+            self.json_observe_label(label)?;
+            let inherits = self.inherits_iterator_prototype(module, &iterator)?;
+            self.observe_scoped_callback_result()?;
+            let label = self.json_parse_context_label()?;
+            if inherits {
+                if label != Label::Public {
+                    if let Value::Object(iter_id) = iterator {
+                        self.join_object_mutation_label(iter_id, &label)?;
+                    }
+                    self.replace_pending_hostcall_result_label(Some(label))?;
                 }
+                return Ok(iterator);
+            }
+            let prototype = self.ensure_builtin_prototype(WRAP_FOR_VALID_ITERATOR_PROTOTYPE)?;
+            let wrapper = self.alloc_object_with_prototype(Some(prototype))?;
+            self.set_host_slots(
+                wrapper,
+                HostObjectSlots::IteratorHelper(IteratorHelperSlots {
+                    kind: IteratorHelperKind::Wrap,
+                    iterated: iterator,
+                    next,
+                    callback: Value::Undefined,
+                    counter: 0,
+                    remaining: Value::Undefined,
+                    inner: Value::Undefined,
+                    inner_next: Value::Undefined,
+                    done: false,
+                    running: false,
+                }),
+            )?;
+            if label != Label::Public {
+                self.join_object_mutation_label(wrapper, &label)?;
                 self.replace_pending_hostcall_result_label(Some(label))?;
             }
-            return Ok(iterator);
-        }
-        let prototype = self.ensure_builtin_prototype(WRAP_FOR_VALID_ITERATOR_PROTOTYPE)?;
-        let wrapper = self.alloc_object_with_prototype(Some(prototype))?;
-        self.set_host_slots(
-            wrapper,
-            HostObjectSlots::IteratorHelper(IteratorHelperSlots {
-                kind: IteratorHelperKind::Wrap,
-                iterated: iterator,
-                next,
-                callback: Value::Undefined,
-                counter: 0,
-                remaining: Value::Undefined,
-                inner: Value::Undefined,
-                inner_next: Value::Undefined,
-                done: false,
-                running: false,
-            }),
-        )?;
-        if label != Label::Public {
-            self.join_object_mutation_label(wrapper, &label)?;
-            self.replace_pending_hostcall_result_label(Some(label))?;
-        }
-        Ok(Value::Object(wrapper))
+            Ok(Value::Object(wrapper))
+        })();
+        self.finish_property_read_observation(observation, outcome)
     }
 
     /// Collect a toArray list with its native storage admitted across every

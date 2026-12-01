@@ -4,9 +4,9 @@
 //! abstract `Iterator` constructor, `Iterator.from`, and the lazy (`map`,
 //! `filter`, `take`, `drop`, `flatMap`) and eager (`reduce`, `toArray`,
 //! `forEach`, `some`, `every`, `find`) methods of %IteratorPrototype%.
-//! Expected lines are Node v22.2.0's output for the same programs, captured
-//! programmatically (Bun 1.4.2 prints the same lines except for the two
-//! constructor error messages).
+//! Original smoke-test lines are Node v22.2.0's output for the same programs,
+//! captured programmatically (Bun 1.4.2 prints the same lines except for the
+//! two constructor error messages). Later protocol cases name their oracle.
 
 use frankenengine_engine::HybridRouter;
 
@@ -86,4 +86,400 @@ fn argument_errors() {
             "1 3"
         ]
     );
+}
+
+#[test]
+// Expected string-hook lines checked against the session's native V8 runtime.
+fn iterator_from_observes_string_iterator_hooks() {
+    let source = r#"
+const descriptor = Object.getOwnPropertyDescriptor(String.prototype, Symbol.iterator);
+const events = [];
+try {
+  Object.defineProperty(String.prototype, Symbol.iterator, {
+    configurable: true,
+    get: function() {
+      'use strict';
+      events.push('get:' + typeof this + ':' + this);
+      return function() {
+        'use strict';
+        events.push('call:' + typeof this + ':' + this);
+        let done = false;
+        return {
+          get next() {
+            events.push('next');
+            return function() {
+              if (done) return { done: true };
+              done = true;
+              return { value: 'custom', done: false };
+            };
+          }
+        };
+      };
+    }
+  });
+  console.log(Iterator.from('ab').toArray().join('|'), events.join('/'));
+  const failures = [];
+  for (const hook of [undefined, null, 1, {}]) {
+    Object.defineProperty(String.prototype, Symbol.iterator, {
+      configurable: true, writable: true, value: hook
+    });
+    try { Iterator.from('ab'); failures.push('missed'); }
+    catch (error) { failures.push(error.constructor.name); }
+  }
+  delete String.prototype[Symbol.iterator];
+  try { Iterator.from('ab'); failures.push('missed'); }
+  catch (error) { failures.push(error.constructor.name); }
+  console.log(failures.join('/'));
+  const marker = {};
+  Object.defineProperty(String.prototype, Symbol.iterator, {
+    configurable: true, get() { throw marker; }
+  });
+  try { Iterator.from('ab'); }
+  catch (error) { console.log(error === marker); }
+  Object.defineProperty(String.prototype, Symbol.iterator, {
+    configurable: true, value() { return 1; }
+  });
+  try { Iterator.from('ab'); }
+  catch (error) { console.log(error.constructor.name); }
+} finally {
+  Object.defineProperty(String.prototype, Symbol.iterator, descriptor);
+}
+console.log(Iterator.from('a😀').toArray().join('|'));
+"#;
+    assert_eq!(
+        console_output(source),
+        [
+            "custom get:string:ab/call:string:ab/next",
+            "TypeError/TypeError/TypeError/TypeError/TypeError",
+            "true",
+            "TypeError",
+            "a|😀",
+        ]
+    );
+}
+
+#[test]
+// Expected prototype-trap lines checked against the session's native V8 runtime.
+fn iterator_from_observes_object_and_callable_proxy_prototypes() {
+    let source = r#"
+const events = [];
+let proxy;
+const target = {
+  [Symbol.iterator]() { events.push('iterator:' + (this === proxy)); return this; },
+  get next() { events.push('next'); return function() { return { done: true }; }; }
+};
+proxy = new Proxy(target, {
+  get(object, key, receiver) {
+    events.push(key === Symbol.iterator ? 'get:iterator' : 'get:' + key);
+    return Reflect.get(object, key, receiver);
+  },
+  getPrototypeOf() { events.push('prototype'); return Iterator.prototype; }
+});
+console.log(Iterator.from(proxy) === proxy, events.join('/'));
+let calls = 0;
+function callableTarget() {}
+callableTarget.next = function() { return { done: true }; };
+const callable = new Proxy(callableTarget, {
+  getPrototypeOf() { calls++; return Iterator.prototype; }
+});
+console.log(Iterator.from(callable) === callable, calls);
+console.log(Iterator.prototype.isPrototypeOf(callable), callable instanceof Iterator, calls);
+Object.setPrototypeOf(callableTarget, Iterator.prototype);
+console.log(Iterator.from(callableTarget) === callableTarget);
+"#;
+    assert_eq!(
+        console_output(source),
+        [
+            "true get:iterator/iterator:true/get:next/next/prototype",
+            "true 1",
+            "true true 3",
+            "true",
+        ]
+    );
+}
+
+#[test]
+// Expected abrupt-completion lines checked against the session's native V8 runtime.
+fn iterator_from_propagates_prototype_trap_failures_after_next() {
+    let source = r#"
+const marker = {};
+const events = [];
+const target = {
+  get next() { events.push('next'); return function() { return { done: true }; }; },
+  get return() { events.push('return'); return function() { return {}; }; }
+};
+const proxy = new Proxy(target, {
+  getPrototypeOf() { events.push('prototype'); throw marker; }
+});
+try { Iterator.from(proxy); }
+catch (error) { console.log(error === marker, events.join('/')); }
+const invalid = new Proxy({next() { return { done: true }; }}, {
+  getPrototypeOf() { return 1; }
+});
+try { Iterator.from(invalid); }
+catch (error) { console.log(error.constructor.name); }
+const fixed = Object.preventExtensions({next() { return { done: true }; }});
+const inconsistent = new Proxy(fixed, {getPrototypeOf() { return Iterator.prototype; }});
+try { Iterator.from(inconsistent); }
+catch (error) { console.log(error.constructor.name); }
+let revocable;
+revocable = Proxy.revocable({
+  get next() { revocable.revoke(); return function() { return { done: true }; }; }
+}, {});
+try { Iterator.from(revocable.proxy); }
+catch (error) { console.log(error.constructor.name); }
+let prototypeCalls = 0;
+const nextThrows = new Proxy({get next() { throw marker; }}, {
+  getPrototypeOf() { prototypeCalls++; return Iterator.prototype; }
+});
+try { Iterator.from(nextThrows); }
+catch (error) { console.log(error === marker, prototypeCalls); }
+function callableTarget() {}
+callableTarget.next = function() { return { done: true }; };
+const callable = new Proxy(callableTarget, {getPrototypeOf() { throw marker; }});
+try { Iterator.from(callable); }
+catch (error) { console.log(error === marker); }
+"#;
+    assert_eq!(
+        console_output(source),
+        [
+            "true next/prototype",
+            "TypeError",
+            "TypeError",
+            "TypeError",
+            "true 0",
+            "true",
+        ]
+    );
+}
+
+#[test]
+// Expected prototype-mutation lines checked against the session's native V8 runtime.
+fn iterator_from_respects_changed_exotic_prototypes_and_excludes_self() {
+    let source = r#"
+const arrayIterator = [7].values();
+Object.defineProperty(arrayIterator, 'next', {value: arrayIterator.next});
+Object.setPrototypeOf(arrayIterator, null);
+const arrayWrapper = Iterator.from(arrayIterator);
+console.log(arrayWrapper !== arrayIterator, arrayWrapper.next().value, arrayWrapper.next().done);
+const generator = (function*() { yield 9; })();
+Object.defineProperty(generator, 'next', {value: generator.next});
+Object.setPrototypeOf(generator, null);
+const generatorWrapper = Iterator.from(generator);
+console.log(generatorWrapper !== generator, generatorWrapper.next().value, generatorWrapper.next().done);
+Object.defineProperty(Iterator.prototype, 'next', {
+  configurable: true, value() { return { value: 11, done: false }; }
+});
+try {
+  const wrapper = Iterator.from(Iterator.prototype);
+  console.log(wrapper !== Iterator.prototype, wrapper.next().value);
+} finally {
+  delete Iterator.prototype.next;
+}
+const iterator = [13].values();
+Object.defineProperty(Iterator, Symbol.hasInstance, {
+  configurable: true, value() { throw 'not OrdinaryHasInstance'; }
+});
+try { console.log(Iterator.from(iterator) === iterator); }
+finally { delete Iterator[Symbol.hasInstance]; }
+"#;
+    assert_eq!(
+        console_output(source),
+        ["true 7 true", "true 9 true", "true 11", "true",]
+    );
+}
+
+#[test]
+// Values checked against session V8; this native engine test also asserts labels and GC accounting.
+fn iterator_from_retains_hook_and_prototype_labels_on_success_and_failure() {
+    use frankenengine_engine::ast::ParseGoal;
+    use frankenengine_engine::baseline_interpreter::{InterpreterConfig, InterpreterCore, Value};
+    use frankenengine_engine::capability::RuntimeCapability;
+    use frankenengine_engine::ifc_artifacts::Label;
+    use frankenengine_engine::ir_contract::{Ir0Module, Ir3Instruction};
+    use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+    use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
+
+    // The public iterators and callbacks exist before the labelled write.
+    // Only the callback's later read can introduce the secret observation.
+    let cases = [
+        (
+            r#"
+const state = {value: 1};
+const iterator = {next() {return {value: 17, done: false};}};
+const method = function() {return iterator;};
+const descriptor = Object.getOwnPropertyDescriptor(String.prototype, Symbol.iterator);
+Object.defineProperty(String.prototype, Symbol.iterator, {
+  configurable: true, get() {return state.value ? method : null;}
+});
+state.value = '__iterator_from_payload__';
+let result;
+try {result = Iterator.from('public').next().value;}
+finally {Object.defineProperty(String.prototype, Symbol.iterator, descriptor);}
+result;
+"#,
+            Value::Int(1),
+            Value::Int(17),
+        ),
+        (
+            r#"
+const state = {value: 1};
+const method = function() {return {next() {return {done: true};}};};
+const descriptor = Object.getOwnPropertyDescriptor(String.prototype, Symbol.iterator);
+Object.defineProperty(String.prototype, Symbol.iterator, {
+  configurable: true, get() {return state.value ? method : null;}
+});
+state.value = '__iterator_from_payload__';
+let result = 'missed';
+try {Iterator.from('public');}
+catch (error) {result = error.constructor.name;}
+finally {Object.defineProperty(String.prototype, Symbol.iterator, descriptor);}
+result;
+"#,
+            Value::Int(0),
+            Value::str("TypeError"),
+        ),
+        (
+            r#"
+const state = {value: 1};
+const iterator = {get next() {throw 'public';}};
+const method = function() {return iterator;};
+const descriptor = Object.getOwnPropertyDescriptor(String.prototype, Symbol.iterator);
+Object.defineProperty(String.prototype, Symbol.iterator, {
+  configurable: true, get() {return state.value ? method : null;}
+});
+state.value = '__iterator_from_payload__';
+let result = 'missed';
+try {Iterator.from('public');}
+catch (error) {result = error;}
+finally {Object.defineProperty(String.prototype, Symbol.iterator, descriptor);}
+result;
+"#,
+            Value::Int(1),
+            Value::str("public"),
+        ),
+        (
+            r#"
+const state = {value: 1};
+const target = {next() {return {value: 19, done: false};}};
+const proxy = new Proxy(target, {
+  getPrototypeOf() {return state.value ? Iterator.prototype : null;}
+});
+state.value = '__iterator_from_payload__';
+Iterator.from(proxy) === proxy;
+"#,
+            Value::Int(1),
+            Value::Bool(true),
+        ),
+        (
+            r#"
+const state = {value: 1};
+const target = {next() {return {value: 19, done: false};}};
+const proxy = new Proxy(target, {
+  getPrototypeOf() {return state.value ? Iterator.prototype : null;}
+});
+state.value = '__iterator_from_payload__';
+Iterator.from(proxy).next().value;
+"#,
+            Value::Int(0),
+            Value::Int(19),
+        ),
+        (
+            r#"
+const state = {value: 1};
+function target() {}
+target.next = function() {return {done: true};};
+const proxy = new Proxy(target, {
+  getPrototypeOf() {return state.value ? Iterator.prototype : null;}
+});
+state.value = '__iterator_from_payload__';
+Iterator.from(proxy) === proxy;
+"#,
+            Value::Int(1),
+            Value::Bool(true),
+        ),
+        (
+            r#"
+const state = {value: 1};
+const target = {next() {return {done: true};}};
+const proxy = new Proxy(target, {
+  getPrototypeOf() {if (state.value) throw 'public'; return null;}
+});
+state.value = '__iterator_from_payload__';
+let result = 'missed';
+try {Iterator.from(proxy);}
+catch (error) {result = error;}
+result;
+"#,
+            Value::Int(1),
+            Value::str("public"),
+        ),
+    ];
+    const INPUT_REGISTER: u32 = 255;
+    for mut config in [
+        InterpreterConfig::quickjs_defaults(),
+        InterpreterConfig::v8_defaults(),
+    ] {
+        config.granted_capabilities = [
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+            RuntimeCapability::Builtin,
+        ]
+        .into_iter()
+        .collect();
+        for (source, input, expected) in &cases {
+            let tree = CanonicalEs2020Parser
+                .parse_with_options(
+                    ParserSource {
+                        label: "iterator-from-provenance.js".into(),
+                        text: (*source).into(),
+                    },
+                    ParseGoal::Script,
+                    &ParserOptions::default(),
+                )
+                .expect("iterator provenance program parses");
+            let mut module = lower_ir0_to_ir3(
+                &Ir0Module::from_syntax_tree(tree, "iterator-from-provenance.js"),
+                &LoweringContext::new("iterator-from", "iterator-decision", "iterator-policy"),
+            )
+            .expect("iterator provenance program lowers")
+            .ir3;
+            if let Some(main) = module.function_table.first_mut() {
+                main.frame_size = main.frame_size.max(INPUT_REGISTER + 1);
+            }
+            let mut replacements = 0;
+            for instruction in &mut module.instructions {
+                if let Ir3Instruction::LoadStr { dst, pool_index } = *instruction
+                    && module.constant_pool[pool_index as usize].as_str()
+                        == Some("__iterator_from_payload__")
+                {
+                    *instruction = Ir3Instruction::Move {
+                        dst,
+                        src: INPUT_REGISTER,
+                    };
+                    replacements += 1;
+                }
+            }
+            assert_eq!(replacements, 1, "only the later state write is labelled");
+            for label in [Label::Public, Label::Secret] {
+                for interval in [None, Some(1), Some(7)] {
+                    let mut core = InterpreterCore::new(config.clone(), "iterator-from-provenance");
+                    core.seed_register(INPUT_REGISTER, input.clone()).unwrap();
+                    core.set_register_label(INPUT_REGISTER, label.clone())
+                        .unwrap();
+                    core.set_gc_stress_interval(interval);
+                    let result = core.execute(&module).unwrap_or_else(|error| {
+                        panic!("iterator provenance execution failed: {error}\n{source}")
+                    });
+                    assert_eq!(&result.value, expected, "{source}");
+                    assert_eq!(result.completion_label, label, "{source}");
+                    assert_eq!(
+                        core.estimated_memory_bytes(),
+                        core.recompute_estimated_memory_bytes(),
+                        "observation scopes must release their accounting: {source}"
+                    );
+                }
+            }
+        }
+    }
 }

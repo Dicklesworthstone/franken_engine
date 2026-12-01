@@ -825,3 +825,59 @@ fn file_backed_require_and_resolve_preserve_package_failure_codes() {
         ],
     );
 }
+
+#[test]
+fn broken_nearest_package_does_not_load_another_installed_version() {
+    assert_output(
+        &[
+            ("app.cjs", "require('./child/probe.cjs');"),
+            (
+                "child/probe.cjs",
+                r#"
+                function probe(id) {
+                    try { console.log(require(id)); } catch (e) { console.log(e.code); }
+                    try { require.resolve(id); console.log('resolved'); } catch (e) { console.log(e.code); }
+                }
+                probe('broken');
+                probe('malformed');
+                probe('array-config');
+                probe('fallback');
+                probe('unclaimed');
+            "#,
+            ),
+            (
+                "child/node_modules/broken/package.json",
+                r#"{"main":"missing"}"#,
+            ),
+            (
+                "node_modules/broken/index.js",
+                "module.exports = 'wrong version';",
+            ),
+            ("child/node_modules/malformed/package.json", "{"),
+            ("child/node_modules/array-config/package.json", "[]"),
+            (
+                "child/node_modules/fallback/package.json",
+                r#"{"main":"missing"}"#,
+            ),
+            ("child/node_modules/fallback/index.json", r#""local index""#),
+            ("child/node_modules/unclaimed/package.json", "{}"),
+            (
+                "node_modules/unclaimed/index.js",
+                "module.exports = 'outer';",
+            ),
+        ],
+        "app.cjs",
+        &[
+            "MODULE_NOT_FOUND",
+            "MODULE_NOT_FOUND",
+            "ERR_INVALID_PACKAGE_CONFIG",
+            "ERR_INVALID_PACKAGE_CONFIG",
+            "ERR_INVALID_PACKAGE_CONFIG",
+            "ERR_INVALID_PACKAGE_CONFIG",
+            "local index",
+            "resolved",
+            "outer",
+            "resolved",
+        ],
+    );
+}

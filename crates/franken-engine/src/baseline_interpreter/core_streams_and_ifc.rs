@@ -12504,38 +12504,6 @@ impl InterpreterCore {
         None
     }
 
-    /// Node's LOAD_AS_FILE then LOAD_AS_DIRECTORY for a `require` path: the
-    /// file itself, then with an extension appended (`a.min` probes
-    /// `a.min.js`), then a directory's package.json `main`, then its index.
-    pub(super) fn resolve_require_candidate(
-        &self,
-        candidate: &Path,
-        force_directory: bool,
-    ) -> Result<Option<PathBuf>, InterpreterError> {
-        if !force_directory {
-            if candidate.is_file() {
-                return Ok(Some(candidate.to_path_buf()));
-            }
-            let with_extension = ["js", "json", "node"]
-                .into_iter()
-                .map(|extension| package_resolution::with_appended_extension(candidate, extension))
-                .find(|path| path.is_file());
-            if with_extension.is_some() {
-                return Ok(with_extension);
-            }
-        }
-        if candidate.is_dir() {
-            if let Some(main) = self.resolve_package_main(candidate)? {
-                return Ok(Some(main));
-            }
-            return Ok(["index.js", "index.json", "index.node"]
-                .into_iter()
-                .map(|index| candidate.join(index))
-                .find(|path| path.is_file()));
-        }
-        Ok(None)
-    }
-
     pub(super) fn ensure_module_record(
         &mut self,
         module: &Ir3Module,

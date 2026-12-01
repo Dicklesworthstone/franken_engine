@@ -256,6 +256,11 @@ impl PackageManifest {
             ));
         }
         let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+        // The derived struct deserializer also accepts positional arrays.
+        // A package scope must be described by a JSON object.
+        if json.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+            return Err("expected a package.json object".to_string());
+        }
         serde_json::from_slice(json).map_err(|error| error.to_string())
     }
 
@@ -333,7 +338,9 @@ fn read_package_manifest(dir: &Path) -> Result<Option<PackageManifest>, String> 
     if !path.is_file() {
         return Ok(None);
     }
-    read_package_manifest_file(&path, |_| Ok(())).map(Some)
+    read_package_manifest_file(&path, |_| Ok(()))
+        .map(Some)
+        .map_err(|reason| reason.to_string())
 }
 
 /// Read the already-selected manifest, without rebuilding its lexical path.
@@ -341,25 +348,31 @@ fn read_package_manifest(dir: &Path) -> Result<Option<PackageManifest>, String> 
 fn read_package_manifest_file(
     path: &Path,
     observe: impl FnOnce(&[u8]) -> Result<(), String>,
-) -> Result<PackageManifest, String> {
-    let file = fs::File::open(path)
-        .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+) -> Result<PackageManifest, ModuleResolutionFailureReason> {
+    let read_error = |error| {
+        ModuleResolutionFailureReason::Other(format!("failed to read {}: {error}", path.display()))
+    };
+    let file = fs::File::open(path).map_err(read_error)?;
     let mut bytes = Vec::new();
     file.take(MAX_PACKAGE_MANIFEST_BYTES.saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+        .map_err(read_error)?;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_PACKAGE_MANIFEST_BYTES {
-        return Err(format!(
+        return Err(ModuleResolutionFailureReason::Other(format!(
             "{} exceeds {MAX_PACKAGE_MANIFEST_BYTES} bytes",
             path.display()
-        ));
+        )));
     }
-    observe(&bytes)?;
+    observe(&bytes).map_err(ModuleResolutionFailureReason::Other)?;
     // Node accepts one UTF-8 BOM at the start of package.json. Charge it to
     // the existing byte limit before stripping it; do not trim malformed JSON
     // or accept a second/interior BOM as whitespace.
-    PackageManifest::from_bytes(&bytes)
-        .map_err(|error| format!("invalid {}: {error}", path.display()))
+    PackageManifest::from_bytes(&bytes).map_err(|error| {
+        ModuleResolutionFailureReason::InvalidPackageConfig(format!(
+            "invalid {}: {error}",
+            path.display()
+        ))
+    })
 }
 
 /// Split a bare specifier into its package name (`name` or `@scope/name`)
@@ -882,12 +895,10 @@ struct PackageFileSelection<'a> {
 }
 
 /// Runtime and offline builds share package selection. Callers supply their
-/// own admitted metadata reader and legacy file probing; neither reader can
-/// be bypassed by exports, private aliases, or package self references.
+/// own admitted metadata reader, including for legacy file and directory probes.
 fn resolve_named_package_from<E>(
     lookup: PackageLookup<'_>,
     read_manifest: &mut impl FnMut(&Path) -> Result<Option<PackageManifest>, E>,
-    resolve_legacy: &mut impl FnMut(&Path, bool) -> Result<Option<PathBuf>, E>,
     confine_browser_file: &impl Fn(&Path) -> Result<PathBuf, E>,
     failed: &impl Fn(ModuleResolutionFailureReason) -> E,
 ) -> Result<ModuleResolutionTarget, E> {
@@ -950,7 +961,7 @@ fn resolve_named_package_from<E>(
         if !legacy_require && !package_dir.is_dir() {
             continue;
         }
-        let manifest = if package_dir.is_dir() {
+        let mut manifest = if package_dir.is_dir() {
             read_manifest(&package_dir)?
         } else {
             None
@@ -974,14 +985,26 @@ fn resolve_named_package_from<E>(
                 failed,
             );
         }
-        if mode == PackageLookupMode::BrowserCommonJs {
+        if legacy_require {
             // LOAD_AS_FILE precedes LOAD_AS_DIRECTORY even for bare names.
             // A miss in a nested installation may still resolve at an ancestor.
             let force_directory =
                 specifier.ends_with('/') || specifier.ends_with("/.") || specifier.ends_with("/..");
-            if let Some(path) =
-                probe_browser_require_file(&modules_dir.join(specifier), force_directory, read_manifest)?
-            {
+            // The package-root manifest was already admitted and checked for exports.
+            // Reuse those exact bytes if LOAD_AS_DIRECTORY needs its main field.
+            let found = probe_require_file(
+                &modules_dir.join(specifier),
+                force_directory,
+                &mut |directory| {
+                    if directory == package_dir {
+                        Ok(manifest.take())
+                    } else {
+                        read_manifest(directory)
+                    }
+                },
+                failed,
+            )?;
+            if let Some(path) = found {
                 return resolved_package_file(
                     path,
                     PackageFileSelection {
@@ -996,58 +1019,49 @@ fn resolve_named_package_from<E>(
             }
             continue;
         }
-        if !legacy_require {
-            let module_entry = if mode == PackageLookupMode::BrowserEsm && subpath.is_empty() {
-                manifest.as_ref().and_then(PackageManifest::module)
-            } else {
-                None
-            };
-            let found = if let Some(module_entry) = module_entry {
-                // The bundler convention explicitly chooses an ESM entry,
-                // even when its package's Node main is CommonJS. A selected
-                // missing entry never falls through to the other format.
-                Some(
-                    checked_package_relative_target(
-                        &package_dir,
-                        module_entry.strip_prefix("./").unwrap_or(module_entry),
-                    )
-                    .map_err(|error| {
-                        failed(ModuleResolutionFailureReason::Other(error.to_string()))
-                    })?,
+        let module_entry = if mode == PackageLookupMode::BrowserEsm && subpath.is_empty() {
+            manifest.as_ref().and_then(PackageManifest::module)
+        } else {
+            None
+        };
+        let found = if let Some(module_entry) = module_entry {
+            // The bundler convention explicitly chooses an ESM entry,
+            // even when its package's Node main is CommonJS. A selected
+            // missing entry never falls through to the other format.
+            Some(
+                checked_package_relative_target(
+                    &package_dir,
+                    module_entry.strip_prefix("./").unwrap_or(module_entry),
                 )
-            } else if subpath.is_empty() {
-                manifest
-                    .as_ref()
-                    .and_then(|manifest| resolve_manifest_main(&package_dir, manifest))
-                    .or_else(|| {
-                        ["index.js", "index.json", "index.node"]
-                            .map(|index| package_dir.join(index))
-                            .into_iter()
-                            .find(|candidate| candidate.is_file())
-                    })
-            } else {
-                let decoded = decode_package_url_path(&subpath[1..])
-                    .map_err(|reason| failed(ModuleResolutionFailureReason::Other(reason)))?;
-                Some(package_dir.join(format!("./{decoded}")))
-            };
-            let target =
-                found.ok_or_else(|| failed(ModuleResolutionFailureReason::ModuleNotFound))?;
-            return resolved_package_file(
-                target,
-                PackageFileSelection {
-                    root,
-                    module_entry: module_entry.is_some(),
-                    browser_format,
-                },
-                read_manifest,
-                confine_browser_file,
-                failed,
-            );
-        }
-        if let Some(found) = resolve_legacy(&modules_dir.join(specifier), specifier.ends_with('/'))?
-        {
-            return Ok(ModuleResolutionTarget::File(found));
-        }
+                .map_err(|error| failed(ModuleResolutionFailureReason::Other(error.to_string())))?,
+            )
+        } else if subpath.is_empty() {
+            manifest
+                .as_ref()
+                .and_then(|manifest| resolve_manifest_main(&package_dir, manifest))
+                .or_else(|| {
+                    ["index.js", "index.json", "index.node"]
+                        .map(|index| package_dir.join(index))
+                        .into_iter()
+                        .find(|candidate| candidate.is_file())
+                })
+        } else {
+            let decoded = decode_package_url_path(&subpath[1..])
+                .map_err(|reason| failed(ModuleResolutionFailureReason::Other(reason)))?;
+            Some(package_dir.join(format!("./{decoded}")))
+        };
+        let target = found.ok_or_else(|| failed(ModuleResolutionFailureReason::ModuleNotFound))?;
+        return resolved_package_file(
+            target,
+            PackageFileSelection {
+                root,
+                module_entry: module_entry.is_some(),
+                browser_format,
+            },
+            read_manifest,
+            confine_browser_file,
+            failed,
+        );
     }
     Err(failed(ModuleResolutionFailureReason::ModuleNotFound))
 }
@@ -1101,15 +1115,16 @@ pub(crate) fn resolve_browser_require_file<E>(
     confine_file: &impl Fn(&Path) -> Result<PathBuf, E>,
     failed: &impl Fn(ModuleResolutionFailureReason) -> E,
 ) -> Result<PathBuf, E> {
-    let path = probe_browser_require_file(candidate, force_directory, read_manifest)?
+    let path = probe_require_file(candidate, force_directory, read_manifest, failed)?
         .ok_or_else(|| failed(ModuleResolutionFailureReason::ModuleNotFound))?;
     confine_file(&path)
 }
 
-fn probe_browser_require_file<E>(
+fn probe_require_file<E>(
     candidate: &Path,
     force_directory: bool,
     read_manifest: &mut impl FnMut(&Path) -> Result<Option<PackageManifest>, E>,
+    failed: &impl Fn(ModuleResolutionFailureReason) -> E,
 ) -> Result<Option<PathBuf>, E> {
     if !force_directory {
         if candidate.is_file() {
@@ -1125,8 +1140,10 @@ fn probe_browser_require_file<E>(
     if candidate.is_dir() {
         // The reader confines package.json before opening it. The selected
         // source is independently confined even when main names ../ paths.
-        if let Some(manifest) = read_manifest(candidate)?
-            && let Some(path) = resolve_manifest_main(candidate, &manifest)
+        let manifest = read_manifest(candidate)?;
+        if let Some(path) = manifest
+            .as_ref()
+            .and_then(|manifest| resolve_manifest_main(candidate, manifest))
         {
             return Ok(Some(path));
         }
@@ -1135,6 +1152,12 @@ fn probe_browser_require_file<E>(
             if path.is_file() {
                 return Ok(Some(path));
             }
+        }
+        // Node tries the package's own index when a declared main is missing.
+        // If neither exists the installation is broken: do not load a different
+        // installation from an ancestor's node_modules.
+        if manifest.as_ref().and_then(PackageManifest::main).is_some() {
+            return Err(failed(ModuleResolutionFailureReason::ModuleNotFound));
         }
     }
     Ok(None)
@@ -1169,13 +1192,7 @@ pub(crate) fn resolve_browser_package<E>(
         confine_file: &impl Fn(&Path) -> Result<PathBuf, E>,
         failed: &impl Fn(ModuleResolutionFailureReason) -> E,
     ) -> Result<ModuleResolutionTarget, E> {
-        resolve_named_package_from(
-            lookup,
-            read_manifest,
-            &mut |_, _| Ok(None),
-            confine_file,
-            failed,
-        )
+        resolve_named_package_from(lookup, read_manifest, confine_file, failed)
     }
     let target = if specifier.starts_with('#') {
         let (scope, manifest) = package_scope(start, root, read_manifest)?
@@ -1266,13 +1283,13 @@ impl InterpreterCore {
         }
         let failed = |reason| InterpreterError::ModuleResolutionFailed {
             specifier: specifier.to_string(),
-            reason: ModuleResolutionFailureReason::Other(reason),
+            reason,
         };
         let canonical = path.canonicalize().map_err(|error| {
-            failed(format!(
+            failed(ModuleResolutionFailureReason::Other(format!(
                 "failed to canonicalize {}: {error}",
                 path.display()
-            ))
+            )))
         })?;
         self.canonicalize_module_candidate(specifier, &canonical)?;
         read_package_manifest_file(&canonical, |bytes| {
@@ -1897,7 +1914,6 @@ impl InterpreterCore {
                 browser_format: None,
             },
             &mut |directory| self.read_contained_package_manifest(specifier, directory),
-            &mut |path, directory| self.resolve_require_candidate(path, directory),
             &|path| Ok(path.to_path_buf()),
             &|reason| InterpreterError::ModuleResolutionFailed {
                 specifier: specifier.to_string(),
@@ -1920,18 +1936,22 @@ impl InterpreterCore {
         })
     }
 
-    /// Node's LOAD_AS_DIRECTORY step for a package.json `main`: the file it
-    /// names (as given, or with `.js`/`.json`/`.node` appended), else that path's
-    /// `index.js`/`index.json`/`index.node`. A selected native addon is refused
-    /// by the loader, not skipped in favor of another candidate. `None` when
-    /// the directory declares no usable `main`, so its own index is tried.
-    pub(super) fn resolve_package_main(
+    /// CommonJS LOAD_AS_FILE and LOAD_AS_DIRECTORY, with runtime metadata admission.
+    pub(super) fn resolve_require_candidate(
         &self,
-        directory: &Path,
+        candidate: &Path,
+        force_directory: bool,
     ) -> Result<Option<PathBuf>, InterpreterError> {
-        let specifier = directory.display().to_string();
-        let manifest = self.read_contained_package_manifest(&specifier, directory)?;
-        Ok(manifest.and_then(|manifest| resolve_manifest_main(directory, &manifest)))
+        let specifier = candidate.display().to_string();
+        probe_require_file(
+            candidate,
+            force_directory,
+            &mut |directory| self.read_contained_package_manifest(&specifier, directory),
+            &|reason| InterpreterError::ModuleResolutionFailed {
+                specifier: specifier.clone(),
+                reason,
+            },
+        )
     }
 }
 

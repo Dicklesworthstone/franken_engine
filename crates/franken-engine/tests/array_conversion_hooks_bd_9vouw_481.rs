@@ -49,6 +49,43 @@ fn array_conversion_hooks_match_node() {
     assert_console_output(PROGRAM, EXPECTED);
 }
 
+#[test]
+fn join_converts_boxed_and_callable_elements_once_in_index_order() {
+    let program = r#"const high = String.fromCharCode(0xd800);
+const low = String.fromCharCode(0xdc00);
+const boxed = Object(high);
+const err = new Error();
+const log = [];
+Object.defineProperty(err, 'name', {get() {log.push('name'); return ''; }});
+Object.defineProperty(err, 'message', {get() {log.push('message'); return low; }});
+function callback() {}
+callback[Symbol.toPrimitive] = function(hint) {
+  log.push(hint + ':' + (this === callback));
+  return high;
+};
+const result = [boxed, [err], callback].join('');
+console.log(result.length, result.charCodeAt(0), result.charCodeAt(1), result.charCodeAt(2));
+console.log(log.join('/'));
+const token = {};
+Object.defineProperty(callback, Symbol.toPrimitive, {get() { throw token; }});
+const elements = [callback, 'later'];
+let later = false;
+Object.defineProperty(elements, '1', {get() {later = true; return ''; }});
+try { elements.join(); } catch (error) {console.log(error === token, later);}
+elements[0] = 'ok';
+console.log(elements.join(), later);
+"#;
+    assert_console_output(
+        program,
+        &[
+            "3 55296 56320 55296",
+            "name/message/string:true",
+            "true false",
+            "ok, true",
+        ],
+    );
+}
+
 fn assert_console_output(program: &str, expected: &[&str]) {
     let root = persistent_scratch_dir::ScratchDir::new("bd_9vouw_481_hooks");
     let entry = root.path().join("array_conversion_hooks_bd_9vouw_481.js");

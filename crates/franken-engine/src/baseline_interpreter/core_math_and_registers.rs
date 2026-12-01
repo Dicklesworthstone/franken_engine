@@ -1671,6 +1671,10 @@ impl InterpreterCore {
         let mut frames_bytes = 0;
         let outcome = (|| {
             root.len = self.array_like_length(array_id)?;
+            // The walker retains ancestor ObjectIds in Rust frames while
+            // getters and conversion methods run. A nested collection would
+            // need those roots if a callback unlinks a nested array.
+            self.gc_nested_request = None;
             self.array_join_observable_frames(
                 module,
                 separator,
@@ -1799,30 +1803,23 @@ impl InterpreterCore {
                         continue;
                     }
                 }
-                Value::Object(object_id) if self.object_has_user_conversion_hook(object_id) => {
-                    let coerced = self.coerce_runtime_primitive_with_hint(
-                        Some(module),
-                        Value::Object(object_id),
-                        "string",
-                    )?;
-                    if let Some(label) = self.pending_hostcall_result_label.as_ref() {
-                        observed_label = observed_label.join(label);
-                    }
-                    match coerced {
-                        Value::Symbol(_) => return Err(Self::symbol_to_string_error()),
-                        Value::Str(text) => text,
-                        primitive => JsString::from(self.value_to_string(&primitive)),
-                    }
-                }
-                Value::Symbol(_) => return Err(Self::symbol_to_string_error()),
                 other => {
-                    if let Value::Object(object_id) = &other {
+                    if let Value::Object(object_id) = &other
+                        && !self.object_has_user_conversion_hook(*object_id)
+                    {
                         self.observe_coerced_object_string_label(*object_id)?;
                         if let Some(label) = self.pending_hostcall_result_label.as_ref() {
                             observed_label = observed_label.join(label);
                         }
                     }
-                    JsString::from(self.value_to_string(&other))
+                    // Non-array objects still run ToString: an intrinsic
+                    // method can read a getter (Error.message or
+                    // @@toStringTag), and callable elements have hooks too.
+                    let text = self.generic_to_js_string(Some(module), other)?;
+                    if let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                        observed_label = observed_label.join(label);
+                    }
+                    text
                 }
             };
             nested

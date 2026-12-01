@@ -2253,7 +2253,7 @@ impl InterpreterCore {
         })
     }
 
-    fn generic_to_js_string(
+    pub(super) fn generic_to_js_string(
         &mut self,
         m: Option<&Ir3Module>,
         value: Value,

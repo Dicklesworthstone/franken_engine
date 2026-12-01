@@ -14765,6 +14765,8 @@ impl InterpreterCore {
                 "isDestroyed",
                 "addAbortSignal",
                 "duplexPair",
+                "getDefaultHighWaterMark",
+                "setDefaultHighWaterMark",
                 "promises",
                 "_isUint8Array",
                 "_uint8ArrayToBuffer",

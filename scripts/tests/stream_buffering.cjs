@@ -170,7 +170,7 @@ function runFixture(stream, name) {
     '(function (require, console) {\n' + fs.readFileSync(filename, 'utf8') + '\n})',
     { filename });
   evaluate(specifier => {
-    assert.equal(specifier, 'stream');
+    assert(['stream', 'node:stream'].includes(specifier));
     return stream;
   }, { log: (...args) => output.push(args.join(' ')) });
   return output;
@@ -264,13 +264,36 @@ async function checkWritable(stream) {
   return result;
 }
 
+function checkBufferLimitIsolation(filename) {
+  const predicate = Number.isInteger;
+  let calls = 0;
+  let isolated;
+  try {
+    Number.isInteger = function () { calls++; return true; };
+    isolated = loadStream(filename);
+    for (const value of ['3', 0.5, NaN, Infinity, -1]) {
+      assert.throws(() => new isolated.Readable({ highWaterMark: value }),
+        { code: 'ERR_INVALID_ARG_VALUE' });
+      assert.throws(() => isolated.setDefaultHighWaterMark(false, value),
+        { code: typeof value === 'number' ? 'ERR_OUT_OF_RANGE' : 'ERR_INVALID_ARG_TYPE' });
+    }
+    assert.equal(calls, 0, 'buffer validation called a replaced global predicate');
+  } finally { Number.isInteger = predicate; }
+  const other = loadStream(filename);
+  const initial = other.getDefaultHighWaterMark(false);
+  isolated.setDefaultHighWaterMark(false, 7);
+  assert.equal(other.getDefaultHighWaterMark(false), initial, 'defaults escaped their module realm');
+  return { replacedPredicateCalls: calls, independentDefaults: true };
+}
+
 async function sourceTests(filename) {
+  const bufferLimits = checkBufferLimitIsolation(filename);
   const stream = loadStream(filename);
   const queue = checkQueue(stream);
   const modes = ['object', 'text', 'bytes'];
   for (const mode of modes) assert.deepEqual(readableProbe(stream, mode), readableProbe(nativeStream, mode));
   const fixtureOutputs = {};
-  for (const name of ['steady_readable.js', 'partial_readable.js', 'buffered_writable.js']) {
+  for (const name of ['steady_readable.js', 'partial_readable.js', 'buffered_writable.js', 'high_water_marks.js']) {
     const expected = runFixture(nativeStream, name);
     const actual = runFixture(stream, name);
     await tick();
@@ -280,7 +303,7 @@ async function sourceTests(filename) {
   }
   await tick();
   const writable = await checkWritable(stream);
-  return { queue, readableModes: modes, fixtureOutputs, writable };
+  return { queue, readableModes: modes, fixtureOutputs, writable, bufferLimits };
 }
 if (require.main === module) {
   sourceTests(process.argv[2] || defaultSource)

@@ -112,14 +112,42 @@
     length = streamApply(streamTypedLength, chunk, []);
     return streamApply(streamBufferFrom, streamBuffer, [buffer, offset, length]);
   }
+  // Defaults belong to this realm's shared stream module. Changing them only
+  // affects new stream states; an existing queue keeps its admitted threshold.
+  let byteHighWaterMark = 65536;
+  let objectHighWaterMark = 16;
+  function getDefaultHighWaterMark(objectMode) {
+    return objectMode ? objectHighWaterMark : byteHighWaterMark;
+  }
+  function setDefaultHighWaterMark(objectMode, value) {
+    // The public setter accepts safe non-negative integers. Do not coerce
+    // guest values (or call valueOf/toString) before validating this setting.
+    // Primitive arithmetic also resists replacement of Number.isInteger.
+    if (typeof value !== 'number') {
+      throw makeError(TypeError, 'ERR_INVALID_ARG_TYPE', 'The "value" argument must be of type number');
+    }
+    if (value % 1 !== 0 || value < 0 || value > 9007199254740991) {
+      throw makeError(RangeError, 'ERR_OUT_OF_RANGE', 'The "value" argument must be a non-negative safe integer');
+    }
+    if (objectMode) objectHighWaterMark = value;
+    else byteHighWaterMark = value;
+  }
   function getHighWaterMark(state, options, duplexKey, isDuplex) {
     const fromKey = options == null ? null
       : options.highWaterMark != null ? options.highWaterMark
         : isDuplex ? options[duplexKey] : null;
     if (fromKey != null) {
-      return Math.floor(fromKey);
+      // Constructor thresholds have Node's integer contract (without the
+      // setter's safe-integer cap). Invalid limits must never enter queue or
+      // backpressure state, including fractions, NaN and Infinity.
+      if (typeof fromKey !== 'number' || fromKey % 1 !== 0 || fromKey < 0) {
+        const name = isDuplex ? duplexKey : 'highWaterMark';
+        throw makeError(TypeError, 'ERR_INVALID_ARG_VALUE',
+          'The property "options.' + name + '" must be a non-negative integer');
+      }
+      return fromKey;
     }
-    return state.objectMode ? 16 : 65536;
+    return getDefaultHighWaterMark(state.objectMode);
   }
 
   // ---- Stream (legacy base) ----
@@ -294,7 +322,7 @@
       }
     }
   }
-  function constructStream(stream, callback) {
+  function constructStream(stream, callback, awaitingWritable) {
     if (typeof stream._construct !== 'function') return;
     const readableState = stream._readableState;
     const writableState = stream._writableState;
@@ -306,13 +334,17 @@
       return;
     }
     stream[kConstructWaiters] = [callback];
-    nextTick(constructNT, stream);
+    nextTick(constructNT, stream, awaitingWritable);
   }
   function constructDone(stream, error) {
     const waiters = stream[kConstructWaiters].splice(0);
     for (let i = 0; i < waiters.length; i++) waiters[i].call(stream, error);
   }
-  function constructNT(stream) {
+  function constructNT(stream, awaitingWritable) {
+    // A Duplex may throw while validating its writable-side limit after
+    // Readable queued construction. That unreturned partial object must never
+    // invoke the guest's _construct or acquire resources on the next tick.
+    if (awaitingWritable && stream._writableState === undefined) return;
     let called = false;
     function onConstruct(error) {
       if (called) {
@@ -628,7 +660,7 @@
     const self = this;
     constructStream(this, function () {
       if (self._readableState.needReadable) maybeReadMore(self, self._readableState);
-    });
+    }, isDuplex);
     if (signal !== undefined) attachConstructorSignal(this, signal);
   }
   Object.setPrototypeOf(Readable.prototype, Stream.prototype);
@@ -2836,6 +2868,8 @@
 
   const promises = { pipeline: pipelinePromise, finished: finishedPromise };
   Stream.Stream = Stream;
+  Stream.getDefaultHighWaterMark = getDefaultHighWaterMark;
+  Stream.setDefaultHighWaterMark = setDefaultHighWaterMark;
   Stream.Readable = Readable;
   Stream.Writable = Writable;
   Stream.Duplex = Duplex;

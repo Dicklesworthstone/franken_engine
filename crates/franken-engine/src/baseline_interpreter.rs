@@ -51,7 +51,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes::cipher::{
-    BlockDecryptMut, BlockEncrypt, BlockEncryptMut, KeyIvInit, StreamCipher,
+    BlockDecryptMut, BlockEncryptMut, KeyIvInit, StreamCipher,
     block_padding::{NoPadding, Pkcs7},
 };
 use aes_gcm::aead::{AeadInPlace, KeyInit as AeadKeyInit};
@@ -60,8 +60,6 @@ use ed25519_dalek::{
     VerifyingKey,
 };
 use flate2::{Compression, GzBuilder, read::MultiGzDecoder};
-use ghash::universal_hash::UniversalHash as _;
-use ghash::{GHash, universal_hash};
 use hmac::{Hmac, Mac};
 use md5::Md5;
 use regex::RegexBuilder;
@@ -6036,6 +6034,8 @@ impl BuiltinFunction {
                 "exportKey" => "exportKey",
                 "sign" => "sign",
                 "verify" => "verify",
+                "encrypt" => "encrypt",
+                "decrypt" => "decrypt",
                 _ => "",
             },
             BuiltinFunctionKind::WebCryptoGetter => match self.module_specifier.as_ref() {
@@ -6662,9 +6662,8 @@ impl BuiltinFunction {
         use BuiltinFunctionKind as K;
         Some(match self.kind {
             K::WebCryptoMethod => match self.module_specifier.as_ref() {
-                "digest" | "importKey" | "generateKey" | "exportKey" | "sign" | "verify" => {
-                    "SubtleCrypto.prototype"
-                }
+                "digest" | "importKey" | "generateKey" | "exportKey" | "sign" | "verify"
+                | "encrypt" | "decrypt" => "SubtleCrypto.prototype",
                 "getRandomValues" | "randomUUID" => "Crypto.prototype",
                 _ => return None,
             },

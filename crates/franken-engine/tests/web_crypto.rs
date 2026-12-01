@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 
 use frankenengine_engine::ast::ParseGoal;
 use frankenengine_engine::baseline_interpreter::{
-    IfcRuntimeFlowDecision, InterpreterConfig, InterpreterCore, InterpreterError, LaneChoice, Value,
+    AllocKind, FunctionRef, HookAction, HookContext, IfcRuntimeFlowDecision, InterpreterConfig,
+    InterpreterCore, InterpreterError, InterpreterHook, LaneChoice, ObjectRef, PropertyKey, Value,
 };
 use frankenengine_engine::capability::RuntimeCapability;
 use frankenengine_engine::checkpoint::CancellationToken;
@@ -1263,6 +1264,558 @@ fn secret_crypto_key_raw_jwk_and_cloned_exports_keep_confidentiality() {
                     && entry.source_label == Label::Secret
                     && entry.decision == IfcRuntimeFlowDecision::Denied
             }));
+            assert_accounting(&core);
+        }
+    }
+}
+
+// The zero-key vectors are Appendix B of the original GCM submission. The
+// non-96-bit cases are Count 0 in NIST's gcmEncryptExtIV{128,192,256}.rsp at
+// IVlen=1024, PTlen=128, AADlen=128, Taglen=128.
+// https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Algorithm-Validation-Program/documents/mac/gcmtestvectors.zip
+// https://w3c.github.io/webcrypto/#aes-gcm-operations
+const AES_GCM_VECTORS: &str = r#"
+(async function () {
+  for (const [bits, empty, block] of [
+    [128, '58e2fccefa7e3061367f1d57a4e7455a', '0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf'],
+    [192, 'cd33b28ac773f74ba00ed1f312572435', '98e7247c07f0fe411c267e4384b0f6002ff58d80033927ab8ef4d4587514f0fb'],
+    [256, '530f8afbc74536b9a963b4f1c4cb738b', 'cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919']
+  ]) {
+    const key = await crypto.subtle.importKey('raw', new Uint8Array(bits / 8), 'AES-GCM', false, ['encrypt', 'decrypt']);
+    for (const [length, expected] of [[0, empty], [16, block]]) {
+      const plaintext = new Uint8Array(length + 4);
+      plaintext[0] = 255; plaintext[plaintext.length - 1] = 255;
+      const encrypted = await crypto.subtle.encrypt({name: 'aes-gcm', iv: new Uint8Array(12)}, key,
+        new DataView(plaintext.buffer, 2, length));
+      check(encrypted instanceof ArrayBuffer && hex(encrypted) === expected, bits + ' published ciphertext and appended tag');
+      const framed = new Uint8Array(encrypted.byteLength + 2); framed.set(new Uint8Array(encrypted), 1);
+      const decrypted = await crypto.subtle.decrypt({name: 'AES-GCM', iv: new Uint8Array(12)}, key,
+        new DataView(framed.buffer, 1, encrypted.byteLength));
+      check(decrypted instanceof ArrayBuffer && hex(decrypted) === '00'.repeat(length), 'decrypt exact BufferSource range');
+    }
+    for (const tagLength of [32, 64, 96, 104, 112, 120, 128]) {
+      const parameters = {name: 'AES-GCM', iv: new Uint8Array(12), tagLength};
+      const encrypted = await crypto.subtle.encrypt(parameters, key, new Uint8Array(16));
+      check(hex(encrypted) === block.slice(0, 32 + tagLength / 4), 'permitted truncated tag uses its leftmost bits');
+      check(hex(await crypto.subtle.decrypt(parameters, key, encrypted)) === '00'.repeat(16), 'truncated-tag roundtrip');
+    }
+  }
+  for (const [material, iv, aad, plaintext, expected] of [
+    ['ca91e2414409a439b06573d772f90afb',
+      '177008f920a06169ccdf753a338553fefd46845869c9244da44997f83d4ce805a18707c84d114f9c68427b22841591e6caecf5c3e72a25167aa860c51bdc1aa56dcd69f29a2f35e70a322b9eba092a98d66a956b4d294383a0ebab26f7c4df1a5d4060dfc45a14155100ea7d9e32debb6537406b757291710505142e7659fc77',
+      'bfeb15fcf7b15f0e14c04439b67950bd', '28003e30c4a4ca9e41aafefac1e1c3de',
+      '00e472971f3a7770aa7158fd92f17bb716661b85eb51646c94cf2be4e42d7a8e'],
+    ['725befd9ff5c57ea57571af21bed7b73ceeea6f94a02a59b',
+      'b0ad393fe9dc1ef0c05fdeeb187cdfcd796c69b9a56951497a05fff9c3013455c543bf4a7f51b28f63503af87ea6d331033a29f623d0bbd0227cfacdb3cb1f8f8af2a08bc508c68410c5f3aff0aa45a060ad238cdf66ac0b0d8aa7f1835b44bf59e324b8620a11f923d3e50c3184db1cd0c9ccc9357a475f162990e0e1790244',
+      '329b45fd5a7253e562a4db8b40c597c1', '1421f49ee1eba002402e86fbfc19cbc4',
+      '3206a10bcaf76562939c4f6f3a206fdf0f1f909cceb234df0f8618c3dc054dc3'],
+    ['fcbc7eb62716dc7f792b6194d26d6d569eaee07a9d3c37ca42854090661e1845',
+      '4c8c4624279b23b495c788844c76d225ebf23826599c3e1cf4db1da2d65a7f7544d8e86fcc33fb113d3174b8c7903122cb5967f6107382cc5ac6e7a0e4ca4f08de3e911d483e68253d3f886cfe349bf93299a28e665bc096a51ce84ce6940b34a037722483b96a7b25507f5a04643c6730faaab618e6231a727714d6f366fa9b',
+      '3c182af19c46ff4acbdacecf70b42fb5', '22144fc12f7bc5522b88b76c8ded1c76',
+      'c8d98107c0cb3c0fd2189ae97280d5622906772330ecd9a3b8a82876a4ebdeea']
+  ]) {
+    const key = await crypto.subtle.importKey('raw', unhex(material), 'AES-GCM', false, ['encrypt', 'decrypt']);
+    const parameters = {name: 'AES-GCM', iv: unhex(iv), additionalData: unhex(aad)};
+    check(hex(await crypto.subtle.encrypt(parameters, key, unhex(plaintext))) === expected, 'NIST non-96-bit IV and AAD vector');
+    check(hex(await crypto.subtle.decrypt(parameters, key, unhex(expected))) === plaintext, 'NIST authenticated plaintext');
+  }
+  console.log('AES-GCM published vectors and tag lengths');
+})();
+"#;
+
+#[test]
+fn aes_gcm_published_vectors_cover_all_key_widths_aad_iv_paths_and_tag_lengths() {
+    public_case(
+        AES_GCM_VECTORS,
+        &["AES-GCM published vectors and tag lengths"],
+    );
+}
+
+const AES_GCM_AUTH_FAILURES: &str = r#"
+(async function () {
+  const key = await crypto.subtle.importKey('raw', new Uint8Array(32), 'AES-GCM', false, ['encrypt', 'decrypt']);
+  const wrong = await crypto.subtle.importKey('raw', new Uint8Array(32).fill(1), 'AES-GCM', false, ['decrypt']);
+  const parameters = {name: 'AES-GCM', iv: new Uint8Array(12), additionalData: new Uint8Array([1, 2, 3])};
+  const plaintext = new Uint8Array([0, 255, 65, 128, 7]);
+  const ciphertext = new Uint8Array(await crypto.subtle.encrypt(parameters, key, plaintext));
+  const original = hex(ciphertext), changedText = ciphertext.slice(), changedTag = ciphertext.slice();
+  changedText[0] ^= 1; changedTag[changedTag.length - 1] ^= 1;
+  for (const [algorithm, decryptKey, data] of [
+    [parameters, key, changedText], [parameters, key, changedTag], [parameters, wrong, ciphertext],
+    [{...parameters, additionalData: new Uint8Array([1, 2, 4])}, key, ciphertext],
+    [{...parameters, iv: new Uint8Array(12).fill(1)}, key, ciphertext],
+    [parameters, key, ciphertext.subarray(0, ciphertext.length - 1)],
+    [parameters, key, new Uint8Array(15)], [parameters, key, new Uint8Array()]
+  ]) await rejectsCrypto(() => crypto.subtle.decrypt(algorithm, decryptKey, data), 'OperationError', 'authentication failure');
+  check(hex(ciphertext) === original, 'decryption never mutates its ciphertext argument');
+  check(hex(await crypto.subtle.decrypt(parameters, key, ciphertext)) === hex(plaintext), 'failed authentication does not damage the key');
+  console.log('AES-GCM rejects unauthenticated plaintext');
+})();
+"#;
+
+#[test]
+fn aes_gcm_rejects_wrong_keys_modified_ciphertext_tags_aad_and_truncation() {
+    public_case(
+        AES_GCM_AUTH_FAILURES,
+        &["AES-GCM rejects unauthenticated plaintext"],
+    );
+}
+
+const AES_KEY_LIFECYCLE: &str = r#"
+(async function () {
+  for (const [bits, emptyTag] of [[128, '58e2fccefa7e3061367f1d57a4e7455a'],
+    [192, 'cd33b28ac773f74ba00ed1f312572435'], [256, '530f8afbc74536b9a963b4f1c4cb738b']]) {
+    const backing = new Uint8Array(bits / 8 + 2); backing[0] = 255; backing[backing.length - 1] = 255;
+    let names = 0;
+    const imported = crypto.subtle.importKey('raw', new DataView(backing.buffer, 1, bits / 8), {
+      get name() { names++; return 'aEs-GcM'; },
+      get length() { throw new Error('AES import must derive length from material'); },
+      get hash() { throw new Error('AES import has no hash member'); }
+    }, true, ['unwrapKey', 'decrypt', 'encrypt', 'wrapKey', 'encrypt']);
+    backing.fill(255);
+    const key = await imported, raw = await crypto.subtle.exportKey('raw', key);
+    check(names === 1 && key instanceof CryptoKey && key.type === 'secret' && key.extractable &&
+      key.algorithm.name === 'AES-GCM' && key.algorithm.length === bits && key.algorithm.hash === undefined &&
+      key.usages.join(',') === 'encrypt,decrypt,wrapKey,unwrapKey', 'AES canonical native metadata');
+    check(hex(raw) === '00'.repeat(bits / 8), 'raw import snapshots only its view');
+    new Uint8Array(raw).fill(255);
+    check(hex(await crypto.subtle.exportKey('raw', key)) === '00'.repeat(bits / 8), 'export is independent key material');
+    const jwk = await crypto.subtle.exportKey('jwk', key);
+    check(jwk.kty === 'oct' && jwk.k === 'A'.repeat(Math.ceil(bits / 6)) && jwk.alg === 'A' + bits + 'GCM' &&
+      jwk.ext === true && jwk.key_ops.join(',') === 'encrypt,decrypt,wrapKey,unwrapKey', 'AES JWK export');
+    jwk.use = 'enc';
+    const roundtrip = crypto.subtle.importKey('jwk', jwk, 'AES-GCM', true, ['decrypt', 'encrypt']);
+    jwk.k = 'AA'; jwk.key_ops.length = 0;
+    check(hex(await crypto.subtle.exportKey('raw', await roundtrip)) === '00'.repeat(bits / 8), 'JWK import snapshots material and policy');
+    const shownAlgorithm = key.algorithm, shownUsages = key.usages;
+    shownAlgorithm.name = 'HMAC'; shownAlgorithm.length = 8; shownUsages.length = 0;
+    check(key.algorithm === shownAlgorithm && key.usages === shownUsages, 'cached metadata stays an ordinary mutable object');
+    key.extra = 'ignored';
+    const poison = () => { throw new Error('public key property consulted'); };
+    Object.defineProperties(key, {algorithm: {get: poison}, usages: {get: poison}, type: {get: poison}, extractable: {get: poison}});
+    const pair = structuredClone({a: key, b: key}), copy = pair.a;
+    check(copy !== key && copy === pair.b && copy instanceof CryptoKey && copy.extra === undefined &&
+      copy.algorithm !== shownAlgorithm && copy.usages !== shownUsages && copy.algorithm.name === 'AES-GCM' &&
+      copy.algorithm.length === bits && copy.usages.join(',') === 'encrypt,decrypt,wrapKey,unwrapKey',
+      'clone preserves immutable AES slots and aliases with fresh metadata');
+    const parameters = {name: 'AES-GCM', iv: new Uint8Array(12)};
+    check(hex(await crypto.subtle.encrypt(parameters, key, new Uint8Array())) === emptyTag, 'encrypt ignores poisoned metadata');
+    check((await crypto.subtle.decrypt(parameters, copy, unhex(emptyTag))).byteLength === 0, 'cloned key decrypts');
+    const exported = await crypto.subtle.exportKey('jwk', key);
+    check(exported.alg === 'A' + bits + 'GCM' && exported.ext && exported.key_ops.length === 4, 'export ignores poisoned metadata');
+  }
+  const hidden = await crypto.subtle.importKey('raw', new Uint8Array(16), 'AES-GCM', false, ['encrypt']);
+  hidden.usages.push('decrypt'); hidden.algorithm.name = 'HMAC'; hidden.algorithm.length = 256;
+  Object.defineProperty(hidden, 'extractable', {value: true});
+  const copy = structuredClone(hidden), parameters = {name: 'AES-GCM', iv: new Uint8Array(12)};
+  check(!copy.extractable && copy.algorithm.name === 'AES-GCM' && copy.algorithm.length === 128 &&
+    copy.usages.join(',') === 'encrypt', 'nonextractable clone retains actual policy');
+  for (const key of [hidden, copy]) {
+    const encrypted = await crypto.subtle.encrypt(parameters, key, new Uint8Array());
+    await rejectsCrypto(() => crypto.subtle.decrypt(parameters, key, encrypted), 'InvalidAccessError', 'displayed usages cannot grant decrypt');
+    await rejectsCrypto(() => crypto.subtle.exportKey('raw', key), 'InvalidAccessError', 'raw nonextractability');
+    await rejectsCrypto(() => crypto.subtle.exportKey('jwk', key), 'InvalidAccessError', 'JWK nonextractability');
+  }
+  const wrapping = await crypto.subtle.importKey('raw', new Uint8Array(16), 'AES-GCM', false, ['wrapKey', 'unwrapKey']);
+  await rejectsCrypto(() => crypto.subtle.encrypt(parameters, wrapping, new Uint8Array()), 'InvalidAccessError', 'wrapping usage does not grant encryption');
+  console.log('AES keys preserve material policy and clone identity');
+})();
+"#;
+
+#[test]
+fn aes_key_import_export_and_structured_clone_use_immutable_policy() {
+    public_case(
+        AES_KEY_LIFECYCLE,
+        &["AES keys preserve material policy and clone identity"],
+    );
+}
+
+const AES_GCM_ERRORS: &str = r#"
+(async function () {
+  const key = await crypto.subtle.importKey('raw', new Uint8Array(16), 'AES-GCM', false, ['encrypt', 'decrypt']);
+  const parameters = {name: 'AES-GCM', iv: new Uint8Array(12)}, data = new Uint8Array();
+  for (const length of [0, 15, 17, 31, 33])
+    await rejectsCrypto(() => crypto.subtle.importKey('raw', new Uint8Array(length), 'AES-GCM', true, ['encrypt']), 'DataError', 'AES raw key length');
+  for (const length of [0, 64, 129, 65535])
+    await rejectsCrypto(() => crypto.subtle.generateKey({name: 'AES-GCM', length}, true, ['encrypt']), 'OperationError', 'AES generated key length');
+  for (const length of [undefined, -1, NaN, 65536])
+    await rejectsCrypto(() => crypto.subtle.generateKey({name: 'AES-GCM', length}, true, ['encrypt']), 'TypeError', 'AES generation EnforceRange');
+  for (const usages of [[], ['sign'], ['encrypt', 'verify']]) {
+    await rejectsCrypto(() => crypto.subtle.importKey('raw', new Uint8Array(16), 'AES-GCM', true, usages), 'SyntaxError', 'AES import usage');
+    await rejectsCrypto(() => crypto.subtle.generateKey({name: 'AES-GCM', length: 128}, true, usages), 'SyntaxError', 'AES generation usage');
+  }
+  for (const format of ['spki', 'pkcs8'])
+    await rejectsCrypto(() => crypto.subtle.importKey(format, new Uint8Array(16), 'AES-GCM', true, ['encrypt']), 'NotSupportedError', 'AES import format');
+  const jwk = {kty: 'oct', k: 'AAAAAAAAAAAAAAAAAAAAAA', alg: 'A128GCM', ext: true, key_ops: ['encrypt']};
+  for (const change of [{alg: 'A256GCM'}, {alg: 'HS256'}, {use: 'sig'}, {ext: false}, {key_ops: ['decrypt']}, {key_ops: ['encrypt', 'encrypt']}])
+    await rejectsCrypto(() => crypto.subtle.importKey('jwk', {...jwk, ...change}, 'AES-GCM', true, ['encrypt']), 'DataError', 'AES JWK constraints');
+  for (const method of ['encrypt', 'decrypt']) {
+    for (const [algorithm, name] of [
+      [{name: 'AES-GCM'}, 'TypeError'], [{...parameters, iv: new Uint8Array()}, 'OperationError'],
+      [{...parameters, tagLength: 48}, 'OperationError'], [{...parameters, tagLength: 256}, 'TypeError'],
+      [{...parameters, iv: new Uint8Array(new SharedArrayBuffer(12))}, 'TypeError'],
+      [{...parameters, additionalData: new SharedArrayBuffer(1)}, 'TypeError']
+    ]) await rejectsCrypto(() => crypto.subtle[method](algorithm, key, data), name, 'AES parameters');
+    for (const fake of [{}, Object.create(CryptoKey.prototype), new Proxy(key, {})])
+      await rejectsCrypto(() => crypto.subtle[method](parameters, fake, data), 'TypeError', 'AES key brand');
+    await rejectsCrypto(() => crypto.subtle[method].call({}, parameters, key, data), 'TypeError', 'AES SubtleCrypto brand');
+    await rejectsCrypto(() => crypto.subtle[method](parameters, key, new Uint8Array(new SharedArrayBuffer(1))), 'TypeError', 'AES shared input');
+    let names = 0;
+    const observed = {get name() { names++; return 'AES-GCM'; }, iv: new Uint8Array(12)};
+    await rejectsCrypto(() => crypto.subtle[method](observed, {}, data), 'TypeError', 'key conversion before algorithm');
+    await rejectsCrypto(() => crypto.subtle[method](observed, key, {}), 'TypeError', 'data conversion before algorithm');
+    check(names === 0, 'invalid IDL arguments precede algorithm dictionary getters');
+  }
+  const hmac = await crypto.subtle.importKey('raw', new Uint8Array([1]), {name: 'HMAC', hash: 'SHA-256'}, false, ['sign']);
+  await rejectsCrypto(() => crypto.subtle.encrypt(parameters, hmac, data), 'InvalidAccessError', 'wrong key algorithm');
+  await rejectsCrypto(() => crypto.subtle.encrypt('HMAC', key, data), 'NotSupportedError', 'unsupported cipher algorithm');
+  console.log('AES validation rejects before entropy and authenticates keys');
+})();
+"#;
+
+#[test]
+fn aes_validation_preserves_asynchronous_errors_without_requesting_entropy() {
+    public_case_with_authority(
+        AES_GCM_ERRORS,
+        &["AES validation rejects before entropy and authenticates keys"],
+        true,
+    );
+}
+
+const AES_GCM_SNAPSHOTS: &str = r#"
+(async function () {
+  const key = await crypto.subtle.importKey('raw', new Uint8Array(16), 'AES-GCM', false, ['encrypt', 'decrypt']);
+  const trace = [], iv = new Uint8Array(14), aad = new Uint8Array(4), data = new Uint8Array(4);
+  const parameters = {
+    get name() { trace.push('name'); return 'AES-GCM'; },
+    get additionalData() { trace.push('aad'); return new DataView(aad.buffer, 1, 2); },
+    get iv() { trace.push('iv'); return new DataView(iv.buffer, 1, 12); },
+    get tagLength() { trace.push('tag'); return {valueOf() {
+      trace.push('number'); iv.fill(1); aad.set([2, 3], 1); data.set([4, 5], 1); return 128;
+    }}; }
+  };
+  const encrypt = crypto.subtle.encrypt;
+  let synchronous = true, asynchronous = false;
+  const pending = encrypt.call(crypto.subtle, parameters, key, new DataView(data.buffer, 1, 2));
+  check(pending instanceof Promise && trace.join(',') === 'name,aad,iv,tag,number', 'AES dictionary conversion order');
+  const observed = pending.then(value => { asynchronous = !synchronous; return value; });
+  iv.fill(0); aad.fill(0); data.fill(0); synchronous = false;
+  const expected = '551688986d6ee264117eeee69a9f958cd262';
+  check(hex(await observed) === expected && asynchronous, 'encryption copies exact ranges after coercion before returning');
+  const ciphertext = new Uint8Array(20), decryptedParameters = {
+    get name() { return 'AES-GCM'; },
+    get additionalData() { return new DataView(aad.buffer, 1, 2); },
+    get iv() { return new DataView(iv.buffer, 1, 12); },
+    get tagLength() { return {valueOf() {
+      iv.fill(1); aad.set([2, 3], 1); ciphertext.set(unhex(expected), 1); return 128.9;
+    }}; }
+  };
+  const decrypted = Reflect.apply(crypto.subtle.decrypt, crypto.subtle,
+    [decryptedParameters, key, new DataView(ciphertext.buffer, 1, 18)]);
+  iv.fill(0); aad.fill(0); ciphertext.fill(0);
+  check(hex(await decrypted) === '0405', 'decryption snapshots parameters and ciphertext after tag numeric conversion');
+  for (const method of ['encrypt', 'decrypt']) {
+    const reason = {exact: method};
+    const failed = crypto.subtle[method]({name: 'AES-GCM', get additionalData() { throw reason; }}, key, new Uint8Array());
+    check(failed instanceof Promise, 'parameter getter throws become Promise rejections');
+    let caught = false;
+    try { await failed; } catch (error) { caught = error === reason; }
+    check(caught, 'exact algorithm getter rejection identity');
+  }
+  console.log('AES snapshots follow getters and preserve async rejection identity');
+})();
+"#;
+
+#[test]
+fn aes_parameters_and_buffer_sources_are_snapshotted_after_observable_conversion() {
+    public_case(
+        AES_GCM_SNAPSHOTS,
+        &["AES snapshots follow getters and preserve async rejection identity"],
+    );
+}
+
+const GENERATED_AES_MATERIAL: &str = r#"
+async function generatedAesMaterial() {
+  const result = [];
+  for (const bits of [128, 192, 256]) {
+    const pending = crypto.subtle.generateKey({name: 'aes-gcm', length: bits}, true,
+      ['decrypt', 'encrypt', 'encrypt']);
+    check(pending instanceof Promise, 'AES generation returns a Promise');
+    const key = await pending;
+    check(key instanceof CryptoKey && key.type === 'secret' && key.extractable && key.algorithm.name === 'AES-GCM' &&
+      key.algorithm.length === bits && key.usages.join(',') === 'encrypt,decrypt', 'generated AES metadata');
+    const raw = await crypto.subtle.exportKey('raw', key), jwk = await crypto.subtle.exportKey('jwk', key);
+    check(raw instanceof ArrayBuffer && raw.byteLength === bits / 8 && jwk.kty === 'oct' &&
+      jwk.alg === 'A' + bits + 'GCM' && jwk.ext === true && jwk.key_ops.join(',') === 'encrypt,decrypt', 'generated AES exports');
+    const parameters = {name: 'AES-GCM', iv: new Uint8Array(12), additionalData: new Uint8Array([7])};
+    const ciphertext = await crypto.subtle.encrypt(parameters, key, new Uint8Array([0, 255, 65]));
+    const plaintext = await crypto.subtle.decrypt(parameters, structuredClone(key), ciphertext);
+    check(hex(plaintext) === '00ff41', 'generated Secret keys allow private AES roundtrips');
+    result.push(hex(raw));
+  }
+  return result.join(':');
+}
+"#;
+
+#[test]
+fn aes_key_generation_and_private_cipher_operations_replay_without_live_entropy() {
+    let module = lower(&format!(
+        "{GENERATED_AES_MATERIAL}\ngeneratedAesMaterial();"
+    ));
+    let material = vec![vec![0x11; 16], vec![0x22; 24], vec![0x33; 32]];
+    let expected = format!(
+        "{}:{}:{}",
+        "11".repeat(16),
+        "22".repeat(24),
+        "33".repeat(32)
+    );
+    for v8_profile in [false, true] {
+        let provider = Arc::new(ScriptedRandomHostIo::bytes(material.clone()));
+        let recorder = recording();
+        let mut core = InterpreterCore::new(config(v8_profile, true), "web-crypto-aes-generation");
+        core.set_gc_stress_interval(Some(7));
+        core.set_host_io(provider.clone(), Some(recorder.clone()));
+        let result = core
+            .execute(&module)
+            .expect("AES lifecycle completes privately");
+        assert_fulfilled_crypto_result(&core, &result.value, &expected);
+        assert!(result.console_output.is_empty());
+        assert_eq!(provider.calls.load(Ordering::Acquire), 3);
+        assert_accounting(&core);
+        let entries = recorder.finish_execution().unwrap();
+        let expected_entries: Vec<_> = material
+            .iter()
+            .map(|bytes| {
+                (
+                    HostIoRequest::RandomRead {
+                        byte_len: bytes.len() as u64,
+                    },
+                    Ok(HostIoResponse::RandomRead {
+                        bytes: bytes.clone(),
+                    }),
+                )
+            })
+            .collect();
+        assert_eq!(entries, expected_entries);
+        let never = Arc::new(ScriptedRandomHostIo::never());
+        let replay = Arc::new(InMemoryHostIoTranscript::replaying(entries.clone()));
+        replay.begin_execution().unwrap();
+        let mut replayed = InterpreterCore::new(config(v8_profile, true), "web-crypto-aes-replay");
+        replayed.set_gc_stress_interval(Some(7));
+        replayed.set_host_io(never.clone(), Some(replay.clone()));
+        let outcome = replayed.execute(&module).expect("AES lifecycle replays");
+        assert_fulfilled_crypto_result(&replayed, &outcome.value, &expected);
+        assert!(outcome.console_output.is_empty());
+        assert_eq!(never.calls.load(Ordering::Acquire), 0);
+        assert_eq!(replay.finish_execution().unwrap(), entries);
+        assert_eq!(outcome.instructions_executed, result.instructions_executed);
+        assert_accounting(&replayed);
+    }
+}
+
+#[test]
+fn aes_gcm_accepts_the_published_short_iv_vector_per_nist() {
+    // Original GCM submission, test case 5. Node 24 WebCrypto rejects IVs
+    // shorter than 12 bytes, although SP 800-38D allows this nonempty IV.
+    // Keep the native/spec regression outside the shared Node fixture list.
+    public_case(
+        r#"
+        (async function () {
+          const key = await crypto.subtle.importKey('raw', unhex('feffe9928665731c6d6a8f9467308308'), 'AES-GCM', false, ['encrypt', 'decrypt']);
+          const parameters = {name: 'AES-GCM', iv: unhex('cafebabefacedbad'),
+            additionalData: unhex('feedfacedeadbeeffeedfacedeadbeefabaddad2')};
+          const plaintext = 'd9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39';
+          const expected = '61353b4c2806934a777ff51fa22a4755699b2a714fcdc6f83766e5f97b6c742373806900e49f24b22b097544d4896b424989b5e1ebac0f07c23f45983612d2e79e3b0785561be14aaca2fccb';
+          check(hex(await crypto.subtle.encrypt(parameters, key, unhex(plaintext))) === expected, 'published 64-bit-IV ciphertext and tag');
+          check(hex(await crypto.subtle.decrypt(parameters, key, unhex(expected))) === plaintext, 'published 64-bit-IV decrypt');
+          console.log('AES-GCM accepts NIST nonempty short IV');
+        })();
+        "#,
+        &["AES-GCM accepts NIST nonempty short IV"],
+    );
+}
+
+#[test]
+fn aes_ciphertext_plaintext_and_authentication_failures_retain_secret_provenance() {
+    for (secret, key_data, operation) in [
+        (
+            "0123456789abcdef",
+            "new TextEncoder().encode(secret)",
+            "console.log(hex(await crypto.subtle.encrypt(parameters, structuredClone(key), new Uint8Array([1]))));",
+        ),
+        (
+            "0123456789abcdef",
+            "new Uint8Array(16)",
+            "console.log(hex(await crypto.subtle.encrypt(parameters, key, new TextEncoder().encode(secret))));",
+        ),
+        (
+            "0123456789abcdef",
+            "new Uint8Array(16)",
+            "parameters.additionalData = new TextEncoder().encode(secret); console.log(hex(await crypto.subtle.encrypt(parameters, key, new Uint8Array([1]))));",
+        ),
+        (
+            "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf",
+            "new Uint8Array(16)",
+            "console.log(hex(await crypto.subtle.decrypt(parameters, key, unhex(secret))));",
+        ),
+        (
+            "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bdde",
+            "new Uint8Array(16)",
+            "await crypto.subtle.decrypt(parameters, key, unhex(secret)).then(() => { throw new Error('authentication unexpectedly succeeded'); }, error => { check(error.name === 'OperationError', 'authenticated failure'); console.log(error.name); });",
+        ),
+    ] {
+        let module = lower_with_secret_key_input(&format!(
+            "const secret = '__web_crypto_key_secret__'; (async function () {{\
+             const key = await crypto.subtle.importKey('raw', {key_data}, 'AES-GCM', false, ['encrypt','decrypt']);\
+             const parameters = {{name:'AES-GCM',iv:new Uint8Array(12)}}; {operation} }})();"
+        ));
+        for v8_profile in [false, true] {
+            let mut core = InterpreterCore::new(config(v8_profile, false), "web-crypto-aes-secret");
+            core.set_gc_stress_interval(Some(7));
+            core.seed_register(255, Value::str(secret)).unwrap();
+            core.set_register_label(255, Label::Secret).unwrap();
+            let error = core
+                .execute(&module)
+                .expect_err("AES computations preserve confidentiality at the output boundary");
+            assert!(
+                matches!(&error, InterpreterError::CapabilityDenied { capability }
+                if capability == "console:log:confidentiality"),
+                "{error}"
+            );
+            assert!(core.console_output().is_empty());
+            assert!(core.ifc_runtime_flow_audit().iter().any(|entry| {
+                entry.capability == "console:log"
+                    && entry.source_label == Label::Secret
+                    && entry.decision == IfcRuntimeFlowDecision::Denied
+            }));
+            assert_accounting(&core);
+        }
+    }
+}
+
+#[test]
+fn generated_aes_keys_do_not_declassify_ciphertext_or_recovered_plaintext() {
+    for output in [
+        "ciphertext",
+        "await crypto.subtle.decrypt(parameters, key, ciphertext)",
+    ] {
+        let module = lower(&format!(
+            "(async function () {{ const key = await crypto.subtle.generateKey({{name:'AES-GCM',length:128}}, false, ['encrypt','decrypt']);\
+             const parameters = {{name:'AES-GCM',iv:new Uint8Array(12)}};\
+             const ciphertext = await crypto.subtle.encrypt(parameters, key, new Uint8Array([1,2,3]));\
+             console.log(hex({output})); }})();"
+        ));
+        for v8_profile in [false, true] {
+            let provider = Arc::new(ScriptedRandomHostIo::bytes([vec![7; 16]]));
+            let recorder = recording();
+            let mut core =
+                InterpreterCore::new(config(v8_profile, true), "web-crypto-generated-aes-secret");
+            core.set_gc_stress_interval(Some(7));
+            core.set_host_io(provider.clone(), Some(recorder.clone()));
+            let error = core
+                .execute(&module)
+                .expect_err("generated AES key output cannot reach a public sink");
+            assert!(
+                matches!(&error, InterpreterError::CapabilityDenied { capability }
+                if capability == "console:log:confidentiality"),
+                "{error}"
+            );
+            assert!(core.console_output().is_empty());
+            assert!(core.ifc_runtime_flow_audit().iter().any(|entry| {
+                entry.capability == "console:log"
+                    && entry.source_label == Label::Secret
+                    && entry.decision == IfcRuntimeFlowDecision::Denied
+            }));
+            assert_eq!(provider.calls.load(Ordering::Acquire), 1);
+            assert_eq!(recorder.finish_execution().unwrap().len(), 1);
+            assert_accounting(&core);
+        }
+    }
+}
+
+struct StopAesCipher {
+    capability: &'static str,
+    calls: AtomicUsize,
+}
+
+impl InterpreterHook for StopAesCipher {
+    fn instruction_hooks_enabled(&self) -> bool {
+        false
+    }
+
+    fn pre_property_access(
+        &self,
+        _ctx: &HookContext,
+        _target: &ObjectRef,
+        _key: &PropertyKey,
+    ) -> HookAction {
+        HookAction::Allow
+    }
+
+    fn pre_call(&self, _ctx: &HookContext, _callee: &FunctionRef, _args: &[Value]) -> HookAction {
+        HookAction::Allow
+    }
+
+    fn pre_allocation(
+        &self,
+        _ctx: &HookContext,
+        _kind: AllocKind,
+        _size_hint: usize,
+    ) -> HookAction {
+        HookAction::Allow
+    }
+
+    fn pre_import(&self, _ctx: &HookContext, _specifier: &str) -> HookAction {
+        HookAction::Allow
+    }
+
+    fn pre_hostcall(&self, _ctx: &HookContext, capability: &str, _allowed: bool) -> HookAction {
+        if capability == self.capability {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            HookAction::Terminate("cipher invocation revoked".into())
+        } else {
+            HookAction::Allow
+        }
+    }
+}
+
+#[test]
+fn aes_first_class_call_and_apply_recheck_the_live_host_effect_boundary() {
+    for (method, invocation, capability) in [
+        (
+            "encrypt",
+            "operation.call(crypto.subtle, parameters, key, data)",
+            "builtin:SubtleCryptoEncrypt",
+        ),
+        (
+            "decrypt",
+            "Reflect.apply(operation, crypto.subtle, [parameters, key, data])",
+            "builtin:SubtleCryptoDecrypt",
+        ),
+    ] {
+        let module = lower(&format!(
+            "(async function () {{ const key = await crypto.subtle.importKey('raw', new Uint8Array(16), 'AES-GCM', false, ['encrypt','decrypt']);\
+             const operation = crypto.subtle.{method}, parameters = {{name:'AES-GCM',get iv() {{ console.log('algorithm ran'); return new Uint8Array(12); }}}};\
+             const data = unhex('58e2fccefa7e3061367f1d57a4e7455a');\
+             try {{ await {invocation}; }} catch (error) {{ console.log('caught'); }} console.log('escaped'); }})();"
+        ));
+        for v8_profile in [false, true] {
+            let hook = Arc::new(StopAesCipher {
+                capability,
+                calls: AtomicUsize::new(0),
+            });
+            let mut core =
+                InterpreterCore::new(config(v8_profile, false), "web-crypto-aes-live-gate");
+            core.set_gc_stress_interval(Some(7));
+            core.set_hook(hook.clone());
+            let outcome = core.execute(&module);
+            assert!(
+                matches!(&outcome, Err(InterpreterError::ContainmentActionRequested { action, reason: Some(reason) })
+                if action == "terminate" && reason == "cipher invocation revoked"),
+                "{outcome:?}"
+            );
+            assert!(core.console_output().is_empty());
+            assert_eq!(hook.calls.load(Ordering::SeqCst), 1);
             assert_accounting(&core);
         }
     }

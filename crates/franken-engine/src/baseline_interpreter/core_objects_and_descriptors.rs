@@ -7451,12 +7451,9 @@ impl InterpreterCore {
         Ok(verifying_key.verify(message, &signature).is_ok())
     }
 
-    /// bd-lnqta: NIST SP 800-38D AES-256-GCM for initialization vectors whose
-    /// length differs from the audited 96-bit fast path above. J0 is derived
-    /// through GHASH per §8.2.1, counters increment only the low 32 bits
-    /// (§6.5 inc32), and the tag closes over the no-AAD lengths block per
-    /// §7.1. Decryption verifies the caller-supplied tag in constant time
-    /// and releases plaintext only on success.
+    /// bd-lnqta: the shared GCM kernel covers non-96-bit initialization
+    /// vectors while preserving Node's no-AAD, full-tag contract. The
+    /// kernel authenticates ciphertext before allocating plaintext.
     pub(super) fn crypto_gcm_variable_nonce_transform(
         key: &[u8],
         iv: &[u8],
@@ -7468,82 +7465,32 @@ impl InterpreterCore {
             (1..=Self::CRYPTO_GCM_MAX_IV_LEN).contains(&iv.len()) && iv.len() != 12,
             "caller must bound-check the GCM IV window before dispatching here"
         );
-        let cipher = aes::Aes256::new_from_slice(key).map_err(|_| "invalid AES-256-GCM key")?;
-        // H = E(K, 0^128).
-        let mut h_block = aes::Block::clone_from_slice(&[0u8; 16]);
-        cipher.encrypt_block(&mut h_block);
-        let ghash_key = universal_hash::Key::<GHash>::clone_from_slice(h_block.as_slice());
-        // J0 per SP 800-38D §8.2.1: the 96-bit form concatenates a fixed
-        // word; every other length runs GHASH over IV || zero-pad || [bits].
-        let j0 = if iv.len() == 12 {
-            let mut block = [0u8; 16];
-            block[..12].copy_from_slice(iv);
-            block[15] = 1;
-            aes::Block::from(block)
-        } else {
-            let mut ghash_of_iv = GHash::new(&ghash_key);
-            ghash_of_iv.update_padded(iv);
-            let iv_bits = (iv.len() as u64)
-                .checked_mul(8)
-                .ok_or("AES-256-GCM IV bit length overflow")?;
-            let mut length_block = [0u8; 16];
-            length_block[8..].copy_from_slice(&iv_bits.to_be_bytes());
-            ghash_of_iv.update(&[universal_hash::Block::<GHash>::clone_from_slice(
-                &length_block,
-            )]);
-            let derived = ghash_of_iv.finalize();
-            aes::Block::clone_from_slice(derived.as_slice())
-        };
-        // T0 = E(K, J0); data counters start at inc32(J0).
-        let mut tag_base = j0;
-        cipher.encrypt_block(&mut tag_base);
-        let mut counter = j0;
-        let mut output = Zeroizing::new(input.to_vec());
-        for chunk in output.chunks_mut(16) {
-            let tail = &mut counter[..];
-            let low = u32::from_be_bytes([tail[12], tail[13], tail[14], tail[15]]).wrapping_add(1);
-            tail[12..16].copy_from_slice(&low.to_be_bytes());
-            let mut keystream = counter;
-            cipher.encrypt_block(&mut keystream);
-            for (byte, key_byte) in chunk.iter_mut().zip(keystream.iter()) {
-                *byte ^= key_byte;
+        if key.len() != 32 {
+            return Err("invalid AES-256-GCM key");
+        }
+        let map_error = |error| match error {
+            crate::crypto_aead::AesGcmError::InvalidKeyLength => "invalid AES-256-GCM key",
+            crate::crypto_aead::AesGcmError::InvalidIvLength => "invalid AES-256-GCM IV",
+            crate::crypto_aead::AesGcmError::InvalidTagLength
+            | crate::crypto_aead::AesGcmError::AuthenticationFailed => {
+                "unable to authenticate data"
             }
-        }
-        // GHASH domain is the ciphertext alone (no-AAD policy), closed by
-        // the §7.1 lengths block [0]^64 || [len(C)]_64. On decryption the
-        // ciphertext is the caller's input, not the produced plaintext.
-        let ciphertext_bytes: &[u8] = match direction {
-            CryptoCipherDirection::Encrypt => &output,
-            CryptoCipherDirection::Decrypt => input,
+            crate::crypto_aead::AesGcmError::InputTooLong => "AES-256-GCM input too long",
+            crate::crypto_aead::AesGcmError::AllocationFailed => "AES-256-GCM allocation failed",
         };
-        let mut ghash_over_ciphertext = GHash::new(&ghash_key);
-        ghash_over_ciphertext.update_padded(ciphertext_bytes);
-        let ciphertext_bits = (output.len() as u64)
-            .checked_mul(8)
-            .ok_or("AES-256-GCM ciphertext bit length overflow")?;
-        let mut lengths_block = [0u8; 16];
-        lengths_block[8..].copy_from_slice(&ciphertext_bits.to_be_bytes());
-        ghash_over_ciphertext.update(&[universal_hash::Block::<GHash>::clone_from_slice(
-            &lengths_block,
-        )]);
-        let ghash_value = ghash_over_ciphertext.finalize();
-        let mut expected_tag = [0u8; 16];
-        for ((slot, base), hashed) in expected_tag
-            .iter_mut()
-            .zip(tag_base.iter())
-            .zip(ghash_value.iter())
-        {
-            *slot = base ^ hashed;
-        }
         match direction {
             CryptoCipherDirection::Encrypt => {
-                Ok((output, Some(Zeroizing::new(expected_tag.to_vec()))))
+                let (output, tag) = crate::crypto_aead::aes_gcm_encrypt(key, iv, b"", input, 16)
+                    .map_err(map_error)?;
+                Ok((output, Some(tag)))
             }
             CryptoCipherDirection::Decrypt => {
                 let provided = auth_tag.ok_or("authentication tag not set")?;
-                if provided.len() != 16 || !bool::from(provided.ct_eq(expected_tag.as_slice())) {
+                if provided.len() != 16 {
                     return Err("unable to authenticate data");
                 }
+                let output = crate::crypto_aead::aes_gcm_decrypt(key, iv, b"", input, provided)
+                    .map_err(map_error)?;
                 Ok((output, None))
             }
         }

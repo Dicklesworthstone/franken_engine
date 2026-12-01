@@ -8,6 +8,7 @@
 use super::*;
 use sha2::Sha384;
 
+mod aes_gcm;
 mod keys;
 pub(super) use keys::WebCryptoKeyAlgorithm;
 
@@ -222,6 +223,8 @@ impl InterpreterCore {
                 "exportKey",
                 "sign",
                 "verify",
+                "encrypt",
+                "decrypt",
             ],
             "CryptoKey" => &[],
             _ => return Ok(false),
@@ -393,7 +396,7 @@ impl InterpreterCore {
         }
         if matches!(
             method,
-            "importKey" | "generateKey" | "exportKey" | "sign" | "verify"
+            "importKey" | "generateKey" | "exportKey" | "sign" | "verify" | "encrypt" | "decrypt"
         ) {
             return self.web_crypto_key_operation(module, method, args, receiver, invocation);
         }
@@ -745,6 +748,11 @@ impl InterpreterCore {
                         ("length", Value::Int(i64::from(length_bits))),
                     ])?
                 }
+                WebCryptoKeyAlgorithm::AesGcm { length_bits } => self
+                    .alloc_object_with_properties(&[
+                        ("name", Value::str("AES-GCM")),
+                        ("length", Value::Int(i64::from(length_bits))),
+                    ])?,
             };
             self.gc_pin_network_values([Value::Object(algorithm_object)]);
             self.join_object_mutation_label(algorithm_object, &label)?;
@@ -822,11 +830,23 @@ impl InterpreterCore {
             // metadata or user-added properties. Material remains opaque even
             // for a non-extractable key and is zeroized with the clone's state.
             let mut names = Vec::new();
+            if usages & keys::WEB_CRYPTO_USAGE_ENCRYPT != 0 {
+                names.push("encrypt".to_string());
+            }
+            if usages & keys::WEB_CRYPTO_USAGE_DECRYPT != 0 {
+                names.push("decrypt".to_string());
+            }
             if usages & keys::WEB_CRYPTO_USAGE_SIGN != 0 {
                 names.push("sign".to_string());
             }
             if usages & keys::WEB_CRYPTO_USAGE_VERIFY != 0 {
                 names.push("verify".to_string());
+            }
+            if usages & keys::WEB_CRYPTO_USAGE_WRAP_KEY != 0 {
+                names.push("wrapKey".to_string());
+            }
+            if usages & keys::WEB_CRYPTO_USAGE_UNWRAP_KEY != 0 {
+                names.push("unwrapKey".to_string());
             }
             let label = lifecycle_label.join(context);
             let Value::Object(clone) =

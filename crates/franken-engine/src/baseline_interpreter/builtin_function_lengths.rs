@@ -467,6 +467,8 @@ pub(super) const BUILTIN_FUNCTION_LENGTHS: &[(&str, &str, u8)] = &[
     ("SubtleCrypto.prototype", "exportKey", 2),
     ("SubtleCrypto.prototype", "sign", 3),
     ("SubtleCrypto.prototype", "verify", 4),
+    ("SubtleCrypto.prototype", "encrypt", 3),
+    ("SubtleCrypto.prototype", "decrypt", 3),
     ("Symbol", "for", 1),
     ("Symbol", "keyFor", 1),
     ("Symbol.prototype", "[Symbol.toPrimitive]", 1),

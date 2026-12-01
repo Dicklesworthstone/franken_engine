@@ -1,4 +1,4 @@
-//! WebCrypto secret keys and HMAC operations. The key's immutable native
+//! WebCrypto secret keys for HMAC and AES-GCM. The key's immutable native
 //! state is authoritative; the mutable algorithm/usages views are metadata.
 
 use super::*;
@@ -7,6 +7,10 @@ use subtle::ConstantTimeEq;
 
 pub(in crate::baseline_interpreter) const WEB_CRYPTO_USAGE_SIGN: u8 = 1;
 pub(in crate::baseline_interpreter) const WEB_CRYPTO_USAGE_VERIFY: u8 = 2;
+pub(in crate::baseline_interpreter) const WEB_CRYPTO_USAGE_ENCRYPT: u8 = 4;
+pub(in crate::baseline_interpreter) const WEB_CRYPTO_USAGE_DECRYPT: u8 = 8;
+pub(in crate::baseline_interpreter) const WEB_CRYPTO_USAGE_WRAP_KEY: u8 = 64;
+pub(in crate::baseline_interpreter) const WEB_CRYPTO_USAGE_UNWRAP_KEY: u8 = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::baseline_interpreter) enum WebCryptoKeyAlgorithm {
@@ -14,6 +18,15 @@ pub(in crate::baseline_interpreter) enum WebCryptoKeyAlgorithm {
         hash: WebCryptoHash,
         length_bits: u32,
     },
+    AesGcm {
+        length_bits: u32,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WebCryptoKeyKind {
+    Hmac,
+    AesGcm,
 }
 
 struct HmacParameters {
@@ -32,7 +45,7 @@ struct JsonWebKeyData {
     extractable: Option<bool>,
 }
 
-fn key_type_error(expected: &str) -> InterpreterError {
+pub(super) fn key_type_error(expected: &str) -> InterpreterError {
     InterpreterError::TypeError {
         expected: expected.to_string(),
         got: "invalid Web Crypto argument".to_string(),
@@ -43,33 +56,47 @@ fn usage_bit(name: &str) -> Option<u8> {
     match name {
         "sign" => Some(WEB_CRYPTO_USAGE_SIGN),
         "verify" => Some(WEB_CRYPTO_USAGE_VERIFY),
-        "encrypt" => Some(4),
-        "decrypt" => Some(8),
+        "encrypt" => Some(WEB_CRYPTO_USAGE_ENCRYPT),
+        "decrypt" => Some(WEB_CRYPTO_USAGE_DECRYPT),
         "deriveKey" => Some(16),
         "deriveBits" => Some(32),
-        "wrapKey" => Some(64),
-        "unwrapKey" => Some(128),
+        "wrapKey" => Some(WEB_CRYPTO_USAGE_WRAP_KEY),
+        "unwrapKey" => Some(WEB_CRYPTO_USAGE_UNWRAP_KEY),
         _ => None,
     }
 }
 
-fn hmac_usage_names(usages: u8) -> Vec<String> {
-    let mut names = Vec::with_capacity(2);
-    if usages & WEB_CRYPTO_USAGE_SIGN != 0 {
-        names.push("sign".to_string());
-    }
-    if usages & WEB_CRYPTO_USAGE_VERIFY != 0 {
-        names.push("verify".to_string());
+fn key_usage_names(usages: u8) -> Vec<String> {
+    let mut names = Vec::with_capacity(usages.count_ones() as usize);
+    for name in [
+        "encrypt",
+        "decrypt",
+        "sign",
+        "verify",
+        "deriveKey",
+        "deriveBits",
+        "wrapKey",
+        "unwrapKey",
+    ] {
+        if usage_bit(name).is_some_and(|bit| usages & bit != 0) {
+            names.push(name.to_string());
+        }
     }
     names
 }
 
-fn hmac_jwk_algorithm(hash: WebCryptoHash) -> &'static str {
-    match hash {
-        WebCryptoHash::Sha1 => "HS1",
-        WebCryptoHash::Sha256 => "HS256",
-        WebCryptoHash::Sha384 => "HS384",
-        WebCryptoHash::Sha512 => "HS512",
+fn key_jwk_algorithm(algorithm: WebCryptoKeyAlgorithm) -> Option<&'static str> {
+    match algorithm {
+        WebCryptoKeyAlgorithm::Hmac { hash, .. } => Some(match hash {
+            WebCryptoHash::Sha1 => "HS1",
+            WebCryptoHash::Sha256 => "HS256",
+            WebCryptoHash::Sha384 => "HS384",
+            WebCryptoHash::Sha512 => "HS512",
+        }),
+        WebCryptoKeyAlgorithm::AesGcm { length_bits: 128 } => Some("A128GCM"),
+        WebCryptoKeyAlgorithm::AesGcm { length_bits: 192 } => Some("A192GCM"),
+        WebCryptoKeyAlgorithm::AesGcm { length_bits: 256 } => Some("A256GCM"),
+        WebCryptoKeyAlgorithm::AesGcm { .. } => None,
     }
 }
 
@@ -83,7 +110,7 @@ fn mask_partial_key_byte(bytes: &mut [u8], length_bits: u32) {
 }
 
 impl InterpreterCore {
-    fn reserve_web_crypto_key_temporary(
+    pub(super) fn reserve_web_crypto_key_temporary(
         &mut self,
         scratch: &mut u64,
         bytes: u64,
@@ -93,7 +120,7 @@ impl InterpreterCore {
         Ok(())
     }
 
-    fn web_crypto_key_property(
+    pub(super) fn web_crypto_key_property(
         &mut self,
         module: &Ir3Module,
         object: &Value,
@@ -141,7 +168,7 @@ impl InterpreterCore {
         Ok(format)
     }
 
-    fn web_crypto_algorithm_identifier(
+    pub(super) fn web_crypto_algorithm_identifier(
         &mut self,
         module: &Ir3Module,
         value: Value,
@@ -246,7 +273,7 @@ impl InterpreterCore {
         }
         let mut jwk = JsonWebKeyData::default();
         // WebIDL converts the entire dictionary before algorithm callbacks.
-        // Even fields irrelevant to HMAC have observable getters/coercions.
+        // Even unused fields have observable getters and coercions.
         for name in [
             "alg", "crv", "d", "dp", "dq", "e", "ext", "k", "key_ops", "kty", "n", "oth", "p",
             "priv", "pub", "q", "qi", "use", "x", "y",
@@ -287,12 +314,12 @@ impl InterpreterCore {
         Ok(jwk)
     }
 
-    fn web_crypto_hmac_name(
+    pub(super) fn web_crypto_key_algorithm_name(
         &mut self,
         module: &Ir3Module,
         algorithm: &Value,
         scratch: &mut u64,
-    ) -> Result<(), InterpreterError> {
+    ) -> Result<WebCryptoKeyKind, InterpreterError> {
         let name = if algorithm.is_object_like() {
             let name = self.web_crypto_key_property(module, algorithm, "name")?;
             if matches!(name, Value::Undefined) {
@@ -302,15 +329,11 @@ impl InterpreterCore {
         } else {
             self.web_crypto_key_string(module, algorithm.clone(), scratch)?
         };
-        if !name
-            .as_str()
-            .is_some_and(|name| name.eq_ignore_ascii_case("HMAC"))
-        {
-            return Err(
-                self.web_crypto_dom_error("NotSupportedError", "Unrecognized algorithm name")
-            );
+        match name.as_str() {
+            Some(name) if name.eq_ignore_ascii_case("HMAC") => Ok(WebCryptoKeyKind::Hmac),
+            Some(name) if name.eq_ignore_ascii_case("AES-GCM") => Ok(WebCryptoKeyKind::AesGcm),
+            _ => Err(self.web_crypto_dom_error("NotSupportedError", "Unrecognized algorithm name")),
         }
-        Ok(())
     }
 
     fn web_crypto_hmac_parameters(
@@ -319,7 +342,6 @@ impl InterpreterCore {
         algorithm: Value,
         scratch: &mut u64,
     ) -> Result<HmacParameters, InterpreterError> {
-        self.web_crypto_hmac_name(module, &algorithm, scratch)?;
         if !algorithm.is_object_like() {
             return Err(key_type_error("an HMAC algorithm dictionary with a hash"));
         }
@@ -353,9 +375,43 @@ impl InterpreterCore {
         Ok(HmacParameters { hash, length })
     }
 
+    fn web_crypto_aes_key_length(
+        &mut self,
+        module: &Ir3Module,
+        algorithm: &Value,
+    ) -> Result<u32, InterpreterError> {
+        if !algorithm.is_object_like() {
+            return Err(key_type_error("an AES algorithm dictionary with a length"));
+        }
+        let length = self.web_crypto_key_property(module, algorithm, "length")?;
+        if matches!(length, Value::Undefined) {
+            return Err(key_type_error("an AES algorithm dictionary with a length"));
+        }
+        let number = self.conversion_to_number(Some(module), length, false)?;
+        self.observe_scoped_callback_result()?;
+        let integer = number.trunc();
+        if !number.is_finite() || integer < 0.0 || integer > f64::from(u16::MAX) {
+            return Err(key_type_error("an unsigned 16-bit AES length"));
+        }
+        Ok(integer as u32)
+    }
+
     fn web_crypto_validate_hmac_usages(&mut self, usages: u8) -> Result<(), InterpreterError> {
         if usages & !(WEB_CRYPTO_USAGE_SIGN | WEB_CRYPTO_USAGE_VERIFY) != 0 {
             return Err(self.web_crypto_dom_error("SyntaxError", "Unsupported HMAC key usage"));
+        }
+        Ok(())
+    }
+
+    fn web_crypto_validate_aes_usages(&mut self, usages: u8) -> Result<(), InterpreterError> {
+        if usages
+            & !(WEB_CRYPTO_USAGE_ENCRYPT
+                | WEB_CRYPTO_USAGE_DECRYPT
+                | WEB_CRYPTO_USAGE_WRAP_KEY
+                | WEB_CRYPTO_USAGE_UNWRAP_KEY)
+            != 0
+        {
+            return Err(self.web_crypto_dom_error("SyntaxError", "Unsupported AES-GCM key usage"));
         }
         Ok(())
     }
@@ -369,7 +425,10 @@ impl InterpreterCore {
         Ok(())
     }
 
-    fn web_crypto_require_key(&mut self, value: &Value) -> Result<ObjectId, InterpreterError> {
+    pub(super) fn web_crypto_require_key(
+        &mut self,
+        value: &Value,
+    ) -> Result<ObjectId, InterpreterError> {
         self.json_observe_reachable_value(value)?;
         let Value::Object(id) = value else {
             return Err(key_type_error("an authenticated CryptoKey"));
@@ -386,7 +445,7 @@ impl InterpreterCore {
         Ok(*id)
     }
 
-    fn web_crypto_key_material_snapshot(
+    pub(super) fn web_crypto_key_material_snapshot(
         &mut self,
         id: ObjectId,
         scratch: &mut u64,
@@ -410,7 +469,7 @@ impl InterpreterCore {
         Ok(snapshot)
     }
 
-    fn web_crypto_key_metadata(
+    pub(super) fn web_crypto_key_metadata(
         &self,
         id: ObjectId,
     ) -> Result<(WebCryptoKeyAlgorithm, bool, u8), InterpreterError> {
@@ -451,50 +510,106 @@ impl InterpreterCore {
         let extractable = extractable.is_truthy();
         let usages =
             self.web_crypto_key_usages(module, self.arg_or_undefined(args, 4)?, scratch)?;
-        let parameters = self.web_crypto_hmac_parameters(module, algorithm, scratch)?;
-        if parameters.length == Some(0) {
-            return Err(self.web_crypto_dom_error("DataError", "HMAC key length must not be zero"));
-        }
-        self.web_crypto_validate_hmac_usages(usages)?;
+        let kind = self.web_crypto_key_algorithm_name(module, &algorithm, scratch)?;
+        let parameters = match kind {
+            WebCryptoKeyKind::Hmac => {
+                let parameters = self.web_crypto_hmac_parameters(module, algorithm, scratch)?;
+                if parameters.length == Some(0) {
+                    return Err(
+                        self.web_crypto_dom_error("DataError", "HMAC key length must not be zero")
+                    );
+                }
+                self.web_crypto_validate_hmac_usages(usages)?;
+                Some(parameters)
+            }
+            WebCryptoKeyKind::AesGcm => {
+                // AES import uses Algorithm, not AesKeyGenParams. Its length
+                // comes from the material; incidental length/hash getters
+                // on the dictionary must never run.
+                self.web_crypto_validate_aes_usages(usages)?;
+                None
+            }
+        };
         let mut material = if format.as_str() == Some("raw") {
             self.web_crypto_snapshot_buffer_source(&input, scratch)?
-        } else if let Some(jwk) = jwk {
+        } else if let Some(jwk) = &jwk {
             if jwk.key_type.as_ref().and_then(JsString::as_str) != Some("oct") {
-                return Err(self.web_crypto_dom_error("DataError", "HMAC JWK kty must be oct"));
+                return Err(self.web_crypto_dom_error("DataError", "Secret JWK kty must be oct"));
             }
             let Some(encoded) = jwk.material.as_ref().and_then(JsString::as_str) else {
                 return Err(
-                    self.web_crypto_dom_error("DataError", "HMAC JWK requires key material")
+                    self.web_crypto_dom_error("DataError", "Secret JWK requires key material")
                 );
             };
             self.reserve_web_crypto_key_temporary(scratch, encoded.len() as u64)?;
             self.web_crypto_charge_bytes(encoded.len())?;
-            let material = Zeroizing::new(
+            Zeroizing::new(
                 base64::engine::general_purpose::URL_SAFE_NO_PAD
                     .decode(encoded)
                     .map_err(|_| {
                         self.web_crypto_dom_error("DataError", "Invalid JWK base64url key")
                     })?,
+            )
+        } else {
+            return Err(
+                self.web_crypto_dom_error("NotSupportedError", "Unsupported secret key format")
             );
+        };
+        let algorithm = if let Some(parameters) = parameters {
+            let available = u32::try_from(material.len().saturating_mul(8))
+                .map_err(|_| self.web_crypto_dom_error("DataError", "HMAC key is too large"))?;
+            if available == 0 {
+                return Err(
+                    self.web_crypto_dom_error("DataError", "HMAC key material must not be empty")
+                );
+            }
+            let length_bits = parameters.length.unwrap_or(available);
+            if length_bits > available || available - length_bits >= 8 {
+                return Err(self.web_crypto_dom_error("DataError", "Invalid HMAC key length"));
+            }
+            mask_partial_key_byte(&mut material, length_bits);
+            WebCryptoKeyAlgorithm::Hmac {
+                hash: parameters.hash,
+                length_bits,
+            }
+        } else {
+            if !matches!(material.len(), 16 | 24 | 32) {
+                return Err(self.web_crypto_dom_error(
+                    "DataError",
+                    "AES-GCM key must contain 128, 192 or 256 bits",
+                ));
+            }
+            WebCryptoKeyAlgorithm::AesGcm {
+                length_bits: (material.len() as u32) * 8,
+            }
+        };
+        if let Some(jwk) = jwk {
             if jwk
                 .algorithm
                 .as_ref()
-                .is_some_and(|name| name.as_str() != Some(hmac_jwk_algorithm(parameters.hash)))
+                .is_some_and(|name| name.as_str() != key_jwk_algorithm(algorithm))
             {
-                return Err(self
-                    .web_crypto_dom_error("DataError", "JWK algorithm does not match HMAC hash"));
+                return Err(
+                    self.web_crypto_dom_error("DataError", "JWK algorithm does not match the key")
+                );
             }
+            let intended_use = match kind {
+                WebCryptoKeyKind::Hmac => "sig",
+                WebCryptoKeyKind::AesGcm => "enc",
+            };
             if usages != 0
                 && jwk
                     .intended_use
                     .as_ref()
-                    .is_some_and(|name| name.as_str() != Some("sig"))
+                    .is_some_and(|name| name.as_str() != Some(intended_use))
             {
-                return Err(self.web_crypto_dom_error("DataError", "JWK use is not sig"));
+                return Err(
+                    self.web_crypto_dom_error("DataError", "JWK use does not match the key")
+                );
             }
             if jwk.duplicate_operations
                 || jwk.operations.as_ref().is_some_and(|operations| {
-                    hmac_usage_names(usages)
+                    key_usage_names(usages)
                         .iter()
                         .any(|name| !operations.contains(&JsString::from(name.as_str())))
                 })
@@ -507,35 +622,15 @@ impl InterpreterCore {
             if extractable && jwk.extractable == Some(false) {
                 return Err(self.web_crypto_dom_error("DataError", "JWK is not extractable"));
             }
-            material
-        } else {
-            return Err(
-                self.web_crypto_dom_error("NotSupportedError", "Unsupported HMAC key format")
-            );
-        };
-        let available = u32::try_from(material.len().saturating_mul(8))
-            .map_err(|_| self.web_crypto_dom_error("DataError", "HMAC key is too large"))?;
-        if available == 0 {
-            return Err(
-                self.web_crypto_dom_error("DataError", "HMAC key material must not be empty")
-            );
         }
-        let length_bits = parameters.length.unwrap_or(available);
-        if length_bits > available || available - length_bits >= 8 {
-            return Err(self.web_crypto_dom_error("DataError", "Invalid HMAC key length"));
-        }
-        mask_partial_key_byte(&mut material, length_bits);
         self.web_crypto_require_nonempty_usages(usages)?;
         let label = self.json_parse_context_label()?;
         let key = self.alloc_web_crypto_key(
-            WebCryptoKeyAlgorithm::Hmac {
-                hash: parameters.hash,
-                length_bits,
-            },
+            algorithm,
             material,
             extractable,
             usages,
-            &hmac_usage_names(usages),
+            &key_usage_names(usages),
             label.clone(),
         )?;
         Ok((key, label))
@@ -557,27 +652,58 @@ impl InterpreterCore {
         let extractable = extractable.is_truthy();
         let usages =
             self.web_crypto_key_usages(module, self.arg_or_undefined(args, 2)?, scratch)?;
-        let parameters = self.web_crypto_hmac_parameters(module, algorithm, scratch)?;
-        self.web_crypto_validate_hmac_usages(usages)?;
-        let default_length = match parameters.hash {
-            WebCryptoHash::Sha1 | WebCryptoHash::Sha256 => 512,
-            WebCryptoHash::Sha384 | WebCryptoHash::Sha512 => 1024,
+        let kind = self.web_crypto_key_algorithm_name(module, &algorithm, scratch)?;
+        let (algorithm, length_bits, publication_objects) = match kind {
+            WebCryptoKeyKind::Hmac => {
+                let parameters = self.web_crypto_hmac_parameters(module, algorithm, scratch)?;
+                self.web_crypto_validate_hmac_usages(usages)?;
+                let default_length = match parameters.hash {
+                    WebCryptoHash::Sha1 | WebCryptoHash::Sha256 => 512,
+                    WebCryptoHash::Sha384 | WebCryptoHash::Sha512 => 1024,
+                };
+                let length_bits = parameters.length.unwrap_or(default_length);
+                if length_bits == 0 {
+                    return Err(self.web_crypto_dom_error(
+                        "OperationError",
+                        "HMAC key length must not be zero",
+                    ));
+                }
+                (
+                    WebCryptoKeyAlgorithm::Hmac {
+                        hash: parameters.hash,
+                        length_bits,
+                    },
+                    length_bits,
+                    4,
+                )
+            }
+            WebCryptoKeyKind::AesGcm => {
+                let length_bits = self.web_crypto_aes_key_length(module, &algorithm)?;
+                self.web_crypto_validate_aes_usages(usages)?;
+                if !matches!(length_bits, 128 | 192 | 256) {
+                    return Err(self.web_crypto_dom_error(
+                        "OperationError",
+                        "AES-GCM key length must be 128, 192 or 256 bits",
+                    ));
+                }
+                (
+                    WebCryptoKeyAlgorithm::AesGcm { length_bits },
+                    length_bits,
+                    3,
+                )
+            }
         };
-        let length_bits = parameters.length.unwrap_or(default_length);
-        if length_bits == 0 {
-            return Err(
-                self.web_crypto_dom_error("OperationError", "HMAC key length must not be zero")
-            );
-        }
         self.web_crypto_require_nonempty_usages(usages)?;
         let byte_length = usize::try_from(u64::from(length_bits).div_ceil(8))
-            .map_err(|_| self.web_crypto_dom_error("OperationError", "HMAC key is too large"))?;
+            .map_err(|_| self.web_crypto_dom_error("OperationError", "Secret key is too large"))?;
         self.require_random_read_capability()?;
-        // Bootstrap the class and admit its four publication objects before
+        // Bootstrap the class and admit its publication objects before
         // reading entropy. Exhaustion must not consume a random effect just
         // to discover that the opaque key cannot be represented.
         self.ensure_builtin_prototype("CryptoKey")?;
-        let requested_objects = self.heap_object_count_u32().saturating_add(4);
+        let requested_objects = self
+            .heap_object_count_u32()
+            .saturating_add(publication_objects);
         if requested_objects > self.config.max_heap_objects {
             return Err(self.memory_budget_error(self.estimated_memory_bytes, requested_objects));
         }
@@ -608,14 +734,11 @@ impl InterpreterCore {
         self.json_charge_work()?;
         mask_partial_key_byte(&mut material, length_bits);
         let key = self.alloc_web_crypto_key(
-            WebCryptoKeyAlgorithm::Hmac {
-                hash: parameters.hash,
-                length_bits,
-            },
+            algorithm,
             material,
             extractable,
             usages,
-            &hmac_usage_names(usages),
+            &key_usage_names(usages),
             label.clone(),
         )?;
         Ok((key, label))
@@ -673,7 +796,14 @@ impl InterpreterCore {
         }
         let data = self.arg_or_undefined(args, if verify { 3 } else { 2 })?;
         self.web_crypto_validate_buffer_source(&data)?;
-        self.web_crypto_hmac_name(module, &algorithm, scratch)?;
+        if self.web_crypto_key_algorithm_name(module, &algorithm, scratch)?
+            != WebCryptoKeyKind::Hmac
+        {
+            return Err(self.web_crypto_dom_error(
+                "NotSupportedError",
+                "Algorithm does not support signing or verification",
+            ));
+        }
         let signature = signature
             .as_ref()
             .map(|signature| self.web_crypto_snapshot_buffer_source(signature, scratch))
@@ -691,7 +821,12 @@ impl InterpreterCore {
                 "CryptoKey does not permit this operation",
             ));
         }
-        let WebCryptoKeyAlgorithm::Hmac { hash, .. } = algorithm;
+        let WebCryptoKeyAlgorithm::Hmac { hash, .. } = algorithm else {
+            return Err(self.web_crypto_dom_error(
+                "InvalidAccessError",
+                "CryptoKey algorithm does not match HMAC",
+            ));
+        };
         let label = self.json_parse_context_label()?;
         // bd-vw7s1 intentionally forbids deriving authenticators over
         // classified inputs, even when a generic release receipt exists.
@@ -738,7 +873,7 @@ impl InterpreterCore {
         }
         if !matches!(format.as_str(), Some("raw" | "jwk")) {
             return Err(
-                self.web_crypto_dom_error("NotSupportedError", "Unsupported HMAC key format")
+                self.web_crypto_dom_error("NotSupportedError", "Unsupported secret key format")
             );
         }
         let material = self.web_crypto_key_material_snapshot(key, scratch)?;
@@ -756,27 +891,29 @@ impl InterpreterCore {
                 let encoded = Zeroizing::new(
                     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(material.as_slice()),
                 );
-                let usage_values: Vec<Value> = hmac_usage_names(usages)
+                let usage_values: Vec<Value> = key_usage_names(usages)
                     .iter()
                     .map(|name| Value::str(name.as_str()))
                     .collect();
                 let operations = self.alloc_array_from_values(&usage_values)?;
                 self.gc_pin_network_values([Value::Object(operations)]);
                 self.join_object_mutation_label(operations, &label)?;
-                let WebCryptoKeyAlgorithm::Hmac { hash, .. } = algorithm;
+                let algorithm = key_jwk_algorithm(algorithm).ok_or_else(|| {
+                    self.web_crypto_dom_error("OperationError", "Invalid secret key algorithm")
+                })?;
                 let jwk = self.alloc_object_with_properties(&[
                     ("key_ops", Value::Object(operations)),
                     ("ext", Value::Bool(extractable)),
                     ("kty", Value::str("oct")),
                     ("k", Value::str(encoded.as_str())),
-                    ("alg", Value::str(hmac_jwk_algorithm(hash))),
+                    ("alg", Value::str(algorithm)),
                 ])?;
                 self.join_object_mutation_label(jwk, &label)?;
                 Value::Object(jwk)
             }
             _ => {
                 return Err(
-                    self.web_crypto_dom_error("NotSupportedError", "Unsupported HMAC key format")
+                    self.web_crypto_dom_error("NotSupportedError", "Unsupported secret key format")
                 );
             }
         };
@@ -799,6 +936,9 @@ impl InterpreterCore {
                 "exportKey" => self.prepare_web_crypto_export_key(module, args, &mut scratch),
                 "sign" | "verify" => {
                     self.prepare_web_crypto_authenticate(module, method, args, &mut scratch)
+                }
+                "encrypt" | "decrypt" => {
+                    self.prepare_web_crypto_aes_gcm(module, method, args, &mut scratch)
                 }
                 _ => Err(InterpreterError::InternalError {
                     details: "invalid Web Crypto key operation".to_string(),

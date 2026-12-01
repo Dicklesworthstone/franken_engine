@@ -241,6 +241,7 @@ pub mod cross_platform_reproducibility;
 pub mod cross_repo_contract;
 #[cfg(feature = "governance-surfaces")]
 pub mod cross_workload_transfer;
+pub(crate) mod crypto_aead;
 pub mod crypto_kdf_zeroized;
 #[cfg(feature = "governance-surfaces")]
 pub mod cut_line_automation;

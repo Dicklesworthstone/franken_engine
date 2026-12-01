@@ -18015,6 +18015,8 @@ impl InterpreterCore {
                 "generateKey" => "builtin:SubtleCryptoGenerateKey",
                 "sign" => "builtin:SubtleCryptoSign",
                 "verify" => "builtin:SubtleCryptoVerify",
+                "encrypt" => "builtin:SubtleCryptoEncrypt",
+                "decrypt" => "builtin:SubtleCryptoDecrypt",
                 _ => return None,
             },
             BuiltinFunctionKind::ConsoleLog => "console:log",

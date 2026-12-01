@@ -44,6 +44,11 @@ const cases = [
   ['KEY_ERRORS', ['key validation rejects native Promises before entropy']],
   ['KEY_JWK_ERRORS', ['JWK policy and key material validation']],
   ['KEY_CONVERSION_SNAPSHOTS', ['key and HMAC conversions snapshot after observable getters']],
+  ['AES_GCM_VECTORS', ['AES-GCM published vectors and tag lengths']],
+  ['AES_GCM_AUTH_FAILURES', ['AES-GCM rejects unauthenticated plaintext']],
+  ['AES_KEY_LIFECYCLE', ['AES keys preserve material policy and clone identity']],
+  ['AES_GCM_ERRORS', ['AES validation rejects before entropy and authenticates keys']],
+  ['AES_GCM_SNAPSHOTS', ['AES snapshots follow getters and preserve async rejection identity']],
 ];
 
 let passed = 0;
@@ -68,6 +73,10 @@ for (const [name, expected] of cases) run(name, fixtures.get(name), expected);
 run('GENERATED_HMAC_MATERIAL', fixtures.get('GENERATED_HMAC_MATERIAL') +
   '\ngeneratedHmacMaterial().then(() => console.log("HMAC key generation shape"));',
   ['HMAC key generation shape']);
+
+run('GENERATED_AES_MATERIAL', fixtures.get('GENERATED_AES_MATERIAL') +
+  '\ngeneratedAesMaterial().then(() => console.log("AES-GCM generation and private roundtrip"));',
+  ['AES-GCM generation and private roundtrip']);
 
 for (const [name, goal] of [['MODULE_CJS', 'commonjs'], ['MODULE_ESM', 'module']]) {
   const source = fixtures.get(name) + '\n' + fixtures.get('MODULE_IDENTITIES') +

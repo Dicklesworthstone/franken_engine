@@ -585,6 +585,58 @@ impl InterpreterCore {
             .copied()
     }
 
+    fn observe_object_url_registry_label(
+        &mut self,
+        registry: ObjectId,
+    ) -> Result<(), InterpreterError> {
+        if let Some(label) = self.object_mutation_labels.get(&registry) {
+            let label =
+                self.clone_dominant_label_with_temporary_budget(label, &Label::Public, 0)?;
+            self.json_observe_label(label)?;
+        }
+        Ok(())
+    }
+
+    /// Resolve the private registry without copying its immutable Blob data.
+    /// Membership observations, including misses after revocation, retain the
+    /// registry's mutation label. The deterministic URL is not an authority or
+    /// a confidentiality boundary: a guessed public URL still observes the
+    /// registered entry and Blob labels.
+    pub(super) fn registered_blob_url(
+        &mut self,
+        url: &str,
+    ) -> Result<Option<ObjectId>, InterpreterError> {
+        if !url.starts_with(OBJECT_URL_PREFIX) {
+            return Ok(None);
+        }
+        let Some(registry) = self.object_url_registry_if_present() else {
+            return Ok(None);
+        };
+        self.observe_object_url_registry_label(registry)?;
+        let object = self
+            .heap
+            .get(registry.0 as usize)
+            .ok_or(InterpreterError::ObjectNotFound { id: registry.0 })?;
+        let Some(Value::Object(blob_id)) = object.properties.get(url) else {
+            return Ok(None);
+        };
+        let blob_id = *blob_id;
+        let mut label = object.property_labels.get(url).unwrap_or(&Label::Public);
+        if let Some(mutation) = self.object_mutation_labels.get(&blob_id)
+            && mutation > label
+        {
+            label = mutation;
+        }
+        if let Some(storage) = self.binary_storage_label_ref(blob_id)
+            && storage > label
+        {
+            label = storage;
+        }
+        let label = self.clone_dominant_label_with_temporary_budget(label, &Label::Public, 0)?;
+        self.json_observe_label(label)?;
+        Ok(self.blob_data(&Value::Object(blob_id)).map(|_| blob_id))
+    }
+
     fn ensure_object_url_registry(&mut self) -> Result<ObjectId, InterpreterError> {
         if let Some(id) = self.object_url_registry_if_present() {
             return Ok(id);
@@ -641,6 +693,10 @@ impl InterpreterCore {
                     ),
                 ));
             }
+            if let Some(registry) = core.object_url_registry_if_present() {
+                // The next deterministic ID also reveals registry history.
+                core.observe_object_url_registry_label(registry)?;
+            }
             let entry_label = core.json_parse_context_label()?;
             let counter = core
                 .object_url_registry_if_present()
@@ -675,6 +731,9 @@ impl InterpreterCore {
             core.check_temporary_memory_budget(projected_bytes)?;
 
             let registry = core.ensure_object_url_registry()?;
+            // Admit the membership label before publishing an entry or
+            // advancing the counter. Revocation must not erase this history.
+            core.join_object_mutation_label(registry, &entry_label)?;
             let url_key = RuntimePropertyKey::String(JsString::from(url.as_str()));
             let counter_key = RuntimePropertyKey::String(JsString::from(OBJECT_URL_NEXT_ID_KEY));
             core.set_object_runtime_property(registry, url_key.clone(), Value::Object(blob_id))?;
@@ -719,6 +778,9 @@ impl InterpreterCore {
             if url.starts_with(OBJECT_URL_PREFIX)
                 && let Some(registry) = core.object_url_registry_if_present()
             {
+                core.registered_blob_url(&url)?;
+                let label = core.json_parse_context_label()?;
+                core.join_object_mutation_label(registry, &label)?;
                 core.remove_object_property(registry, &url)?;
             }
             Ok(Value::Undefined)
@@ -744,29 +806,9 @@ impl InterpreterCore {
                 return Ok(Value::Undefined);
             }
             let url = core.url_input_to_string(module, input_value)?;
-            if !url.starts_with(OBJECT_URL_PREFIX) {
-                return Ok(Value::Undefined);
-            }
-            let Some(registry) = core.object_url_registry_if_present() else {
+            let Some(blob_id) = core.registered_blob_url(&url)? else {
                 return Ok(Value::Undefined);
             };
-            let Some(Value::Object(blob_id)) = core
-                .heap
-                .get(registry.0 as usize)
-                .and_then(|object| object.properties.get(&url))
-                .cloned()
-            else {
-                return Ok(Value::Undefined);
-            };
-            let url_key = RuntimePropertyKey::String(JsString::from(url.as_str()));
-            let mut blob_label = core.runtime_property_label(registry, &url_key);
-            if let Some(mutation_label) = core.object_mutation_labels.get(&blob_id) {
-                blob_label = blob_label.join(mutation_label);
-            }
-            if let Some(storage_label) = core.binary_storage_label_ref(blob_id) {
-                blob_label = blob_label.join(storage_label);
-            }
-            core.json_observe_label(blob_label)?;
 
             let Some((byte_len, type_bytes)) =
                 core.blob_data(&Value::Object(blob_id)).map(|data| {
@@ -1194,6 +1236,83 @@ mod tests {
             core.estimated_memory_bytes() < before_gc,
             "revoked Blob and temporary resolved Blob must be reclaimed by GC"
         );
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
+    fn object_url_revocation_keeps_classified_membership_on_public_misses() {
+        let mut core = core();
+        let blob = core.alloc_blob(vec![1, 2, 3], String::new()).unwrap();
+        core.seed_register(0, Value::Object(blob)).unwrap();
+        let url = core
+            .url_create_object_url(RegRange { start: 0, count: 1 })
+            .unwrap();
+        core.seed_register(0, url.clone()).unwrap();
+        core.set_register_label(0, Label::Secret).unwrap();
+        core.url_revoke_object_url(None, RegRange { start: 0, count: 1 })
+            .unwrap();
+        let registry = core.object_url_registry_if_present().unwrap();
+        assert_eq!(
+            core.object_mutation_labels.get(&registry),
+            Some(&Label::Secret)
+        );
+
+        // Drop all caller provenance before resolving a public copy. The
+        // removed entry's property label no longer exists; the registry's
+        // retained membership label must protect both public entry points.
+        for direct_lookup in [false, true] {
+            core.clear_pending_hostcall_result_label();
+            core.set_register_label(0, Label::Public).unwrap();
+            assert_eq!(core.json_parse_context_label().unwrap(), Label::Public);
+            if direct_lookup {
+                let Value::Str(url) = &url else {
+                    panic!("native object URL must be a string");
+                };
+                assert_eq!(
+                    core.scoped_conversion(|core| core.registered_blob_url(url.as_ref()))
+                        .unwrap(),
+                    None
+                );
+            } else {
+                assert_eq!(
+                    core.buffer_resolve_object_url(None, RegRange { start: 0, count: 1 })
+                        .unwrap(),
+                    Value::Undefined
+                );
+            }
+            assert_eq!(core.json_parse_context_label().unwrap(), Label::Secret);
+        }
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
+    fn deterministic_object_url_counter_retains_classified_registry_history() {
+        let mut core = core();
+        let first = core.alloc_blob(vec![1], String::new()).unwrap();
+        let second = core.alloc_blob(vec![2], String::new()).unwrap();
+        core.seed_register(0, Value::Object(first)).unwrap();
+        core.set_register_label(0, Label::Secret).unwrap();
+        core.url_create_object_url(RegRange { start: 0, count: 1 })
+            .unwrap();
+
+        core.clear_pending_hostcall_result_label();
+        core.seed_register(0, Value::Object(second)).unwrap();
+        core.set_register_label(0, Label::Public).unwrap();
+        assert_eq!(core.json_parse_context_label().unwrap(), Label::Public);
+        let url = core
+            .url_create_object_url(RegRange { start: 0, count: 1 })
+            .unwrap();
+        assert_eq!(
+            url,
+            Value::str("blob:nodedata:00000000-0000-4000-8000-000000000002")
+        );
+        assert_eq!(core.json_parse_context_label().unwrap(), Label::Secret);
         assert_eq!(
             core.estimated_memory_bytes(),
             core.recompute_estimated_memory_bytes()

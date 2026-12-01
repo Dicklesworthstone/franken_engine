@@ -2404,6 +2404,55 @@ function renderAttribute(name, value, customElement) {
   return " " + attrName + "=\"" + escapeHtml("" + value) + "\"";
 }
 
+function selectedValueForChildren(tag, props, selectedValue) {
+  switch (tag) {
+    case "select":
+      // Match React's child-format context after ordinary attributes have
+      // been visited. These reads also honor non-enumerable values/accessors.
+      return props.value != null ? props.value : props.defaultValue;
+    case "svg":
+    case "math":
+    case "foreignObject":
+    case "table":
+    case "thead":
+    case "tbody":
+    case "tfoot":
+    case "colgroup":
+    case "tr":
+      return null;
+    default:
+      return selectedValue;
+  }
+}
+
+function isSelectedOption(value, selected, children, selectedValue) {
+  if (selectedValue === null || selectedValue === undefined) {
+    return Boolean(selected);
+  }
+  let stringValue;
+  if (value !== null && value !== undefined) {
+    stringValue = "" + value;
+  } else {
+    stringValue = "";
+    Children.forEach(children, function(child) {
+      if (child !== null && child !== undefined) {
+        stringValue += child;
+      }
+    });
+  }
+  if (Array.isArray(selectedValue)) {
+    // Coerce in order for each option; caching these strings would suppress
+    // observable conversions and mutations performed by guest objects.
+    for (let i = 0; i < selectedValue.length; i++) {
+      if ("" + selectedValue[i] === stringValue) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return "" + selectedValue === stringValue;
+}
+
 function renderNode(node, depth, stats) {
   if (depth > MAX_RENDER_DEPTH) {
     throw new RangeError("SSR render exceeded maximum element depth");
@@ -2512,10 +2561,50 @@ function renderNode(node, depth, stats) {
   let children;
   let textareaValue;
   let textareaDefaultValue;
+  let inputValue;
+  let inputDefaultValue;
+  let inputChecked;
+  let inputDefaultChecked;
+  let optionValue;
+  let optionSelected;
   const keys = Object.keys(props);
   for (let i = 0; i < keys.length; i++) {
     const rawKey = keys[i];
     const val = props[rawKey];
+    if (tag === "input") {
+      if ((rawKey === "children" || rawKey === "dangerouslySetInnerHTML") &&
+          val !== null && val !== undefined) {
+        throw new TypeError("Void HTML tag <input> must not have children or set dangerouslySetInnerHTML");
+      }
+      if (rawKey === "value") {
+        inputValue = val;
+        continue;
+      }
+      if (rawKey === "defaultValue") {
+        inputDefaultValue = val;
+        continue;
+      }
+      if (rawKey === "checked") {
+        inputChecked = val;
+        continue;
+      }
+      if (rawKey === "defaultChecked") {
+        inputDefaultChecked = val;
+        continue;
+      }
+    }
+    if (tag === "select" && (rawKey === "value" || rawKey === "defaultValue")) {
+      continue;
+    }
+    if (tag === "option") {
+      if (rawKey === "selected") {
+        optionSelected = val;
+        continue;
+      }
+      if (rawKey === "value") {
+        optionValue = val;
+      }
+    }
     if (rawKey === "children") {
       children = val;
       continue;
@@ -2555,6 +2644,17 @@ function renderNode(node, depth, stats) {
     }
     attrs += renderAttribute(rawKey, val, customElement);
   }
+  if (tag === "input") {
+    // Controlled false, zero and empty-string values override defaults.
+    // React writes checked and value after the other input attributes.
+    attrs += renderAttribute("checked",
+      inputChecked != null ? inputChecked : inputDefaultChecked, false);
+    attrs += renderAttribute("value",
+      inputValue != null ? inputValue : inputDefaultValue, false);
+  } else if (tag === "option" &&
+      isSelectedOption(optionValue, optionSelected, children, stats.selectedValue)) {
+    attrs += " selected=\"\"";
+  }
   if (tag === "textarea") {
     let value = textareaValue === null || textareaValue === undefined
       ? textareaDefaultValue : textareaValue;
@@ -2587,15 +2687,25 @@ function renderNode(node, depth, stats) {
     }
     return "<" + tag + attrs + "/>";
   }
+  if (dangerousHtml !== null && children !== undefined && children !== null) {
+    throw new TypeError("Cannot set both children and dangerouslySetInnerHTML");
+  }
+  const childSelectedValue = selectedValueForChildren(tag, props, stats.selectedValue);
   if (dangerousHtml !== null) {
-    if (children !== undefined && children !== null) {
-      throw new TypeError("Cannot set both children and dangerouslySetInnerHTML");
-    }
     const leadingNewline = (tag === "pre" || tag === "listing") &&
       dangerousHtml.charAt(0) === "\n" ? "\n" : "";
     return "<" + tag + attrs + ">" + leadingNewline + dangerousHtml + "</" + tag + ">";
   }
-  let inner = renderNode(children, depth + 1, stats);
+  const previousSelectedValue = stats.selectedValue;
+  stats.selectedValue = childSelectedValue;
+  let inner;
+  try {
+    inner = renderNode(children, depth + 1, stats);
+  } finally {
+    // Nested selects, thrown components and subsequent siblings must never
+    // inherit a selection from a completed or failed subtree.
+    stats.selectedValue = previousSelectedValue;
+  }
   if ((tag === "pre" || tag === "listing") &&
       typeof children === "string" && children.charAt(0) === "\n") {
     inner = "\n" + inner;
@@ -2635,7 +2745,7 @@ export function __frankenRenderSsrEntry(entryNamespace) {
     } else {
       throw new TypeError("SSR entry must export a default React element/component or a named render/App function");
     }
-    const stats = { elementCount: 0, lastText: false };
+    const stats = { elementCount: 0, lastText: false, selectedValue: null };
     const html = renderNode(target, 0, stats);
     return JSON.stringify({
       root_kind: rootKind,
@@ -7314,7 +7424,8 @@ class Recursive extends React.Component {
 export default Recursive;
 "#,
         )]);
-        let error = build_react_ssr(&config).expect_err("class recursion retains render depth bound");
+        let error =
+            build_react_ssr(&config).expect_err("class recursion retains render depth bound");
         assert_eq!(error.code, "FE-REACT-SSR-EXECUTION");
         assert!(error.message.contains("maximum element depth"), "{error}");
     }
@@ -7335,7 +7446,10 @@ export default InvalidProvider;
         )]);
         let error = build_react_ssr(&config).expect_err("legacy context must declare every key");
         assert_eq!(error.code, "FE-REACT-SSR-EXECUTION");
-        assert!(error.message.contains("undeclared context key unexpected"), "{error}");
+        assert!(
+            error.message.contains("undeclared context key unexpected"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -7898,4 +8012,168 @@ export default h("p", null,
         built.verify_integrity().unwrap();
     }
 
+    #[test]
+    fn react_ssr_inputs_preserve_controlled_and_default_initial_state() {
+        let (_dir, config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import React from "react";
+const h = React.createElement;
+export default h("form", null,
+  h("input", { defaultValue: "<&>\"'", defaultChecked: true, name: "seed", type: "checkbox" }),
+  h("input", { defaultValue: "old", value: "", defaultChecked: true, checked: false, name: "empty" }),
+  h("input", { value: 0, defaultValue: 9, checked: 1, defaultChecked: false, type: "number" }),
+  h("input", { value: null, defaultValue: false, checked: null, defaultChecked: "present" }),
+  h("input", { value: Symbol("ignored"), defaultValue: "unused", checked: function() {}, defaultChecked: true }),
+  h("input", { value: [1, 2], checked: 0, defaultChecked: true, disabled: 1 }));
+"#,
+        )]);
+        let built = build_react_ssr(&config).expect("React server form state");
+        assert_eq!(
+            built.rendered_html,
+            "<form><input name=\"seed\" type=\"checkbox\" checked=\"\" value=\"&lt;&amp;&gt;&quot;&#x27;\"/><input name=\"empty\" value=\"\"/><input type=\"number\" checked=\"\" value=\"0\"/><input checked=\"\" value=\"false\"/><input/><input disabled=\"\" value=\"1,2\"/></form>"
+        );
+        built.verify_integrity().unwrap();
+    }
+
+    #[test]
+    fn react_ssr_selects_apply_values_through_components_and_option_groups() {
+        let (_dir, config) = fixture(&[
+            (
+                "entry.jsx",
+                r#"
+import React from "react";
+import { Choices } from "./choices.jsx";
+const h = React.createElement;
+export default h("form", null,
+  h("select", { name: "single", value: 2, defaultValue: 1 }, h(Choices)),
+  h("select", { name: "multiple", multiple: true, defaultValue: ["1", "3"] }, h(Choices)),
+  h("select", { name: "text", value: "A&B" },
+    h("option", null, "A&B"), h("option", { value: "x", selected: true }, "X")),
+  h("select", { name: "empty", value: "", defaultValue: "fallback" },
+    h("option", { value: "" }, "Empty"), h("option", { value: "fallback" }, "Fallback")),
+  h("select", { name: "boolean", value: false },
+    h("option", { value: false }, "No"), h("option", { value: true }, "Yes")),
+  h("option", { selected: 1, value: 0 }, "Outside"));
+"#,
+            ),
+            (
+                "choices.jsx",
+                r#"
+import React from "react";
+const h = React.createElement;
+export function Choices() {
+  return h("optgroup", { label: "Choices" },
+    h("option", { value: 1 }, "One"),
+    h("option", { value: 2 }, "Two"),
+    h("option", { value: 3, selected: true }, "Three"));
+}
+"#,
+            ),
+        ]);
+        let built = build_react_ssr(&config).expect("React server form state");
+        assert_eq!(
+            built.rendered_html,
+            "<form><select name=\"single\"><optgroup label=\"Choices\"><option value=\"1\">One</option><option value=\"2\" selected=\"\">Two</option><option value=\"3\">Three</option></optgroup></select><select name=\"multiple\" multiple=\"\"><optgroup label=\"Choices\"><option value=\"1\" selected=\"\">One</option><option value=\"2\">Two</option><option value=\"3\" selected=\"\">Three</option></optgroup></select><select name=\"text\"><option selected=\"\">A&amp;B</option><option value=\"x\">X</option></select><select name=\"empty\"><option value=\"\" selected=\"\">Empty</option><option value=\"fallback\">Fallback</option></select><select name=\"boolean\"><option value=\"false\" selected=\"\">No</option><option value=\"true\">Yes</option></select><option value=\"0\" selected=\"\">Outside</option></form>"
+        );
+        built.verify_integrity().unwrap();
+        assert_eq!(built, build_react_ssr(&config).unwrap());
+    }
+
+    #[test]
+    fn react_ssr_form_selection_preserves_coercion_order_and_nested_render_isolation() {
+        let (_dir, config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import React from "react";
+const h = React.createElement;
+const html = node => JSON.parse(React.__frankenRenderSsrEntry({ default: node })).html;
+const checks = [];
+let laterRead = false;
+const invalidInput = { children: false };
+Object.defineProperty(invalidInput, "value", { enumerable: true, get() { laterRead = true; return "late"; } });
+try { html(Object.assign({}, h("input"), { props: invalidInput })); }
+catch (error) { checks.push(error instanceof TypeError && !laterRead); }
+let rawRead = false;
+try { html(h("input", { dangerouslySetInnerHTML: { get __html() { rawRead = true; return "late"; } } })); }
+catch (error) { checks.push(error instanceof TypeError && !rawRead); }
+
+let reads = 0;
+const selectedProps = { children: h("option", { value: "two" }, "Two") };
+Object.defineProperty(selectedProps, "value", { enumerable: true, get() { reads++; return reads === 1 ? "one" : "two"; } });
+checks.push(html(Object.assign({}, h("select"), { props: selectedProps })) ===
+  '<select><option value="two" selected="">Two</option></select>' && reads === 3);
+let hiddenReads = 0;
+const hiddenProps = { children: h("option", { value: "hidden" }, "Hidden") };
+Object.defineProperty(hiddenProps, "value", { get() { hiddenReads++; return "hidden"; } });
+checks.push(html(Object.assign({}, h("select"), { props: hiddenProps })) ===
+  '<select><option value="hidden" selected="">Hidden</option></select>' && hiddenReads === 2);
+
+const log = [];
+const selectedValue = { [Symbol.toPrimitive](hint) { log.push("select:" + hint); return "x"; } };
+const optionValue = { [Symbol.toPrimitive](hint) { log.push("option:" + hint); return "x"; } };
+checks.push(html(h("select", { value: selectedValue }, h("option", { value: optionValue }, "X"))) ===
+  '<select><option value="x" selected="">X</option></select>');
+checks.push(log.join(",") === "option:default,option:default,select:default");
+checks.push(html(h("select", { value: "AB0" }, h("option", null, ["A", null, ["B", false, 0]]))).includes('<option selected="">'));
+
+const marker = {};
+try { html(h("select", { value: { toString() { throw marker; } } }, h("option", { value: "x" }, "X"))); }
+catch (error) { checks.push(error === marker); }
+checks.push(html(h("option", { value: "x" }, "Outside")) === '<option value="x">Outside</option>');
+
+function NestedRoot() {
+  const isolated = html(h("option", { value: "outer" }, "Independent"));
+  return h("option", { value: "outer" },
+    isolated === '<option value="outer">Independent</option>' ? "Isolated" : "Leaked");
+}
+checks.push(html(h("select", { value: "outer" },
+  h("select", { value: "inner" }, h("option", { value: "inner" }, "Inner")),
+  h("svg", null, h("option", { value: "outer" }, "SVG")),
+  h(NestedRoot))) === '<select><select><option value="inner" selected="">Inner</option></select><svg><option value="outer">SVG</option></svg><option value="outer" selected="">Isolated</option></select>');
+export default h("output", null, checks.join("|"));
+"#,
+        )]);
+        let built = build_react_ssr(&config).expect("React server form state");
+        assert_eq!(
+            built.rendered_html,
+            "<output>true|true|true|true|true|true|true|true|true|true</output>"
+        );
+        built.verify_integrity().unwrap();
+    }
+
+    #[test]
+    fn react_hydration_preserves_controlled_form_state_and_rejects_selected_tamper() {
+        let (_dir, mut config) = fixture(&[(
+            "entry.jsx",
+            r#"
+import React from "react";
+const h = React.createElement;
+export default function Form() {
+  return h("form", null,
+    h("input", { name: "message", defaultValue: "<&>" }),
+    h("select", { name: "choice", defaultValue: "b" },
+      h("option", { value: "a" }, "A"),
+      h("option", { value: "b" }, "B")));
+}
+"#,
+        )]);
+        config
+            .externals
+            .insert("react".into(), "https://example.test/react.mjs".into());
+        config.externals.insert(
+            "react-dom/client".into(),
+            "https://example.test/react-dom-client.mjs".into(),
+        );
+        let hydration = build_react_hydration(&config).expect("hydration with initialized forms");
+        assert_eq!(
+            hydration.ssr.rendered_html,
+            "<form><input name=\"message\" value=\"&lt;&amp;&gt;\"/><select name=\"choice\"><option value=\"a\">A</option><option value=\"b\" selected=\"\">B</option></select></form>"
+        );
+        assert!(hydration.index_html.contains(&hydration.ssr.rendered_html));
+        hydration.verify_integrity().unwrap();
+        let mut tampered = hydration;
+        tampered.ssr.rendered_html = tampered.ssr.rendered_html.replace(" selected=\"\"", "");
+        assert!(tampered.verify_integrity().is_err());
+    }
 }

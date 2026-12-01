@@ -4467,6 +4467,8 @@ pub enum BuiltinFunctionKind {
     WebCryptoMethod,
     WebCryptoGetter,
     WebCryptoDigestComplete,
+    /// Deferred local Fetch response delivery and post-dispatch abort checks.
+    FetchLocalResponseComplete,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -6602,6 +6604,7 @@ impl BuiltinFunction {
             | BuiltinFunctionKind::ArrayFromAsyncRejected
             | BuiltinFunctionKind::FetchBodyBlobComplete
             | BuiltinFunctionKind::WebCryptoDigestComplete
+            | BuiltinFunctionKind::FetchLocalResponseComplete
             | BuiltinFunctionKind::ThrowTypeError => "",
             BuiltinFunctionKind::ObjectPrototypeIsPrototypeOf => "isPrototypeOf",
             BuiltinFunctionKind::ObjectPrototypeToLocaleString => "toLocaleString",
@@ -6949,6 +6952,7 @@ impl BuiltinFunction {
             | K::PromiseFinallyThrower
             | K::FetchBodyBlobComplete
             | K::WebCryptoDigestComplete
+            | K::FetchLocalResponseComplete
             | K::WebCryptoGetter
             | K::ProxyRevoke
             | K::PrototypeGetter

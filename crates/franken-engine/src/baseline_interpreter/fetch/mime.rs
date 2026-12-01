@@ -128,7 +128,7 @@ fn select_mime_type(input: &str, selected: &mut Option<MimeType>, charset: &mut 
     *selected = Some(mime);
 }
 
-fn serialize_mime_type(mime: MimeType) -> String {
+pub(super) fn serialize_mime_type(mime: MimeType) -> String {
     let mut output = mime.essence;
     for (name, value) in mime.parameters {
         output.push(';');

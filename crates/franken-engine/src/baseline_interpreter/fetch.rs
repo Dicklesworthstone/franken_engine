@@ -1,4 +1,4 @@
-//! Buffered Fetch over the existing authorized and journaled HTTP effect.
+//! Buffered Fetch over authorized HTTP effects and native data/blob URLs.
 //!
 //! Public buffered Response and Headers objects share authenticated native slots
 //! with network responses. Redirects reuse the authorized, journaled request
@@ -16,6 +16,8 @@ use super::*;
 mod form_data;
 mod form_data_codec;
 mod integrity;
+mod local_url;
+mod local_url_codec;
 mod mime;
 mod objects;
 mod request;
@@ -43,6 +45,14 @@ struct FetchRequestControl {
     redirect: FetchRedirectMode,
     signal: ObjectId,
     integrity: JsString,
+}
+
+enum FetchRequestDispatch {
+    Immediate(Value),
+    Local {
+        result: Result<Value, InterpreterError>,
+        signal: ObjectId,
+    },
 }
 
 enum FetchResponseAction {
@@ -152,9 +162,7 @@ fn fetch_type_error(message: &str) -> InterpreterError {
     }
 }
 
-fn fetch_content_codings(
-    headers: &[(String, String)],
-) -> impl DoubleEndedIterator<Item = &str> {
+fn fetch_content_codings(headers: &[(String, String)]) -> impl DoubleEndedIterator<Item = &str> {
     headers
         .iter()
         .filter(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
@@ -466,7 +474,21 @@ impl InterpreterCore {
                     core.send_fetch_request_object(request, &mut scratch)
                 })();
                 let label = core.json_parse_context_label()?.join(&Label::Internal);
-                core.complete_fetch_promise(module, promise, request_result, label)
+                match request_result {
+                    Ok(FetchRequestDispatch::Local { result, signal }) => {
+                        core.schedule_local_fetch_completion(promise, result, signal, label)?;
+                        Ok(Value::Promise(promise.0))
+                    }
+                    result => {
+                        let result = result.map(|dispatch| match dispatch {
+                            FetchRequestDispatch::Immediate(value) => value,
+                            FetchRequestDispatch::Local { .. } => {
+                                unreachable!("local dispatch handled above")
+                            }
+                        });
+                        core.complete_fetch_promise(module, promise, result, label)
+                    }
+                }
             })();
             core.json_release_temporary(scratch);
             core.gc_unpin_network_values(pins);
@@ -492,7 +514,7 @@ impl InterpreterCore {
         &mut self,
         request: ObjectId,
         scratch: &mut u64,
-    ) -> Result<Value, InterpreterError> {
+    ) -> Result<FetchRequestDispatch, InterpreterError> {
         self.json_observe_reachable_value(&Value::Object(request))?;
         let slots = self.heap[request.0 as usize]
             .fetch_request_slots()
@@ -521,17 +543,18 @@ impl InterpreterCore {
         let slots = self.heap[request.0 as usize]
             .fetch_request_slots()
             .expect("authenticated Request");
-        let mut url = Url::parse(&slots.url)
-            .map_err(|_| fetch_type_error("an absolute HTTP or HTTPS URL"))?;
-        if !matches!(url.scheme(), "http" | "https")
+        let mut url =
+            Url::parse(&slots.url).map_err(|_| fetch_type_error("an absolute Fetch URL"))?;
+        if !matches!(url.scheme(), "http" | "https" | "data" | "blob")
             || !url.username().is_empty()
             || url.password().is_some()
         {
             return Err(fetch_type_error(
-                "an HTTP or HTTPS URL without embedded credentials",
+                "an HTTP, HTTPS, data or blob URL without embedded credentials",
             ));
         }
         url.set_fragment(None);
+        let local = matches!(url.scheme(), "data" | "blob");
         let method = slots.method.clone();
         let control = FetchRequestControl {
             redirect: slots.redirect,
@@ -541,15 +564,16 @@ impl InterpreterCore {
         let headers = self.heap[headers_id.0 as usize]
             .fetch_headers_slots()
             .ok_or_else(|| fetch_type_error("native Request headers"))?;
-        if headers.fields.iter().any(|(_, value)| !value.is_ascii()) {
+        if !local && headers.fields.iter().any(|(_, value)| !value.is_ascii()) {
             return Err(fetch_type_error(
                 "ASCII request header values (Latin-1 wire values are not supported)",
             ));
         }
         let mut headers = headers.fields.clone();
-        if !headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("accept-encoding"))
+        if !local
+            && !headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("accept-encoding"))
         {
             let encoding = if headers
                 .iter()
@@ -586,7 +610,18 @@ impl InterpreterCore {
             }
         });
         self.apply_memory_component_delta(body.as_ref().map_or(0, |bytes| bytes.len() as u64), 0)?;
+        if local {
+            // Retain Fetch's authority contract even though this request does
+            // not consult a network provider. Guest conversions ran after the
+            // outer gate, so recheck the live decision before local access.
+            check_hostcall_capability_gate(self, "net:request", self.ip as u32)?;
+            drop(body);
+            let signal = control.signal;
+            let result = self.perform_local_fetch_request(&url, &method, &headers, &control);
+            return Ok(FetchRequestDispatch::Local { result, signal });
+        }
         self.perform_fetch_request(url, method, headers, body, control)
+            .map(FetchRequestDispatch::Immediate)
     }
 
     fn check_fetch_abort_signal(&mut self, signal: ObjectId) -> Result<(), InterpreterError> {
@@ -1809,10 +1844,8 @@ mod tests {
         );
     }
 
-
     fn gzip_fixture(bytes: &[u8]) -> Vec<u8> {
-        let mut encoder =
-            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         std::io::Write::write_all(&mut encoder, bytes).unwrap();
         encoder.finish().unwrap()
     }
@@ -1925,7 +1958,10 @@ mod tests {
                 &mut scratch,
             )
             .expect_err("a truncated compressed representation is a Fetch failure");
-        assert!(matches!(&error, InterpreterError::TypeError { .. }), "{error:?}");
+        assert!(
+            matches!(&error, InterpreterError::TypeError { .. }),
+            "{error:?}"
+        );
         assert_eq!(core.heap.len(), objects);
         assert_eq!(scratch, MAX_ARRAY_BUFFER_BYTE_LENGTH * 2);
         assert_eq!(core.json_parse_temporary_bytes, 97 + scratch);

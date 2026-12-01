@@ -5456,6 +5456,9 @@ impl InterpreterCore {
             BuiltinFunctionKind::WebCryptoDigestComplete => {
                 self.complete_web_crypto_digest_task(module, args)
             }
+            BuiltinFunctionKind::FetchLocalResponseComplete => {
+                self.complete_local_fetch_task(module, args)
+            }
             BuiltinFunctionKind::FetchRequestMethod => {
                 self.dispatch_fetch_request_method(module, builtin, args, receiver, receiver_register)
             }

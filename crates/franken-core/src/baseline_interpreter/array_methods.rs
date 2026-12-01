@@ -1011,7 +1011,17 @@ impl InterpreterCore {
         projected_bytes: &mut usize,
         piece: &JsString,
     ) -> Result<(), InterpreterError> {
-        let next_projected_bytes = projected_bytes.saturating_add(piece.len());
+        // Each unpaired surrogate occupies three bytes in a fragment's UTF-8
+        // projection. Across a boundary, a high/low pair occupies four total.
+        let added_bytes = if matches!(output.last().copied(), Some(0xd800..=0xdbff))
+            && !piece.is_well_formed()
+            && matches!(piece.code_unit_at(0), Some(0xdc00..=0xdfff))
+        {
+            piece.len() - 2
+        } else {
+            piece.len()
+        };
+        let next_projected_bytes = projected_bytes.saturating_add(added_bytes);
         self.check_string_limit(next_projected_bytes)?;
         let next_len = output
             .len()

@@ -369,6 +369,30 @@ fn join_checks_string_admission_even_when_each_input_fits() {
     }
 }
 
+#[test]
+fn join_counts_healed_surrogates_at_the_string_limit() {
+    let healed = lower(r#"console.log(['abcdefghijkl\uD800', '\uDC00'].join(''));"#);
+    let unpaired = lower(r#"['abcdefghijkl\uD800', '\uD800'].join('');"#);
+    for throughput in [false, true] {
+        let mut config = config(throughput);
+        config.max_string_size = 16;
+        let result = InterpreterCore::new(config.clone(), "join-boundary")
+            .execute(&healed)
+            .unwrap();
+        assert_eq!(result.console_output[0].message, "abcdefghijkl\u{10000}");
+        let error = InterpreterCore::new(config, "join-boundary")
+            .execute(&unpaired)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            InterpreterError::StringLimitExceeded {
+                length: 18,
+                max: 16
+            }
+        ));
+    }
+}
+
 fn native_array_call(argument_count: u32) -> Ir3Module {
     let mut module = Ir3Module::new(
         ContentHash::compute(b"array-native-call"),

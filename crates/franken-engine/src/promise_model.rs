@@ -269,9 +269,11 @@ pub struct PromiseRecord {
     /// may still settle this pending promise (bd-9vouw.174). A resolution that
     /// leaves it pending (adopting a promise or a thenable) sets that pair's
     /// `alreadyResolved` by moving to the next epoch; a thenable job's pair
-    /// carries the new one. Wraps after 65,536 chained adoptions.
+    /// carries the new one. Generations never repeat: exhausting the native
+    /// resolving-function slot is a terminal resource failure, not permission
+    /// for an old resolve/reject pair to become live again.
     #[serde(default, skip_serializing_if = "resolver_epoch_is_initial")]
-    pub resolver_epoch: u16,
+    pub resolver_epoch: u32,
     /// Completed fatal pass marker. During an exclusive terminal walk only,
     /// newly rejected, unprocessed records temporarily store a worklist link.
     #[doc(hidden)]
@@ -279,7 +281,7 @@ pub struct PromiseRecord {
     pub terminal_epoch: u64,
 }
 
-fn resolver_epoch_is_initial(epoch: &u16) -> bool {
+fn resolver_epoch_is_initial(epoch: &u32) -> bool {
     *epoch == 0
 }
 
@@ -900,6 +902,8 @@ pub enum PromiseError {
     AlreadySettled { handle: PromiseHandle },
     /// Invalid promise handle.
     InvalidHandle { handle: PromiseHandle },
+    /// No fresh resolving-function generation remains for this Promise.
+    ResolverEpochExhausted { handle: PromiseHandle },
     /// IFC label violation.
     LabelViolation {
         handle: PromiseHandle,
@@ -916,6 +920,12 @@ impl std::fmt::Display for PromiseError {
             }
             Self::InvalidHandle { handle } => {
                 write!(f, "InternalError: invalid promise handle {handle}")
+            }
+            Self::ResolverEpochExhausted { handle } => {
+                write!(
+                    f,
+                    "ResourceError: resolving-function generations exhausted for {handle}"
+                )
             }
             Self::LabelViolation {
                 handle,
@@ -1358,7 +1368,7 @@ impl PromiseStore {
 
     /// The epoch of the resolving-function pair that may still settle
     /// `handle` (see [`PromiseRecord::resolver_epoch`]).
-    pub fn resolver_epoch(&self, handle: PromiseHandle) -> Result<u16, PromiseError> {
+    pub fn resolver_epoch(&self, handle: PromiseHandle) -> Result<u32, PromiseError> {
         self.get(handle).map(|record| record.resolver_epoch)
     }
 
@@ -1368,9 +1378,11 @@ impl PromiseStore {
         &mut self,
         handle: PromiseHandle,
     ) -> Result<(), PromiseError> {
-        self.update(handle, |record| {
-            record.resolver_epoch = record.resolver_epoch.wrapping_add(1);
-        })
+        let next_epoch = self
+            .resolver_epoch(handle)?
+            .checked_add(1)
+            .ok_or(PromiseError::ResolverEpochExhausted { handle })?;
+        self.update(handle, |record| record.resolver_epoch = next_epoch)
     }
 
     /// Mutate a Promise record in place, keeping the store's resident-memory
@@ -3237,6 +3249,75 @@ mod tests {
     }
 
     #[test]
+    fn resolving_function_generations_do_not_repeat_after_u16_boundary() {
+        let mut store = PromiseStore::new();
+        let promise = store.create();
+        let original_epoch = store.resolver_epoch(promise).unwrap();
+        let resident_bytes = store.estimated_memory_bytes();
+        for expected in 1..=u32::from(u16::MAX) + 2 {
+            store.retire_resolving_functions(promise).unwrap();
+            assert_eq!(store.resolver_epoch(promise), Ok(expected));
+            assert_ne!(store.resolver_epoch(promise), Ok(original_epoch));
+        }
+        assert_eq!(store.get(promise).unwrap().state, PromiseState::Pending);
+        assert_eq!(store.estimated_memory_bytes(), resident_bytes);
+
+        let encoded = serde_json::to_string(&store).unwrap();
+        let mut restored: PromiseStore = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(restored.resolver_epoch(promise), Ok(65_537));
+        restored.retire_resolving_functions(promise).unwrap();
+        assert_eq!(restored.resolver_epoch(promise), Ok(65_538));
+        assert_eq!(restored.estimated_memory_bytes(), resident_bytes);
+    }
+
+    #[test]
+    fn resolving_function_generation_exhaustion_is_atomic_and_never_wraps() {
+        let mut store = PromiseStore::new();
+        let promise = store.create();
+        store
+            .update(promise, |record| record.resolver_epoch = u32::MAX - 1)
+            .unwrap();
+        store.retire_resolving_functions(promise).unwrap();
+        assert_eq!(store.resolver_epoch(promise), Ok(u32::MAX));
+        let before = serde_json::to_string(&store).unwrap();
+        let resident_bytes = store.estimated_memory_bytes();
+        for _ in 0..2 {
+            assert_eq!(
+                store.retire_resolving_functions(promise),
+                Err(PromiseError::ResolverEpochExhausted { handle: promise })
+            );
+            assert_eq!(serde_json::to_string(&store).unwrap(), before);
+            assert_eq!(store.estimated_memory_bytes(), resident_bytes);
+        }
+        let mut restored: PromiseStore = serde_json::from_str(&before).unwrap();
+        assert_eq!(
+            restored.retire_resolving_functions(promise),
+            Err(PromiseError::ResolverEpochExhausted { handle: promise })
+        );
+        assert_eq!(serde_json::to_string(&restored).unwrap(), before);
+    }
+
+    #[test]
+    fn legacy_resolver_epoch_snapshots_remain_readable() {
+        let mut store = PromiseStore::new();
+        let promise = store.create();
+        let legacy = serde_json::to_string(&store).unwrap();
+        assert!(!legacy.contains("resolver_epoch"));
+        let restored: PromiseStore = serde_json::from_str(&legacy).unwrap();
+        assert_eq!(restored.resolver_epoch(promise), Ok(0));
+
+        store
+            .update(promise, |record| {
+                record.resolver_epoch = u32::from(u16::MAX)
+            })
+            .unwrap();
+        let legacy = serde_json::to_string(&store).unwrap();
+        let mut restored: PromiseStore = serde_json::from_str(&legacy).unwrap();
+        restored.retire_resolving_functions(promise).unwrap();
+        assert_eq!(restored.resolver_epoch(promise), Ok(65_536));
+    }
+
+    #[test]
     fn fulfill_transitions_to_fulfilled() {
         let mut store = PromiseStore::new();
         let mut queue = MicrotaskQueue::new();
@@ -4959,6 +5040,9 @@ mod tests {
             PromiseError::InvalidHandle {
                 handle: PromiseHandle(99),
             },
+            PromiseError::ResolverEpochExhausted {
+                handle: PromiseHandle(2),
+            },
             PromiseError::LabelViolation {
                 handle: PromiseHandle(1),
                 value_label: Label::Secret,
@@ -5462,6 +5546,9 @@ mod tests {
             PromiseError::InvalidHandle {
                 handle: PromiseHandle(1),
             },
+            PromiseError::ResolverEpochExhausted {
+                handle: PromiseHandle(3),
+            },
             PromiseError::LabelViolation {
                 handle: PromiseHandle(2),
                 value_label: Label::Public,
@@ -5472,7 +5559,7 @@ mod tests {
         for v in &variants {
             assert!(seen.insert(v.to_string()), "duplicate display: {v}");
         }
-        assert_eq!(seen.len(), 3);
+        assert_eq!(seen.len(), 4);
     }
 
     // ----- ExceptionToRejectionBridge tests (bd-1lsy.4.13.3) -----

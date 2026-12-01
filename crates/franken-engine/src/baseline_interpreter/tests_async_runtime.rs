@@ -36,6 +36,86 @@ fn test_interpreter() -> InterpreterCore {
     InterpreterCore::new(config, "async-runtime-test")
 }
 
+#[test]
+fn promise_capabilities_keep_full_generations_after_the_u16_boundary() {
+    let mut core = test_interpreter();
+    let promise = core.create_promise().expect("promise");
+    let Value::BuiltinFunction(stale) =
+        core.make_promise_capability(BuiltinFunctionKind::PromiseResolve, promise)
+    else {
+        panic!("native resolving function");
+    };
+    core.promise_store
+        .update(promise, |record| {
+            record.resolver_epoch = u32::from(u16::MAX)
+        })
+        .expect("seed boundary");
+    core.retire_promise_resolvers(promise)
+        .expect("fresh generation");
+    let Value::BuiltinFunction(fresh) =
+        core.make_promise_capability(BuiltinFunctionKind::PromiseResolve, promise)
+    else {
+        panic!("native resolving function");
+    };
+    assert_eq!(stale.iterator_handle, Some(0));
+    assert_eq!(fresh.iterator_handle, Some(65_536));
+    core.mutate_registers(|registers| {
+        registers.resize(1, Value::Undefined);
+        registers[0] = Value::Int(23);
+    });
+    let entry_drift = core.memory_walk_drift();
+    for is_resolve in [true, false] {
+        core.apply_promise_capability(
+            None,
+            promise,
+            stale.iterator_handle,
+            RegRange { start: 0, count: 1 },
+            is_resolve,
+        )
+        .expect("spent pairs are inert");
+        assert_eq!(
+            core.promise_store.get(promise).unwrap().state,
+            crate::promise_model::PromiseState::Pending
+        );
+    }
+    core.apply_promise_capability(
+        None,
+        promise,
+        fresh.iterator_handle,
+        RegRange { start: 0, count: 1 },
+        true,
+    )
+    .expect("current pair settles");
+    assert_eq!(
+        core.promise_store.get(promise).unwrap().state,
+        crate::promise_model::PromiseState::Fulfilled(crate::object_model::JsValue::Int(23))
+    );
+    assert_eq!(core.memory_walk_drift(), entry_drift);
+}
+
+#[test]
+fn exhausted_promise_generations_fail_before_native_adoption_registration() {
+    let mut core = test_interpreter();
+    let target = core.create_promise().expect("target");
+    let source = core.create_promise().expect("source");
+    core.promise_store
+        .update(target, |record| record.resolver_epoch = u32::MAX)
+        .expect("seed exhausted generation");
+    let before = serde_json::to_value(&core.promise_store).unwrap();
+    let entry_drift = core.memory_walk_drift();
+    let error = core
+        .resolve_promise_to_native(target, source, crate::ifc_artifacts::Label::Public)
+        .expect_err("exhaustion must stop adoption");
+    assert!(matches!(&error, InterpreterError::InternalError { details }
+            if details.contains("resolving-function generations exhausted")));
+    assert!(
+        InterpreterCore::js_catchable_error_name(&error).is_none(),
+        "guest catch/rejection must not recover from exhausted identities"
+    );
+    assert_eq!(serde_json::to_value(&core.promise_store).unwrap(), before);
+    assert_eq!(core.memory_walk_drift(), entry_drift);
+}
+
 #[derive(Debug)]
 struct UnknownFsErrorProvider;
 

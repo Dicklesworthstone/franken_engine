@@ -242,3 +242,46 @@ Promise.resolve().then(() => resolveLater('later value'));
         ],
     );
 }
+
+/// Resolving-function identity must remain once-only after more than 2^16
+/// adoptions of the same pending promise. A u16 generation used to revive the
+/// executor's saved pair during the 65,536th thenable job.
+#[test]
+fn long_thenable_chains_never_revive_spent_executor_resolvers() {
+    let source = r#"
+function run(useReject) {
+  let savedResolve, savedReject, calls = 0;
+  const promise = new Promise((resolve, reject) => {
+    savedResolve = resolve;
+    savedReject = reject;
+  });
+  const thenable = {
+    then(next) {
+      calls++;
+      if (calls === 65536) {
+        if (useReject) savedReject('stale rejection');
+        else savedResolve('stale fulfillment');
+      }
+      next(calls < 65537 ? thenable : 'fresh');
+    }
+  };
+  promise.then(
+    value => console.log(useReject ? 'reject' : 'resolve', value, calls),
+    reason => console.log('unexpected rejection', reason, calls)
+  );
+  savedResolve(thenable);
+}
+run(false);
+run(true);
+"#;
+    // This boundary case already drains 131,074 thenable jobs per profile.
+    // The smaller adoption fixtures above exercise collection at every safe
+    // point; here normal collection and the full memory oracle stay enabled.
+    for v8_profile in [false, true] {
+        assert_eq!(
+            console_lines(source, v8_profile, None),
+            ["resolve fresh 65537", "reject fresh 65537"],
+            "v8 profile {v8_profile}"
+        );
+    }
+}

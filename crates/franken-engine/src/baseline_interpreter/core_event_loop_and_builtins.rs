@@ -827,6 +827,10 @@ impl InterpreterCore {
                 self.reject_promise(target, reason, label)
             }
             crate::promise_model::PromiseState::Pending => {
+                // Claim this pair before registering any adoption. If its
+                // generation space is exhausted, no forwarding reaction may
+                // survive the failed resolution attempt.
+                self.retire_promise_resolvers(target)?;
                 let previous_promise_bytes = self.promise_runtime_memory_bytes();
                 let next_store_bytes = self
                     .promise_store
@@ -853,10 +857,7 @@ impl InterpreterCore {
                 self.promise_store
                     .register_native_adoption(source, target, label)
                     .expect("preflighted native promise adoption must remain valid");
-                self.settle_projected_promise_bytes(next_promise_bytes)?;
-                // `target` now follows `source`: the resolving functions that
-                // chose it are already resolved (bd-9vouw.174).
-                self.retire_promise_resolvers(target)
+                self.settle_projected_promise_bytes(next_promise_bytes)
             }
         }
     }
@@ -1109,14 +1110,14 @@ impl InterpreterCore {
     ) -> Value {
         let mut builtin = BuiltinFunction::new_kind(kind);
         builtin.bound_object = Some(promise.0);
-        builtin.iterator_handle = Some(u32::from(self.promise_resolver_epoch(promise)));
+        builtin.iterator_handle = Some(self.promise_resolver_epoch(promise));
         Value::BuiltinFunction(builtin)
     }
 
     pub(super) fn promise_resolver_epoch(
         &self,
         promise: crate::promise_model::PromiseHandle,
-    ) -> u16 {
+    ) -> u32 {
         self.promise_store.resolver_epoch(promise).unwrap_or(0)
     }
 
@@ -1126,7 +1127,7 @@ impl InterpreterCore {
     pub(super) fn promise_resolvers_live(
         &self,
         promise: crate::promise_model::PromiseHandle,
-        epoch: u16,
+        epoch: u32,
     ) -> bool {
         !self.promise_is_settled(promise) && self.promise_resolver_epoch(promise) == epoch
     }
@@ -1139,9 +1140,20 @@ impl InterpreterCore {
     ) -> Result<(), InterpreterError> {
         self.promise_store
             .retire_resolving_functions(promise)
-            .map_err(|error| InterpreterError::TypeError {
-                expected: "valid promise handle".to_string(),
-                got: error.to_string(),
+            .map_err(|error| match error {
+                crate::promise_model::PromiseError::ResolverEpochExhausted { .. } => {
+                    // Native resolving-function identities are a bounded
+                    // resource. Abort before Get(then) or queued adoption:
+                    // a guest-catchable error would let execution continue
+                    // with a pair that could not be retired safely.
+                    InterpreterError::InternalError {
+                        details: error.to_string(),
+                    }
+                }
+                _ => InterpreterError::TypeError {
+                    expected: "valid promise handle".to_string(),
+                    got: error.to_string(),
+                },
             })
     }
 
@@ -1164,7 +1176,7 @@ impl InterpreterCore {
             Value::Undefined
         };
         if self.promise_is_settled(promise)
-            || epoch.is_some_and(|epoch| epoch != u32::from(self.promise_resolver_epoch(promise)))
+            || epoch.is_some_and(|epoch| epoch != self.promise_resolver_epoch(promise))
         {
             return Ok(Value::Undefined);
         }

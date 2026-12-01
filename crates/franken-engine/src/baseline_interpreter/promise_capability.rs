@@ -375,7 +375,7 @@ impl InterpreterCore {
             if self.promise_is_settled(promise)
                 || resolve
                     .iterator_handle
-                    .is_some_and(|epoch| epoch != u32::from(self.promise_resolver_epoch(promise)))
+                    .is_some_and(|epoch| epoch != self.promise_resolver_epoch(promise))
             {
                 // A custom constructor can return an already-resolved native
                 // capability. Calling its original resolve is then a no-op,

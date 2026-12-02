@@ -9216,3 +9216,6 @@ console.log('after');
         assert_eq!(lines(&recovered), ["true"]);
     }
 }
+
+#[path = "runtime_module_resolver_execution/commonjs_callable_exports.rs"]
+mod commonjs_callable_exports;

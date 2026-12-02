@@ -1,0 +1,348 @@
+//! CommonJS callable values retain their identity as the default export while
+//! source-recognized own properties form the first ESM import's snapshot.
+
+use super::*;
+use crate::ast::{Expression, Statement};
+use crate::lowering_pipeline::{CommonJsExportScan, visit_commonjs_export_names};
+
+impl InterpreterCore {
+    /// Retain candidates in source discovery order. Namespace keys are sorted
+    /// after values are captured, because an earlier getter may mutate a later
+    /// candidate. The temporary deduplication index is released after scanning.
+    pub(super) fn collect_cjs_export_names(
+        &mut self,
+        specifier: &str,
+        statements: &mut [Statement],
+    ) -> Result<(), InterpreterError> {
+        let mut seen = BTreeSet::new();
+        let mut temporary_bytes = 0u64;
+        let mut refusal = None;
+        let scan = visit_commonjs_export_names(statements, |event| {
+            let outcome = (|| {
+                let expression = match event {
+                    CommonJsExportScan::Step => return self.json_charge_work(),
+                    CommonJsExportScan::ReserveScratch(bytes) => {
+                        return self.json_reserve_temporary(bytes);
+                    }
+                    CommonJsExportScan::ReleaseScratch(bytes) => {
+                        self.json_release_temporary(bytes);
+                        return Ok(());
+                    }
+                    CommonJsExportScan::AllocationFailure => {
+                        return Err(
+                            self.memory_budget_error(u64::MAX, self.heap_object_count_u32())
+                        );
+                    }
+                    CommonJsExportScan::Name(expression) => expression,
+                };
+                let payload_bytes = match expression {
+                    Expression::Identifier(name) => Self::estimate_string_bytes(name),
+                    Expression::StringLiteral(name) => Self::estimate_js_string_bytes(name),
+                    _ => unreachable!("collector emits only static string names"),
+                };
+                let entry_bytes =
+                    (std::mem::size_of::<JsString>() as u64).saturating_add(payload_bytes);
+                // Admission precedes identifier conversion or an exact UTF-16
+                // string clone, including names that turn out to be duplicates.
+                self.check_temporary_memory_budget(entry_bytes)?;
+                let name = match expression {
+                    Expression::Identifier(name) => JsString::from(name.as_str()),
+                    Expression::StringLiteral(name) => name.clone(),
+                    _ => unreachable!("collector emits only static string names"),
+                };
+                if matches!(name.as_str(), Some("default" | "module.exports"))
+                    || seen.contains(&name)
+                {
+                    return Ok(());
+                }
+                let retained_bytes = Self::module_local_binding_export_bytes(&name);
+                let index_bytes =
+                    MEMORY_ESTIMATE_MAP_ENTRY_BYTES.saturating_add(retained_bytes);
+                self.json_reserve_temporary(index_bytes)?;
+                if let Err(error) = self.apply_memory_component_delta(0, retained_bytes) {
+                    self.json_release_temporary(index_bytes);
+                    return Err(error);
+                }
+                temporary_bytes = temporary_bytes.saturating_add(index_bytes);
+                seen.insert(name.clone());
+                self.module_state
+                    .modules
+                    .get_mut(specifier)
+                    .expect("CommonJS module record exists before scanning")
+                    .cjs_export_names
+                    .push(name);
+                Ok(())
+            })();
+            match outcome {
+                Ok(()) => true,
+                Err(error) => {
+                    refusal = Some(error);
+                    false
+                }
+            }
+        });
+        drop(seen);
+        self.json_release_temporary(temporary_bytes);
+        if let Some(error) = refusal {
+            return Err(error);
+        }
+        scan.map_err(|error| InterpreterError::ModuleLoweringFailed {
+            specifier: specifier.to_string(),
+            error: error.to_string(),
+        })
+    }
+
+    /// Getter failures are consumed locally. Park a caller-owned completion
+    /// in the existing rooted/accounted abrupt stack so an isolated accessor
+    /// throw cannot overwrite it; preserve the exact pending finally edge too.
+    fn cjs_callable_export_value(
+        &mut self,
+        program: &Ir3Module,
+        holder: ObjectId,
+        key: &RuntimePropertyKey,
+        receiver: &Value,
+    ) -> Result<Value, InterpreterError> {
+        let saved_abrupt = self.pending_exception.is_some() || self.pending_return.is_some();
+        self.suspend_current_abrupt_completion()?;
+        let saved_finally_entry = self.pending_finally_entry.take();
+        let read = self.iterator_protocol_property(
+            Some(program),
+            holder,
+            key,
+            receiver.clone(),
+        );
+        self.pending_finally_entry = saved_finally_entry;
+        let outcome = match read {
+            Ok(value) => Ok(value),
+            Err(error)
+                if matches!(error, InterpreterError::UncaughtException { .. })
+                    || Self::js_catchable_error_name(&error).is_some() =>
+            {
+                // A getter throw becomes undefined, but the exact thrown
+                // value's label still influences that exported undefined.
+                let observed = (|| {
+                    if let Some((thrown, label)) = self.take_pending_exception_slot() {
+                        self.json_observe_label(label)?;
+                        drop(thrown);
+                    }
+                    self.observe_scoped_callback_result()?;
+                    Ok(Value::Undefined)
+                })();
+                observed
+            }
+            Err(error) => Err(error),
+        };
+        if saved_abrupt {
+            self.restore_suspended_abrupt_completion();
+        }
+        outcome
+    }
+
+    /// Called only after a successful wrapper, on an actual ESM request.
+    /// require() keeps returning the original callable without evaluating its
+    /// exported getters. The selected default is already rooted in the module
+    /// record; do not re-read a potentially stateful module.exports getter.
+    pub(super) fn materialize_cjs_callable_exports(
+        &mut self,
+        specifier: &str,
+    ) -> Result<(), InterpreterError> {
+        let record = self.module_state.modules.get(specifier).ok_or_else(|| {
+            InterpreterError::ModuleEvaluationFailed {
+                specifier: specifier.to_string(),
+                reason: "CommonJS export snapshot has no module record".to_string(),
+            }
+        })?;
+        match record.cjs_callable_exports {
+            CjsCallableExportState::Complete => return Ok(()),
+            CjsCallableExportState::Failed => {
+                if record.evaluation_exception.is_some() {
+                    return self.rethrow_cached_module_exception(specifier);
+                }
+                // Never make a terminal resource/policy refusal catchable on
+                // a subsequent import, or expose a partially built namespace.
+                return Err(InterpreterError::InternalError {
+                    details: "CommonJS export snapshot was refused".to_string(),
+                });
+            }
+            CjsCallableExportState::Evaluating => {
+                let promise = self.ensure_module_evaluation_promise(specifier)?;
+                self.pending_async_module_import = Some((specifier.to_string(), promise));
+                return Ok(());
+            }
+            CjsCallableExportState::Pending => {}
+        }
+        let Some(export_value) = record
+            .exports
+            .get(&JsString::from("default"))
+            .filter(|value| value.is_callable())
+        else {
+            return Ok(());
+        };
+        if record.cjs_export_names.is_empty() {
+            self.module_state
+                .modules
+                .get_mut(specifier)
+                .expect("snapshot module remains present")
+                .cjs_callable_exports = CjsCallableExportState::Complete;
+            return Ok(());
+        }
+        let namespace = record.namespace_object;
+        let snapshot_bytes = Self::estimate_value_bytes(export_value).saturating_add(
+            Self::saturating_sum(
+                record
+                    .cjs_export_names
+                    .iter()
+                    .map(Self::module_local_binding_export_bytes),
+            ),
+        );
+        let program = record.compiled_module.clone().ok_or_else(|| {
+            InterpreterError::ModuleEvaluationFailed {
+                specifier: specifier.to_string(),
+                reason: "CommonJS export snapshot has no retained program".to_string(),
+            }
+        })?;
+        self.json_reserve_temporary(snapshot_bytes)?;
+        let record = self
+            .module_state
+            .modules
+            .get(specifier)
+            .expect("snapshot module remains present");
+        let export_value = record
+            .exports
+            .get(&JsString::from("default"))
+            .expect("selected callable default remains rooted")
+            .clone();
+        let names = record.cjs_export_names.clone();
+        self.module_state
+            .modules
+            .get_mut(specifier)
+            .expect("snapshot module remains present")
+            .cjs_callable_exports = CjsCallableExportState::Evaluating;
+
+        let initialized = (|| {
+            let observation = self.begin_property_observation([])?;
+            let outcome = (|| {
+                let default_key = RuntimePropertyKey::String(JsString::from("default"));
+                let selected_label =
+                    self.own_stored_runtime_property_label(namespace, &default_key);
+                self.json_observe_label(selected_label)?;
+                // This canonical holder covers ordinary/async/generator,
+                // bound and native functions as well as callable Proxies.
+                // Create storage so a source-recognized intrinsic name can
+                // be observed even if no assignment executed at runtime.
+                let holder = self
+                    .own_property_holder(Some(&program), &export_value, true)?
+                    .ok_or_else(|| InterpreterError::InternalError {
+                        details: "CommonJS callable has no property storage".to_string(),
+                    })?;
+                for name in &names {
+                    self.json_charge_work()?;
+                    let key = RuntimePropertyKey::String(name.clone());
+                    // HasOwnProperty precedes Get. Descriptor trap failures
+                    // reject the import and must not enter the getter catch.
+                    let own = self
+                        .proxy_target_descriptor_fields(Some(&program), holder, &key, 0)?
+                        .is_some();
+                    let value = if own {
+                        self.cjs_callable_export_value(
+                            &program,
+                            holder,
+                            &key,
+                            &export_value,
+                        )?
+                    } else {
+                        Value::Undefined
+                    };
+                    let label = self.json_parse_context_label()?;
+                    self.publish_module_export(
+                        specifier,
+                        name.clone(),
+                        value,
+                        label,
+                        ExportPublication::Own,
+                    )?;
+                }
+                self.sort_module_namespace_keys(specifier)
+            })();
+            self.finish_property_write_observation(observation, outcome)
+        })();
+        drop(names);
+        drop(export_value);
+        self.json_release_temporary(snapshot_bytes);
+        let initialized = self.materialize_module_guest_exception(initialized);
+        match initialized {
+            Ok(()) => {
+                if let Some(promise) = self
+                    .module_state
+                    .modules
+                    .get(specifier)
+                    .and_then(|record| record.evaluation_promise)
+                    && let Err(error) = self.fulfill_promise(
+                        promise,
+                        Self::value_to_js_value(&Value::Object(namespace)),
+                        Label::Public,
+                    )
+                {
+                    self.module_state
+                        .modules
+                        .get_mut(specifier)
+                        .expect("snapshot module remains present")
+                        .cjs_callable_exports = CjsCallableExportState::Failed;
+                    return Err(error);
+                }
+                self.module_state
+                    .modules
+                    .get_mut(specifier)
+                    .expect("snapshot module remains present")
+                    .cjs_callable_exports = CjsCallableExportState::Complete;
+                Ok(())
+            }
+            Err(error) => {
+                self.module_state
+                    .modules
+                    .get_mut(specifier)
+                    .expect("snapshot module remains present")
+                    .cjs_callable_exports = CjsCallableExportState::Failed;
+                if matches!(error, InterpreterError::UncaughtException { .. }) {
+                    self.cache_pending_module_exception(specifier)?;
+                    if let Some(promise) = self
+                        .module_state
+                        .modules
+                        .get(specifier)
+                        .and_then(|record| record.evaluation_promise)
+                    {
+                        // This internal dependency is always observed by the
+                        // guest-facing reentrant import Promises.
+                        self.promise_store
+                            .mark_rejection_handled(promise)
+                            .map_err(|failure| InterpreterError::InternalError {
+                                details: failure.to_string(),
+                            })?;
+                        let exception_bytes = self
+                            .module_state
+                            .modules
+                            .get(specifier)
+                            .and_then(|record| record.evaluation_exception.as_ref())
+                            .map(Self::module_evaluation_exception_bytes)
+                            .expect("guest snapshot failure was retained");
+                        self.json_reserve_temporary(exception_bytes)?;
+                        let (thrown, label) = self
+                            .module_state
+                            .modules
+                            .get(specifier)
+                            .and_then(|record| record.evaluation_exception.as_ref())
+                            .expect("guest snapshot failure was retained")
+                            .clone();
+                        let rejected = self
+                            .promise_value(&thrown)
+                            .and_then(|reason| self.reject_promise(promise, reason, label));
+                        drop(thrown);
+                        self.json_release_temporary(exception_bytes);
+                        rejected?;
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+}

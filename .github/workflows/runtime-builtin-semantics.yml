@@ -10,6 +10,7 @@ on:
       - 'rust-toolchain.toml'
       - '.cargo/**'
       - 'scripts/test_web_crypto_reference.cjs'
+      - 'scripts/check_commonjs_callable_exports.mjs'
       - '.github/workflows/runtime-builtin-semantics.yml'
   workflow_dispatch:
 
@@ -65,6 +66,7 @@ jobs:
           node --test --test-concurrency=1 \
             scripts/test_fs_file_handle_facade.cjs scripts/tests/fs_callbacks.cjs
           node scripts/test_web_crypto_reference.cjs
+          node scripts/check_commonjs_callable_exports.mjs
 
       - name: Install the pinned official Rust distribution
         id: toolchain
@@ -134,6 +136,7 @@ jobs:
             crates/franken-engine/src/baseline_interpreter/core_event_loop_and_builtins.rs \
             crates/franken-engine/src/baseline_interpreter/core_compact_and_promises.rs \
             crates/franken-engine/src/baseline_interpreter/core_streams_and_ifc.rs \
+            crates/franken-engine/src/baseline_interpreter/commonjs_exports.rs \
             crates/franken-engine/src/baseline_interpreter/package_resolution.rs \
             crates/franken-engine/src/baseline_interpreter/tests_core_suite.rs \
             crates/franken-engine/src/module_resolver.rs \
@@ -141,12 +144,14 @@ jobs:
             crates/franken-engine/tests/blob_builtin_bd_9vouw_226.rs \
             crates/franken-engine/tests/fetch_buffered.rs \
             crates/franken-engine/tests/runtime_module_resolver_execution.rs \
+            crates/franken-engine/tests/runtime_module_resolver_execution/commonjs_callable_exports.rs \
             crates/franken-engine/tests/fs_callbacks.rs \
             crates/franken-extension-host/src/host_io.rs \
             crates/franken-extension-host/src/host_io/tests.rs \
             crates/franken-extension-host/tests/directory_snapshot_budget.rs \
             crates/franken-engine/src/baseline_interpreter/object_integrity.rs \
             crates/franken-engine/src/lowering_pipeline.rs \
+            crates/franken-engine/src/lowering_pipeline/commonjs_exports.rs \
             crates/franken-engine/tests/builtin_prototype_own_methods.rs \
             crates/franken-engine/tests/arguments_object_bd_9vouw_25.rs \
             crates/franken-engine/tests/array_iterator_live.rs \

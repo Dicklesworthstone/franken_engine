@@ -12557,6 +12557,8 @@ impl InterpreterCore {
                 import_bindings: BTreeMap::new(),
                 star_reexporters: BTreeSet::new(),
                 cjs_module_object: None,
+                cjs_export_names: Vec::new(),
+                cjs_callable_exports: CjsCallableExportState::Pending,
                 retryable_cjs_failure: false,
                 compiled_module,
                 evaluation_promise: None,
@@ -12811,13 +12813,24 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
         context: &CjsModuleContext,
     ) -> Result<(), InterpreterError> {
-        let export_value = self.prototype_chain_get_with_receiver(
-            module,
-            context.module_object,
-            "exports",
-            Value::Object(context.module_object),
-        )?;
-        self.register_module_export("default", export_value.clone())?;
+        let observation = self.begin_property_observation([])?;
+        let selected = (|| {
+            let key = RuntimePropertyKey::String(JsString::from("exports"));
+            let value = self.iterator_protocol_property(
+                module,
+                context.module_object,
+                &key,
+                Value::Object(context.module_object),
+            )?;
+            let label = self.json_parse_context_label()?;
+            self.register_module_export_exact_labeled(
+                JsString::from("default"),
+                value.clone(),
+                label,
+            )?;
+            Ok(value)
+        })();
+        let export_value = self.finish_property_read_observation(observation, selected)?;
         if let Value::Object(object_id) = export_value {
             let properties = {
                 let object = self
@@ -12970,6 +12983,9 @@ impl InterpreterCore {
             }
             let namespace = record.namespace_object;
             let for_import = !matches!(load_kind, ModuleLoadKind::Require);
+            let snapshot_callable_exports = for_import
+                && record.cjs_module_object.is_some()
+                && matches!(record.status, ModuleRuntimeStatus::Evaluated);
             // The ESM loader remembers a failed CommonJS translation even
             // after require successfully reloads the wrapper. Keep its exact
             // completion independently of the CommonJS cache status.
@@ -13033,6 +13049,9 @@ impl InterpreterCore {
             };
             if let Some(promise) = async_promise {
                 self.pending_async_module_import = Some((resolved.to_string(), promise));
+            }
+            if snapshot_callable_exports {
+                self.materialize_cjs_callable_exports(resolved)?;
             }
             return Ok(Value::Object(namespace));
         }
@@ -13273,6 +13292,10 @@ impl InterpreterCore {
         // code and no exports, which Node loads; lowering refuses an empty
         // body, so it lowers as one empty block.
         let mut syntax_tree = syntax_tree;
+        if is_cjs {
+            self.collect_cjs_export_names(resolved, &mut syntax_tree.body)
+                .inspect_err(|error| self.fail_module_record(resolved, &error.to_string()))?;
+        }
         if syntax_tree.body.is_empty() {
             syntax_tree
                 .body
@@ -13363,6 +13386,9 @@ impl InterpreterCore {
                         ModuleRuntimeStatus::Evaluated
                     };
                 }
+                if is_cjs && !matches!(load_kind, ModuleLoadKind::Require) {
+                    self.materialize_cjs_callable_exports(resolved)?;
+                }
                 if !async_evaluating {
                     self.sort_module_namespace_keys(resolved)?;
                 }
@@ -13433,6 +13459,9 @@ impl InterpreterCore {
             self.cache_pending_module_exception(specifier)?;
         }
         result?;
+        if for_import {
+            self.materialize_cjs_callable_exports(specifier)?;
+        }
         self.sort_module_namespace_keys(specifier)
     }
 

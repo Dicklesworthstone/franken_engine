@@ -86,6 +86,7 @@ mod blob;
 mod builtin_function_lengths;
 mod collation;
 mod collector;
+mod commonjs_exports;
 mod date_locale;
 mod event_target;
 mod fetch;
@@ -12003,6 +12004,18 @@ enum ModuleExportResolution {
     Ambiguous,
 }
 
+/// Named callable CommonJS exports are snapshotted only on the first ESM
+/// import. A require may run the wrapper much earlier, without invoking any
+/// exported-property getters. Failure and reentrancy are distinct from wrapper
+/// evaluation: a failed translation must not rerun a successful wrapper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CjsCallableExportState {
+    Pending,
+    Evaluating,
+    Complete,
+    Failed,
+}
+
 #[derive(Debug, Clone)]
 struct ModuleRuntimeRecord {
     status: ModuleRuntimeStatus,
@@ -12039,6 +12052,10 @@ struct ModuleRuntimeRecord {
     /// of a name they still re-export publishes it from them too.
     star_reexporters: BTreeSet<String>,
     cjs_module_object: Option<ObjectId>,
+    /// Source-recognized candidates, retained independently of mutable function
+    /// properties. Ordinary object exports retain their existing projection.
+    cjs_export_names: Vec<JsString>,
+    cjs_callable_exports: CjsCallableExportState,
     /// A guest failure during CommonJS loading invalidates its wrapper cache,
     /// but retained code must survive for closures that escaped before the
     /// failure. A later require retries that same authenticated program in a

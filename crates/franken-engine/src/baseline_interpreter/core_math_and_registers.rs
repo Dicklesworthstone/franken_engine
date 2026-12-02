@@ -4114,6 +4114,12 @@ impl InterpreterCore {
                 .saturating_add(binding_indices)
                 .saturating_add(import_origins)
                 .saturating_add(star_sources)
+                .saturating_add(Self::saturating_sum(
+                    record
+                        .cjs_export_names
+                        .iter()
+                        .map(Self::module_local_binding_export_bytes),
+                ))
                 .saturating_add(
                     record
                         .evaluation_exception

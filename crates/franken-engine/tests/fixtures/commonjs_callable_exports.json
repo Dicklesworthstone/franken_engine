@@ -1,0 +1,90 @@
+[
+  {
+    "name": "direct_and_literal_callable_exports",
+    "files": {
+      "entry.mjs": "import callable, { answer, hidden } from './dep.cjs';\nimport * as ns from './dep.cjs';\nimport { createRequire } from 'node:module';\nconst require = createRequire(import.meta.url);\nconsole.log(callable(4), answer, hidden, ns['quoted-name'], ns.default === callable, require('./dep.cjs') === callable);\nconsole.log(Object.keys(ns).filter(k => k !== 'module.exports').join(','));\nconsole.log('name' in ns, 'length' in ns, 'prototype' in ns, 'aliasOnly' in ns, 'computedOnly' in ns);\nconst descriptor = Object.getOwnPropertyDescriptor(ns, 'answer');\nconsole.log(Object.getPrototypeOf(ns) === null, Object.isExtensible(ns), descriptor.writable, descriptor.enumerable, descriptor.configurable);",
+      "dep.cjs": "module.exports = function packageCall(value) { return value + 1; };\nmodule.exports.answer = 42;\nmodule.exports['quoted-name'] = 7;\nmodule.exports.default = 'must not replace the callable';\nObject.defineProperty(module.exports, 'hidden', { value: 9 });\nconst fn = module.exports;\nfn.aliasOnly = 1;\nconst key = 'computedOnly';\nmodule.exports[key] = 2;\nmodule.exports[Symbol('symbolOnly')] = 3;"
+    },
+    "expected": [
+      "5 42 9 7 true true",
+      "answer,default,hidden,quoted-name",
+      "false false false false false",
+      "true false true true false"
+    ]
+  },
+  {
+    "name": "callable_representations_and_explicit_intrinsics",
+    "files": {
+      "entry.mjs": "import arrow, { answer as arrowAnswer } from './arrow.cjs';\nimport asyncFn, { answer as asyncAnswer } from './async.cjs';\nimport generator, { answer as generatorAnswer } from './generator.cjs';\nimport Klass, { answer as classAnswer } from './class.cjs';\nimport bound, { answer as boundAnswer } from './bound.cjs';\nimport builtin, { answer as builtinAnswer } from './builtin.cjs';\nimport * as named from './named.cjs';\nconsole.log(arrow(), arrowAnswer, await asyncFn(), asyncAnswer, generator().next().value, generatorAnswer);\nconsole.log(new Klass().value, classAnswer, bound(), boundAnswer, builtin({}, { x: 12 }).x, builtinAnswer);\nconsole.log(named.name, named.length, named.default.name, named.default.length);",
+      "arrow.cjs": "module.exports = () => 3; module.exports.answer = 30;",
+      "async.cjs": "module.exports = async function () { return 4; }; module.exports.answer = 40;",
+      "generator.cjs": "module.exports = function* () { yield 5; }; module.exports.answer = 50;",
+      "class.cjs": "module.exports = class { constructor() { this.value = 6; } }; module.exports.answer = 60;",
+      "bound.cjs": "function target(value) { return this.base + value; } module.exports = target.bind({ base: 7 }, 2); module.exports.answer = 90;",
+      "builtin.cjs": "module.exports = Object.assign; module.exports.answer = 120;",
+      "named.cjs": "module.exports = function original(a, b) {}; Object.defineProperty(module.exports, 'name', { value: 'renamed' }); Object.defineProperty(module.exports, 'length', { value: 3 });"
+    },
+    "expected": [
+      "3 30 4 40 5 50",
+      "6 60 9 90 12 120",
+      "renamed 3 renamed 3"
+    ]
+  },
+  {
+    "name": "first_import_source_order_snapshot_and_reexports",
+    "files": {
+      "entry.mjs": "import { createRequire } from 'node:module';\nconst require = createRequire(import.meta.url);\nconst fn = require('./dep.cjs');\nconst hits = [];\nObject.defineProperty(fn, 'z', { configurable: true, get() { hits.push('z'); fn.a = 20; return 10; } });\nObject.defineProperty(fn, 'broken', { get() { hits.push('broken'); throw { marker: 'getter' }; } });\nconsole.log(hits.length, fn.loaded());\nconst first = await import('./dep.cjs');\nconsole.log(hits.join(','), first.z, first.a, typeof first.broken, first.inherited, first.missing, first.default === fn);\nfn.a = 30;\nObject.defineProperty(fn, 'z', { get() { hits.push('again'); return 99; } });\nconst second = await import('./dep.cjs');\nconsole.log(second === first, second.z, second.a, fn.a, hits.join(','));\nconst relay = await import('./relay.mjs');\nconsole.log(relay.z, relay.a, relay.callable === fn, relay.callable());",
+      "dep.cjs": "module.exports = function () { return 3; };\nmodule.exports.z = 1;\nmodule.exports.a = 2;\nmodule.exports.broken = 0;\nmodule.exports.inherited = 0;\ndelete module.exports.inherited;\nconst prototype = Object.create(Function.prototype);\nprototype.inherited = 99;\nObject.setPrototypeOf(module.exports, prototype);\nmodule.exports.missing = 0;\ndelete module.exports.missing;\nmodule.exports.loaded = function () { return module.loaded; };",
+      "relay.mjs": "export { z, a, default as callable } from './dep.cjs';"
+    },
+    "expected": [
+      "0 true",
+      "z,broken 10 20 undefined undefined undefined true",
+      "true 10 20 30 z,broken",
+      "10 20 true 3"
+    ]
+  },
+  {
+    "name": "callable_proxy_descriptor_then_get_without_own_keys",
+    "files": {
+      "entry.mjs": "import { createRequire } from 'node:module';\nconst require = createRequire(import.meta.url);\nconst fn = require('./dep.cjs');\nglobalThis.cjsProxyEvents.length = 0;\nconst ns = await import('./dep.cjs');\nconsole.log(ns.default === fn, ns.answer, ns.default());\nconsole.log(globalThis.cjsProxyEvents.join(','));",
+      "dep.cjs": "globalThis.cjsProxyEvents = [];\nconst target = function () { return 7; };\ntarget.answer = 42;\nif (false) module.exports.answer = 0;\nmodule.exports = new Proxy(target, {\n    getOwnPropertyDescriptor(target, key) {\n        if (key === 'answer') globalThis.cjsProxyEvents.push('own:answer');\n        return Reflect.getOwnPropertyDescriptor(target, key);\n    },\n    get(target, key, receiver) {\n        if (key === 'answer') globalThis.cjsProxyEvents.push('get:answer');\n        return Reflect.get(target, key, receiver);\n    },\n    ownKeys() { throw new Error('CJS named exports must not enumerate a callable Proxy'); }\n});"
+    },
+    "expected": [
+      "true 42 7",
+      "own:answer,get:answer"
+    ]
+  },
+  {
+    "name": "descriptor_failure_is_sticky_without_poisoning_require",
+    "files": {
+      "entry.mjs": "import { createRequire } from 'node:module';\nconst require = createRequire(import.meta.url);\nconst fn = require('./dep.cjs');\nconst failures = [];\ntry { await import('./dep.cjs'); } catch (error) { failures.push(error === globalThis.cjsDescriptorFailure); }\ntry { await import('./dep.cjs'); } catch (error) { failures.push(error === globalThis.cjsDescriptorFailure); }\nconsole.log(failures.join(','), globalThis.cjsDescriptorCalls, require('./dep.cjs') === fn, fn());",
+      "dep.cjs": "globalThis.cjsDescriptorFailure = { reason: 'descriptor' };\nglobalThis.cjsDescriptorCalls = 0;\nconst target = function () { return 7; };\ntarget.answer = 42;\nif (false) module.exports.answer = 0;\nmodule.exports = new Proxy(target, {\n    getOwnPropertyDescriptor(target, key) {\n        if (key === 'answer') {\n            globalThis.cjsDescriptorCalls++;\n            throw globalThis.cjsDescriptorFailure;\n        }\n        return Reflect.getOwnPropertyDescriptor(target, key);\n    },\n    get(target, key, receiver) {\n        if (key === 'answer') throw new Error('must not Get after HasOwnProperty throws');\n        return Reflect.get(target, key, receiver);\n    }\n});"
+    },
+    "expected": [
+      "true,true 1 true 7"
+    ]
+  },
+  {
+    "name": "getters_keep_their_commonjs_module_owner",
+    "files": {
+      "entry.mjs": "import { createRequire } from 'node:module';\nconst require = createRequire(import.meta.url);\nconst fn = require('./pkg/dep.cjs');\nObject.defineProperty(fn, 'answer', { get: fn.makeGetter() });\nconst ns = await import('./pkg/dep.cjs');\nconsole.log(ns.answer, ns.default === fn, 'makeGetter' in ns);",
+      "pkg/dep.cjs": "const fn = function () {};\nmodule.exports = fn;\nmodule.exports.answer = 0;\nfn.makeGetter = function () {\n    return function () { return require('./data.cjs').answer; };\n};",
+      "pkg/data.cjs": "module.exports = { answer: 42 };",
+      "data.cjs": "throw new Error('getter used the importing module owner');"
+    },
+    "expected": [
+      "42 true false"
+    ]
+  },
+  {
+    "name": "recursive_dynamic_import_observes_the_complete_snapshot",
+    "files": {
+      "entry.mjs": "import { createRequire } from 'node:module';\nconst require = createRequire(import.meta.url);\nconst fn = require('./dep.cjs');\nlet recursive;\nlet hits = 0;\nObject.defineProperty(fn, 'first', { get() { hits++; recursive = import('./dep.cjs'); return 1; } });\nconst outer = await import('./dep.cjs');\nconst inner = await recursive;\nconsole.log(outer === inner, outer.first, inner.second, inner.default === fn, hits);",
+      "dep.cjs": "module.exports = function () {}; module.exports.first = 0; module.exports.second = 2;"
+    },
+    "expected": [
+      "true 1 2 true 1"
+    ]
+  }
+]

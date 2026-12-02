@@ -81,6 +81,8 @@ use crate::parser_gap_inventory::{
 };
 use crate::unified_authority_algebra::{AuthorityLattice, BudgetEnvelope, CapabilitySet};
 
+mod commonjs_exports;
+pub(crate) use commonjs_exports::{CommonJsExportScan, visit_commonjs_export_names};
 mod esm_core_imports;
 mod native_module_authority;
 mod native_module_source;

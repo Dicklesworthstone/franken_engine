@@ -1,0 +1,161 @@
+[
+  {
+    "name": "native_facade_aliases_and_first_class_methods",
+    "files": {
+      "entry.mjs": "import * as u from 'node:url';\n\nimport bare from 'url';\nimport { createRequire } from 'node:module';\nconst require = createRequire(import.meta.url);\nconst cjs = require('node:url');\nconst names = ['pathToFileURL','fileURLToPath','domainToASCII','domainToUnicode','urlToHttpOptions'];\nconsole.log(names.map(n => [typeof u[n],u[n].name,u[n].length,cjs[n]===u[n],bare[n]===u[n]].join(':')).join('|'));\nconsole.log(u.URL === URL, u.URLSearchParams === URLSearchParams, require('url') === cjs);\nconst p = u.pathToFileURL.call(null, '/a b');\nconsole.log(p instanceof URL, u.fileURLToPath.apply(null,[p]), u.domainToASCII.bind(null)('bücher.example'), u.domainToUnicode.call(null,'xn--bcher-kva.example'));\nconsole.log(u.urlToHttpOptions.apply(null,[new URL('https://example.com/a?b')]).path);\n"
+    },
+    "expected": [
+      "function:pathToFileURL:2:true:true|function:fileURLToPath:1:true:true|function:domainToASCII:1:true:true|function:domainToUnicode:1:true:true|function:urlToHttpOptions:1:true:true",
+      "true true true",
+      "true /a b xn--bcher-kva.example bücher.example",
+      "/a?b"
+    ]
+  },
+  {
+    "name": "posix_paths_encoding_normalization_and_roundtrips",
+    "files": {
+      "entry.mjs": "import * as u from 'node:url';\n\nconst paths = ['/tmp/a b#c?d%e','/tmp/a\\\\b','/x/../résumé/','./a/../b','', '/\\ud800', '/a\\x01', '/a\\x01b', '/a[ ]^|~{}<>'];\nfor (const path of paths) {\n const value = u.pathToFileURL(path, {windows:false});\n console.log(JSON.stringify([value.href,u.fileURLToPath(value,{windows:false}),value.search,value.hash]));\n}\nconsole.log(u.fileURLToPath('file://localhost/a%5Cb'), u.fileURLToPath('file:///a%3Fb%23c%25'));\n"
+    },
+    "expected": [
+      "[\"file:///tmp/a%20b%23c%3Fd%25e\",\"/tmp/a b#c?d%e\",\"\",\"\"]",
+      "[\"file:///tmp/a%5Cb\",\"/tmp/a\\\\b\",\"\",\"\"]",
+      "[\"file:///r%C3%A9sum%C3%A9/\",\"/résumé/\",\"\",\"\"]",
+      "[\"file:///b\",\"/b\",\"\",\"\"]",
+      "[\"file:///\",\"/\",\"\",\"\"]",
+      "[\"file:///%EF%BF%BD\",\"/�\",\"\",\"\"]",
+      "[\"file:///a\",\"/a\",\"\",\"\"]",
+      "[\"file:///a%01b\",\"/a\\u0001b\",\"\",\"\"]",
+      "[\"file:///a%5B%20%5D%5E%7C%7E%7B%7D%3C%3E\",\"/a[ ]^|~{}<>\",\"\",\"\"]",
+      "/a\\b /a?b#c%"
+    ]
+  },
+  {
+    "name": "windows_drives_unc_and_explicit_platform",
+    "files": {
+      "entry.mjs": "import * as u from 'node:url';\n\nconst paths = ['C:\\\\a b\\\\..\\\\x#?%','c:\\\\a\\\\','C:\\\\','C:foo','\\\\\\\\server\\\\share\\\\a b','\\\\\\\\server\\\\share','//server/share','\\\\\\\\?\\\\C:\\\\a b','\\\\\\\\?\\\\UNC\\\\bücher.example\\\\share\\\\x'];\nfor (const path of paths) {\n const value = u.pathToFileURL(path,{windows:true});\n console.log(JSON.stringify([value.href,u.fileURLToPath(value,{windows:true})]));\n}\nconsole.log(u.fileURLToPath('file://xn--bcher-kva.example/share/a',{windows:true}));\n"
+    },
+    "expected": [
+      "[\"file:///C:/x%23%3F%25\",\"C:\\\\x#?%\"]",
+      "[\"file:///c:/a/\",\"c:\\\\a\\\\\"]",
+      "[\"file:///C://\",\"C:\\\\\\\\\"]",
+      "[\"file:///C:/foo\",\"C:\\\\foo\"]",
+      "[\"file://server/share/a%20b\",\"\\\\\\\\server\\\\share\\\\a b\"]",
+      "[\"file://server/share\",\"\\\\\\\\server\\\\share\"]",
+      "[\"file://server/share/\",\"\\\\\\\\server\\\\share\\\\\"]",
+      "[\"file:///C:/a%20b\",\"C:\\\\a b\"]",
+      "[\"file://xn--bcher-kva.example/share/x\",\"\\\\\\\\bücher.example\\\\share\\\\x\"]",
+      "\\\\bücher.example\\share\\a"
+    ]
+  },
+  {
+    "name": "conversion_errors_options_order_and_uri_rejections",
+    "files": {
+      "entry.mjs": "import * as u from 'node:url';\n\nfunction capture(f) { try { return String(f()); } catch(e) { return e.name+':'+String(e.code); } }\nconst log=[];\nconst opts={get windows(){log.push('windows');return false;}};\nconsole.log(capture(()=>u.pathToFileURL(7,opts)), log.join(','));\nconsole.log(capture(()=>u.fileURLToPath(7,opts)), log.join(','));\nconsole.log([\n capture(()=>u.pathToFileURL(new String('/x'))),\n capture(()=>u.pathToFileURL('\\\\\\\\server',{windows:true})),\n capture(()=>u.fileURLToPath('https://example.com/a')),\n capture(()=>u.fileURLToPath('file://server/a')),\n capture(()=>u.fileURLToPath('file:///a%2Fb')),\n capture(()=>u.fileURLToPath('file:///C:/a%5Cb',{windows:true})),\n capture(()=>u.fileURLToPath('file:///no-drive',{windows:true})),\n capture(()=>u.fileURLToPath('file:///a%FF')),\n capture(()=>u.fileURLToPath('file:///a%ZZ')),\n capture(()=>u.domainToASCII()),\n capture(()=>u.domainToUnicode(Symbol('domain'))),\n capture(()=>u.urlToHttpOptions('https://example.com'))\n].join('|'));\nconsole.log(u.pathToFileURL('/x',null).href, u.pathToFileURL('/x',0).href);\n\nconst bad=new URL('file:///a%2Fb');\ntry {u.fileURLToPath(bad);} catch(e) {console.log(e.input===bad,e.input instanceof URL);}\nconst structural={href:'file:///no-drive',protocol:'file:',hostname:'',pathname:'/no-drive'};\ntry {u.fileURLToPath(structural,{windows:true});} catch(e) {console.log(e.input===structural);}\n"
+    },
+    "expected": [
+      "TypeError:ERR_INVALID_ARG_TYPE ",
+      "TypeError:ERR_INVALID_ARG_TYPE windows",
+      "TypeError:ERR_INVALID_ARG_TYPE|TypeError:ERR_INVALID_ARG_VALUE|TypeError:ERR_INVALID_URL_SCHEME|TypeError:ERR_INVALID_FILE_URL_HOST|TypeError:ERR_INVALID_FILE_URL_PATH|TypeError:ERR_INVALID_FILE_URL_PATH|TypeError:ERR_INVALID_FILE_URL_PATH|URIError:undefined|URIError:undefined|TypeError:ERR_MISSING_ARGS|TypeError:undefined|TypeError:ERR_INVALID_ARG_TYPE",
+      "file:///x file:///x",
+      "true true",
+      "true"
+    ]
+  },
+  {
+    "name": "file_url_structural_and_live_getters",
+    "files": {
+      "entry.mjs": "import * as u from 'node:url';\n\nconst log=[];\nconst values={href:'file:///unused',protocol:'file:',auth:undefined,path:undefined,hostname:'',pathname:'/chosen%20path'};\nconst record={};\nfor(const name of Object.keys(values)) Object.defineProperty(record,name,{get(){log.push(name);return values[name];}});\nconsole.log(u.fileURLToPath(record,{get windows(){log.push('windows');return false;}}));\nconsole.log(log.join(','));\nconst value=new URL('file:///original');\nObject.defineProperty(value,'pathname',{get(){return '/overridden%5Cpath';}});\nconsole.log(u.fileURLToPath(value));\nObject.defineProperty(value,'hostname',{get(){return 'localhost';}});\ntry {u.fileURLToPath(value);} catch(e) {console.log(e.code);}\nconsole.log(u.fileURLToPath({href:'x',protocol:'file:',hostname:'',pathname:7}));\n"
+    },
+    "expected": [
+      "/chosen path",
+      "windows,href,protocol,auth,path,protocol,hostname,pathname",
+      "/overridden\\path",
+      "ERR_INVALID_FILE_URL_HOST",
+      "7"
+    ]
+  },
+  {
+    "name": "idna_host_parser_normalization_and_coercion",
+    "files": {
+      "entry.mjs": "import * as u from 'node:url';\n\nfor(const value of ['bücher.example','mañana.com','xn--bcher-kva.example','%C3%BC.com','127.1','0x7f.1','123','[::1]','a/b','a?b','a\\\\b','a\\tb','a\\u3002B.','a:443','[::1]:443','user@host','bad domain','\\ud800','']){\n console.log(JSON.stringify([u.domainToASCII(value),u.domainToUnicode(value)]));\n}\nconst log=[];\nconsole.log(u.domainToASCII({toString(){log.push('string');return 'ÉXAMPLE.COM';}}),log.join(','));\nconsole.log(u.domainToASCII(undefined),u.domainToUnicode(null));\n"
+    },
+    "expected": [
+      "[\"xn--bcher-kva.example\",\"bücher.example\"]",
+      "[\"xn--maana-pta.com\",\"mañana.com\"]",
+      "[\"xn--bcher-kva.example\",\"bücher.example\"]",
+      "[\"xn--tda.com\",\"ü.com\"]",
+      "[\"127.0.0.1\",\"127.0.0.1\"]",
+      "[\"127.0.0.1\",\"127.0.0.1\"]",
+      "[\"0.0.0.123\",\"0.0.0.123\"]",
+      "[\"[::1]\",\"[::1]\"]",
+      "[\"a\",\"a\"]",
+      "[\"a\",\"a\"]",
+      "[\"a\",\"a\"]",
+      "[\"ab\",\"ab\"]",
+      "[\"a.b.\",\"a.b.\"]",
+      "[\"\",\"\"]",
+      "[\"\",\"\"]",
+      "[\"\",\"\"]",
+      "[\"\",\"\"]",
+      "[\"\",\"\"]",
+      "[\"\",\"\"]",
+      "xn--xample-9ua.com string",
+      "undefined null"
+    ]
+  },
+  {
+    "name": "http_options_url_auth_ipv6_and_own_symbols",
+    "files": {
+      "entry.mjs": "import * as u from 'node:url';\n\nconst input=new URL('https://us%65r:p%40ss@[2001:db8::1]:8443/a%20b?q=1#fragment');\nconst key=Symbol('trace');\ninput.extra='kept'; input[key]=42;\nconst out=u.urlToHttpOptions(input);\nconsole.log(JSON.stringify(out));\nconsole.log(Object.getPrototypeOf(out)===null,out[key],out.auth,out.hostname);\nconsole.log(JSON.stringify(u.urlToHttpOptions(new URL('https://example.com/path'))));\nconst empty=u.urlToHttpOptions({});\nconsole.log(Object.keys(empty).join(','), empty.path, Number.isNaN(empty.port),Object.getPrototypeOf(empty)===null);\nfor(const port of ['',undefined,null,'123x',-1,65536,7n]) {\n const options=u.urlToHttpOptions({hostname:'x',pathname:'/p',search:'',port});\n console.log(typeof options.port,String(options.port),options.path);\n}\n"
+    },
+    "expected": [
+      "{\"extra\":\"kept\",\"protocol\":\"https:\",\"hostname\":\"2001:db8::1\",\"hash\":\"#fragment\",\"search\":\"?q=1\",\"pathname\":\"/a%20b\",\"path\":\"/a%20b?q=1\",\"href\":\"https://us%65r:p%40ss@[2001:db8::1]:8443/a%20b?q=1#fragment\",\"port\":8443,\"auth\":\"user:p@ss\"}",
+      "true 42 user:p@ss 2001:db8::1",
+      "{\"protocol\":\"https:\",\"hostname\":\"example.com\",\"hash\":\"\",\"search\":\"\",\"pathname\":\"/path\",\"path\":\"/path\",\"href\":\"https://example.com/path\"}",
+      "protocol,hostname,hash,search,pathname,path,href,port  true true",
+      "string  /p",
+      "number NaN /p",
+      "number 0 /p",
+      "number NaN /p",
+      "number -1 /p",
+      "number 65536 /p",
+      "number 7 /p"
+    ]
+  },
+  {
+    "name": "http_options_getter_order_snapshots_and_structural_values",
+    "files": {
+      "entry.mjs": "import * as u from 'node:url';\n\nconst log=[];\nlet pathname='/early';\nconst values={hostname:'[::1]',pathname:'/early',port:'80',username:'us%65r',password:'p%40ss',search:'?q',protocol:'http:',hash:'#h',href:'custom'};\nconst input={};\nfor(const name of Object.keys(values)) Object.defineProperty(input,name,{enumerable:true,get(){log.push(name);return name==='pathname'?pathname:values[name];}});\nObject.defineProperty(input,'extra',{enumerable:true,get(){log.push('extra');pathname='/late';return 'copied';}});\nconst out=u.urlToHttpOptions(input);\nconsole.log(log.join(','));\nconsole.log(out.hostname,out.pathname,out.path,out.auth,out.port,out.extra);\nfunction fn() {}\nfn.pathname='/function'; fn.search=''; fn.port='';\nconsole.log(u.urlToHttpOptions(fn).path,u.urlToHttpOptions([]).path,Object.getPrototypeOf(u.urlToHttpOptions(fn))===null);\nconst utf=u.urlToHttpOptions({hostname:'[::1',pathname:'/\\ud800',search:'?x=\\udfff',username:'\\ud800',password:'%20',port:''});\nconsole.log(JSON.stringify([utf.hostname,utf.path,utf.auth]));\ntry {u.urlToHttpOptions({username:'%FF',password:''});} catch(e) {console.log(e.name,String(e.code));}\n"
+    },
+    "expected": [
+      "hostname,pathname,port,username,password,search,hostname,pathname,port,username,password,search,protocol,hash,href,extra,protocol,hash,href",
+      "::1 /early /early?q user:p@ss 80 copied",
+      "/function  true",
+      "[\"::\",\"/\\ud800?x=\\udfff\",\"\\ud800: \"]",
+      "URIError undefined"
+    ]
+  },
+  {
+    "name": "intrinsic_poisoning_and_abrupt_getters",
+    "files": {
+      "entry.mjs": "import * as u from 'node:url';\n\nconst OriginalURL=URL;\nconst slice=String.prototype.slice;\nconst decode=globalThis.decodeURIComponent;\nglobalThis.URL=function(){throw 'global constructor';};\nString.prototype.slice=function(){throw 'public slice';};\nglobalThis.decodeURIComponent=function(){throw 'public decoder';};\nconst created=u.pathToFileURL('/a b');\nconst options=u.urlToHttpOptions(new OriginalURL('https://u:p%40ss@[::1]/x'));\nconsole.log(created instanceof OriginalURL,created.href,options.hostname,options.auth);\nString.prototype.slice=slice; globalThis.decodeURIComponent=decode; globalThis.URL=OriginalURL;\nfor(const operation of [\n ()=>u.pathToFileURL('/x',{get windows(){throw 'option';}}),\n ()=>u.domainToUnicode({toString(){throw 'domain';}}),\n ()=>u.urlToHttpOptions({get hostname(){throw 'host';}}),\n ()=>u.fileURLToPath({get href(){throw 'href';}})\n]) {try {operation();} catch(e) {console.log(e);}}\n"
+    },
+    "expected": [
+      "true file:///a%20b ::1 u:p@ss",
+      "option",
+      "domain",
+      "host",
+      "href"
+    ]
+  },
+  {
+    "name": "path_url_roundtrip_drives_real_commonjs_module_import",
+    "files": {
+      "entry.mjs": "import * as u from 'node:url';\n\nimport { createRequire } from 'node:module';\nconst require=createRequire(import.meta.url);\nconst path=u.fileURLToPath(new URL('./package.cjs',import.meta.url));\nconst file=u.pathToFileURL(path);\nimport(file.href).then(ns=>{\n console.log(file.href===new URL('./package.cjs',import.meta.url).href,ns.default.value,require(path).value);\n});\n",
+      "package.cjs": "module.exports = {value:'conversion-import'};"
+    },
+    "expected": [
+      "true conversion-import conversion-import"
+    ]
+  }
+]

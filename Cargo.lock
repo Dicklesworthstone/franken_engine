@@ -2001,6 +2001,7 @@ dependencies = [
  "ghash 0.5.1",
  "hex",
  "hmac 0.12.1",
+ "idna",
  "insta",
  "lz4_flex",
  "md-5",

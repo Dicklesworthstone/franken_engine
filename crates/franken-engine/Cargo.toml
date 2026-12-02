@@ -4874,6 +4874,7 @@ ryu-js = "1.0"
 # only for the operators, radix conversion and asUintN/asIntN.
 num-bigint = "0.5"
 url = "2.5.8"
+idna = "1.1"
 digest = "0.10"
 sha2 = "0.10"
 sha1 = "0.10.6"

@@ -11,6 +11,7 @@ on:
       - '.cargo/**'
       - 'scripts/test_web_crypto_reference.cjs'
       - 'scripts/check_commonjs_callable_exports.mjs'
+      - 'scripts/check_node_url_conversions.mjs'
       - '.github/workflows/runtime-builtin-semantics.yml'
   workflow_dispatch:
 
@@ -74,6 +75,7 @@ jobs:
             scripts/test_fs_file_handle_facade.cjs scripts/tests/fs_callbacks.cjs
           node scripts/test_web_crypto_reference.cjs
           node scripts/check_commonjs_callable_exports.mjs
+          node scripts/check_node_url_conversions.mjs
 
       - name: Install the pinned official Rust distribution
         id: toolchain
@@ -147,6 +149,8 @@ jobs:
             crates/franken-engine/src/baseline_interpreter/core_compact_and_promises.rs \
             crates/franken-engine/src/baseline_interpreter/core_streams_and_ifc.rs \
             crates/franken-engine/src/baseline_interpreter/commonjs_exports.rs \
+            crates/franken-engine/src/baseline_interpreter/node_url.rs \
+            crates/franken-engine/src/lowering_pipeline/flow_and_builtins.rs \
             crates/franken-engine/src/baseline_interpreter/package_resolution.rs \
             crates/franken-engine/src/baseline_interpreter/tests_core_suite.rs \
             crates/franken-engine/src/module_resolver.rs \
@@ -155,6 +159,9 @@ jobs:
             crates/franken-engine/tests/fetch_buffered.rs \
             crates/franken-engine/tests/runtime_module_resolver_execution.rs \
             crates/franken-engine/tests/runtime_module_resolver_execution/commonjs_callable_exports.rs \
+            crates/franken-engine/tests/runtime_module_resolver_execution/node_url_conversions.rs \
+            crates/franken-engine/tests/url_values_bd_9vouw_157.rs \
+            crates/franken-engine/tests/url_values_bd_9vouw_157/node_url_conversions.rs \
             crates/franken-engine/tests/fs_callbacks.rs \
             crates/franken-extension-host/src/host_io.rs \
             crates/franken-extension-host/src/host_io/tests.rs \
@@ -246,6 +253,7 @@ jobs:
             --test object_json_globals_bd9a8cz2 \
             --test crypto_builtin_bd_2z157 \
             --test runtime_module_resolver_execution \
+            --test url_values_bd_9vouw_157 \
             --test fs_callbacks \
             --test cyclic_array_join_stack_bd_9vouw_481 \
             --test array_conversion_hooks_bd_9vouw_481 \

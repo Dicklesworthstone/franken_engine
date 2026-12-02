@@ -104,6 +104,7 @@ mod wasm_filesystem;
 mod wasm_global;
 mod wasm_modules;
 pub use module_integrity::ModuleSourceIntegrity;
+mod node_url;
 mod number_locale;
 mod object_integrity;
 mod package_resolution;
@@ -7959,6 +7960,10 @@ fn static_hostcall_owner_and_name(tag: &str) -> Option<(&'static str, &'static s
         // The legacy members of `require('url')` (bd-9vouw.224).
         .or(match tag {
             "builtin:UrlFileUrlToPath" => Some(("url", "fileURLToPath")),
+            "builtin:UrlPathToFileUrl" => Some(("url", "pathToFileURL")),
+            "builtin:UrlDomainToAscii" => Some(("url", "domainToASCII")),
+            "builtin:UrlDomainToUnicode" => Some(("url", "domainToUnicode")),
+            "builtin:UrlToHttpOptions" => Some(("url", "urlToHttpOptions")),
             "builtin:UrlFormat" => Some(("url", "format")),
             "builtin:UrlParse" => Some(("url", "parse")),
             _ => None,

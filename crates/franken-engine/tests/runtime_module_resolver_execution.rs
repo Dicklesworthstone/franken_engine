@@ -9219,3 +9219,6 @@ console.log('after');
 
 #[path = "runtime_module_resolver_execution/commonjs_callable_exports.rs"]
 mod commonjs_callable_exports;
+
+#[path = "runtime_module_resolver_execution/node_url_conversions.rs"]
+mod node_url_conversions;

@@ -646,6 +646,13 @@ pub(super) const BUILTIN_FUNCTION_LENGTHS: &[(&str, &str, u8)] = &[
     ("querystring", "qsEscape", 1),
     ("querystring", "qsUnescape", 2),
     ("querystring", "stringify", 4),
+    ("url", "domainToASCII", 1),
+    ("url", "domainToUnicode", 1),
+    ("url", "fileURLToPath", 1),
+    ("url", "format", 2),
+    ("url", "parse", 3),
+    ("url", "pathToFileURL", 2),
+    ("url", "urlToHttpOptions", 1),
 ];
 
 /// `length` of the built-in `owner.key`, if the table lists it.

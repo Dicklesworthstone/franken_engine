@@ -1835,92 +1835,6 @@ impl InterpreterCore {
         }
     }
 
-    pub(super) fn legacy_url_file_url_input(
-        &mut self,
-        args: RegRange,
-    ) -> Result<String, InterpreterError> {
-        let value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-        match value {
-            Value::Str(input) => {
-                self.check_temporary_memory_budget(Self::url_parse_working_upper_bound(
-                    Self::estimate_js_string_bytes(&input),
-                    0,
-                ))?;
-                Ok(input.to_string())
-            }
-            Value::Object(object_id) => {
-                let Some(href_bytes) = self
-                    .url_objects
-                    .get(&object_id)
-                    .map(|state| Self::estimate_string_bytes(&state.href))
-                else {
-                    return Err(self.throw_legacy_url_type_error(
-                        "ERR_INVALID_ARG_TYPE",
-                        "The path argument must be of type string or an instance of URL"
-                            .to_string(),
-                    ));
-                };
-                self.check_temporary_memory_budget(Self::url_parse_working_upper_bound(
-                    href_bytes, 0,
-                ))?;
-                Ok(self
-                    .url_objects
-                    .get(&object_id)
-                    .expect("URL object was authenticated before allocation preflight")
-                    .href
-                    .clone())
-            }
-            other => Err(self.throw_legacy_url_type_error(
-                "ERR_INVALID_ARG_TYPE",
-                format!(
-                    "The path argument must be of type string or an instance of URL. Received {}",
-                    other.type_name()
-                ),
-            )),
-        }
-    }
-
-    pub(super) fn legacy_url_file_url_to_path(
-        &mut self,
-        args: RegRange,
-    ) -> Result<Value, InterpreterError> {
-        let input = self.legacy_url_file_url_input(args)?;
-        let parsed = self.parse_whatwg_url(&input, None)?;
-        if parsed.scheme() != "file" {
-            return Err(self.throw_legacy_url_type_error(
-                "ERR_INVALID_URL_SCHEME",
-                "The URL must be of scheme file".to_string(),
-            ));
-        }
-        if parsed
-            .host_str()
-            .is_some_and(|host| !host.eq_ignore_ascii_case("localhost"))
-        {
-            return Err(self.throw_legacy_url_type_error(
-                "ERR_INVALID_FILE_URL_HOST",
-                "File URL host must be localhost or empty on this platform".to_string(),
-            ));
-        }
-        let encoded_path = parsed.path();
-        let has_encoded_separator = encoded_path.as_bytes().windows(3).any(|window| {
-            window[0] == b'%' && window[1] == b'2' && matches!(window[2], b'f' | b'F')
-                || window[0] == b'%' && window[1] == b'5' && matches!(window[2], b'c' | b'C')
-        });
-        if has_encoded_separator {
-            return Err(self.throw_legacy_url_type_error(
-                "ERR_INVALID_FILE_URL_PATH",
-                "File URL path must not include encoded path separators".to_string(),
-            ));
-        }
-        let path = qs_strict_percent_decode(encoded_path).ok_or_else(|| {
-            self.throw_legacy_url_type_error(
-                "ERR_INVALID_FILE_URL_PATH",
-                "File URL path contains an invalid percent-encoding".to_string(),
-            )
-        })?;
-        Ok(Value::str(path))
-    }
-
     pub(super) fn legacy_url_format_object_property(
         &self,
         object_id: ObjectId,
@@ -2398,7 +2312,7 @@ impl InterpreterCore {
 
     /// Initialize a URL and its linked searchParams from the already-parsed
     /// result. URL.parse must not call the constructor and coerce again.
-    fn allocate_parsed_url(
+    pub(super) fn allocate_parsed_url(
         &mut self,
         parsed: Url,
         lifecycle_label: Label,
@@ -10769,7 +10683,11 @@ impl InterpreterCore {
             }
             "builtin:Url" => self.construct_url(module, args),
             "builtin:UrlSearchParams" => self.construct_url_search_params(module, args),
-            "builtin:UrlFileUrlToPath" => self.legacy_url_file_url_to_path(args),
+            "builtin:UrlFileUrlToPath"
+            | "builtin:UrlPathToFileUrl"
+            | "builtin:UrlDomainToAscii"
+            | "builtin:UrlDomainToUnicode"
+            | "builtin:UrlToHttpOptions" => self.node_url_conversion(module, cap, args),
             "builtin:UrlFormat" => self.legacy_url_format(args),
             "builtin:UrlParse" => self.legacy_url_parse(args),
             "builtin:UrlResolveObjectUrl" => self.buffer_resolve_object_url(module, args),

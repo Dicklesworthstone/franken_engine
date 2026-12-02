@@ -14162,14 +14162,9 @@ impl InterpreterCore {
         Ok(Value::Object(object))
     }
 
-    /// `require('url')` (bd-9vouw.224): Node's url module with the realm's
-    /// `URL` and `URLSearchParams` and the legacy `fileURLToPath`, `format`
-    /// and `parse` over the url facade's own HostCalls. The facade lowers only
-    /// the call shapes it recognizes on a confirmed alias; joi's
-    /// `@sideway/address` reads `require('url').URL`, so the require reached
-    /// the runtime and found no module. Not provided: `pathToFileURL` (it
-    /// resolves against the working directory), `resolve`, `resolveObject`,
-    /// `domainToASCII`, `domainToUnicode`, `urlToHttpOptions`, `Url`.
+    /// Node's URL provider shares the realm's URL constructors and the
+    /// canonical conversion hostcalls. Path conversion uses path.resolve's
+    /// logical cwd; loading this pure provider grants no host filesystem access.
     pub(super) fn url_core_module(&mut self) -> Result<Value, InterpreterError> {
         if let Some(object) = self.builtin_prototypes.get(URL_MODULE_KEY) {
             return Ok(Value::Object(*object));
@@ -14187,6 +14182,30 @@ impl InterpreterCore {
                 "fileURLToPath",
                 Value::BuiltinFunction(BuiltinFunction::static_hostcall(
                     "builtin:UrlFileUrlToPath",
+                )),
+            ),
+            (
+                "pathToFileURL",
+                Value::BuiltinFunction(BuiltinFunction::static_hostcall(
+                    "builtin:UrlPathToFileUrl",
+                )),
+            ),
+            (
+                "domainToASCII",
+                Value::BuiltinFunction(BuiltinFunction::static_hostcall(
+                    "builtin:UrlDomainToAscii",
+                )),
+            ),
+            (
+                "domainToUnicode",
+                Value::BuiltinFunction(BuiltinFunction::static_hostcall(
+                    "builtin:UrlDomainToUnicode",
+                )),
+            ),
+            (
+                "urlToHttpOptions",
+                Value::BuiltinFunction(BuiltinFunction::static_hostcall(
+                    "builtin:UrlToHttpOptions",
                 )),
             ),
             (
@@ -14667,9 +14686,17 @@ impl InterpreterCore {
             NativeBuiltinModule::Querystring => {
                 crate::lowering_pipeline::QUERYSTRING_METHOD_NAMES.to_vec()
             }
-            NativeBuiltinModule::Url => {
-                vec!["URL", "URLSearchParams", "fileURLToPath", "format", "parse"]
-            }
+            NativeBuiltinModule::Url => vec![
+                "URL",
+                "URLSearchParams",
+                "fileURLToPath",
+                "pathToFileURL",
+                "domainToASCII",
+                "domainToUnicode",
+                "urlToHttpOptions",
+                "format",
+                "parse",
+            ],
             NativeBuiltinModule::Timers => Self::timer_global_kinds()
                 .into_iter()
                 .filter_map(|(name, _)| (name != "queueMicrotask").then_some(name))

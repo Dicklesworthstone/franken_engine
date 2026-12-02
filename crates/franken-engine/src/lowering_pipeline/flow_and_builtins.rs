@@ -726,6 +726,10 @@ pub(super) fn is_require_url_module_initializer(
 pub(super) fn url_method_capability(method: &str) -> Option<&'static str> {
     match method {
         "fileURLToPath" => Some("builtin:UrlFileUrlToPath"),
+        "pathToFileURL" => Some("builtin:UrlPathToFileUrl"),
+        "domainToASCII" => Some("builtin:UrlDomainToAscii"),
+        "domainToUnicode" => Some("builtin:UrlDomainToUnicode"),
+        "urlToHttpOptions" => Some("builtin:UrlToHttpOptions"),
         "format" => Some("builtin:UrlFormat"),
         "parse" => Some("builtin:UrlParse"),
         _ => None,

@@ -1091,10 +1091,8 @@ fn numeric_write_validation_order_and_guest_exceptions_match_node() {
         try { b.writeUIntLE(value, 0, 0); }
         catch (error) { console.log(error.code, calls.length, b.toString('hex')); }
     "#;
-    let mut expected = vec![
-        "ERR_INVALID_ARG_TYPE value 1111111111111111\ntrue 1111111111111111";
-        6
-    ];
+    let mut expected =
+        vec!["ERR_INVALID_ARG_TYPE value 1111111111111111\ntrue 1111111111111111"; 6];
     expected.push("ERR_OUT_OF_RANGE 0 1111111111111111");
     assert_eq!(eval_console(source), expected.join("\n"));
 }
@@ -1358,5 +1356,365 @@ fn replaced_buffer_members_cannot_hide_sensitive_results_or_guest_observations()
             } if *source_label >= Label::Secret),
             "{source}: expected a sensitive result to be denied, got {error:?}"
         );
+    }
+}
+
+fn assert_buffer_from_in_both_profiles(source: &str, expected: &[&str]) {
+    use frankenengine_engine::baseline_interpreter::{InterpreterConfig, InterpreterCore};
+    use frankenengine_engine::capability::RuntimeCapability;
+    use frankenengine_engine::ir_contract::Ir0Module;
+    use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+    use frankenengine_engine::parser_api_stability::parse_script;
+
+    let tree = parse_script(source).expect("Buffer.from source must parse");
+    let module = lower_ir0_to_ir3(
+        &Ir0Module::from_syntax_tree(tree, "buffer-from-objects.js"),
+        &LoweringContext::new("buffer-from", "object-conversion", "builtin-policy"),
+    )
+    .expect("Buffer.from source must lower")
+    .ir3;
+    for mut config in [
+        InterpreterConfig::quickjs_defaults(),
+        InterpreterConfig::v8_defaults(),
+    ] {
+        config.granted_capabilities = [
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+            RuntimeCapability::Builtin,
+            RuntimeCapability::Console,
+        ]
+        .into_iter()
+        .collect();
+        let mut core = InterpreterCore::new(config, "buffer-from-objects");
+        let result = core
+            .execute(&module)
+            .expect("Buffer.from source must execute");
+        let output: Vec<&str> = result
+            .console_output
+            .iter()
+            .map(|entry| entry.message.as_str())
+            .collect();
+        assert_eq!(output, expected);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+}
+
+#[test]
+fn buffer_from_accepts_object_conversions_and_json_roundtrips() {
+    assert_buffer_from_in_both_profiles(
+        r#"
+const bytes = Buffer.from([1, 2, 255]);
+console.log(Buffer.from(JSON.parse(JSON.stringify(bytes))).toString('hex'));
+console.log(Buffer.from(new String('boxed')).toString());
+console.log(Buffer.from({ valueOf() { return '6162'; } }, 'hex').toString());
+console.log(Buffer.from({ valueOf() { return [67, 68]; } }).toString());
+console.log(Buffer.from({ valueOf() { return { type: 'Buffer', data: [69, 70] }; } }).toString());
+console.log(Buffer.from({ [Symbol.toPrimitive](hint) { return hint === 'string' ? 'GH' : 'wrong'; } }).toString());
+const promise = Promise.resolve(0);
+promise.valueOf = function () { return 'IJ'; };
+console.log(Buffer.from(promise).toString());
+console.log(Buffer.from('KL', 1).toString(), Buffer.from('MN', '').toString());
+"#,
+        &["0102ff", "boxed", "ab", "CD", "EF", "GH", "IJ", "KL MN"],
+    );
+}
+
+#[test]
+fn buffer_from_preserves_observable_hooks_and_element_order() {
+    assert_buffer_from_in_both_profiles(
+        r#"
+let reads = 0, receiver = false;
+const first = {};
+Object.defineProperty(first, 'valueOf', {
+  get() {
+    reads++;
+    if (reads === 1) return 1;
+    return function () { receiver = this === first; return 'ab'; };
+  }
+});
+console.log(Buffer.from(first).toString(), reads, receiver);
+let exoticReads = 0, hint = '';
+const second = { valueOf: null };
+Object.defineProperty(second, Symbol.toPrimitive, {
+  get() {
+    exoticReads++;
+    return function (value) { hint = value; return 'cd'; };
+  }
+});
+console.log(Buffer.from(second).toString(), exoticReads, hint);
+let lengthRead = false, order = [];
+const source = {
+  get length() { lengthRead = true; return 2; },
+  get 0() { order.push(lengthRead ? 'get0' : 'early'); return { valueOf() { order.push('convert0'); return 65; } }; },
+  get 1() { order.push('get1'); return { valueOf() { order.push('convert1'); return 66; } }; }
+};
+console.log(Buffer.from(source).toString(), order.join(','));
+let dataReads = 0;
+const json = { type: 'Buffer', get data() { dataReads++; return dataReads === 1 ? [88] : [89]; } };
+console.log(Buffer.from(json).toString(), dataReads);
+let iteratorReads = 0;
+const arrayLike = { length: 2, 0: 67, 1: 68, get [Symbol.iterator]() { iteratorReads++; throw 1; } };
+console.log(Buffer.from(arrayLike).toString(), iteratorReads);
+const n = { valueOf() { throw 1; } };
+console.log(Buffer.from({ length: n }).length, Buffer.from({ length: '2', 0: 65 }).length);
+"#,
+        &[
+            "ab 2 true",
+            "cd 2 string",
+            "AB get0,convert0,get1,convert1",
+            "Y 2",
+            "CD 0",
+            "0 0",
+        ],
+    );
+}
+
+#[test]
+fn buffer_from_invalid_sources_and_guest_errors_remain_distinct() {
+    assert_buffer_from_in_both_profiles(
+        r#"
+const bad = [undefined, null, 1, 1n, true, Symbol('x'), function () {}, {}, Object.create(null),
+  new Number(1), new Boolean(true), { valueOf: null }, { valueOf() { return null; } },
+  { valueOf() { return undefined; } }, { [Symbol.toPrimitive]() { return 1; } },
+  { type: 'Buffer', data: new Uint8Array([1]) }];
+console.log(bad.map(function (value) {
+  try { Buffer.from(value); return 'accepted'; }
+  catch (error) { return error.name + ':' + error.code; }
+}).join(','));
+const token = {};
+const sources = [
+  { get valueOf() { throw token; } },
+  { valueOf() { throw token; } },
+  { get length() { throw token; } },
+  { get type() { throw token; } },
+  { type: 'Buffer', get data() { throw token; } },
+  { get [Symbol.toPrimitive]() { throw token; } },
+  { [Symbol.toPrimitive]() { throw token; } },
+  { length: 2, 0: 65, get 1() { throw token; } },
+  { length: 2, 0: 65, 1: { valueOf() { throw token; } } }
+];
+console.log(sources.map(function (value) {
+  try { Buffer.from(value); return false; }
+  catch (error) { return error === token; }
+}).join(','));
+let calls = 0;
+function rejected() {}
+Object.defineProperty(rejected, 'valueOf', { get() { calls++; throw token; } });
+try { Buffer.from(rejected); } catch (error) { console.log(error.code, calls); }
+"#,
+        &[
+            "TypeError:ERR_INVALID_ARG_TYPE,TypeError:ERR_INVALID_ARG_TYPE,TypeError:ERR_INVALID_ARG_TYPE,TypeError:ERR_INVALID_ARG_TYPE,TypeError:ERR_INVALID_ARG_TYPE,TypeError:ERR_INVALID_ARG_TYPE,TypeError:ERR_INVALID_ARG_TYPE,TypeError:ERR_INVALID_ARG_TYPE,TypeError:ERR_INVALID_ARG_TYPE,TypeError:ERR_INVALID_ARG_TYPE,TypeError:ERR_INVALID_ARG_TYPE,TypeError:ERR_INVALID_ARG_TYPE,TypeError:ERR_INVALID_ARG_TYPE,TypeError:ERR_INVALID_ARG_TYPE,TypeError:ERR_INVALID_ARG_TYPE,TypeError:ERR_INVALID_ARG_TYPE",
+            "true,true,true,true,true,true,true,true,true",
+            "ERR_INVALID_ARG_TYPE 0",
+        ],
+    );
+}
+
+#[test]
+fn buffer_from_keeps_view_and_typed_element_copy_contracts() {
+    assert_buffer_from_in_both_profiles(
+        r#"
+const backing = new ArrayBuffer(4);
+backing.valueOf = function () { throw 1; };
+backing[Symbol.toPrimitive] = function () { throw 2; };
+const view = Buffer.from(backing, 1, 2);
+view[0] = 17;
+console.log(view.length, new Uint8Array(backing)[1]);
+const redirected = Buffer.from({ valueOf() { return backing; } }, 2, 1);
+redirected[0] = 18;
+console.log(redirected.length, new Uint8Array(backing)[2]);
+const original = new Uint8Array([19, 20]);
+const copy = Buffer.from(original);
+original[0] = 99;
+console.log(copy.toString('hex'), original[0]);
+console.log(Buffer.from(new Int16Array([300, -1, 256])).toString('hex'));
+console.log(Buffer.from(new BigInt64Array(0)).length);
+try { Buffer.from(new BigInt64Array([1n])); } catch (error) { console.log(error.name); }
+console.log(Buffer.from(new DataView(new ArrayBuffer(2))).length);
+console.log([NaN, -1, -Infinity, 0, 2.9].map(function (length) {
+  return Buffer.from({ length: length, 0: 21, 1: 22 }).toString('hex');
+}).join('|'));
+"#,
+        &[
+            "2 17",
+            "1 18",
+            "1314 99",
+            "2cff00",
+            "0",
+            "TypeError",
+            "0",
+            "||||1516",
+        ],
+    );
+}
+
+fn runtime_labeled_buffer_from_module(
+    source: &str,
+    input_register: u32,
+) -> frankenengine_engine::ir_contract::Ir3Module {
+    use frankenengine_engine::ir_contract::{Ir0Module, Ir3Instruction};
+    use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+    use frankenengine_engine::parser_api_stability::parse_script;
+
+    let tree = parse_script(source).expect("runtime Buffer.from source must parse");
+    let mut module = lower_ir0_to_ir3(
+        &Ir0Module::from_syntax_tree(tree, "buffer-from-runtime.js"),
+        &LoweringContext::new("buffer-from", "runtime-input", "builtin-policy"),
+    )
+    .expect("runtime Buffer.from source must lower")
+    .ir3;
+    let marker = module
+        .constant_pool
+        .iter()
+        .position(|text| text == "buffer-from-runtime-input")
+        .expect("runtime input marker must be present") as u32;
+    let mut replaced = 0;
+    for instruction in &mut module.instructions {
+        if let Ir3Instruction::LoadStr { dst, pool_index } = instruction
+            && *pool_index == marker
+        {
+            *instruction = Ir3Instruction::Move {
+                src: input_register,
+                dst: *dst,
+            };
+            replaced += 1;
+        }
+    }
+    assert_eq!(replaced, 1, "replace only the unique runtime input");
+    module
+}
+
+#[test]
+fn buffer_from_hook_observations_follow_bytes_and_original_exceptions() {
+    use frankenengine_engine::baseline_interpreter::{InterpreterConfig, InterpreterCore, Value};
+    use frankenengine_engine::capability::RuntimeCapability;
+    use frankenengine_engine::ifc_artifacts::Label;
+
+    let cases = [
+        (
+            "var source = { get valueOf() { return input; }, length: 1, 0: 65 }; \
+             Buffer.from(source)[0];",
+            Value::Int(65),
+            true,
+        ),
+        (
+            "var source = { get valueOf() { return input; } }; \
+             var result; try { Buffer.from(source); } catch (error) { result = error.code; } result;",
+            Value::str("ERR_INVALID_ARG_TYPE"),
+            true,
+        ),
+        (
+            "var token = {}; \
+             var source = { get valueOf() { return input; }, get length() { throw token; } }; \
+             var result; try { Buffer.from(source); } catch (error) { result = error === token; } result;",
+            Value::Bool(true),
+            true,
+        ),
+        (
+            "var source = { get valueOf() { return input; } }; \
+             try { Buffer.from(source); } catch (error) {} 'after';",
+            Value::str("after"),
+            false,
+        ),
+        (
+            "var backing = new ArrayBuffer(1); var original = new Uint8Array(backing); \
+             original[0] = 65; Buffer.from(backing, { valueOf() { return input; } }); original[0];",
+            Value::Int(65),
+            false,
+        ),
+    ];
+    for (program, expected, carries_observation) in cases {
+        let source = format!("var input = 'buffer-from-runtime-input'; {program}");
+        for label in [Label::Public, Label::Secret] {
+            for mut config in [
+                InterpreterConfig::quickjs_defaults(),
+                InterpreterConfig::v8_defaults(),
+            ] {
+                config.granted_capabilities = [
+                    RuntimeCapability::VmDispatch,
+                    RuntimeCapability::HeapAllocate,
+                    RuntimeCapability::Builtin,
+                ]
+                .into_iter()
+                .collect();
+                let input_register = config.max_registers - 1;
+                let module = runtime_labeled_buffer_from_module(&source, input_register);
+                let mut core = InterpreterCore::new(config, "buffer-from-observations");
+                core.seed_register(input_register, Value::Undefined)
+                    .unwrap();
+                core.set_register_label(input_register, label.clone())
+                    .unwrap();
+                let result = core
+                    .execute(&module)
+                    .expect("runtime Buffer.from case must execute");
+                assert_eq!(result.value, expected);
+                assert_eq!(
+                    result.completion_label,
+                    if carries_observation {
+                        label.clone()
+                    } else {
+                        Label::Public
+                    }
+                );
+                assert_eq!(
+                    core.estimated_memory_bytes(),
+                    core.recompute_estimated_memory_bytes()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn buffer_from_arraylike_work_exhaustion_remains_uncatchable_and_accounted() {
+    use frankenengine_engine::baseline_interpreter::{
+        InterpreterConfig, InterpreterCore, InterpreterError, Value,
+    };
+    use frankenengine_engine::capability::RuntimeCapability;
+
+    let source = "var length = 'buffer-from-runtime-input'; var caught = false; \
+                  try { Buffer.from({ length: length, 0: 65 }); } \
+                  catch (error) { caught = true; } caught;";
+    for mut config in [
+        InterpreterConfig::quickjs_defaults(),
+        InterpreterConfig::v8_defaults(),
+    ] {
+        config.instruction_budget = 512;
+        config.granted_capabilities = [
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+            RuntimeCapability::Builtin,
+        ]
+        .into_iter()
+        .collect();
+        let input_register = config.max_registers - 1;
+        let module = runtime_labeled_buffer_from_module(source, input_register);
+        for length in [1, 131_072] {
+            let mut core = InterpreterCore::new(config.clone(), "buffer-from-work-budget");
+            core.seed_register(input_register, Value::Int(length))
+                .unwrap();
+            let outcome = core.execute(&module);
+            if length == 1 {
+                assert_eq!(
+                    outcome.expect("short input must fit the same budget").value,
+                    Value::Bool(false)
+                );
+            } else {
+                assert!(
+                    matches!(
+                        &outcome,
+                        Err(InterpreterError::BudgetExhausted { budget: 512, .. })
+                    ),
+                    "the guest catch must not absorb native copy exhaustion: {outcome:?}"
+                );
+            }
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+        }
     }
 }

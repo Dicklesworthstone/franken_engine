@@ -3944,7 +3944,7 @@ impl InterpreterCore {
         Ok(object.typed_array.as_deref().cloned())
     }
 
-    pub(super) fn typed_array_receiver_view(
+    fn typed_array_receiver_slots(
         &self,
         receiver: Value,
         method_name: &str,
@@ -3966,6 +3966,15 @@ impl InterpreterCore {
                 got,
             }
         })?;
+        Ok((object_id, view))
+    }
+
+    pub(super) fn typed_array_receiver_view(
+        &self,
+        receiver: Value,
+        method_name: &str,
+    ) -> Result<(ObjectId, TypedArrayView), InterpreterError> {
+        let (object_id, view) = self.typed_array_receiver_slots(receiver, method_name)?;
         // ValidateTypedArray (bd-9vouw.256); subarray takes an
         // out-of-bounds receiver as one of length 0.
         if method_name != "subarray" {
@@ -4070,21 +4079,6 @@ impl InterpreterCore {
         outcome
     }
 
-    pub(super) fn typed_array_source_values(
-        &mut self,
-        module: &Ir3Module,
-        source: Value,
-    ) -> Result<Vec<Value>, InterpreterError> {
-        match source {
-            Value::Object(object_id) => self.observable_array_like_values(Some(module), object_id),
-            other => Err(InterpreterError::TypeError {
-                expected: "array-like or TypedArray source for TypedArray.prototype.set"
-                    .to_string(),
-                got: other.type_name().to_string(),
-            }),
-        }
-    }
-
     pub(super) fn typed_array_offset_arg(
         &mut self,
         module: &Ir3Module,
@@ -4171,172 +4165,236 @@ impl InterpreterCore {
                 self.json_observe_label(receiver_label)?;
             }
         }
-        let (target_id, target_view) = self.typed_array_receiver_view(receiver, "set")?;
-        let offset = self.typed_array_offset_arg(module, target_view.kind, args, 1, "offset")?;
+        // RequireInternalSlot precedes offset conversion; buffer bounds do
+        // not. An offset hook may regrow a currently out-of-bounds view.
+        let (target_id, _) = self.typed_array_receiver_slots(receiver, "set")?;
+        self.gc_nested_request = None;
+        let offset = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
+        let offset = self.conversion_to_number(Some(module), offset, false)?;
         self.observe_scoped_callback_result()?;
+        let offset = if offset.is_nan() { 0.0 } else { offset.trunc() };
+        if offset < 0.0 {
+            return Err(InterpreterError::RangeError {
+                message: "TypedArray.prototype.set offset must not be negative".to_string(),
+            });
+        }
+        // Keep +Infinity and large positive offsets until the source length
+        // has been observed. ToIndex would throw before a required getter.
+        let (_, target_view) =
+            self.typed_array_receiver_view(Value::Object(target_id), "set")?;
         let source = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-        if let Value::Object(source_id) = source {
-            self.observe_binary_source_object(source_id)?;
+        if let Value::Object(source_id) = &source {
+            if self.typed_array_view_for_object(*source_id)?.is_some() {
+                return self.typed_array_set_from_typed_array(
+                    target_id,
+                    &target_view,
+                    offset,
+                    *source_id,
+                );
+            }
+            self.observe_binary_source_object(*source_id)?;
         }
-        self.typed_array_content_type_check(target_view.kind, &source)?;
-        if let Some(source_id) = self.typed_array_set_array_like_source(&source)? {
-            return self.typed_array_set_from_array_like(
-                module,
-                target_id,
-                &target_view,
-                offset,
-                source_id,
-            );
-        }
-        let values = self.typed_array_source_values(module, source)?;
-        self.observe_scoped_callback_result()?;
-        let values = self.typed_array_prepare_values(target_view.kind, values)?;
-        let end = offset
-            .checked_add(values.len())
-            .ok_or_else(|| InterpreterError::RangeError {
-                message: format!(
-                    "{}.prototype.set offset {offset} plus source length {} overflows",
-                    target_view.kind.type_name(),
-                    values.len(),
-                ),
-            })?;
-        if end > target_view.length {
+        self.typed_array_set_from_array_like(module, target_id, &target_view, offset, source)
+    }
+
+    fn checked_typed_array_set_offset(
+        kind: TypedArrayKind,
+        target_length: usize,
+        source_length: u64,
+        offset: f64,
+    ) -> Result<usize, InterpreterError> {
+        if !(0.0..=target_length as f64).contains(&offset)
+            || source_length > (target_length - offset as usize) as u64
+        {
             return Err(InterpreterError::RangeError {
                 message: format!(
-                    "{}.prototype.set source length {} at offset {offset} exceeds target length {}",
-                    target_view.kind.type_name(),
-                    values.len(),
-                    target_view.length,
+                    "{}.prototype.set source length {source_length} at offset {offset} exceeds target length {target_length}",
+                    kind.type_name(),
                 ),
             });
         }
-        self.with_array_buffer_bytes_mut(target_view.buffer, |bytes| {
-            for (relative, value) in values.iter().enumerate() {
-                Self::write_typed_array_element_bytes_at_offset(
-                    target_view.kind,
-                    target_view.byte_offset,
-                    bytes,
-                    offset + relative,
-                    value,
-                )?;
-            }
-            Ok(())
-        })??;
-        let label = self.json_parse_context_label()?;
-        self.join_binary_storage_label(target_id, &label)?;
-        Ok(Value::Undefined)
+        Ok(offset as usize)
     }
 
-    /// The array-like source `set` reads with Get and converts element by
-    /// element (ES2024 23.2.3.26.2 SetTypedArrayFromArrayLike): ToObject of
-    /// a primitive source (a string's characters, a number's nothing), or
-    /// an object that is not a typed array and not an Array whose elements
-    /// are all plain primitives (those keep the bulk read, which observes
-    /// nothing). `None` for those, and for undefined and null, which keep
-    /// their TypeError.
-    pub(super) fn typed_array_set_array_like_source(
+    /// SetTypedArrayFromTypedArray (ES2024 23.2.3.26): the caller supplies
+    /// the target bounds captured after offset conversion. Source bounds and
+    /// the range precede the content-type check, including empty sources.
+    /// No guest callback runs while the copy holds native scratch.
+    pub(super) fn typed_array_set_from_typed_array(
         &mut self,
-        source: &Value,
-    ) -> Result<Option<ObjectId>, InterpreterError> {
-        Ok(match source {
-            Value::Object(source_id) => {
-                let bulk = self.heap.get(source_id.0 as usize).is_some_and(|object| {
-                    object.typed_array.is_some()
-                        || (object.is_array && self.array_holds_plain_primitives(*source_id))
-                });
-                (!bulk).then_some(*source_id)
+        target_id: ObjectId,
+        target_view: &TypedArrayView,
+        target_offset: f64,
+        source_id: ObjectId,
+    ) -> Result<Value, InterpreterError> {
+        self.observe_binary_source_object(source_id)?;
+        let (_, source_view) =
+            self.typed_array_receiver_view(Value::Object(source_id), "set")?;
+        let offset = Self::checked_typed_array_set_offset(
+            target_view.kind,
+            target_view.length,
+            source_view.length as u64,
+            target_offset,
+        )?;
+        self.typed_array_content_type_check(target_view.kind, &Value::Object(source_id))?;
+        let aliases = source_view.buffer == target_view.buffer;
+        let source_start = source_view.byte_offset;
+        let target_start = target_view.byte_offset + offset * target_view.kind.element_size();
+
+        // Same-type copies must preserve NaN encodings. BigInt64/BigUint64
+        // conversion also preserves all 64 bits (modulo 2^64).
+        if source_view.kind == target_view.kind
+            || (source_view.kind.is_bigint() && target_view.kind.is_bigint())
+        {
+            const CHUNK: usize = 64;
+            let count = source_view.byte_length;
+            let backwards = aliases
+                && target_start > source_start
+                && target_start < source_start + count;
+            let mut copied = 0usize;
+            while copied < count {
+                self.json_charge_work()?;
+                if copied == 0 {
+                    // A failed label allocation must precede any byte write.
+                    let label = self.json_parse_context_label()?;
+                    self.join_binary_storage_label(target_id, &label)?;
+                }
+                let width = (count - copied).min(CHUNK);
+                let relative = if backwards { count - copied - width } else { copied };
+                let source = source_start + relative;
+                let target = target_start + relative;
+                if aliases {
+                    self.with_array_buffer_bytes_mut(target_view.buffer, |bytes| {
+                        bytes.copy_within(source..source + width, target);
+                    })?;
+                } else {
+                    let mut chunk = [0u8; CHUNK];
+                    self.with_array_buffer_bytes(source_view.buffer, |bytes| {
+                        chunk[..width].copy_from_slice(&bytes[source..source + width]);
+                    })?;
+                    self.with_array_buffer_bytes_mut(target_view.buffer, |bytes| {
+                        bytes[target..target + width].copy_from_slice(&chunk[..width]);
+                    })?;
+                }
+                copied += width;
             }
-            Value::Bool(_)
-            | Value::Int(_)
-            | Value::Float(_)
-            | Value::Str(_)
-            | Value::Symbol(_)
-            | Value::BigInt(_) => Some(self.alloc_primitive_wrapper(source.clone())?),
-            _ => None,
-        })
+            return Ok(Value::Undefined);
+        }
+
+        // Different element widths can overwrite unread source bytes through
+        // an alias. Snapshot only that source's byte window, not boxed Values.
+        // Disjoint buffers need only one numeric Value at a time.
+        let snapshot_bytes = if aliases { source_view.byte_length } else { 0 };
+        let mut retained = snapshot_bytes as u64;
+        self.json_reserve_temporary(retained)?;
+        let outcome = (|| {
+            let mut snapshot = Vec::new();
+            if aliases {
+                snapshot
+                    .try_reserve_exact(snapshot_bytes)
+                    .map_err(|_| self.memory_budget_error(u64::MAX, self.heap_object_count_u32()))?;
+                let capacity = snapshot.capacity() as u64;
+                self.json_reserve_temporary(capacity.saturating_sub(retained))?;
+                retained = capacity;
+                let mut copied = 0usize;
+                while copied < snapshot_bytes {
+                    self.json_charge_work()?;
+                    let width = (snapshot_bytes - copied).min(64);
+                    self.with_array_buffer_bytes(source_view.buffer, |bytes| {
+                        snapshot.extend_from_slice(
+                            &bytes[source_start + copied..source_start + copied + width],
+                        );
+                    })?;
+                    copied += width;
+                }
+            }
+            let mut read_view = source_view.clone();
+            if aliases {
+                read_view.byte_offset = 0;
+            }
+            for index in 0..source_view.length {
+                self.json_charge_work()?;
+                let value = if aliases {
+                    Self::read_typed_array_element_bytes(&read_view, &snapshot, index)?
+                } else {
+                    self.with_array_buffer_bytes(source_view.buffer, |bytes| {
+                        Self::read_typed_array_element_bytes(&source_view, bytes, index)
+                    })??
+                };
+                if index == 0 {
+                    let label = self.json_parse_context_label()?;
+                    self.join_binary_storage_label(target_id, &label)?;
+                }
+                self.with_array_buffer_bytes_mut(target_view.buffer, |bytes| {
+                    Self::write_typed_array_element_bytes_at_offset(
+                        target_view.kind,
+                        target_view.byte_offset,
+                        bytes,
+                        offset + index,
+                        &value,
+                    )
+                })??;
+            }
+            Ok(Value::Undefined)
+        })();
+        self.json_release_temporary(retained);
+        outcome
     }
 
-    /// Whether every index below the Array `array_id`'s length is an own
-    /// data property holding a primitive other than a Symbol, so reading and
-    /// converting its elements runs no guest code.
-    pub(super) fn array_holds_plain_primitives(&self, array_id: ObjectId) -> bool {
-        let Some(object) = self.heap.get(array_id.0 as usize) else {
-            return false;
-        };
-        let Some(Value::Int(length)) = object.properties.get("length") else {
-            return false;
-        };
-        (0..*length).all(|index| {
-            matches!(
-                object.own_runtime_property_value(&RuntimePropertyKey::String(JsString::from(
-                    index.to_string()
-                ))),
-                Some(
-                    Value::Undefined
-                        | Value::Null
-                        | Value::Bool(_)
-                        | Value::Int(_)
-                        | Value::Float(_)
-                        | Value::Str(_)
-                        | Value::BigInt(_)
-                )
-            )
-        })
-    }
-
-    /// SetTypedArrayFromArrayLike (ES2024 23.2.3.26.2): LengthOfArrayLike
-    /// of the source, the range check against the target's length, then for
-    /// each index Get, conversion (ToNumber/ToBigInt, running valueOf) and
-    /// TypedArraySetElement in order, so an abrupt Get or conversion leaves
-    /// the earlier elements written, and an element past a shrink the
-    /// conversions caused is skipped. All values were read first and
-    /// converted without running guest code.
+    /// SetTypedArrayFromArrayLike: ToObject and LengthOfArrayLike, then the
+    /// range check, then Get/convert/write in order. Even plain primitive
+    /// Arrays can throw during conversion; earlier writes must survive.
     pub(super) fn typed_array_set_from_array_like(
         &mut self,
         module: &Ir3Module,
         target_id: ObjectId,
         target_view: &TypedArrayView,
-        offset: usize,
-        source_id: ObjectId,
+        offset: f64,
+        source: Value,
     ) -> Result<Value, InterpreterError> {
-        // Guest code runs while native locals hold values: no collection
-        // until this returns.
+        // Guest getters/conversions run while these native locals hold values.
         self.gc_nested_request = None;
-        let source_length = self.generic_length(Some(module), source_id)?;
+        let source = match source {
+            Value::Undefined | Value::Null => {
+                return Err(InterpreterError::TypeError {
+                    expected: "object-coercible source for TypedArray.prototype.set".to_string(),
+                    got: source.type_name().to_string(),
+                });
+            }
+            source if source.is_object_like() => source,
+            primitive => Value::Object(self.alloc_primitive_wrapper(primitive)?),
+        };
+        let length = self.get_v(module, &source, &Self::generic_length_key())?;
         self.observe_scoped_callback_result()?;
-        let source_length =
-            usize::try_from(source_length).map_err(|_| InterpreterError::RangeError {
-                message: format!("array-like length {source_length} exceeds host addressable size"),
-            })?;
-        if offset
-            .checked_add(source_length)
-            .is_none_or(|end| end > target_view.length)
-        {
-            return Err(InterpreterError::RangeError {
-                message: format!(
-                    "{}.prototype.set source length {source_length} at offset {offset} exceeds target length {}",
-                    target_view.kind.type_name(),
-                    target_view.length,
-                ),
-            });
-        }
+        let length = self.conversion_to_number(Some(module), length, false)?;
+        self.observe_scoped_callback_result()?;
+        let source_length = if length.is_nan() {
+            0
+        } else {
+            length.trunc().clamp(0.0, MAX_SAFE_INTEGER as f64) as u64
+        };
+        let offset = Self::checked_typed_array_set_offset(
+            target_view.kind,
+            target_view.length,
+            source_length,
+            offset,
+        )?;
         for index in 0..source_length {
-            let value = self.generic_get(
-                Some(module),
-                source_id,
-                &Self::generic_index_key(index as u64),
-            )?;
+            self.json_charge_work()?;
+            let value = self.get_v(module, &source, &Self::generic_index_key(index))?;
             self.observe_scoped_callback_result()?;
             let converted =
                 self.typed_array_element_value(Some(module), target_view.kind, value)?;
             self.observe_scoped_callback_result()?;
-            self.typed_array_indexed_set_property(
-                target_id,
-                &(offset + index).to_string(),
-                &converted,
-            )?;
             let label = self.json_parse_context_label()?;
             self.join_binary_storage_label(target_id, &label)?;
+            // Re-read the view after conversion. A detached/shrunken target
+            // skips the write, but later source getters and conversions run.
+            self.typed_array_indexed_set_property(
+                target_id,
+                &(offset + index as usize).to_string(),
+                &converted,
+            )?;
         }
         Ok(Value::Undefined)
     }
@@ -16635,5 +16693,128 @@ impl InterpreterCore {
                 Self::number_value(left_number + right_number)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod typed_array_set_budget_tests {
+    use super::*;
+
+    fn core() -> InterpreterCore {
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.granted_capabilities = [
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+            RuntimeCapability::Builtin,
+        ]
+        .into_iter()
+        .collect();
+        InterpreterCore::new(config, "typed-array-set-budget")
+    }
+
+    fn pair() -> (InterpreterCore, ObjectId, TypedArrayView, ObjectId) {
+        let mut core = core();
+        let source = core
+            .alloc_typed_array_with_fresh_buffer(TypedArrayKind::Uint8, 128)
+            .unwrap();
+        let target = core
+            .alloc_typed_array_with_fresh_buffer(TypedArrayKind::Uint8, 128)
+            .unwrap();
+        let (_, source_view) = core
+            .typed_array_receiver_view(Value::Object(source), "set")
+            .unwrap();
+        let (_, target_view) = core
+            .typed_array_receiver_view(Value::Object(target), "set")
+            .unwrap();
+        core.with_array_buffer_bytes_mut(source_view.buffer, |bytes| bytes.fill(7))
+            .unwrap();
+        (core, target, target_view, source)
+    }
+
+    fn assert_accounted(core: &InterpreterCore) {
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+        assert!(core.pending_exception.is_none());
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
+    fn raw_set_checks_work_and_cancellation_and_labels_partial_copies() {
+        let (mut core, target, target_view, source) = pair();
+        core.join_binary_storage_label(source, &Label::Secret).unwrap();
+        core.config.instruction_budget = core.instructions_executed + 1;
+        assert!(matches!(
+            core.typed_array_set_from_typed_array(target, &target_view, 0.0, source),
+            Err(InterpreterError::BudgetExhausted { .. })
+        ));
+        core.with_array_buffer_bytes(target_view.buffer, |bytes| {
+            assert_eq!(&bytes[..64], &[7u8; 64]);
+            assert_eq!(&bytes[64..], &[0u8; 64]);
+        })
+        .unwrap();
+        assert_eq!(core.binary_storage_label(target), Label::Secret);
+        assert_accounted(&core);
+
+        let (mut core, target, target_view, source) = pair();
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        core.config.cancellation_token = Some(cancellation);
+        assert_eq!(
+            core.typed_array_set_from_typed_array(target, &target_view, 0.0, source),
+            Err(InterpreterError::Cancelled)
+        );
+        core.with_array_buffer_bytes(target_view.buffer, |bytes| {
+            assert_eq!(bytes, &[0u8; 128]);
+        })
+        .unwrap();
+        assert_accounted(&core);
+    }
+
+    #[test]
+    fn overlapping_conversion_admits_snapshot_before_changing_bytes() {
+        let mut core = core();
+        let storage = core
+            .alloc_typed_array_with_fresh_buffer(TypedArrayKind::Uint8, 64)
+            .unwrap();
+        let (_, storage_view) = core
+            .typed_array_receiver_view(Value::Object(storage), "set")
+            .unwrap();
+        let source = core
+            .alloc_typed_array_view_object(
+                TypedArrayKind::Uint8,
+                storage_view.buffer,
+                0,
+                32,
+                32,
+            )
+            .unwrap();
+        let target = core
+            .alloc_typed_array_view_object(
+                TypedArrayKind::Uint16,
+                storage_view.buffer,
+                0,
+                64,
+                32,
+            )
+            .unwrap();
+        let (_, target_view) = core
+            .typed_array_receiver_view(Value::Object(target), "set")
+            .unwrap();
+        core.with_array_buffer_bytes_mut(storage_view.buffer, |bytes| bytes.fill(7))
+            .unwrap();
+        let before = core.estimated_memory_bytes();
+        core.config.max_total_memory_bytes = before + 31;
+        assert!(matches!(
+            core.typed_array_set_from_typed_array(target, &target_view, 0.0, source),
+            Err(InterpreterError::MemoryBudgetExceeded { .. })
+        ));
+        core.with_array_buffer_bytes(storage_view.buffer, |bytes| {
+            assert_eq!(bytes, &[7u8; 64]);
+        })
+        .unwrap();
+        assert_eq!(core.estimated_memory_bytes(), before);
+        assert_accounted(&core);
     }
 }

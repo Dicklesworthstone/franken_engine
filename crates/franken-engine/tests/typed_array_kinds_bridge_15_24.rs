@@ -512,3 +512,216 @@ console.log(Object.getPrototypeOf(view) === Plain.prototype, Object.getPrototype
         ]
     );
 }
+
+// TypedArray.set algorithm regressions; expectations executed on Node v24.22.3.
+
+#[test]
+fn typed_array_set_preserves_partial_writes_and_error_order() {
+    check(
+        r#"function attempt(target, source, offset) {
+    let name = 'ok';
+    try { target.set(source, offset); } catch (error) { name = error.name; }
+    return name + ':' + target.join(',');
+}
+const results = [];
+results.push(attempt(new Uint8Array([42, 43]), [1, 2n]));
+results.push(attempt(new BigInt64Array([42n, 43n]), [1n, 2]));
+results.push(attempt(new BigInt64Array([42n, 43n]), ['1', 'oops']));
+results.push(attempt(new Uint8Array(1), [1, 2n]));
+results.push(attempt(new Uint8Array(1), new BigInt64Array(2)));
+results.push(attempt(new Uint8Array(0), new BigInt64Array(0)));
+results.push(attempt(new BigInt64Array(0), new Uint8Array(0)));
+let seen = [];
+const tooLong = { get length() { seen.push('length'); return 2; },
+    get 0() { seen.push('index'); return 1n; } };
+results.push(attempt(new Uint8Array(1), tooLong) + ':' + seen.join(','));
+seen = [];
+const target = new Uint8Array([9, 9, 9]);
+const source = {
+    length: 3,
+    get 0() { seen.push('get0'); return { valueOf() { seen.push('convert0'); return 7; } }; },
+    get 1() { seen.push('get1:' + target[0]); return { valueOf() { throw 'sentinel'; } }; },
+    get 2() { seen.push('get2'); return 8; }
+};
+let thrown;
+try { target.set(source); } catch (error) { thrown = error; }
+results.push(thrown + ':' + seen.join(',') + ':' + target.join(','));
+function callable(a, b) {}
+Object.defineProperty(callable, '0', { get() { return this === callable ? 7 : 99; } });
+callable[1] = 8;
+results.push(attempt(new Uint8Array(2), callable));
+const iterable = [4, 5];
+iterable[Symbol.iterator] = function* () { yield 99; };
+results.push(attempt(new Uint8Array(2), iterable));
+results.push(attempt(new Uint8Array(5), '123', 1));
+results.push(attempt(new Uint8Array(2), 42));
+results.push(attempt(new Uint8Array(2), null, Infinity));
+results.join('|');
+"#,
+        concat!(
+            "TypeError:1,43|",
+            "TypeError:1,43|",
+            "SyntaxError:1,43|",
+            "RangeError:0|",
+            "RangeError:0|",
+            "TypeError:|",
+            "TypeError:|",
+            "RangeError:0:length|",
+            "sentinel:get0,convert0,get1:7:7,9,9|",
+            "ok:7,8|",
+            "ok:4,5|",
+            "ok:0,1,2,3,0|",
+            "ok:0,0|",
+            "TypeError:0,0",
+        ),
+    );
+}
+
+#[test]
+fn typed_array_set_observes_offset_before_current_buffer_bounds() {
+    check(
+        r#"function kind(operation) {
+    try { operation(); return 'ok'; } catch (error) { return error.name; }
+}
+const results = [];
+for (const offset of [Infinity, 1e100]) {
+    let seen = [];
+    const source = { get length() { seen.push('length'); return 0; } };
+    results.push(kind(() => new Uint8Array(0).set(source, offset)) + ':' + seen.join(','));
+}
+let buffer = new ArrayBuffer(1, { maxByteLength: 8 });
+let target = new Uint8Array(buffer);
+results.push(kind(() => target.set([7, 8], {
+    valueOf() { buffer.resize(4); return 1; }
+})) + ':' + target.join(','));
+buffer = new ArrayBuffer(4, { maxByteLength: 8 });
+target = new Uint8Array(buffer, 0, 4);
+buffer.resize(0);
+results.push(kind(() => target.set([5, 6], {
+    valueOf() { buffer.resize(4); return 1; }
+})) + ':' + target.join(','));
+buffer = new ArrayBuffer(2);
+target = new Uint8Array(buffer);
+buffer.transfer();
+const sentinel = {};
+let matched = false;
+try { target.set([], { valueOf() { throw sentinel; } }); }
+catch (error) { matched = error === sentinel; }
+results.push(String(matched), kind(() => target.set([], -1)), kind(() => target.set([], 0)));
+buffer = new ArrayBuffer(2);
+target = new Uint8Array(buffer);
+let seen = [];
+const arrayLike = { get length() { seen.push('length'); return 0; } };
+results.push(kind(() => target.set(arrayLike, {
+    valueOf() { seen.push('offset'); buffer.transfer(); return 0; }
+})) + ':' + seen.join(','));
+buffer = new ArrayBuffer(2, { maxByteLength: 4 });
+target = new Uint8Array(buffer);
+seen = [];
+const shrink = {
+    get length() { seen.push('length'); buffer.resize(0); return 2; },
+    get 0() { seen.push('get0'); return { valueOf() { seen.push('convert0'); return 7; } }; },
+    get 1() { seen.push('get1'); return { valueOf() { seen.push('convert1'); return 8; } }; }
+};
+results.push(kind(() => target.set(shrink)) + ':' + seen.join(',') + ':' + target.length);
+const sourceBuffer = new ArrayBuffer(2);
+const detachedSource = new Uint8Array(sourceBuffer);
+sourceBuffer.transfer();
+results.push(kind(() => new Uint8Array(2).set(detachedSource)));
+const growingSourceBuffer = new ArrayBuffer(4, { maxByteLength: 8 });
+const growingSource = new Uint8Array(growingSourceBuffer, 0, 4);
+growingSourceBuffer.resize(0);
+const destination = new Uint8Array(4);
+results.push(kind(() => destination.set(growingSource, {
+    valueOf() { growingSourceBuffer.resize(4); growingSource[0] = 11; return 0; }
+})) + ':' + destination.join(','));
+let calls = 0;
+results.push(kind(() => Uint8Array.prototype.set.call({}, [], {
+    valueOf() { calls++; return 0; }
+})) + ':' + calls);
+results.join('|');
+"#,
+        concat!(
+            "RangeError:length|",
+            "RangeError:length|",
+            "ok:0,7,8,0|",
+            "ok:0,5,6,0|",
+            "true|",
+            "RangeError|",
+            "TypeError|",
+            "TypeError:offset|",
+            "ok:length,get0,convert0,get1,convert1:0|",
+            "TypeError|",
+            "ok:11,0,0,0|",
+            "TypeError:0",
+        ),
+    );
+}
+
+#[test]
+fn typed_array_set_preserves_bits_offsets_and_overlapping_sources() {
+    check(
+        r#"const results = [];
+const words = new Uint32Array([0x7f800123, 0xff800345, 0x80000000]);
+const floats = new Float32Array(words.buffer);
+const copy = new Float32Array(3);
+copy.set(floats);
+results.push(Array.from(new Uint32Array(copy.buffer), x => x.toString(16)).join(','));
+const guard = new Uint32Array([0x11223344, 0, 0, 0, 0x55667788]);
+new Float32Array(guard.buffer, 4, 3).set(floats);
+results.push(Array.from(guard, x => x.toString(16)).join(','));
+const doubleWords = new Uint32Array([0x123, 0x7ff00000, 0x456, 0xfff80000]);
+const doubleCopy = new Float64Array(2);
+doubleCopy.set(new Float64Array(doubleWords.buffer));
+results.push(Array.from(new Uint32Array(doubleCopy.buffer), x => x.toString(16)).join(','));
+const forward = new Uint8Array(130);
+for (let i = 0; i < forward.length; i++) forward[i] = i;
+forward.set(forward.subarray(0, 129), 1);
+results.push([forward[0], forward[1], forward[63], forward[64], forward[65], forward[129]].join(','));
+const backward = new Uint8Array(130);
+for (let i = 0; i < backward.length; i++) backward[i] = i;
+backward.set(backward.subarray(1), 0);
+results.push([backward[0], backward[1], backward[63], backward[64], backward[65], backward[129]].join(','));
+backward.set(backward);
+results.push(backward[64] + ':' + backward[129]);
+let buffer = new ArrayBuffer(8);
+let wide = new Uint16Array(buffer);
+wide.set([300, 400, 500, 600]);
+let narrow = new Uint8Array(buffer, 2, 4);
+narrow.set(wide);
+results.push(narrow.join(','));
+buffer = new ArrayBuffer(8);
+narrow = new Uint8Array(buffer, 0, 4);
+narrow.set([1, 2, 3, 4]);
+wide = new Uint16Array(buffer);
+wide.set(narrow);
+results.push(wide.join(','));
+const signed = new BigInt64Array([-1n, 1n]);
+const unsigned = new BigUint64Array(2);
+unsigned.set(signed);
+results.push(unsigned.join(','));
+signed.set(unsigned);
+results.push(signed.join(','));
+const numbers = new Float64Array([-1.9, 256.2, NaN, Infinity]);
+const bytes = new Uint8Array(4);
+bytes.set(numbers);
+const clamped = new Uint8ClampedArray(4);
+clamped.set(numbers);
+results.push(bytes.join(',') + ':' + clamped.join(','));
+results.join('|');
+"#,
+        concat!(
+            "7f800123,ff800345,80000000|",
+            "11223344,7f800123,ff800345,80000000,55667788|",
+            "123,7ff00000,456,fff80000|",
+            "0,0,62,63,64,128|",
+            "1,2,64,65,66,129|",
+            "65:129|",
+            "44,144,244,88|",
+            "1,2,3,4|",
+            "18446744073709551615,1|",
+            "-1,1|",
+            "255,0,0,0:0,255,0,255",
+        ),
+    );
+}

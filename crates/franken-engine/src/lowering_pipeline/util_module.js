@@ -704,16 +704,17 @@
     }
     return callback(reason);
   }
+  var callbackifyBind = Function.prototype.bind;
   function callbackify(original) {
     validateFunction(original, 'original');
     function callbackified(...args) {
       var maybeCallback = args.pop();
       validateFunction(maybeCallback, 'last argument');
-      var callback = maybeCallback.bind(this);
+      var callback = Reflect.apply(callbackifyBind, maybeCallback, [this]);
       Reflect.apply(original, this, args).then(function (value) {
-        callback(null, value);
+        __franken_util_callbackify_next_tick(callback, null, value);
       }, function (reason) {
-        callbackifyOnRejected(reason, callback);
+        __franken_util_callbackify_next_tick(callbackifyOnRejected, reason, callback);
       });
     }
     return copyOwnProperties(callbackified, original, function (key, descriptor) {

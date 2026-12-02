@@ -24,6 +24,9 @@
 //! Omitted `parseArgs` arguments use private process-argument hostcalls:
 //! reading them requires the embedder's explicit process-shape grant at
 //! invocation, never at module initialization or when `args` is supplied.
+//! `callbackify` settles its callbacks on the existing next-tick queue via
+//! a private Builtin operation. It observes no clock and grants no timer
+//! authority; ordinary process.nextTick keeps its separate Timer gate.
 //!
 //! A `require` the program declares in an enclosing scope (a parameter, a
 //! local function) is its own and is called as written. The same pure-module
@@ -97,6 +100,7 @@ const FORMAT_INTRINSIC: &str = "%UtilFormat";
 const TYPE_TAG_INTRINSIC: &str = "%UtilTypeTag";
 const PROCESS_ARGV_INTRINSIC: &str = "%UtilProcessArgv";
 const PROCESS_EXEC_ARGV_INTRINSIC: &str = "%UtilProcessExecArgv";
+const CALLBACKIFY_NEXT_TICK_INTRINSIC: &str = "%UtilCallbackifyNextTick";
 
 /// The program binding that caches the module object.
 const MODULE_BINDING: &str = "%util_module";
@@ -155,7 +159,7 @@ impl PureModule {
 
 /// UTIL_SOURCE spells the intrinsics with these names, which the parser
 /// accepts, and the rewrite renames them to their `%` forms.
-const PLACEHOLDERS: [(&str, &str); 5] = [
+const PLACEHOLDERS: [(&str, &str); 6] = [
     ("__franken_util_inspect", INSPECT_INTRINSIC),
     ("__franken_util_format", FORMAT_INTRINSIC),
     ("__franken_util_type_tag", TYPE_TAG_INTRINSIC),
@@ -163,6 +167,10 @@ const PLACEHOLDERS: [(&str, &str); 5] = [
     (
         "__franken_util_process_exec_argv",
         PROCESS_EXEC_ARGV_INTRINSIC,
+    ),
+    (
+        "__franken_util_callbackify_next_tick",
+        CALLBACKIFY_NEXT_TICK_INTRINSIC,
     ),
 ];
 
@@ -173,6 +181,7 @@ pub(super) fn intrinsic_capability(name: &str) -> Option<&'static str> {
         TYPE_TAG_INTRINSIC => Some(UTIL_TYPE_TAG_CAPABILITY),
         PROCESS_ARGV_INTRINSIC => Some(crate::capability::UTIL_PROCESS_ARGV_CAPABILITY),
         PROCESS_EXEC_ARGV_INTRINSIC => Some(crate::capability::UTIL_PROCESS_EXEC_ARGV_CAPABILITY),
+        CALLBACKIFY_NEXT_TICK_INTRINSIC => Some("builtin:UtilCallbackifyNextTick"),
         "%EventsConstructorRef" => Some("builtin:EventEmitterConstructorRef"),
         "%EventsOnce" => Some("builtin:EventsOnce"),
         "%EventsAddAbortListener" => Some("builtin:EventsAddAbortListener"),
@@ -390,10 +399,11 @@ const BUILTIN_REQUIRE_SEARCH: Search = Search {
 /// The standard globals UTIL_SOURCE reads by name. A program that declares
 /// one at its top level would capture the module's reference, so the
 /// module reads those through `globalThis` instead.
-const MODULE_GLOBALS: [&str; 16] = [
+const MODULE_GLOBALS: [&str; 17] = [
     "Array",
     "Buffer",
     "Error",
+    "Function",
     "JSON",
     "Map",
     "Object",

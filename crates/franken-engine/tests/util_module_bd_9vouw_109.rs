@@ -183,6 +183,220 @@ fn util_module_matches_node() {
     assert_eq!(output.lines().count(), NODE_OUTPUT.lines().count());
 }
 
+fn callbackify_core(throughput: bool) -> InterpreterCore {
+    let mut config = if throughput {
+        InterpreterConfig::v8_defaults()
+    } else {
+        InterpreterConfig::quickjs_defaults()
+    };
+    // callbackify only schedules local completion work. It must not acquire
+    // process or Timer authority merely to deliver a Promise's result.
+    config.granted_capabilities = [
+        RuntimeCapability::VmDispatch,
+        RuntimeCapability::HeapAllocate,
+        RuntimeCapability::Builtin,
+        RuntimeCapability::Console,
+    ]
+    .into_iter()
+    .collect();
+    InterpreterCore::new(config, "util-callbackify")
+}
+
+#[test]
+fn callbackify_settles_after_promise_jobs_without_timer_authority() {
+    let module = lower(
+        r#"
+        const { callbackify } = require('util');
+        const receiver = { value: 40 };
+        function load(delta) {
+            console.log('original', this === receiver, delta);
+            return Promise.resolve(this.value + delta);
+        }
+        const wrapped = callbackify(load);
+        const result = wrapped.call(receiver, 2, function (error, value) {
+            console.log('callback', this === receiver, error, value, arguments.length);
+        });
+        console.log('returned', result === undefined, wrapped.length, wrapped.name);
+        callbackify(() => Promise.reject(false))(function (error) {
+            console.log('reject', error.code, error.reason, arguments.length);
+        });
+        Promise.resolve().then(function () {
+            console.log('micro1');
+            Promise.resolve().then(() => console.log('micro2'));
+        });
+        console.log('sync');
+        "#,
+    )
+    .expect("callbackify source lowers");
+    for throughput in [false, true] {
+        let mut core = callbackify_core(throughput);
+        let result = core.execute(&module).expect("callbackify completes");
+        assert_eq!(
+            result
+                .console_output
+                .iter()
+                .map(|entry| entry.message.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "original true 2",
+                "returned true 2 loadCallbackified",
+                "sync",
+                "micro1",
+                "micro2",
+                "callback true null 42 2",
+                "reject ERR_FALSY_VALUE_REJECTION false 1",
+            ],
+            "throughput={throughput}"
+        );
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+}
+
+#[test]
+fn callbackify_validates_synchronously_and_defers_synchronous_thenables() {
+    let module = lower(
+        r#"
+        const { callbackify } = require('node:util');
+        let invoked = 0;
+        const wrapped = callbackify(function task() {
+            invoked++;
+            return { then(resolve) { resolve(3); } };
+        });
+        try { wrapped(null); }
+        catch (error) { console.log('invalid', error.code, invoked); }
+        wrapped((error, value) => console.log('thenable', error, value));
+        const token = {};
+        try { callbackify(() => { throw token; })(() => {}); }
+        catch (error) { console.log('original throw', error === token); }
+        try { callbackify(() => 1)(() => {}); }
+        catch (error) { console.log('not thenable', error instanceof TypeError); }
+        console.log('after', invoked);
+        Promise.resolve().then(() => console.log('promise'));
+        "#,
+    )
+    .expect("callbackify source lowers");
+    for throughput in [false, true] {
+        let mut core = callbackify_core(throughput);
+        let result = core.execute(&module).expect("callbackify completes");
+        assert_eq!(
+            result
+                .console_output
+                .iter()
+                .map(|entry| entry.message.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "invalid ERR_INVALID_ARG_TYPE 0",
+                "original throw true",
+                "not thenable true",
+                "after 1",
+                "thenable null 3",
+                "promise",
+            ],
+            "throughput={throughput}"
+        );
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+}
+
+#[test]
+fn callbackify_uses_intrinsic_bind_without_observing_callback_properties() {
+    let module = lower(
+        r#"
+        const { callbackify } = require('util');
+        const receiver = { id: 3 };
+        let reads = 0;
+        function callback(error, value) {
+            console.log('callback', this === receiver, error, value);
+        }
+        Object.defineProperty(callback, 'bind', { get() {
+            reads++;
+            throw new Error('callback.bind getter must not run');
+        } });
+        callbackify(() => Promise.resolve(7)).call(receiver, callback);
+        console.log('queued', reads);
+        "#,
+    )
+    .expect("callbackify source lowers");
+    for throughput in [false, true] {
+        let mut core = callbackify_core(throughput);
+        let result = core
+            .execute(&module)
+            .expect("callback queues without a bind lookup");
+        assert_eq!(
+            result
+                .console_output
+                .iter()
+                .map(|entry| entry.message.as_str())
+                .collect::<Vec<_>>(),
+            ["queued 0", "callback true null 7"],
+            "throughput={throughput}"
+        );
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+}
+
+#[test]
+fn callbackify_callback_throw_escapes_the_tick_without_entering_the_caller_catch() {
+    let module = lower(
+        r#"
+        const { callbackify } = require('util');
+        const wrapped = callbackify(() => ({ then(resolve) { resolve(1); } }));
+        try {
+            wrapped(() => { throw 'callback escaped'; });
+            console.log('returned');
+        } catch (error) { console.log('caught callback synchronously'); }
+        Promise.resolve().then(() => console.log('later promise'));
+        "#,
+    )
+    .expect("callbackify source lowers");
+    for throughput in [false, true] {
+        let mut core = callbackify_core(throughput);
+        let error = core.execute(&module).expect_err("callback throw escapes");
+        assert!(
+            matches!(error, InterpreterError::UncaughtException { ref value }
+                if value == "callback escaped"),
+            "throughput={throughput}: {error:?}"
+        );
+        assert_eq!(
+            core.console_output()
+                .iter()
+                .map(|entry| entry.message.as_str())
+                .collect::<Vec<_>>(),
+            ["returned"],
+            "callback throws before Promise jobs and outside the caller catch"
+        );
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+}
+
+#[test]
+fn callbackify_private_queue_does_not_grant_public_next_tick_authority() {
+    let module = lower("process.nextTick(() => console.log('unauthorized'));")
+        .expect("public next-tick source lowers");
+    for throughput in [false, true] {
+        let mut core = callbackify_core(throughput);
+        let error = core.execute(&module).expect_err("Timer is still required");
+        assert!(
+            matches!(error, InterpreterError::CapabilityDenied { ref capability }
+                if capability == "builtin:ProcessNextTick"),
+            "throughput={throughput}: {error:?}"
+        );
+        assert!(core.console_output().is_empty());
+    }
+}
+
 /// A `require` the program declares is its own function, as in Node.
 #[test]
 fn a_declared_require_is_called_not_rewritten() {

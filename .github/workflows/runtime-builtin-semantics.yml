@@ -12,6 +12,7 @@ on:
       - 'scripts/test_web_crypto_reference.cjs'
       - 'scripts/check_commonjs_callable_exports.mjs'
       - 'scripts/check_node_url_conversions.mjs'
+      - 'scripts/tests/util_callbackify.cjs'
       - '.github/workflows/runtime-builtin-semantics.yml'
   workflow_dispatch:
 
@@ -72,7 +73,8 @@ jobs:
           set -euo pipefail
           node --version
           node --test --test-concurrency=1 \
-            scripts/test_fs_file_handle_facade.cjs scripts/tests/fs_callbacks.cjs
+            scripts/test_fs_file_handle_facade.cjs scripts/tests/fs_callbacks.cjs \
+            scripts/tests/util_callbackify.cjs
           node scripts/test_web_crypto_reference.cjs
           node scripts/check_commonjs_callable_exports.mjs
           node scripts/check_node_url_conversions.mjs

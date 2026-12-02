@@ -18029,10 +18029,14 @@ impl InterpreterCore {
                 ))
             }
 
-            "builtin:ProcessNextTick" => {
+            "builtin:ProcessNextTick" | "builtin:UtilCallbackifyNextTick" => {
                 // process.nextTick(cb[, ...args]) — enqueue onto the dedicated
                 // next-tick job queue, which drains before Promise microtasks
                 // (bd-8nrud). Slot-0 convention (no receiver placeholder).
+                // callbackify's private settlement operation shares this
+                // queue without reading a clock or exposing process authority.
+                // Both paths preserve argument provenance, memory admission,
+                // cancellation and uncaught callback exceptions at the drain.
                 if args.count < 1 {
                     return Err(InterpreterError::TypeError {
                         expected: "process.nextTick callback function".to_string(),

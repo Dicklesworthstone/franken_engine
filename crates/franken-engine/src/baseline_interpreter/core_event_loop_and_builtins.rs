@@ -11950,8 +11950,7 @@ impl InterpreterCore {
             let target = match intrinsic_kind {
                 Some(kind) => self.alloc_typed_array_with_fresh_buffer(kind, length)?,
                 None => {
-                    let created =
-                        self.typed_array_create(module, receiver, length, &label)?;
+                    let created = self.typed_array_create(module, receiver, length, &label)?;
                     if let Some(pending) = self.pending_hostcall_result_label.as_ref() {
                         label = label.join(pending);
                     }
@@ -12022,8 +12021,7 @@ impl InterpreterCore {
                     };
                     self.json_reserve_temporary(mapped_bytes)?;
                     let written = (|| {
-                        let element =
-                            self.typed_array_element_value(Some(module), kind, mapped)?;
+                        let element = self.typed_array_element_value(Some(module), kind, mapped)?;
                         if let Some(coercion) = self.pending_hostcall_result_label.as_ref() {
                             label = label.join(coercion);
                         }
@@ -12089,7 +12087,8 @@ impl InterpreterCore {
                 if *next
                     == BuiltinFunction::iterator_prototype_next(
                         self.iterator_intrinsic_prototype_name(*handle),
-                    ) || *next == BuiltinFunction::iterator_next(*handle) =>
+                    )
+                    || *next == BuiltinFunction::iterator_next(*handle) =>
             {
                 Some(Value::Iterator(*handle))
             }
@@ -12161,7 +12160,9 @@ impl InterpreterCore {
         // ValidateTypedArray precedes the length check, including when zero
         // elements were requested. A detached or out-of-bounds view may also
         // report length zero, but it is never a valid constructor result.
-        if created_view.bounds.is_some_and(|bounds| bounds.out_of_bounds)
+        if created_view
+            .bounds
+            .is_some_and(|bounds| bounds.out_of_bounds)
             || self.buffer_resizability(created_view.buffer)?.1
         {
             return Err(InterpreterError::TypeError {

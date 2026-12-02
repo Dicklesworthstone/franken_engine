@@ -11,6 +11,16 @@ use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3}
 use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
 
 fn assert_output(source: &str, expected: &[&str]) {
+    assert_output_with_gc(source, expected, None);
+}
+
+fn assert_cleanup_output(source: &str, expected: &[&str]) {
+    for gc_interval in [None, Some(1)] {
+        assert_output_with_gc(source, expected, gc_interval);
+    }
+}
+
+fn assert_output_with_gc(source: &str, expected: &[&str], gc_interval: Option<u64>) {
     let tree = CanonicalEs2020Parser
         .parse_with_options(
             ParserSource {
@@ -45,6 +55,7 @@ fn assert_output(source: &str, expected: &[&str]) {
         .into_iter()
         .collect();
         let mut core = InterpreterCore::new(config, "async-generator-execution");
+        core.set_gc_stress_interval(gc_interval);
         let result = core
             .execute(&module)
             .expect("native async-generator execution must succeed");
@@ -597,6 +608,247 @@ fn async_yield_star_adapts_sync_iterators_and_awaits_done_values() {
             "delegated 3 number",
             "two 4 true",
         ],
+    );
+}
+
+#[test]
+fn rejected_sync_yield_closes_finally_before_outer_await_and_drains_queued_requests() {
+    // The AsyncFromSync cleanup rule follows current ECMAScript and Node 24.
+    assert_cleanup_output(
+        r#"
+        const log = console.log;
+        const failure = function() {};
+        function* inner() {
+            try { yield Promise.reject(failure); log('unreachable'); }
+            finally { log('inner-finally'); }
+        }
+        async function* outer() {
+            try { yield* inner(); }
+            catch (error) { log('caught', error === failure); yield 9; }
+            finally { log('outer-finally'); }
+        }
+        const generator = outer();
+        generator.next().then(result => log('first', result.value, result.done));
+        generator.next().then(result => log('second', result.value, result.done));
+        Promise.resolve().then(() => log('tick-1')).then(() => log('tick-2'));
+        log('sync');
+        "#,
+        &[
+            "sync",
+            "inner-finally",
+            "tick-1",
+            "caught true",
+            "tick-2",
+            "outer-finally",
+            "first 9 false",
+            "second undefined true",
+        ],
+    );
+}
+
+#[test]
+fn rejected_sync_delegate_values_close_only_nonterminal_next_and_throw_results() {
+    for method in ["next", "throw", "return"] {
+        for done in [false, true] {
+            let first = if method == "next" {
+                ""
+            } else {
+                "await generator.next();"
+            };
+            let source = format!(
+                r#"
+                const failure = (function() {{}}).bind(null);
+                const log = console.log;
+                let nextCount = 0;
+                function result() {{ return {{ value: Promise.reject(failure), done: {done} }}; }}
+                const source = {{
+                    [Symbol.iterator]() {{ return this; }},
+                    next() {{
+                        if ('{method}' !== 'next' && nextCount++ === 0) return {{ value: 1, done: false }};
+                        return result();
+                    }},
+                    throw(value) {{ log('throw', value, this === source); return result(); }}
+                }};
+                Object.defineProperty(source, 'return', {{ get() {{
+                    log('get-return');
+                    return function(value) {{
+                        log('return', arguments.length, this === source);
+                        if (arguments.length !== 0) return result();
+                        return {{
+                            get done() {{ throw 'cleanup done was read'; }},
+                            get value() {{ throw 'cleanup value was read'; }},
+                            get then() {{ throw 'cleanup result was awaited'; }}
+                        }};
+                    }};
+                }} }});
+                async function* outer() {{
+                    try {{ return yield* source; }}
+                    catch (error) {{ log('caught', error === failure); return 23; }}
+                }}
+                async function check() {{
+                    const generator = outer();
+                    {first}
+                    const result = await generator.{method}(7);
+                    log('result', result.value, result.done);
+                }}
+                check();
+                "#
+            );
+            let mut expected = Vec::new();
+            if method == "throw" {
+                expected.push("throw 7 true");
+            }
+            if method == "return" {
+                expected.extend(["get-return", "return 1 true"]);
+            } else if !done {
+                expected.extend(["get-return", "return 0 true"]);
+            }
+            expected.extend(["caught true", "result 23 true"]);
+            assert_cleanup_output(&source, &expected);
+        }
+    }
+}
+
+#[test]
+fn sync_delegate_cleanup_failures_preserve_the_original_rejection() {
+    for (cleanup, called) in [
+        ("throw 'getter failure';", false),
+        ("return 42;", false),
+        ("return null;", false),
+        (
+            "return function() { console.log('close'); throw 'call failure'; };",
+            true,
+        ),
+        (
+            "return function() { console.log('close'); return 17; };",
+            true,
+        ),
+        (
+            "return function() { console.log('close'); return { get done() { throw 'done'; }, get value() { throw 'value'; }, get then() { throw 'then'; } }; };",
+            true,
+        ),
+    ] {
+        let source = format!(
+            r#"
+            const failure = Symbol('original rejection');
+            const source = {{
+                [Symbol.iterator]() {{ return this; }},
+                next() {{ return {{ value: Promise.reject(failure), done: false }}; }}
+            }};
+            Object.defineProperty(source, 'return', {{ get() {{
+                console.log('get-return'); {cleanup}
+            }} }});
+            async function* outer() {{
+                try {{ yield* source; }}
+                catch (error) {{ console.log('caught', error === failure); return 8; }}
+            }}
+            outer().next().then(result => console.log('result', result.value, result.done));
+            "#
+        );
+        let mut expected = vec!["get-return"];
+        if called {
+            expected.push("close");
+        }
+        expected.extend(["caught true", "result 8 true"]);
+        assert_cleanup_output(&source, &expected);
+    }
+}
+
+#[test]
+fn throwing_sync_delegate_promise_constructor_closes_before_returning_to_the_caller() {
+    for close_throws in [false, true] {
+        let source = format!(
+            r#"
+            const failure = {{ original: true }};
+            const promise = Promise.resolve(1);
+            Object.defineProperty(promise, 'constructor', {{ get() {{
+                console.log('get-constructor'); throw failure;
+            }} }});
+            const source = {{
+                [Symbol.iterator]() {{ return this; }},
+                next() {{ return {{ value: promise, done: false }}; }},
+                get return() {{
+                    console.log('get-return');
+                    if ({close_throws}) throw 'cleanup getter';
+                    return function() {{ console.log('close', arguments.length, this === source); return {{}}; }};
+                }}
+            }};
+            async function* outer() {{
+                try {{ yield* source; }}
+                catch (error) {{ console.log('caught', error === failure); return 7; }}
+            }}
+            outer().next().then(result => console.log('result', result.value, result.done));
+            console.log('sync');
+            "#
+        );
+        let mut expected = vec!["get-constructor", "get-return"];
+        if !close_throws {
+            expected.push("close 0 true");
+        }
+        expected.extend(["sync", "caught true", "result 7 true"]);
+        assert_cleanup_output(&source, &expected);
+    }
+}
+
+#[test]
+fn rejected_sync_thenable_cleanup_observes_inherited_hooks_and_reentrant_requests() {
+    assert_cleanup_output(
+        r#"
+        const failure = 9007199254740993n;
+        let generator;
+        const prototype = {
+            get return() {
+                console.log('get-return', this === source);
+                return new Proxy(function() {}, {
+                    apply(target, receiver, args) {
+                        console.log('close', receiver === source, args.length);
+                        generator.next().then(result => console.log('queued', result.value, result.done));
+                        return { get then() { throw 'close result must not be awaited'; } };
+                    }
+                });
+            }
+        };
+        const source = Object.create(prototype);
+        source[Symbol.iterator] = function() { return this; };
+        source.next = function() {
+            return { done: false, value: { then(resolve, reject) { reject(failure); } } };
+        };
+        async function* outer() {
+            try { yield* source; }
+            catch (error) { console.log('caught', error === failure, typeof error); yield 4; }
+            finally { console.log('finally'); }
+        }
+        generator = outer();
+        generator.next().then(result => console.log('first', result.value, result.done));
+        "#,
+        &[
+            "get-return true",
+            "close true 0",
+            "caught true bigint",
+            "finally",
+            "first 4 false",
+            "queued undefined true",
+        ],
+    );
+}
+
+#[test]
+fn true_async_delegate_rejections_do_not_use_sync_cleanup() {
+    assert_cleanup_output(
+        r#"
+        const failure = '\uD800';
+        const source = {
+            [Symbol.asyncIterator]() { return this; },
+            next() { return Promise.reject(failure); },
+            get return() { console.log('unexpected-close'); throw 'cleanup'; }
+        };
+        async function* outer() {
+            try { yield* source; }
+            catch (error) { console.log('caught', error === failure, error.charCodeAt(0)); }
+        }
+        outer().next().then(result => console.log('done', result.done));
+        "#,
+        &["caught true 55296", "done true"],
     );
 }
 

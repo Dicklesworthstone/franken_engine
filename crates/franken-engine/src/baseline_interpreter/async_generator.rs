@@ -496,22 +496,33 @@ impl InterpreterCore {
         id: u32,
         kind: AwaitKind,
         value: Value,
-        mut label: Label,
+        label: Label,
     ) -> Result<(), InterpreterError> {
-        self.check_async_generator_cancellation(id)?;
-        // Await argument conversion is observable. In particular, a completed
-        // generator's .return(thenable) must not let a reentrant .next() drain
-        // the still-active return request while its then getter is executing.
-        self.async_generators[id as usize].phase = AsyncGeneratorPhase::Executing;
-        let mut owned_source = None;
+        self.await_async_generator_value_with_owned_source(id, kind, value, label, None)
+    }
+
+    fn await_async_generator_value_with_owned_source(
+        &mut self,
+        id: u32,
+        mut kind: AwaitKind,
+        value: Value,
+        mut label: Label,
+        mut owned_source: Option<PromiseHandle>,
+    ) -> Result<(), InterpreterError> {
         let outcome = (|| {
+            self.check_async_generator_cancellation(id)?;
+            // Await argument conversion is observable. In particular, a completed
+            // generator's .return(thenable) must not let a reentrant .next() drain
+            // the still-active return request while its then getter is executing.
+            self.async_generators[id as usize].phase = AsyncGeneratorPhase::Executing;
             let exact_value;
             let source = match value {
                 Value::Promise(handle) => {
                     exact_value = None;
-                    let (adopting, observed_label) =
-                        self.async_generator_promise_source(id, handle, &label)?;
+                    let (adopting, observed_label, continuation_kind) =
+                        self.async_generator_promise_source(id, handle, &label, kind)?;
                     label = observed_label;
+                    kind = continuation_kind;
                     match adopting {
                         Some(promise) => {
                             owned_source = Some(promise);
@@ -703,13 +714,14 @@ impl InterpreterCore {
         id: u32,
         handle: u32,
         floor: &Label,
-    ) -> Result<(Option<PromiseHandle>, Label), InterpreterError> {
+        kind: AwaitKind,
+    ) -> Result<(Option<PromiseHandle>, Label, AwaitKind), InterpreterError> {
         let backing = self.async_generators[id as usize].generator_id;
         let owner = Arc::clone(&self.generators[backing as usize].owner_module);
         // Nothing to observe: keep the promise without opening a read
         // context, at the cost an await had before the read existed.
         if self.promise_constructor_read_is_inert(owner.as_ref(), &Value::Promise(handle))? {
-            return Ok((None, floor.clone()));
+            return Ok((None, floor.clone(), kind));
         }
         self.in_promise_resolution_context(floor, |this| {
             this.json_charge_work()?;
@@ -717,8 +729,27 @@ impl InterpreterCore {
                 .await_keeps_promise(owner.as_ref(), handle)
                 .and_then(|keeps| this.observe_scoped_callback_result().map(|()| keeps));
             if matches!(keeps, Ok(true)) {
-                return Ok((None, this.json_parse_context_label()?));
+                return Ok((None, this.json_parse_context_label()?, kind));
             }
+            let keeps = match keeps {
+                Err(error) if matches!(kind, AwaitKind::DelegateSyncValue) => {
+                    // PromiseResolve can throw before AsyncFromSync installs
+                    // its value reaction. Close at that synchronous boundary,
+                    // then await the adapter's rejection directly: there is no
+                    // value-unwrapping job to run first.
+                    let rejection = this.async_generator_exception(error, floor)?;
+                    let label = this.close_rejected_async_sync_delegate(
+                        owner.as_ref(),
+                        id,
+                        &rejection.value,
+                        rejection.label,
+                    )?;
+                    let reason = this.promise_value(&rejection.value)?;
+                    let promise = this.create_rejected_promise(reason, label.clone())?;
+                    return Ok((Some(promise), label, AwaitKind::DelegateResult));
+                }
+                keeps => keeps,
+            };
             let promise = this.create_promise()?;
             let settled = match keeps {
                 Ok(_) => this.json_parse_context_label().and_then(|label| {
@@ -741,7 +772,7 @@ impl InterpreterCore {
                 },
             };
             match settled {
-                Ok(label) => Ok((Some(promise), label)),
+                Ok(label) => Ok((Some(promise), label, kind)),
                 Err(error) => {
                     // Not yet owned by an await continuation: close it here.
                     if let Ok(epoch) = this
@@ -815,6 +846,22 @@ impl InterpreterCore {
                     let result = self.async_generator_result_object(value, done, &label)?;
                     self.await_async_generator_value(id, AwaitKind::DelegateResult, result, label)?;
                 }
+                (AwaitKind::DelegateSyncValue, Err(reason)) => {
+                    let label =
+                        self.close_rejected_async_sync_delegate(module, id, &reason, label)?;
+                    // AsyncFromSync rejects its result Promise after cleanup;
+                    // yield* then observes that rejection through a separate
+                    // Await. Resuming the body here skips that job boundary.
+                    let reason = self.promise_value(&reason)?;
+                    let promise = self.create_rejected_promise(reason, label.clone())?;
+                    self.await_async_generator_value_with_owned_source(
+                        id,
+                        AwaitKind::DelegateResult,
+                        Value::Promise(promise.0),
+                        label,
+                        Some(promise),
+                    )?;
+                }
                 (
                     AwaitKind::DelegateResult
                     | AwaitKind::DelegateClose
@@ -839,7 +886,6 @@ impl InterpreterCore {
                 }
                 (
                     AwaitKind::DelegateResult
-                    | AwaitKind::DelegateSyncValue
                     | AwaitKind::DelegateClose
                     | AwaitKind::DelegateMissingReturn,
                     Err(reason),
@@ -1837,6 +1883,63 @@ mod tests {
             PromiseState::Pending
         );
         assert_accounting(&core);
+    }
+
+    #[test]
+    fn adapter_rejection_await_failure_and_cancellation_leave_no_pending_ticket() {
+        for admitted in [false, true] {
+            let (mut core, id, request) = request_core(Label::Public);
+            let source = core
+                .create_rejected_promise(JsValue::Int(17), Label::Public)
+                .unwrap();
+            let previous_count = core.promise_store.len();
+            if !admitted {
+                core.config.max_total_memory_bytes = core.estimated_memory_bytes();
+            }
+            let outcome = core.await_async_generator_value_with_owned_source(
+                id,
+                AwaitKind::DelegateResult,
+                Value::Promise(source.0),
+                Label::Public,
+                Some(source),
+            );
+            if admitted {
+                outcome.unwrap();
+                let (&ticket, context) = core
+                    .async_generator_runtime
+                    .continuations
+                    .iter()
+                    .next()
+                    .unwrap();
+                assert_eq!(context.owned_source, Some(source));
+                cancel_token(&mut core);
+                assert!(matches!(
+                    core.check_async_generator_cancellation(id),
+                    Err(InterpreterError::Cancelled)
+                ));
+                assert!(
+                    core.promise_store
+                        .get(PromiseHandle(ticket))
+                        .unwrap()
+                        .state
+                        .is_rejected()
+                );
+            } else {
+                assert!(matches!(
+                    outcome,
+                    Err(InterpreterError::MemoryBudgetExceeded { .. })
+                ));
+                assert_eq!(core.promise_store.len(), previous_count);
+            }
+            // A settled internal source has no retained reactions to strand.
+            // Terminal closure rejects its pending ticket and preserves the
+            // original source completion, just as for settled guest promises.
+            assert_eq!(
+                core.promise_store.get(source).unwrap().state,
+                PromiseState::Rejected(JsValue::Int(17))
+            );
+            assert_aborted(&core, id, request);
+        }
     }
 
     fn thenable_request_core() -> (InterpreterCore, u32, PromiseHandle, ObjectId) {

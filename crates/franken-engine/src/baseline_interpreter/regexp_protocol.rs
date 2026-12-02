@@ -290,8 +290,7 @@ impl InterpreterCore {
             }
             return Ok(());
         }
-        if !search.is_object_like() || !self.is_regexp_observable(module, &search)?
-        {
+        if !search.is_object_like() || !self.is_regexp_observable(module, &search)? {
             return Ok(());
         }
         self.gc_nested_request = None;

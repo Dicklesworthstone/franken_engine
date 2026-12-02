@@ -436,6 +436,75 @@ impl InterpreterCore {
         Ok(())
     }
 
+    /// AsyncFromSyncIteratorContinuation closes a still-active synchronous
+    /// delegate when its next/throw result's value rejects. A return result
+    /// disables this cleanup, and a done result has already finished. Keep the
+    /// original rejection even if return lookup, invocation or validation
+    /// throws; engine failures remain terminal rather than guest completions.
+    pub(super) fn close_rejected_async_sync_delegate(
+        &mut self,
+        module: &Ir3Module,
+        id: u32,
+        reason: &Value,
+        label: Label,
+    ) -> Result<Label, InterpreterError> {
+        let generator = &self.async_generators[id as usize];
+        let state = generator
+            .delegation
+            .ok_or_else(|| InterpreterError::InternalError {
+                details: "rejected sync delegate has no protocol state".into(),
+            })?;
+        if !state.synchronous || state.done || state.method == GeneratorResumeKind::Return {
+            return Ok(label);
+        }
+        // The generator is suspended while PromiseResolve and its reactions
+        // run. Its saved activation owns the iterator; the resumer may have an
+        // entirely different active yield* that must remain untouched.
+        let iterator = self.generators[generator.generator_id as usize]
+            .execution
+            .as_ref()
+            .and_then(|execution| execution.delegation.as_ref())
+            .map(|delegation| delegation.iterator)
+            .ok_or_else(|| InterpreterError::InternalError {
+                details: "rejected sync delegate lost its saved iterator".into(),
+            })?;
+        self.async_generators[id as usize]
+            .delegation
+            .as_mut()
+            .expect("validated sync delegate")
+            .done = true;
+        self.with_event_job_gc_request(
+            vec![reason.clone(), Value::AsyncGeneratorObject(id)],
+            |this| {
+                this.in_promise_resolution_context(&label, |this| {
+                    this.replace_pending_hostcall_result_label(Some(label.clone()))?;
+                    match this.close_iterator(
+                        module,
+                        Value::Iterator(iterator),
+                        IteratorCloseReason::Throw,
+                    ) {
+                        Ok(()) => this.json_parse_context_label(),
+                        Err(InterpreterError::UncaughtException { .. }) => {
+                            let (_, thrown_label) =
+                                this.take_pending_exception_slot().ok_or_else(|| {
+                                    InterpreterError::InternalError {
+                                        details: "sync delegate cleanup lost its thrown value"
+                                            .into(),
+                                    }
+                                })?;
+                            let label = this.json_parse_context_label()?;
+                            this.join_owned_label_with_temporary_budget(label, &thrown_label)
+                        }
+                        Err(error) if Self::js_catchable_error_name(&error).is_some() => {
+                            this.json_parse_context_label()
+                        }
+                        Err(error) => Err(error),
+                    }
+                })
+            },
+        )
+    }
+
     pub(super) fn abandon_suspended_async_delegation(
         &mut self,
         id: u32,
@@ -726,6 +795,72 @@ mod tests {
                 assert!(core.async_generator_runtime.continuations.is_empty());
                 assert_accounting(&core);
             }
+        }
+    }
+
+    #[test]
+    fn rejected_sync_value_cleanup_retains_secret_hook_observation() {
+        for throughput in [false, true] {
+            for cleanup in [
+                "return function() { return {}; };",
+                "throw 99;",
+                "return function() { throw 99; };",
+                "return 99;",
+            ] {
+                let source = format!(
+                    "const pending = new Promise(function() {{}}); \
+                     const source = {{ cleanupMarker: true, \
+                         [Symbol.iterator]() {{ return this; }}, \
+                         next() {{ return {{ value: pending, done: false }}; }}, \
+                         get return() {{ {cleanup} }} \
+                     }}; \
+                     async function* outer() {{ yield* source; }} outer().next();"
+                );
+                let (mut core, module, _) = fixture(&source, throughput);
+                let holder = ObjectId(
+                    core.heap
+                        .iter()
+                        .position(|object| object.properties.contains_key("cleanupMarker"))
+                        .expect("source object") as u32,
+                );
+                core.set_own_runtime_property_label(
+                    holder,
+                    &RuntimePropertyKey::from("return"),
+                    &Label::Secret,
+                )
+                .unwrap();
+                core.replace_pending_hostcall_result_label(None).unwrap();
+                let label = core
+                    .close_rejected_async_sync_delegate(&module, 0, &Value::Int(17), Label::Public)
+                    .unwrap();
+                assert_eq!(label, Label::Secret);
+                assert!(core.pending_exception.is_none());
+                assert!(core.async_generators[0].delegation.unwrap().done);
+                assert_accounting(&core);
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_sync_value_cleanup_does_not_suppress_engine_budget_failure() {
+        for throughput in [false, true] {
+            let (mut core, module, _) = fixture(
+                "const pending = new Promise(function() {}); \
+                 const source = { \
+                     [Symbol.iterator]() { return this; }, \
+                     next() { return { value: pending, done: false }; }, \
+                     return() { while (true) {} } \
+                 }; \
+                 async function* outer() { yield* source; } outer().next();",
+                throughput,
+            );
+            core.config.instruction_budget = core.instructions_executed.saturating_add(16);
+            let error = core
+                .close_rejected_async_sync_delegate(&module, 0, &Value::Int(17), Label::Public)
+                .unwrap_err();
+            assert!(matches!(error, InterpreterError::BudgetExhausted { .. }));
+            assert!(core.pending_exception.is_none());
+            assert_accounting(&core);
         }
     }
 }

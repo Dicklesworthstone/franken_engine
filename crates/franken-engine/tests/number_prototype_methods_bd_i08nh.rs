@@ -141,3 +141,176 @@ fn to_string_invalid_radix_is_range_error_bd_cxmtb() {
         "toString(99) should be a RangeError (not the string \"RangeError\"), got {out:?}"
     );
 }
+
+// ---- full binary64 radix range ------------------------------------------
+
+#[test]
+fn to_string_radix_preserves_integers_above_u64() {
+    assert_eq!(eval("(2 ** 64).toString(16);"), "10000000000000000");
+    assert_eq!(
+        eval("(-(2 ** 100)).toString(16);"),
+        "-10000000000000000000000000"
+    );
+    assert_eq!(
+        eval("Number.MAX_VALUE.toString(2);"),
+        format!("{}{}", "1".repeat(53), "0".repeat(971))
+    );
+}
+
+#[test]
+fn to_string_radix_preserves_small_normal_and_subnormal_numbers() {
+    assert_eq!(
+        eval("(2 ** -100).toString(2);"),
+        format!("0.{}1", "0".repeat(99))
+    );
+    assert_eq!(
+        eval("Number.MIN_VALUE.toString(2);"),
+        format!("0.{}1", "0".repeat(1073))
+    );
+    assert_eq!(
+        eval("(-Number.MIN_VALUE).toString(16);"),
+        format!("-0.{}4", "0".repeat(268))
+    );
+}
+
+#[test]
+fn to_string_radix_rounds_fractions_and_uses_lowercase_digits() {
+    assert_eq!(eval("(0.1).toString(16);"), "0.1999999999999a");
+    assert_eq!(
+        eval("(0.5).toString(3);"),
+        "0.1111111111111111111111111111111112"
+    );
+    assert_eq!(eval("(1.5).toString(36);"), "1.i");
+    assert_eq!(eval("(35).toString(36);"), "z");
+}
+
+#[test]
+fn to_string_preserves_special_values_and_decimal_formatting() {
+    for radix in [2, 3, 10, 16, 36] {
+        assert_eq!(eval(&format!("(-0).toString({radix});")), "0");
+        assert_eq!(eval(&format!("NaN.toString({radix});")), "NaN");
+        assert_eq!(eval(&format!("Infinity.toString({radix});")), "Infinity");
+        assert_eq!(
+            eval(&format!("(-Infinity).toString({radix});")),
+            "-Infinity"
+        );
+    }
+    assert_eq!(eval("(1e21).toString();"), "1e+21");
+    assert_eq!(eval("(1e-7).toString(10);"), "1e-7");
+}
+
+#[test]
+fn to_string_radix_conversion_runs_once_and_truncates() {
+    assert_eq!(
+        eval(
+            "let calls = 0; let radix = { valueOf() { calls++; return 16.9; } }; \
+             let result = (2 ** 64).toString(radix); result + ':' + calls;"
+        ),
+        "10000000000000000:1"
+    );
+    assert_eq!(eval("(255).toString('16.9');"), "ff");
+    assert_eq!(eval("(255).toString(undefined);"), "255");
+}
+
+#[test]
+fn to_string_checks_receiver_before_observing_radix_and_keeps_throws() {
+    assert_eq!(
+        eval(
+            "let calls = 0; let radix = { valueOf() { calls++; return 16; } }; \
+             let name = ''; try { Number.prototype.toString.call('x', radix); } \
+             catch (e) { name = e.name; } name + ':' + calls;"
+        ),
+        "TypeError:0"
+    );
+    assert_eq!(
+        eval(
+            "let token = {}; let result = false; \
+             try { (1).toString({ valueOf() { throw token; } }); } \
+             catch (e) { result = e === token; } result;"
+        ),
+        "true"
+    );
+}
+
+#[test]
+fn to_string_rejects_invalid_radices_even_for_special_values() {
+    for receiver in ["1", "0", "-0", "NaN", "Infinity"] {
+        for radix in ["1", "37", "0", "-1", "NaN", "Infinity", "-Infinity"] {
+            assert_eq!(
+                eval(&format!(
+                    "let name = ''; try {{ ({receiver}).toString({radix}); }} \
+                     catch (e) {{ name = e.name; }} name;"
+                )),
+                "RangeError",
+                "receiver={receiver}, radix={radix}"
+            );
+        }
+    }
+    assert_eq!(
+        eval(
+            "let name = ''; try { (1).toString(Symbol('radix')); } \
+             catch (e) { name = e.name; } name;"
+        ),
+        "TypeError"
+    );
+}
+
+#[test]
+fn public_to_string_keeps_string_limit_refusal_out_of_guest_catch() {
+    use frankenengine_engine::ast::ParseGoal;
+    use frankenengine_engine::baseline_interpreter::{
+        InterpreterConfig, InterpreterCore, InterpreterError,
+    };
+    use frankenengine_engine::capability::RuntimeCapability;
+    use frankenengine_engine::ir_contract::Ir0Module;
+    use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+    use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
+
+    // An extracted method goes through public builtin-function dispatch,
+    // where a blanket error mapping used to turn host refusals into RangeError.
+    let tree = CanonicalEs2020Parser
+        .parse_with_options(
+            ParserSource {
+                label: "number-radix-limit.js".into(),
+                text: "const format = Number.prototype.toString; \
+                       let output; try { output = format.call(5e-324, 2); } \
+                       catch (error) { output = 'caught'; } output;"
+                    .into(),
+            },
+            ParseGoal::Script,
+            &ParserOptions::default(),
+        )
+        .expect("number radix limit source must parse");
+    let module = lower_ir0_to_ir3(
+        &Ir0Module::from_syntax_tree(tree, "number-radix-limit.js"),
+        &LoweringContext::new("radix-trace", "radix-decision", "radix-policy"),
+    )
+    .expect("number radix limit source must lower")
+    .ir3;
+
+    for mut config in [
+        InterpreterConfig::quickjs_defaults(),
+        InterpreterConfig::v8_defaults(),
+    ] {
+        config.max_string_size = 64;
+        config.granted_capabilities = [
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+            RuntimeCapability::Builtin,
+        ]
+        .into_iter()
+        .collect();
+        let mut core = InterpreterCore::new(config, "number-radix-limit");
+        assert!(matches!(
+            core.execute(&module),
+            Err(InterpreterError::StringLimitExceeded {
+                length: 1076,
+                max: 64
+            })
+        ));
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+}

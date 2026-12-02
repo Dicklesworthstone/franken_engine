@@ -1108,12 +1108,7 @@ impl InterpreterCore {
                         message: format!("toString() radix must be between 2 and 36 (got {radix})"),
                     });
                 }
-                match self.number_to_string_impl(num, radix as i32) {
-                    Ok(result) => Ok(Value::str(result)),
-                    Err(_) => Err(InterpreterError::RangeError {
-                        message: format!("toString() radix must be between 2 and 36 (got {radix})"),
-                    }),
-                }
+                self.number_to_string_impl(num, radix as i32).map(Value::str)
             }
             BuiltinFunctionKind::NumberValueOf => {
                 // ES2020 20.1.3.7 thisNumberValue: a number (a Number wrapper

@@ -489,7 +489,8 @@ fn scoped_conversions_retain_hook_observations_on_success_and_abrupt_completion(
                 let input_register = config.max_registers - 1;
                 let module = labeled_conversion_module(&source, input_register);
                 let mut core = InterpreterCore::new(config, name);
-                core.seed_register(input_register, Value::Undefined).unwrap();
+                core.seed_register(input_register, Value::Undefined)
+                    .unwrap();
                 core.set_register_label(input_register, label.clone())
                     .unwrap();
                 let result = core.execute(&module).unwrap_or_else(|error| {

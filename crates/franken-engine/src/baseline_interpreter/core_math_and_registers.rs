@@ -1,5 +1,479 @@
 use super::*;
 
+/// Generalize Number::toString's shortest representation to a non-decimal
+/// radix (ES2020 20.1.3.6). Work with the exact binary64 rounding interval:
+/// floating-point digit extraction loses the low digits of large integers,
+/// and a fixed fractional-digit count erases small normal/subnormal values.
+///
+/// The lower interval is narrower at a normal power of two. Midpoints belong
+/// to this number only when its significand is even. Stop at the first radix
+/// digit that places the representation in that interval, choosing the
+/// closer representation, then the even significand, when both are possible.
+/// No logarithm, floating-point remainder, or guessed precision is involved.
+fn shortest_number_radix_string<E>(
+    value: f64,
+    radix: u32,
+    mut charge_work: impl FnMut() -> Result<(), E>,
+) -> Result<String, E> {
+    use num_bigint::BigUint;
+    use std::cmp::Ordering;
+
+    debug_assert!(value.is_finite() && value != 0.0);
+    debug_assert!((2..=36).contains(&radix));
+    charge_work()?;
+    let bits = value.abs().to_bits();
+    let encoded_exponent = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = bits & ((1u64 << 52) - 1);
+    let (significand, exponent) = if encoded_exponent == 0 {
+        (fraction, -1074)
+    } else {
+        (fraction | (1u64 << 52), encoded_exponent - 1075)
+    };
+    let inclusive = significand & 1 == 0;
+
+    // Units of 2^(exponent - 2) express both midpoint distances exactly,
+    // including the unequal spacing immediately below a normal power of two.
+    let mut remainder = BigUint::from(significand) << 2usize;
+    let mut denominator = BigUint::from(1u8);
+    let mut lower = BigUint::from(if fraction == 0 && encoded_exponent > 1 {
+        1u8
+    } else {
+        2u8
+    });
+    let mut upper = BigUint::from(2u8);
+    if exponent >= 2 {
+        let shift = (exponent - 2) as usize;
+        remainder <<= shift;
+        lower <<= shift;
+        upper <<= shift;
+    } else {
+        denominator <<= (2 - exponent) as usize;
+    }
+
+    // Normalize to [1, radix). The maximum number of scale steps follows
+    // from binary64's exponent range (1074), not an output truncation policy.
+    let mut radix_exponent = 0i32;
+    let mut next_denominator = &denominator * radix;
+    while remainder >= next_denominator {
+        charge_work()?;
+        denominator = next_denominator;
+        next_denominator = &denominator * radix;
+        radix_exponent += 1;
+    }
+    while remainder < denominator {
+        charge_work()?;
+        remainder *= radix;
+        lower *= radix;
+        upper *= radix;
+        radix_exponent -= 1;
+    }
+
+    let mut digits = Vec::with_capacity(f64::MANTISSA_DIGITS as usize + 1);
+    let mut significand_odd = false;
+    loop {
+        charge_work()?;
+        // Normalization and the remainder update keep the quotient < radix.
+        let digit = (&remainder / &denominator)
+            .iter_u32_digits()
+            .next()
+            .unwrap_or(0) as u8;
+        remainder %= &denominator;
+        digits.push(digit);
+        // For an odd radix the last digit alone does not determine parity.
+        significand_odd = (u32::from(significand_odd) * radix + u32::from(digit)) & 1 != 0;
+        let low = match remainder.cmp(&lower) {
+            Ordering::Less => true,
+            Ordering::Equal => inclusive,
+            Ordering::Greater => false,
+        };
+        let high = match (&remainder + &upper).cmp(&denominator) {
+            Ordering::Greater => true,
+            Ordering::Equal => inclusive,
+            Ordering::Less => false,
+        };
+        if low || high {
+            let round_up = high
+                && (!low
+                    || match (&remainder << 1usize).cmp(&denominator) {
+                        Ordering::Greater => true,
+                        Ordering::Equal => significand_odd,
+                        Ordering::Less => false,
+                    });
+            if round_up {
+                // Discard the zeroes created by a carry: they are supplied
+                // by the exponent when integral and omitted when fractional.
+                while digits.last() == Some(&((radix - 1) as u8)) {
+                    digits.pop();
+                }
+                if let Some(last) = digits.last_mut() {
+                    *last += 1;
+                } else {
+                    digits.push(1);
+                    radix_exponent += 1;
+                }
+            }
+            break;
+        }
+        remainder *= radix;
+        lower *= radix;
+        upper *= radix;
+    }
+
+    let negative = value.is_sign_negative();
+    let integral_digits = usize::try_from(radix_exponent + 1).unwrap_or(0);
+    let output_len = if radix_exponent < 0 {
+        2 + (-radix_exponent - 1) as usize + digits.len()
+    } else if integral_digits >= digits.len() {
+        integral_digits
+    } else {
+        digits.len() + 1
+    };
+    let mut output = String::with_capacity(usize::from(negative) + output_len);
+    if negative {
+        output.push('-');
+    }
+    if radix_exponent < 0 {
+        output.push_str("0.");
+        output.extend(std::iter::repeat_n('0', (-radix_exponent - 1) as usize));
+    }
+    for (index, digit) in digits.iter().copied().enumerate() {
+        if index == integral_digits && index != 0 {
+            output.push('.');
+        }
+        output.push(char::from(if digit < 10 {
+            b'0' + digit
+        } else {
+            b'a' + digit - 10
+        }));
+    }
+    output.extend(std::iter::repeat_n(
+        '0',
+        integral_digits.saturating_sub(digits.len()),
+    ));
+    Ok(output)
+}
+
+#[cfg(test)]
+mod number_radix_tests {
+    use num_bigint::BigUint;
+
+    fn format_radix(value: f64, radix: u32) -> String {
+        super::shortest_number_radix_string(value, radix, || Ok::<(), std::convert::Infallible>(()))
+            .unwrap()
+    }
+
+    fn rounded_ratio(numerator: &BigUint, denominator: &BigUint) -> BigUint {
+        let mut integer = numerator / denominator;
+        let twice_remainder = (numerator % denominator) << 1usize;
+        if twice_remainder > *denominator || (twice_remainder == *denominator && integer.bit(0)) {
+            integer += 1u8;
+        }
+        integer
+    }
+
+    /// Independent oracle: round the parsed rational directly into an IEEE
+    /// significand. This neither uses nor recomputes the formatter's midpoint
+    /// margins or radix digit-generation state.
+    fn rational_binary64_bits(numerator: &BigUint, denominator: &BigUint) -> u64 {
+        if numerator == &BigUint::from(0u8) {
+            return 0;
+        }
+        let mut exponent = numerator.bits() as i32 - denominator.bits() as i32;
+        let below_power = if exponent >= 0 {
+            numerator < &(denominator << exponent as usize)
+        } else {
+            &(numerator << (-exponent) as usize) < denominator
+        };
+        if below_power {
+            exponent -= 1;
+        }
+        let shift = if exponent < -1022 {
+            1074
+        } else {
+            52 - exponent
+        };
+        let significand = if shift >= 0 {
+            rounded_ratio(&(numerator << shift as usize), denominator)
+        } else {
+            rounded_ratio(numerator, &(denominator << (-shift) as usize))
+        };
+        let mut significand = significand.iter_u64_digits().next().unwrap_or(0);
+        if exponent < -1022 {
+            return significand;
+        }
+        if significand == 1u64 << 53 {
+            significand >>= 1;
+            exponent += 1;
+        }
+        if exponent > 1023 {
+            return f64::INFINITY.to_bits();
+        }
+        (((exponent + 1023) as u64) << 52) | (significand - (1u64 << 52))
+    }
+
+    fn exact_ratio(value: f64) -> (BigUint, BigUint) {
+        let bits = value.abs().to_bits();
+        let encoded_exponent = ((bits >> 52) & 0x7ff) as i32;
+        let fraction = bits & ((1u64 << 52) - 1);
+        let (significand, exponent) = if encoded_exponent == 0 {
+            (fraction, -1074)
+        } else {
+            (fraction | (1u64 << 52), encoded_exponent - 1075)
+        };
+        if exponent >= 0 {
+            (
+                BigUint::from(significand) << exponent as usize,
+                BigUint::from(1u8),
+            )
+        } else {
+            (
+                BigUint::from(significand),
+                BigUint::from(1u8) << (-exponent) as usize,
+            )
+        }
+    }
+
+    fn assert_roundtrip_and_shortest(value: f64, radix: u32) {
+        let text = format_radix(value, radix);
+        assert_eq!(text.starts_with('-'), value.is_sign_negative());
+        assert!(text.len() <= 1077, "binary64 output bound: {radix} {text}");
+        let unsigned = text.strip_prefix('-').unwrap_or(&text);
+        let (integral, fractional) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+        let digits = format!("{integral}{fractional}");
+        let mut significand = BigUint::parse_bytes(digits.as_bytes(), radix).unwrap();
+        let base = BigUint::from(radix);
+        let denominator = base.pow(fractional.len() as u32);
+        let expected = value.abs().to_bits();
+        assert_eq!(
+            rational_binary64_bits(&significand, &denominator),
+            expected,
+            "roundtrip: value={value:e}, radix={radix}, text={text}"
+        );
+
+        // Strip positional zeroes to count significant digits, then ask an
+        // independent rational oracle whether EITHER closest candidate with
+        // one fewer digit still rounds to the original binary64 number.
+        let mut scale = -(fractional.len() as i32);
+        while &significand % radix == BigUint::from(0u8) {
+            significand /= radix;
+            scale += 1;
+        }
+        if significand < base {
+            return;
+        }
+        let shorter_scale = scale + 1;
+        let factor = base.pow(shorter_scale.unsigned_abs());
+        let (mut numerator, mut denominator) = exact_ratio(value);
+        if shorter_scale >= 0 {
+            denominator *= &factor;
+        } else {
+            numerator *= &factor;
+        }
+        let lower = numerator / denominator;
+        for candidate in [lower.clone(), lower + 1u8] {
+            let (numerator, denominator) = if shorter_scale >= 0 {
+                (candidate * &factor, BigUint::from(1u8))
+            } else {
+                (candidate, factor.clone())
+            };
+            assert_ne!(
+                rational_binary64_bits(&numerator, &denominator),
+                expected,
+                "not shortest: value={value:e}, radix={radix}, text={text}"
+            );
+        }
+    }
+
+    #[test]
+    fn radix_formatter_preserves_large_integers_and_tiny_fractions() {
+        assert_eq!(format_radix(2f64.powi(64), 16), "10000000000000000");
+        assert_eq!(
+            format_radix(-2f64.powi(100), 16),
+            "-10000000000000000000000000"
+        );
+        assert_eq!(
+            format_radix(2f64.powi(-100), 2),
+            format!("0.{}1", "0".repeat(99))
+        );
+        assert_eq!(
+            format_radix(f64::from_bits(1), 2),
+            format!("0.{}1", "0".repeat(1073))
+        );
+        assert_eq!(
+            format_radix(f64::MAX, 2),
+            format!("{}{}", "1".repeat(53), "0".repeat(971))
+        );
+        assert_eq!(format_radix(0.1, 16), "0.1999999999999a");
+        assert_eq!(format_radix(1.5, 36), "1.i");
+    }
+
+    #[test]
+    fn radix_formatter_roundtrips_and_is_shortest_at_ieee_boundaries() {
+        let mut values = vec![f64::from_bits(1), f64::from_bits(2), f64::from_bits(3)];
+        for exponent in [0u64, 1, 2, 511, 1022, 1023, 1024, 1535, 2045, 2046] {
+            for fraction in [0u64, 1, 2, (1u64 << 51) - 1, 1u64 << 51, (1u64 << 52) - 1] {
+                let value = f64::from_bits((exponent << 52) | fraction);
+                if value != 0.0 {
+                    values.extend([value, -value]);
+                }
+            }
+        }
+        for value in values {
+            for radix in 2..=36 {
+                assert_roundtrip_and_shortest(value, radix);
+            }
+        }
+    }
+
+    #[test]
+    fn radix_formatter_roundtrips_deterministic_binary64_bit_patterns() {
+        let mut state = 0x83ad_d52b_e741_06c9u64;
+        for _ in 0..128 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let value = f64::from_bits(state);
+            if value.is_finite() && value != 0.0 {
+                for radix in 2..=36 {
+                    assert_roundtrip_and_shortest(value, radix);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn radix_formatter_propagates_work_refusal_at_every_stage() {
+        for value in [f64::from_bits(1), f64::MAX, 0.1] {
+            let mut completed_steps = 0usize;
+            super::shortest_number_radix_string(value, 3, || {
+                completed_steps += 1;
+                Ok::<(), usize>(())
+            })
+            .unwrap();
+            for refused_step in [1, completed_steps / 2, completed_steps] {
+                let mut steps = 0;
+                let result = super::shortest_number_radix_string(value, 3, || {
+                    steps += 1;
+                    if steps == refused_step {
+                        Err(refused_step)
+                    } else {
+                        Ok(())
+                    }
+                });
+                assert_eq!(result, Err(refused_step));
+                assert_eq!(steps, refused_step);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod number_radix_budget_tests {
+    use super::*;
+
+    fn core() -> InterpreterCore {
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.granted_capabilities = [
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+            RuntimeCapability::Builtin,
+        ]
+        .into_iter()
+        .collect();
+        let mut core = InterpreterCore::new(config, "number-radix-test");
+        core.seed_register(0, Value::Float(f64::from_bits(1).into()))
+            .unwrap();
+        core.seed_register(1, Value::Int(2)).unwrap();
+        core
+    }
+
+    fn invoke(core: &mut InterpreterCore) -> Result<Value, InterpreterError> {
+        core.dispatch_builtin_hostcall(
+            "builtin:NumberPrototypeToString",
+            RegRange { start: 0, count: 2 },
+            None,
+        )
+    }
+
+    fn assert_clean_refusal(core: &InterpreterCore, memory_before: u64) {
+        assert!(core.pending_exception.is_none());
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+        assert_eq!(core.estimated_memory_bytes(), memory_before);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
+    fn native_number_to_string_preserves_string_and_memory_limit_errors() {
+        let mut limited = core();
+        let memory_before = limited.estimated_memory_bytes();
+        limited.config.max_string_size = 64;
+        assert!(matches!(
+            invoke(&mut limited),
+            Err(InterpreterError::StringLimitExceeded {
+                length: 1076,
+                max: 64
+            })
+        ));
+        assert_clean_refusal(&limited, memory_before);
+
+        let mut limited = core();
+        let memory_before = limited.estimated_memory_bytes();
+        limited.config.max_total_memory_bytes = memory_before + 8191;
+        assert!(matches!(
+            invoke(&mut limited),
+            Err(InterpreterError::MemoryBudgetExceeded { .. })
+        ));
+        assert_clean_refusal(&limited, memory_before);
+    }
+
+    #[test]
+    fn native_number_to_string_preserves_work_and_cancellation_errors() {
+        let mut limited = core();
+        let memory_before = limited.estimated_memory_bytes();
+        limited.config.instruction_budget = limited.instructions_executed + 4;
+        assert!(matches!(
+            invoke(&mut limited),
+            Err(InterpreterError::BudgetExhausted { .. })
+        ));
+        assert_clean_refusal(&limited, memory_before);
+
+        let mut cancelled = core();
+        let memory_before = cancelled.estimated_memory_bytes();
+        let token = CancellationToken::new();
+        token.cancel();
+        cancelled.config.cancellation_token = Some(token);
+        assert_eq!(invoke(&mut cancelled), Err(InterpreterError::Cancelled));
+        assert_clean_refusal(&cancelled, memory_before);
+    }
+
+    #[test]
+    fn number_to_string_checks_radix_before_formatting_special_values() {
+        let mut core = core();
+        for radix in 2..=36 {
+            for (value, expected) in [
+                (-0.0, "0"),
+                (0.0, "0"),
+                (f64::NAN, "NaN"),
+                (f64::INFINITY, "Infinity"),
+                (f64::NEG_INFINITY, "-Infinity"),
+            ] {
+                assert_eq!(core.number_to_string_impl(value, radix).unwrap(), expected);
+            }
+        }
+        for radix in [i32::MIN, -1, 0, 1, 37, i32::MAX] {
+            for value in [0.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert!(matches!(
+                    core.number_to_string_impl(value, radix),
+                    Err(InterpreterError::RangeError { .. })
+                ));
+            }
+        }
+    }
+}
+
 /// DataView arguments after their observable conversions, before the
 /// constructor's prototype getter and final buffer validity checks.
 pub(super) struct PreparedDataView {
@@ -740,91 +1214,43 @@ impl InterpreterCore {
         Ok(*id)
     }
 
-    /// Unified Number.prototype.toString implementation with bounded radix handling.
+    /// Number.prototype.toString with exact binary64 radix conversion. The
+    /// decimal form remains the canonical shortest-decimal implementation.
     pub(super) fn number_to_string_impl(
-        &self,
+        &mut self,
         number_val: f64,
         radix: i32,
     ) -> Result<String, InterpreterError> {
         // Validate radix according to ECMAScript's accepted range (2-36).
-        if radix < 2 || radix > 36 {
+        if !(2..=36).contains(&radix) {
             return Err(InterpreterError::RangeError {
                 message: format!("toString() radix must be between 2 and 36 (got {radix})"),
             });
         }
 
-        // Handle special values
-        if number_val.is_nan() {
-            return Ok("NaN".to_string());
-        }
-        if number_val.is_infinite() {
-            return Ok(if number_val.is_sign_positive() {
-                "Infinity"
+        let result = if number_val.is_nan() {
+            "NaN".to_string()
+        } else if number_val.is_infinite() {
+            if number_val.is_sign_positive() {
+                "Infinity".to_string()
             } else {
-                "-Infinity"
+                "-Infinity".to_string()
             }
-            .to_string());
-        }
-
-        // Radix 10 is ES2020 7.1.12.1 Number::toString, the same form as
-        // `String(x)`: exponent notation outside [1e-6, 1e21), so
-        // `(1e21).toString()` is "1e+21" (Rust's `f64` Display printed every
-        // digit).
-        if radix == 10 {
-            return Ok(self.value_to_string(&js_number_to_value(number_val)));
-        }
-
-        // This runtime intentionally keeps non-decimal conversion bounded and
-        // deterministic while preserving fractional information.
-        let mut result = String::new();
-        let abs_value = number_val.abs();
-        let mut num = abs_value.trunc() as u64;
-        let radix_u64 = radix as u64;
-
-        if num == 0 {
-            result.push('0');
+        } else if number_val == 0.0 {
+            // Both zero signs have the same public string representation.
+            "0".to_string()
+        } else if radix == 10 {
+            self.value_to_string(&js_number_to_value(number_val))
         } else {
-            while num > 0 {
-                let digit = (num % radix_u64) as u8;
-                let ch = if digit < 10 {
-                    (b'0' + digit) as char
-                } else {
-                    (b'a' + (digit - 10)) as char
-                };
-                result.insert(0, ch);
-                num /= radix_u64;
-            }
-        }
-
-        let mut fractional = abs_value.fract();
-        if fractional > 0.0 {
-            result.push('.');
-            for _ in 0..64 {
-                fractional *= radix as f64;
-                let digit = fractional.trunc() as u8;
-                let ch = if digit < 10 {
-                    (b'0' + digit) as char
-                } else {
-                    (b'a' + (digit - 10)) as char
-                };
-                result.push(ch);
-                fractional -= f64::from(digit);
-                if fractional == 0.0 {
-                    break;
-                }
-            }
-            while result.ends_with('0') {
-                result.pop();
-            }
-            if result.ends_with('.') {
-                result.pop();
-            }
-        }
-
-        if number_val.is_sign_negative() && number_val != 0.0 {
-            result.insert(0, '-');
-        }
-
+            // The exact interval uses at most 1083-bit intermediates and
+            // returns at most 1077 ASCII bytes. Account a conservative bound
+            // for the live integers, division scratch, digits and output
+            // before allocating; no guest callback can outlive this scratch.
+            self.check_temporary_memory_budget(8 * 1024)?;
+            shortest_number_radix_string(number_val, radix as u32, || self.json_charge_work())?
+        };
+        self.check_string_limit(result.len())?;
+        self.check_temporary_memory_budget(result.len() as u64)?;
         Ok(result)
     }
 

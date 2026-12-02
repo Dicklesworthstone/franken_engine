@@ -9,6 +9,7 @@ use super::keys::{
     key_type_error, mask_partial_key_byte,
 };
 use super::*;
+use super::ecdsa::P256KeyAlgorithm;
 use crate::crypto_kdf_zeroized::{
     KdfError, PrfHash, hkdf_zeroized_with_checkpoint, pbkdf2_zeroized_with_checkpoint,
 };
@@ -18,17 +19,25 @@ enum DerivationKind {
     Hkdf { info: Zeroizing<Vec<u8>> },
 }
 
-struct DerivationParameters {
-    hash: WebCryptoHash,
-    salt: Zeroizing<Vec<u8>>,
-    kind: DerivationKind,
+enum DerivationParameters {
+    Kdf {
+        hash: WebCryptoHash,
+        salt: Zeroizing<Vec<u8>>,
+        kind: DerivationKind,
+    },
+    EcdhP256 {
+        public: ObjectId,
+    },
 }
 
 impl DerivationParameters {
     fn algorithm(&self) -> WebCryptoKeyAlgorithm {
-        match &self.kind {
-            DerivationKind::Pbkdf2 { .. } => WebCryptoKeyAlgorithm::Pbkdf2,
-            DerivationKind::Hkdf { .. } => WebCryptoKeyAlgorithm::Hkdf,
+        match self {
+            Self::Kdf { kind, .. } => match kind {
+                DerivationKind::Pbkdf2 { .. } => WebCryptoKeyAlgorithm::Pbkdf2,
+                DerivationKind::Hkdf { .. } => WebCryptoKeyAlgorithm::Hkdf,
+            },
+            Self::EcdhP256 { .. } => WebCryptoKeyAlgorithm::EcdhP256,
         }
     }
 }
@@ -39,6 +48,7 @@ enum DerivedKeyParameters {
     AesKw { length: Option<u32> },
     Ed25519,
     EcdsaP256,
+    EcdhP256,
     Pbkdf2,
     Hkdf,
 }
@@ -77,6 +87,17 @@ impl InterpreterCore {
         scratch: &mut u64,
     ) -> Result<DerivationParameters, InterpreterError> {
         let kind = self.web_crypto_key_algorithm_name(module, algorithm, scratch)?;
+        if kind == WebCryptoKeyKind::Ecdh {
+            if !algorithm.is_object_like() {
+                return Err(key_type_error("an ECDH algorithm dictionary with a public key"));
+            }
+            // Dictionary conversion authenticates and roots the peer before
+            // any deriveKey target getters run. Its lifecycle label belongs
+            // to both successful results and later validation failures.
+            let public = self.web_crypto_key_property(module, algorithm, "public")?;
+            let public = self.web_crypto_require_key(&public)?;
+            return Ok(DerivationParameters::EcdhP256 { public });
+        }
         if !matches!(kind, WebCryptoKeyKind::Pbkdf2 | WebCryptoKeyKind::Hkdf) {
             return Err(self.web_crypto_dom_error(
                 "NotSupportedError",
@@ -128,7 +149,7 @@ impl InterpreterCore {
             },
             None => DerivationKind::Pbkdf2 { iterations },
         };
-        Ok(DerivationParameters { hash, salt, kind })
+        Ok(DerivationParameters::Kdf { hash, salt, kind })
     }
 
     fn web_crypto_derived_key_parameters(
@@ -170,6 +191,17 @@ impl InterpreterCore {
                 } else {
                     self.web_crypto_p256_named_curve(module, algorithm, scratch)?;
                     Ok(DerivedKeyParameters::EcdsaP256)
+                }
+            }
+            WebCryptoKeyKind::Ecdh => {
+                if for_length {
+                    Err(self.web_crypto_dom_error(
+                        "NotSupportedError",
+                        "ECDH does not support derived key lengths",
+                    ))
+                } else {
+                    self.web_crypto_p256_named_curve(module, algorithm, scratch)?;
+                    Ok(DerivedKeyParameters::EcdhP256)
                 }
             }
             WebCryptoKeyKind::Ed25519 => {
@@ -226,10 +258,12 @@ impl InterpreterCore {
                 Ok(Some(*length))
             }
             DerivedKeyParameters::Pbkdf2 | DerivedKeyParameters::Hkdf => Ok(None),
-            DerivedKeyParameters::Ed25519 | DerivedKeyParameters::EcdsaP256 => {
+            DerivedKeyParameters::Ed25519
+            | DerivedKeyParameters::EcdsaP256
+            | DerivedKeyParameters::EcdhP256 => {
                 Err(self.web_crypto_dom_error(
                     "NotSupportedError",
-                    "Asymmetric signing keys do not support derived key lengths",
+                    "Asymmetric keys do not support derived key lengths",
                 ))
             }
             DerivedKeyParameters::AesGcm { length: None }
@@ -297,9 +331,15 @@ impl InterpreterCore {
                     length_bits: (material.len() as u32) * 8,
                 }
             }
-            DerivedKeyParameters::EcdsaP256 => {
+            DerivedKeyParameters::EcdsaP256 | DerivedKeyParameters::EcdhP256 => {
+                let algorithm = if matches!(parameters, DerivedKeyParameters::EcdsaP256) {
+                    P256KeyAlgorithm::Ecdsa
+                } else {
+                    P256KeyAlgorithm::Ecdh
+                };
                 let mut scratch = 0;
-                let result = self.finish_web_crypto_ecdsa_import(
+                let result = self.finish_web_crypto_p256_import(
+                    algorithm,
                     material,
                     "raw",
                     extractable,
@@ -358,6 +398,25 @@ impl InterpreterCore {
             }
             KdfError::Interrupted(error) => error,
         }
+    }
+
+    fn preflight_web_crypto_derived_key(
+        &mut self,
+        parameters: &DerivedKeyParameters,
+    ) -> Result<(), InterpreterError> {
+        self.ensure_builtin_prototype("CryptoKey")?;
+        let publication_objects = if matches!(parameters, DerivedKeyParameters::Hmac(_)) {
+            4
+        } else {
+            3
+        };
+        let requested_objects = self
+            .heap_object_count_u32()
+            .saturating_add(publication_objects);
+        if requested_objects > self.config.max_heap_objects {
+            return Err(self.memory_budget_error(self.estimated_memory_bytes, requested_objects));
+        }
+        Ok(())
     }
 
     pub(super) fn prepare_web_crypto_derive(
@@ -427,13 +486,37 @@ impl InterpreterCore {
         if let Some((_, parameters)) = &target {
             length = self.web_crypto_derived_key_length(parameters)?;
         }
+        let (hash, salt, kind) = match parameters {
+            DerivationParameters::EcdhP256 { public } => {
+                // ECDH supports omitted/null length and partial bytes. Keep
+                // the PBKDF2/HKDF byte-alignment rule local to those KDFs.
+                if let Some((import, _)) = &target {
+                    self.preflight_web_crypto_derived_key(import)?;
+                }
+                let output = self.web_crypto_ecdh_bits(key, public, length, scratch)?;
+                let label = self.json_parse_context_label()?;
+                let value = if let Some((import, _)) = target {
+                    self.web_crypto_derived_key_output(
+                        import,
+                        output,
+                        extractable,
+                        target_usages,
+                        &label,
+                    )?
+                } else {
+                    self.web_crypto_output_buffer(&output, &label)?
+                };
+                return Ok((value, label));
+            }
+            DerivationParameters::Kdf { hash, salt, kind } => (hash, salt, kind),
+        };
         let Some(length) = length.filter(|length| length % 8 == 0) else {
             return Err(self.web_crypto_dom_error(
                 "OperationError",
                 "Derivation length must be non-null and a multiple of eight",
             ));
         };
-        if matches!(parameters.kind, DerivationKind::Pbkdf2 { iterations: 0 }) {
+        if matches!(kind, DerivationKind::Pbkdf2 { iterations: 0 }) {
             return Err(
                 self.web_crypto_dom_error("OperationError", "PBKDF2 iterations must be nonzero")
             );
@@ -441,8 +524,8 @@ impl InterpreterCore {
         let output_length = usize::try_from(length / 8).map_err(|_| {
             self.web_crypto_dom_error("OperationError", "Derived output is too large")
         })?;
-        let (hash, hash_length) = derivation_hash(parameters.hash);
-        if matches!(parameters.kind, DerivationKind::Hkdf { .. })
+        let (hash, hash_length) = derivation_hash(hash);
+        if matches!(kind, DerivationKind::Hkdf { .. })
             && output_length > 255 * hash_length
         {
             return Err(
@@ -463,8 +546,8 @@ impl InterpreterCore {
             1
         } else {
             let key_work = Self::crypto_byte_work(material.len());
-            let salt_work = Self::crypto_byte_work(parameters.salt.len());
-            match &parameters.kind {
+            let salt_work = Self::crypto_byte_work(salt.len());
+            match &kind {
                 DerivationKind::Pbkdf2 { iterations } => key_work.saturating_add(
                     blocks.saturating_mul(
                         u64::from(*iterations)
@@ -498,20 +581,7 @@ impl InterpreterCore {
                 .saturating_add(Self::estimate_label_bytes(&label).saturating_mul(12)),
         )?;
         if let Some((import, _)) = &target {
-            self.ensure_builtin_prototype("CryptoKey")?;
-            let publication_objects = if matches!(import, DerivedKeyParameters::Hmac(_)) {
-                4
-            } else {
-                3
-            };
-            let requested_objects = self
-                .heap_object_count_u32()
-                .saturating_add(publication_objects);
-            if requested_objects > self.config.max_heap_objects {
-                return Err(
-                    self.memory_budget_error(self.estimated_memory_bytes, requested_objects)
-                );
-            }
+            self.preflight_web_crypto_derived_key(import)?;
         }
         self.web_crypto_charge_bytes(output_length)?;
         let mut output = Zeroizing::new(Vec::new());
@@ -519,11 +589,11 @@ impl InterpreterCore {
             .try_reserve_exact(output_length)
             .map_err(|_| self.memory_budget_error(u64::MAX, self.heap_object_count_u32()))?;
         output.resize(output_length, 0);
-        let result = match &parameters.kind {
+        let result = match &kind {
             DerivationKind::Pbkdf2 { iterations } => pbkdf2_zeroized_with_checkpoint(
                 hash,
                 &material,
-                &parameters.salt,
+                &salt,
                 *iterations,
                 &mut output,
                 || self.json_charge_work(),
@@ -531,7 +601,7 @@ impl InterpreterCore {
             DerivationKind::Hkdf { info } => hkdf_zeroized_with_checkpoint(
                 hash,
                 &material,
-                &parameters.salt,
+                &salt,
                 info,
                 &mut output,
                 || self.json_charge_work(),

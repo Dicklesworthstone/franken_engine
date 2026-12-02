@@ -4905,6 +4905,7 @@ ed25519 = { version = "2.2.3", features = ["zeroize"] }
 p256 = { version = "0.13", default-features = false, features = [
     "std",
     "ecdsa",
+    "ecdh",
     "sha256",
     "pkcs8",
 ] }

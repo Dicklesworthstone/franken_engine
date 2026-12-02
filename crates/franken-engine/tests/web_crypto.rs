@@ -3498,7 +3498,7 @@ fn kdf_work_and_snapshot_memory_exhaustion_are_fatal_before_guest_handlers() {
 }
 
 #[test]
-fn kdf_first_class_calls_recheck_the_host_boundary_and_cancellation() {
+fn derivation_first_class_calls_recheck_the_host_boundary_and_cancellation() {
     struct CancelDerivation {
         token: CancellationToken,
         calls: AtomicUsize,
@@ -3562,11 +3562,20 @@ fn kdf_first_class_calls_recheck_the_host_boundary_and_cancellation() {
             "Reflect.apply(operation, crypto.subtle, [parameters, base, {name:'AES-GCM',length:128}, false, ['encrypt']])",
         ),
     ] {
-        for name in ["PBKDF2", "HKDF"] {
+        for name in ["PBKDF2", "HKDF", "ECDH"] {
+            let setup = if name == "ECDH" {
+                format!(
+                    "{ECDH_HELPERS}\nconst keys = await dhKeys(dhA,false,['{method}']);\
+                     const base = keys.privateKey; const parameters = {{name:'ECDH',public:keys.publicKey}};"
+                )
+            } else {
+                format!(
+                    "const base = await crypto.subtle.importKey('raw',new Uint8Array([1]),'{name}',false,['{method}']);\
+                     const parameters = {{name:'{name}',hash:'SHA-256',salt:new Uint8Array(),info:new Uint8Array(),iterations:2}};"
+                )
+            };
             let module = lower(&format!(
-                "(async function () {{ const base = await crypto.subtle.importKey('raw', new Uint8Array([1]), '{name}', false, ['{method}']);\
-                 const parameters = {{name:'{name}',hash:'SHA-256',salt:new Uint8Array(),info:new Uint8Array(),iterations:2}};\
-                 const operation = crypto.subtle.{method};\
+                "(async function () {{ {setup} const operation = crypto.subtle.{method};\
                  try {{ await {invocation}; }} catch (error) {{ console.log('caught'); }} console.log('escaped'); }})();"
             ));
             for v8_profile in [false, true] {
@@ -5159,4 +5168,550 @@ fn ecdsa_generated_public_key_extractability_is_not_declassification() {
         assert_eq!(recorder.finish_execution().unwrap().len(), 1);
         assert_accounting(&core);
     }
+}
+
+// RFC 5903 section 8.1 supplies independent P-256 ECDH inputs and shared X.
+// These fixtures also run against Node; they do not obtain expected secrets
+// from the native implementation or apply a hash/KDF to the curve output.
+const ECDH_HELPERS: &str = r#"
+const dhAlgorithm = {name:'ECDH',namedCurve:'P-256'};
+const dhA = {
+  d:'c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433',
+  x:'dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c3772581180',
+  y:'5271a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3'
+};
+const dhB = {
+  d:'c6ef9c5d78ae012a011164acb397ce2088685d8f06bf9be0b283ab46476bee53',
+  x:'d12dfb5289c8d4f81208b70270398c342296970a0bccb74c736fc7554494bf63',
+  y:'56fbf3ca366cc23e8157854c13c58d6aac23f046ada30f8353e74f33039872ab'
+};
+const dhSecret = 'd6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de';
+function dhRaw(pair) { return '04' + pair.x + pair.y; }
+function dhSpki(pair) { return '3059301306072a8648ce3d020106082a8648ce3d030107034200' + dhRaw(pair); }
+function dhPkcs8(pair) {
+  return '308193020100301306072a8648ce3d020106082a8648ce3d030107047930770201010420' +
+    pair.d + 'a00a06082a8648ce3d030107a144034200' + dhRaw(pair);
+}
+function dhBase64url(value) {
+  let text = '';
+  for (const byte of new Uint8Array(value)) text += String.fromCharCode(byte);
+  return btoa(text).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function dhJwk(pair, isPrivate, usages = ['deriveBits','deriveKey']) {
+  const key = {kty:'EC',crv:'P-256',x:dhBase64url(unhex(pair.x)),y:dhBase64url(unhex(pair.y)),
+    ext:true,key_ops:isPrivate ? usages.slice() : []};
+  if (isPrivate) key.d = dhBase64url(unhex(pair.d));
+  return key;
+}
+async function dhKeys(pair, extractable = true, usages = ['deriveBits','deriveKey']) {
+  return {
+    privateKey:await crypto.subtle.importKey('pkcs8',unhex(dhPkcs8(pair)),dhAlgorithm,extractable,usages),
+    publicKey:await crypto.subtle.importKey('raw',unhex(dhRaw(pair)),dhAlgorithm,extractable,[])
+  };
+}
+"#;
+
+fn ecdh_public_case(source: &str, expected: &[&str]) {
+    public_case(&format!("{ECDH_HELPERS}\n{source}"), expected);
+}
+
+const ECDH_VECTORS: &str = r#"
+(async function () {
+  const subtle = crypto.subtle, a = await dhKeys(dhA), b = await dhKeys(dhB);
+  check(hex(await subtle.deriveBits({name:'ECDH',public:b.publicKey},a.privateKey,256)) === dhSecret,
+    'RFC5903 initiator shared secret');
+  check(hex(await subtle.deriveBits({name:'eCdH',public:a.publicKey},b.privateKey)) === dhSecret,
+    'RFC5903 responder agreement and omitted length');
+  for (const [privateFormat,privateData] of [['pkcs8',unhex(dhPkcs8(dhA))],['jwk',dhJwk(dhA,true)]]) {
+    const base = await subtle.importKey(privateFormat,privateData,dhAlgorithm,false,['deriveBits']);
+    for (const [format,data] of [
+      ['raw',unhex(dhRaw(dhB))],['raw',unhex('03'+dhB.x)],
+      ['spki',unhex(dhSpki(dhB))],['jwk',dhJwk(dhB,false)]
+    ]) {
+      const peer = await subtle.importKey(format,data,dhAlgorithm,false,[]);
+      check(peer.usages.length === 0 && peer.extractable === false,'peer needs no usages or extractability');
+      check(hex(await subtle.deriveBits({name:'ECDH',public:peer},base,null)) === dhSecret,
+        'validated native key formats agree on complete un-hashed secret');
+    }
+  }
+  for (const [length,expected] of [
+    [undefined,dhSecret],[null,dhSecret],[0,''],[1,'80'],[7,'d6'],[8,'d6'],[9,'d680'],
+    [127,'d6840f6b42f6edafd13116e0e1256520'],[128,dhSecret.slice(0,32)],
+    [253,dhSecret.slice(0,62)+'d8'],[255,dhSecret],[256,dhSecret],['9','d680'],[1.9,'80'],[false,'']
+  ]) {
+    check(hex(await subtle.deriveBits({name:'ECDH',public:b.publicKey},a.privateKey,length)) === expected,
+      'bit-length truncation preserves high bits and clears unused low bits: '+length);
+  }
+  await rejectsCrypto(() => subtle.deriveBits({name:'ECDH',public:b.publicKey},a.privateKey,257),
+    'OperationError','curve output cannot be extended');
+  for (const length of [-1,NaN,Infinity,4294967296]) {
+    await rejectsCrypto(() => subtle.deriveBits({name:'ECDH',public:b.publicKey},a.privateKey,length),
+      'TypeError','length uses an enforced unsigned integer range');
+  }
+  // Scalar 1 and independently computed point 379*G expose leading-zero loss.
+  const one = {d:'00'.repeat(31)+'01',
+    x:'6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296',
+    y:'4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5'};
+  const point = '04005543894af3d00ed7d740abdbd75c96b06877b787db5f70eea78b90a8d7c00a' +
+    'bb4c85a3d8ea29efaafa24406912dd84d5b14dc32bf656ef6c6bd58a5d943f92';
+  const base = (await dhKeys(one,false,['deriveBits'])).privateKey;
+  const peer = await subtle.importKey('raw',unhex(point),dhAlgorithm,false,[]);
+  check(hex(await subtle.deriveBits({name:'ECDH',public:peer},base,256)) === point.slice(2,66),
+    'shared X is exactly 32 bytes including its leading zero');
+  console.log('ECDH matches RFC5903 in both directions and preserves exact bit lengths and leading zeros');
+})();
+"#;
+
+#[test]
+fn ecdh_known_answers_cover_key_formats_bit_lengths_and_leading_zeroes() {
+    ecdh_public_case(
+        ECDH_VECTORS,
+        &["ECDH matches RFC5903 in both directions and preserves exact bit lengths and leading zeros"],
+    );
+}
+
+const ECDH_DERIVED_KEYS: &str = r#"
+(async function () {
+  const subtle = crypto.subtle;
+  const a = await dhKeys(dhA,false,['deriveKey']), b = await dhKeys(dhB,false,['deriveKey']);
+  const fromA = {name:'ECDH',public:b.publicKey}, fromB = {name:'ECDH',public:a.publicKey};
+  const message = new TextEncoder().encode('independent peers agree'), params = {name:'AES-GCM',iv:new Uint8Array(12)};
+  for (const length of [128,192,256]) {
+    const key = await subtle.deriveKey(fromA,a.privateKey,{name:'AES-GCM',length},true,['encrypt']);
+    check(key.type === 'secret' && key.algorithm.name === 'AES-GCM' && key.algorithm.length === length &&
+      key.usages.join(',') === 'encrypt' && key.extractable === true,'derived target metadata and usages');
+    check(hex(await subtle.exportKey('raw',key)) === dhSecret.slice(0,length/4),'deriveKey takes the exact shared-secret prefix');
+    const peerKey = await subtle.deriveKey(fromB,b.privateKey,{name:'AES-GCM',length},false,['decrypt']);
+    const ciphertext = await subtle.encrypt(params,key,message);
+    check(hex(await subtle.decrypt(params,peerKey,ciphertext)) === hex(message),'derived AES keys are operational across peers');
+    await rejectsCrypto(() => subtle.encrypt(params,peerKey,message),'InvalidAccessError','derived target usages are enforced');
+    await rejectsCrypto(() => subtle.exportKey('raw',peerKey),'InvalidAccessError','derived target nonextractability is enforced');
+  }
+  const hmac = await subtle.deriveKey(fromA,a.privateKey,{name:'HMAC',hash:'SHA-256',length:128},true,['sign']);
+  check(hex(await subtle.exportKey('raw',hmac)) === dhSecret.slice(0,32),'HMAC derivation does not hash the ECDH secret');
+  const verifier = await subtle.importKey('raw',unhex(dhSecret.slice(0,32)),{name:'HMAC',hash:'SHA-256'},false,['verify']);
+  check(await subtle.verify('HMAC',verifier,await subtle.sign('HMAC',hmac,message),message),'derived HMAC key is functional');
+  for (const name of ['HKDF','PBKDF2']) {
+    const derivedBase = await subtle.deriveKey(fromA,a.privateKey,name,false,['deriveKey']);
+    const referenceBase = await subtle.importKey('raw',unhex(dhSecret),name,false,['deriveKey']);
+    const params = {name,hash:'SHA-256',salt:new Uint8Array([1]),info:new Uint8Array([2]),iterations:2};
+    const target = {name:'AES-GCM',length:128};
+    const derived = await subtle.deriveKey(params,derivedBase,target,true,['encrypt']);
+    const reference = await subtle.deriveKey(params,referenceBase,target,true,['encrypt']);
+    check(hex(await subtle.exportKey('raw',derived)) === hex(await subtle.exportKey('raw',reference)),
+      'ECDH can feed the full shared secret into an explicit '+name+' derivation');
+    await rejectsCrypto(() => subtle.exportKey('raw',derivedBase),'InvalidAccessError','derived KDF base remains nonextractable');
+  }
+  await rejectsCrypto(() => subtle.deriveBits(fromA,a.privateKey,8),'InvalidAccessError','deriveKey does not grant deriveBits');
+  const onlyBits = (await dhKeys(dhA,false,['deriveBits'])).privateKey;
+  await rejectsCrypto(() => subtle.deriveKey(fromA,onlyBits,{name:'AES-GCM',length:128},false,['encrypt']),
+    'InvalidAccessError','deriveBits does not grant deriveKey');
+  await rejectsCrypto(() => subtle.deriveKey(fromA,a.privateKey,{name:'HMAC',hash:'SHA-256'},true,['sign']),
+    'OperationError','default HMAC key length cannot exceed the shared secret');
+  await rejectsCrypto(() => subtle.deriveKey(fromA,a.privateKey,dhAlgorithm,true,['deriveBits']),
+    'NotSupportedError','ECDH is not a derived-key target with a key length');
+  console.log('ECDH derives usable AES and HMAC keys with independent target policy and no implicit KDF');
+})();
+"#;
+
+#[test]
+fn ecdh_derive_key_uses_shared_secret_prefix_and_enforces_target_policy() {
+    ecdh_public_case(
+        ECDH_DERIVED_KEYS,
+        &["ECDH derives usable AES and HMAC keys with independent target policy and no implicit KDF"],
+    );
+}
+
+const ECDH_POLICY: &str = r#"
+(async function () {
+  const subtle = crypto.subtle, a = await dhKeys(dhA), b = await dhKeys(dhB);
+  for (const usages of [[],['sign'],['verify'],['deriveBits','encrypt']]) {
+    await rejectsCrypto(() => subtle.generateKey(dhAlgorithm,true,usages),'SyntaxError','invalid ECDH pair usages');
+  }
+  for (const [format,data,usages] of [
+    ['raw',unhex(dhRaw(dhB)),['deriveBits']],['spki',unhex(dhSpki(dhB)),['deriveKey']],
+    ['pkcs8',unhex(dhPkcs8(dhA)),[]],['pkcs8',unhex(dhPkcs8(dhA)),['sign']]
+  ]) {
+    await rejectsCrypto(() => subtle.importKey(format,data,dhAlgorithm,true,usages),'SyntaxError','key-type usage restrictions');
+  }
+  const signingAlgorithm = {name:'ECDSA',namedCurve:'P-256'};
+  const signer = await subtle.importKey('pkcs8',unhex(dhPkcs8(dhA)),signingAlgorithm,true,['sign']);
+  const verifier = await subtle.importKey('raw',unhex(dhRaw(dhB)),signingAlgorithm,true,['verify']);
+  for (const [base,peer] of [
+    [a.privateKey,b.privateKey],[a.privateKey,verifier],[a.publicKey,b.publicKey],[signer,b.publicKey]
+  ]) {
+    await rejectsCrypto(() => subtle.deriveBits({name:'ECDH',public:peer},base,0),
+      'InvalidAccessError','even empty derivation authenticates both key roles and algorithms');
+  }
+  for (const peer of [{},Object.create(CryptoKey.prototype),new Proxy(b.publicKey,{})]) {
+    await rejectsCrypto(() => subtle.deriveBits({name:'ECDH',public:peer},a.privateKey,8),
+      'TypeError','public dictionary member requires an authentic CryptoKey');
+  }
+  await rejectsCrypto(() => subtle.sign({name:'ECDSA',hash:'SHA-256'},a.privateKey,new Uint8Array()),
+    'InvalidAccessError','ECDH private scalar does not grant signing authority');
+  await rejectsCrypto(() => subtle.verify({name:'ECDSA',hash:'SHA-256'},b.publicKey,new Uint8Array(64),new Uint8Array()),
+    'InvalidAccessError','ECDH point does not grant signature verification authority');
+  for (const alg of ['ECDH-ES','ES256','unregistered-JWK-alg']) {
+    const jwk = dhJwk(dhA,true); jwk.alg = alg; jwk.use = 'enc';
+    const base = await subtle.importKey('jwk',jwk,dhAlgorithm,false,['deriveBits']);
+    check(hex(await subtle.deriveBits({name:'ECDH',public:b.publicKey},base,256)) === dhSecret,
+      'ECDH JWK alg is not a signature algorithm constraint');
+  }
+  for (const use of ['sig','enc','unregistered-use']) {
+    const jwk = dhJwk(dhB,false); jwk.use = use;
+    const peer = await subtle.importKey('jwk',jwk,dhAlgorithm,false,[]);
+    check(hex(await subtle.deriveBits({name:'ECDH',public:peer},a.privateKey,8)) === 'd6',
+      'an unused public JWK does not require a use value');
+  }
+  for (const changes of [{use:'sig'},{ext:false},{key_ops:['sign']},{d:dhBase64url(unhex(dhB.d))}]) {
+    await rejectsCrypto(() => subtle.importKey('jwk',Object.assign(dhJwk(dhA,true),changes),dhAlgorithm,true,['deriveBits']),
+      'DataError','private JWK validates material and requested authority');
+  }
+  const hidden = (await dhKeys(dhA,false,['deriveBits'])).privateKey;
+  hidden.algorithm.name = 'ECDSA'; hidden.algorithm.namedCurve = 'P-384'; hidden.usages.push('deriveKey');
+  Object.defineProperties(hidden,{extractable:{value:true},type:{value:'public'}});
+  await rejectsCrypto(() => subtle.exportKey('jwk',hidden),'InvalidAccessError','guest properties cannot release native material');
+  await rejectsCrypto(() => subtle.deriveKey({name:'ECDH',public:b.publicKey},hidden,{name:'AES-GCM',length:128},false,['encrypt']),
+    'InvalidAccessError','guest usages cannot grant a distinct derivation operation');
+  const poison = () => {throw new Error('guest key metadata was consulted');};
+  Object.defineProperties(a.privateKey,{algorithm:{get:poison},usages:{get:poison},type:{get:poison},extractable:{get:poison}});
+  Object.defineProperties(b.publicKey,{algorithm:{get:poison},usages:{get:poison},type:{get:poison},extractable:{get:poison}});
+  check(hex(await subtle.deriveBits({name:'ECDH',public:b.publicKey},a.privateKey,256)) === dhSecret,
+    'both native key slots ignore guest metadata getters');
+  console.log('ECDH authenticates independent key roles usages algorithms and immutable native authority');
+})();
+"#;
+
+#[test]
+fn ecdh_policy_separates_signing_and_derivation_and_rejects_metadata_forgery() {
+    ecdh_public_case(
+        ECDH_POLICY,
+        &["ECDH authenticates independent key roles usages algorithms and immutable native authority"],
+    );
+}
+
+const ECDH_LIFECYCLE: &str = r#"
+(async function () {
+  const subtle = crypto.subtle, a = await dhKeys(dhA), b = await dhKeys(dhB);
+  const cloned = structuredClone({base:a.privateKey,alias:a.privateKey,peer:b.publicKey});
+  check(cloned.base === cloned.alias && cloned.base !== a.privateKey && cloned.peer !== b.publicKey,
+    'structured clone preserves aliases with distinct native keys');
+  check(hex(await subtle.deriveBits({name:'ECDH',public:cloned.peer},cloned.base,256)) === dhSecret,
+    'cloned native key material and algorithm remain functional');
+  check(hex(await subtle.exportKey('raw',cloned.peer)) === dhRaw(dhB),'raw public export');
+  check(hex(await subtle.exportKey('spki',cloned.peer)) === dhSpki(dhB),'SPKI public export');
+  for (const key of [cloned.base,cloned.peer]) {
+    const jwk = await subtle.exportKey('jwk',key);
+    check(jwk.kty === 'EC' && jwk.crv === 'P-256' && jwk.alg === undefined && jwk.ext === true,
+      'ECDH JWK does not invent an ES256 signature algorithm');
+    check(jwk.key_ops.length === (key.type === 'private' ? 2 : 0),'JWK exports the native per-role usages');
+  }
+  for (const name of ['AES-GCM','AES-KW']) {
+    const wrapper = await subtle.importKey('raw',unhex('000102030405060708090a0b0c0d0e0f'),name,false,['wrapKey','unwrapKey']);
+    const params = name === 'AES-GCM' ? {name,iv:new Uint8Array(12)} : {name};
+    const entries = name === 'AES-GCM' ?
+      [['raw',b.publicKey],['spki',b.publicKey],['pkcs8',a.privateKey],['jwk',b.publicKey],['jwk',a.privateKey]] :
+      [['jwk',b.publicKey],['jwk',a.privateKey]];
+    for (const [format,key] of entries) {
+      const isPrivate = key.type === 'private', usages = isPrivate ? ['deriveBits'] : [];
+      const wrapped = await subtle.wrapKey(format,key,wrapper,params);
+      const restored = await subtle.unwrapKey(format,wrapped,wrapper,params,dhAlgorithm,false,usages);
+      const base = isPrivate ? restored : a.privateKey, peer = isPrivate ? b.publicKey : restored;
+      check(hex(await subtle.deriveBits({name:'ECDH',public:peer},base,256)) === dhSecret,
+        'unwrapped key retains its ECDH role and usable material');
+      await rejectsCrypto(() => subtle.exportKey('jwk',restored),'InvalidAccessError','unwrap preserves requested extractability');
+    }
+    const savedStringify = JSON.stringify, savedParse = JSON.parse;
+    const poison = () => {throw new Error('private ECDH JWK reached guest serialization hooks');};
+    let restored;
+    JSON.stringify = poison; JSON.parse = poison; Object.prototype.toJSON = poison;
+    try {
+      const wrapped = await subtle.wrapKey('jwk',a.privateKey,wrapper,params);
+      restored = await subtle.unwrapKey('jwk',wrapped,wrapper,params,dhAlgorithm,false,['deriveBits']);
+    } finally {
+      JSON.stringify = savedStringify; JSON.parse = savedParse; delete Object.prototype.toJSON;
+    }
+    check(hex(await subtle.deriveBits({name:'ECDH',public:b.publicKey},restored,256)) === dhSecret,
+      'wrapped private scalar never reaches guest JSON hooks');
+  }
+  console.log('ECDH formats clones and authenticated wrapping preserve usable private material and policy');
+})();
+"#;
+
+#[test]
+fn ecdh_formats_clones_and_wrapping_preserve_key_roles_and_opaque_material() {
+    ecdh_public_case(
+        ECDH_LIFECYCLE,
+        &["ECDH formats clones and authenticated wrapping preserve usable private material and policy"],
+    );
+}
+
+const ECDH_SNAPSHOTS: &str = r#"
+(async function () {
+  const subtle = crypto.subtle, a = await dhKeys(dhA), b = await dhKeys(dhB), trace = [];
+  let peer = b.publicKey;
+  const source = {get name(){trace.push('source:name');return 'ECDH';},
+    get public(){trace.push('source:public');return peer;},
+    get hash(){throw new Error('unregistered ECDH hash getter');},
+    get namedCurve(){throw new Error('unregistered ECDH derive curve getter');}};
+  const target = {get name(){trace.push('target:name');peer = a.publicKey;return 'AES-GCM';},
+    get length(){trace.push('target:length');return 128;}};
+  const key = await subtle.deriveKey(source,a.privateKey,target,true,['encrypt']);
+  check(trace.join(',') === 'source:name,source:public,target:name,target:name,target:length',
+    'peer snapshot precedes both target normalizations');
+  check(hex(await subtle.exportKey('raw',key)) === dhSecret.slice(0,32),'target getters cannot replace captured peer');
+  let targetReads = 0;
+  const unread = {get name(){targetReads++;throw new Error('target should not be observed');}};
+  await rejectsCrypto(() => subtle.deriveKey({name:'ECDH',public:{}},a.privateKey,unread,true,['encrypt']),
+    'TypeError','peer brand conversion precedes target normalization');
+  check(targetReads === 0,'invalid peer prevents target getters');
+  const bytes = new Uint8Array(69); bytes.set(unhex(dhRaw(dhB)),2);
+  const pending = subtle.importKey('raw',new DataView(bytes.buffer,2,65),
+    {name:'ECDH',namedCurve:{toString(){return 'P-256';}},get public(){throw new Error('unregistered import peer');}},false,[]);
+  bytes.fill(0);
+  const imported = await pending;
+  check(hex(await subtle.deriveBits({name:'ECDH',public:imported},a.privateKey,256)) === dhSecret,
+    'import snapshots the selected BufferSource range before returning');
+  const jwk = dhJwk(dhA,true), importedJwk = subtle.importKey('jwk',jwk,dhAlgorithm,false,['deriveBits']);
+  jwk.d = 'bad'; jwk.x = 'bad'; jwk.key_ops.length = 0;
+  check(hex(await subtle.deriveBits({name:'ECDH',public:b.publicKey},await importedJwk,256)) === dhSecret,
+    'JWK scalar and usage snapshots are independent of later mutation');
+  const params = {name:'ECDH',public:b.publicKey}, deriving = subtle.deriveBits(params,a.privateKey,256);
+  params.public = a.publicKey;
+  check(hex(await deriving) === dhSecret,'pending completion retains the peer used at invocation');
+  const marker = {identity:'ECDH peer conversion'};
+  await subtle.deriveBits({name:'ECDH',get public(){throw marker;}},a.privateKey,8).then(
+    () => {throw new Error('throwing peer getter fulfilled');},
+    error => check(error === marker,'peer getter rejection preserves identity')
+  );
+  const algMarker = {identity:'ECDH JWK algorithm conversion'}, converted = dhJwk(dhA,true);
+  converted.alg = {toString(){throw algMarker;}};
+  await subtle.importKey('jwk',converted,dhAlgorithm,false,['deriveBits']).then(
+    () => {throw new Error('throwing alg conversion fulfilled');},
+    error => check(error === algMarker,'ignored JWK alg still undergoes dictionary conversion')
+  );
+  console.log('ECDH captures peer identity before target getters and preserves input snapshots and thrown values');
+})();
+"#;
+
+#[test]
+fn ecdh_normalization_captures_peer_before_target_getters_and_preserves_rejections() {
+    ecdh_public_case(
+        ECDH_SNAPSHOTS,
+        &["ECDH captures peer identity before target getters and preserves input snapshots and thrown values"],
+    );
+}
+
+const GENERATED_ECDH_MATERIAL: &str = r#"
+async function generatedEcdhMaterial() {
+  const peer = await dhKeys(dhB,false), message = new TextEncoder().encode('generated exchange');
+  const cipher = {name:'AES-GCM',iv:new Uint8Array(12)};
+  for (const extractable of [true,false]) {
+    const pair = await crypto.subtle.generateKey(dhAlgorithm,extractable,['deriveBits','deriveKey','deriveBits']);
+    check(pair.privateKey instanceof CryptoKey && pair.publicKey instanceof CryptoKey &&
+      pair.privateKey !== pair.publicKey,'generated native key pair has independent roles');
+    check(pair.privateKey.type === 'private' && pair.publicKey.type === 'public' &&
+      pair.privateKey.algorithm.name === 'ECDH' && pair.publicKey.algorithm.namedCurve === 'P-256',
+      'generated algorithm and curve metadata');
+    check(pair.privateKey.extractable === extractable && pair.publicKey.extractable === true &&
+      pair.privateKey.usages.length === 2 && pair.privateKey.usages.includes('deriveBits') &&
+      pair.privateKey.usages.includes('deriveKey') && pair.publicKey.usages.length === 0,
+      'generated private authority and independent public extractability');
+    const raw = await crypto.subtle.exportKey('raw',structuredClone(pair.publicKey));
+    check(raw.byteLength === 65 && new Uint8Array(raw)[0] === 4,'generated public point is uncompressed');
+    const publicKey = await crypto.subtle.importKey('raw',raw,dhAlgorithm,false,[]);
+    const fromA = {name:'ECDH',public:peer.publicKey}, fromB = {name:'ECDH',public:publicKey};
+    const agreement = await crypto.subtle.deriveBits(fromA,structuredClone(pair.privateKey),256);
+    check(hex(agreement) === hex(await crypto.subtle.deriveBits(fromB,peer.privateKey,256)),
+      'generated scalar and point agree with an independent peer');
+    const encryptor = await crypto.subtle.deriveKey(fromA,pair.privateKey,{name:'AES-GCM',length:256},false,['encrypt']);
+    const decryptor = await crypto.subtle.deriveKey(fromB,peer.privateKey,{name:'AES-GCM',length:256},false,['decrypt']);
+    check(hex(await crypto.subtle.decrypt(cipher,decryptor,await crypto.subtle.encrypt(cipher,encryptor,message))) === hex(message),
+      'generated exchange derives operational cross-peer AES keys');
+    if (extractable) {
+      const encoded = await crypto.subtle.exportKey('pkcs8',pair.privateKey);
+      const restored = await crypto.subtle.importKey('pkcs8',encoded,dhAlgorithm,false,['deriveBits']);
+      check(hex(await crypto.subtle.deriveBits(fromA,restored,256)) === hex(agreement),
+        'generated private PKCS8 roundtrip preserves the agreed secret');
+    } else {
+      await rejectsCrypto(() => crypto.subtle.exportKey('pkcs8',pair.privateKey),'InvalidAccessError',
+        'generated private nonextractability survives functional derivation');
+    }
+  }
+  return 'ECDH generated';
+}
+"#;
+
+
+#[test]
+fn ecdh_generation_rejection_sampling_and_key_agreement_replay_without_live_entropy() {
+    let module = lower(&format!(
+        "{ECDH_HELPERS}\n{GENERATED_ECDH_MATERIAL}\ngeneratedEcdhMaterial();"
+    ));
+    let material = vec![
+        vec![0; 32],
+        hex::decode("c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433")
+            .unwrap(),
+        hex::decode("c6ef9c5d78ae012a011164acb397ce2088685d8f06bf9be0b283ab46476bee53")
+            .unwrap(),
+    ];
+    for v8_profile in [false, true] {
+        let provider = Arc::new(ScriptedRandomHostIo::bytes(material.clone()));
+        let recorder = recording();
+        let mut core = InterpreterCore::new(config(v8_profile, true), "web-crypto-ecdh-generation");
+        core.set_gc_stress_interval(Some(7));
+        core.set_host_io(provider.clone(), Some(recorder.clone()));
+        let result = core.execute(&module).expect("ECDH generation and agreement complete");
+        assert_fulfilled_crypto_result(&core, &result.value, "ECDH generated");
+        assert!(result.console_output.is_empty());
+        assert_eq!(provider.calls.load(Ordering::Acquire), 3);
+        assert_accounting(&core);
+        let entries = recorder.finish_execution().unwrap();
+        let expected: Vec<_> = material
+            .iter()
+            .map(|bytes| {
+                (
+                    HostIoRequest::RandomRead { byte_len: 32 },
+                    Ok(HostIoResponse::RandomRead { bytes: bytes.clone() }),
+                )
+            })
+            .collect();
+        assert_eq!(entries, expected);
+        let never = Arc::new(ScriptedRandomHostIo::never());
+        let replay = Arc::new(InMemoryHostIoTranscript::replaying(entries.clone()));
+        replay.begin_execution().unwrap();
+        let mut replayed = InterpreterCore::new(config(v8_profile, true), "web-crypto-ecdh-replay");
+        replayed.set_gc_stress_interval(Some(7));
+        replayed.set_host_io(never.clone(), Some(replay.clone()));
+        let outcome = replayed.execute(&module).expect("ECDH generation and agreement replay");
+        assert_fulfilled_crypto_result(&replayed, &outcome.value, "ECDH generated");
+        assert!(outcome.console_output.is_empty());
+        assert_eq!(never.calls.load(Ordering::Acquire), 0);
+        assert_eq!(replay.finish_execution().unwrap(), entries);
+        assert_eq!(outcome.instructions_executed, result.instructions_executed);
+        assert_accounting(&replayed);
+    }
+}
+
+#[test]
+fn ecdh_generation_authority_and_entropy_cancellation_cannot_be_caught_by_guest_code() {
+    let module = lower(
+        "try {
+          crypto.subtle.generateKey({name:'ECDH',namedCurve:'P-256'},true,['deriveBits'])
+            .catch(() => console.log('promise caught'));
+        } catch (error) { console.log('caught'); }
+        console.log('continued');",
+    );
+    for v8_profile in [false, true] {
+        for cancel in [false, true] {
+            let token = CancellationToken::new();
+            let mut settings = config(v8_profile, cancel);
+            settings.checkpoint_density = 1;
+            settings.cancellation_token = Some(token.clone());
+            let mut provider = if cancel {
+                ScriptedRandomHostIo::bytes([vec![0x55; 32]])
+            } else {
+                ScriptedRandomHostIo::never()
+            };
+            if cancel {
+                provider.cancel_on_read = Some(token);
+            }
+            let provider = Arc::new(provider);
+            let recorder = recording();
+            let mut core = InterpreterCore::new(settings, "web-crypto-ecdh-host-fatal");
+            core.set_gc_stress_interval(Some(7));
+            core.set_host_io(provider.clone(), Some(recorder.clone()));
+            let error = core
+                .execute(&module)
+                .expect_err("ECDH host failure must not become a guest rejection");
+            if cancel {
+                assert!(matches!(error, InterpreterError::Cancelled), "{error}");
+            } else {
+                assert!(matches!(error, InterpreterError::CapabilityDenied { .. }), "{error}");
+            }
+            assert!(core.console_output().is_empty());
+            assert_eq!(provider.calls.load(Ordering::Acquire), usize::from(cancel));
+            assert_eq!(recorder.finish_execution().unwrap().len(), usize::from(cancel));
+            assert_accounting(&core);
+        }
+    }
+}
+
+#[test]
+fn ecdh_base_peer_empty_output_derived_keys_and_rejections_keep_secret_provenance() {
+    for (secret, operation) in [
+        (
+            "c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433",
+            "const jwk = dhJwk(dhA,true); jwk.d = dhBase64url(unhex(secret));
+             const base = await crypto.subtle.importKey('jwk',jwk,dhAlgorithm,false,['deriveBits']);
+             const peer = (await dhKeys(dhB,false)).publicKey;
+             console.log(hex(await crypto.subtle.deriveBits({name:'ECDH',public:peer},base,256)));",
+        ),
+        (
+            "04d12dfb5289c8d4f81208b70270398c342296970a0bccb74c736fc7554494bf6356fbf3ca366cc23e8157854c13c58d6aac23f046ada30f8353e74f33039872ab",
+            "const base = (await dhKeys(dhA,false)).privateKey;
+             const peer = await crypto.subtle.importKey('raw',unhex(secret),dhAlgorithm,false,[]);
+             console.log((await crypto.subtle.deriveBits({name:'ECDH',public:peer},base,0)).byteLength);",
+        ),
+        (
+            "c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433",
+            "const jwk = dhJwk(dhA,true); jwk.d = dhBase64url(unhex(secret));
+             const base = await crypto.subtle.importKey('jwk',jwk,dhAlgorithm,false,['deriveKey']);
+             const peer = (await dhKeys(dhB,false)).publicKey;
+             const key = await crypto.subtle.deriveKey({name:'ECDH',public:peer},base,{name:'AES-GCM',length:128},true,['encrypt']);
+             console.log(hex(await crypto.subtle.exportKey('raw',key)));",
+        ),
+        (
+            "04d12dfb5289c8d4f81208b70270398c342296970a0bccb74c736fc7554494bf6356fbf3ca366cc23e8157854c13c58d6aac23f046ada30f8353e74f33039872ab",
+            "const base = (await dhKeys(dhA,false)).privateKey;
+             const peer = await crypto.subtle.importKey('raw',unhex(secret),dhAlgorithm,false,[]);
+             await crypto.subtle.deriveBits({name:'ECDH',public:peer},base,257).catch(error => console.log(error.name));",
+        ),
+    ] {
+        let module = lower_with_secret_key_input(&format!(
+            "{ECDH_HELPERS}\nconst secret = '__web_crypto_key_secret__'; (async function () {{ {operation} }})();"
+        ));
+        for v8_profile in [false, true] {
+            let provider = Arc::new(ScriptedRandomHostIo::never());
+            let recorder = recording();
+            let mut core = InterpreterCore::new(config(v8_profile, false), "web-crypto-ecdh-secret");
+            core.seed_register(255, Value::str(secret)).unwrap();
+            core.set_register_label(255, Label::Secret).unwrap();
+            core.set_gc_stress_interval(Some(7));
+            core.set_host_io(provider.clone(), Some(recorder.clone()));
+            let error = core
+                .execute(&module)
+                .expect_err("ECDH outputs and validation errors cannot declassify either key");
+            assert!(
+                matches!(&error, InterpreterError::CapabilityDenied { capability }
+                    if capability == "console:log:confidentiality"),
+                "{error}"
+            );
+            assert!(core.console_output().is_empty());
+            assert_eq!(provider.calls.load(Ordering::Acquire), 0);
+            assert!(recorder.finish_execution().unwrap().is_empty());
+            assert_accounting(&core);
+        }
+    }
+}
+
+#[test]
+fn ecdh_supported_curve_and_private_export_boundaries_are_explicit() {
+    ecdh_public_case(
+        r#"(async function () {
+          for (const namedCurve of ['P-384','P-521','secp256k1']) {
+            await rejectsCrypto(() => crypto.subtle.generateKey({name:'ECDH',namedCurve},true,['deriveBits']),
+              'NotSupportedError','unimplemented ECDH curve rejects before entropy');
+          }
+          const keys = await dhKeys(dhA);
+          for (const format of ['raw','spki']) {
+            await rejectsCrypto(() => crypto.subtle.exportKey(format,keys.privateKey),
+              'InvalidAccessError','private scalar cannot be exported in a public-only format');
+          }
+          await rejectsCrypto(() => crypto.subtle.exportKey('pkcs8',keys.publicKey),
+            'InvalidAccessError','public ECDH point has no private encoding');
+          console.log('ECDH supported curve and native export formats are explicit');
+        })();"#,
+        &["ECDH supported curve and native export formats are explicit"],
+    );
 }

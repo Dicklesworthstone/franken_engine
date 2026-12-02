@@ -73,6 +73,11 @@ const cases = [
   ['ECDSA_POLICY', ['ECDSA validates curves material usages and immutable CryptoKey authority']],
   ['ECDSA_WRAPPING', ['ECDSA wrapping preserves private key policy and validates both JWK coordinates']],
   ['ECDSA_SNAPSHOTS', ['ECDSA normalizes registered parameters and snapshots native inputs after getters']],
+  ['ECDH_VECTORS', ['ECDH matches RFC5903 in both directions and preserves exact bit lengths and leading zeros']],
+  ['ECDH_DERIVED_KEYS', ['ECDH derives usable AES and HMAC keys with independent target policy and no implicit KDF']],
+  ['ECDH_POLICY', ['ECDH authenticates independent key roles usages algorithms and immutable native authority']],
+  ['ECDH_LIFECYCLE', ['ECDH formats clones and authenticated wrapping preserve usable private material and policy']],
+  ['ECDH_SNAPSHOTS', ['ECDH captures peer identity before target getters and preserves input snapshots and thrown values']],
   ['PBKDF_VECTORS', ['PBKDF2 independent vectors cover every hash empty inputs and multiple blocks']],
   ['HKDF_VECTORS', ['HKDF RFC5869 and independent hash vectors cover empty inputs and expansion limit']],
   ['KDF_KEY_LIFECYCLE', ['KDF raw-only base keys preserve private material usages and clone identity']],
@@ -100,7 +105,8 @@ function run(name, body, expected, goal = 'commonjs') {
 }
 for (const [name, expected] of cases) {
   const prefix = name.startsWith('ED25519_') ? fixtures.get('ED25519_HELPERS') + '\n' :
-    name.startsWith('ECDSA_') ? fixtures.get('ECDSA_HELPERS') + '\n' : '';
+    name.startsWith('ECDSA_') ? fixtures.get('ECDSA_HELPERS') + '\n' :
+    name.startsWith('ECDH_') ? fixtures.get('ECDH_HELPERS') + '\n' : '';
   run(name, prefix + fixtures.get(name), expected);
 }
 
@@ -125,6 +131,11 @@ run('GENERATED_ECDSA_MATERIAL', fixtures.get('ECDSA_HELPERS') + '\n' +
   fixtures.get('GENERATED_ECDSA_MATERIAL') +
   '\ngeneratedEcdsaMaterial().then(() => console.log("ECDSA key pair generation and private roundtrip"));',
   ['ECDSA key pair generation and private roundtrip']);
+
+run('GENERATED_ECDH_MATERIAL', fixtures.get('ECDH_HELPERS') + '\n' +
+  fixtures.get('GENERATED_ECDH_MATERIAL') +
+  '\ngeneratedEcdhMaterial().then(() => console.log("ECDH key pair generation and private agreement"));',
+  ['ECDH key pair generation and private agreement']);
 
 for (const [name, goal] of [['MODULE_CJS', 'commonjs'], ['MODULE_ESM', 'module']]) {
   const source = fixtures.get(name) + '\n' + fixtures.get('MODULE_IDENTITIES') +

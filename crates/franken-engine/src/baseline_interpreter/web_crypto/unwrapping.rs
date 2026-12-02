@@ -604,9 +604,18 @@ impl InterpreterCore {
                 scratch,
             );
         }
-        if matches!(parameters, WebCryptoImportParameters::EcdsaP256) {
-            return self.finish_web_crypto_ecdsa_jwk_import(
-                super::ecdsa::EcdsaJwk {
+        if matches!(
+            parameters,
+            WebCryptoImportParameters::EcdsaP256 | WebCryptoImportParameters::EcdhP256
+        ) {
+            let algorithm = if matches!(parameters, WebCryptoImportParameters::EcdsaP256) {
+                super::ecdsa::P256KeyAlgorithm::Ecdsa
+            } else {
+                super::ecdsa::P256KeyAlgorithm::Ecdh
+            };
+            return self.finish_web_crypto_p256_jwk_import(
+                algorithm,
+                super::ecdsa::P256Jwk {
                     key_type: jwk.key_type.as_ref().and_then(PrivateText::as_str),
                     curve: jwk.curve.as_ref().and_then(PrivateText::as_str),
                     x: jwk.public_material.as_ref().and_then(PrivateText::as_str),

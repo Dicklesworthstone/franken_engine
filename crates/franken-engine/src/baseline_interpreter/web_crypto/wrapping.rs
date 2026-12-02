@@ -97,8 +97,11 @@ impl InterpreterCore {
                 scratch,
             );
         }
-        if algorithm == WebCryptoKeyAlgorithm::EcdsaP256 {
-            return self.web_crypto_ecdsa_export_bytes(
+        if matches!(
+            algorithm,
+            WebCryptoKeyAlgorithm::EcdsaP256 | WebCryptoKeyAlgorithm::EcdhP256
+        ) {
+            return self.web_crypto_p256_export_bytes(
                 key,
                 format.as_str().expect("validated KeyFormat"),
                 pad_jwk,

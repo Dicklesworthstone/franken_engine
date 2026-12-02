@@ -1,11 +1,13 @@
-//! Native WebCrypto ECDSA/P-256. Private scalars remain in zeroizing
+//! Native WebCrypto P-256 key lifecycle and ECDSA signing. ECDH reuses
+//! the key codecs with a distinct immutable algorithm and usage policy.
+//! Private scalars remain in zeroizing
 //! native owners; CryptoKey authority never comes from writable metadata.
 //! The requested hash is applied once and signatures use WebCrypto's fixed
 //! width IEEE P1363 encoding, not the DER encoding used by some Node APIs.
 
 use super::keys::{
-    WEB_CRYPTO_USAGE_SIGN, WEB_CRYPTO_USAGE_VERIFY, WebCryptoJwkRestrictions, key_type_error,
-    key_usage_names,
+    WEB_CRYPTO_USAGE_DERIVE_BITS, WEB_CRYPTO_USAGE_DERIVE_KEY, WEB_CRYPTO_USAGE_SIGN,
+    WEB_CRYPTO_USAGE_VERIFY, WebCryptoJwkRestrictions, key_type_error, key_usage_names,
 };
 use super::*;
 use base64::Engine as _;
@@ -24,7 +26,38 @@ const ECDSA_TEMPORARY_BYTES: u64 = 8192;
 const ECDSA_ARITHMETIC_WORK_BYTES: usize = 16_384;
 const ECDSA_ENTROPY_ATTEMPTS: usize = 64;
 
-pub(super) struct EcdsaJwk<'a> {
+/// Only a normalized native algorithm chooses key authority. Shared curve
+/// material never turns an ECDSA key into an ECDH key, or the reverse.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum P256KeyAlgorithm {
+    Ecdsa,
+    Ecdh,
+}
+
+impl P256KeyAlgorithm {
+    pub(super) fn native(self) -> WebCryptoKeyAlgorithm {
+        match self {
+            Self::Ecdsa => WebCryptoKeyAlgorithm::EcdsaP256,
+            Self::Ecdh => WebCryptoKeyAlgorithm::EcdhP256,
+        }
+    }
+
+    fn public_usages(self) -> u8 {
+        match self {
+            Self::Ecdsa => WEB_CRYPTO_USAGE_VERIFY,
+            Self::Ecdh => 0,
+        }
+    }
+
+    fn private_usages(self) -> u8 {
+        match self {
+            Self::Ecdsa => WEB_CRYPTO_USAGE_SIGN,
+            Self::Ecdh => WEB_CRYPTO_USAGE_DERIVE_BITS | WEB_CRYPTO_USAGE_DERIVE_KEY,
+        }
+    }
+}
+
+pub(super) struct P256Jwk<'a> {
     pub(super) key_type: Option<&'a str>,
     pub(super) curve: Option<&'a str>,
     pub(super) x: Option<&'a str>,
@@ -59,7 +92,7 @@ impl InterpreterCore {
         if curve.as_str() != Some("P-256") {
             return Err(self.web_crypto_dom_error(
                 "NotSupportedError",
-                "Only the P-256 ECDSA curve is supported",
+                "Only the P-256 curve is supported",
             ));
         }
         Ok(())
@@ -91,35 +124,37 @@ impl InterpreterCore {
         self.web_crypto_normalize_hash(module, hash)
     }
 
-    pub(super) fn web_crypto_validate_ecdsa_usages(
+    pub(super) fn web_crypto_validate_p256_usages(
         &mut self,
+        algorithm: P256KeyAlgorithm,
         key_type: WebCryptoKeyType,
         usages: u8,
     ) -> Result<(), InterpreterError> {
         let allowed = match key_type {
-            WebCryptoKeyType::Public => WEB_CRYPTO_USAGE_VERIFY,
-            WebCryptoKeyType::Private => WEB_CRYPTO_USAGE_SIGN,
+            WebCryptoKeyType::Public => algorithm.public_usages(),
+            WebCryptoKeyType::Private => algorithm.private_usages(),
             WebCryptoKeyType::Secret => {
                 return Err(self.web_crypto_dom_error(
                     "InvalidAccessError",
-                    "ECDSA requires a public or private key",
+                    "P-256 requires a public or private key",
                 ));
             }
         };
         if usages & !allowed != 0 {
-            return Err(self.web_crypto_dom_error("SyntaxError", "Invalid ECDSA key usages"));
+            return Err(self.web_crypto_dom_error("SyntaxError", "Invalid P-256 key usages"));
         }
         Ok(())
     }
 
-    fn publish_web_crypto_ecdsa_key(
+    fn publish_web_crypto_p256_key(
         &mut self,
+        algorithm: P256KeyAlgorithm,
         key_type: WebCryptoKeyType,
         material: Zeroizing<Vec<u8>>,
         extractable: bool,
         usages: u8,
     ) -> Result<(Value, Label), InterpreterError> {
-        self.web_crypto_validate_ecdsa_usages(key_type, usages)?;
+        self.web_crypto_validate_p256_usages(algorithm, key_type, usages)?;
         let expected = if key_type == WebCryptoKeyType::Private { 32 } else { 65 };
         if material.len() != expected {
             return Err(self.web_crypto_dom_error("DataError", "Invalid P-256 key material"));
@@ -131,7 +166,7 @@ impl InterpreterCore {
         }
         let label = self.json_parse_context_label()?;
         let key = self.alloc_web_crypto_key(
-            WebCryptoKeyAlgorithm::EcdsaP256,
+            algorithm.native(),
             key_type,
             material,
             extractable,
@@ -141,8 +176,9 @@ impl InterpreterCore {
         Ok((key, label))
     }
 
-    pub(super) fn finish_web_crypto_ecdsa_import(
+    pub(super) fn finish_web_crypto_p256_import(
         &mut self,
+        algorithm: P256KeyAlgorithm,
         material: Zeroizing<Vec<u8>>,
         format: &str,
         extractable: bool,
@@ -178,15 +214,15 @@ impl InterpreterCore {
             }
             _ => {
                 return Err(
-                    self.web_crypto_dom_error("NotSupportedError", "Unsupported ECDSA key format")
+                    self.web_crypto_dom_error("NotSupportedError", "Unsupported P-256 key format")
                 );
             }
         };
         self.json_charge_work()?;
-        self.publish_web_crypto_ecdsa_key(key_type, material, extractable, usages)
+        self.publish_web_crypto_p256_key(algorithm, key_type, material, extractable, usages)
     }
 
-    fn web_crypto_ecdsa_jwk_bytes(
+    fn web_crypto_p256_jwk_bytes(
         &mut self,
         encoded: Option<&str>,
     ) -> Result<Zeroizing<[u8; 32]>, InterpreterError> {
@@ -209,9 +245,10 @@ impl InterpreterCore {
         Ok(bytes)
     }
 
-    pub(super) fn finish_web_crypto_ecdsa_jwk_import(
+    pub(super) fn finish_web_crypto_p256_jwk_import(
         &mut self,
-        jwk: EcdsaJwk<'_>,
+        algorithm: P256KeyAlgorithm,
+        jwk: P256Jwk<'_>,
         restrictions: WebCryptoJwkRestrictions,
         extractable: bool,
         usages: u8,
@@ -222,19 +259,19 @@ impl InterpreterCore {
         } else {
             WebCryptoKeyType::Public
         };
-        self.web_crypto_validate_ecdsa_usages(key_type, usages)?;
+        self.web_crypto_validate_p256_usages(algorithm, key_type, usages)?;
         if jwk.key_type != Some("EC") || jwk.curve != Some("P-256") {
             return Err(self.web_crypto_dom_error("DataError", "Invalid P-256 JWK key type"));
         }
         self.validate_web_crypto_jwk_restrictions(
-            WebCryptoKeyAlgorithm::EcdsaP256,
+            algorithm.native(),
             restrictions,
             extractable,
             usages,
         )?;
         self.reserve_web_crypto_key_temporary(scratch, ECDSA_TEMPORARY_BYTES)?;
-        let x = self.web_crypto_ecdsa_jwk_bytes(jwk.x)?;
-        let y = self.web_crypto_ecdsa_jwk_bytes(jwk.y)?;
+        let x = self.web_crypto_p256_jwk_bytes(jwk.x)?;
+        let y = self.web_crypto_p256_jwk_bytes(jwk.y)?;
         let mut point = Zeroizing::new([0; 65]);
         point[0] = 4;
         point[1..33].copy_from_slice(x.as_slice());
@@ -244,7 +281,7 @@ impl InterpreterCore {
             self.web_crypto_dom_error("DataError", "Invalid P-256 JWK public point")
         })?;
         let material = if jwk.is_private {
-            let private = self.web_crypto_ecdsa_jwk_bytes(jwk.private)?;
+            let private = self.web_crypto_p256_jwk_bytes(jwk.private)?;
             let secret = P256SecretKey::from_slice(private.as_slice()).map_err(|_| {
                 self.web_crypto_dom_error("DataError", "Invalid P-256 JWK private scalar")
             })?;
@@ -260,22 +297,23 @@ impl InterpreterCore {
             Zeroizing::new(point.to_vec())
         };
         self.json_charge_work()?;
-        self.publish_web_crypto_ecdsa_key(key_type, material, extractable, usages)
+        self.publish_web_crypto_p256_key(algorithm, key_type, material, extractable, usages)
     }
 
-    pub(super) fn generate_web_crypto_ecdsa_key_pair(
+    pub(super) fn generate_web_crypto_p256_key_pair(
         &mut self,
+        algorithm: P256KeyAlgorithm,
         extractable: bool,
         usages: u8,
         scratch: &mut u64,
     ) -> Result<(Value, Label), InterpreterError> {
-        if usages & !(WEB_CRYPTO_USAGE_SIGN | WEB_CRYPTO_USAGE_VERIFY) != 0 {
-            return Err(self.web_crypto_dom_error("SyntaxError", "Invalid ECDSA key usages"));
+        if usages & !(algorithm.private_usages() | algorithm.public_usages()) != 0 {
+            return Err(self.web_crypto_dom_error("SyntaxError", "Invalid P-256 key usages"));
         }
-        if usages & WEB_CRYPTO_USAGE_SIGN == 0 {
+        if usages & algorithm.private_usages() == 0 {
             return Err(self.web_crypto_dom_error(
                 "SyntaxError",
-                "Generated private keys require the sign usage",
+                "Generated private keys require a compatible usage",
             ));
         }
         self.require_random_read_capability()?;
@@ -327,20 +365,20 @@ impl InterpreterCore {
         let pins = self.gc_pin_network_values(std::iter::empty());
         let result = (|| {
             let public_key = self.alloc_web_crypto_key(
-                WebCryptoKeyAlgorithm::EcdsaP256,
+                algorithm.native(),
                 WebCryptoKeyType::Public,
                 public,
                 true,
-                usages & WEB_CRYPTO_USAGE_VERIFY,
+                usages & algorithm.public_usages(),
                 label.clone(),
             )?;
             self.gc_pin_network_values([public_key.clone()]);
             let private_key = self.alloc_web_crypto_key(
-                WebCryptoKeyAlgorithm::EcdsaP256,
+                algorithm.native(),
                 WebCryptoKeyType::Private,
                 private,
                 extractable,
-                usages & WEB_CRYPTO_USAGE_SIGN,
+                usages & algorithm.private_usages(),
                 label.clone(),
             )?;
             self.gc_pin_network_values([private_key.clone()]);
@@ -412,13 +450,16 @@ impl InterpreterCore {
         Ok((value, label))
     }
 
-    fn web_crypto_ecdsa_export_metadata(
+    fn web_crypto_p256_export_metadata(
         &mut self,
         key: ObjectId,
     ) -> Result<(WebCryptoKeyType, bool, u8), InterpreterError> {
         let (algorithm, extractable, usages) = self.web_crypto_key_metadata(key)?;
         let key_type = self.web_crypto_key_type(key)?;
-        if algorithm != WebCryptoKeyAlgorithm::EcdsaP256
+        if !matches!(
+            algorithm,
+            WebCryptoKeyAlgorithm::EcdsaP256 | WebCryptoKeyAlgorithm::EcdhP256
+        )
             || !matches!(key_type, WebCryptoKeyType::Public | WebCryptoKeyType::Private)
         {
             return Err(self.web_crypto_dom_error("OperationError", "Invalid native P-256 key"));
@@ -431,12 +472,12 @@ impl InterpreterCore {
         Ok((key_type, extractable, usages))
     }
 
-    fn web_crypto_ecdsa_jwk_fields(
+    fn web_crypto_p256_jwk_fields(
         &mut self,
         key: ObjectId,
         scratch: &mut u64,
     ) -> Result<EcdsaExportJwk, InterpreterError> {
-        let (key_type, extractable, usages) = self.web_crypto_ecdsa_export_metadata(key)?;
+        let (key_type, extractable, usages) = self.web_crypto_p256_export_metadata(key)?;
         self.reserve_web_crypto_key_temporary(scratch, ECDSA_TEMPORARY_BYTES)?;
         self.web_crypto_charge_bytes(ECDSA_ARITHMETIC_WORK_BYTES)?;
         let material = self.web_crypto_key_material_snapshot(key, scratch)?;
@@ -466,14 +507,14 @@ impl InterpreterCore {
         Ok(EcdsaExportJwk { x, y, private, usages, extractable })
     }
 
-    pub(super) fn web_crypto_ecdsa_export_bytes(
+    pub(super) fn web_crypto_p256_export_bytes(
         &mut self,
         key: ObjectId,
         format: &str,
         pad_jwk: bool,
         scratch: &mut u64,
     ) -> Result<Zeroizing<Vec<u8>>, InterpreterError> {
-        let (key_type, _, _) = self.web_crypto_ecdsa_export_metadata(key)?;
+        let (key_type, _, _) = self.web_crypto_p256_export_metadata(key)?;
         if matches!(format, "raw" | "spki") && key_type != WebCryptoKeyType::Public
             || format == "pkcs8" && key_type != WebCryptoKeyType::Private
         {
@@ -483,7 +524,7 @@ impl InterpreterCore {
             ));
         }
         if format == "jwk" {
-            let fields = self.web_crypto_ecdsa_jwk_fields(key, scratch)?;
+            let fields = self.web_crypto_p256_jwk_fields(key, scratch)?;
             // Fixed ASCII schema, three 43-character fields, native usages
             // and at most seven AES-KW alignment spaces fit in this bound.
             const CAPACITY: usize = 448;
@@ -540,7 +581,7 @@ impl InterpreterCore {
             }
             _ => {
                 return Err(
-                    self.web_crypto_dom_error("NotSupportedError", "Unsupported ECDSA key format")
+                    self.web_crypto_dom_error("NotSupportedError", "Unsupported P-256 key format")
                 );
             }
         };
@@ -548,19 +589,19 @@ impl InterpreterCore {
         Ok(bytes)
     }
 
-    pub(super) fn export_web_crypto_ecdsa_key(
+    pub(super) fn export_web_crypto_p256_key(
         &mut self,
         key: ObjectId,
         format: &str,
         scratch: &mut u64,
     ) -> Result<(Value, Label), InterpreterError> {
         if format != "jwk" {
-            let bytes = self.web_crypto_ecdsa_export_bytes(key, format, false, scratch)?;
+            let bytes = self.web_crypto_p256_export_bytes(key, format, false, scratch)?;
             let label = self.json_parse_context_label()?;
             let value = self.web_crypto_output_buffer(&bytes, &label)?;
             return Ok((value, label));
         }
-        let fields = self.web_crypto_ecdsa_jwk_fields(key, scratch)?;
+        let fields = self.web_crypto_p256_jwk_fields(key, scratch)?;
         let label = self.json_parse_context_label()?;
         let usage_values: Vec<Value> = key_usage_names(fields.usages)
             .iter()

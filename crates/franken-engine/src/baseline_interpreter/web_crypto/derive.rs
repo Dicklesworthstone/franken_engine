@@ -36,6 +36,7 @@ impl DerivationParameters {
 enum DerivedKeyParameters {
     Hmac(HmacParameters),
     AesGcm { length: Option<u32> },
+    AesKw { length: Option<u32> },
     Pbkdf2,
     Hkdf,
 }
@@ -149,6 +150,13 @@ impl InterpreterCore {
                     None
                 },
             }),
+            WebCryptoKeyKind::AesKw => Ok(DerivedKeyParameters::AesKw {
+                length: if for_length {
+                    Some(self.web_crypto_aes_key_length(module, algorithm)?)
+                } else {
+                    None
+                },
+            }),
             WebCryptoKeyKind::Pbkdf2 => Ok(DerivedKeyParameters::Pbkdf2),
             WebCryptoKeyKind::Hkdf => Ok(DerivedKeyParameters::Hkdf),
         }
@@ -181,8 +189,20 @@ impl InterpreterCore {
                 }
                 Ok(Some(*length))
             }
+            DerivedKeyParameters::AesKw {
+                length: Some(length),
+            } => {
+                if !matches!(length, 128 | 192 | 256) {
+                    return Err(self.web_crypto_dom_error(
+                        "OperationError",
+                        "AES-KW key length must be 128, 192 or 256 bits",
+                    ));
+                }
+                Ok(Some(*length))
+            }
             DerivedKeyParameters::Pbkdf2 | DerivedKeyParameters::Hkdf => Ok(None),
-            DerivedKeyParameters::AesGcm { length: None } => Err(InterpreterError::InternalError {
+            DerivedKeyParameters::AesGcm { length: None }
+            | DerivedKeyParameters::AesKw { length: None } => Err(InterpreterError::InternalError {
                 details: "missing normalized derived AES key length".to_string(),
             }),
         }
@@ -229,6 +249,18 @@ impl InterpreterCore {
                     ));
                 }
                 WebCryptoKeyAlgorithm::AesGcm {
+                    length_bits: (material.len() as u32) * 8,
+                }
+            }
+            DerivedKeyParameters::AesKw { .. } => {
+                self.web_crypto_validate_aes_kw_usages(usages)?;
+                if !matches!(material.len(), 16 | 24 | 32) {
+                    return Err(self.web_crypto_dom_error(
+                        "DataError",
+                        "AES-KW key must contain 128, 192 or 256 bits",
+                    ));
+                }
+                WebCryptoKeyAlgorithm::AesKw {
                     length_bits: (material.len() as u32) * 8,
                 }
             }

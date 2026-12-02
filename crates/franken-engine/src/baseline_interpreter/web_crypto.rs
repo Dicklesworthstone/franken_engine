@@ -9,6 +9,7 @@ use super::*;
 use sha2::Sha384;
 
 mod aes_gcm;
+mod aes_kw;
 mod derive;
 mod keys;
 mod unwrapping;
@@ -765,9 +766,17 @@ impl InterpreterCore {
                         ("length", Value::Int(i64::from(length_bits))),
                     ])?
                 }
-                WebCryptoKeyAlgorithm::AesGcm { length_bits } => self
+                WebCryptoKeyAlgorithm::AesGcm { length_bits }
+                | WebCryptoKeyAlgorithm::AesKw { length_bits } => self
                     .alloc_object_with_properties(&[
-                        ("name", Value::str("AES-GCM")),
+                        (
+                            "name",
+                            Value::str(if matches!(algorithm, WebCryptoKeyAlgorithm::AesKw { .. }) {
+                                "AES-KW"
+                            } else {
+                                "AES-GCM"
+                            }),
+                        ),
                         ("length", Value::Int(i64::from(length_bits))),
                     ])?,
                 WebCryptoKeyAlgorithm::Pbkdf2 | WebCryptoKeyAlgorithm::Hkdf => {

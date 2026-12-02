@@ -121,6 +121,8 @@ jobs:
             crates/franken-engine/src/baseline_interpreter/builtin_function_lengths.rs \
             crates/franken-engine/src/baseline_interpreter/web_crypto.rs \
             crates/franken-engine/src/baseline_interpreter/web_crypto/aes_gcm.rs \
+            crates/franken-engine/src/baseline_interpreter/web_crypto/aes_kw.rs \
+            crates/franken-engine/src/crypto_key_wrap.rs \
             crates/franken-engine/src/baseline_interpreter/web_crypto/keys.rs \
             crates/franken-engine/src/baseline_interpreter/web_crypto/wrapping.rs \
             crates/franken-engine/src/baseline_interpreter/web_crypto/unwrapping.rs \
@@ -178,6 +180,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          cargo test --locked --no-default-features -p frankenengine-engine --lib crypto_key_wrap::tests:: \
+            -- --nocapture --test-threads=1
           cargo test --locked --no-default-features -p frankenengine-engine --test web_crypto \
             -- --nocapture --test-threads=1
 

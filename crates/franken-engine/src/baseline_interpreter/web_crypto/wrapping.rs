@@ -6,33 +6,68 @@
 //! or alter the wrapped key's authority.
 
 use super::aes_gcm::AesGcmParameters;
-use super::keys::{WEB_CRYPTO_USAGE_WRAP_KEY, key_jwk_algorithm, key_usage_names};
+use super::keys::{WEB_CRYPTO_USAGE_WRAP_KEY, WebCryptoKeyKind, key_jwk_algorithm, key_usage_names};
 use super::*;
 use base64::Engine as _;
 
+pub(super) enum WrappingParameters {
+    AesGcm(AesGcmParameters),
+    AesKw,
+}
+
+impl WrappingParameters {
+    pub(super) fn matches_key(&self, algorithm: WebCryptoKeyAlgorithm) -> bool {
+        match self {
+            Self::AesGcm(_) => matches!(algorithm, WebCryptoKeyAlgorithm::AesGcm { .. }),
+            Self::AesKw => matches!(algorithm, WebCryptoKeyAlgorithm::AesKw { .. }),
+        }
+    }
+}
+
 impl InterpreterCore {
-    /// None of the currently supported algorithms has a direct wrap/unwrap
-    /// operation. WebCrypto first tries that operation's normalization, then
-    /// falls back to encrypt/decrypt, even when a guest name getter throws.
-    /// Preserve both observations and consume only catchable completions;
-    /// resource, cancellation and capability failures must never be retried.
+    /// AES-KW directly supports wrapping, so its single name conversion
+    /// completes normalization. Other algorithms fall back to encrypt/decrypt,
+    /// including after a guest name getter throws. Resource, cancellation and
+    /// capability failures must never be consumed by that fallback.
     pub(super) fn web_crypto_wrapping_parameters(
         &mut self,
         module: &Ir3Module,
         algorithm: &Value,
         scratch: &mut u64,
-    ) -> Result<AesGcmParameters, InterpreterError> {
-        if let Err(error) = self.web_crypto_key_algorithm_name(module, algorithm, scratch) {
-            let (_, label) = self.catchable_thrown_value(error)?;
-            self.json_observe_label(label)?;
+    ) -> Result<WrappingParameters, InterpreterError> {
+        match self.web_crypto_key_algorithm_name(module, algorithm, scratch) {
+            Ok(WebCryptoKeyKind::AesKw) => return Ok(WrappingParameters::AesKw),
+            Ok(_) => {}
+            Err(error) => {
+                let (_, label) = self.catchable_thrown_value(error)?;
+                self.json_observe_label(label)?;
+            }
         }
         self.web_crypto_aes_gcm_parameters(module, algorithm, scratch)
+            .map(WrappingParameters::AesGcm)
+    }
+
+    pub(super) fn web_crypto_wrapping_bytes(
+        &mut self,
+        key: ObjectId,
+        parameters: &WrappingParameters,
+        data: &[u8],
+        unwrap: bool,
+        scratch: &mut u64,
+    ) -> Result<Zeroizing<Vec<u8>>, InterpreterError> {
+        match parameters {
+            WrappingParameters::AesGcm(parameters) => {
+                self.web_crypto_aes_gcm_bytes(key, parameters, data, unwrap, scratch)
+            }
+            WrappingParameters::AesKw => self.web_crypto_aes_kw_bytes(key, data, unwrap, scratch),
+        }
     }
 
     fn web_crypto_wrapped_key_bytes(
         &mut self,
         key: ObjectId,
         format: &JsString,
+        pad_jwk: bool,
         scratch: &mut u64,
     ) -> Result<Zeroizing<Vec<u8>>, InterpreterError> {
         let (algorithm, extractable, usages) = self.web_crypto_key_metadata(key)?;
@@ -71,9 +106,9 @@ impl InterpreterCore {
             .and_then(|length| length.checked_div(3))
             .and_then(|length| length.checked_mul(4))
             .ok_or_else(|| self.memory_budget_error(u64::MAX, self.heap_object_count_u32()))?;
-        // Fixed ASCII member names, up to eight known usage strings and a
-        // known algorithm name fit in 256 bytes. Reserve both the base64url
-        // scratch string and JSON output before either allocation occurs.
+        // Fixed ASCII member names, up to eight known usage strings, the
+        // algorithm name and at most seven AES-KW padding spaces fit in 256
+        // bytes. Admit the base64url scratch and JSON output before allocation.
         let output_capacity = encoded_capacity
             .checked_add(256)
             .ok_or_else(|| self.memory_budget_error(u64::MAX, self.heap_object_count_u32()))?;
@@ -110,6 +145,12 @@ impl InterpreterCore {
         bytes.extend_from_slice(b"\",\"alg\":\"");
         bytes.extend_from_slice(algorithm.as_bytes());
         bytes.extend_from_slice(b"\"}");
+        if pad_jwk {
+            let padding = (8 - bytes.len() % 8) % 8;
+            // Whitespace preserves the JSON document while meeting RFC 3394's
+            // semiblock size. Raw key data is never padded by this serializer.
+            bytes.extend_from_slice(&b"       "[..padding]);
+        }
         // All inserted strings are native ASCII constants or base64url,
         // never guest-controlled text requiring JSON escaping. WebCrypto
         // permits this private serialization instead of guest JSON.stringify.
@@ -138,12 +179,10 @@ impl InterpreterCore {
             self.web_crypto_algorithm_identifier(module, self.arg_or_undefined(args, 3)?, scratch)?;
         let parameters = self.web_crypto_wrapping_parameters(module, &algorithm, scratch)?;
         let (algorithm, _, usages) = self.web_crypto_key_metadata(wrapping_key)?;
-        if !matches!(algorithm, WebCryptoKeyAlgorithm::AesGcm { .. })
-            || usages & WEB_CRYPTO_USAGE_WRAP_KEY == 0
-        {
+        if !parameters.matches_key(algorithm) || usages & WEB_CRYPTO_USAGE_WRAP_KEY == 0 {
             return Err(self.web_crypto_dom_error(
                 "InvalidAccessError",
-                "CryptoKey does not permit AES-GCM key wrapping",
+                "CryptoKey does not permit this key wrapping operation",
             ));
         }
 
@@ -151,9 +190,14 @@ impl InterpreterCore {
         // containing unencrypted material is allocated, no mutable public
         // method is called, and encrypt permission is neither required nor
         // substituted for wrapKey permission.
-        let data = self.web_crypto_wrapped_key_bytes(key, &format, scratch)?;
+        let data = self.web_crypto_wrapped_key_bytes(
+            key,
+            &format,
+            matches!(&parameters, WrappingParameters::AesKw),
+            scratch,
+        )?;
         let output =
-            self.web_crypto_aes_gcm_bytes(wrapping_key, &parameters, &data, false, scratch)?;
+            self.web_crypto_wrapping_bytes(wrapping_key, &parameters, &data, false, scratch)?;
         let label = self.json_parse_context_label()?;
         let value = self.web_crypto_output_buffer(&output, &label)?;
         Ok((value, label))

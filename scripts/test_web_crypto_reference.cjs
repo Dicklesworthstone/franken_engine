@@ -58,6 +58,11 @@ const cases = [
   ['UNWRAP_JWK_POLICY', ['wrapped JWK import rejects malformed material and enforces embedded policy']],
   ['UNWRAP_PRIVATE_JWK', ['JWK unwrapping keeps authenticated plaintext private from guest hooks']],
   ['UNWRAP_SNAPSHOTS', ['key unwrapping preserves conversion order snapshots and thrown identity']],
+  ['AES_KW_VECTORS', ['AES-KW matches all six RFC3394 wrapping and unwrapping vectors']],
+  ['AES_KW_LIFECYCLE', ['AES-KW import export clone and derivation preserve material and native policy']],
+  ['AES_KW_POLICY', ['AES-KW rejects tampering invalid lengths and unauthorized key usage']],
+  ['AES_KW_PRIVATE_JWK', ['AES-KW aligns private JWK serialization without exposing plaintext to guest hooks']],
+  ['AES_KW_NORMALIZATION', ['AES-KW normalizes only its registered parameters and snapshots ciphertext']],
   ['PBKDF_VECTORS', ['PBKDF2 independent vectors cover every hash empty inputs and multiple blocks']],
   ['HKDF_VECTORS', ['HKDF RFC5869 and independent hash vectors cover empty inputs and expansion limit']],
   ['KDF_KEY_LIFECYCLE', ['KDF raw-only base keys preserve private material usages and clone identity']],
@@ -92,6 +97,10 @@ run('GENERATED_HMAC_MATERIAL', fixtures.get('GENERATED_HMAC_MATERIAL') +
 run('GENERATED_AES_MATERIAL', fixtures.get('GENERATED_AES_MATERIAL') +
   '\ngeneratedAesMaterial().then(() => console.log("AES-GCM generation and private roundtrip"));',
   ['AES-GCM generation and private roundtrip']);
+
+run('GENERATED_AES_KW_MATERIAL', fixtures.get('GENERATED_AES_KW_MATERIAL') +
+  '\ngeneratedAesKwMaterial().then(() => console.log("AES-KW generation and private roundtrip"));',
+  ['AES-KW generation and private roundtrip']);
 
 for (const [name, goal] of [['MODULE_CJS', 'commonjs'], ['MODULE_ESM', 'module']]) {
   const source = fixtures.get(name) + '\n' + fixtures.get('MODULE_IDENTITIES') +

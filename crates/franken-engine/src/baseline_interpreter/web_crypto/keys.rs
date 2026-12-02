@@ -23,6 +23,9 @@ pub(in crate::baseline_interpreter) enum WebCryptoKeyAlgorithm {
     AesGcm {
         length_bits: u32,
     },
+    AesKw {
+        length_bits: u32,
+    },
     Pbkdf2,
     Hkdf,
 }
@@ -31,6 +34,7 @@ pub(in crate::baseline_interpreter) enum WebCryptoKeyAlgorithm {
 pub(super) enum WebCryptoKeyKind {
     Hmac,
     AesGcm,
+    AesKw,
     Pbkdf2,
     Hkdf,
 }
@@ -47,6 +51,7 @@ pub(super) struct HmacParameters {
 pub(super) enum WebCryptoImportParameters {
     Hmac(HmacParameters),
     AesGcm,
+    AesKw,
     Pbkdf2,
     Hkdf,
 }
@@ -70,6 +75,9 @@ pub(super) fn recognized_jwk_algorithm(name: &str) -> &'static str {
         "A128GCM" => "A128GCM",
         "A192GCM" => "A192GCM",
         "A256GCM" => "A256GCM",
+        "A128KW" => "A128KW",
+        "A192KW" => "A192KW",
+        "A256KW" => "A256KW",
         _ => "",
     }
 }
@@ -144,7 +152,11 @@ pub(super) fn key_jwk_algorithm(algorithm: WebCryptoKeyAlgorithm) -> Option<&'st
         WebCryptoKeyAlgorithm::AesGcm { length_bits: 128 } => Some("A128GCM"),
         WebCryptoKeyAlgorithm::AesGcm { length_bits: 192 } => Some("A192GCM"),
         WebCryptoKeyAlgorithm::AesGcm { length_bits: 256 } => Some("A256GCM"),
+        WebCryptoKeyAlgorithm::AesKw { length_bits: 128 } => Some("A128KW"),
+        WebCryptoKeyAlgorithm::AesKw { length_bits: 192 } => Some("A192KW"),
+        WebCryptoKeyAlgorithm::AesKw { length_bits: 256 } => Some("A256KW"),
         WebCryptoKeyAlgorithm::AesGcm { .. }
+        | WebCryptoKeyAlgorithm::AesKw { .. }
         | WebCryptoKeyAlgorithm::Pbkdf2
         | WebCryptoKeyAlgorithm::Hkdf => None,
     }
@@ -382,6 +394,7 @@ impl InterpreterCore {
         match name.as_str() {
             Some(name) if name.eq_ignore_ascii_case("HMAC") => Ok(WebCryptoKeyKind::Hmac),
             Some(name) if name.eq_ignore_ascii_case("AES-GCM") => Ok(WebCryptoKeyKind::AesGcm),
+            Some(name) if name.eq_ignore_ascii_case("AES-KW") => Ok(WebCryptoKeyKind::AesKw),
             Some(name) if name.eq_ignore_ascii_case("PBKDF2") => Ok(WebCryptoKeyKind::Pbkdf2),
             Some(name) if name.eq_ignore_ascii_case("HKDF") => Ok(WebCryptoKeyKind::Hkdf),
             _ => Err(self.web_crypto_dom_error("NotSupportedError", "Unrecognized algorithm name")),
@@ -470,6 +483,16 @@ impl InterpreterCore {
             != 0
         {
             return Err(self.web_crypto_dom_error("SyntaxError", "Unsupported AES-GCM key usage"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn web_crypto_validate_aes_kw_usages(
+        &mut self,
+        usages: u8,
+    ) -> Result<(), InterpreterError> {
+        if usages & !(WEB_CRYPTO_USAGE_WRAP_KEY | WEB_CRYPTO_USAGE_UNWRAP_KEY) != 0 {
+            return Err(self.web_crypto_dom_error("SyntaxError", "Unsupported AES-KW key usage"));
         }
         Ok(())
     }
@@ -570,6 +593,7 @@ impl InterpreterCore {
             // AES import uses Algorithm, not AesKeyGenParams. Its length
             // comes from the material; length/hash getters must not run.
             WebCryptoKeyKind::AesGcm => Ok(WebCryptoImportParameters::AesGcm),
+            WebCryptoKeyKind::AesKw => Ok(WebCryptoImportParameters::AesKw),
             WebCryptoKeyKind::Pbkdf2 => Ok(WebCryptoImportParameters::Pbkdf2),
             WebCryptoKeyKind::Hkdf => Ok(WebCryptoImportParameters::Hkdf),
         }
@@ -592,6 +616,7 @@ impl InterpreterCore {
                 self.web_crypto_validate_hmac_usages(usages)
             }
             WebCryptoImportParameters::AesGcm => self.web_crypto_validate_aes_usages(usages),
+            WebCryptoImportParameters::AesKw => self.web_crypto_validate_aes_kw_usages(usages),
             WebCryptoImportParameters::Pbkdf2 | WebCryptoImportParameters::Hkdf => {
                 if format != "raw" {
                     return Err(self.web_crypto_dom_error(
@@ -653,6 +678,17 @@ impl InterpreterCore {
                     length_bits: (material.len() as u32) * 8,
                 }
             }
+            WebCryptoImportParameters::AesKw => {
+                if !matches!(material.len(), 16 | 24 | 32) {
+                    return Err(self.web_crypto_dom_error(
+                        "DataError",
+                        "AES-KW key must contain 128, 192 or 256 bits",
+                    ));
+                }
+                WebCryptoKeyAlgorithm::AesKw {
+                    length_bits: (material.len() as u32) * 8,
+                }
+            }
             // Empty passwords and input key material are valid bases.
             WebCryptoImportParameters::Pbkdf2 => WebCryptoKeyAlgorithm::Pbkdf2,
             WebCryptoImportParameters::Hkdf => WebCryptoKeyAlgorithm::Hkdf,
@@ -668,7 +704,7 @@ impl InterpreterCore {
             }
             let intended_use = match algorithm {
                 WebCryptoKeyAlgorithm::Hmac { .. } => "sig",
-                WebCryptoKeyAlgorithm::AesGcm { .. } => "enc",
+                WebCryptoKeyAlgorithm::AesGcm { .. } | WebCryptoKeyAlgorithm::AesKw { .. } => "enc",
                 WebCryptoKeyAlgorithm::Pbkdf2 | WebCryptoKeyAlgorithm::Hkdf => {
                     return Err(self.web_crypto_dom_error(
                         "NotSupportedError",
@@ -848,6 +884,21 @@ impl InterpreterCore {
                 }
                 (
                     WebCryptoKeyAlgorithm::AesGcm { length_bits },
+                    length_bits,
+                    3,
+                )
+            }
+            WebCryptoKeyKind::AesKw => {
+                let length_bits = self.web_crypto_aes_key_length(module, &algorithm)?;
+                self.web_crypto_validate_aes_kw_usages(usages)?;
+                if !matches!(length_bits, 128 | 192 | 256) {
+                    return Err(self.web_crypto_dom_error(
+                        "OperationError",
+                        "AES-KW key length must be 128, 192 or 256 bits",
+                    ));
+                }
+                (
+                    WebCryptoKeyAlgorithm::AesKw { length_bits },
                     length_bits,
                     3,
                 )

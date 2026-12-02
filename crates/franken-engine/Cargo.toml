@@ -4883,6 +4883,9 @@ pbkdf2 = "0.12.2"
 scrypt = { version = "0.11.0", default-features = false }
 salsa20 = { version = "0.10.2", default-features = false }
 aes = { version = "0.8.4", features = ["zeroize"] }
+# This release shares the existing zeroizing AES 0.8 key schedules. Keep
+# allocation in the engine's admitted, zeroizing native byte owners.
+aes-kw = { version = "0.2.1", default-features = false }
 aes-gcm = { version = "0.10.3", default-features = false, features = ["aes", "zeroize"] }
 ghash = { version = "0.5.1", default-features = false, features = ["zeroize"] }
 polyval = { version = "0.6.2", default-features = false, features = ["zeroize"] }

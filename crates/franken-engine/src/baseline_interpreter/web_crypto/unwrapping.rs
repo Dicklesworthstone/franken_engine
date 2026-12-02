@@ -1,4 +1,4 @@
-//! AES-GCM key unwrapping with a private, bounded JWK conversion boundary.
+//! AES-GCM and AES-KW unwrapping with a private, bounded JWK conversion boundary.
 //!
 //! Authenticated plaintext never becomes a guest ArrayBuffer or object. The
 //! native import path consumes zeroizing byte owners and immutable policy facts;
@@ -636,18 +636,16 @@ impl InterpreterCore {
         let imported_parameters =
             self.normalize_web_crypto_import_parameters(module, imported_algorithm, scratch)?;
         let (algorithm, _, key_usages) = self.web_crypto_key_metadata(key)?;
-        if !matches!(algorithm, WebCryptoKeyAlgorithm::AesGcm { .. })
-            || key_usages & WEB_CRYPTO_USAGE_UNWRAP_KEY == 0
-        {
+        if !parameters.matches_key(algorithm) || key_usages & WEB_CRYPTO_USAGE_UNWRAP_KEY == 0 {
             return Err(self.web_crypto_dom_error(
                 "InvalidAccessError",
-                "CryptoKey does not permit this AES-GCM unwrapping operation",
+                "CryptoKey does not permit this key unwrapping operation",
             ));
         }
 
         // Authentication completes before a key parser or publication runs.
         // A failed tag never releases a plaintext carrier to the guest.
-        let plaintext = self.web_crypto_aes_gcm_bytes(key, &parameters, &wrapped, true, scratch)?;
+        let plaintext = self.web_crypto_wrapping_bytes(key, &parameters, &wrapped, true, scratch)?;
         let format = format.as_str().expect("validated KeyFormat");
         let (material, restrictions) = match format {
             "raw" => (plaintext, None),

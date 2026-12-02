@@ -133,19 +133,6 @@ const RELATIVE_TIME_UNITS: [&str; 8] = [
     "second", "minute", "hour", "day", "week", "month", "quarter", "year",
 ];
 
-/// NumberFormat options the formatter has no support for, with the value
-/// that leaves formatting unchanged (a present default is accepted).
-const NUMBER_FORMAT_DEFAULTED_OPTIONS: [(&str, &str); 8] = [
-    ("notation", "standard"),
-    ("currencyDisplay", "symbol"),
-    ("currencySign", "standard"),
-    ("minimumIntegerDigits", "1"),
-    ("roundingMode", "halfExpand"),
-    ("roundingPriority", "auto"),
-    ("roundingIncrement", "1"),
-    ("trailingZeroDisplay", "auto"),
-];
-
 /// Prefix for per-service constructor property objects rooted in
 /// `builtin_prototypes` so constructor identity stays immutable even if guest
 /// code mutates `Intl.<Service>.prototype.constructor`.
@@ -1440,6 +1427,134 @@ impl InterpreterCore {
         }
     }
 
+    /// DefaultNumberOption, without a fallback: callers distinguish an
+    /// absent fraction bound from an explicitly supplied value. Validate
+    /// before flooring, and perform ToNumber rather than ToString.
+    fn intl_number_option_value(
+        &mut self,
+        module: &Ir3Module,
+        value: Value,
+        key: &str,
+        minimum: u32,
+        maximum: u32,
+    ) -> Result<Option<u32>, InterpreterError> {
+        if matches!(value, Value::Undefined) {
+            return Ok(None);
+        }
+        let number = self.intl_to_number(module, value)?;
+        if !(f64::from(minimum)..=f64::from(maximum)).contains(&number) {
+            return Err(InterpreterError::RangeError {
+                message: format!("{key} value is out of range."),
+            });
+        }
+        Ok(Some(number.floor() as u32))
+    }
+
+    /// SetNumberFormatDigitOptions for standard notation and roundingPriority
+    /// "auto". Acquire the four precision values before reading rounding
+    /// policy, then convert only the precision family that will be applied.
+    /// Getter and valueOf ordering is observable even for ignored bounds.
+    fn intl_number_format_digit_options(
+        &mut self,
+        module: &Ir3Module,
+        options: &Value,
+        parsed: &mut number_locale::NumberLocaleOptions,
+    ) -> Result<(), InterpreterError> {
+        const SERVICE: &str = "NumberFormat";
+        let integer = self.intl_option(module, options, "minimumIntegerDigits")?;
+        parsed.minimum_integer_digits = self
+            .intl_number_option_value(module, integer, "minimumIntegerDigits", 1, 21)?
+            .unwrap_or(1);
+        let mut retained = 0;
+        let outcome = (|| {
+            let mut precision = [Value::Undefined, Value::Undefined, Value::Undefined, Value::Undefined];
+            // Values returned by earlier getters remain native locals while
+            // subsequent getters run. Admit their payloads and prevent a
+            // nested collection from losing these temporarily held objects.
+            self.gc_nested_request = None;
+            for (slot, key) in precision.iter_mut().zip([
+                "minimumFractionDigits",
+                "maximumFractionDigits",
+                "minimumSignificantDigits",
+                "maximumSignificantDigits",
+            ]) {
+                *slot = self.intl_option(module, options, key)?;
+                StringOutputBuffer::reserve(self, &mut retained, Self::estimate_value_bytes(slot))?;
+            }
+            let increment = self.intl_option(module, options, "roundingIncrement")?;
+            parsed.rounding_increment = self
+                .intl_number_option_value(module, increment, "roundingIncrement", 1, 5000)?
+                .unwrap_or(1);
+            if !number_locale::ROUNDING_INCREMENTS.contains(&parsed.rounding_increment) {
+                return Err(InterpreterError::RangeError {
+                    message: "roundingIncrement value is out of range.".to_string(),
+                });
+            }
+            parsed.rounding_mode = self
+                .intl_string_option(
+                    module,
+                    options,
+                    "roundingMode",
+                    &number_locale::RoundingMode::NAMES,
+                    SERVICE,
+                )?
+                .and_then(|name| number_locale::RoundingMode::from_name(&name))
+                .unwrap_or_default();
+            let priority = self.intl_string_option(
+                module,
+                options,
+                "roundingPriority",
+                &["auto", "morePrecision", "lessPrecision"],
+                SERVICE,
+            )?;
+            parsed.strip_trailing_zeros_if_integer = self
+                .intl_string_option(
+                    module,
+                    options,
+                    "trailingZeroDisplay",
+                    &["auto", "stripIfInteger"],
+                    SERVICE,
+                )?
+                .is_some_and(|name| name == "stripIfInteger");
+            if priority.is_some_and(|priority| priority != "auto") {
+                return Err(Self::intl_refusal(SERVICE, "roundingPriority other than auto".to_string()));
+            }
+            let [minimum_fraction, maximum_fraction, minimum_significant, maximum_significant] =
+                precision;
+            if !matches!(minimum_significant, Value::Undefined)
+                || !matches!(maximum_significant, Value::Undefined)
+            {
+                let minimum = self
+                    .intl_number_option_value(
+                        module, minimum_significant, "minimumSignificantDigits", 1, 21,
+                    )?
+                    .unwrap_or(1);
+                let maximum = self
+                    .intl_number_option_value(
+                        module, maximum_significant, "maximumSignificantDigits", minimum, 21,
+                    )?
+                    .unwrap_or(21);
+                parsed.significant_digits = Some((minimum, maximum));
+                if parsed.rounding_increment != 1 {
+                    return Err(InterpreterError::TypeError {
+                        expected: "fraction-digit rounding with roundingIncrement".to_string(),
+                        got: "significant-digit rounding".to_string(),
+                    });
+                }
+            } else {
+                parsed.minimum_fraction_digits = self.intl_number_option_value(
+                    module, minimum_fraction, "minimumFractionDigits", 0, 100,
+                )?;
+                parsed.maximum_fraction_digits = self.intl_number_option_value(
+                    module, maximum_fraction, "maximumFractionDigits", 0, 100,
+                )?;
+            }
+            Ok(())
+        })();
+        self.json_release_temporary(retained);
+        outcome
+    }
+
     fn intl_number_format_options(
         &mut self,
         module: &Ir3Module,
@@ -1477,61 +1592,34 @@ impl InterpreterCore {
             Value::Undefined => None,
             other => Some(self.intl_to_string(module, other)?.to_ascii_uppercase()),
         };
-        for (key, default) in NUMBER_FORMAT_DEFAULTED_OPTIONS {
-            let value = self.intl_option(module, options, key)?;
-            if matches!(value, Value::Undefined) {
-                continue;
-            }
-            if self.intl_to_string(module, value)? != default {
+        if let Some(code) = &currency
+            && (code.len() != 3 || !code.bytes().all(|byte| byte.is_ascii_alphabetic()))
+        {
+            return Err(InterpreterError::RangeError {
+                message: format!("Invalid currency code: {code}"),
+            });
+        }
+        if style == "currency" && currency.is_none() {
+            return Err(InterpreterError::TypeError {
+                expected: "a currency code with style \"currency\"".to_string(),
+                got: "undefined".to_string(),
+            });
+        }
+        for (key, allowed, default) in [
+            ("currencyDisplay", &["code", "symbol", "narrowSymbol", "name"][..], "symbol"),
+            ("currencySign", &["standard", "accounting"][..], "standard"),
+        ] {
+            if self
+                .intl_string_option(module, options, key, allowed, SERVICE)?
+                .is_some_and(|value| value != default)
+            {
                 return Err(Self::intl_refusal(SERVICE, format!("option {key}")));
             }
         }
         if !matches!(self.intl_option(module, options, "unit")?, Value::Undefined) {
             return Err(Self::intl_refusal(SERVICE, "option unit".to_string()));
         }
-        // ECMA-402 SetNumberFormatDigitOptions: either bound of the
-        // significant digits brings in the other's default (1 and 21), and
-        // with roundingPriority "auto" they replace the fraction digits
-        // (bd-9vouw.463).
-        let mut significant = [None, None];
-        for (slot, key) in significant
-            .iter_mut()
-            .zip(["minimumSignificantDigits", "maximumSignificantDigits"])
-        {
-            let value = self.intl_option(module, options, key)?;
-            if matches!(value, Value::Undefined) {
-                continue;
-            }
-            let number = self.intl_to_number(module, value)?;
-            if !(1.0..=21.0).contains(&number) {
-                return Err(InterpreterError::RangeError {
-                    message: format!("{key} value is out of range."),
-                });
-            }
-            *slot = Some(number.floor() as u32);
-        }
-        let significant_digits = match significant {
-            [None, None] => None,
-            [minimum, maximum] => {
-                let (minimum, maximum) = (minimum.unwrap_or(1), maximum.unwrap_or(21));
-                if minimum > maximum {
-                    return Err(InterpreterError::RangeError {
-                        message: "maximumSignificantDigits value is out of range.".to_string(),
-                    });
-                }
-                Some((minimum, maximum))
-            }
-        };
-        let sign_display = self
-            .intl_string_option(
-                module,
-                options,
-                "signDisplay",
-                &["auto", "never", "always", "exceptZero", "negative"],
-                SERVICE,
-            )?
-            .and_then(|name| number_locale::SignDisplay::from_name(&name))
-            .unwrap_or_default();
+        self.intl_string_option(module, options, "unitDisplay", &["short", "narrow", "long"], SERVICE)?;
         let locale_style = match style.as_str() {
             "decimal" => number_locale::NumberLocaleStyle::Decimal,
             "percent" => number_locale::NumberLocaleStyle::Percent,
@@ -1546,28 +1634,27 @@ impl InterpreterCore {
             },
             _ => return Err(Self::intl_refusal(SERVICE, "style \"unit\"".to_string())),
         };
+        if self
+            .intl_string_option(
+                module,
+                options,
+                "notation",
+                &["standard", "scientific", "engineering", "compact"],
+                SERVICE,
+            )?
+            .is_some_and(|notation| notation != "standard")
+        {
+            return Err(Self::intl_refusal(SERVICE, "non-standard notation".to_string()));
+        }
         let mut parsed = number_locale::NumberLocaleOptions {
             style: locale_style,
-            significant_digits,
-            sign_display,
             ..Default::default()
         };
-        for (key, slot) in [
-            ("minimumFractionDigits", &mut parsed.minimum_fraction_digits),
-            ("maximumFractionDigits", &mut parsed.maximum_fraction_digits),
-        ] {
-            let value = self.intl_option(module, options, key)?;
-            if matches!(value, Value::Undefined) {
-                continue;
-            }
-            let number = self.intl_to_number(module, value)?;
-            if !(0.0..=100.0).contains(&number) {
-                return Err(InterpreterError::RangeError {
-                    message: format!("{key} value is out of range."),
-                });
-            }
-            *slot = Some(number.floor() as u32);
-        }
+        self.intl_number_format_digit_options(module, options, &mut parsed)?;
+        let locale = requested.unwrap_or_else(|| "en-US".to_string());
+        let (minimum, maximum) = number_locale::resolved_fraction_digits(Some(&locale), &parsed)
+            .map_err(Self::intl_number_error)?;
+        self.intl_string_option(module, options, "compactDisplay", &["short", "long"], SERVICE)?;
         let grouping = self.intl_option(module, options, "useGrouping")?;
         // ES2023 GetBooleanOrStringNumberFormatOption: true is "always", any
         // falsy value (0, "", null, NaN) false, the strings "true" and
@@ -1595,9 +1682,16 @@ impl InterpreterCore {
             }
         };
         parsed.use_grouping = !matches!(use_grouping, Value::Bool(false));
-        let locale = requested.unwrap_or_else(|| "en-US".to_string());
-        let (minimum, maximum) = number_locale::resolved_fraction_digits(Some(&locale), &parsed)
-            .map_err(Self::intl_number_error)?;
+        parsed.sign_display = self
+            .intl_string_option(
+                module,
+                options,
+                "signDisplay",
+                &["auto", "never", "always", "exceptZero", "negative"],
+                SERVICE,
+            )?
+            .and_then(|name| number_locale::SignDisplay::from_name(&name))
+            .unwrap_or_default();
         let mut resolved = vec![
             ("locale", Value::str(locale)),
             ("numberingSystem", Value::str("latn")),
@@ -1608,7 +1702,7 @@ impl InterpreterCore {
             resolved.push(("currencyDisplay", Value::str("symbol")));
             resolved.push(("currencySign", Value::str("standard")));
         }
-        resolved.push(("minimumIntegerDigits", Value::Int(1)));
+        resolved.push(("minimumIntegerDigits", Value::Int(i64::from(parsed.minimum_integer_digits))));
         match parsed.significant_digits {
             Some((minimum_significant, maximum_significant)) => resolved.extend([
                 (
@@ -1629,10 +1723,14 @@ impl InterpreterCore {
             ("useGrouping", use_grouping),
             ("notation", Value::str("standard")),
             ("signDisplay", Value::str(parsed.sign_display.name())),
-            ("roundingIncrement", Value::Int(1)),
-            ("roundingMode", Value::str("halfExpand")),
+            ("roundingIncrement", Value::Int(i64::from(parsed.rounding_increment))),
+            ("roundingMode", Value::str(parsed.rounding_mode.name())),
             ("roundingPriority", Value::str("auto")),
-            ("trailingZeroDisplay", Value::str("auto")),
+            ("trailingZeroDisplay", Value::str(if parsed.strip_trailing_zeros_if_integer {
+                "stripIfInteger"
+            } else {
+                "auto"
+            })),
         ]);
         Ok(resolved)
     }
@@ -2876,9 +2974,14 @@ fn intl_number_options_from_lookup(
         string("locale"),
         number_locale::NumberLocaleOptions {
             style,
+            minimum_integer_digits: digits("minimumIntegerDigits").unwrap_or(1),
             minimum_fraction_digits: digits("minimumFractionDigits"),
             maximum_fraction_digits: digits("maximumFractionDigits"),
             significant_digits,
+            rounding_mode: number_locale::RoundingMode::from_name(&string("roundingMode"))
+                .unwrap_or_default(),
+            rounding_increment: digits("roundingIncrement").unwrap_or(1),
+            strip_trailing_zeros_if_integer: string("trailingZeroDisplay") == "stripIfInteger",
             sign_display: number_locale::SignDisplay::from_name(&string("signDisplay"))
                 .unwrap_or_default(),
             use_grouping: !matches!(lookup("useGrouping"), Some(Value::Bool(false))),

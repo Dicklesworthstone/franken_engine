@@ -5,8 +5,10 @@
 //! `1.234,5`) in decimal style, and percent and a few currencies in the
 //! English-like locales, with the fraction-digit and grouping options.
 //! Everything else is a typed refusal, never a silently different string.
-//! Digits are rounded half-expand on the shortest round-trip decimal form of
-//! the number, as ICU does, so `(1.0005).toLocaleString()` is "1.001" while
+//! Rounding uses decimal digits, including exact BigInts, with the nine
+//! ECMA-402 rounding modes and permitted rounding increments. The default
+//! half-expand rounds a Number's shortest round-trip decimal form as ICU
+//! does, so `(1.0005).toLocaleString()` is "1.001" while
 //! `(1.0005).toFixed(3)` is "1.000".
 
 /// Keep mathematical integers in decimal form through formatting. Converting
@@ -71,17 +73,110 @@ impl SignDisplay {
     }
 }
 
+/// The signed rounding policy shared by ToRawFixed and ToRawPrecision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum RoundingMode {
+    Ceil,
+    Floor,
+    Expand,
+    Trunc,
+    HalfCeil,
+    HalfFloor,
+    #[default]
+    HalfExpand,
+    HalfTrunc,
+    HalfEven,
+}
+
+impl RoundingMode {
+    pub(super) const NAMES: [&'static str; 9] = [
+        "ceil",
+        "floor",
+        "expand",
+        "trunc",
+        "halfCeil",
+        "halfFloor",
+        "halfExpand",
+        "halfTrunc",
+        "halfEven",
+    ];
+
+    pub(super) fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "ceil" => Self::Ceil,
+            "floor" => Self::Floor,
+            "expand" => Self::Expand,
+            "trunc" => Self::Trunc,
+            "halfCeil" => Self::HalfCeil,
+            "halfFloor" => Self::HalfFloor,
+            "halfExpand" => Self::HalfExpand,
+            "halfTrunc" => Self::HalfTrunc,
+            "halfEven" => Self::HalfEven,
+            _ => return None,
+        })
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Ceil => "ceil",
+            Self::Floor => "floor",
+            Self::Expand => "expand",
+            Self::Trunc => "trunc",
+            Self::HalfCeil => "halfCeil",
+            Self::HalfFloor => "halfFloor",
+            Self::HalfExpand => "halfExpand",
+            Self::HalfTrunc => "halfTrunc",
+            Self::HalfEven => "halfEven",
+        }
+    }
+
+    /// Select the greater magnitude after GetUnsignedRoundingMode. `half`
+    /// compares the discarded remainder with half an increment, and parity
+    /// belongs to the lower increment multiple, not its final decimal digit.
+    fn rounds_up(
+        self,
+        negative: bool,
+        inexact: bool,
+        half: std::cmp::Ordering,
+        lower_even: bool,
+    ) -> bool {
+        use std::cmp::Ordering::{Equal, Greater};
+        if !inexact {
+            return false;
+        }
+        match self {
+            Self::Ceil => !negative,
+            Self::Floor => negative,
+            Self::Expand => true,
+            Self::Trunc => false,
+            Self::HalfCeil => half == Greater || (half == Equal && !negative),
+            Self::HalfFloor => half == Greater || (half == Equal && negative),
+            Self::HalfExpand => half != std::cmp::Ordering::Less,
+            Self::HalfTrunc => half == Greater,
+            Self::HalfEven => half == Greater || (half == Equal && !lower_even),
+        }
+    }
+}
+
+pub(super) const ROUNDING_INCREMENTS: [u32; 15] = [
+    1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000,
+];
+
 /// The options toLocaleString honors; `None` fraction digits take the
 /// style's defaults (ECMA-402 SetNumberFormatDigitOptions).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct NumberLocaleOptions {
     pub(super) style: NumberLocaleStyle,
+    pub(super) minimum_integer_digits: u32,
     pub(super) minimum_fraction_digits: Option<u32>,
     pub(super) maximum_fraction_digits: Option<u32>,
     /// Minimum and maximum significant digits (1..=21). When present they
     /// decide the rounding and the fraction digits are not used
     /// (roundingPriority "auto"), as in ICU.
     pub(super) significant_digits: Option<(u32, u32)>,
+    pub(super) rounding_mode: RoundingMode,
+    pub(super) rounding_increment: u32,
+    pub(super) strip_trailing_zeros_if_integer: bool,
     pub(super) sign_display: SignDisplay,
     pub(super) use_grouping: bool,
 }
@@ -90,9 +185,13 @@ impl Default for NumberLocaleOptions {
     fn default() -> Self {
         Self {
             style: NumberLocaleStyle::Decimal,
+            minimum_integer_digits: 1,
             minimum_fraction_digits: None,
             maximum_fraction_digits: None,
             significant_digits: None,
+            rounding_mode: RoundingMode::HalfExpand,
+            rounding_increment: 1,
+            strip_trailing_zeros_if_integer: false,
             sign_display: SignDisplay::Auto,
             use_grouping: true,
         }
@@ -314,6 +413,28 @@ fn layout_and_digits(
     locale: Option<&str>,
     options: &NumberLocaleOptions,
 ) -> Result<NumberLayout, NumberLocaleError> {
+    if !(1..=21).contains(&options.minimum_integer_digits) {
+        return Err(NumberLocaleError::Range(
+            "minimumIntegerDigits value is out of range".to_string(),
+        ));
+    }
+    if !ROUNDING_INCREMENTS.contains(&options.rounding_increment) {
+        return Err(NumberLocaleError::Range(
+            "roundingIncrement value is out of range".to_string(),
+        ));
+    }
+    if let Some((minimum, maximum)) = options.significant_digits {
+        if !(1..=21).contains(&minimum) || !(minimum..=21).contains(&maximum) {
+            return Err(NumberLocaleError::Range(
+                "significant digits value is out of range".to_string(),
+            ));
+        }
+        if options.rounding_increment != 1 {
+            return Err(NumberLocaleError::Unsupported(
+                "roundingIncrement cannot be combined with significant digits".to_string(),
+            ));
+        }
+    }
     let symbols = locale_symbols(locale)?;
     let unsupported_style = || {
         NumberLocaleError::Unsupported(format!(
@@ -341,33 +462,50 @@ fn layout_and_digits(
             (symbol, "", digits, digits)
         }
     };
-    for digits in [
-        options.minimum_fraction_digits,
-        options.maximum_fraction_digits,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if digits > 100 {
-            return Err(NumberLocaleError::Range(format!(
-                "fraction digits value is out of range: {digits}"
-            )));
+    if options.significant_digits.is_none() {
+        for digits in [
+            options.minimum_fraction_digits,
+            options.maximum_fraction_digits,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if digits > 100 {
+                return Err(NumberLocaleError::Range(format!(
+                    "fraction digits value is out of range: {digits}"
+                )));
+            }
         }
     }
-    let (minimum, maximum) = match (
-        options.minimum_fraction_digits,
-        options.maximum_fraction_digits,
-    ) {
-        (Some(min), Some(max)) if min > max => {
-            return Err(NumberLocaleError::Range(format!(
-                "maximumFractionDigits value is out of range: {max} < {min}"
-            )));
-        }
-        (Some(min), Some(max)) => (min, max),
-        (Some(min), None) => (min, default_max.max(min)),
-        (None, Some(max)) => (default_min.min(max), max),
-        (None, None) => (default_min, default_max),
+    let default_max = if options.rounding_increment == 1 {
+        default_max
+    } else {
+        default_min
     };
+    let (minimum, maximum) = if options.significant_digits.is_some() {
+        (default_min, default_max)
+    } else {
+        match (
+            options.minimum_fraction_digits,
+            options.maximum_fraction_digits,
+        ) {
+            (Some(min), Some(max)) if min > max => {
+                return Err(NumberLocaleError::Range(format!(
+                    "maximumFractionDigits value is out of range: {max} < {min}"
+                )));
+            }
+            (Some(min), Some(max)) => (min, max),
+            (Some(min), None) => (min, default_max.max(min)),
+            (None, Some(max)) => (default_min.min(max), max),
+            (None, None) => (default_min, default_max),
+        }
+    };
+    if options.rounding_increment != 1 && minimum != maximum {
+        return Err(NumberLocaleError::Range(
+            "roundingIncrement requires equal minimumFractionDigits and maximumFractionDigits"
+                .to_string(),
+        ));
+    }
     Ok(NumberLayout {
         symbols,
         prefix,
@@ -497,13 +635,35 @@ fn format_number(
         } else {
             0
         };
-        let (integer, fraction) = match options.significant_digits {
-            Some((minimum_significant, maximum_significant)) => {
-                round_significant(&magnitude, shift, minimum_significant, maximum_significant)
-            }
-            None => round_half_expand(&magnitude, shift, minimum, maximum),
+        let (mut integer, mut fraction) = match options.significant_digits {
+            Some((minimum_significant, maximum_significant)) => round_significant(
+                &magnitude,
+                shift,
+                minimum_significant,
+                maximum_significant,
+                options.rounding_mode,
+                negative,
+            ),
+            None => round_fixed(
+                &magnitude,
+                shift,
+                minimum,
+                maximum,
+                options.rounding_increment,
+                options.rounding_mode,
+                negative,
+            ),
         };
         rounded_zero = integer.bytes().chain(fraction.bytes()).all(|b| b == b'0');
+        if options.strip_trailing_zeros_if_integer && fraction.bytes().all(|b| b == b'0') {
+            fraction.clear();
+        }
+        if integer.len() < options.minimum_integer_digits as usize {
+            integer = format!(
+                "{}{integer}",
+                "0".repeat(options.minimum_integer_digits as usize - integer.len())
+            );
+        }
         let integer = if !options.use_grouping {
             integer
         } else if symbols.indian_grouping {
@@ -540,7 +700,7 @@ fn format_number(
 }
 
 /// The integer and fraction digits of `magnitude` times 10^`shift`, rounded
-/// half-expand to at most `maximum` significant digits and shown with at
+/// to at most `maximum` significant digits and shown with at
 /// least `minimum` (ECMA-402 ToRawPrecision), from its shortest round-trip
 /// decimal form: `1234.5678` to 3 is `1230`, `0.0004` with at least 3 is
 /// `0.000400`, zero with at least 3 is `0.00`.
@@ -549,6 +709,8 @@ fn round_significant(
     shift: usize,
     minimum: u32,
     maximum: u32,
+    mode: RoundingMode,
+    negative: bool,
 ) -> (String, String) {
     let (integer, fraction) = magnitude.split_once('.').unwrap_or((magnitude, ""));
     let mut digits: Vec<u8> = integer
@@ -571,27 +733,7 @@ fn round_significant(
         return ("0".to_string(), "0".repeat(zeros));
     };
     let keep = first + maximum as usize;
-    if digits.len() > keep {
-        let round_up = digits[keep] >= 5;
-        digits.truncate(keep);
-        if round_up {
-            let mut index = keep;
-            loop {
-                if index == 0 {
-                    digits.insert(0, 1);
-                    point += 1;
-                    break;
-                }
-                index -= 1;
-                if digits[index] == 9 {
-                    digits[index] = 0;
-                } else {
-                    digits[index] += 1;
-                    break;
-                }
-            }
-        }
-    }
+    point += round_decimal_digits(&mut digits, keep, 1, mode, negative);
     while digits.len() < point {
         digits.push(0);
     }
@@ -616,13 +758,16 @@ fn round_significant(
 }
 
 /// The integer and fraction digits of `magnitude` times 10^`shift`, from its
-/// shortest round-trip decimal form, rounded half-expand to at most
-/// `maximum` fraction digits and padded to at least `minimum`.
-fn round_half_expand(
+/// shortest round-trip decimal form, rounded to a multiple of `increment`
+/// at `maximum` fraction digits and padded to at least `minimum`.
+fn round_fixed(
     magnitude: &str,
     shift: usize,
     minimum: u32,
     maximum: u32,
+    increment: u32,
+    mode: RoundingMode,
+    negative: bool,
 ) -> (String, String) {
     // The caller supplies either a Number's shortest round-trip decimal
     // form or a BigInt's exact digits, never exponent notation.
@@ -637,27 +782,7 @@ fn round_half_expand(
         digits.push(0);
     }
     let keep = point + maximum as usize;
-    if digits.len() > keep {
-        let round_up = digits[keep] >= 5;
-        digits.truncate(keep);
-        if round_up {
-            let mut index = keep;
-            loop {
-                if index == 0 {
-                    digits.insert(0, 1);
-                    point += 1;
-                    break;
-                }
-                index -= 1;
-                if digits[index] == 9 {
-                    digits[index] = 0;
-                } else {
-                    digits[index] += 1;
-                    break;
-                }
-            }
-        }
-    }
+    point += round_decimal_digits(&mut digits, keep, increment, mode, negative);
     let to_text = |slice: &[u8]| {
         slice
             .iter()
@@ -675,6 +800,89 @@ fn round_half_expand(
         fraction.push('0');
     }
     (integer, fraction)
+}
+
+/// Round a decimal coefficient without converting it to a machine integer
+/// or floating point. Long division only needs an increment-sized remainder
+/// and the quotient's final digit; half-even therefore remains exact for
+/// arbitrarily wide BigInts and non-power-of-ten cash increments such as 25.
+/// Return the number of leading digits introduced by a carry, so callers can
+/// keep their decimal point fixed relative to the original magnitude.
+fn round_decimal_digits(
+    digits: &mut Vec<u8>,
+    keep: usize,
+    increment: u32,
+    mode: RoundingMode,
+    negative: bool,
+) -> usize {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    if digits.len() < keep {
+        digits.resize(keep, 0);
+    }
+    let mut remainder = 0;
+    let mut quotient_digit = 0;
+    for &digit in &digits[..keep] {
+        let current = remainder * 10 + u32::from(digit);
+        quotient_digit = current / increment;
+        remainder = current % increment;
+    }
+    let tail = &digits[keep..];
+    let tail_nonzero = tail.iter().any(|&digit| digit != 0);
+    let half = match (2 * remainder).cmp(&increment) {
+        Greater => Greater,
+        Equal if tail_nonzero => Greater,
+        Equal => Equal,
+        Less if 2 * remainder + 1 == increment => {
+            // An odd increment puts the midpoint halfway through the next
+            // integer unit, so the fractional tail decides this comparison.
+            match tail.first().copied().unwrap_or(0).cmp(&5) {
+                Equal if tail.iter().skip(1).any(|&digit| digit != 0) => Greater,
+                other => other,
+            }
+        }
+        Less => Less,
+    };
+    let round_up = mode.rounds_up(
+        negative,
+        remainder != 0 || tail_nonzero,
+        half,
+        quotient_digit.is_multiple_of(2),
+    );
+    digits.truncate(keep);
+    if round_up {
+        let mut carry = increment - remainder;
+        for digit in digits.iter_mut().rev() {
+            if carry == 0 {
+                break;
+            }
+            let current = u32::from(*digit) + carry;
+            *digit = (current % 10) as u8;
+            carry = current / 10;
+        }
+        let previous_length = digits.len();
+        while carry != 0 {
+            digits.insert(0, (carry % 10) as u8);
+            carry /= 10;
+        }
+        digits.len() - previous_length
+    } else {
+        let mut borrow = remainder;
+        for digit in digits.iter_mut().rev() {
+            if borrow == 0 {
+                break;
+            }
+            let subtract = borrow % 10;
+            borrow /= 10;
+            if u32::from(*digit) < subtract {
+                *digit = (u32::from(*digit) + 10 - subtract) as u8;
+                borrow += 1;
+            } else {
+                *digit -= subtract as u8;
+            }
+        }
+        debug_assert_eq!(borrow, 0, "the remainder cannot exceed its dividend");
+        0
+    }
 }
 
 /// `1234567` → `1,234,567` with `separator`.
@@ -1180,5 +1388,322 @@ mod tests {
         );
         assert_eq!(fmt(1.0, dollars(None, SignDisplay::Always)), "+$1.00");
         assert_eq!(fmt(-0.0, dollars(None, SignDisplay::Always)), "-$0.00");
+    }
+
+    #[test]
+    fn rounding_modes_preserve_signed_ties_zero_and_significant_precision() {
+        // Independently executed Node v24.22.3 Intl.NumberFormat outputs.
+        // Each row includes negative ties and both signs of zero.
+        let values = [
+            -2.6, -2.5, -1.5, -0.5, -0.1, -0.0, 0.0, 0.1, 0.5, 1.5, 2.5, 2.6,
+        ];
+        for (mode, expected) in [
+            ("ceil", "-2|-2|-1|-0|-0|-0|0|1|1|2|3|3"),
+            ("floor", "-3|-3|-2|-1|-1|-0|0|0|0|1|2|2"),
+            ("expand", "-3|-3|-2|-1|-1|-0|0|1|1|2|3|3"),
+            ("trunc", "-2|-2|-1|-0|-0|-0|0|0|0|1|2|2"),
+            ("halfCeil", "-3|-2|-1|-0|-0|-0|0|0|1|2|3|3"),
+            ("halfFloor", "-3|-3|-2|-1|-0|-0|0|0|0|1|2|3"),
+            ("halfExpand", "-3|-3|-2|-1|-0|-0|0|0|1|2|3|3"),
+            ("halfTrunc", "-3|-2|-1|-0|-0|-0|0|0|0|1|2|3"),
+            ("halfEven", "-3|-2|-2|-0|-0|-0|0|0|0|2|2|3"),
+        ] {
+            let options = NumberLocaleOptions {
+                maximum_fraction_digits: Some(0),
+                rounding_mode: RoundingMode::from_name(mode).unwrap(),
+                ..NumberLocaleOptions::default()
+            };
+            let actual = values
+                .iter()
+                .map(|&value| with(value, "en-US", options.clone()))
+                .collect::<Vec<_>>()
+                .join("|");
+            assert_eq!(actual, expected, "fraction digits, {mode}");
+        }
+
+        let values = [
+            -1250.0, -1249.0, -1.25, -1.249, -0.0125, 0.0125, 1.249, 1.25, 1249.0, 1250.0, 9950.0,
+        ];
+        for (mode, expected) in [
+            (
+                "ceil",
+                "-1200|-1200|-1.2|-1.2|-0.012|0.013|1.3|1.3|1300|1300|10000",
+            ),
+            (
+                "floor",
+                "-1300|-1300|-1.3|-1.3|-0.013|0.012|1.2|1.2|1200|1200|9900",
+            ),
+            (
+                "expand",
+                "-1300|-1300|-1.3|-1.3|-0.013|0.013|1.3|1.3|1300|1300|10000",
+            ),
+            (
+                "trunc",
+                "-1200|-1200|-1.2|-1.2|-0.012|0.012|1.2|1.2|1200|1200|9900",
+            ),
+            (
+                "halfCeil",
+                "-1200|-1200|-1.2|-1.2|-0.012|0.013|1.2|1.3|1200|1300|10000",
+            ),
+            (
+                "halfFloor",
+                "-1300|-1200|-1.3|-1.2|-0.013|0.012|1.2|1.2|1200|1200|9900",
+            ),
+            (
+                "halfExpand",
+                "-1300|-1200|-1.3|-1.2|-0.013|0.013|1.2|1.3|1200|1300|10000",
+            ),
+            (
+                "halfTrunc",
+                "-1200|-1200|-1.2|-1.2|-0.012|0.012|1.2|1.2|1200|1200|9900",
+            ),
+            (
+                "halfEven",
+                "-1200|-1200|-1.2|-1.2|-0.012|0.012|1.2|1.2|1200|1200|10000",
+            ),
+        ] {
+            let options = NumberLocaleOptions {
+                significant_digits: Some((2, 2)),
+                rounding_mode: RoundingMode::from_name(mode).unwrap(),
+                use_grouping: false,
+                ..NumberLocaleOptions::default()
+            };
+            let actual = values
+                .iter()
+                .map(|&value| with(value, "en-US", options.clone()))
+                .collect::<Vec<_>>()
+                .join("|");
+            assert_eq!(actual, expected, "significant digits, {mode}");
+        }
+    }
+
+    #[test]
+    fn every_cash_increment_and_rounding_policy_uses_exact_decimal_remainders() {
+        // Node v24.22.3, with equal fraction bounds required for increments.
+        let values = [-1.125, 1.125, 1.375, 12.345, 0.001, 100.001];
+        for (increment, expected) in [
+            (1, "-1.12|1.12|1.38|12.34|0.00|100.00"),
+            (2, "-1.12|1.12|1.38|12.34|0.00|100.00"),
+            (5, "-1.10|1.10|1.40|12.35|0.00|100.00"),
+            (10, "-1.10|1.10|1.40|12.30|0.00|100.00"),
+            (20, "-1.20|1.20|1.40|12.40|0.00|100.00"),
+            (25, "-1.00|1.00|1.50|12.25|0.00|100.00"),
+            (50, "-1.00|1.00|1.50|12.50|0.00|100.00"),
+            (100, "-1.00|1.00|1.00|12.00|0.00|100.00"),
+            (200, "-2.00|2.00|2.00|12.00|0.00|100.00"),
+            (250, "-0.00|0.00|2.50|12.50|0.00|100.00"),
+            (500, "-0.00|0.00|0.00|10.00|0.00|100.00"),
+            (1000, "-0.00|0.00|0.00|10.00|0.00|100.00"),
+            (2000, "-0.00|0.00|0.00|20.00|0.00|100.00"),
+            (2500, "-0.00|0.00|0.00|0.00|0.00|100.00"),
+            (5000, "-0.00|0.00|0.00|0.00|0.00|100.00"),
+        ] {
+            let options = NumberLocaleOptions {
+                minimum_fraction_digits: Some(2),
+                maximum_fraction_digits: Some(2),
+                rounding_increment: increment,
+                rounding_mode: RoundingMode::HalfEven,
+                ..NumberLocaleOptions::default()
+            };
+            let actual = values
+                .iter()
+                .map(|&value| with(value, "en-US", options.clone()))
+                .collect::<Vec<_>>()
+                .join("|");
+            assert_eq!(actual, expected, "increment {increment}");
+            for value in values {
+                let parts = format_number_locale_parts(value, Some("en-US"), &options).unwrap();
+                assert_eq!(
+                    parts.into_iter().map(|(_, text)| text).collect::<String>(),
+                    with(value, "en-US", options.clone())
+                );
+            }
+        }
+        let values = [-1.375, -1.125, -0.125, 0.125, 1.125, 1.375];
+        for (mode, expected) in [
+            ("ceil", "-1.25|-1.00|-0.00|0.25|1.25|1.50"),
+            ("floor", "-1.50|-1.25|-0.25|0.00|1.00|1.25"),
+            ("expand", "-1.50|-1.25|-0.25|0.25|1.25|1.50"),
+            ("trunc", "-1.25|-1.00|-0.00|0.00|1.00|1.25"),
+            ("halfCeil", "-1.25|-1.00|-0.00|0.25|1.25|1.50"),
+            ("halfFloor", "-1.50|-1.25|-0.25|0.00|1.00|1.25"),
+            ("halfExpand", "-1.50|-1.25|-0.25|0.25|1.25|1.50"),
+            ("halfTrunc", "-1.25|-1.00|-0.00|0.00|1.00|1.25"),
+            ("halfEven", "-1.50|-1.00|-0.00|0.00|1.00|1.50"),
+        ] {
+            let options = NumberLocaleOptions {
+                minimum_fraction_digits: Some(2),
+                maximum_fraction_digits: Some(2),
+                rounding_increment: 25,
+                rounding_mode: RoundingMode::from_name(mode).unwrap(),
+                ..NumberLocaleOptions::default()
+            };
+            let actual = values
+                .iter()
+                .map(|&value| with(value, "en-US", options.clone()))
+                .collect::<Vec<_>>()
+                .join("|");
+            assert_eq!(actual, expected, "quarter increments, {mode}");
+        }
+    }
+
+    #[test]
+    fn bigint_rounding_uses_increment_quotient_parity_without_float_conversion() {
+        // Node v24.22.3: the common prefix is unchanged; these suffixes are
+        // the independently observed outputs for +/-901 and +/-903.
+        let prefix = "900719925474099312345678";
+        let inputs = [
+            format!("{prefix}901"),
+            format!("{prefix}903"),
+            format!("-{prefix}901"),
+            format!("-{prefix}903"),
+        ];
+        for (mode, endings) in [
+            ("ceil", [902, 904, 900, 902]),
+            ("floor", [900, 902, 902, 904]),
+            ("expand", [902, 904, 902, 904]),
+            ("trunc", [900, 902, 900, 902]),
+            ("halfCeil", [902, 904, 900, 902]),
+            ("halfFloor", [900, 902, 902, 904]),
+            ("halfExpand", [902, 904, 902, 904]),
+            ("halfTrunc", [900, 902, 900, 902]),
+            ("halfEven", [900, 904, 900, 904]),
+        ] {
+            let options = NumberLocaleOptions {
+                maximum_fraction_digits: Some(0),
+                rounding_increment: 2,
+                rounding_mode: RoundingMode::from_name(mode).unwrap(),
+                use_grouping: false,
+                ..NumberLocaleOptions::default()
+            };
+            for (index, (input, ending)) in inputs.iter().zip(endings).enumerate() {
+                let sign = if index < 2 { "" } else { "-" };
+                assert_eq!(
+                    format_number_locale(NumberLocaleValue::BigInt(input), Some("en"), &options)
+                        .unwrap(),
+                    format!("{sign}{prefix}{ending}"),
+                    "{mode}, {input}"
+                );
+            }
+        }
+        let options = NumberLocaleOptions {
+            maximum_fraction_digits: Some(0),
+            rounding_increment: 2,
+            rounding_mode: RoundingMode::HalfEven,
+            use_grouping: false,
+            ..NumberLocaleOptions::default()
+        };
+        // Clause-derived: ECMA-402 2025 16.5.16 uses Number::toString,
+        // "9.007199254740993e+26", and 16.5.18 preserves an exact multiple.
+        // Node v24.22.3 agrees without roundingIncrement, but its increment-2
+        // path spuriously changes this Number's last significant 3 to 4.
+        assert_eq!(
+            with(inputs[0].parse::<f64>().unwrap(), "en", options.clone()),
+            "900719925474099300000000000"
+        );
+        let large = "9".repeat(400);
+        assert_eq!(
+            format_number_locale(NumberLocaleValue::BigInt(&large), Some("en"), &options).unwrap(),
+            format!("1{}", "0".repeat(400))
+        );
+        assert_eq!(
+            format_number_locale(
+                NumberLocaleValue::BigInt(&format!("-{large}")),
+                Some("en"),
+                &options
+            )
+            .unwrap(),
+            format!("-1{}", "0".repeat(400))
+        );
+    }
+
+    #[test]
+    fn integer_padding_and_zero_stripping_follow_rounding_and_precede_grouping() {
+        let options = NumberLocaleOptions {
+            minimum_integer_digits: 6,
+            minimum_fraction_digits: Some(2),
+            maximum_fraction_digits: Some(2),
+            rounding_mode: RoundingMode::HalfEven,
+            strip_trailing_zeros_if_integer: true,
+            sign_display: SignDisplay::Always,
+            ..NumberLocaleOptions::default()
+        };
+        for (locale, expected) in [
+            ("en-US", "-000,000|+000,001|+000,001.02|+001,234.50"),
+            ("de-DE", "-000.000|+000.001|+000.001,02|+001.234,50"),
+            ("en-IN", "-0,00,000|+0,00,001|+0,00,001.02|+0,01,234.50"),
+        ] {
+            let actual = [-0.001, 1.005, 1.025, 1234.5]
+                .iter()
+                .map(|&value| with(value, locale, options.clone()))
+                .collect::<Vec<_>>()
+                .join("|");
+            assert_eq!(actual, expected, "{locale}");
+        }
+        assert_eq!(with(f64::NAN, "en", options.clone()), "+NaN");
+        assert_eq!(with(f64::INFINITY, "en", options.clone()), "+∞");
+        assert_eq!(with(f64::NEG_INFINITY, "en", options), "-∞");
+        let options = NumberLocaleOptions {
+            minimum_integer_digits: 4,
+            significant_digits: Some((3, 21)),
+            strip_trailing_zeros_if_integer: true,
+            ..NumberLocaleOptions::default()
+        };
+        for (value, expected) in [
+            (0.0, "0,000"),
+            (-0.0, "-0,000"),
+            (1.0, "0,001"),
+            (1.5, "0,001.50"),
+            (0.001, "0,000.00100"),
+        ] {
+            assert_eq!(with(value, "en", options.clone()), expected);
+        }
+    }
+
+    #[test]
+    fn rounding_increment_defaults_and_precision_constraints_follow_ecma402() {
+        // ECMA-402 2025 16.1.2 step 13 lowers mxfdDefault to mnfdDefault
+        // when roundingIncrement is not one. Node v24.22.3 still rejects
+        // this unqualified decimal form; this expectation is spec-derived.
+        let options = NumberLocaleOptions {
+            rounding_increment: 5,
+            ..NumberLocaleOptions::default()
+        };
+        assert_eq!(
+            resolved_fraction_digits(Some("en"), &options).unwrap(),
+            (0, 0)
+        );
+        assert_eq!(with(23.0, "en", options), "25");
+        for options in [
+            NumberLocaleOptions {
+                minimum_integer_digits: 0,
+                ..NumberLocaleOptions::default()
+            },
+            NumberLocaleOptions {
+                minimum_integer_digits: 22,
+                ..NumberLocaleOptions::default()
+            },
+            NumberLocaleOptions {
+                rounding_increment: 3,
+                ..NumberLocaleOptions::default()
+            },
+            NumberLocaleOptions {
+                rounding_increment: 2,
+                minimum_fraction_digits: Some(1),
+                maximum_fraction_digits: Some(2),
+                ..NumberLocaleOptions::default()
+            },
+        ] {
+            assert!(matches!(
+                format_number_locale(1.0, Some("en"), &options),
+                Err(NumberLocaleError::Range(_))
+            ));
+        }
+        let options = NumberLocaleOptions {
+            rounding_increment: 2,
+            significant_digits: Some((1, 2)),
+            ..NumberLocaleOptions::default()
+        };
+        assert!(format_number_locale(1.0, Some("en"), &options).is_err());
     }
 }

@@ -629,7 +629,7 @@ fn number_format_parts_observe_numeric_conversion_and_preserve_abrupt_completion
 /// profiles. Compatible cases below were also executed on Node v24.22.3;
 /// existing provider refusals are identified explicitly. No expected output
 /// is generated from the engine's formatter.
-fn assert_bigint_locale_output(source: &str, expected: &str) {
+fn assert_numeric_locale_output(source: &str, expected: &str) {
     use frankenengine_engine::ast::ParseGoal;
     use frankenengine_engine::baseline_interpreter::{InterpreterConfig, InterpreterCore};
     use frankenengine_engine::capability::RuntimeCapability;
@@ -711,7 +711,7 @@ fn bigint_locale_entry_points_keep_exact_digits_styles_and_parts() {
         console.log(plain.format(large) === text, plain.formatToParts(large)[0].value === text,
             large.toLocaleString('en', {useGrouping: false}) === text);
     "#;
-    assert_bigint_locale_output(
+    assert_numeric_locale_output(
         source,
         "-900,719,925,474,099,312,345,678,901,234,567,890\ntrue true\n-900.719.925.474.099.312.345.678.901.234.567.890,00\ntrue true\n-9,00,71,99,25,47,40,99,31,23,45,67,89,01,23,45,67,890\ntrue true\n-$900,719,925,474,099,312,345,678,901,234,567,890.00\ntrue true\n-90,071,992,547,409,931,234,567,890,123,456,789,000%\ntrue true\n-900719925474099312345678901234567890\ntrue true\n-901,000,000,000,000,000,000,000,000,000,000,000\ntrue true\n-900,719,925,474,099,312,345,678,901,234,567,890\ntrue true\nminusSign=-|currency=$|integer=9|group=,|integer=007|group=,|integer=199|group=,|integer=254|group=,|integer=740|group=,|integer=993|decimal=.|fraction=00\n1,000,000,000,000,000,000,000,000\n1.00000000000000000000\n0|+0|0|0|0\ntrue true true",
     );
@@ -740,7 +740,7 @@ fn bigint_locale_coercion_observes_numeric_hint_and_abrupt_completion() {
         console.log(formatter.format({valueOf() { return {}; }, toString() { return '1234.5'; }}));
         console.log(formatter.format({valueOf() { return BigInt(formatter.format(7n)); }}));
     "#;
-    assert_bigint_locale_output(
+    assert_numeric_locale_output(
         source,
         "9,007,199,254,740,993 9,007,199,254,740,993 get,number,get,number\n9,007,199,254,740,993\ntrue\ntrue\nTypeError\nTypeError\n1,234.5\n7",
     );
@@ -778,8 +778,245 @@ fn bigint_to_locale_string_uses_internal_brand_and_shared_option_getters() {
     "#;
     // Compact notation remains a typed refusal in this bounded provider. The
     // other observations match Node; the refusal preserves the existing scope.
-    assert_bigint_locale_output(
+    assert_numeric_locale_output(
         source,
         "toLocaleString 0 false true false true false\nTypeError 0\nTypeError 0\nTypeError 0\nTypeError 0\nTypeError 0\nTypeError 0\n$9,007,199,254,740,993.00 locales,style,currency,fraction\ntrue\nTypeError\nTypeError\nff 1,234,567 1.234.567",
+    );
+}
+
+#[test]
+fn number_format_rounding_modes_preserve_ties_and_negative_zero() {
+    let source = r#"
+        const modes = ['ceil', 'floor', 'expand', 'trunc', 'halfCeil',
+            'halfFloor', 'halfExpand', 'halfTrunc', 'halfEven'];
+        const values = [-2.6, -2.5, -1.5, -0.5, -0.1, -0, 0, 0.1, 0.5, 1.5, 2.5, 2.6];
+        for (const roundingMode of modes) {
+            const options = {maximumFractionDigits: 0, roundingMode};
+            const formatter = new Intl.NumberFormat('en-US', options);
+            console.log(roundingMode, values.map(formatter.format).join('|'),
+                values.every(value => formatter.formatToParts(value).map(part => part.value).join('')
+                    === value.toLocaleString('en-US', options)));
+        }
+    "#;
+    assert_numeric_locale_output(
+        source,
+        "ceil -2|-2|-1|-0|-0|-0|0|1|1|2|3|3 true\n\
+         floor -3|-3|-2|-1|-1|-0|0|0|0|1|2|2 true\n\
+         expand -3|-3|-2|-1|-1|-0|0|1|1|2|3|3 true\n\
+         trunc -2|-2|-1|-0|-0|-0|0|0|0|1|2|2 true\n\
+         halfCeil -3|-2|-1|-0|-0|-0|0|0|1|2|3|3 true\n\
+         halfFloor -3|-3|-2|-1|-0|-0|0|0|0|1|2|3 true\n\
+         halfExpand -3|-3|-2|-1|-0|-0|0|0|1|2|3|3 true\n\
+         halfTrunc -3|-2|-1|-0|-0|-0|0|0|0|1|2|3 true\n\
+         halfEven -3|-2|-2|-0|-0|-0|0|0|0|2|2|3 true",
+    );
+}
+
+#[test]
+fn number_format_significant_rounding_obeys_selected_mode() {
+    let source = r#"
+        const modes = ['ceil', 'floor', 'expand', 'trunc', 'halfCeil',
+            'halfFloor', 'halfExpand', 'halfTrunc', 'halfEven'];
+        const values = [-1250, -1249, -1.25, -1.249, -0.0125, 0.0125,
+            1.249, 1.25, 1249, 1250, 9950];
+        for (const roundingMode of modes) {
+            const formatter = new Intl.NumberFormat('en', {
+                minimumSignificantDigits: 2, maximumSignificantDigits: 2,
+                useGrouping: false, roundingMode
+            });
+            console.log(roundingMode, values.map(formatter.format).join('|'));
+        }
+    "#;
+    assert_numeric_locale_output(
+        source,
+        "ceil -1200|-1200|-1.2|-1.2|-0.012|0.013|1.3|1.3|1300|1300|10000\n\
+         floor -1300|-1300|-1.3|-1.3|-0.013|0.012|1.2|1.2|1200|1200|9900\n\
+         expand -1300|-1300|-1.3|-1.3|-0.013|0.013|1.3|1.3|1300|1300|10000\n\
+         trunc -1200|-1200|-1.2|-1.2|-0.012|0.012|1.2|1.2|1200|1200|9900\n\
+         halfCeil -1200|-1200|-1.2|-1.2|-0.012|0.013|1.2|1.3|1200|1300|10000\n\
+         halfFloor -1300|-1200|-1.3|-1.2|-0.013|0.012|1.2|1.2|1200|1200|9900\n\
+         halfExpand -1300|-1200|-1.3|-1.2|-0.013|0.013|1.2|1.3|1200|1300|10000\n\
+         halfTrunc -1200|-1200|-1.2|-1.2|-0.012|0.012|1.2|1.2|1200|1200|9900\n\
+         halfEven -1200|-1200|-1.2|-1.2|-0.012|0.012|1.2|1.2|1200|1200|10000",
+    );
+}
+
+#[test]
+fn number_format_cash_rounding_uses_all_increments_and_policies() {
+    let source = r#"
+        for (const roundingIncrement of [1, 2, 5, 10, 20, 25, 50, 100,
+            200, 250, 500, 1000, 2000, 2500, 5000]) {
+            const formatter = new Intl.NumberFormat('en', {
+                minimumFractionDigits: 2, maximumFractionDigits: 2,
+                roundingIncrement, roundingMode: 'halfEven'
+            });
+            console.log(roundingIncrement,
+                [-1.125, 1.125, 1.375, 12.345, 0.001, 100.001].map(formatter.format).join('|'));
+        }
+        for (const roundingMode of ['ceil', 'floor', 'expand', 'trunc', 'halfCeil',
+            'halfFloor', 'halfExpand', 'halfTrunc', 'halfEven']) {
+            const formatter = new Intl.NumberFormat('en', {
+                minimumFractionDigits: 2, maximumFractionDigits: 2,
+                roundingIncrement: 25, roundingMode
+            });
+            console.log(roundingMode,
+                [-1.375, -1.125, -0.125, 0.125, 1.125, 1.375].map(formatter.format).join('|'));
+        }
+        console.log(new Intl.NumberFormat('en', {
+            roundingIncrement: 5, maximumFractionDigits: 0
+        }).format(23), new Intl.NumberFormat('en', {
+            style: 'currency', currency: 'USD', roundingIncrement: 5
+        }).format(1.125));
+    "#;
+    assert_numeric_locale_output(
+        source,
+        "1 -1.12|1.12|1.38|12.34|0.00|100.00\n\
+         2 -1.12|1.12|1.38|12.34|0.00|100.00\n\
+         5 -1.10|1.10|1.40|12.35|0.00|100.00\n\
+         10 -1.10|1.10|1.40|12.30|0.00|100.00\n\
+         20 -1.20|1.20|1.40|12.40|0.00|100.00\n\
+         25 -1.00|1.00|1.50|12.25|0.00|100.00\n\
+         50 -1.00|1.00|1.50|12.50|0.00|100.00\n\
+         100 -1.00|1.00|1.00|12.00|0.00|100.00\n\
+         200 -2.00|2.00|2.00|12.00|0.00|100.00\n\
+         250 -0.00|0.00|2.50|12.50|0.00|100.00\n\
+         500 -0.00|0.00|0.00|10.00|0.00|100.00\n\
+         1000 -0.00|0.00|0.00|10.00|0.00|100.00\n\
+         2000 -0.00|0.00|0.00|20.00|0.00|100.00\n\
+         2500 -0.00|0.00|0.00|0.00|0.00|100.00\n\
+         5000 -0.00|0.00|0.00|0.00|0.00|100.00\n\
+         ceil -1.25|-1.00|-0.00|0.25|1.25|1.50\n\
+         floor -1.50|-1.25|-0.25|0.00|1.00|1.25\n\
+         expand -1.50|-1.25|-0.25|0.25|1.25|1.50\n\
+         trunc -1.25|-1.00|-0.00|0.00|1.00|1.25\n\
+         halfCeil -1.25|-1.00|-0.00|0.25|1.25|1.50\n\
+         halfFloor -1.50|-1.25|-0.25|0.00|1.00|1.25\n\
+         halfExpand -1.50|-1.25|-0.25|0.25|1.25|1.50\n\
+         halfTrunc -1.25|-1.00|-0.00|0.00|1.00|1.25\n\
+         halfEven -1.50|-1.00|-0.00|0.00|1.00|1.50\n\
+         25 $1.15",
+    );
+}
+
+#[test]
+fn number_format_bigint_cash_rounding_remains_exact() {
+    let source = r#"
+        const values = [900719925474099312345678901n, 900719925474099312345678903n,
+            -900719925474099312345678901n, -900719925474099312345678903n];
+        for (const roundingMode of ['ceil', 'floor', 'expand', 'trunc', 'halfCeil',
+            'halfFloor', 'halfExpand', 'halfTrunc', 'halfEven']) {
+            const options = {maximumFractionDigits: 0, roundingIncrement: 2,
+                roundingMode, useGrouping: false};
+            const formatter = new Intl.NumberFormat('en', options);
+            console.log(roundingMode, values.map(formatter.format).join('|'),
+                values.every(value => formatter.formatToParts(value).map(part => part.value).join('')
+                    === value.toLocaleString('en', options)));
+        }
+        const formatter = new Intl.NumberFormat('en', {maximumFractionDigits: 0,
+            roundingIncrement: 2, roundingMode: 'halfEven', useGrouping: false});
+        const ordinary = new Intl.NumberFormat('en', {maximumFractionDigits: 0, useGrouping: false});
+        console.log(ordinary.format(Number(values[0])), formatter.format(values[0]));
+        const large = BigInt('9'.repeat(400));
+        console.log(formatter.format(large) === '1' + '0'.repeat(400),
+            formatter.format(-large) === '-1' + '0'.repeat(400));
+    "#;
+    assert_numeric_locale_output(
+        source,
+        "ceil 900719925474099312345678902|900719925474099312345678904|-900719925474099312345678900|-900719925474099312345678902 true\n\
+         floor 900719925474099312345678900|900719925474099312345678902|-900719925474099312345678902|-900719925474099312345678904 true\n\
+         expand 900719925474099312345678902|900719925474099312345678904|-900719925474099312345678902|-900719925474099312345678904 true\n\
+         trunc 900719925474099312345678900|900719925474099312345678902|-900719925474099312345678900|-900719925474099312345678902 true\n\
+         halfCeil 900719925474099312345678902|900719925474099312345678904|-900719925474099312345678900|-900719925474099312345678902 true\n\
+         halfFloor 900719925474099312345678900|900719925474099312345678902|-900719925474099312345678902|-900719925474099312345678904 true\n\
+         halfExpand 900719925474099312345678902|900719925474099312345678904|-900719925474099312345678902|-900719925474099312345678904 true\n\
+         halfTrunc 900719925474099312345678900|900719925474099312345678902|-900719925474099312345678900|-900719925474099312345678902 true\n\
+         halfEven 900719925474099312345678900|900719925474099312345678904|-900719925474099312345678900|-900719925474099312345678904 true\n\
+         900719925474099300000000000 900719925474099312345678900\n\
+         true true",
+    );
+}
+
+#[test]
+fn number_format_padding_and_zero_stripping_match_parts_and_locale_methods() {
+    let source = r#"
+        for (const locale of ['en-US', 'de-DE', 'en-IN']) {
+            const formatter = new Intl.NumberFormat(locale, {
+                minimumIntegerDigits: 6, minimumFractionDigits: 2, maximumFractionDigits: 2,
+                roundingMode: 'halfEven', trailingZeroDisplay: 'stripIfInteger', signDisplay: 'always'
+            });
+            console.log(locale,
+                [-0, -0.001, 1, 1.004, 1.005, 1.025, 1234.5, 1000000].map(formatter.format).join('|'));
+            console.log(formatter.formatToParts(1.025).map(part => part.type + '=' + part.value).join('|'));
+            console.log(formatter.format(NaN), formatter.format(Infinity), formatter.format(-Infinity));
+        }
+        console.log((12n).toLocaleString('en', {
+            minimumIntegerDigits: 4, minimumFractionDigits: 3, trailingZeroDisplay: 'stripIfInteger'
+        }));
+        const significant = new Intl.NumberFormat('en', {
+            minimumSignificantDigits: 3, minimumIntegerDigits: 4, trailingZeroDisplay: 'stripIfInteger'
+        });
+        console.log([0, -0, 1, 1.5, 0.001].map(significant.format).join('|'));
+        console.log(new Intl.NumberFormat('en', {
+            style: 'percent', minimumIntegerDigits: 3, roundingMode: 'floor'
+        }).format(0.0007));
+    "#;
+    assert_numeric_locale_output(
+        source,
+        "en-US -000,000|-000,000|+000,001|+000,001|+000,001|+000,001.02|+001,234.50|+1,000,000\n\
+         plusSign=+|integer=000|group=,|integer=001|decimal=.|fraction=02\n\
+         +NaN +∞ -∞\n\
+         de-DE -000.000|-000.000|+000.001|+000.001|+000.001|+000.001,02|+001.234,50|+1.000.000\n\
+         plusSign=+|integer=000|group=.|integer=001|decimal=,|fraction=02\n\
+         +NaN +∞ -∞\n\
+         en-IN -0,00,000|-0,00,000|+0,00,001|+0,00,001|+0,00,001|+0,00,001.02|+0,01,234.50|+10,00,000\n\
+         plusSign=+|integer=0|group=,|integer=00|group=,|integer=001|decimal=.|fraction=02\n\
+         +NaN +∞ -∞\n\
+         0,012\n\
+         0,000|-0,000|0,001|0,001.50|0,000.00100\n\
+         000%",
+    );
+}
+
+#[test]
+fn number_format_digit_options_keep_getter_and_coercion_order() {
+    let source = r#"
+        const log = [];
+        const numeric = (name, value) => ({
+            valueOf() { log.push(name + ':number'); return value; },
+            toString() { throw Error('unexpected string coercion'); }
+        });
+        const values = {
+            minimumIntegerDigits: numeric('integer', 4.9),
+            minimumFractionDigits: numeric('minimum', 2),
+            maximumFractionDigits: numeric('maximum', 2),
+            roundingIncrement: numeric('increment', 5.9),
+            roundingMode: {toString() { log.push('mode:string'); return 'halfEven'; }},
+            trailingZeroDisplay: 'stripIfInteger'
+        };
+        const options = new Proxy(values, {
+            get(target, key) { log.push(key); return target[key]; }
+        });
+        const formatter = new Intl.NumberFormat('en', options);
+        console.log(formatter.format(1.125), log.join(','));
+        console.log(formatter.resolvedOptions().minimumIntegerDigits,
+            formatter.resolvedOptions().roundingIncrement,
+            formatter.resolvedOptions().roundingMode,
+            formatter.resolvedOptions().trailingZeroDisplay);
+        const resolved = formatter.resolvedOptions();
+        resolved.roundingMode = 'trunc';
+        values.roundingMode = 'ceil';
+        console.log(formatter.format(1.125));
+        const ignored = {
+            minimumFractionDigits: {valueOf() { throw Error('ignored fraction conversion'); }},
+            maximumFractionDigits: Symbol(), maximumSignificantDigits: 2
+        };
+        console.log(new Intl.NumberFormat('en', ignored).format(1.255));
+    "#;
+    assert_numeric_locale_output(
+        source,
+        "0,001.10 localeMatcher,numberingSystem,style,currency,currencyDisplay,currencySign,unit,unitDisplay,notation,minimumIntegerDigits,integer:number,minimumFractionDigits,maximumFractionDigits,minimumSignificantDigits,maximumSignificantDigits,roundingIncrement,increment:number,roundingMode,mode:string,roundingPriority,trailingZeroDisplay,minimum:number,maximum:number,compactDisplay,useGrouping,signDisplay\n\
+         4 5 halfEven stripIfInteger\n\
+         0,001.10\n\
+         1.3",
     );
 }

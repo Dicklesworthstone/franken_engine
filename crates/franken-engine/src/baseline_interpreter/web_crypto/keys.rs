@@ -45,6 +45,7 @@ pub(in crate::baseline_interpreter) enum WebCryptoKeyAlgorithm {
         length_bits: u32,
     },
     Ed25519,
+    EcdsaP256,
     Pbkdf2,
     Hkdf,
 }
@@ -55,6 +56,7 @@ pub(super) enum WebCryptoKeyKind {
     AesGcm,
     AesKw,
     Ed25519,
+    Ecdsa,
     Pbkdf2,
     Hkdf,
 }
@@ -73,6 +75,7 @@ pub(super) enum WebCryptoImportParameters {
     AesGcm,
     AesKw,
     Ed25519,
+    EcdsaP256,
     Pbkdf2,
     Hkdf,
 }
@@ -91,6 +94,7 @@ pub(super) fn recognized_jwk_algorithm(name: &str) -> &'static str {
     match name {
         "Ed25519" => "Ed25519",
         "EdDSA" => "EdDSA",
+        "ES256" => "ES256",
         "HS1" => "HS1",
         "HS256" => "HS256",
         "HS384" => "HS384",
@@ -119,6 +123,7 @@ struct JsonWebKeyData {
     material: Option<JsString>,
     curve: Option<JsString>,
     public_material: Option<JsString>,
+    public_y: Option<JsString>,
     private_material: Option<JsString>,
     key_type: Option<JsString>,
     intended_use: Option<JsString>,
@@ -182,6 +187,7 @@ pub(super) fn key_jwk_algorithm(algorithm: WebCryptoKeyAlgorithm) -> Option<&'st
         WebCryptoKeyAlgorithm::AesKw { length_bits: 192 } => Some("A192KW"),
         WebCryptoKeyAlgorithm::AesKw { length_bits: 256 } => Some("A256KW"),
         WebCryptoKeyAlgorithm::Ed25519 => Some("Ed25519"),
+        WebCryptoKeyAlgorithm::EcdsaP256 => Some("ES256"),
         WebCryptoKeyAlgorithm::AesGcm { .. }
         | WebCryptoKeyAlgorithm::AesKw { .. }
         | WebCryptoKeyAlgorithm::Pbkdf2
@@ -396,6 +402,7 @@ impl InterpreterCore {
                     "crv" => jwk.curve = Some(text),
                     "d" => jwk.private_material = Some(text),
                     "x" => jwk.public_material = Some(text),
+                    "y" => jwk.public_y = Some(text),
                     "k" => jwk.material = Some(text),
                     "kty" => jwk.key_type = Some(text),
                     "use" => jwk.intended_use = Some(text),
@@ -426,6 +433,7 @@ impl InterpreterCore {
             Some(name) if name.eq_ignore_ascii_case("AES-GCM") => Ok(WebCryptoKeyKind::AesGcm),
             Some(name) if name.eq_ignore_ascii_case("AES-KW") => Ok(WebCryptoKeyKind::AesKw),
             Some(name) if name.eq_ignore_ascii_case("Ed25519") => Ok(WebCryptoKeyKind::Ed25519),
+            Some(name) if name.eq_ignore_ascii_case("ECDSA") => Ok(WebCryptoKeyKind::Ecdsa),
             Some(name) if name.eq_ignore_ascii_case("PBKDF2") => Ok(WebCryptoKeyKind::Pbkdf2),
             Some(name) if name.eq_ignore_ascii_case("HKDF") => Ok(WebCryptoKeyKind::Hkdf),
             _ => Err(self.web_crypto_dom_error("NotSupportedError", "Unrecognized algorithm name")),
@@ -626,6 +634,10 @@ impl InterpreterCore {
             WebCryptoKeyKind::AesGcm => Ok(WebCryptoImportParameters::AesGcm),
             WebCryptoKeyKind::AesKw => Ok(WebCryptoImportParameters::AesKw),
             WebCryptoKeyKind::Ed25519 => Ok(WebCryptoImportParameters::Ed25519),
+            WebCryptoKeyKind::Ecdsa => {
+                self.web_crypto_p256_named_curve(module, &algorithm, scratch)?;
+                Ok(WebCryptoImportParameters::EcdsaP256)
+            }
             WebCryptoKeyKind::Pbkdf2 => Ok(WebCryptoImportParameters::Pbkdf2),
             WebCryptoKeyKind::Hkdf => Ok(WebCryptoImportParameters::Hkdf),
         }
@@ -662,6 +674,21 @@ impl InterpreterCore {
                     _ => Err(self.web_crypto_dom_error(
                         "NotSupportedError",
                         "Unsupported Ed25519 key format",
+                    )),
+                };
+            }
+            WebCryptoImportParameters::EcdsaP256 => {
+                return match format {
+                    "raw" | "spki" => {
+                        self.web_crypto_validate_ecdsa_usages(WebCryptoKeyType::Public, usages)
+                    }
+                    "pkcs8" => {
+                        self.web_crypto_validate_ecdsa_usages(WebCryptoKeyType::Private, usages)
+                    }
+                    "jwk" => Ok(()),
+                    _ => Err(self.web_crypto_dom_error(
+                        "NotSupportedError",
+                        "Unsupported ECDSA key format",
                     )),
                 };
             }
@@ -709,7 +736,9 @@ impl InterpreterCore {
             );
         }
         let intended_use = match algorithm {
-            WebCryptoKeyAlgorithm::Hmac { .. } | WebCryptoKeyAlgorithm::Ed25519 => "sig",
+            WebCryptoKeyAlgorithm::Hmac { .. }
+            | WebCryptoKeyAlgorithm::Ed25519
+            | WebCryptoKeyAlgorithm::EcdsaP256 => "sig",
             WebCryptoKeyAlgorithm::AesGcm { .. } | WebCryptoKeyAlgorithm::AesKw { .. } => "enc",
             WebCryptoKeyAlgorithm::Pbkdf2 | WebCryptoKeyAlgorithm::Hkdf => {
                 return Err(self.web_crypto_dom_error(
@@ -806,6 +835,18 @@ impl InterpreterCore {
                 self.json_release_temporary(scratch);
                 return result;
             }
+            WebCryptoImportParameters::EcdsaP256 => {
+                let mut scratch = 0;
+                let result = self.finish_web_crypto_ecdsa_import(
+                    material,
+                    format,
+                    extractable,
+                    usages,
+                    &mut scratch,
+                );
+                self.json_release_temporary(scratch);
+                return result;
+            }
             // Empty passwords and input key material are valid bases.
             WebCryptoImportParameters::Pbkdf2 => WebCryptoKeyAlgorithm::Pbkdf2,
             WebCryptoImportParameters::Hkdf => WebCryptoKeyAlgorithm::Hkdf,
@@ -885,6 +926,24 @@ impl InterpreterCore {
                     key_type: jwk.key_type.as_ref().and_then(JsString::as_str),
                     curve: jwk.curve.as_ref().and_then(JsString::as_str),
                     public: jwk.public_material.as_ref().and_then(JsString::as_str),
+                    private: jwk.private_material.as_ref().and_then(JsString::as_str),
+                    is_private: jwk.private_material.is_some(),
+                },
+                restrictions.expect("converted JWK restrictions"),
+                extractable,
+                usages,
+                scratch,
+            );
+        }
+        if matches!(parameters, WebCryptoImportParameters::EcdsaP256)
+            && let Some(jwk) = &jwk
+        {
+            return self.finish_web_crypto_ecdsa_jwk_import(
+                super::ecdsa::EcdsaJwk {
+                    key_type: jwk.key_type.as_ref().and_then(JsString::as_str),
+                    curve: jwk.curve.as_ref().and_then(JsString::as_str),
+                    x: jwk.public_material.as_ref().and_then(JsString::as_str),
+                    y: jwk.public_y.as_ref().and_then(JsString::as_str),
                     private: jwk.private_material.as_ref().and_then(JsString::as_str),
                     is_private: jwk.private_material.is_some(),
                 },
@@ -997,6 +1056,10 @@ impl InterpreterCore {
             WebCryptoKeyKind::Ed25519 => {
                 return self.generate_web_crypto_ed25519_key_pair(extractable, usages, scratch);
             }
+            WebCryptoKeyKind::Ecdsa => {
+                self.web_crypto_p256_named_curve(module, &algorithm, scratch)?;
+                return self.generate_web_crypto_ecdsa_key_pair(extractable, usages, scratch);
+            }
             WebCryptoKeyKind::Pbkdf2 | WebCryptoKeyKind::Hkdf => {
                 return Err(self.web_crypto_dom_error(
                     "NotSupportedError",
@@ -1108,12 +1171,20 @@ impl InterpreterCore {
         let data = self.arg_or_undefined(args, if verify { 3 } else { 2 })?;
         self.web_crypto_validate_buffer_source(&data)?;
         let kind = self.web_crypto_key_algorithm_name(module, &algorithm, scratch)?;
-        if !matches!(kind, WebCryptoKeyKind::Hmac | WebCryptoKeyKind::Ed25519) {
+        if !matches!(
+            kind,
+            WebCryptoKeyKind::Hmac | WebCryptoKeyKind::Ed25519 | WebCryptoKeyKind::Ecdsa
+        ) {
             return Err(self.web_crypto_dom_error(
                 "NotSupportedError",
                 "Algorithm does not support signing or verification",
             ));
         }
+        let ecdsa_hash = if kind == WebCryptoKeyKind::Ecdsa {
+            Some(self.web_crypto_ecdsa_hash(module, &algorithm, scratch)?)
+        } else {
+            None
+        };
         let signature = signature
             .as_ref()
             .map(|signature| self.web_crypto_snapshot_buffer_source(signature, scratch))
@@ -1134,6 +1205,15 @@ impl InterpreterCore {
         if kind == WebCryptoKeyKind::Ed25519 {
             return self.web_crypto_ed25519_authenticate(
                 key,
+                signature.as_ref().map(|bytes| bytes.as_slice()),
+                &data,
+                scratch,
+            );
+        }
+        if let Some(hash) = ecdsa_hash {
+            return self.web_crypto_ecdsa_authenticate(
+                key,
+                hash,
                 signature.as_ref().map(|bytes| bytes.as_slice()),
                 &data,
                 scratch,
@@ -1200,6 +1280,13 @@ impl InterpreterCore {
         }
         if algorithm == WebCryptoKeyAlgorithm::Ed25519 {
             return self.export_web_crypto_ed25519_key(
+                key,
+                format.as_str().expect("validated KeyFormat"),
+                scratch,
+            );
+        }
+        if algorithm == WebCryptoKeyAlgorithm::EcdsaP256 {
+            return self.export_web_crypto_ecdsa_key(
                 key,
                 format.as_str().expect("validated KeyFormat"),
                 scratch,

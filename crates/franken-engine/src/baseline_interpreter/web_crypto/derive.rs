@@ -38,6 +38,7 @@ enum DerivedKeyParameters {
     AesGcm { length: Option<u32> },
     AesKw { length: Option<u32> },
     Ed25519,
+    EcdsaP256,
     Pbkdf2,
     Hkdf,
 }
@@ -160,6 +161,17 @@ impl InterpreterCore {
             }),
             WebCryptoKeyKind::Pbkdf2 => Ok(DerivedKeyParameters::Pbkdf2),
             WebCryptoKeyKind::Hkdf => Ok(DerivedKeyParameters::Hkdf),
+            WebCryptoKeyKind::Ecdsa => {
+                if for_length {
+                    Err(self.web_crypto_dom_error(
+                        "NotSupportedError",
+                        "ECDSA does not support derived key lengths",
+                    ))
+                } else {
+                    self.web_crypto_p256_named_curve(module, algorithm, scratch)?;
+                    Ok(DerivedKeyParameters::EcdsaP256)
+                }
+            }
             WebCryptoKeyKind::Ed25519 => {
                 if for_length {
                     Err(self.web_crypto_dom_error(
@@ -214,10 +226,12 @@ impl InterpreterCore {
                 Ok(Some(*length))
             }
             DerivedKeyParameters::Pbkdf2 | DerivedKeyParameters::Hkdf => Ok(None),
-            DerivedKeyParameters::Ed25519 => Err(self.web_crypto_dom_error(
-                "NotSupportedError",
-                "Ed25519 does not support derived key lengths",
-            )),
+            DerivedKeyParameters::Ed25519 | DerivedKeyParameters::EcdsaP256 => {
+                Err(self.web_crypto_dom_error(
+                    "NotSupportedError",
+                    "Asymmetric signing keys do not support derived key lengths",
+                ))
+            }
             DerivedKeyParameters::AesGcm { length: None }
             | DerivedKeyParameters::AesKw { length: None } => {
                 Err(InterpreterError::InternalError {
@@ -282,6 +296,18 @@ impl InterpreterCore {
                 WebCryptoKeyAlgorithm::AesKw {
                     length_bits: (material.len() as u32) * 8,
                 }
+            }
+            DerivedKeyParameters::EcdsaP256 => {
+                let mut scratch = 0;
+                let result = self.finish_web_crypto_ecdsa_import(
+                    material,
+                    "raw",
+                    extractable,
+                    usages,
+                    &mut scratch,
+                );
+                self.json_release_temporary(scratch);
+                return result.map(|(key, _)| key);
             }
             DerivedKeyParameters::Ed25519 => {
                 return self

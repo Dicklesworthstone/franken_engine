@@ -11,6 +11,7 @@ use sha2::Sha384;
 mod aes_gcm;
 mod aes_kw;
 mod derive;
+mod ecdsa;
 mod ed25519;
 mod keys;
 mod unwrapping;
@@ -786,6 +787,10 @@ impl InterpreterCore {
                 WebCryptoKeyAlgorithm::Ed25519 => {
                     self.alloc_object_with_properties(&[("name", Value::str("Ed25519"))])?
                 }
+                WebCryptoKeyAlgorithm::EcdsaP256 => self.alloc_object_with_properties(&[
+                    ("name", Value::str("ECDSA")),
+                    ("namedCurve", Value::str("P-256")),
+                ])?,
                 WebCryptoKeyAlgorithm::Pbkdf2 | WebCryptoKeyAlgorithm::Hkdf => {
                     let name = if algorithm == WebCryptoKeyAlgorithm::Pbkdf2 {
                         "PBKDF2"

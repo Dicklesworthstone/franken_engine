@@ -97,6 +97,14 @@ impl InterpreterCore {
                 scratch,
             );
         }
+        if algorithm == WebCryptoKeyAlgorithm::EcdsaP256 {
+            return self.web_crypto_ecdsa_export_bytes(
+                key,
+                format.as_str().expect("validated KeyFormat"),
+                pad_jwk,
+                scratch,
+            );
+        }
         if !matches!(format.as_str(), Some("raw" | "jwk")) {
             return Err(
                 self.web_crypto_dom_error("NotSupportedError", "Unsupported secret key format")

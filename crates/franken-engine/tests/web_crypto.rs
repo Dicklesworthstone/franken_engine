@@ -4585,3 +4585,578 @@ fn ed25519_message_work_limits_are_fatal_before_guest_handlers() {
         }
     }
 }
+
+
+// RFC 6979 Appendix A.2.5 (P-256), also exercised by the Node reference
+// runner. Verification vectors are independent of the native signer.
+const ECDSA_HELPERS: &str = r#"
+const ecD = 'c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721';
+const ecX = '60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6';
+const ecY = '7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299';
+const ecRaw = '04' + ecX + ecY;
+const ecSpki = '3059301306072a8648ce3d020106082a8648ce3d030107034200' + ecRaw;
+const ecPkcs8 = '308193020100301306072a8648ce3d020106082a8648ce3d030107047930770201010420' +
+  ecD + 'a00a06082a8648ce3d030107a144034200' + ecRaw;
+const ecSignature = 'efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716' +
+  'f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8';
+const ecAlgorithm = {name:'ECDSA',namedCurve:'P-256'};
+const ecSignAlgorithm = {name:'ECDSA',hash:'SHA-256'};
+function ecBase64url(value) {
+  let text = '';
+  for (const byte of new Uint8Array(value)) text += String.fromCharCode(byte);
+  return btoa(text).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function ecJwk(isPrivate) {
+  const result = {kty:'EC',crv:'P-256',x:ecBase64url(unhex(ecX)),
+    y:ecBase64url(unhex(ecY)),ext:true,key_ops:isPrivate ? ['sign'] : ['verify']};
+  if (isPrivate) result.d = ecBase64url(unhex(ecD));
+  return result;
+}
+async function ecKeys(extractable = true) {
+  return {
+    privateKey:await crypto.subtle.importKey('pkcs8',unhex(ecPkcs8),ecAlgorithm,extractable,['sign']),
+    publicKey:await crypto.subtle.importKey('raw',unhex(ecRaw),ecAlgorithm,extractable,['verify'])
+  };
+}
+"#;
+
+fn ecdsa_public_case(source: &str, expected: &[&str]) {
+    public_case(&format!("{ECDSA_HELPERS}\n{source}"), expected);
+}
+
+const ECDSA_VECTORS: &str = r#"
+(async function () {
+  const keys = await ecKeys(), sample = new TextEncoder().encode('sample');
+  const vectors = [
+    ['SHA-1',
+      '61340c88c3aaebeb4f6d667f672ca9759a6ccaa9fa8811313039ee4a35471d32',
+      '6d7f147dac089441bb2e2fe8f7a3fa264b9c475098fdcf6e00d7c996e1b8b7eb'],
+    ['SHA-256',ecSignature.slice(0,64),ecSignature.slice(64)],
+    ['SHA-384',
+      '0eafea039b20e9b42309fb1d89e213057cbf973dc0cfc8f129edddc800ef7719',
+      '4861f0491e6998b9455193e34e7b0d284ddd7149a74b95b9261f13abde940954'],
+    ['SHA-512',
+      '8496a60b5e9b47c825488827e0495b0e3fa109ec4568fd3f8d1097678eb97f00',
+      '2362ab1adbe2b8adf9cb9edab740ea6049c028114f2460f96554f61fae3302fe']
+  ];
+  for (const [hash,r,s] of vectors) {
+    const params = {name:'eCdSa',hash:{name:hash}};
+    const signature = unhex(r+s), storage = new Uint8Array(72);
+    storage.set(signature,4);
+    check(await crypto.subtle.verify(params,keys.publicKey,new DataView(storage.buffer,4,64),sample),
+      'independent RFC 6979 ' + hash + ' verification and view bounds');
+    const signed = await crypto.subtle.sign(params,keys.privateKey,sample);
+    check(signed.byteLength === 64 && await crypto.subtle.verify(params,keys.publicKey,signed,sample),
+      'P1363 signing uses requested hash ' + hash);
+    const changed = sample.slice(); changed[0] ^= 1;
+    check(await crypto.subtle.verify(params,keys.publicKey,signature,changed) === false,
+      'changed message is not authenticated');
+    signature[63] ^= 1;
+    check(await crypto.subtle.verify(params,keys.publicKey,signature,sample) === false,
+      'changed signature is not authenticated');
+  }
+  for (const signature of [
+    new Uint8Array(),new Uint8Array(63),new Uint8Array(64),new Uint8Array(65),
+    unhex('ff'.repeat(64)),
+    unhex('3046022100' + ecSignature.slice(0,64) + '022100' + ecSignature.slice(64))
+  ]) {
+    check(await crypto.subtle.verify(ecSignAlgorithm,keys.publicKey,signature,sample) === false,
+      'malformed or DER signature resolves false');
+  }
+  check(await crypto.subtle.verify({name:'ECDSA',hash:'SHA-512'},keys.publicKey,unhex(ecSignature),sample) === false,
+    'hash choice is part of the authentication operation');
+  console.log('ECDSA P-256 verifies RFC6979 vectors for all four hashes and uses raw signatures');
+})();
+"#;
+
+#[test]
+fn ecdsa_verifies_independent_vectors_for_every_hash_and_rejects_bad_signatures() {
+    ecdsa_public_case(
+        ECDSA_VECTORS,
+        &["ECDSA P-256 verifies RFC6979 vectors for all four hashes and uses raw signatures"],
+    );
+}
+
+#[test]
+fn ecdsa_sha256_signing_matches_the_rfc6979_known_answer_without_entropy() {
+    // Exact nonce/signature comparison applies to SHA-256. Other selected
+    // message hashes remain valid with RustCrypto's SHA-256 RFC6979 nonce PRF.
+    ecdsa_public_case(
+        r#"(async function () {
+          const keys = await ecKeys();
+          const signature = await crypto.subtle.sign(ecSignAlgorithm,keys.privateKey,new TextEncoder().encode('sample'));
+          check(hex(signature) === ecSignature,'RFC6979 SHA256 exact signature');
+          console.log('ECDSA deterministic known answer');
+        })();"#,
+        &["ECDSA deterministic known answer"],
+    );
+}
+
+const ECDSA_KEY_FORMATS: &str = r#"
+(async function () {
+  const sample = new TextEncoder().encode('sample');
+  for (const [format,data] of [['raw',unhex(ecRaw)],['spki',unhex(ecSpki)],['jwk',ecJwk(false)]]) {
+    const key = await crypto.subtle.importKey(format,data,ecAlgorithm,true,['verify','verify']);
+    check(key instanceof CryptoKey && key.type === 'public' && key.algorithm.name === 'ECDSA' &&
+      key.algorithm.namedCurve === 'P-256' && key.usages.join(',') === 'verify','public metadata');
+    check(hex(await crypto.subtle.exportKey('raw',key)) === ecRaw,'uncompressed raw export');
+    check(hex(await crypto.subtle.exportKey('spki',key)) === ecSpki,'SPKI curve and point encoding');
+    const jwk = await crypto.subtle.exportKey('jwk',key);
+    check(jwk.kty === 'EC' && jwk.crv === 'P-256' && jwk.x === ecJwk(false).x &&
+      jwk.y === ecJwk(false).y && jwk.d === undefined && jwk.key_ops.join(',') === 'verify',
+      'public JWK coordinates and authority');
+    const copy = structuredClone({key,alias:key});
+    check(copy.key === copy.alias && copy.key !== key &&
+      await crypto.subtle.verify(ecSignAlgorithm,copy.key,unhex(ecSignature),sample),'opaque clone state');
+  }
+  for (const [format,data] of [['pkcs8',unhex(ecPkcs8)],['jwk',ecJwk(true)]]) {
+    const key = await crypto.subtle.importKey(format,data,ecAlgorithm,true,['sign']);
+    check(key.type === 'private' && key.algorithm.namedCurve === 'P-256','private metadata');
+    const jwk = await crypto.subtle.exportKey('jwk',key);
+    check(jwk.d === ecJwk(true).d && jwk.x === ecJwk(true).x && jwk.y === ecJwk(true).y &&
+      jwk.key_ops.join(',') === 'sign' && jwk.ext === true,'private JWK retains full key pair');
+    const encoded = await crypto.subtle.exportKey('pkcs8',structuredClone(key));
+    const restored = await crypto.subtle.importKey('pkcs8',encoded,ecAlgorithm,false,['sign']);
+    const verifier = await crypto.subtle.importKey('jwk',ecJwk(false),ecAlgorithm,false,['verify']);
+    check(await crypto.subtle.verify(ecSignAlgorithm,verifier,
+      await crypto.subtle.sign(ecSignAlgorithm,restored,sample),sample),'private DER roundtrip');
+    await rejectsCrypto(() => crypto.subtle.exportKey('pkcs8',restored),'InvalidAccessError',
+      'roundtrip enforces requested nonextractability');
+  }
+  const compressed = await crypto.subtle.importKey('raw',unhex('03'+ecX),ecAlgorithm,true,['verify']);
+  check(hex(await crypto.subtle.exportKey('raw',compressed)) === ecRaw,'compressed input is validated and normalized');
+  console.log('ECDSA raw SPKI PKCS8 JWK and clones preserve key material and native policy');
+})();
+"#;
+
+#[test]
+fn ecdsa_formats_and_structured_clones_preserve_functional_native_keys() {
+    ecdsa_public_case(
+        ECDSA_KEY_FORMATS,
+        &["ECDSA raw SPKI PKCS8 JWK and clones preserve key material and native policy"],
+    );
+}
+
+const ECDSA_POLICY: &str = r#"
+(async function () {
+  const subtle = crypto.subtle, keys = await ecKeys(), sample = new TextEncoder().encode('sample');
+  for (const usages of [[],['verify'],['encrypt'],['sign','deriveBits']]) {
+    await rejectsCrypto(() => subtle.generateKey(ecAlgorithm,true,usages),'SyntaxError','invalid pair usages');
+  }
+  for (const [format,data,usages] of [
+    ['raw',unhex(ecRaw),['sign']],['spki',unhex(ecSpki),['sign']],
+    ['pkcs8',unhex(ecPkcs8),['verify']],['pkcs8',unhex(ecPkcs8),[]]
+  ]) {
+    await rejectsCrypto(() => subtle.importKey(format,data,ecAlgorithm,true,usages),'SyntaxError','type-specific usages');
+  }
+  for (const bad of [
+    {},{namedCurve:'P-256'},'ECDSA',{name:'ECDSA'},
+  ]) {
+    await rejectsCrypto(() => subtle.importKey('raw',unhex(ecRaw),bad,true,['verify']),'TypeError','required EC parameters');
+  }
+  await rejectsCrypto(() => subtle.importKey('raw',unhex(ecRaw),{name:'ECDSA',namedCurve:'p-256'},true,['verify']),
+    'NotSupportedError','named curve is case sensitive');
+  await rejectsCrypto(() => subtle.sign('ECDSA',keys.privateKey,sample),'TypeError','ECDSA hash is required');
+  await rejectsCrypto(() => subtle.sign({name:'ECDSA',hash:'SHA-3'},keys.privateKey,sample),
+    'NotSupportedError','unsupported signing hash');
+  for (const data of [new Uint8Array(),unhex('00'),unhex('04'+'00'.repeat(64)),unhex(ecRaw+'00')]) {
+    await rejectsCrypto(() => subtle.importKey('raw',data,ecAlgorithm,true,['verify']),'DataError','invalid public point');
+  }
+  for (const changes of [
+    {kty:'OKP'},{crv:'P-384'},{alg:'ES384'},{use:'enc'},{ext:false},{key_ops:['verify']},
+    {x:ecBase64url(new Uint8Array(31))},{y:undefined},{y:ecBase64url(new Uint8Array(32))},
+    {d:ecBase64url(new Uint8Array(32))},{d:ecBase64url(unhex('00'.repeat(31)+'01'))}
+  ]) {
+    await rejectsCrypto(() => subtle.importKey('jwk',Object.assign(ecJwk(true),changes),ecAlgorithm,true,['sign']),
+      'DataError','invalid JWK key pair or policy');
+  }
+  const jwk = ecJwk(true); jwk.alg = 'ES256';
+  const accepted = await subtle.importKey('jwk',jwk,ecAlgorithm,true,['sign']);
+  accepted.algorithm.name = 'Ed25519'; accepted.algorithm.namedCurve = 'P-384'; accepted.usages.push('verify');
+  await rejectsCrypto(() => subtle.verify(ecSignAlgorithm,accepted,unhex(ecSignature),sample),
+    'InvalidAccessError','metadata cannot add verify authority');
+  keys.publicKey.usages.push('sign');
+  await rejectsCrypto(() => subtle.sign(ecSignAlgorithm,keys.publicKey,sample),
+    'InvalidAccessError','public key cannot become private');
+  const poison = () => {throw new Error('guest CryptoKey metadata was consulted');};
+  Object.defineProperties(accepted,{algorithm:{get:poison},usages:{get:poison},type:{get:poison},extractable:{get:poison}});
+  check(await subtle.verify(ecSignAlgorithm,keys.publicKey,await subtle.sign(ecSignAlgorithm,accepted,sample),sample),
+    'native slots ignore metadata getters');
+  const hidden = await subtle.importKey('jwk',ecJwk(true),ecAlgorithm,false,['sign']);
+  Object.defineProperties(hidden,{extractable:{value:true},usages:{value:['verify']},type:{value:'public'}});
+  await rejectsCrypto(() => subtle.exportKey('jwk',hidden),'InvalidAccessError','shadowed extractability cannot release key');
+  await rejectsCrypto(() => subtle.verify(ecSignAlgorithm,hidden,unhex(ecSignature),sample),
+    'InvalidAccessError','shadowed type cannot authorize verify');
+  const hmac = await subtle.importKey('raw',new Uint8Array([1]),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+  await rejectsCrypto(() => subtle.sign(ecSignAlgorithm,hmac,sample),'InvalidAccessError','algorithm authority is immutable');
+  console.log('ECDSA validates curves material usages and immutable CryptoKey authority');
+})();
+"#;
+
+#[test]
+fn ecdsa_policy_rejects_bad_parameters_and_metadata_authority_forgery() {
+    ecdsa_public_case(
+        ECDSA_POLICY,
+        &["ECDSA validates curves material usages and immutable CryptoKey authority"],
+    );
+}
+
+#[test]
+fn ecdsa_explicitly_limits_curve_support_and_private_export_formats() {
+    // Other engines may support these curves. This implementation advertises
+    // only the curve for which native material validation is implemented.
+    ecdsa_public_case(
+        r#"(async function () {
+          for (const namedCurve of ['P-384','P-521','secp256k1']) {
+            await rejectsCrypto(() => crypto.subtle.generateKey({name:'ECDSA',namedCurve},true,['sign']),
+              'NotSupportedError','unimplemented curve must reject before entropy');
+          }
+          const keys = await ecKeys();
+          for (const format of ['raw','spki']) {
+            await rejectsCrypto(() => crypto.subtle.exportKey(format,keys.privateKey),
+              'InvalidAccessError','private key cannot be exported as public material');
+          }
+          await rejectsCrypto(() => crypto.subtle.exportKey('pkcs8',keys.publicKey),
+            'InvalidAccessError','public key has no private encoding');
+          const base = await crypto.subtle.importKey('raw',new Uint8Array([1]),'HKDF',false,['deriveKey']);
+          await rejectsCrypto(() => crypto.subtle.deriveKey({name:'HKDF',hash:'SHA-256',
+            salt:new Uint8Array(),info:new Uint8Array()},base,ecAlgorithm,true,['verify']),
+            'NotSupportedError','ECDSA has no derived key length operation');
+          console.log('ECDSA supported curve and private formats are explicit');
+        })();"#,
+        &["ECDSA supported curve and private formats are explicit"],
+    );
+}
+
+const ECDSA_WRAPPING: &str = r#"
+(async function () {
+  const subtle = crypto.subtle, keys = await ecKeys(), sample = new TextEncoder().encode('sample');
+  for (const name of ['AES-GCM','AES-KW']) {
+    const wrapper = await subtle.importKey('raw',unhex('000102030405060708090a0b0c0d0e0f'),
+      name,false,['wrapKey','unwrapKey']);
+    const params = name === 'AES-GCM' ? {name,iv:new Uint8Array(12)} : {name};
+    const cases = name === 'AES-GCM' ?
+      [['raw',keys.publicKey],['spki',keys.publicKey],['pkcs8',keys.privateKey],['jwk',keys.publicKey],['jwk',keys.privateKey]] :
+      [['jwk',keys.publicKey],['jwk',keys.privateKey]];
+    for (const [format,key] of cases) {
+      const usages = key.type === 'private' ? ['sign'] : ['verify'];
+      const wrapped = await subtle.wrapKey(format,key,wrapper,params);
+      const restored = await subtle.unwrapKey(format,wrapped,wrapper,params,ecAlgorithm,false,usages);
+      if (key.type === 'private') {
+        check(await subtle.verify(ecSignAlgorithm,keys.publicKey,
+          await subtle.sign(ecSignAlgorithm,restored,sample),sample),'wrapped private key signs');
+      } else {
+        check(await subtle.verify(ecSignAlgorithm,restored,unhex(ecSignature),sample),'wrapped public key verifies');
+      }
+      await rejectsCrypto(() => subtle.exportKey('jwk',restored),'InvalidAccessError','unwrap policy is native');
+    }
+    const savedStringify = JSON.stringify, savedParse = JSON.parse;
+    const poison = () => {throw new Error('private ECDSA JWK reached guest JSON hooks');};
+    let restored;
+    JSON.stringify = poison; JSON.parse = poison; Object.prototype.toJSON = poison;
+    try {
+      const wrapped = await subtle.wrapKey('jwk',keys.privateKey,wrapper,params);
+      restored = await subtle.unwrapKey('jwk',wrapped,wrapper,params,ecAlgorithm,false,['sign']);
+    } finally {
+      JSON.stringify = savedStringify; JSON.parse = savedParse; delete Object.prototype.toJSON;
+    }
+    check(await subtle.verify(ecSignAlgorithm,keys.publicKey,
+      await subtle.sign(ecSignAlgorithm,restored,sample),sample),'private JWK bypasses guest hooks');
+  }
+  const encryptor = await subtle.importKey('raw',new Uint8Array(16),'AES-GCM',false,['encrypt','unwrapKey']);
+  const params = {name:'AES-GCM',iv:new Uint8Array(12)};
+  const mismatch = ecJwk(true); mismatch.d = ecBase64url(unhex('00'.repeat(31)+'01'));
+  const wrapped = await subtle.encrypt(params,encryptor,new TextEncoder().encode(JSON.stringify(mismatch)));
+  await rejectsCrypto(() => subtle.unwrapKey('jwk',wrapped,encryptor,params,ecAlgorithm,true,['sign']),
+    'DataError','authenticated wrapped JWK still validates private public consistency');
+  console.log('ECDSA wrapping preserves private key policy and validates both JWK coordinates');
+})();
+"#;
+
+#[test]
+fn ecdsa_wrap_and_unwrap_share_key_validation_without_guest_plaintext_hooks() {
+    ecdsa_public_case(
+        ECDSA_WRAPPING,
+        &["ECDSA wrapping preserves private key policy and validates both JWK coordinates"],
+    );
+}
+
+const ECDSA_SNAPSHOTS: &str = r#"
+(async function () {
+  const subtle = crypto.subtle, backing = new Uint8Array(154);
+  backing.set(unhex(ecPkcs8),2);
+  const imported = subtle.importKey('pkcs8',new DataView(backing.buffer,2,150),
+    {name:'ECDSA',namedCurve:{toString(){return 'P-256';}},get hash(){throw new Error('import hash getter');}},
+    true,['sign']);
+  backing.fill(0);
+  const key = await imported, publicKey = (await ecKeys()).publicKey;
+  const message = new TextEncoder().encode('samplf');
+  const params = {name:'ECDSA',get hash(){message[5] = 101;return {name:'SHA-256'};},
+    get namedCurve(){throw new Error('sign namedCurve getter');}};
+  const pending = subtle.sign(params,key,message); message.fill(0);
+  const signature = new Uint8Array(await pending), sample = new TextEncoder().encode('sample');
+  check(await subtle.verify(ecSignAlgorithm,publicKey,signature,sample),'hash conversion precedes snapshot');
+  const verified = subtle.verify(ecSignAlgorithm,publicKey,signature,sample);
+  signature.fill(0); sample.fill(0);
+  check(await verified === true,'verification snapshots both BufferSources before returning');
+  const jwk = ecJwk(true), pendingJwk = subtle.importKey('jwk',jwk,ecAlgorithm,true,['sign']);
+  jwk.d = 'bad'; jwk.x = 'bad'; jwk.y = 'bad'; jwk.key_ops.length = 0;
+  const restored = await pendingJwk;
+  check(await subtle.verify(ecSignAlgorithm,publicKey,
+    await subtle.sign(ecSignAlgorithm,restored,new TextEncoder().encode('sample')),
+    new TextEncoder().encode('sample')),'JWK data and policy are snapshotted');
+  const marker = {identity:'ECDSA hash conversion'};
+  await subtle.sign({name:'ECDSA',get hash(){throw marker;}},key,new Uint8Array()).then(
+    () => {throw new Error('throwing hash getter fulfilled');},
+    error => check(error === marker,'rejection preserves thrown getter identity')
+  );
+  console.log('ECDSA normalizes registered parameters and snapshots native inputs after getters');
+})();
+"#;
+
+#[test]
+fn ecdsa_normalization_and_snapshots_preserve_guest_effect_order() {
+    ecdsa_public_case(
+        ECDSA_SNAPSHOTS,
+        &["ECDSA normalizes registered parameters and snapshots native inputs after getters"],
+    );
+}
+
+const GENERATED_ECDSA_MATERIAL: &str = r#"
+async function generatedEcdsaMaterial() {
+  const sample = new TextEncoder().encode('sample');
+  for (const extractable of [true,false]) {
+    const pair = await crypto.subtle.generateKey(ecAlgorithm,extractable,['verify','sign','sign']);
+    check(pair.privateKey instanceof CryptoKey && pair.publicKey instanceof CryptoKey &&
+      pair.privateKey !== pair.publicKey,'distinct native generated key pair');
+    check(pair.privateKey.type === 'private' && pair.publicKey.type === 'public' &&
+      pair.privateKey.algorithm.name === 'ECDSA' && pair.publicKey.algorithm.namedCurve === 'P-256',
+      'generated key metadata');
+    check(pair.privateKey.extractable === extractable && pair.publicKey.extractable === true &&
+      pair.privateKey.usages.join(',') === 'sign' && pair.publicKey.usages.join(',') === 'verify',
+      'generated type usages and independent public extractability');
+    const raw = await crypto.subtle.exportKey('raw',structuredClone(pair.publicKey));
+    check(raw.byteLength === 65 && new Uint8Array(raw)[0] === 4,'generated uncompressed public point');
+    const publicKey = await crypto.subtle.importKey('raw',raw,ecAlgorithm,false,['verify']);
+    const signature = await crypto.subtle.sign(ecSignAlgorithm,structuredClone(pair.privateKey),sample);
+    check(await crypto.subtle.verify(ecSignAlgorithm,publicKey,signature,sample),'generated key signs and verifies');
+    if (extractable) {
+      const encoded = await crypto.subtle.exportKey('pkcs8',pair.privateKey);
+      const privateKey = await crypto.subtle.importKey('pkcs8',encoded,ecAlgorithm,false,['sign']);
+      check(await crypto.subtle.verify(ecSignAlgorithm,publicKey,
+        await crypto.subtle.sign(ecSignAlgorithm,privateKey,sample),sample),'generated private DER roundtrip');
+    } else {
+      await rejectsCrypto(() => crypto.subtle.exportKey('pkcs8',pair.privateKey),
+        'InvalidAccessError','generated private key remains nonextractable');
+    }
+  }
+  return 'ECDSA generated';
+}
+"#;
+
+#[test]
+fn ecdsa_generation_rejection_samples_and_replays_every_entropy_draw() {
+    let module = lower(&format!(
+        "{ECDSA_HELPERS}\n{GENERATED_ECDSA_MATERIAL}\ngeneratedEcdsaMaterial();"
+    ));
+    let material = vec![
+        vec![0; 32],
+        hex::decode("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")
+            .unwrap(),
+        hex::decode("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")
+            .unwrap(),
+        vec![0x66; 32],
+    ];
+    for v8_profile in [false, true] {
+        let provider = Arc::new(ScriptedRandomHostIo::bytes(material.clone()));
+        let recorder = recording();
+        let mut core = InterpreterCore::new(config(v8_profile, true), "web-crypto-ecdsa-generation");
+        core.set_gc_stress_interval(Some(7));
+        core.set_host_io(provider.clone(), Some(recorder.clone()));
+        let result = core.execute(&module).expect("ECDSA generation completes");
+        assert_fulfilled_crypto_result(&core, &result.value, "ECDSA generated");
+        assert!(result.console_output.is_empty());
+        assert_eq!(provider.calls.load(Ordering::Acquire), 4);
+        assert_accounting(&core);
+        let entries = recorder.finish_execution().unwrap();
+        let expected: Vec<_> = material
+            .iter()
+            .map(|bytes| {
+                (
+                    HostIoRequest::RandomRead { byte_len: 32 },
+                    Ok(HostIoResponse::RandomRead { bytes: bytes.clone() }),
+                )
+            })
+            .collect();
+        assert_eq!(entries, expected);
+        let never = Arc::new(ScriptedRandomHostIo::never());
+        let replay = Arc::new(InMemoryHostIoTranscript::replaying(entries.clone()));
+        replay.begin_execution().unwrap();
+        let mut replayed = InterpreterCore::new(config(v8_profile, true), "web-crypto-ecdsa-replay");
+        replayed.set_gc_stress_interval(Some(7));
+        replayed.set_host_io(never.clone(), Some(replay.clone()));
+        let outcome = replayed.execute(&module).expect("ECDSA generation replays");
+        assert_fulfilled_crypto_result(&replayed, &outcome.value, "ECDSA generated");
+        assert!(outcome.console_output.is_empty());
+        assert_eq!(never.calls.load(Ordering::Acquire), 0);
+        assert_eq!(replay.finish_execution().unwrap(), entries);
+        assert_eq!(outcome.instructions_executed, result.instructions_executed);
+        assert_accounting(&replayed);
+    }
+}
+
+#[test]
+fn ecdsa_entropy_failure_and_invalid_scalar_retries_are_bounded_and_redacted() {
+    let module = lower(
+        "(async function () {
+          try {
+            await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign']);
+            return 'unexpected key';
+          } catch (error) {
+            check(error.name === 'OperationError' && error instanceof DOMException,'entropy failure is typed');
+            check(!error.message.includes('private entropy provider'),'provider diagnostics stay private');
+            return 'ECDSA entropy rejected';
+          }
+        })();",
+    );
+    for v8_profile in [false, true] {
+        for denied in [false, true] {
+            let provider = Arc::new(if denied {
+                ScriptedRandomHostIo::denied()
+            } else {
+                ScriptedRandomHostIo::bytes(vec![vec![0; 32]; 64])
+            });
+            let recorder = recording();
+            let mut core = InterpreterCore::new(config(v8_profile, true), "web-crypto-ecdsa-entropy");
+            core.set_gc_stress_interval(Some(7));
+            core.set_host_io(provider.clone(), Some(recorder.clone()));
+            let result = core.execute(&module).expect("entropy rejection completes privately");
+            assert_fulfilled_crypto_result(&core, &result.value, "ECDSA entropy rejected");
+            assert!(result.console_output.is_empty());
+            let expected_calls = if denied { 1 } else { 64 };
+            assert_eq!(provider.calls.load(Ordering::Acquire), expected_calls);
+            assert_eq!(recorder.finish_execution().unwrap().len(), expected_calls);
+            assert_accounting(&core);
+        }
+    }
+}
+
+#[test]
+fn ecdsa_generation_authority_and_post_entropy_cancellation_remain_host_fatal() {
+    let module = lower(
+        "try {
+          crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign'])
+            .catch(() => console.log('promise caught'));
+        } catch (error) { console.log('caught'); }
+        console.log('continued');",
+    );
+    for v8_profile in [false, true] {
+        for cancel in [false, true] {
+            let token = CancellationToken::new();
+            let mut settings = config(v8_profile, cancel);
+            settings.checkpoint_density = 1;
+            settings.cancellation_token = Some(token.clone());
+            let mut provider = if cancel {
+                ScriptedRandomHostIo::bytes([vec![0x55; 32]])
+            } else {
+                ScriptedRandomHostIo::never()
+            };
+            if cancel {
+                provider.cancel_on_read = Some(token);
+            }
+            let provider = Arc::new(provider);
+            let recorder = recording();
+            let mut core = InterpreterCore::new(settings, "web-crypto-ecdsa-host-fatal");
+            core.set_gc_stress_interval(Some(7));
+            core.set_host_io(provider.clone(), Some(recorder.clone()));
+            let error = core.execute(&module).expect_err("host failure cannot become a rejection");
+            if cancel {
+                assert!(matches!(error, InterpreterError::Cancelled), "{error}");
+            } else {
+                assert!(matches!(error, InterpreterError::CapabilityDenied { .. }), "{error}");
+            }
+            assert!(core.console_output().is_empty());
+            assert_eq!(provider.calls.load(Ordering::Acquire), usize::from(cancel));
+            assert_eq!(recorder.finish_execution().unwrap().len(), usize::from(cancel));
+            assert_accounting(&core);
+        }
+    }
+}
+
+#[test]
+fn ecdsa_key_message_signature_and_error_results_retain_secret_provenance() {
+    for (secret, operation) in [
+        (
+            "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721",
+            "const jwk = ecJwk(true); jwk.d = ecBase64url(unhex(secret));
+             const key = await crypto.subtle.importKey('jwk',jwk,ecAlgorithm,true,['sign']);
+             console.log(hex(await crypto.subtle.sign(ecSignAlgorithm,key,new Uint8Array())));",
+        ),
+        (
+            "classified message",
+            "const keys = await ecKeys();
+             console.log(hex(await crypto.subtle.sign(ecSignAlgorithm,keys.privateKey,new TextEncoder().encode(secret))));",
+        ),
+        (
+            "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8",
+            "const keys = await ecKeys();
+             console.log(await crypto.subtle.verify(ecSignAlgorithm,keys.publicKey,unhex(secret),new TextEncoder().encode('sample')));",
+        ),
+        (
+            "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721",
+            "const jwk = ecJwk(true); jwk.d = ecBase64url(unhex(secret));
+             const key = await crypto.subtle.importKey('jwk',jwk,ecAlgorithm,true,['sign']);
+             await crypto.subtle.exportKey('raw',key).catch(error => console.log(error.name));",
+        ),
+    ] {
+        let module = lower_with_secret_key_input(&format!(
+            "{ECDSA_HELPERS}\nconst secret = '__web_crypto_key_secret__'; (async function () {{ {operation} }})();"
+        ));
+        for v8_profile in [false, true] {
+            let provider = Arc::new(ScriptedRandomHostIo::never());
+            let recorder = recording();
+            let mut core = InterpreterCore::new(config(v8_profile, false), "web-crypto-ecdsa-secret");
+            core.seed_register(255, Value::str(secret)).unwrap();
+            core.set_register_label(255, Label::Secret).unwrap();
+            core.set_gc_stress_interval(Some(7));
+            core.set_host_io(provider.clone(), Some(recorder.clone()));
+            let error = core.execute(&module).expect_err("ECDSA does not declassify its operands");
+            assert!(
+                matches!(&error, InterpreterError::CapabilityDenied { capability }
+                    if capability == "console:log:confidentiality"),
+                "{error}"
+            );
+            assert!(core.console_output().is_empty());
+            assert_eq!(provider.calls.load(Ordering::Acquire), 0);
+            assert!(recorder.finish_execution().unwrap().is_empty());
+            assert_accounting(&core);
+        }
+    }
+}
+
+#[test]
+fn ecdsa_generated_public_key_extractability_is_not_declassification() {
+    let module = lower(
+        "(async function () {
+          const pair = await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},false,['sign']);
+          console.log(hex(await crypto.subtle.exportKey('raw',pair.publicKey)));
+        })();",
+    );
+    for v8_profile in [false, true] {
+        let provider = Arc::new(ScriptedRandomHostIo::bytes([vec![0x55; 32]]));
+        let recorder = recording();
+        let mut core = InterpreterCore::new(config(v8_profile, true), "web-crypto-ecdsa-public-secret");
+        core.set_gc_stress_interval(Some(7));
+        core.set_host_io(provider.clone(), Some(recorder.clone()));
+        let error = core.execute(&module).expect_err("generated public key keeps entropy provenance");
+        assert!(
+            matches!(&error, InterpreterError::CapabilityDenied { capability }
+                if capability == "console:log:confidentiality"),
+            "{error}"
+        );
+        assert!(core.console_output().is_empty());
+        assert_eq!(provider.calls.load(Ordering::Acquire), 1);
+        assert_eq!(recorder.finish_execution().unwrap().len(), 1);
+        assert_accounting(&core);
+    }
+}

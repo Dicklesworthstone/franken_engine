@@ -419,6 +419,7 @@ struct PrivateJwk {
     material: Option<PrivateText>,
     curve: Option<PrivateText>,
     public_material: Option<PrivateText>,
+    public_y: Option<PrivateText>,
     private_material: Option<PrivateText>,
     key_type: Option<PrivateText>,
     intended_use: Option<PrivateText>,
@@ -473,6 +474,7 @@ impl<'de> Deserialize<'de> for PrivateJwk {
                             "crv" => jwk.curve = Some(value),
                             "d" => jwk.private_material = Some(value),
                             "x" => jwk.public_material = Some(value),
+                            "y" => jwk.public_y = Some(value),
                             "k" => jwk.material = Some(value),
                             "kty" => jwk.key_type = Some(value),
                             "use" => jwk.intended_use = Some(value),
@@ -593,6 +595,22 @@ impl InterpreterCore {
                     key_type: jwk.key_type.as_ref().and_then(PrivateText::as_str),
                     curve: jwk.curve.as_ref().and_then(PrivateText::as_str),
                     public: jwk.public_material.as_ref().and_then(PrivateText::as_str),
+                    private: jwk.private_material.as_ref().and_then(PrivateText::as_str),
+                    is_private: jwk.private_material.is_some(),
+                },
+                restrictions,
+                extractable,
+                usages,
+                scratch,
+            );
+        }
+        if matches!(parameters, WebCryptoImportParameters::EcdsaP256) {
+            return self.finish_web_crypto_ecdsa_jwk_import(
+                super::ecdsa::EcdsaJwk {
+                    key_type: jwk.key_type.as_ref().and_then(PrivateText::as_str),
+                    curve: jwk.curve.as_ref().and_then(PrivateText::as_str),
+                    x: jwk.public_material.as_ref().and_then(PrivateText::as_str),
+                    y: jwk.public_y.as_ref().and_then(PrivateText::as_str),
                     private: jwk.private_material.as_ref().and_then(PrivateText::as_str),
                     is_private: jwk.private_material.is_some(),
                 },

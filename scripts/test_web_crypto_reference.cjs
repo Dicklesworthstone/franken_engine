@@ -68,6 +68,11 @@ const cases = [
   ['ED25519_POLICY', ['Ed25519 validates key material formats and independent public private authority']],
   ['ED25519_WRAPPING', ['Ed25519 keys wrap and unwrap through authenticated AES formats without guest plaintext hooks']],
   ['ED25519_SNAPSHOTS', ['Ed25519 snapshots native inputs and preserves normalization and rejection identity']],
+  ['ECDSA_VECTORS', ['ECDSA P-256 verifies RFC6979 vectors for all four hashes and uses raw signatures']],
+  ['ECDSA_KEY_FORMATS', ['ECDSA raw SPKI PKCS8 JWK and clones preserve key material and native policy']],
+  ['ECDSA_POLICY', ['ECDSA validates curves material usages and immutable CryptoKey authority']],
+  ['ECDSA_WRAPPING', ['ECDSA wrapping preserves private key policy and validates both JWK coordinates']],
+  ['ECDSA_SNAPSHOTS', ['ECDSA normalizes registered parameters and snapshots native inputs after getters']],
   ['PBKDF_VECTORS', ['PBKDF2 independent vectors cover every hash empty inputs and multiple blocks']],
   ['HKDF_VECTORS', ['HKDF RFC5869 and independent hash vectors cover empty inputs and expansion limit']],
   ['KDF_KEY_LIFECYCLE', ['KDF raw-only base keys preserve private material usages and clone identity']],
@@ -94,7 +99,8 @@ function run(name, body, expected, goal = 'commonjs') {
   console.log('PASS reference ' + name);
 }
 for (const [name, expected] of cases) {
-  const prefix = name.startsWith('ED25519_') ? fixtures.get('ED25519_HELPERS') + '\n' : '';
+  const prefix = name.startsWith('ED25519_') ? fixtures.get('ED25519_HELPERS') + '\n' :
+    name.startsWith('ECDSA_') ? fixtures.get('ECDSA_HELPERS') + '\n' : '';
   run(name, prefix + fixtures.get(name), expected);
 }
 
@@ -114,6 +120,11 @@ run('GENERATED_ED25519_MATERIAL', fixtures.get('ED25519_HELPERS') + '\n' +
   fixtures.get('GENERATED_ED25519_MATERIAL') +
   '\ngeneratedEd25519Material().then(() => console.log("Ed25519 key pair generation and private roundtrip"));',
   ['Ed25519 key pair generation and private roundtrip']);
+
+run('GENERATED_ECDSA_MATERIAL', fixtures.get('ECDSA_HELPERS') + '\n' +
+  fixtures.get('GENERATED_ECDSA_MATERIAL') +
+  '\ngeneratedEcdsaMaterial().then(() => console.log("ECDSA key pair generation and private roundtrip"));',
+  ['ECDSA key pair generation and private roundtrip']);
 
 for (const [name, goal] of [['MODULE_CJS', 'commonjs'], ['MODULE_ESM', 'module']]) {
   const source = fixtures.get(name) + '\n' + fixtures.get('MODULE_IDENTITIES') +

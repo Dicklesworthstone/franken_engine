@@ -4906,6 +4906,7 @@ p256 = { version = "0.13", default-features = false, features = [
     "std",
     "ecdsa",
     "sha256",
+    "pkcs8",
 ] }
 rand = "0.8"
 hex = "0.4"

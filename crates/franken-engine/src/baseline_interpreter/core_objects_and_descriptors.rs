@@ -249,6 +249,15 @@ impl InterpreterCore {
     }
 
     pub(super) fn abstract_eq_values(a: &Value, b: &Value) -> bool {
+        // ES2020 7.2.14 step 1: every object kind compares by identity,
+        // including async functions and async generators. The exhaustive
+        // object classifier keeps new carrier variants on the same path;
+        // enumerating selected variants here made omitted objects compare
+        // unequal to themselves after falling through numeric NaN coercion.
+        // Neither operand's conversion hooks are observed for object/object.
+        if a.is_object_like() && b.is_object_like() {
+            return Self::strict_eq_values(a, b);
+        }
         match (a, b) {
             (Value::Undefined, Value::Undefined)
             | (Value::Null, Value::Null)
@@ -256,15 +265,7 @@ impl InterpreterCore {
             | (Value::Int(_), Value::Int(_))
             | (Value::BigInt(_), Value::BigInt(_))
             | (Value::Str(_), Value::Str(_))
-            | (Value::Symbol(_), Value::Symbol(_))
-            | (Value::Object(_), Value::Object(_))
-            | (Value::Function(_), Value::Function(_))
-            | (Value::Closure(_), Value::Closure(_))
-            | (Value::Iterator(_), Value::Iterator(_))
-            | (Value::GeneratorFunction(_), Value::GeneratorFunction(_))
-            | (Value::Generator(_), Value::Generator(_))
-            | (Value::Promise(_), Value::Promise(_))
-            | (Value::BuiltinFunction(_), Value::BuiltinFunction(_)) => a == b,
+            | (Value::Symbol(_), Value::Symbol(_)) => a == b,
             // Float == Float: NaN !== NaN, but -0 == +0
             (Value::Float(fa), Value::Float(fb)) => {
                 let va = fa.inner();

@@ -7,7 +7,110 @@
 //! and template substitutions unless a guest function was found. The line is
 //! Node v22.2.0's output for the same program.
 
-use frankenengine_engine::HybridRouter;
+use frankenengine_engine::{
+    HybridRouter, JsEngine, QuickJsInspiredNativeEngine, V8InspiredNativeEngine,
+};
+
+fn assert_public_profile_value(source: &str, expected: &str) {
+    for (profile, result) in [
+        ("routed", HybridRouter::default().eval(source)),
+        ("baseline", QuickJsInspiredNativeEngine.eval(source)),
+        ("throughput", V8InspiredNativeEngine.eval(source)),
+    ] {
+        let outcome = result.unwrap_or_else(|error| panic!("{profile}: {error}\n{source}"));
+        assert_eq!(outcome.value, expected, "{profile}\n{source}");
+    }
+}
+
+#[test]
+fn loose_equality_preserves_identity_for_every_guest_object_kind() {
+    assert_public_profile_value(
+        r#"
+const asyncFunction = async function () {};
+const asyncGeneratorFunction = async function* () {};
+const generatorFunction = function* () {};
+const callable = function () {};
+const values = [
+    {}, callable, () => {}, generatorFunction, asyncFunction, async () => {},
+    asyncGeneratorFunction, generatorFunction(), asyncGeneratorFunction(),
+    Promise.resolve(1), [1].values(), Math.abs, callable.bind(null),
+    new Proxy(callable, {}), async function () {}, async function* () {},
+    asyncGeneratorFunction()
+];
+let comparisons = 0;
+for (let i = 0; i < values.length; i++) {
+    for (let j = 0; j < values.length; j++) {
+        const left = values[i], right = values[j], same = i === j;
+        if ((left == right) !== same || (left != right) === same
+            || (left === right) !== same || (left !== right) === same
+            || Object.is(left, right) !== same) {
+            throw 'identity mismatch at ' + i + ',' + j;
+        }
+        comparisons++;
+    }
+}
+comparisons;
+"#,
+        "289",
+    );
+}
+
+#[test]
+fn object_identity_never_observes_conversion_hooks_or_revoked_proxy_traps() {
+    assert_public_profile_value(
+        r#"
+let reads = 0;
+const values = [
+    {}, function () {}, async function () {}, async function* () {},
+    (function* () {})(), (async function* () {})(),
+    Promise.resolve(1), [1].values()
+];
+for (const value of values) {
+    for (const key of [Symbol.toPrimitive, 'valueOf', 'toString']) {
+        Object.defineProperty(value, key, { get() { reads++; throw 'unexpected conversion'; } });
+    }
+    if (!(value == value) || value != value || value == {} || value == null
+        || value == undefined || null == value || undefined == value) {
+        throw 'identity or nullish comparison mismatch';
+    }
+}
+const target = {};
+const first = Proxy.revocable(target, {});
+const second = Proxy.revocable(target, {});
+first.revoke(); second.revoke();
+if (!(first.proxy == first.proxy) || first.proxy != first.proxy
+    || first.proxy == second.proxy || first.proxy == target
+    || first.proxy == null || undefined == first.proxy) {
+    throw 'revoked proxy identity mismatch';
+}
+reads;
+"#,
+        "0",
+    );
+}
+
+#[test]
+fn async_object_equality_still_converts_against_non_nullish_primitives() {
+    assert_public_profile_value(
+        r#"
+let calls = 0;
+const values = [async function () {}, async function* () {}, (async function* () {})()];
+for (const value of values) {
+    value[Symbol.toPrimitive] = function (hint) {
+        if (hint !== 'default' || this !== value) throw 'wrong conversion context';
+        calls++;
+        return 7;
+    };
+    if (!(value == 7) || !(7 == value) || !(value == '7') || !(value == 7n)
+        || value == false || value === 7 || value == null) {
+        throw 'primitive comparison mismatch';
+    }
+}
+calls;
+"#,
+        "15",
+    );
+}
 
 #[test]
 fn operators_convert_objects_through_ordinary_to_primitive() {

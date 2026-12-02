@@ -390,3 +390,183 @@ fn primitive_coercion_of_a_deep_graph_does_not_recurse_before_the_guest_hook() {
         &["42 12.5 12 12.5tail"],
     );
 }
+
+/// The source remains an ordinary program. Only the unique marker load is
+/// supplied by a runtime-labelled register, so lowering cannot substitute a
+/// static refusal for the conversion and exception paths under test.
+fn labeled_conversion_module(source: &str, input_register: u32) -> Ir3Module {
+    use frankenengine_engine::ir_contract::Ir3Instruction;
+
+    let mut module = lower(source);
+    let marker = module
+        .constant_pool
+        .iter()
+        .position(|text| text == "conversion-label-marker")
+        .expect("the source must contain its runtime input") as u32;
+    let mut replacements = 0;
+    for instruction in &mut module.instructions {
+        if let Ir3Instruction::LoadStr { dst, pool_index } = instruction
+            && *pool_index == marker
+        {
+            *instruction = Ir3Instruction::Move {
+                src: input_register,
+                dst: *dst,
+            };
+            replacements += 1;
+        }
+    }
+    assert_eq!(replacements, 1, "the labelled input must be unique");
+    module
+}
+
+#[test]
+fn scoped_conversions_retain_hook_observations_on_success_and_abrupt_completion() {
+    use frankenengine_engine::baseline_interpreter::Value;
+    use frankenengine_engine::ifc_artifacts::Label;
+
+    // Whether @@toPrimitive is absent is itself an observation. The following
+    // ordinary hook may return or throw a public value; neither outcome may
+    // discard the label of the getter which selected that fallback.
+    let cases = [
+        (
+            "normal_completion",
+            "toString() { return 'pattern'; }",
+            "new RegExp(value).source;",
+            Value::str("pattern"),
+            true,
+        ),
+        (
+            "native_type_error",
+            "toString() { return {}; }, valueOf() { return {}; }",
+            "var out; try { new RegExp(value); } catch (error) { out = error.name; } out;",
+            Value::str("TypeError"),
+            true,
+        ),
+        (
+            "guest_throw_identity",
+            "toString() { throw sentinel; }",
+            "var out; try { new RegExp(value); } catch (error) { out = error === sentinel; } out;",
+            Value::Bool(true),
+            true,
+        ),
+        (
+            "symbol_result_type_error",
+            "toString() { return Symbol('result'); }",
+            "var out; try { new RegExp(value); } catch (error) { out = error.name; } out;",
+            Value::str("TypeError"),
+            true,
+        ),
+        (
+            "scope_does_not_taint_later_instructions",
+            "toString() { throw sentinel; }",
+            "try { new RegExp(value); } catch (error) {} 'after';",
+            Value::str("after"),
+            false,
+        ),
+    ];
+
+    for (name, methods, operation, expected, retain_label) in cases {
+        let source = format!(
+            "var input = 'conversion-label-marker';\n\
+             var sentinel = {{}};\n\
+             var value = {{ {methods} }};\n\
+             Object.defineProperty(value, Symbol.toPrimitive, {{ get() {{ return input; }} }});\n\
+             {operation}"
+        );
+        for label in [Label::Public, Label::Secret] {
+            for mut config in [
+                InterpreterConfig::quickjs_defaults(),
+                InterpreterConfig::v8_defaults(),
+            ] {
+                config.granted_capabilities = [
+                    RuntimeCapability::VmDispatch,
+                    RuntimeCapability::HeapAllocate,
+                    RuntimeCapability::Builtin,
+                    RuntimeCapability::Console,
+                ]
+                .into_iter()
+                .collect();
+                let input_register = config.max_registers - 1;
+                let module = labeled_conversion_module(&source, input_register);
+                let mut core = InterpreterCore::new(config, name);
+                core.seed_register(input_register, Value::Undefined).unwrap();
+                core.set_register_label(input_register, label.clone())
+                    .unwrap();
+                let result = core.execute(&module).unwrap_or_else(|error| {
+                    panic!("{name} ({label:?}) failed to execute: {error:?}")
+                });
+                assert_eq!(result.value, expected, "{name} ({label:?})");
+                let expected_label = if retain_label {
+                    label.clone()
+                } else {
+                    Label::Public
+                };
+                assert_eq!(
+                    result.completion_label, expected_label,
+                    "{name}: conversion observation did not follow its completion"
+                );
+                assert_eq!(
+                    core.estimated_memory_bytes(),
+                    core.recompute_estimated_memory_bytes(),
+                    "{name} ({label:?}): conversion scope accounting drifted"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn scoped_conversion_budget_refusal_is_uncatchable_and_releases_scratch() {
+    use frankenengine_engine::baseline_interpreter::Value;
+
+    // Keep parsing and dispatch identical: only the runtime-seeded hook result
+    // grows. Its ToString charges one work unit per 64 bytes inside the scope,
+    // so the long result alone exceeds the instruction budget.
+    let source = r#"
+var input = 'conversion-label-marker';
+var pattern = { toString() { return input; } };
+var caught = false;
+try { new RegExp(pattern); } catch (error) { caught = true; }
+caught;
+"#;
+    for mut config in [
+        InterpreterConfig::quickjs_defaults(),
+        InterpreterConfig::v8_defaults(),
+    ] {
+        config.instruction_budget = 512;
+        config.granted_capabilities = [
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+            RuntimeCapability::Builtin,
+            RuntimeCapability::Console,
+        ]
+        .into_iter()
+        .collect();
+        let input_register = config.max_registers - 1;
+        let module = labeled_conversion_module(source, input_register);
+        for length in [1, 131_072] {
+            let mut core = InterpreterCore::new(config.clone(), "scoped-conversion-work-budget");
+            core.seed_register(input_register, Value::str("a".repeat(length)))
+                .unwrap();
+            let outcome = core.execute(&module);
+            if length == 1 {
+                let result = outcome.expect("the short conversion must fit the same budget");
+                assert_eq!(result.value, Value::Bool(false));
+                assert!(result.instructions_executed < 512);
+            } else {
+                assert!(
+                    matches!(
+                        &outcome,
+                        Err(InterpreterError::BudgetExhausted { budget: 512, .. })
+                    ),
+                    "the guest catch must not absorb conversion exhaustion: {outcome:?}"
+                );
+            }
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes(),
+                "scope scratch leaked for a {length}-byte conversion"
+            );
+        }
+    }
+}

@@ -539,17 +539,15 @@ impl InterpreterCore {
         Ok(())
     }
 
-    /// Runs `conversion` (conversion_to_string / conversion_to_number) for
-    /// a builtin step that is not inside an operation already scoping the
-    /// inline-callback context (JSON, the conversion builtins,
-    /// check_sink_confidentiality). The provenance floor the conversion
-    /// records there (json_observe_label) is joined into the pending
-    /// hostcall-result label, as primitive_conversion_builtin does, and
-    /// cleared. Left set, it outlived the call: after construct_regexp's
-    /// ToString of a literal's pattern, every later register write took the
-    /// context-joining path (Test262's property-escape harness ran 18% more
-    /// instructions once one regex literal had been created). Inside an
-    /// enclosing scope the observation accumulates there, as before.
+    /// Run a conversion or builtin step inside an owned observation scope.
+    /// Install it before the first getter or guest call: a later public
+    /// callback can replace the pending result even when an earlier secret
+    /// observation selected the conversion path. Both normal and abrupt
+    /// completions retain that provenance, including the original value of a
+    /// guest throw. The shared read boundary restores the caller's carriers
+    /// with move-based accounting, so resource refusals need no allocating
+    /// cleanup and the scope cannot taint unrelated later instructions.
+    /// Nested conversions contribute to their enclosing scope instead.
     pub(super) fn scoped_conversion<T>(
         &mut self,
         conversion: impl FnOnce(&mut Self) -> Result<T, InterpreterError>,
@@ -557,23 +555,20 @@ impl InterpreterCore {
         if self.active_inline_callback_context_label.is_some() {
             return conversion(self);
         }
-        let outcome = conversion(self);
-        let Some(context) = self.active_inline_callback_context_label.take() else {
-            return outcome;
+        let context = self.json_parse_context_label()?;
+        let temporary_bytes = Self::estimate_label_bytes(&context);
+        self.json_reserve_temporary(temporary_bytes)?;
+        let saved = match self.begin_property_observation([]) {
+            Ok(saved) => saved,
+            Err(error) => {
+                self.json_release_temporary(temporary_bytes);
+                return Err(error);
+            }
         };
-        self.estimated_memory_bytes = self
-            .estimated_memory_bytes
-            .saturating_sub(Self::estimate_label_bytes(&context));
-        let value = outcome?;
-        let joined = self.clone_dominant_label_with_temporary_budget(
-            &context,
-            self.pending_hostcall_result_label
-                .as_ref()
-                .unwrap_or(&Label::Public),
-            0,
-        )?;
-        self.replace_pending_hostcall_result_label(Some(joined))?;
-        Ok(value)
+        let observed = self.json_observe_label(context);
+        self.json_release_temporary(temporary_bytes);
+        let outcome = observed.and_then(|()| conversion(self));
+        self.finish_property_read_observation(saved, outcome)
     }
 
     pub(super) fn conversion_to_string(
@@ -938,5 +933,134 @@ mod console_confidentiality_tests {
             console_allows(&mut c, plain),
             "non-error prototype over-tainted"
         );
+    }
+}
+
+#[cfg(test)]
+mod scoped_conversion_tests {
+    use super::*;
+
+    fn cores() -> impl Iterator<Item = InterpreterCore> {
+        [
+            InterpreterConfig::quickjs_defaults(),
+            InterpreterConfig::v8_defaults(),
+        ]
+        .into_iter()
+        .map(|config| InterpreterCore::new(config, "scoped-conversion-boundary"))
+    }
+
+    fn named_label(name: &str, level: u32) -> Label {
+        Label::Custom {
+            name: name.to_owned(),
+            level,
+        }
+    }
+
+    #[test]
+    fn abrupt_conversion_keeps_observed_label_and_original_error() {
+        for guest_throw in [false, true] {
+            for mut core in cores() {
+                let observed = named_label("conversion-hook-observation", 3);
+                let sentinel = Value::str("original guest throw");
+                let error = if guest_throw {
+                    InterpreterError::UncaughtException {
+                        value: "original guest throw".into(),
+                    }
+                } else {
+                    InterpreterError::TypeError {
+                        expected: "convertible primitive".into(),
+                        got: "object".into(),
+                    }
+                };
+                let outcome: Result<(), InterpreterError> = core.scoped_conversion(|core| {
+                    core.json_observe_label(observed.clone())?;
+                    // A later public callback must not erase the earlier read.
+                    core.replace_pending_hostcall_result_label(Some(Label::Public))?;
+                    if guest_throw {
+                        core.replace_pending_abrupt_slots(
+                            Some((sentinel.clone(), Label::Public)),
+                            None,
+                        )?;
+                    }
+                    Err(error.clone())
+                });
+                assert_eq!(outcome, Err(error));
+                assert!(core.active_inline_callback_context_label.is_none());
+                if guest_throw {
+                    assert_eq!(core.pending_exception, Some(sentinel));
+                    assert_eq!(core.pending_exception_label, observed);
+                    assert!(core.pending_hostcall_result_label.is_none());
+                } else {
+                    assert!(core.pending_exception.is_none());
+                    assert_eq!(core.pending_hostcall_result_label, Some(observed));
+                }
+                assert_eq!(
+                    core.estimated_memory_bytes(),
+                    core.recompute_estimated_memory_bytes()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resource_refusal_restores_owned_scope_and_original_pending_label() {
+        for error in [
+            InterpreterError::BudgetExhausted {
+                executed: 7,
+                budget: 7,
+            },
+            InterpreterError::Cancelled,
+        ] {
+            for mut core in cores() {
+                // Named labels exercise nonzero saved and observed byte counts.
+                let previous = named_label("caller-pending-result", 1);
+                core.replace_pending_hostcall_result_label(Some(previous.clone()))
+                    .unwrap();
+                let before = core.estimated_memory_bytes();
+                let outcome: Result<(), InterpreterError> = core.scoped_conversion(|core| {
+                    core.json_observe_label(named_label("discarded-conversion-observation", 3))?;
+                    core.replace_pending_hostcall_result_label(Some(Label::Public))?;
+                    Err(error.clone())
+                });
+                assert_eq!(outcome, Err(error.clone()));
+                assert!(core.active_inline_callback_context_label.is_none());
+                assert_eq!(core.pending_hostcall_result_label, Some(previous));
+                assert!(core.pending_exception.is_none());
+                assert_eq!(core.estimated_memory_bytes(), before);
+                assert_eq!(
+                    core.estimated_memory_bytes(),
+                    core.recompute_estimated_memory_bytes()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nested_conversion_leaves_observations_in_callers_scope() {
+        for mut core in cores() {
+            let previous = named_label("caller-owned-observation", 1);
+            let observed = named_label("nested-conversion-observation", 3);
+            core.json_observe_label(previous.clone()).unwrap();
+            let error = InterpreterError::TypeError {
+                expected: "convertible primitive".into(),
+                got: "object".into(),
+            };
+            let outcome: Result<(), InterpreterError> = core.scoped_conversion(|core| {
+                assert_eq!(
+                    core.active_inline_callback_context_label.as_ref(),
+                    Some(&previous)
+                );
+                core.json_observe_label(observed.clone())?;
+                Err(error.clone())
+            });
+            assert_eq!(outcome, Err(error));
+            assert_eq!(core.active_inline_callback_context_label, Some(observed));
+            assert!(core.pending_hostcall_result_label.is_none());
+            assert!(core.pending_exception.is_none());
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+        }
     }
 }

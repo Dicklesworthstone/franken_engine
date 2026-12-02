@@ -37,6 +37,295 @@ fn test_interpreter() -> InterpreterCore {
 }
 
 #[test]
+fn cancelled_native_promise_jobs_preserve_the_unexecuted_queue() {
+    use crate::object_model::JsValue;
+    use crate::promise_model::PromiseState;
+
+    for reject in [false, true] {
+        let mut core = test_interpreter();
+        let cancellation = CancellationToken::new();
+        core.config.cancellation_token = Some(cancellation.clone());
+        let source = core.create_promise().expect("source Promise");
+        let result = core
+            .register_promise_then(source, None, None, Label::Public)
+            .expect("native forwarding reaction");
+        let value = JsValue::Int(23);
+        if reject {
+            core.reject_promise(source, value.clone(), Label::Secret)
+                .expect("queue rejection");
+        } else {
+            core.fulfill_promise(source, value.clone(), Label::Secret)
+                .expect("queue fulfillment");
+        }
+        let before = core.estimated_memory_bytes();
+        let executed = core.instructions_executed;
+        assert_eq!(core.event_loop.microtasks.pending_count(), 1);
+
+        cancellation.cancel();
+        assert_eq!(
+            core.drain_microtasks(None),
+            Err(InterpreterError::Cancelled),
+            "native settlement must observe cancellation without bytecode"
+        );
+        assert_eq!(core.event_loop.microtasks.pending_count(), 1);
+        assert_eq!(
+            core.promise_store.get(result).unwrap().state,
+            PromiseState::Pending,
+            "cancellation must not become a guest rejection or fulfillment"
+        );
+        assert_eq!(core.instructions_executed, executed);
+        assert_eq!(core.promise_in_flight_task_bytes, 0);
+        assert_eq!(core.estimated_memory_bytes(), before);
+        assert_eq!(before, core.recompute_estimated_memory_bytes());
+
+        // A trusted host may resume an ordinary caller cancellation. The
+        // untouched job retains its value, label and original queue position.
+        cancellation.reset();
+        core.drain_microtasks(None).expect("resume queued reaction");
+        let record = core.promise_store.get(result).unwrap();
+        assert_eq!(
+            record.state,
+            if reject {
+                PromiseState::Rejected(value)
+            } else {
+                PromiseState::Fulfilled(value)
+            }
+        );
+        assert_eq!(record.label, Label::Secret);
+        assert!(core.event_loop.microtasks.is_empty());
+        assert_eq!(core.promise_in_flight_task_bytes, 0);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+}
+
+#[test]
+fn cancelled_native_next_tick_does_not_consume_or_invoke_the_callback() {
+    use crate::object_model::JsValue;
+    use crate::promise_model::PromiseState;
+
+    let mut core = test_interpreter();
+    let module = test_module_with_functions(vec![Ir3Instruction::Halt], Vec::new());
+    let cancellation = CancellationToken::new();
+    core.config.cancellation_token = Some(cancellation.clone());
+    let promise = core.create_promise().expect("Promise settled by next tick");
+    let resolve = core.make_promise_capability(BuiltinFunctionKind::PromiseResolve, promise);
+    core.write_reg(0, resolve).unwrap();
+    core.write_reg_with_label(1, Value::Int(31), Label::Internal)
+        .unwrap();
+    core.dispatch_builtin_hostcall(
+        "builtin:ProcessNextTick",
+        RegRange { start: 0, count: 2 },
+        Some(&module),
+    )
+    .expect("enqueue native resolving function");
+    let before = core.estimated_memory_bytes();
+    let mut drained = 0;
+
+    cancellation.cancel();
+    assert_eq!(
+        core.drain_next_tick_queue(Some(&module), &mut drained),
+        Err(InterpreterError::Cancelled)
+    );
+    assert_eq!(drained, 0);
+    assert_eq!(core.next_tick_queue.len(), 1);
+    assert_eq!(
+        core.promise_store.get(promise).unwrap().state,
+        PromiseState::Pending
+    );
+    assert_eq!(core.estimated_memory_bytes(), before);
+    assert_eq!(before, core.recompute_estimated_memory_bytes());
+
+    cancellation.reset();
+    core.drain_next_tick_queue(Some(&module), &mut drained)
+        .expect("resume native callback");
+    assert_eq!(drained, 1);
+    assert!(core.next_tick_queue.is_empty());
+    let record = core.promise_store.get(promise).unwrap();
+    assert_eq!(record.state, PromiseState::Fulfilled(JsValue::Int(31)));
+    assert_eq!(record.label, Label::Internal);
+    assert_eq!(core.promise_in_flight_task_bytes, 0);
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+}
+
+#[test]
+fn cancellation_during_a_reaction_stops_the_next_native_job() {
+    use crate::object_model::JsValue;
+    use crate::promise_model::PromiseState;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CancelOnCall {
+        cancellation: CancellationToken,
+        calls: AtomicUsize,
+    }
+
+    impl InterpreterHook for CancelOnCall {
+        fn pre_property_access(
+            &self,
+            _: &HookContext,
+            _: &ObjectRef,
+            _: &PropertyKey,
+        ) -> HookAction {
+            HookAction::Allow
+        }
+
+        fn pre_call(&self, _: &HookContext, _: &FunctionRef, _: &[Value]) -> HookAction {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.cancellation.cancel();
+            }
+            HookAction::Allow
+        }
+
+        fn pre_allocation(&self, _: &HookContext, _: AllocKind, _: usize) -> HookAction {
+            HookAction::Allow
+        }
+
+        fn pre_import(&self, _: &HookContext, _: &str) -> HookAction {
+            HookAction::Allow
+        }
+    }
+
+    let mut core = test_interpreter();
+    let module = test_module_with_functions(
+        vec![Ir3Instruction::Return { value: 0 }],
+        vec![Ir3FunctionDesc {
+            entry: 0,
+            arity: 1,
+            frame_size: 1,
+            name: Some("cancel_in_reaction".into()),
+            is_generator: false,
+            rest_param_index: None,
+        }],
+    );
+    core.closures.push(ClosureValue {
+        function_index: 0,
+        captured_env: Vec::new(),
+    });
+    let cancellation = CancellationToken::new();
+    core.config.cancellation_token = Some(cancellation.clone());
+    // The short callback finishes before a periodic bytecode checkpoint;
+    // the subsequent native identity job executes no bytecode at all.
+    core.config.checkpoint_density = u64::MAX;
+    let source = core.create_promise().unwrap();
+    let first = core
+        .register_promise_then(
+            source,
+            Some(crate::closure_model::ClosureHandle(0)),
+            None,
+            Label::Public,
+        )
+        .unwrap();
+    let second = core
+        .register_promise_then(source, None, None, Label::Public)
+        .unwrap();
+    core.fulfill_promise(source, JsValue::Int(7), Label::Public)
+        .unwrap();
+    let hook = Arc::new(CancelOnCall {
+        cancellation: cancellation.clone(),
+        calls: AtomicUsize::new(0),
+    });
+    core.set_hook(hook.clone());
+    core.sync_estimated_memory_bytes()
+        .expect("account direct closure fixture");
+    assert_eq!(core.event_loop.microtasks.pending_count(), 2);
+
+    assert_eq!(
+        core.drain_microtasks(Some(&module)),
+        Err(InterpreterError::Cancelled)
+    );
+    assert_eq!(hook.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        core.promise_store.get(first).unwrap().state,
+        PromiseState::Fulfilled(JsValue::Int(7)),
+        "the first job finished before the next queue checkpoint"
+    );
+    assert_eq!(
+        core.promise_store.get(second).unwrap().state,
+        PromiseState::Pending
+    );
+    assert_eq!(core.event_loop.microtasks.pending_count(), 1);
+    assert_eq!(core.promise_in_flight_task_bytes, 0);
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+
+    cancellation.reset();
+    core.clear_hook();
+    core.drain_microtasks(Some(&module)).unwrap();
+    assert_eq!(
+        core.promise_store.get(second).unwrap().state,
+        PromiseState::Fulfilled(JsValue::Int(7))
+    );
+    assert_eq!(core.promise_in_flight_task_bytes, 0);
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+}
+
+#[test]
+fn cancelled_runtime_checkpoint_stops_before_work_and_releases_timers() {
+    use crate::object_model::JsValue;
+    use crate::promise_model::PromiseState;
+
+    let mut core = test_interpreter();
+    let cancellation = CancellationToken::new();
+    core.config.cancellation_token = Some(cancellation.clone());
+    let source = core.create_promise().unwrap();
+    let result = core
+        .register_promise_then(source, None, None, Label::Public)
+        .unwrap();
+    core.fulfill_promise(source, JsValue::Int(11), Label::Internal)
+        .unwrap();
+    let timed = core.create_promise().unwrap();
+    let callback = core.make_promise_capability(BuiltinFunctionKind::PromiseResolve, timed);
+    core.schedule_pending_timer_task(
+        PendingTimerTask {
+            timer_id: 1,
+            kind: PendingTimerTaskKind::Callback {
+                callback,
+                args: vec![Value::Int(17)],
+                repeating: false,
+                delay_ms: 1,
+                label: Label::Public,
+            },
+        },
+        false,
+        1,
+    )
+    .expect("pending native timer");
+    let executed = core.instructions_executed;
+    assert_eq!(core.pending_timer_tasks.len(), 1);
+
+    cancellation.cancel();
+    assert_eq!(
+        core.drain_runtime_checkpoint(None),
+        Err(InterpreterError::Cancelled)
+    );
+    assert_eq!(core.instructions_executed, executed);
+    assert!(core.pending_timer_tasks.is_empty());
+    assert_eq!(core.event_loop.microtasks.pending_count(), 1);
+    for handle in [result, timed] {
+        assert_eq!(
+            core.promise_store.get(handle).unwrap().state,
+            PromiseState::Pending,
+            "cancellation must not execute a settlement or cleanup callback"
+        );
+    }
+    assert_eq!(core.promise_in_flight_task_bytes, 0);
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+}
+
+#[test]
 fn promise_capabilities_keep_full_generations_after_the_u16_boundary() {
     let mut core = test_interpreter();
     let promise = core.create_promise().expect("promise");

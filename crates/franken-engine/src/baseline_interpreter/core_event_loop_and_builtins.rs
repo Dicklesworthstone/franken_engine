@@ -496,6 +496,23 @@ impl InterpreterCore {
         let _ = self.run_event_loop_until_idle_with_module(None);
     }
 
+    /// Native Promise reactions, next-tick callbacks and Writable lifecycle
+    /// work can finish without entering the bytecode dispatch loop. Poll the
+    /// same live authority before taking ownership of each queued job so a
+    /// cancelled execution cannot settle more promises or invoke callbacks.
+    fn check_event_job_cancellation(&mut self) -> Result<(), InterpreterError> {
+        if self
+            .config
+            .cancellation_token
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            self.cancel_all_pending_timer_tasks();
+            return Err(InterpreterError::Cancelled);
+        }
+        Ok(())
+    }
+
     pub(super) fn run_event_loop_until_idle_with_module(
         &mut self,
         module: Option<&Ir3Module>,
@@ -513,15 +530,7 @@ impl InterpreterCore {
         while (self.event_loop.has_pending_work() || !self.next_tick_queue.is_empty())
             && turns < max_turns
         {
-            if self
-                .config
-                .cancellation_token
-                .as_ref()
-                .is_some_and(CancellationToken::is_cancelled)
-            {
-                self.cancel_all_pending_timer_tasks();
-                return Err(InterpreterError::Cancelled);
-            }
+            self.check_event_job_cancellation()?;
             // bd-suwvw: unref'd timers do not keep the loop alive. When every
             // remaining macrotask is an unref'd (or cancelled) timer and no
             // microtasks are queued, the program is done — exactly Node's
@@ -637,7 +646,11 @@ impl InterpreterCore {
         const MAX_CHECKPOINT_ROUNDS: u32 = 10_000;
         let mut first_error = None;
         for _ in 0..MAX_CHECKPOINT_ROUNDS {
-            while let Some(object_id) = self.next_scheduled_writable_tick()? {
+            loop {
+                self.check_event_job_cancellation()?;
+                let Some(object_id) = self.next_scheduled_writable_tick()? else {
+                    break;
+                };
                 if let Some(state) = self.writable_streams.get_mut(&object_id) {
                     state.tick_sequence = None;
                     let emitting_terminal_error =
@@ -1285,6 +1298,7 @@ impl InterpreterCore {
         drained: &mut u64,
     ) -> Result<(), InterpreterError> {
         loop {
+            self.check_event_job_cancellation()?;
             // Collector safe point between nextTick callbacks (bd-9vouw.57).
             self.gc_event_loop_safe_point();
             let previous_bytes = self.next_tick_queue_memory_bytes();
@@ -1332,6 +1346,7 @@ impl InterpreterCore {
         let mut tick_round = true;
 
         loop {
+            self.check_event_job_cancellation()?;
             // Collector safe point between microtasks (bd-9vouw.57).
             self.gc_event_loop_safe_point();
             // bd-9vouw.71: a consumed queue slot stays charged until the

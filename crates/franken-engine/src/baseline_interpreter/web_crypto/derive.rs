@@ -4,12 +4,12 @@
 //! Both raw bits and opaque derived keys preserve the complete input/PC label;
 //! deriving a key neither reads entropy nor declassifies its secret material.
 
+use super::ecdsa::P256KeyAlgorithm;
 use super::keys::{
     HmacParameters, WEB_CRYPTO_USAGE_DERIVE_BITS, WEB_CRYPTO_USAGE_DERIVE_KEY, WebCryptoKeyKind,
     key_type_error, mask_partial_key_byte,
 };
 use super::*;
-use super::ecdsa::P256KeyAlgorithm;
 use crate::crypto_kdf_zeroized::{
     KdfError, PrfHash, hkdf_zeroized_with_checkpoint, pbkdf2_zeroized_with_checkpoint,
 };
@@ -45,6 +45,8 @@ impl DerivationParameters {
 enum DerivedKeyParameters {
     Hmac(HmacParameters),
     AesGcm { length: Option<u32> },
+    AesCbc { length: Option<u32> },
+    AesCtr { length: Option<u32> },
     AesKw { length: Option<u32> },
     Ed25519,
     EcdsaP256,
@@ -89,7 +91,9 @@ impl InterpreterCore {
         let kind = self.web_crypto_key_algorithm_name(module, algorithm, scratch)?;
         if kind == WebCryptoKeyKind::Ecdh {
             if !algorithm.is_object_like() {
-                return Err(key_type_error("an ECDH algorithm dictionary with a public key"));
+                return Err(key_type_error(
+                    "an ECDH algorithm dictionary with a public key",
+                ));
             }
             // Dictionary conversion authenticates and roots the peer before
             // any deriveKey target getters run. Its lifecycle label belongs
@@ -173,6 +177,20 @@ impl InterpreterCore {
                     None
                 },
             }),
+            WebCryptoKeyKind::AesCbc => Ok(DerivedKeyParameters::AesCbc {
+                length: if for_length {
+                    Some(self.web_crypto_aes_key_length(module, algorithm)?)
+                } else {
+                    None
+                },
+            }),
+            WebCryptoKeyKind::AesCtr => Ok(DerivedKeyParameters::AesCtr {
+                length: if for_length {
+                    Some(self.web_crypto_aes_key_length(module, algorithm)?)
+                } else {
+                    None
+                },
+            }),
             WebCryptoKeyKind::AesKw => Ok(DerivedKeyParameters::AesKw {
                 length: if for_length {
                     Some(self.web_crypto_aes_key_length(module, algorithm)?)
@@ -237,11 +255,17 @@ impl InterpreterCore {
             }
             DerivedKeyParameters::AesGcm {
                 length: Some(length),
+            }
+            | DerivedKeyParameters::AesCbc {
+                length: Some(length),
+            }
+            | DerivedKeyParameters::AesCtr {
+                length: Some(length),
             } => {
                 if !matches!(length, 128 | 192 | 256) {
                     return Err(self.web_crypto_dom_error(
                         "OperationError",
-                        "AES-GCM key length must be 128, 192 or 256 bits",
+                        "AES key length must be 128, 192 or 256 bits",
                     ));
                 }
                 Ok(Some(*length))
@@ -260,13 +284,13 @@ impl InterpreterCore {
             DerivedKeyParameters::Pbkdf2 | DerivedKeyParameters::Hkdf => Ok(None),
             DerivedKeyParameters::Ed25519
             | DerivedKeyParameters::EcdsaP256
-            | DerivedKeyParameters::EcdhP256 => {
-                Err(self.web_crypto_dom_error(
-                    "NotSupportedError",
-                    "Asymmetric keys do not support derived key lengths",
-                ))
-            }
+            | DerivedKeyParameters::EcdhP256 => Err(self.web_crypto_dom_error(
+                "NotSupportedError",
+                "Asymmetric keys do not support derived key lengths",
+            )),
             DerivedKeyParameters::AesGcm { length: None }
+            | DerivedKeyParameters::AesCbc { length: None }
+            | DerivedKeyParameters::AesCtr { length: None }
             | DerivedKeyParameters::AesKw { length: None } => {
                 Err(InterpreterError::InternalError {
                     details: "missing normalized derived AES key length".to_string(),
@@ -307,16 +331,25 @@ impl InterpreterCore {
                     length_bits,
                 }
             }
-            DerivedKeyParameters::AesGcm { .. } => {
+            parameters @ (DerivedKeyParameters::AesGcm { .. }
+            | DerivedKeyParameters::AesCbc { .. }
+            | DerivedKeyParameters::AesCtr { .. }) => {
                 self.web_crypto_validate_aes_usages(usages)?;
                 if !matches!(material.len(), 16 | 24 | 32) {
                     return Err(self.web_crypto_dom_error(
                         "DataError",
-                        "AES-GCM key must contain 128, 192 or 256 bits",
+                        "AES key must contain 128, 192 or 256 bits",
                     ));
                 }
-                WebCryptoKeyAlgorithm::AesGcm {
-                    length_bits: (material.len() as u32) * 8,
+                let length_bits = (material.len() as u32) * 8;
+                match parameters {
+                    DerivedKeyParameters::AesCbc { .. } => {
+                        WebCryptoKeyAlgorithm::AesCbc { length_bits }
+                    }
+                    DerivedKeyParameters::AesCtr { .. } => {
+                        WebCryptoKeyAlgorithm::AesCtr { length_bits }
+                    }
+                    _ => WebCryptoKeyAlgorithm::AesGcm { length_bits },
                 }
             }
             DerivedKeyParameters::AesKw { .. } => {
@@ -525,9 +558,7 @@ impl InterpreterCore {
             self.web_crypto_dom_error("OperationError", "Derived output is too large")
         })?;
         let (hash, hash_length) = derivation_hash(hash);
-        if matches!(kind, DerivationKind::Hkdf { .. })
-            && output_length > 255 * hash_length
-        {
+        if matches!(kind, DerivationKind::Hkdf { .. }) && output_length > 255 * hash_length {
             return Err(
                 self.web_crypto_dom_error("OperationError", "HKDF output exceeds 255 hash blocks")
             );
@@ -598,14 +629,11 @@ impl InterpreterCore {
                 &mut output,
                 || self.json_charge_work(),
             ),
-            DerivationKind::Hkdf { info } => hkdf_zeroized_with_checkpoint(
-                hash,
-                &material,
-                &salt,
-                info,
-                &mut output,
-                || self.json_charge_work(),
-            ),
+            DerivationKind::Hkdf { info } => {
+                hkdf_zeroized_with_checkpoint(hash, &material, &salt, info, &mut output, || {
+                    self.json_charge_work()
+                })
+            }
         };
         result.map_err(|error| self.web_crypto_derivation_error(error))?;
         self.json_charge_work()?;

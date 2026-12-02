@@ -4595,7 +4595,6 @@ fn ed25519_message_work_limits_are_fatal_before_guest_handlers() {
     }
 }
 
-
 // RFC 6979 Appendix A.2.5 (P-256), also exercised by the Node reference
 // runner. Verification vectors are independent of the native signer.
 const ECDSA_HELPERS: &str = r#"
@@ -4970,16 +4969,15 @@ fn ecdsa_generation_rejection_samples_and_replays_every_entropy_draw() {
     ));
     let material = vec![
         vec![0; 32],
-        hex::decode("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")
-            .unwrap(),
-        hex::decode("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")
-            .unwrap(),
+        hex::decode("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551").unwrap(),
+        hex::decode("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721").unwrap(),
         vec![0x66; 32],
     ];
     for v8_profile in [false, true] {
         let provider = Arc::new(ScriptedRandomHostIo::bytes(material.clone()));
         let recorder = recording();
-        let mut core = InterpreterCore::new(config(v8_profile, true), "web-crypto-ecdsa-generation");
+        let mut core =
+            InterpreterCore::new(config(v8_profile, true), "web-crypto-ecdsa-generation");
         core.set_gc_stress_interval(Some(7));
         core.set_host_io(provider.clone(), Some(recorder.clone()));
         let result = core.execute(&module).expect("ECDSA generation completes");
@@ -4993,7 +4991,9 @@ fn ecdsa_generation_rejection_samples_and_replays_every_entropy_draw() {
             .map(|bytes| {
                 (
                     HostIoRequest::RandomRead { byte_len: 32 },
-                    Ok(HostIoResponse::RandomRead { bytes: bytes.clone() }),
+                    Ok(HostIoResponse::RandomRead {
+                        bytes: bytes.clone(),
+                    }),
                 )
             })
             .collect();
@@ -5001,7 +5001,8 @@ fn ecdsa_generation_rejection_samples_and_replays_every_entropy_draw() {
         let never = Arc::new(ScriptedRandomHostIo::never());
         let replay = Arc::new(InMemoryHostIoTranscript::replaying(entries.clone()));
         replay.begin_execution().unwrap();
-        let mut replayed = InterpreterCore::new(config(v8_profile, true), "web-crypto-ecdsa-replay");
+        let mut replayed =
+            InterpreterCore::new(config(v8_profile, true), "web-crypto-ecdsa-replay");
         replayed.set_gc_stress_interval(Some(7));
         replayed.set_host_io(never.clone(), Some(replay.clone()));
         let outcome = replayed.execute(&module).expect("ECDSA generation replays");
@@ -5036,10 +5037,13 @@ fn ecdsa_entropy_failure_and_invalid_scalar_retries_are_bounded_and_redacted() {
                 ScriptedRandomHostIo::bytes(vec![vec![0; 32]; 64])
             });
             let recorder = recording();
-            let mut core = InterpreterCore::new(config(v8_profile, true), "web-crypto-ecdsa-entropy");
+            let mut core =
+                InterpreterCore::new(config(v8_profile, true), "web-crypto-ecdsa-entropy");
             core.set_gc_stress_interval(Some(7));
             core.set_host_io(provider.clone(), Some(recorder.clone()));
-            let result = core.execute(&module).expect("entropy rejection completes privately");
+            let result = core
+                .execute(&module)
+                .expect("entropy rejection completes privately");
             assert_fulfilled_crypto_result(&core, &result.value, "ECDSA entropy rejected");
             assert!(result.console_output.is_empty());
             let expected_calls = if denied { 1 } else { 64 };
@@ -5078,15 +5082,23 @@ fn ecdsa_generation_authority_and_post_entropy_cancellation_remain_host_fatal() 
             let mut core = InterpreterCore::new(settings, "web-crypto-ecdsa-host-fatal");
             core.set_gc_stress_interval(Some(7));
             core.set_host_io(provider.clone(), Some(recorder.clone()));
-            let error = core.execute(&module).expect_err("host failure cannot become a rejection");
+            let error = core
+                .execute(&module)
+                .expect_err("host failure cannot become a rejection");
             if cancel {
                 assert!(matches!(error, InterpreterError::Cancelled), "{error}");
             } else {
-                assert!(matches!(error, InterpreterError::CapabilityDenied { .. }), "{error}");
+                assert!(
+                    matches!(error, InterpreterError::CapabilityDenied { .. }),
+                    "{error}"
+                );
             }
             assert!(core.console_output().is_empty());
             assert_eq!(provider.calls.load(Ordering::Acquire), usize::from(cancel));
-            assert_eq!(recorder.finish_execution().unwrap().len(), usize::from(cancel));
+            assert_eq!(
+                recorder.finish_execution().unwrap().len(),
+                usize::from(cancel)
+            );
             assert_accounting(&core);
         }
     }
@@ -5154,10 +5166,13 @@ fn ecdsa_generated_public_key_extractability_is_not_declassification() {
     for v8_profile in [false, true] {
         let provider = Arc::new(ScriptedRandomHostIo::bytes([vec![0x55; 32]]));
         let recorder = recording();
-        let mut core = InterpreterCore::new(config(v8_profile, true), "web-crypto-ecdsa-public-secret");
+        let mut core =
+            InterpreterCore::new(config(v8_profile, true), "web-crypto-ecdsa-public-secret");
         core.set_gc_stress_interval(Some(7));
         core.set_host_io(provider.clone(), Some(recorder.clone()));
-        let error = core.execute(&module).expect_err("generated public key keeps entropy provenance");
+        let error = core
+            .execute(&module)
+            .expect_err("generated public key keeps entropy provenance");
         assert!(
             matches!(&error, InterpreterError::CapabilityDenied { capability }
                 if capability == "console:log:confidentiality"),
@@ -5266,7 +5281,9 @@ const ECDH_VECTORS: &str = r#"
 fn ecdh_known_answers_cover_key_formats_bit_lengths_and_leading_zeroes() {
     ecdh_public_case(
         ECDH_VECTORS,
-        &["ECDH matches RFC5903 in both directions and preserves exact bit lengths and leading zeros"],
+        &[
+            "ECDH matches RFC5903 in both directions and preserves exact bit lengths and leading zeros",
+        ],
     );
 }
 
@@ -5300,7 +5317,9 @@ const ECDH_DERIVED_KEYS: &str = r#"
     const reference = await subtle.deriveKey(params,referenceBase,target,true,['encrypt']);
     check(hex(await subtle.exportKey('raw',derived)) === hex(await subtle.exportKey('raw',reference)),
       'ECDH can feed the full shared secret into an explicit '+name+' derivation');
-    await rejectsCrypto(() => subtle.exportKey('raw',derivedBase),'InvalidAccessError','derived KDF base remains nonextractable');
+    // WebCrypto exportKey resolves algorithm support before extractability;
+    // neither KDF registers an export operation, even for a derived base key.
+    await rejectsCrypto(() => subtle.exportKey('raw',derivedBase),'NotSupportedError','derived KDF base has no export operation');
   }
   await rejectsCrypto(() => subtle.deriveBits(fromA,a.privateKey,8),'InvalidAccessError','deriveKey does not grant deriveBits');
   const onlyBits = (await dhKeys(dhA,false,['deriveBits'])).privateKey;
@@ -5318,7 +5337,9 @@ const ECDH_DERIVED_KEYS: &str = r#"
 fn ecdh_derive_key_uses_shared_secret_prefix_and_enforces_target_policy() {
     ecdh_public_case(
         ECDH_DERIVED_KEYS,
-        &["ECDH derives usable AES and HMAC keys with independent target policy and no implicit KDF"],
+        &[
+            "ECDH derives usable AES and HMAC keys with independent target policy and no implicit KDF",
+        ],
     );
 }
 
@@ -5386,7 +5407,9 @@ const ECDH_POLICY: &str = r#"
 fn ecdh_policy_separates_signing_and_derivation_and_rejects_metadata_forgery() {
     ecdh_public_case(
         ECDH_POLICY,
-        &["ECDH authenticates independent key roles usages algorithms and immutable native authority"],
+        &[
+            "ECDH authenticates independent key roles usages algorithms and immutable native authority",
+        ],
     );
 }
 
@@ -5442,7 +5465,9 @@ const ECDH_LIFECYCLE: &str = r#"
 fn ecdh_formats_clones_and_wrapping_preserve_key_roles_and_opaque_material() {
     ecdh_public_case(
         ECDH_LIFECYCLE,
-        &["ECDH formats clones and authenticated wrapping preserve usable private material and policy"],
+        &[
+            "ECDH formats clones and authenticated wrapping preserve usable private material and policy",
+        ],
     );
 }
 
@@ -5498,7 +5523,9 @@ const ECDH_SNAPSHOTS: &str = r#"
 fn ecdh_normalization_captures_peer_before_target_getters_and_preserves_rejections() {
     ecdh_public_case(
         ECDH_SNAPSHOTS,
-        &["ECDH captures peer identity before target getters and preserves input snapshots and thrown values"],
+        &[
+            "ECDH captures peer identity before target getters and preserves input snapshots and thrown values",
+        ],
     );
 }
 
@@ -5542,7 +5569,6 @@ async function generatedEcdhMaterial() {
 }
 "#;
 
-
 #[test]
 fn ecdh_generation_rejection_sampling_and_key_agreement_replay_without_live_entropy() {
     let module = lower(&format!(
@@ -5550,10 +5576,8 @@ fn ecdh_generation_rejection_sampling_and_key_agreement_replay_without_live_entr
     ));
     let material = vec![
         vec![0; 32],
-        hex::decode("c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433")
-            .unwrap(),
-        hex::decode("c6ef9c5d78ae012a011164acb397ce2088685d8f06bf9be0b283ab46476bee53")
-            .unwrap(),
+        hex::decode("c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433").unwrap(),
+        hex::decode("c6ef9c5d78ae012a011164acb397ce2088685d8f06bf9be0b283ab46476bee53").unwrap(),
     ];
     for v8_profile in [false, true] {
         let provider = Arc::new(ScriptedRandomHostIo::bytes(material.clone()));
@@ -5561,7 +5585,9 @@ fn ecdh_generation_rejection_sampling_and_key_agreement_replay_without_live_entr
         let mut core = InterpreterCore::new(config(v8_profile, true), "web-crypto-ecdh-generation");
         core.set_gc_stress_interval(Some(7));
         core.set_host_io(provider.clone(), Some(recorder.clone()));
-        let result = core.execute(&module).expect("ECDH generation and agreement complete");
+        let result = core
+            .execute(&module)
+            .expect("ECDH generation and agreement complete");
         assert_fulfilled_crypto_result(&core, &result.value, "ECDH generated");
         assert!(result.console_output.is_empty());
         assert_eq!(provider.calls.load(Ordering::Acquire), 3);
@@ -5572,7 +5598,9 @@ fn ecdh_generation_rejection_sampling_and_key_agreement_replay_without_live_entr
             .map(|bytes| {
                 (
                     HostIoRequest::RandomRead { byte_len: 32 },
-                    Ok(HostIoResponse::RandomRead { bytes: bytes.clone() }),
+                    Ok(HostIoResponse::RandomRead {
+                        bytes: bytes.clone(),
+                    }),
                 )
             })
             .collect();
@@ -5583,7 +5611,9 @@ fn ecdh_generation_rejection_sampling_and_key_agreement_replay_without_live_entr
         let mut replayed = InterpreterCore::new(config(v8_profile, true), "web-crypto-ecdh-replay");
         replayed.set_gc_stress_interval(Some(7));
         replayed.set_host_io(never.clone(), Some(replay.clone()));
-        let outcome = replayed.execute(&module).expect("ECDH generation and agreement replay");
+        let outcome = replayed
+            .execute(&module)
+            .expect("ECDH generation and agreement replay");
         assert_fulfilled_crypto_result(&replayed, &outcome.value, "ECDH generated");
         assert!(outcome.console_output.is_empty());
         assert_eq!(never.calls.load(Ordering::Acquire), 0);
@@ -5627,11 +5657,17 @@ fn ecdh_generation_authority_and_entropy_cancellation_cannot_be_caught_by_guest_
             if cancel {
                 assert!(matches!(error, InterpreterError::Cancelled), "{error}");
             } else {
-                assert!(matches!(error, InterpreterError::CapabilityDenied { .. }), "{error}");
+                assert!(
+                    matches!(error, InterpreterError::CapabilityDenied { .. }),
+                    "{error}"
+                );
             }
             assert!(core.console_output().is_empty());
             assert_eq!(provider.calls.load(Ordering::Acquire), usize::from(cancel));
-            assert_eq!(recorder.finish_execution().unwrap().len(), usize::from(cancel));
+            assert_eq!(
+                recorder.finish_execution().unwrap().len(),
+                usize::from(cancel)
+            );
             assert_accounting(&core);
         }
     }
@@ -5714,4 +5750,610 @@ fn ecdh_supported_curve_and_private_export_boundaries_are_explicit() {
         })();"#,
         &["ECDH supported curve and native export formats are explicit"],
     );
+}
+
+// NIST SP 800-38A F.2 and F.5 supply the first four CBC/CTR blocks.
+// WebCrypto's extra CBC PKCS#7 block and boundary vectors were checked
+// independently with Node's WebCrypto implementation.
+// https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-38a.pdf
+const AES_CBC_VECTORS: &str = r#"
+(async function () {
+  const plaintext = unhex('6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710');
+  const parameters = {name: 'aEs-CbC', iv: unhex('000102030405060708090a0b0c0d0e0f')};
+  for (const [raw, expected] of [
+    ['2b7e151628aed2a6abf7158809cf4f3c', '7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b273bed6b8e3c1743b7116e69e222295163ff1caa1681fac09120eca307586e1a78cb82807230e1321d3fae00d18cc2012'],
+    ['8e73b0f7da0e6452c810f32b809079e562f8ead2522c6b7b', '4f021db243bc633d7178183a9fa071e8b4d9ada9ad7dedf4e5e738763f69145a571b242012fb7ae07fa9baac3df102e008b0e27988598881d920a9e64f5615cd612ccd79224b350935d45dd6a98f8176'],
+    ['603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4', 'f58c4c04d6e5f1ba779eabfb5f7bfbd69cfc4e967edb808d679f777bc6702c7d39f23369a9d9bacfa530e26304231461b2eb05e2c39be9fcda6c19078c6a9d1b3f461796d6b0d6b2e0c2a72b4d80e644']
+  ]) {
+    const key = await crypto.subtle.importKey('raw', unhex(raw), 'AES-CBC', false, ['encrypt', 'decrypt']);
+    const framed = new Uint8Array(plaintext.length + 4).fill(255); framed.set(plaintext, 2);
+    const encrypted = await crypto.subtle.encrypt(parameters, key, new DataView(framed.buffer, 2, plaintext.length));
+    check(encrypted instanceof ArrayBuffer && hex(encrypted) === expected, 'CBC NIST blocks and mandatory full padding block');
+    const ciphertext = new Uint8Array(encrypted.byteLength + 4).fill(255); ciphertext.set(new Uint8Array(encrypted), 2);
+    check(hex(await crypto.subtle.decrypt(parameters, key, ciphertext.subarray(2, 2 + encrypted.byteLength))) === hex(plaintext),
+      'CBC decrypt observes the exact view and removes only PKCS#7 padding');
+    check(framed[0] === 255 && ciphertext[0] === 255, 'CBC leaves caller backing stores unchanged');
+  }
+  const key = await crypto.subtle.importKey('raw', new Uint8Array(16), 'AES-CBC', false, ['encrypt', 'decrypt']);
+  for (const [length, expected] of [
+    [0, '0143db63ee66b0cdff9f69917680151e'],
+    [1, '7adc99b29e82b1b2b0a65a38bc578a01'],
+    [15, '58e2fccefa7e3061367f1d57a4e7455a'],
+    [16, '66e94bd4ef8a2c3b884cfa59ca342b2e9434dec2d00fdac765f00c0c11628cd1'],
+    [17, '66e94bd4ef8a2c3b884cfa59ca342b2e0d93634682f3d0b6bdbc4fffa11b2b83'],
+    [31, '66e94bd4ef8a2c3b884cfa59ca342b2e5cf1917625b1165fd0a955f5767cbea0'],
+    [32, '66e94bd4ef8a2c3b884cfa59ca342b2ef795bd4a52e29ed713d313fa20e98dbc5c047616756fdc1c32e0df6e8c59bb2a']
+  ]) {
+    const params = {name: 'AES-CBC', iv: new Uint8Array(16)};
+    check(hex(await crypto.subtle.encrypt(params, key, new Uint8Array(length))) === expected, 'CBC PKCS#7 boundary vector');
+    check(hex(await crypto.subtle.decrypt(params, key, unhex(expected))) === '00'.repeat(length), 'CBC boundary plaintext');
+  }
+  console.log('AES-CBC matches NIST blocks and independent PKCS7 boundary vectors');
+})();
+"#;
+
+#[test]
+fn aes_cbc_vectors_cover_all_key_widths_exact_views_and_pkcs7_boundaries() {
+    public_case(
+        AES_CBC_VECTORS,
+        &["AES-CBC matches NIST blocks and independent PKCS7 boundary vectors"],
+    );
+}
+
+const AES_CTR_VECTORS: &str = r#"
+(async function () {
+  const plaintext = unhex('6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710');
+  const counter = new Uint8Array(20).fill(255); counter.set(unhex('f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff'), 2);
+  const parameters = {name: 'aes-ctr', counter: new DataView(counter.buffer, 2, 16), length: 128};
+  for (const [raw, expected] of [
+    ['2b7e151628aed2a6abf7158809cf4f3c', '874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff5ae4df3edbd5d35e5b4f09020db03eab1e031dda2fbe03d1792170a0f3009cee'],
+    ['8e73b0f7da0e6452c810f32b809079e562f8ead2522c6b7b', '1abc932417521ca24f2b0459fe7e6e0b090339ec0aa6faefd5ccc2c6f4ce8e941e36b26bd1ebc670d1bd1d665620abf74f78a7f6d29809585a97daec58c6b050'],
+    ['603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4', '601ec313775789a5b7a7f504bbf3d228f443e3ca4d62b59aca84e990cacaf5c52b0930daa23de94ce87017ba2d84988ddfc9c58db67aada613c2dd08457941a6']
+  ]) {
+    const key = await crypto.subtle.importKey('raw', unhex(raw), 'AES-CTR', false, ['encrypt', 'decrypt']);
+    for (const length of [0, 1, 15, 16, 17, 63, 64]) {
+      const framed = new Uint8Array(length + 2).fill(255); framed.set(plaintext.subarray(0, length), 1);
+      const encrypted = await crypto.subtle.encrypt(parameters, key, new DataView(framed.buffer, 1, length));
+      check(encrypted instanceof ArrayBuffer && encrypted.byteLength === length && hex(encrypted) === expected.slice(0, length * 2),
+        'CTR NIST prefix preserves exact byte length without padding');
+      check(hex(await crypto.subtle.decrypt(parameters, key, encrypted)) === hex(plaintext.subarray(0, length)), 'CTR plaintext prefix');
+    }
+  }
+  check(hex(counter.subarray(2, 18)) === 'f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff', 'CTR never mutates its initial counter');
+  console.log('AES-CTR matches NIST vectors for all key widths and partial blocks');
+})();
+"#;
+
+#[test]
+fn aes_ctr_vectors_cover_all_key_widths_empty_and_partial_blocks() {
+    public_case(
+        AES_CTR_VECTORS,
+        &["AES-CTR matches NIST vectors for all key widths and partial blocks"],
+    );
+}
+
+const AES_CTR_COUNTERS: &str = r#"
+(async function () {
+  const key = await crypto.subtle.importKey('raw', new Uint8Array(16), 'AES-CTR', false, ['encrypt', 'decrypt']);
+  for (const [length, counter, expected] of [
+    [1, '00112233445566778899aabbccddffff', 'b67b92ba577cb7e33950b96912fde5c6709f262a4397372cdbec43ab88853353'],
+    [7, '00112233445566778899aabbccddffff', 'b67b92ba577cb7e33950b96912fde5c6d8d6a7bd43ca11281e08dc1d551a20e72596284c956e54ea1bee1fbed6a7cc72'],
+    [9, '00112233445566778899aabbccddffff', 'b67b92ba577cb7e33950b96912fde5c65612bbfa920223145b02343ae0a3fce25fe91b59f3dee869c2ab88d398762b02'],
+    [128, 'ffffffffffffffffffffffffffffffff', '3f5b8cc9ea855a0afa7347d23e8d664e66e94bd4ef8a2c3b884cfa59ca342b2e58e2fccefa7e3061367f1d57a4e7455a']
+  ]) {
+    const parameters = {name: 'AES-CTR', counter: unhex(counter), length};
+    check(hex(await crypto.subtle.encrypt(parameters, key, new Uint8Array(expected.length / 2))) === expected,
+      'CTR rolls over only the rightmost counter bits, preserving the nonce');
+    check(hex(await crypto.subtle.decrypt(parameters, key, unhex(expected))) === '00'.repeat(expected.length / 2), 'CTR rollover decrypt');
+  }
+  for (const length of [1, 7, 9]) {
+    const limit = 16 * (2 ** length), parameters = {name: 'AES-CTR', counter: new Uint8Array(16).fill(255), length};
+    for (const method of ['encrypt', 'decrypt']) {
+      check((await crypto.subtle[method](parameters, key, new Uint8Array(limit))).byteLength === limit,
+        'CTR may use every unique counter exactly once, including after rollover');
+      await rejectsCrypto(() => crypto.subtle[method](parameters, key, new Uint8Array(limit + 1)), 'OperationError',
+        'CTR rejects the first partial block that would repeat a counter');
+    }
+  }
+  console.log('AES-CTR preserves nonce bits across rollover and rejects counter reuse');
+})();
+"#;
+
+#[test]
+fn aes_ctr_non_byte_counter_rollover_and_exact_block_limits_match_webcrypto() {
+    public_case(
+        AES_CTR_COUNTERS,
+        &["AES-CTR preserves nonce bits across rollover and rejects counter reuse"],
+    );
+}
+
+const AES_CBC_PADDING: &str = r#"
+(async function () {
+  const key = await crypto.subtle.importKey('raw', new Uint8Array(16), 'AES-CBC', false, ['decrypt']);
+  const ciphertext = unhex('0143db63ee66b0cdff9f69917680151e');
+  // The decrypted block is sixteen 0x10 bytes. IV changes give exact bad
+  // padding cases without relying on probabilistic ciphertext corruption.
+  for (let index = 0; index < 16; index++) {
+    const iv = new Uint8Array(16); iv[index] = 1;
+    await rejectsCrypto(() => crypto.subtle.decrypt({name: 'AES-CBC', iv}, key, ciphertext), 'OperationError',
+      index === 15 ? 'padding length 17' : 'every claimed padding byte must match');
+  }
+  const zeroPadding = new Uint8Array(16); zeroPadding[15] = 16;
+  await rejectsCrypto(() => crypto.subtle.decrypt({name: 'AES-CBC', iv: zeroPadding}, key, ciphertext), 'OperationError', 'padding length zero');
+  for (const length of [0, 1, 15, 17, 31])
+    await rejectsCrypto(() => crypto.subtle.decrypt({name: 'AES-CBC', iv: new Uint8Array(16)}, key, new Uint8Array(length)),
+      'OperationError', 'CBC ciphertext must contain complete nonempty blocks');
+  check((await crypto.subtle.decrypt({name: 'AES-CBC', iv: new Uint8Array(16)}, key, ciphertext)).byteLength === 0,
+    'failed padding never corrupts the key or ciphertext');
+  check(hex(ciphertext) === '0143db63ee66b0cdff9f69917680151e', 'CBC rejection leaves caller ciphertext unchanged');
+  console.log('AES-CBC checks every PKCS7 padding byte and rejects malformed blocks');
+})();
+"#;
+
+#[test]
+fn aes_cbc_rejects_zero_excessive_and_mismatched_padding_without_plaintext() {
+    public_case(
+        AES_CBC_PADDING,
+        &["AES-CBC checks every PKCS7 padding byte and rejects malformed blocks"],
+    );
+}
+
+const AES_BLOCK_MODE_KEYS: &str = r#"
+(async function () {
+  for (const name of ['AES-CBC', 'AES-CTR']) {
+    const parameters = name === 'AES-CBC' ? {name, iv: new Uint8Array(16)} : {name, counter: new Uint8Array(16), length: 128};
+    for (const bits of [128, 192, 256]) {
+      const backing = new Uint8Array(bits / 8 + 4).fill(255); backing.fill(0, 2, 2 + bits / 8);
+      const pending = crypto.subtle.importKey('raw', new DataView(backing.buffer, 2, bits / 8), {
+        name: name.toLowerCase(), get length() { throw new Error('import length is inferred from material'); }
+      }, true, ['unwrapKey', 'wrapKey', 'decrypt', 'encrypt', 'encrypt']);
+      backing.fill(255);
+      const key = await pending, expected = '00'.repeat(bits / 8);
+      check(key.algorithm.name === name && key.algorithm.length === bits && key.type === 'secret' && key.extractable &&
+        key.usages.join(',') === 'encrypt,decrypt,wrapKey,unwrapKey', 'CBC and CTR expose canonical native key metadata');
+      check(hex(await crypto.subtle.exportKey('raw', key)) === expected, 'mode key snapshots exact raw view');
+      const jwk = await crypto.subtle.exportKey('jwk', key);
+      check(jwk.alg === 'A' + bits + name.slice(4) && jwk.kty === 'oct' && jwk.ext === true &&
+        jwk.key_ops.join(',') === 'encrypt,decrypt,wrapKey,unwrapKey', 'mode-specific JWK algorithm identifier');
+      jwk.use = 'enc';
+      const imported = crypto.subtle.importKey('jwk', jwk, name, true, ['decrypt', 'encrypt']);
+      jwk.k = 'AA'; jwk.key_ops.length = 0;
+      check(hex(await crypto.subtle.exportKey('raw', await imported)) === expected, 'mode JWK import captures material and restrictions');
+      key.algorithm.name = 'AES-GCM'; key.algorithm.length = 8; key.usages.length = 0;
+      const poison = () => { throw new Error('cipher consulted guest key properties'); };
+      Object.defineProperties(key, {algorithm: {get: poison}, usages: {get: poison}, type: {get: poison}, extractable: {get: poison}});
+      const copies = structuredClone([key, key]), copy = copies[0];
+      check(copy !== key && copies[1] === copy && copy.algorithm.name === name && copy.algorithm.length === bits &&
+        copy.usages.join(',') === 'encrypt,decrypt,wrapKey,unwrapKey', 'mode clone preserves actual native key slots and aliases');
+      const bytes = new Uint8Array([1, 2, 3, 0, 255]);
+      const encrypted = await crypto.subtle.encrypt(parameters, key, bytes);
+      check(hex(await crypto.subtle.decrypt(parameters, copy, encrypted)) === hex(bytes), 'poisoned metadata cannot corrupt native ciphers');
+      check((await crypto.subtle.exportKey('jwk', key)).alg === 'A' + bits + name.slice(4), 'export ignores poisoned key metadata');
+    }
+    const hidden = await crypto.subtle.importKey('raw', new Uint8Array(16), name, false, ['encrypt']);
+    hidden.usages.push('decrypt'); hidden.algorithm.name = name === 'AES-CBC' ? 'AES-CTR' : 'AES-CBC';
+    Object.defineProperty(hidden, 'extractable', {value: true});
+    for (const key of [hidden, structuredClone(hidden)]) {
+      const encrypted = await crypto.subtle.encrypt(parameters, key, new Uint8Array([1]));
+      await rejectsCrypto(() => crypto.subtle.decrypt(parameters, key, encrypted), 'InvalidAccessError', 'metadata cannot grant decrypt');
+      for (const format of ['raw', 'jwk'])
+        await rejectsCrypto(() => crypto.subtle.exportKey(format, key), 'InvalidAccessError', 'mode key remains nonextractable');
+      const other = name === 'AES-CBC' ? {name: 'AES-CTR', counter: new Uint8Array(16), length: 128} : {name: 'AES-CBC', iv: new Uint8Array(16)};
+      await rejectsCrypto(() => crypto.subtle.encrypt(other, key, new Uint8Array()), 'InvalidAccessError', 'public algorithm metadata cannot rebrand a key');
+    }
+  }
+  console.log('CBC and CTR raw JWK and cloned keys preserve immutable native policy');
+})();
+"#;
+
+#[test]
+fn aes_cbc_ctr_key_formats_clones_and_metadata_forgery_preserve_native_policy() {
+    public_case(
+        AES_BLOCK_MODE_KEYS,
+        &["CBC and CTR raw JWK and cloned keys preserve immutable native policy"],
+    );
+}
+
+const AES_BLOCK_MODE_ERRORS: &str = r#"
+(async function () {
+  for (const name of ['AES-CBC', 'AES-CTR']) {
+    const key = await crypto.subtle.importKey('raw', new Uint8Array(16), name, true, ['encrypt', 'decrypt']);
+    const parameters = name === 'AES-CBC' ? {name, iv: new Uint8Array(16)} : {name, counter: new Uint8Array(16), length: 128};
+    const member = name === 'AES-CBC' ? 'iv' : 'counter';
+    for (const length of [0, 15, 17, 23, 25, 31, 33])
+      await rejectsCrypto(() => crypto.subtle.importKey('raw', new Uint8Array(length), name, true, ['encrypt']), 'DataError', 'mode raw key size');
+    for (const length of [0, 64, 129, 65535])
+      await rejectsCrypto(() => crypto.subtle.generateKey({name, length}, true, ['encrypt']), 'OperationError', 'mode generated key size');
+    for (const usages of [[], ['sign'], ['decrypt', 'verify']]) {
+      await rejectsCrypto(() => crypto.subtle.importKey('raw', new Uint8Array(16), name, true, usages), 'SyntaxError', 'mode import usages');
+      await rejectsCrypto(() => crypto.subtle.generateKey({name, length: 128}, true, usages), 'SyntaxError', 'mode generated usages');
+    }
+    const jwk = await crypto.subtle.exportKey('jwk', key);
+    for (const change of [{alg: 'A256' + name.slice(4)}, {alg: 'A128GCM'}, {use: 'sig'}, {ext: false}, {key_ops: ['decrypt']}, {key_ops: ['encrypt', 'encrypt']}])
+      await rejectsCrypto(() => crypto.subtle.importKey('jwk', {...jwk, ...change}, name, true, ['encrypt']), 'DataError', 'mode JWK restrictions');
+    for (const method of ['encrypt', 'decrypt']) {
+      for (const length of [0, 15, 17, 32])
+        await rejectsCrypto(() => crypto.subtle[method]({...parameters, [member]: new Uint8Array(length)}, key, new Uint8Array()),
+          'OperationError', 'CBC IV and CTR counter require exactly one AES block');
+      for (const value of [undefined, {}, new SharedArrayBuffer(16), new Uint8Array(new SharedArrayBuffer(16))])
+        await rejectsCrypto(() => crypto.subtle[method]({...parameters, [member]: value}, key, new Uint8Array()), 'TypeError', 'nonshared BufferSource parameter');
+      for (const fake of [{}, Object.create(CryptoKey.prototype), new Proxy(key, {})])
+        await rejectsCrypto(() => crypto.subtle[method](parameters, fake, new Uint8Array()), 'TypeError', 'mode key brand');
+      let names = 0;
+      const observed = {...parameters, get name() { names++; return name; }};
+      await rejectsCrypto(() => crypto.subtle[method](observed, {}, new Uint8Array()), 'TypeError', 'key conversion precedes algorithm getters');
+      await rejectsCrypto(() => crypto.subtle[method](observed, key, {}), 'TypeError', 'data conversion precedes algorithm getters');
+      check(names === 0, 'IDL conversion does not inspect an algorithm after an invalid argument');
+      if (name === 'AES-CTR') {
+        for (const length of [0, 129, 255])
+          await rejectsCrypto(() => crypto.subtle[method]({...parameters, length}, key, new Uint8Array()), 'OperationError', 'CTR counter bit count');
+        for (const length of [undefined, -1, NaN, Infinity, 256])
+          await rejectsCrypto(() => crypto.subtle[method]({...parameters, length}, key, new Uint8Array()), 'TypeError', 'CTR EnforceRange octet');
+        check((await crypto.subtle[method]({...parameters, length: 128.9}, key, new Uint8Array())).byteLength === 0,
+          'CTR counter length truncates before its semantic range check');
+      }
+    }
+  }
+  console.log('CBC and CTR reject invalid parameters key material and authority before entropy');
+})();
+"#;
+
+#[test]
+fn aes_cbc_ctr_validation_preserves_promise_errors_and_requests_no_entropy() {
+    public_case_with_authority(
+        AES_BLOCK_MODE_ERRORS,
+        &["CBC and CTR reject invalid parameters key material and authority before entropy"],
+        true,
+    );
+}
+
+const AES_BLOCK_MODE_SNAPSHOTS: &str = r#"
+(async function () {
+  for (const name of ['AES-CBC', 'AES-CTR']) {
+    const key = await crypto.subtle.importKey('raw', new Uint8Array(16), name, false, ['encrypt', 'decrypt']);
+    const trace = [], parameterBytes = new Uint8Array(20), data = new Uint8Array(5);
+    const parameters = {get name() { trace.push('name'); return name; }};
+    const mutate = () => { parameterBytes.fill(1); data.set([4, 5, 6], 1); };
+    if (name === 'AES-CBC') {
+      Object.defineProperty(parameters, 'iv', {get() { trace.push('iv'); mutate(); return new DataView(parameterBytes.buffer, 2, 16); }});
+    } else {
+      Object.defineProperty(parameters, 'counter', {get() { trace.push('counter'); return new DataView(parameterBytes.buffer, 2, 16); }});
+      Object.defineProperty(parameters, 'length', {get() { trace.push('length'); return {valueOf() { trace.push('number'); mutate(); return 9; }}; }});
+    }
+    const ignored = () => { throw new Error('unregistered cipher parameter observed'); };
+    Object.defineProperties(parameters, {additionalData: {get: ignored}, tagLength: {get: ignored}});
+    const pending = Reflect.apply(crypto.subtle.encrypt, crypto.subtle, [parameters, key, new DataView(data.buffer, 1, 3)]);
+    check(pending instanceof Promise && trace.join(',') === (name === 'AES-CBC' ? 'name,iv' : 'name,counter,length,number'),
+      'registered dictionaries convert members in order before snapshotting');
+    parameterBytes.fill(0); data.fill(0);
+    const expectedParameters = name === 'AES-CBC' ? {name, iv: new Uint8Array(16).fill(1)} : {name, counter: new Uint8Array(16).fill(1), length: 9};
+    const actual = await pending;
+    check(hex(actual) === hex(await crypto.subtle.encrypt(expectedParameters, key, new Uint8Array([4, 5, 6]))),
+      'caller mutation after return cannot alter the exact copied ranges');
+    check(hex(await crypto.subtle.decrypt(expectedParameters, key, actual)) === '040506', 'snapshotted encryption decrypts');
+    const marker = {mode: name}, member = name === 'AES-CBC' ? 'iv' : 'counter';
+    const throwing = {name}; Object.defineProperty(throwing, member, {get() { throw marker; }});
+    let caught = false;
+    try { await crypto.subtle.encrypt(throwing, key, new Uint8Array()); } catch (error) { caught = error === marker; }
+    check(caught, 'normalization rejects with the exact guest-thrown value');
+    const backing = new ArrayBuffer(16), detached = new Uint8Array(backing);
+    structuredClone(backing, {transfer: [backing]});
+    await rejectsCrypto(() => crypto.subtle.encrypt({...expectedParameters, [member]: detached}, key, new Uint8Array()),
+      'OperationError', 'detached typed-array parameter copies zero bytes and fails the block-size check');
+  }
+  console.log('CBC and CTR snapshot after observable conversions and retain thrown identity');
+})();
+"#;
+
+#[test]
+fn aes_cbc_ctr_getter_order_exact_views_and_detachment_match_webcrypto() {
+    public_case(
+        AES_BLOCK_MODE_SNAPSHOTS,
+        &["CBC and CTR snapshot after observable conversions and retain thrown identity"],
+    );
+}
+
+const AES_BLOCK_MODE_DERIVE_WRAP: &str = r#"
+(async function () {
+  const encoder = new TextEncoder();
+  const pbkdf = await crypto.subtle.importKey('raw', encoder.encode('password'), 'PBKDF2', false, ['deriveKey']);
+  const hkdf = await crypto.subtle.importKey('raw', new Uint8Array(22).fill(11), 'HKDF', false, ['deriveKey']);
+  for (const name of ['AES-CBC', 'AES-CTR']) {
+    const parameters = name === 'AES-CBC' ? {name, iv: new Uint8Array(16)} : {name, counter: new Uint8Array(16), length: 128};
+    for (const [base, derivation, material] of [
+      [pbkdf, {name: 'PBKDF2', hash: 'SHA-256', salt: encoder.encode('salt'), iterations: 1}, '120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b'],
+      [hkdf, {name: 'HKDF', hash: 'SHA-256', salt: unhex('000102030405060708090a0b0c'), info: unhex('f0f1f2f3f4f5f6f7f8f9')}, '3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf']
+    ]) {
+      for (const bits of [128, 192, 256]) {
+        const derived = await crypto.subtle.deriveKey(derivation, base, {name, length: bits}, true, ['encrypt', 'decrypt']);
+        check(derived.algorithm.name === name && derived.algorithm.length === bits &&
+          hex(await crypto.subtle.exportKey('raw', derived)) === material.slice(0, bits / 4), 'KDF derives actual CBC or CTR material');
+        const source = new Uint8Array([1, 2, 3, 128, 255]);
+        const encrypted = await crypto.subtle.encrypt(parameters, derived, source);
+        check(hex(await crypto.subtle.decrypt(parameters, structuredClone(derived), encrypted)) === hex(source), 'derived mode key is functional');
+        const wrapping = await crypto.subtle.importKey('raw', new Uint8Array(bits / 8), name, false, ['wrapKey', 'unwrapKey']);
+        for (const format of ['raw', 'jwk']) {
+          const wrapped = await crypto.subtle.wrapKey(format, derived, wrapping, parameters);
+          const framed = new Uint8Array(wrapped.byteLength + 2).fill(255); framed.set(new Uint8Array(wrapped), 1);
+          const unwrapped = await crypto.subtle.unwrapKey(format, new DataView(framed.buffer, 1, wrapped.byteLength),
+            structuredClone(wrapping), parameters, name, true, ['encrypt', 'decrypt']);
+          check(hex(await crypto.subtle.exportKey('raw', unwrapped)) === material.slice(0, bits / 4), 'mode wrapping and unwrapping preserve key bytes');
+          check(hex(await crypto.subtle.decrypt(parameters, unwrapped, encrypted)) === hex(source), 'unwrapped mode key decrypts real ciphertext');
+        }
+        await rejectsCrypto(() => crypto.subtle.encrypt(parameters, wrapping, new Uint8Array()), 'InvalidAccessError', 'wrap usage does not grant encrypt');
+        await rejectsCrypto(() => crypto.subtle.wrapKey('raw', derived, derived, parameters), 'InvalidAccessError', 'encrypt usage does not grant wrap');
+      }
+    }
+    const wrapping = await crypto.subtle.importKey('raw', new Uint8Array(16), name, false, ['wrapKey', 'unwrapKey']);
+    const odd = await crypto.subtle.importKey('raw', new Uint8Array([1, 2, 3]), {name: 'HMAC', hash: 'SHA-256'}, true, ['sign']);
+    const wrapped = await crypto.subtle.wrapKey('raw', odd, wrapping, parameters);
+    check(wrapped.byteLength === (name === 'AES-CBC' ? 16 : 3), 'CBC pads raw key payload and CTR preserves its length');
+    const restored = await crypto.subtle.unwrapKey('raw', wrapped, wrapping, parameters, {name: 'HMAC', hash: 'SHA-256'}, true, ['sign']);
+    check(hex(await crypto.subtle.exportKey('raw', restored)) === '010203', 'non-block-aligned raw key roundtrip');
+    const hidden = await crypto.subtle.deriveKey({name: 'PBKDF2', hash: 'SHA-256', salt: encoder.encode('salt'), iterations: 1}, pbkdf,
+      {name, length: 128}, false, ['encrypt']);
+    Object.defineProperty(hidden, 'extractable', {value: true});
+    await rejectsCrypto(() => crypto.subtle.wrapKey('raw', hidden, wrapping, parameters), 'InvalidAccessError', 'derived nonextractability cannot be forged');
+  }
+  console.log('CBC and CTR derived keys and private raw JWK wrapping complete functional roundtrips');
+})();
+"#;
+
+#[test]
+fn aes_cbc_ctr_derivation_and_wrapping_preserve_real_key_material_and_policy() {
+    public_case(
+        AES_BLOCK_MODE_DERIVE_WRAP,
+        &["CBC and CTR derived keys and private raw JWK wrapping complete functional roundtrips"],
+    );
+}
+
+const GENERATED_AES_BLOCK_MODE_MATERIAL: &str = r#"
+async function generatedAesBlockModeMaterial() {
+  const material = [];
+  for (const name of ['AES-CBC', 'AES-CTR']) {
+    const parameters = name === 'AES-CBC' ? {name, iv: new Uint8Array(16)} : {name, counter: new Uint8Array(16), length: 9};
+    for (const length of [128, 192, 256]) {
+      const key = await crypto.subtle.generateKey({name: name.toLowerCase(), length}, true, ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey']);
+      check(key.algorithm.name === name && key.algorithm.length === length && key.extractable && key.type === 'secret', 'generated mode key metadata');
+      const raw = await crypto.subtle.exportKey('raw', key), jwk = await crypto.subtle.exportKey('jwk', key);
+      check(raw.byteLength === length / 8 && jwk.alg === 'A' + length + name.slice(4), 'generated mode key exports');
+      const encrypted = await crypto.subtle.encrypt(parameters, key, new Uint8Array([1, 2, 3]));
+      check(hex(await crypto.subtle.decrypt(parameters, structuredClone(key), encrypted)) === '010203', 'private generated mode key roundtrip');
+      const wrapped = await crypto.subtle.wrapKey('raw', key, key, parameters);
+      const unwrapped = await crypto.subtle.unwrapKey('raw', wrapped, key, parameters, name, true, ['encrypt', 'decrypt']);
+      check(hex(await crypto.subtle.exportKey('raw', unwrapped)) === hex(raw), 'generated private wrapping roundtrip');
+      material.push(hex(raw));
+    }
+  }
+  return material.join(':');
+}
+"#;
+
+#[test]
+fn aes_cbc_ctr_generation_private_operations_and_wrapping_replay_exact_entropy() {
+    let module = lower(&format!(
+        "{GENERATED_AES_BLOCK_MODE_MATERIAL}\ngeneratedAesBlockModeMaterial();"
+    ));
+    let material: Vec<_> = [16, 24, 32, 16, 24, 32]
+        .into_iter()
+        .enumerate()
+        .map(|(index, length)| vec![(index + 1) as u8; length])
+        .collect();
+    let expected = material
+        .iter()
+        .map(hex::encode)
+        .collect::<Vec<_>>()
+        .join(":");
+    for v8_profile in [false, true] {
+        let provider = Arc::new(ScriptedRandomHostIo::bytes(material.clone()));
+        let recorder = recording();
+        let mut core =
+            InterpreterCore::new(config(v8_profile, true), "web-crypto-block-generation");
+        core.set_gc_stress_interval(Some(7));
+        core.set_host_io(provider.clone(), Some(recorder.clone()));
+        let result = core.execute(&module).expect("private CBC/CTR lifecycle");
+        assert_fulfilled_crypto_result(&core, &result.value, &expected);
+        assert!(result.console_output.is_empty());
+        assert_eq!(provider.calls.load(Ordering::Acquire), material.len());
+        assert_accounting(&core);
+        let entries = recorder.finish_execution().unwrap();
+        let expected_entries: Vec<_> = material
+            .iter()
+            .map(|bytes| {
+                (
+                    HostIoRequest::RandomRead {
+                        byte_len: bytes.len() as u64,
+                    },
+                    Ok(HostIoResponse::RandomRead {
+                        bytes: bytes.clone(),
+                    }),
+                )
+            })
+            .collect();
+        assert_eq!(entries, expected_entries);
+        let never = Arc::new(ScriptedRandomHostIo::never());
+        let replay = Arc::new(InMemoryHostIoTranscript::replaying(entries.clone()));
+        replay.begin_execution().unwrap();
+        let mut replayed =
+            InterpreterCore::new(config(v8_profile, true), "web-crypto-block-replay");
+        replayed.set_gc_stress_interval(Some(7));
+        replayed.set_host_io(never.clone(), Some(replay.clone()));
+        let outcome = replayed
+            .execute(&module)
+            .expect("CBC/CTR lifecycle replays");
+        assert_fulfilled_crypto_result(&replayed, &outcome.value, &expected);
+        assert!(outcome.console_output.is_empty());
+        assert_eq!(never.calls.load(Ordering::Acquire), 0);
+        assert_eq!(replay.finish_execution().unwrap(), entries);
+        assert_eq!(outcome.instructions_executed, result.instructions_executed);
+        assert_accounting(&replayed);
+    }
+}
+
+#[test]
+fn aes_cbc_ctr_secret_keys_parameters_plaintext_and_failures_cannot_reach_sinks() {
+    for name in ["AES-CBC", "AES-CTR"] {
+        let parameters = if name == "AES-CBC" {
+            "{name:'AES-CBC',iv:new Uint8Array(16)}"
+        } else {
+            "{name:'AES-CTR',counter:new Uint8Array(16),length:128}"
+        };
+        let member = if name == "AES-CBC" { "iv" } else { "counter" };
+        for (key_data, operation) in [
+            (
+                "new TextEncoder().encode(secret)",
+                "console.log(hex(await crypto.subtle.encrypt(parameters,structuredClone(key),new Uint8Array([1]))));".to_string(),
+            ),
+            (
+                "new Uint8Array(16)",
+                "console.log(hex(await crypto.subtle.encrypt(parameters,key,new TextEncoder().encode(secret))));".to_string(),
+            ),
+            (
+                "new Uint8Array(16)",
+                format!("parameters.{member}=new TextEncoder().encode(secret); console.log(hex(await crypto.subtle.encrypt(parameters,key,new Uint8Array([1]))));"),
+            ),
+            (
+                "new TextEncoder().encode(secret)",
+                "const encrypted=await crypto.subtle.encrypt(parameters,key,new Uint8Array([1])); console.log(hex(await crypto.subtle.decrypt(parameters,key,encrypted)));".to_string(),
+            ),
+            (
+                "new TextEncoder().encode(secret)",
+                format!("parameters.{member}=new Uint8Array(15); await crypto.subtle.encrypt(parameters,key,new Uint8Array()).then(()=>{{throw new Error('bad IV accepted');}},error=>{{check(error.name==='OperationError','cipher error');console.log(error.name);}});"),
+            ),
+        ] {
+            let module = lower_with_secret_key_input(&format!(
+                "const secret='__web_crypto_key_secret__'; (async function () {{\
+                 const key=await crypto.subtle.importKey('raw',{key_data},'{name}',false,['encrypt','decrypt']);\
+                 const parameters={parameters}; {operation} }})();"
+            ));
+            for v8_profile in [false, true] {
+                let provider = Arc::new(ScriptedRandomHostIo::never());
+                let recorder = recording();
+                let mut core = InterpreterCore::new(config(v8_profile, false), "web-crypto-block-secret");
+                core.set_gc_stress_interval(Some(7));
+                core.set_host_io(provider.clone(), Some(recorder.clone()));
+                core.seed_register(255, Value::str("0123456789abcdef")).unwrap();
+                core.set_register_label(255, Label::Secret).unwrap();
+                let error = core.execute(&module).expect_err("CBC/CTR retains secret provenance");
+                assert!(
+                    matches!(&error, InterpreterError::CapabilityDenied { capability }
+                    if capability == "console:log:confidentiality"),
+                    "{name}, v8={v8_profile}: {error}"
+                );
+                assert!(core.console_output().is_empty());
+                assert!(core.ifc_runtime_flow_audit().iter().any(|entry| {
+                    entry.capability == "console:log"
+                        && entry.source_label == Label::Secret
+                        && entry.decision == IfcRuntimeFlowDecision::Denied
+                }));
+                assert_eq!(provider.calls.load(Ordering::Acquire), 0);
+                assert!(recorder.finish_execution().unwrap().is_empty());
+                assert_accounting(&core);
+            }
+        }
+    }
+}
+
+#[test]
+fn aes_cbc_ctr_work_and_snapshot_memory_limits_remain_fatal_to_guest_handlers() {
+    for name in ["AES-CBC", "AES-CTR"] {
+        let parameters = if name == "AES-CBC" {
+            "{name:'AES-CBC',iv:new Uint8Array(16)}"
+        } else {
+            "{name:'AES-CTR',counter:new Uint8Array(16),length:128}"
+        };
+        for method in ["encrypt", "decrypt"] {
+            let setup = format!(
+                "const key=await crypto.subtle.importKey('raw',new Uint8Array(16),'{name}',false,['encrypt','decrypt']);\
+                 const parameters={parameters},data=new ArrayBuffer(1048576);"
+            );
+            for v8_profile in [false, true] {
+                for memory_limit in [false, true] {
+                    let mut settings = config(v8_profile, false);
+                    if memory_limit {
+                        settings.max_total_memory_bytes = 2_621_440;
+                    } else {
+                        settings.instruction_budget = 10_000;
+                    }
+                    let mut control =
+                        InterpreterCore::new(settings.clone(), "web-crypto-block-control");
+                    let prepared = control
+                        .execute(&lower(&format!(
+                            "(async function () {{ {setup} return 'prepared'; }})();"
+                        )))
+                        .expect("key and input fit the same resource budget");
+                    assert_fulfilled_crypto_result(&control, &prepared.value, "prepared");
+                    assert_accounting(&control);
+                    let module = lower(&format!(
+                        "(async function () {{ {setup} try {{\
+                         await crypto.subtle.{method}(parameters,key,data).catch(()=>console.log('promise caught'));\
+                         }} catch(error) {{console.log('caught');}} console.log('continued'); }})();"
+                    ));
+                    let provider = Arc::new(ScriptedRandomHostIo::never());
+                    let recorder = recording();
+                    let mut core =
+                        InterpreterCore::new(settings, "web-crypto-block-resource-bound");
+                    core.set_host_io(provider.clone(), Some(recorder.clone()));
+                    let error = core
+                        .execute(&module)
+                        .expect_err("native cipher resources are host fatal");
+                    if memory_limit {
+                        assert!(
+                            matches!(error, InterpreterError::MemoryBudgetExceeded { .. }),
+                            "{name} {method}: {error}"
+                        );
+                    } else {
+                        assert!(
+                            matches!(error, InterpreterError::BudgetExhausted { .. }),
+                            "{name} {method}: {error}"
+                        );
+                    }
+                    assert!(core.console_output().is_empty());
+                    assert_eq!(provider.calls.load(Ordering::Acquire), 0);
+                    assert!(recorder.finish_execution().unwrap().is_empty());
+                    assert_accounting(&core);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn aes_cbc_padding_rejections_retain_the_ciphertext_label() {
+    let module = lower_with_secret_key_input(
+        "const secret='__web_crypto_key_secret__'; (async function () {\
+         const key=await crypto.subtle.importKey('raw',new Uint8Array(16),'AES-CBC',false,['decrypt']);\
+         const iv=new Uint8Array(16); iv[15]=16;\
+         await crypto.subtle.decrypt({name:'AES-CBC',iv},key,unhex(secret)).then(\
+         ()=>{throw new Error('invalid padding accepted');},\
+         error=>{check(error.name==='OperationError','CBC zero padding rejection'); console.log(error.name);}); })();",
+    );
+    for v8_profile in [false, true] {
+        let provider = Arc::new(ScriptedRandomHostIo::never());
+        let recorder = recording();
+        let mut core =
+            InterpreterCore::new(config(v8_profile, false), "web-crypto-cbc-padding-secret");
+        core.set_gc_stress_interval(Some(7));
+        core.set_host_io(provider.clone(), Some(recorder.clone()));
+        core.seed_register(255, Value::str("0143db63ee66b0cdff9f69917680151e"))
+            .unwrap();
+        core.set_register_label(255, Label::Secret).unwrap();
+        let error = core
+            .execute(&module)
+            .expect_err("padding errors retain ciphertext confidentiality");
+        assert!(
+            matches!(&error, InterpreterError::CapabilityDenied { capability }
+            if capability == "console:log:confidentiality"),
+            "{error}"
+        );
+        assert!(core.console_output().is_empty());
+        assert!(core.ifc_runtime_flow_audit().iter().any(|entry| {
+            entry.capability == "console:log"
+                && entry.source_label == Label::Secret
+                && entry.decision == IfcRuntimeFlowDecision::Denied
+        }));
+        assert_eq!(provider.calls.load(Ordering::Acquire), 0);
+        assert!(recorder.finish_execution().unwrap().is_empty());
+        assert_accounting(&core);
+    }
 }

@@ -4,9 +4,7 @@
 //! copied after dictionary conversion, and authenticated native key slots
 //! determine whether encryption or decryption is permitted.
 
-use super::keys::{
-    WEB_CRYPTO_USAGE_DECRYPT, WEB_CRYPTO_USAGE_ENCRYPT, WebCryptoKeyKind, key_type_error,
-};
+use super::keys::key_type_error;
 use super::*;
 use crate::crypto_aead::{self, AesGcmError};
 
@@ -23,14 +21,6 @@ impl InterpreterCore {
         algorithm: &Value,
         scratch: &mut u64,
     ) -> Result<AesGcmParameters, InterpreterError> {
-        if self.web_crypto_key_algorithm_name(module, algorithm, scratch)?
-            != WebCryptoKeyKind::AesGcm
-        {
-            return Err(self.web_crypto_dom_error(
-                "NotSupportedError",
-                "Algorithm does not support encryption or decryption",
-            ));
-        }
         if !algorithm.is_object_like() {
             return Err(key_type_error("an AES-GCM dictionary with an IV"));
         }
@@ -75,49 +65,6 @@ impl InterpreterCore {
         } else {
             self.web_crypto_dom_error("OperationError", &error.to_string())
         }
-    }
-
-    pub(super) fn prepare_web_crypto_aes_gcm(
-        &mut self,
-        module: &Ir3Module,
-        method: &str,
-        args: RegRange,
-        scratch: &mut u64,
-    ) -> Result<(Value, Label), InterpreterError> {
-        if args.count < 3 {
-            return Err(
-                self.web_crypto_missing_args("Algorithm, key and byte arguments are required")
-            );
-        }
-        let algorithm =
-            self.web_crypto_algorithm_identifier(module, self.arg_or_undefined(args, 0)?, scratch)?;
-        let key = self.arg_or_undefined(args, 1)?;
-        self.gc_pin_network_values([key.clone()]);
-        let key = self.web_crypto_require_key(&key)?;
-        let data = self.arg_or_undefined(args, 2)?;
-        self.gc_pin_network_values([data.clone()]);
-        self.web_crypto_validate_buffer_source(&data)?;
-        let parameters = self.web_crypto_aes_gcm_parameters(module, &algorithm, scratch)?;
-        let data = self.web_crypto_snapshot_buffer_source(&data, scratch)?;
-        let (algorithm, _, usages) = self.web_crypto_key_metadata(key)?;
-        let decrypt = method == "decrypt";
-        let required_usage = if decrypt {
-            WEB_CRYPTO_USAGE_DECRYPT
-        } else {
-            WEB_CRYPTO_USAGE_ENCRYPT
-        };
-        if !matches!(algorithm, WebCryptoKeyAlgorithm::AesGcm { .. })
-            || usages & required_usage == 0
-        {
-            return Err(self.web_crypto_dom_error(
-                "InvalidAccessError",
-                "CryptoKey does not permit this AES-GCM operation",
-            ));
-        }
-        let output = self.web_crypto_aes_gcm_bytes(key, &parameters, &data, decrypt, scratch)?;
-        let label = self.json_parse_context_label()?;
-        let value = self.web_crypto_output_buffer(&output, &label)?;
-        Ok((value, label))
     }
 
     /// Callback-free AES-GCM after the caller has checked the key algorithm

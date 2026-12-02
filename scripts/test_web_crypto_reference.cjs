@@ -49,6 +49,14 @@ const cases = [
   ['AES_KEY_LIFECYCLE', ['AES keys preserve material policy and clone identity']],
   ['AES_GCM_ERRORS', ['AES validation rejects before entropy and authenticates keys']],
   ['AES_GCM_SNAPSHOTS', ['AES snapshots follow getters and preserve async rejection identity']],
+  ['AES_CBC_VECTORS', ['AES-CBC matches NIST blocks and independent PKCS7 boundary vectors']],
+  ['AES_CTR_VECTORS', ['AES-CTR matches NIST vectors for all key widths and partial blocks']],
+  ['AES_CTR_COUNTERS', ['AES-CTR preserves nonce bits across rollover and rejects counter reuse']],
+  ['AES_CBC_PADDING', ['AES-CBC checks every PKCS7 padding byte and rejects malformed blocks']],
+  ['AES_BLOCK_MODE_KEYS', ['CBC and CTR raw JWK and cloned keys preserve immutable native policy']],
+  ['AES_BLOCK_MODE_ERRORS', ['CBC and CTR reject invalid parameters key material and authority before entropy']],
+  ['AES_BLOCK_MODE_SNAPSHOTS', ['CBC and CTR snapshot after observable conversions and retain thrown identity']],
+  ['AES_BLOCK_MODE_DERIVE_WRAP', ['CBC and CTR derived keys and private raw JWK wrapping complete functional roundtrips']],
   ['WRAP_VECTORS', ['AES-GCM wrapping matches independent vectors and HMAC material']],
   ['WRAP_POLICY', ['key wrapping enforces independent usages brands and extractability']],
   ['WRAP_PRIVATE_JWK', ['JWK wrapping keeps plaintext private from guest serialization hooks']],
@@ -117,6 +125,10 @@ run('GENERATED_HMAC_MATERIAL', fixtures.get('GENERATED_HMAC_MATERIAL') +
 run('GENERATED_AES_MATERIAL', fixtures.get('GENERATED_AES_MATERIAL') +
   '\ngeneratedAesMaterial().then(() => console.log("AES-GCM generation and private roundtrip"));',
   ['AES-GCM generation and private roundtrip']);
+
+run('GENERATED_AES_BLOCK_MODE_MATERIAL', fixtures.get('GENERATED_AES_BLOCK_MODE_MATERIAL') +
+  '\ngeneratedAesBlockModeMaterial().then(() => console.log("CBC and CTR generation and private roundtrips"));',
+  ['CBC and CTR generation and private roundtrips']);
 
 run('GENERATED_AES_KW_MATERIAL', fixtures.get('GENERATED_AES_KW_MATERIAL') +
   '\ngeneratedAesKwMaterial().then(() => console.log("AES-KW generation and private roundtrip"));',

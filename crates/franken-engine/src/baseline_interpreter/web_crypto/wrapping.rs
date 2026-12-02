@@ -5,7 +5,7 @@
 //! to JSON.stringify, toJSON, or CryptoKey metadata cannot expose plaintext
 //! or alter the wrapped key's authority.
 
-use super::aes_gcm::AesGcmParameters;
+use super::aes_modes::CipherParameters;
 use super::keys::{
     WEB_CRYPTO_USAGE_WRAP_KEY, WebCryptoKeyKind, key_jwk_algorithm, key_usage_names,
 };
@@ -13,14 +13,14 @@ use super::*;
 use base64::Engine as _;
 
 pub(super) enum WrappingParameters {
-    AesGcm(AesGcmParameters),
+    Cipher(CipherParameters),
     AesKw,
 }
 
 impl WrappingParameters {
     pub(super) fn matches_key(&self, algorithm: WebCryptoKeyAlgorithm) -> bool {
         match self {
-            Self::AesGcm(_) => matches!(algorithm, WebCryptoKeyAlgorithm::AesGcm { .. }),
+            Self::Cipher(parameters) => parameters.matches_key(algorithm),
             Self::AesKw => matches!(algorithm, WebCryptoKeyAlgorithm::AesKw { .. }),
         }
     }
@@ -45,8 +45,8 @@ impl InterpreterCore {
                 self.json_observe_label(label)?;
             }
         }
-        self.web_crypto_aes_gcm_parameters(module, algorithm, scratch)
-            .map(WrappingParameters::AesGcm)
+        self.web_crypto_cipher_parameters(module, algorithm, scratch)
+            .map(WrappingParameters::Cipher)
     }
 
     pub(super) fn web_crypto_wrapping_bytes(
@@ -58,8 +58,8 @@ impl InterpreterCore {
         scratch: &mut u64,
     ) -> Result<Zeroizing<Vec<u8>>, InterpreterError> {
         match parameters {
-            WrappingParameters::AesGcm(parameters) => {
-                self.web_crypto_aes_gcm_bytes(key, parameters, data, unwrap, scratch)
+            WrappingParameters::Cipher(parameters) => {
+                self.web_crypto_cipher_bytes(key, parameters, data, unwrap, scratch)
             }
             WrappingParameters::AesKw => self.web_crypto_aes_kw_bytes(key, data, unwrap, scratch),
         }

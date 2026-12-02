@@ -1,8 +1,8 @@
 //! WebCrypto keys and derivation bases. The key's immutable native
 //! state is authoritative; the mutable algorithm/usages views are metadata.
 
-use super::*;
 use super::ecdsa::{P256Jwk, P256KeyAlgorithm};
+use super::*;
 use base64::Engine as _;
 use subtle::ConstantTimeEq;
 
@@ -42,6 +42,12 @@ pub(in crate::baseline_interpreter) enum WebCryptoKeyAlgorithm {
     AesGcm {
         length_bits: u32,
     },
+    AesCbc {
+        length_bits: u32,
+    },
+    AesCtr {
+        length_bits: u32,
+    },
     AesKw {
         length_bits: u32,
     },
@@ -56,6 +62,8 @@ pub(in crate::baseline_interpreter) enum WebCryptoKeyAlgorithm {
 pub(super) enum WebCryptoKeyKind {
     Hmac,
     AesGcm,
+    AesCbc,
+    AesCtr,
     AesKw,
     Ed25519,
     Ecdsa,
@@ -76,6 +84,8 @@ pub(super) struct HmacParameters {
 pub(super) enum WebCryptoImportParameters {
     Hmac(HmacParameters),
     AesGcm,
+    AesCbc,
+    AesCtr,
     AesKw,
     Ed25519,
     EcdsaP256,
@@ -106,6 +116,12 @@ pub(super) fn recognized_jwk_algorithm(name: &str) -> &'static str {
         "A128GCM" => "A128GCM",
         "A192GCM" => "A192GCM",
         "A256GCM" => "A256GCM",
+        "A128CBC" => "A128CBC",
+        "A192CBC" => "A192CBC",
+        "A256CBC" => "A256CBC",
+        "A128CTR" => "A128CTR",
+        "A192CTR" => "A192CTR",
+        "A256CTR" => "A256CTR",
         "A128KW" => "A128KW",
         "A192KW" => "A192KW",
         "A256KW" => "A256KW",
@@ -187,12 +203,20 @@ pub(super) fn key_jwk_algorithm(algorithm: WebCryptoKeyAlgorithm) -> Option<&'st
         WebCryptoKeyAlgorithm::AesGcm { length_bits: 128 } => Some("A128GCM"),
         WebCryptoKeyAlgorithm::AesGcm { length_bits: 192 } => Some("A192GCM"),
         WebCryptoKeyAlgorithm::AesGcm { length_bits: 256 } => Some("A256GCM"),
+        WebCryptoKeyAlgorithm::AesCbc { length_bits: 128 } => Some("A128CBC"),
+        WebCryptoKeyAlgorithm::AesCbc { length_bits: 192 } => Some("A192CBC"),
+        WebCryptoKeyAlgorithm::AesCbc { length_bits: 256 } => Some("A256CBC"),
+        WebCryptoKeyAlgorithm::AesCtr { length_bits: 128 } => Some("A128CTR"),
+        WebCryptoKeyAlgorithm::AesCtr { length_bits: 192 } => Some("A192CTR"),
+        WebCryptoKeyAlgorithm::AesCtr { length_bits: 256 } => Some("A256CTR"),
         WebCryptoKeyAlgorithm::AesKw { length_bits: 128 } => Some("A128KW"),
         WebCryptoKeyAlgorithm::AesKw { length_bits: 192 } => Some("A192KW"),
         WebCryptoKeyAlgorithm::AesKw { length_bits: 256 } => Some("A256KW"),
         WebCryptoKeyAlgorithm::Ed25519 => Some("Ed25519"),
         WebCryptoKeyAlgorithm::EcdsaP256 => Some("ES256"),
         WebCryptoKeyAlgorithm::AesGcm { .. }
+        | WebCryptoKeyAlgorithm::AesCbc { .. }
+        | WebCryptoKeyAlgorithm::AesCtr { .. }
         | WebCryptoKeyAlgorithm::AesKw { .. }
         | WebCryptoKeyAlgorithm::EcdhP256
         | WebCryptoKeyAlgorithm::Pbkdf2
@@ -436,6 +460,8 @@ impl InterpreterCore {
         match name.as_str() {
             Some(name) if name.eq_ignore_ascii_case("HMAC") => Ok(WebCryptoKeyKind::Hmac),
             Some(name) if name.eq_ignore_ascii_case("AES-GCM") => Ok(WebCryptoKeyKind::AesGcm),
+            Some(name) if name.eq_ignore_ascii_case("AES-CBC") => Ok(WebCryptoKeyKind::AesCbc),
+            Some(name) if name.eq_ignore_ascii_case("AES-CTR") => Ok(WebCryptoKeyKind::AesCtr),
             Some(name) if name.eq_ignore_ascii_case("AES-KW") => Ok(WebCryptoKeyKind::AesKw),
             Some(name) if name.eq_ignore_ascii_case("Ed25519") => Ok(WebCryptoKeyKind::Ed25519),
             Some(name) if name.eq_ignore_ascii_case("ECDSA") => Ok(WebCryptoKeyKind::Ecdsa),
@@ -527,7 +553,7 @@ impl InterpreterCore {
                 | WEB_CRYPTO_USAGE_UNWRAP_KEY)
             != 0
         {
-            return Err(self.web_crypto_dom_error("SyntaxError", "Unsupported AES-GCM key usage"));
+            return Err(self.web_crypto_dom_error("SyntaxError", "Unsupported AES key usage"));
         }
         Ok(())
     }
@@ -638,6 +664,8 @@ impl InterpreterCore {
             // AES import uses Algorithm, not AesKeyGenParams. Its length
             // comes from the material; length/hash getters must not run.
             WebCryptoKeyKind::AesGcm => Ok(WebCryptoImportParameters::AesGcm),
+            WebCryptoKeyKind::AesCbc => Ok(WebCryptoImportParameters::AesCbc),
+            WebCryptoKeyKind::AesCtr => Ok(WebCryptoImportParameters::AesCtr),
             WebCryptoKeyKind::AesKw => Ok(WebCryptoImportParameters::AesKw),
             WebCryptoKeyKind::Ed25519 => Ok(WebCryptoImportParameters::Ed25519),
             WebCryptoKeyKind::Ecdsa => {
@@ -669,7 +697,9 @@ impl InterpreterCore {
                 }
                 self.web_crypto_validate_hmac_usages(usages)?;
             }
-            WebCryptoImportParameters::AesGcm => self.web_crypto_validate_aes_usages(usages)?,
+            WebCryptoImportParameters::AesGcm
+            | WebCryptoImportParameters::AesCbc
+            | WebCryptoImportParameters::AesCtr => self.web_crypto_validate_aes_usages(usages)?,
             WebCryptoImportParameters::AesKw => self.web_crypto_validate_aes_kw_usages(usages)?,
             WebCryptoImportParameters::Ed25519 => {
                 return match format {
@@ -694,25 +724,19 @@ impl InterpreterCore {
                     P256KeyAlgorithm::Ecdh
                 };
                 return match format {
-                    "raw" | "spki" => {
-                        self.web_crypto_validate_p256_usages(
-                            algorithm,
-                            WebCryptoKeyType::Public,
-                            usages,
-                        )
-                    }
-                    "pkcs8" => {
-                        self.web_crypto_validate_p256_usages(
-                            algorithm,
-                            WebCryptoKeyType::Private,
-                            usages,
-                        )
-                    }
+                    "raw" | "spki" => self.web_crypto_validate_p256_usages(
+                        algorithm,
+                        WebCryptoKeyType::Public,
+                        usages,
+                    ),
+                    "pkcs8" => self.web_crypto_validate_p256_usages(
+                        algorithm,
+                        WebCryptoKeyType::Private,
+                        usages,
+                    ),
                     "jwk" => Ok(()),
-                    _ => Err(self.web_crypto_dom_error(
-                        "NotSupportedError",
-                        "Unsupported P-256 key format",
-                    )),
+                    _ => Err(self
+                        .web_crypto_dom_error("NotSupportedError", "Unsupported P-256 key format")),
                 };
             }
             WebCryptoImportParameters::Pbkdf2 | WebCryptoImportParameters::Hkdf => {
@@ -751,11 +775,11 @@ impl InterpreterCore {
         // observes/coerces it, while use/key_ops/ext remain enforced below.
         if algorithm != WebCryptoKeyAlgorithm::EcdhP256
             && restrictions.algorithm.is_some_and(|name| {
-            if algorithm == WebCryptoKeyAlgorithm::Ed25519 {
-                !matches!(name, "Ed25519" | "EdDSA")
-            } else {
-                Some(name) != key_jwk_algorithm(algorithm)
-            }
+                if algorithm == WebCryptoKeyAlgorithm::Ed25519 {
+                    !matches!(name, "Ed25519" | "EdDSA")
+                } else {
+                    Some(name) != key_jwk_algorithm(algorithm)
+                }
             })
         {
             return Err(
@@ -767,6 +791,8 @@ impl InterpreterCore {
             | WebCryptoKeyAlgorithm::Ed25519
             | WebCryptoKeyAlgorithm::EcdsaP256 => "sig",
             WebCryptoKeyAlgorithm::AesGcm { .. }
+            | WebCryptoKeyAlgorithm::AesCbc { .. }
+            | WebCryptoKeyAlgorithm::AesCtr { .. }
             | WebCryptoKeyAlgorithm::AesKw { .. }
             | WebCryptoKeyAlgorithm::EcdhP256 => "enc",
             WebCryptoKeyAlgorithm::Pbkdf2 | WebCryptoKeyAlgorithm::Hkdf => {
@@ -830,15 +856,24 @@ impl InterpreterCore {
                     length_bits,
                 }
             }
-            WebCryptoImportParameters::AesGcm => {
+            parameters @ (WebCryptoImportParameters::AesGcm
+            | WebCryptoImportParameters::AesCbc
+            | WebCryptoImportParameters::AesCtr) => {
                 if !matches!(material.len(), 16 | 24 | 32) {
                     return Err(self.web_crypto_dom_error(
                         "DataError",
-                        "AES-GCM key must contain 128, 192 or 256 bits",
+                        "AES key must contain 128, 192 or 256 bits",
                     ));
                 }
-                WebCryptoKeyAlgorithm::AesGcm {
-                    length_bits: (material.len() as u32) * 8,
+                let length_bits = (material.len() as u32) * 8;
+                match parameters {
+                    WebCryptoImportParameters::AesCbc => {
+                        WebCryptoKeyAlgorithm::AesCbc { length_bits }
+                    }
+                    WebCryptoImportParameters::AesCtr => {
+                        WebCryptoKeyAlgorithm::AesCtr { length_bits }
+                    }
+                    _ => WebCryptoKeyAlgorithm::AesGcm { length_bits },
                 }
             }
             WebCryptoImportParameters::AesKw => {
@@ -973,8 +1008,7 @@ impl InterpreterCore {
         if matches!(
             parameters,
             WebCryptoImportParameters::EcdsaP256 | WebCryptoImportParameters::EcdhP256
-        )
-            && let Some(jwk) = &jwk
+        ) && let Some(jwk) = &jwk
         {
             let algorithm = if matches!(parameters, WebCryptoImportParameters::EcdsaP256) {
                 P256KeyAlgorithm::Ecdsa
@@ -1071,20 +1105,23 @@ impl InterpreterCore {
                     4,
                 )
             }
-            WebCryptoKeyKind::AesGcm => {
+            kind @ (WebCryptoKeyKind::AesGcm
+            | WebCryptoKeyKind::AesCbc
+            | WebCryptoKeyKind::AesCtr) => {
                 let length_bits = self.web_crypto_aes_key_length(module, &algorithm)?;
                 self.web_crypto_validate_aes_usages(usages)?;
                 if !matches!(length_bits, 128 | 192 | 256) {
                     return Err(self.web_crypto_dom_error(
                         "OperationError",
-                        "AES-GCM key length must be 128, 192 or 256 bits",
+                        "AES key length must be 128, 192 or 256 bits",
                     ));
                 }
-                (
-                    WebCryptoKeyAlgorithm::AesGcm { length_bits },
-                    length_bits,
-                    3,
-                )
+                let algorithm = match kind {
+                    WebCryptoKeyKind::AesCbc => WebCryptoKeyAlgorithm::AesCbc { length_bits },
+                    WebCryptoKeyKind::AesCtr => WebCryptoKeyAlgorithm::AesCtr { length_bits },
+                    _ => WebCryptoKeyAlgorithm::AesGcm { length_bits },
+                };
+                (algorithm, length_bits, 3)
             }
             WebCryptoKeyKind::AesKw => {
                 let length_bits = self.web_crypto_aes_key_length(module, &algorithm)?;
@@ -1418,7 +1455,7 @@ impl InterpreterCore {
                     self.prepare_web_crypto_authenticate(module, method, args, &mut scratch)
                 }
                 "encrypt" | "decrypt" => {
-                    self.prepare_web_crypto_aes_gcm(module, method, args, &mut scratch)
+                    self.prepare_web_crypto_cipher(module, method, args, &mut scratch)
                 }
                 "deriveBits" | "deriveKey" => {
                     self.prepare_web_crypto_derive(module, method, args, &mut scratch)

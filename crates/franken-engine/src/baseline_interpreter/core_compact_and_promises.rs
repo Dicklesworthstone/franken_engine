@@ -14078,28 +14078,16 @@ impl InterpreterCore {
                     )?;
                     Value::Promise(result.0)
                 }
-                // A capability that is not an engine promise's own functions
-                // (a species returning any object) receives the derived
-                // promise's settlement through its resolve and reject, one
-                // job later (bd-9vouw.282).
-                None => {
-                    let derived = self.register_promise_then(
-                        handle,
-                        on_fulfilled,
-                        on_rejected,
-                        label.clone(),
-                    )?;
-                    let resolve = self.promise_reaction_handler_from_value(
-                        capability.resolve.clone(),
-                        "onFulfilled",
-                    )?;
-                    let reject = self.promise_reaction_handler_from_value(
-                        capability.reject.clone(),
-                        "onRejected",
-                    )?;
-                    self.register_promise_then(derived, resolve, reject, label)?;
-                    capability.promise
-                }
+                // NewPromiseReactionJob calls the actual capability within
+                // this reaction job. An intermediate Promise would add a turn
+                // and assimilate thenables before a custom resolve sees them.
+                None => self.register_promise_capability_reaction(
+                    handle,
+                    on_fulfilled,
+                    on_rejected,
+                    capability,
+                    label,
+                )?,
             },
             None => Value::Promise(
                 self.register_promise_then(handle, on_fulfilled, on_rejected, label)?

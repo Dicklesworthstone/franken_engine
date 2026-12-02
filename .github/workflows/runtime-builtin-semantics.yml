@@ -134,6 +134,8 @@ jobs:
             crates/franken-engine/src/baseline_interpreter/builtin_function_lengths.rs \
             crates/franken-engine/src/baseline_interpreter/web_crypto.rs \
             crates/franken-engine/src/baseline_interpreter/web_crypto/aes_gcm.rs \
+            crates/franken-engine/src/baseline_interpreter/web_crypto/aes_modes.rs \
+            crates/franken-engine/src/crypto_aes_modes.rs \
             crates/franken-engine/src/baseline_interpreter/web_crypto/aes_kw.rs \
             crates/franken-engine/src/crypto_key_wrap.rs \
             crates/franken-engine/src/crypto_ed25519.rs \
@@ -143,6 +145,9 @@ jobs:
             crates/franken-engine/src/baseline_interpreter/web_crypto/wrapping.rs \
             crates/franken-engine/src/baseline_interpreter/web_crypto/unwrapping.rs \
             crates/franken-engine/tests/web_crypto.rs \
+            crates/franken-engine/src/baseline_interpreter/promise_capability.rs \
+            crates/franken-engine/src/baseline_interpreter/promise_capability/reactions.rs \
+            crates/franken-engine/tests/promise_subclass_bd_9vouw_137.rs \
             crates/franken-engine/src/baseline_interpreter/tests_builtins_and_modules.rs \
             crates/franken-engine/src/baseline_interpreter/core_init_and_state.rs \
             crates/franken-engine/src/baseline_interpreter/core_objects_and_descriptors.rs \
@@ -204,11 +209,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          cargo test --locked --no-default-features -p frankenengine-engine --lib crypto_aes_modes::tests:: \
+            -- --nocapture --test-threads=1
           cargo test --locked --no-default-features -p frankenengine-engine --lib crypto_key_wrap::tests:: \
             -- --nocapture --test-threads=1
           cargo test --locked --no-default-features -p frankenengine-engine --lib crypto_ed25519::tests:: \
             -- --nocapture --test-threads=1
           cargo test --locked --no-default-features -p frankenengine-engine --test web_crypto \
+            -- --nocapture --test-threads=1
+
+      - name: Execute native Promise species reaction regressions
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --no-default-features -p frankenengine-engine --test promise_subclass_bd_9vouw_137 \
             -- --nocapture --test-threads=1
 
       - name: Execute native Blob and buffered Fetch regressions

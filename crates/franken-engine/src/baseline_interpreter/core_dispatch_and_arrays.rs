@@ -5171,6 +5171,13 @@ impl InterpreterCore {
             BuiltinFunctionKind::PromiseCapabilityExecutor => {
                 self.promise_capability_executor_call(builtin, args)
             }
+            BuiltinFunctionKind::PromiseCapabilityFulfillReaction
+            | BuiltinFunctionKind::PromiseCapabilityRejectReaction => {
+                Err(InterpreterError::InternalError {
+                    details: "private Promise capability reaction invoked outside its job"
+                        .to_string(),
+                })
+            }
             BuiltinFunctionKind::PromiseAllResolveElement
             | BuiltinFunctionKind::PromiseAllSettledResolveElement
             | BuiltinFunctionKind::PromiseAllSettledRejectElement

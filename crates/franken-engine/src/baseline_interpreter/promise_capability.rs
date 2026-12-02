@@ -22,6 +22,8 @@
 
 use super::*;
 
+mod reactions;
+
 /// ES2020 25.6.1.1 PromiseCapability Record.
 #[derive(Clone, Debug)]
 pub(super) struct PromiseCapabilityRecord {

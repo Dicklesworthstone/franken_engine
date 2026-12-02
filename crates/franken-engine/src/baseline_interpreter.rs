@@ -4498,6 +4498,10 @@ pub enum BuiltinFunctionKind {
     FetchLocalResponseComplete,
     /// Private continuation from the canonical Fetch body stream reader.
     FetchBodyStreamComplete,
+    /// Private Promise reaction jobs retaining a non-native species capability.
+    /// Append only: builtin ordinals participate in deterministic state hashes.
+    PromiseCapabilityFulfillReaction,
+    PromiseCapabilityRejectReaction,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -6408,6 +6412,8 @@ impl BuiltinFunction {
             BuiltinFunctionKind::PromiseCatch => "catch",
             BuiltinFunctionKind::PromiseFinally => "finally",
             BuiltinFunctionKind::PromiseCapabilityExecutor
+            | BuiltinFunctionKind::PromiseCapabilityFulfillReaction
+            | BuiltinFunctionKind::PromiseCapabilityRejectReaction
             | BuiltinFunctionKind::PromiseAllResolveElement
             | BuiltinFunctionKind::PromiseAllSettledResolveElement
             | BuiltinFunctionKind::PromiseAllSettledRejectElement
@@ -6982,6 +6988,8 @@ impl BuiltinFunction {
             | K::ArrayFromAsyncFulfilled
             | K::ArrayFromAsyncRejected
             | K::PromiseAllResolveElement
+            | K::PromiseCapabilityFulfillReaction
+            | K::PromiseCapabilityRejectReaction
             | K::PromiseAllSettledResolveElement
             | K::PromiseAllSettledRejectElement
             | K::PromiseAnyRejectElement

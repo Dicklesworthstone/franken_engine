@@ -514,3 +514,257 @@ last.then(function () { console.log(Object.keys(out).sort().map(function (key) {
         ]
     );
 }
+
+fn assert_species_reaction_fixture(source: &str, expected: &str) {
+    use frankenengine_engine::baseline_interpreter::{InterpreterConfig, InterpreterCore};
+    use frankenengine_engine::capability::RuntimeCapability;
+
+    let module = lower_promise_source(source);
+    for throughput in [false, true] {
+        for stress in [None, Some(7)] {
+            let mut config = if throughput {
+                InterpreterConfig::v8_defaults()
+            } else {
+                InterpreterConfig::quickjs_defaults()
+            };
+            config.granted_capabilities = RuntimeCapability::ALL.into_iter().collect();
+            let mut core = InterpreterCore::new(config, "species-reaction");
+            core.set_gc_stress_interval(stress);
+            let result = core.execute(&module).expect("species reactions execute");
+            let actual = result
+                .console_output
+                .iter()
+                .map(|entry| entry.message.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(
+                actual, expected,
+                "throughput={throughput}, stress={stress:?}"
+            );
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes(),
+                "species reaction scratch and queue carriers must be released"
+            );
+        }
+    }
+}
+
+#[test]
+fn custom_species_receives_raw_handler_results_in_the_original_job() {
+    let source = r#"
+const events = [];
+const raw = { get then() { events.push('read-then'); throw Error('unexpected assimilation'); } };
+const hookResult = { get then() { events.push('read-hook-result'); throw Error('unexpected hook assimilation'); } };
+function Species(executor) {
+  executor(function (value) { 'use strict'; events.push('resolve:' + (value === raw) + ':' + (this === undefined)); return hookResult; },
+           function (error) { events.push('reject:' + error); return hookResult; });
+}
+Promise.resolve().then(() => events.push('before'));
+const source = Promise.resolve(1);
+source.constructor = { [Symbol.species]: Species };
+const result = source.then(() => { events.push('handler'); return raw; });
+events.push('return:' + (result instanceof Species));
+queueMicrotask(() => events.push('after'));
+Promise.resolve().then(() => console.log(events.join('|')));
+"#;
+    assert_species_reaction_fixture(source, "return:true|before|handler|resolve:true:true|after");
+}
+
+#[test]
+fn custom_species_preserves_missing_handlers_and_exact_thrown_values() {
+    let source = r#"
+const values = [undefined, null, false, -0, 17n, Symbol('reason'), '\ud800', function reason() {}, {}];
+let checks = 0;
+for (const value of values) {
+  function Species(executor) {
+    executor(() => { throw Error('wrong completion'); }, function (reason) {
+      'use strict';
+      if (this !== undefined || !Object.is(reason, value)) throw Error('lost rejection identity');
+      checks++;
+    });
+  }
+  const fulfilled = Promise.resolve(1);
+  fulfilled.constructor = { [Symbol.species]: Species };
+  fulfilled.then(() => { throw value; });
+  const rejected = Promise.reject(value);
+  rejected.constructor = { [Symbol.species]: Species };
+  rejected.then();
+}
+const object = {};
+const source = Promise.resolve(object);
+Object.defineProperty(object, 'then', { get() { throw Error('identity must not assimilate'); } });
+function Identity(executor) {
+  executor(value => { if (value !== object) throw Error('lost identity'); checks++; }, () => { throw Error('wrong identity completion'); });
+}
+source.constructor = { [Symbol.species]: Identity };
+source.then();
+Promise.resolve().then(() => console.log('checks', checks));
+"#;
+    assert_species_reaction_fixture(source, "checks 19");
+}
+
+#[test]
+fn wrapped_native_species_controls_its_own_thenable_resolution() {
+    let source = r#"
+const events = [];
+function Species(executor) {
+  return new Promise((resolve, reject) => {
+    executor(value => { events.push('capability'); resolve(value); }, reject);
+  });
+}
+const source = Promise.resolve(1);
+source.constructor = { [Symbol.species]: Species };
+source.then(() => {
+  events.push('handler');
+  return { get then() { events.push('get-then'); return resolve => { events.push('call-then'); resolve(42); }; } };
+}).then(value => events.push('result:' + value));
+queueMicrotask(() => events.push('queue'));
+let tick = Promise.resolve().then(() => events.push('tick'));
+for (let i = 0; i < 5; i++) tick = tick.then(() => {});
+tick.then(() => console.log(events.join('|')));
+"#;
+    assert_species_reaction_fixture(
+        source,
+        "handler|capability|get-then|queue|tick|call-then|result:42",
+    );
+}
+
+#[test]
+fn pending_sources_deliver_each_species_reaction_once_after_settlement() {
+    let source = r#"
+const events = [];
+const raw = { get then() { throw Error('unexpected assimilation'); } };
+for (const reject of [false, true]) {
+  let fulfill, fail;
+  const source = new Promise((resolve, reject) => { fulfill = resolve; fail = reject; });
+  function Species(executor) {
+    executor(value => events.push('resolve:' + (value === raw)), () => { throw Error('wrong completion'); });
+  }
+  source.constructor = { [Symbol.species]: Species };
+  source.then(value => { events.push('fulfill:' + value); return raw; },
+              reason => { events.push('reject:' + reason); return raw; });
+  queueMicrotask(() => {
+    events.push('settle:' + reject);
+    if (reject) { fail(9); fulfill(8); } else { fulfill(7); fail(8); }
+    events.push('after-settle:' + reject);
+  });
+}
+queueMicrotask(() => events.push('tail'));
+setTimeout(() => console.log(events.join('|')), 0);
+"#;
+    assert_species_reaction_fixture(
+        source,
+        "settle:false|after-settle:false|settle:true|after-settle:true|tail|fulfill:7|resolve:true|reject:9|resolve:true",
+    );
+}
+
+#[test]
+fn a_throwing_species_capability_ends_the_job_instead_of_rejecting_a_hidden_promise() {
+    // ES2020 25.6.2.1 steps 8-10 propagate the selected hook's throw.
+    // This assertion is spec-derived: observed Node 24.22.3 calls reject
+    // after resolve throws. The later job must remain unexecuted.
+    for hook in ["resolve", "reject"] {
+        let source = format!(
+            "function Species(executor) {{ \
+                executor(() => {{ throw Error('resolve hook'); }}, \
+                         () => {{ throw Error('reject hook'); }}); \
+             }} \
+             const source = Promise.{hook}(1); \
+             source.constructor = {{ [Symbol.species]: Species }}; \
+             source.then(); \
+             queueMicrotask(() => {{ throw Error('later job ran'); }});"
+        );
+        let error = HybridRouter::default()
+            .eval(&source)
+            .expect_err("an abrupt job completion must reach the host");
+        assert!(
+            error.to_string().contains(&format!("{hook} hook")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn species_capability_hooks_preserve_settlement_return_and_throw_provenance() {
+    use frankenengine_engine::baseline_interpreter::{InterpreterConfig, InterpreterCore, Value};
+    use frankenengine_engine::capability::RuntimeCapability;
+    use frankenengine_engine::ifc_artifacts::Label;
+    use frankenengine_engine::ir_contract::Ir3Instruction;
+
+    for (settle, handler, expected) in [
+        ("Promise.resolve(secret)", "() => 41", 41),
+        ("Promise.resolve(1)", "() => secret", 7),
+        ("Promise.resolve(1)", "() => { throw secret; }", 7),
+        ("Promise.reject(secret)", "undefined", 7),
+    ] {
+        let source = format!(
+            "const output = 424241; const secret = 424242; \
+             function Species(executor) {{ \
+               executor(value => {{ output.result = value; }}, \
+                        reason => {{ output.result = reason; }}); \
+             }} \
+             const source = {settle}; \
+             source.constructor = {{ [Symbol.species]: Species }}; \
+             source.then({handler}); 0;"
+        );
+        let mut module = lower_promise_source(&source);
+        let mut markers = [0, 0];
+        for instruction in &mut module.instructions {
+            if let Ir3Instruction::LoadInt { dst, value } = instruction {
+                let marker = match *value {
+                    424241 => Some((0, 200)),
+                    424242 => Some((1, 201)),
+                    _ => None,
+                };
+                if let Some((index, register)) = marker {
+                    markers[index] += 1;
+                    *instruction = Ir3Instruction::Move {
+                        dst: *dst,
+                        src: register,
+                    };
+                }
+            }
+        }
+        assert_eq!(markers, [1, 1]);
+        for label in [Label::Public, Label::Secret] {
+            let mut config = InterpreterConfig::quickjs_defaults();
+            config.granted_capabilities = RuntimeCapability::ALL.into_iter().collect();
+            let mut core = InterpreterCore::new(config, "species-capability-provenance");
+            let output = core.alloc_object_with_prototype(None).unwrap();
+            core.seed_register(200, Value::Object(output)).unwrap();
+            core.seed_register(201, Value::Int(7)).unwrap();
+            core.set_register_label(201, label.clone()).unwrap();
+            core.execute(&module).expect("labeled capability completes");
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+
+            // A new execution drops ambient mutation/context labels. Read
+            // through the original Public alias to check the stored property.
+            let mut observation = lower_promise_source("0;");
+            observation.instructions =
+                vec![Ir3Instruction::LoadUndefined { dst: 2 }; module.instructions.len() + 1];
+            observation.instructions.extend([
+                Ir3Instruction::GetProperty {
+                    obj: 0,
+                    key: 1,
+                    dst: 2,
+                },
+                Ir3Instruction::Return { value: 2 },
+            ]);
+            for (register, value) in [
+                (0, Value::Object(output)),
+                (1, Value::str("result")),
+                (2, Value::Undefined),
+            ] {
+                core.seed_register(register, value).unwrap();
+                core.set_register_label(register, Label::Public).unwrap();
+            }
+            let result = core.execute(&observation).unwrap();
+            assert_eq!(result.value, Value::Int(expected));
+            assert_eq!(result.completion_label, label, "{settle}, {handler}");
+        }
+    }
+}

@@ -746,11 +746,21 @@ impl InterpreterCore {
         arguments: Vec<Value>,
         task_label: Label,
     ) -> Result<(Value, Label), InterpreterError> {
+        let callee = self.promise_reaction_callee(handler)?;
+        self.execute_promise_reaction_callee(module, callee, arguments, task_label)
+    }
+
+    pub(super) fn execute_promise_reaction_callee(
+        &mut self,
+        module: Option<&Ir3Module>,
+        callee: Value,
+        arguments: Vec<Value>,
+        task_label: Label,
+    ) -> Result<(Value, Label), InterpreterError> {
         let module = module.ok_or_else(|| InterpreterError::TypeError {
             expected: "module-backed Promise reaction handler dispatch".to_string(),
             got: "missing module context".to_string(),
         })?;
-        let callee = self.promise_reaction_callee(handler)?;
         // Promise reactions are control-dependent on settlement as well as
         // value-dependent on the delivered argument. Run the whole isolated
         // callback under the queued task label so ignored arguments cannot
@@ -1415,6 +1425,21 @@ impl InterpreterCore {
                         result_promise,
                         label: task_label,
                     } => {
+                        if let Some(builtin) =
+                            handler.and_then(|handler| self.promise_capability_reaction(handler))
+                        {
+                            let outcome = self.execute_promise_capability_reaction(
+                                module,
+                                &builtin,
+                                *result_promise,
+                                argument,
+                                task_label,
+                            );
+                            // This queue carrier is never observable by JS.
+                            // Remove it even when a capability hook throws.
+                            self.remove_pending_promise_at_execution_boundary(*result_promise)?;
+                            return outcome;
+                        }
                         // Check if this is an async function resumption
                         if handler.is_none() {
                             if let Some(context) = self.take_readable_from_await(result_promise.0) {

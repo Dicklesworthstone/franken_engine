@@ -113,6 +113,96 @@ calls;
 }
 
 #[test]
+fn implicit_conversion_observes_deleted_intrinsic_methods() {
+    assert_public_profile_value(
+        r#"
+const out = [];
+delete Number.prototype.valueOf;
+const number = new Number(7);
+out.push(number + 1, 1 + number, +number, number == 7, `${number}`);
+delete Boolean.prototype.valueOf;
+const boolean = new Boolean(true);
+out.push(boolean + 1, boolean == true, boolean == 'true', Number.isNaN(+boolean));
+delete BigInt.prototype.valueOf;
+const bigint = Object(7n);
+out.push(bigint + 1, bigint + 1n, bigint == 7n);
+delete Date.prototype.toString;
+const date = new Date(0);
+out.push('' + date, `${date}`, +date);
+out.join('|');
+"#,
+        "71|17|7|true|7|true1|false|true|true|71|71|true|[object Date]|[object Date]|0",
+    );
+}
+
+#[test]
+fn deleting_object_to_string_preserves_failed_conversion_and_reinstallation() {
+    assert_public_profile_value(
+        r#"
+const out = [];
+const original = Object.prototype.toString;
+delete Object.prototype.toString;
+for (const convert of [value => '' + value, value => `${value}`, value => +value, value => value == 1]) {
+    try { convert({}); out.push('miss'); } catch (error) { out.push(error.name); }
+}
+Object.defineProperty(Object.prototype, 'toString', {value: original, configurable: true, writable: true});
+out.push('' + {}, `${{}}`, Number.isNaN(+{}));
+out.join('|');
+"#,
+        "TypeError|TypeError|TypeError|TypeError|[object Object]|[object Object]|true",
+    );
+}
+
+#[test]
+fn implicit_conversion_reads_tag_getters_once_with_the_original_receiver() {
+    assert_public_profile_value(
+        r#"
+let reads = 0;
+const object = {get [Symbol.toStringTag]() {
+    if (this !== object) throw 'wrong receiver';
+    reads++;
+    return 'Seen';
+}};
+const out = ['' + object, `${object}`, object == '[object Seen]', Number.isNaN(+object)];
+out.push(reads);
+let inheritedReads = 0;
+const prototype = {get [Symbol.toStringTag]() {
+    inheritedReads++;
+    return this.tag;
+}};
+const inherited = Object.create(prototype); inherited.tag = 'Inherited';
+out.push('' + inherited, `${inherited}`, inheritedReads);
+const shadowed = Object.create(prototype);
+Object.defineProperty(shadowed, Symbol.toStringTag, {value: 'Own'});
+out.push('' + shadowed, inheritedReads);
+const number = new Number(7);
+Object.defineProperty(number, Symbol.toStringTag, {get() {throw 'tag is not part of Number conversion';}});
+out.push(number + 1, `${number}`);
+out.join('|');
+"#,
+        "[object Seen]|[object Seen]|true|true|4|[object Inherited]|[object Inherited]|2|[object Own]|2|8|7",
+    );
+}
+
+#[test]
+fn implicit_conversion_propagates_tag_getter_exceptions_without_later_effects() {
+    assert_public_profile_value(
+        r#"
+const token = {};
+let reads = 0, later = 0;
+const object = {get [Symbol.toStringTag]() { reads++; throw token; }};
+const out = [];
+for (const convert of [value => '' + value, value => `${value}`, value => +value, value => value == 'x']) {
+    try { convert(object); later++; } catch (error) { out.push(error === token); }
+}
+out.push(reads, later, '' + {});
+out.join('|');
+"#,
+        "true|true|true|true|4|0|[object Object]",
+    );
+}
+
+#[test]
 fn operators_convert_objects_through_ordinary_to_primitive() {
     let source = r#"
 var out = [];

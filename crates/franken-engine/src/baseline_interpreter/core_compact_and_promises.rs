@@ -11662,11 +11662,13 @@ impl InterpreterCore {
         Ok(Value::Str(self.object_to_coerced_js_string(object_id)))
     }
 
-    /// Whether the object or its prototype chain defines a guest `toString` /
-    /// `valueOf` method, an array's `join`, any `@@toPrimitive` property, or
-    /// a Proxy boundary that requires observable conversion (bd-9vouw.37).
+    /// Whether conversion needs observable property operations: a guest
+    /// `toString` / `valueOf`, an array's `join`, an `@@toPrimitive` hook,
+    /// an observable `@@toStringTag`, a deleted intrinsic conversion method,
+    /// or a Proxy boundary (bd-9vouw.37).
     pub(super) fn object_has_user_conversion_hook(&self, object_id: ObjectId) -> bool {
         let to_primitive = WellKnownSymbol::ToPrimitive.id();
+        let to_string_tag = core_symbol_id(WellKnownSymbol::ToStringTag.id());
         // A Date converts through Date.prototype[@@toPrimitive]: the
         // intrinsic one is not a guest hook, so a Date keeps its
         // non-observable string form, but a Date without it converts
@@ -11703,6 +11705,7 @@ impl InterpreterCore {
         let object_prototype = self.builtin_prototypes.get("Object").copied();
         let mut reaches_object_prototype = false;
         let mut to_primitive_seen = false;
+        let mut to_string_tag_seen = false;
         let mut current = Some(object_id);
         // Bound the metadata walk. An incomplete proof must use observable
         // conversion, which applies the ordinary property traversal limit.
@@ -11734,6 +11737,31 @@ impl InterpreterCore {
                 || (is_array && object.properties.contains_key("join"))
             {
                 return true;
+            }
+            // Virtual methods disappear through tombstones, not stored
+            // properties. Unwrapping a Number/Boolean/BigInt or formatting a
+            // Date directly after its method was deleted skips the surviving
+            // OrdinaryToPrimitive method (or its required TypeError).
+            if self.virtual_property_deletions
+                && object
+                    .deleted_virtual_keys
+                    .iter()
+                    .any(|key| matches!(key.as_str(), Some("toString" | "valueOf")))
+            {
+                return true;
+            }
+            // The intrinsic Object.prototype.toString performs Get of the
+            // first @@toStringTag on the chain. Even without a custom
+            // toString/valueOf, that Get can run guest code or throw. A data
+            // property shadows inherited accessors and stays on the existing
+            // non-observable path.
+            if !to_string_tag_seen
+                && let Some(tag) = object.properties.baseline_symbol_property(to_string_tag)
+            {
+                to_string_tag_seen = true;
+                if matches!(tag, BaselineSymbolProperty::Accessor { .. }) {
+                    return true;
+                }
             }
             // The first @@toPrimitive on the chain is the one ToPrimitive
             // calls.

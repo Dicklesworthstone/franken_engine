@@ -9,6 +9,7 @@ on:
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
       - '.cargo/**'
+      - 'scripts/test_web_crypto_reference.cjs'
       - '.github/workflows/runtime-builtin-semantics.yml'
   workflow_dispatch:
 
@@ -63,6 +64,7 @@ jobs:
           node --version
           node --test --test-concurrency=1 \
             scripts/test_fs_file_handle_facade.cjs scripts/tests/fs_callbacks.cjs
+          node scripts/test_web_crypto_reference.cjs
 
       - name: Install the pinned official Rust distribution
         id: toolchain
@@ -117,6 +119,11 @@ jobs:
             crates/franken-engine/src/baseline_interpreter/blob.rs \
             crates/franken-engine/src/baseline_interpreter/fetch.rs \
             crates/franken-engine/src/baseline_interpreter/builtin_function_lengths.rs \
+            crates/franken-engine/src/baseline_interpreter/web_crypto.rs \
+            crates/franken-engine/src/baseline_interpreter/web_crypto/aes_gcm.rs \
+            crates/franken-engine/src/baseline_interpreter/web_crypto/keys.rs \
+            crates/franken-engine/src/baseline_interpreter/web_crypto/wrapping.rs \
+            crates/franken-engine/tests/web_crypto.rs \
             crates/franken-engine/src/baseline_interpreter/tests_builtins_and_modules.rs \
             crates/franken-engine/src/baseline_interpreter/core_init_and_state.rs \
             crates/franken-engine/src/baseline_interpreter/core_objects_and_descriptors.rs \
@@ -164,6 +171,14 @@ jobs:
         run: |
           set -euo pipefail
           cargo check --locked --no-default-features -p frankenengine-engine --lib
+
+      - name: Execute native WebCrypto authority and lifecycle regressions
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --no-default-features -p frankenengine-engine --test web_crypto \
+            -- --nocapture --test-threads=1
 
       - name: Execute native Blob and buffered Fetch regressions
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}

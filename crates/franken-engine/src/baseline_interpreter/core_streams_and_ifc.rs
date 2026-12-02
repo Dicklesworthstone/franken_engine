@@ -17987,6 +17987,7 @@ impl InterpreterCore {
                 "decrypt" => "builtin:SubtleCryptoDecrypt",
                 "deriveBits" => "builtin:SubtleCryptoDeriveBits",
                 "deriveKey" => "builtin:SubtleCryptoDeriveKey",
+                "wrapKey" => "builtin:SubtleCryptoWrapKey",
                 _ => return None,
             },
             BuiltinFunctionKind::ConsoleLog => "console:log",

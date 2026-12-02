@@ -91,7 +91,7 @@ pub(super) fn key_usage_names(usages: u8) -> Vec<String> {
     names
 }
 
-fn key_jwk_algorithm(algorithm: WebCryptoKeyAlgorithm) -> Option<&'static str> {
+pub(super) fn key_jwk_algorithm(algorithm: WebCryptoKeyAlgorithm) -> Option<&'static str> {
     match algorithm {
         WebCryptoKeyAlgorithm::Hmac { hash, .. } => Some(match hash {
             WebCryptoHash::Sha1 => "HS1",
@@ -163,7 +163,7 @@ impl InterpreterCore {
         Ok(text)
     }
 
-    fn web_crypto_key_format(
+    pub(super) fn web_crypto_key_format(
         &mut self,
         module: &Ir3Module,
         value: Value,
@@ -1014,6 +1014,7 @@ impl InterpreterCore {
                 "importKey" => self.prepare_web_crypto_import_key(module, args, &mut scratch),
                 "generateKey" => self.prepare_web_crypto_generate_key(module, args, &mut scratch),
                 "exportKey" => self.prepare_web_crypto_export_key(module, args, &mut scratch),
+                "wrapKey" => self.prepare_web_crypto_wrap_key(module, args, &mut scratch),
                 "sign" | "verify" => {
                     self.prepare_web_crypto_authenticate(module, method, args, &mut scratch)
                 }

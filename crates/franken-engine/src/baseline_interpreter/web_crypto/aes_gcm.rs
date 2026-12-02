@@ -10,14 +10,14 @@ use super::keys::{
 use super::*;
 use crate::crypto_aead::{self, AesGcmError};
 
-struct AesGcmParameters {
+pub(super) struct AesGcmParameters {
     iv: Zeroizing<Vec<u8>>,
     additional_data: Zeroizing<Vec<u8>>,
     tag_length: u8,
 }
 
 impl InterpreterCore {
-    fn web_crypto_aes_gcm_parameters(
+    pub(super) fn web_crypto_aes_gcm_parameters(
         &mut self,
         module: &Ir3Module,
         algorithm: &Value,
@@ -114,6 +114,25 @@ impl InterpreterCore {
                 "CryptoKey does not permit this AES-GCM operation",
             ));
         }
+        let output =
+            self.web_crypto_aes_gcm_bytes(key, &parameters, &data, decrypt, scratch)?;
+        let label = self.json_parse_context_label()?;
+        let value = self.web_crypto_output_buffer(&output, &label)?;
+        Ok((value, label))
+    }
+
+    /// Callback-free AES-GCM after the caller has checked the key algorithm
+    /// and its operation-specific usage. Keeping this byte boundary shared
+    /// lets wrapKey encrypt private key material without publishing an
+    /// intermediate plaintext ArrayBuffer or borrowing encrypt authority.
+    pub(super) fn web_crypto_aes_gcm_bytes(
+        &mut self,
+        key: ObjectId,
+        parameters: &AesGcmParameters,
+        data: &[u8],
+        decrypt: bool,
+        scratch: &mut u64,
+    ) -> Result<Zeroizing<Vec<u8>>, InterpreterError> {
         if !matches!(parameters.tag_length, 32 | 64 | 96 | 104 | 112 | 120 | 128) {
             return Err(self.web_crypto_dom_error(
                 "OperationError",
@@ -197,7 +216,7 @@ impl InterpreterCore {
                 &material,
                 &parameters.iv,
                 &parameters.additional_data,
-                &data,
+                data,
                 tag_length,
             );
             self.json_charge_work()?;
@@ -213,7 +232,6 @@ impl InterpreterCore {
             combined
         };
         self.json_charge_work()?;
-        let value = self.web_crypto_output_buffer(&output, &label)?;
-        Ok((value, label))
+        Ok(output)
     }
 }

@@ -1821,6 +1821,193 @@ fn aes_first_class_call_and_apply_recheck_the_live_host_effect_boundary() {
     }
 }
 
+
+// NIST SP 800-38D's zero-key/zero-IV vector is also an independent raw-key
+// wrapping vector. The same fixtures run against Node in the reference script.
+const WRAP_VECTORS: &str = r#"
+(async function () {
+  const subtle = crypto.subtle;
+  check(subtle.wrapKey.name === 'wrapKey' && subtle.wrapKey.length === 4, 'wrapKey metadata');
+  const source = await subtle.importKey('raw', new Uint8Array(16), 'AES-GCM', true, ['encrypt']);
+  const wrapping = await subtle.importKey('raw', new Uint8Array(16), 'AES-GCM', false, ['wrapKey', 'decrypt']);
+  const parameters = {name:'AES-GCM', iv:new Uint8Array(12)};
+  const wrapped = await subtle.wrapKey('raw', source, wrapping, parameters);
+  check(wrapped instanceof ArrayBuffer && hex(wrapped) ===
+    '0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf', 'NIST raw wrapping vector');
+  const bytes = new Uint8Array([1, 2, 3, 128, 255]);
+  const hmac = await subtle.importKey('raw', bytes, {name:'HMAC',hash:'SHA-256'}, true, ['sign','verify']);
+  for (const length of [16, 24, 32]) {
+    const key = await subtle.importKey('raw', new Uint8Array(length), 'AES-GCM', false, ['wrapKey','decrypt']);
+    for (const tagLength of [32, 64, 96, 104, 112, 120, 128]) {
+      const params = {name:'aEs-GcM',iv:new Uint8Array(12),additionalData:new Uint8Array([7,8,9]),tagLength};
+      const ciphertext = await Reflect.apply(subtle.wrapKey, subtle, ['raw',hmac,structuredClone(key),params]);
+      check(hex(await subtle.decrypt(params,key,ciphertext)) === hex(bytes), 'all AES widths and authentication tags');
+    }
+  }
+  console.log('AES-GCM wrapping matches independent vectors and HMAC material');
+})();
+"#;
+
+#[test]
+fn wrap_key_matches_known_answers_and_preserves_native_key_material() {
+    public_case(
+        WRAP_VECTORS,
+        &["AES-GCM wrapping matches independent vectors and HMAC material"],
+    );
+}
+
+const WRAP_POLICY: &str = r#"
+(async function () {
+  const subtle = crypto.subtle, params = {name:'AES-GCM',iv:new Uint8Array(12)};
+  const source = await subtle.importKey('raw',new Uint8Array(16),'AES-GCM',true,['encrypt']);
+  const hidden = await subtle.importKey('raw',new Uint8Array(16),'AES-GCM',false,['encrypt']);
+  const wrapping = await subtle.importKey('raw',new Uint8Array(16),'AES-GCM',false,['wrapKey']);
+  const encryptOnly = await subtle.importKey('raw',new Uint8Array(16),'AES-GCM',false,['encrypt']);
+  const hmac = await subtle.importKey('raw',new Uint8Array([1]),{name:'HMAC',hash:'SHA-256'},true,['sign']);
+  await rejectsCrypto(() => subtle.wrapKey('raw',source,encryptOnly,params),'InvalidAccessError','encrypt is not wrap authority');
+  encryptOnly.usages.push('wrapKey');
+  await rejectsCrypto(() => subtle.wrapKey('raw',source,encryptOnly,params),'InvalidAccessError','metadata cannot add wrap authority');
+  await rejectsCrypto(() => subtle.encrypt(params,wrapping,new Uint8Array()),'InvalidAccessError','wrap is not encrypt authority');
+  await rejectsCrypto(() => subtle.wrapKey('raw',hidden,wrapping,params),'InvalidAccessError','source must be extractable');
+  await rejectsCrypto(() => subtle.wrapKey('raw',source,hmac,params),'InvalidAccessError','wrapping algorithm must match key');
+  await rejectsCrypto(() => subtle.wrapKey('spki',source,wrapping,params),'NotSupportedError','unsupported secret format');
+  await rejectsCrypto(() => subtle.wrapKey('invalid',source,wrapping,params),'TypeError','invalid KeyFormat');
+  await rejectsCrypto(() => subtle.wrapKey('raw',source,wrapping,'unknown-wrap'),'NotSupportedError','unsupported wrapping algorithm');
+  await rejectsCrypto(() => subtle.wrapKey(),'TypeError','missing arguments');
+  for (const fake of [{},Object.create(CryptoKey.prototype),new Proxy(source,{})]) {
+    await rejectsCrypto(() => subtle.wrapKey('raw',fake,wrapping,params),'TypeError','source brand');
+    await rejectsCrypto(() => subtle.wrapKey('raw',source,fake,params),'TypeError','wrapping key brand');
+  }
+  await rejectsCrypto(() => subtle.wrapKey.call({},'raw',source,wrapping,params),'TypeError','SubtleCrypto receiver brand');
+  const originalAlgorithm = source.algorithm, originalUsages = source.usages;
+  originalAlgorithm.name = 'RSA-OAEP'; originalUsages.push('decrypt');
+  Object.defineProperty(source,'extractable',{value:false});
+  check((await subtle.wrapKey.call(subtle,'raw',source,wrapping,params)).byteLength === 32,
+    'native extractability and algorithm remain authoritative');
+  console.log('key wrapping enforces independent usages brands and extractability');
+})();
+"#;
+
+#[test]
+fn wrap_key_enforces_native_authority_and_extractability() {
+    public_case(
+        WRAP_POLICY,
+        &["key wrapping enforces independent usages brands and extractability"],
+    );
+}
+
+const WRAP_PRIVATE_JWK: &str = r#"
+(async function () {
+  const subtle = crypto.subtle, params = {name:'AES-GCM',iv:new Uint8Array(12)};
+  const wrapping = await subtle.importKey('raw',new Uint8Array(16),'AES-GCM',false,['wrapKey','decrypt']);
+  const source = await subtle.importKey('raw',new Uint8Array([1,2,3]),{name:'HMAC',hash:'SHA-256'},true,['sign','verify']);
+  source.algorithm.name = 'AES-GCM'; source.usages.push('encrypt');
+  const parse = JSON.parse, stringify = JSON.stringify, exportKey = subtle.exportKey, encrypt = subtle.encrypt;
+  const poison = () => { throw new Error('private key material reached guest code'); };
+  JSON.parse = poison; JSON.stringify = poison; subtle.exportKey = poison; subtle.encrypt = poison;
+  Object.defineProperty(Object.prototype,'toJSON',{configurable:true,get:poison});
+  let wrapped;
+  try { wrapped = await subtle.wrapKey('jwk',structuredClone(source),wrapping,params); }
+  finally {
+    JSON.parse = parse; JSON.stringify = stringify; subtle.exportKey = exportKey; subtle.encrypt = encrypt;
+    delete Object.prototype.toJSON;
+  }
+  const jwk = parse(new TextDecoder().decode(await subtle.decrypt(params,wrapping,wrapped)));
+  check(jwk.kty === 'oct' && jwk.k === 'AQID' && jwk.alg === 'HS256' && jwk.ext === true &&
+    jwk.key_ops.join(',') === 'sign,verify', 'JWK serializes native material and policy');
+  console.log('JWK wrapping keeps plaintext private from guest serialization hooks');
+})();
+"#;
+
+#[test]
+fn wrap_key_serializes_jwk_without_publishing_plaintext_to_guest_hooks() {
+    public_case(
+        WRAP_PRIVATE_JWK,
+        &["JWK wrapping keeps plaintext private from guest serialization hooks"],
+    );
+}
+
+const WRAP_SNAPSHOTS: &str = r#"
+(async function () {
+  const subtle = crypto.subtle;
+  const source = await subtle.importKey('raw',new Uint8Array(16),'AES-GCM',true,['encrypt']);
+  const wrapping = await subtle.importKey('raw',new Uint8Array(16),'AES-GCM',false,['wrapKey']);
+  const events = [], iv = new Uint8Array(12).fill(1);
+  const promise = subtle.wrapKey({toString(){events.push('format');return 'raw';}},source,wrapping,{
+    get name(){events.push('name');return 'AES-GCM';},
+    get additionalData(){events.push('aad');return undefined;},
+    get iv(){events.push('iv');return iv;},
+    get tagLength(){events.push('tag');iv.fill(0);return 128;}
+  });
+  iv.fill(255);
+  check(events.join(',') === 'format,name,name,aad,iv,tag', 'wrap fallback normalization order');
+  check(hex(await promise) === '0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf',
+    'parameters are snapshotted after conversion and before return');
+  const marker = {kind:'conversion-failed'};
+  await subtle.wrapKey('raw',source,wrapping,{get name(){throw marker;}}).then(
+    () => { throw new Error('throwing algorithm unexpectedly succeeded'); },
+    error => check(error === marker, 'normalization preserves arbitrary thrown identity')
+  );
+  console.log('key wrapping observes conversion order and snapshots native inputs');
+})();
+"#;
+
+#[test]
+fn wrap_key_preserves_algorithm_conversion_order_and_snapshots() {
+    public_case(
+        WRAP_SNAPSHOTS,
+        &["key wrapping observes conversion order and snapshots native inputs"],
+    );
+}
+
+#[test]
+fn wrapped_key_material_and_refusals_retain_secret_provenance() {
+    for (source_data, wrapping_data, source_extractable, operation) in [
+        (
+            "new TextEncoder().encode(secret)",
+            "new Uint8Array(16)",
+            true,
+            "console.log(hex(await crypto.subtle.wrapKey('raw',source,wrapping,parameters)));",
+        ),
+        (
+            "new Uint8Array(16)",
+            "new TextEncoder().encode(secret)",
+            true,
+            "console.log(hex(await crypto.subtle.wrapKey('jwk',source,wrapping,parameters)));",
+        ),
+        (
+            "new TextEncoder().encode(secret)",
+            "new Uint8Array(16)",
+            false,
+            "await crypto.subtle.wrapKey('raw',source,wrapping,parameters).catch(error => console.log(error.name));",
+        ),
+    ] {
+        let module = lower_with_secret_key_input(&format!(
+            "const secret = '__web_crypto_key_secret__'; (async function () {{\
+             const source = await crypto.subtle.importKey('raw',{source_data},'AES-GCM',{source_extractable},['encrypt']);\
+             const wrapping = await crypto.subtle.importKey('raw',{wrapping_data},'AES-GCM',false,['wrapKey']);\
+             const parameters = {{name:'AES-GCM',iv:new Uint8Array(12)}}; {operation} }})();"
+        ));
+        for v8_profile in [false, true] {
+            let mut core = InterpreterCore::new(config(v8_profile, false), "web-crypto-wrap-secret");
+            core.set_gc_stress_interval(Some(7));
+            core.seed_register(255, Value::str("0123456789abcdef"))
+                .unwrap();
+            core.set_register_label(255, Label::Secret).unwrap();
+            let error = core
+                .execute(&module)
+                .expect_err("wrapping must not declassify key material or errors");
+            assert!(
+                matches!(&error, InterpreterError::CapabilityDenied { capability }
+                if capability == "console:log:confidentiality"),
+                "{error}"
+            );
+            assert!(core.console_output().is_empty());
+            assert_accounting(&core);
+        }
+    }
+}
+
 // RFC 6070 section 2 supplies the SHA-1 and embedded-NUL vectors. The SHA-2
 // and empty-input vectors were independently checked with Node's PBKDF2 API.
 // https://www.rfc-editor.org/rfc/rfc6070#section-2

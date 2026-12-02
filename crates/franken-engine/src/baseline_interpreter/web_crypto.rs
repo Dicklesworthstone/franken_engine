@@ -11,6 +11,7 @@ use sha2::Sha384;
 mod aes_gcm;
 mod derive;
 mod keys;
+mod wrapping;
 pub(super) use keys::WebCryptoKeyAlgorithm;
 
 const CRYPTO_SINGLETON: &str = "\0franken-engine/web-crypto";
@@ -228,6 +229,7 @@ impl InterpreterCore {
                 "decrypt",
                 "deriveBits",
                 "deriveKey",
+                "wrapKey",
             ],
             "CryptoKey" => &[],
             _ => return Ok(false),
@@ -408,6 +410,7 @@ impl InterpreterCore {
                 | "decrypt"
                 | "deriveBits"
                 | "deriveKey"
+                | "wrapKey"
         ) {
             return self.web_crypto_key_operation(module, method, args, receiver, invocation);
         }

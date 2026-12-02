@@ -11,6 +11,7 @@ use sha2::Sha384;
 mod aes_gcm;
 mod derive;
 mod keys;
+mod unwrapping;
 mod wrapping;
 pub(super) use keys::WebCryptoKeyAlgorithm;
 
@@ -230,6 +231,7 @@ impl InterpreterCore {
                 "deriveBits",
                 "deriveKey",
                 "wrapKey",
+                "unwrapKey",
             ],
             "CryptoKey" => &[],
             _ => return Ok(false),
@@ -411,6 +413,7 @@ impl InterpreterCore {
                 | "deriveBits"
                 | "deriveKey"
                 | "wrapKey"
+                | "unwrapKey"
         ) {
             return self.web_crypto_key_operation(module, method, args, receiver, invocation);
         }

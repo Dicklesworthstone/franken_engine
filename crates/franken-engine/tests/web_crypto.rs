@@ -1821,7 +1821,6 @@ fn aes_first_class_call_and_apply_recheck_the_live_host_effect_boundary() {
     }
 }
 
-
 // NIST SP 800-38D's zero-key/zero-IV vector is also an independent raw-key
 // wrapping vector. The same fixtures run against Node in the reference script.
 const WRAP_VECTORS: &str = r#"
@@ -1989,7 +1988,8 @@ fn wrapped_key_material_and_refusals_retain_secret_provenance() {
              const parameters = {{name:'AES-GCM',iv:new Uint8Array(12)}}; {operation} }})();"
         ));
         for v8_profile in [false, true] {
-            let mut core = InterpreterCore::new(config(v8_profile, false), "web-crypto-wrap-secret");
+            let mut core =
+                InterpreterCore::new(config(v8_profile, false), "web-crypto-wrap-secret");
             core.set_gc_stress_interval(Some(7));
             core.seed_register(255, Value::str("0123456789abcdef"))
                 .unwrap();
@@ -2003,6 +2003,430 @@ fn wrapped_key_material_and_refusals_retain_secret_provenance() {
                 "{error}"
             );
             assert!(core.console_output().is_empty());
+            assert_accounting(&core);
+        }
+    }
+}
+
+const UNWRAP_VECTORS: &str = r#"
+(async function () {
+  const subtle = crypto.subtle, params = {name:'AES-GCM',iv:new Uint8Array(12)};
+  check(subtle.unwrapKey.name === 'unwrapKey' && subtle.unwrapKey.length === 7, 'unwrapKey metadata');
+  const wrapping = await subtle.importKey('raw',new Uint8Array(16),'AES-GCM',false,['wrapKey','unwrapKey']);
+  const vector = unhex('0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf');
+  const result = subtle.unwrapKey('raw',vector,wrapping,params,'AES-GCM',false,['encrypt']);
+  check(result instanceof Promise, 'unwrapping returns a native Promise');
+  const aes = await result;
+  check(aes instanceof CryptoKey && aes.type === 'secret' && !aes.extractable &&
+    aes.algorithm.name === 'AES-GCM' && aes.algorithm.length === 128 && aes.usages.join(',') === 'encrypt',
+    'unwrapped key has authenticated native policy');
+  check(hex(await subtle.encrypt(params,aes,new Uint8Array())) === '58e2fccefa7e3061367f1d57a4e7455a',
+    'independent unwrapped AES known answer');
+  await rejectsCrypto(() => subtle.exportKey('raw',aes),'InvalidAccessError','unwrapped nonextractability');
+  const bytes = new Uint8Array([1,2,3,128,255]);
+  const hmacAlgorithm = {name:'HMAC',hash:'SHA-256'};
+  const hmac = await subtle.importKey('raw',bytes,hmacAlgorithm,true,['sign','verify']);
+  const message = new Uint8Array([7,8,9]);
+  const signature = await subtle.sign('HMAC',hmac,message);
+  for (const length of [16,24,32]) {
+    const key = await subtle.importKey('raw',new Uint8Array(length),'AES-GCM',false,['wrapKey','unwrapKey']);
+    for (const format of ['raw','jwk']) {
+      for (const tagLength of [32,64,96,104,112,120,128]) {
+        const parameters = {name:'AES-GCM',iv:new Uint8Array(12),additionalData:new Uint8Array([9]),tagLength};
+        const wrapped = await subtle.wrapKey(format,hmac,key,parameters);
+        const unwrapped = await Reflect.apply(subtle.unwrapKey,subtle,
+          [format,wrapped,structuredClone(key),parameters,hmacAlgorithm,false,['verify']]);
+        check(!unwrapped.extractable && unwrapped.usages.join(',') === 'verify', 'requested policy is narrowed');
+        check(await subtle.verify('HMAC',structuredClone(unwrapped),signature,message), 'all key widths tags and formats');
+      }
+    }
+    const source = await subtle.importKey('raw',new Uint8Array(length),'AES-GCM',true,['encrypt','decrypt']);
+    const wrapped = await subtle.wrapKey('jwk',source,key,params);
+    const restored = await subtle.unwrapKey('jwk',wrapped,key,params,'AES-GCM',true,['decrypt']);
+    check(restored.algorithm.length === length * 8 && hex(await subtle.exportKey('raw',restored)) === hex(new Uint8Array(length)),
+      'AES JWK restores material and length');
+  }
+  const wrapped = await subtle.wrapKey('raw',hmac,wrapping,params);
+  for (const name of ['PBKDF2','HKDF']) {
+    const base = await subtle.unwrapKey('raw',wrapped,wrapping,params,name,false,['deriveBits']);
+    const imported = await subtle.importKey('raw',bytes,name,false,['deriveBits']);
+    const parameters = {name,hash:'SHA-256',salt:new Uint8Array([1]),info:new Uint8Array([2]),iterations:2};
+    check(hex(await subtle.deriveBits(parameters,base,128)) === hex(await subtle.deriveBits(parameters,imported,128)),
+      'raw wrapped material can become a derivation base');
+  }
+  console.log('key unwrapping restores functional keys across formats sizes and usages');
+})();
+"#;
+
+#[test]
+fn unwrap_key_restores_known_answers_and_functional_native_keys() {
+    public_case(
+        UNWRAP_VECTORS,
+        &["key unwrapping restores functional keys across formats sizes and usages"],
+    );
+}
+
+const UNWRAP_POLICY: &str = r#"
+(async function () {
+  const subtle = crypto.subtle, params = {name:'AES-GCM',iv:new Uint8Array(12)};
+  const key = await subtle.importKey('raw',new Uint8Array(16),'AES-GCM',false,['unwrapKey']);
+  const decryptOnly = await subtle.importKey('raw',new Uint8Array(16),'AES-GCM',false,['decrypt']);
+  const hmac = await subtle.importKey('raw',new Uint8Array([1]),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+  const wrapped = unhex('0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf');
+  const unwrap = (ciphertext,unwrappingKey,parameters,algorithm,usages) =>
+    subtle.unwrapKey('raw',ciphertext,unwrappingKey,parameters,algorithm,false,usages);
+  await rejectsCrypto(() => unwrap(wrapped,decryptOnly,params,'AES-GCM',['encrypt']),'InvalidAccessError','decrypt is not unwrap authority');
+  decryptOnly.usages.push('unwrapKey');
+  await rejectsCrypto(() => unwrap(wrapped,decryptOnly,params,'AES-GCM',['encrypt']),'InvalidAccessError','metadata cannot grant unwrap authority');
+  await rejectsCrypto(() => subtle.decrypt(params,key,wrapped),'InvalidAccessError','unwrap is not decrypt authority');
+  await rejectsCrypto(() => unwrap(wrapped,hmac,params,'AES-GCM',['encrypt']),'InvalidAccessError','native key algorithm mismatch');
+  for (const fake of [{},Object.create(CryptoKey.prototype),new Proxy(key,{})]) {
+    await rejectsCrypto(() => unwrap(wrapped,fake,params,'AES-GCM',['encrypt']),'TypeError','unwrapping key brand');
+  }
+  await rejectsCrypto(() => subtle.unwrapKey(),'TypeError','missing arguments');
+  await rejectsCrypto(() => subtle.unwrapKey.call({},'raw',wrapped,key,params,'AES-GCM',false,['encrypt']),'TypeError','receiver brand');
+  await rejectsCrypto(() => subtle.unwrapKey('invalid',wrapped,key,params,'AES-GCM',false,['encrypt']),'TypeError','KeyFormat conversion');
+  await rejectsCrypto(() => unwrap({},key,params,'AES-GCM',['encrypt']),'TypeError','ciphertext BufferSource brand');
+  await rejectsCrypto(() => unwrap(wrapped,key,params,'AES-GCM',[]),'SyntaxError','empty secret-key usages');
+  await rejectsCrypto(() => unwrap(wrapped,key,params,{name:'HMAC',hash:'SHA-256'},['encrypt']),'SyntaxError','import usage policy');
+  const corrupted = new Uint8Array(wrapped); corrupted[corrupted.length - 1] ^= 1;
+  for (const ciphertext of [corrupted,wrapped.slice(0,15)]) {
+    await rejectsCrypto(() => unwrap(ciphertext,key,params,'AES-GCM',['encrypt']),'OperationError','authentication before publication');
+  }
+  await rejectsCrypto(() => unwrap(wrapped,key,{name:'AES-GCM',iv:new Uint8Array(12).fill(1)},'AES-GCM',['encrypt']),'OperationError','IV authenticated');
+  await rejectsCrypto(() => unwrap(wrapped,key,{name:'AES-GCM',iv:new Uint8Array(12),additionalData:new Uint8Array([1])},'AES-GCM',['encrypt']),'OperationError','AAD authenticated');
+  await rejectsCrypto(() => unwrap(corrupted,key,params,{name:'HMAC',hash:'SHA-256'},['encrypt']),'OperationError','authentication precedes import policy');
+  await rejectsCrypto(() => unwrap(corrupted,key,params,'unknown-import',['encrypt']),'NotSupportedError','algorithm normalization precedes authentication');
+  await rejectsCrypto(() => unwrap(corrupted,key,params,'AES-GCM',['unknown-usage']),'TypeError','WebIDL conversion precedes authentication');
+  await rejectsCrypto(() => subtle.unwrapKey('spki',wrapped,key,params,'AES-GCM',false,['encrypt']),'NotSupportedError','unsupported secret format');
+  const clone = structuredClone(key);
+  clone.algorithm.name = 'HMAC'; clone.usages.length = 0;
+  const restored = await subtle.unwrapKey.call(subtle,'raw',wrapped,clone,params,'AES-GCM',true,['encrypt']);
+  check(hex(await subtle.exportKey('raw',restored)) === hex(new Uint8Array(16)), 'failed authentication leaves native key usable');
+  console.log('unwrapping authenticates before import and enforces independent native authority');
+})();
+"#;
+
+#[test]
+fn unwrap_key_authenticates_before_import_and_checks_native_authority() {
+    public_case(
+        UNWRAP_POLICY,
+        &["unwrapping authenticates before import and enforces independent native authority"],
+    );
+}
+
+const UNWRAP_JWK_POLICY: &str = r#"
+(async function () {
+  const subtle = crypto.subtle, params = {name:'AES-GCM',iv:new Uint8Array(12)};
+  const key = await subtle.importKey('raw',new Uint8Array(16),'AES-GCM',false,['encrypt','unwrapKey']);
+  const algorithm = {name:'HMAC',hash:'SHA-256'};
+  const seal = text => subtle.encrypt(params,key,new TextEncoder().encode(text));
+  const unwrap = (bytes,extractable = true) => subtle.unwrapKey('jwk',bytes,key,params,algorithm,extractable,['sign']);
+  for (const text of [
+    '', '{', 'null', '[]', '"text"',
+    '{"kty":"RSA","k":"AQID"}', '{"kty":"oct"}',
+    '{"kty":"oct","k":"AQID","alg":"HS512"}',
+    '{"kty":"oct","k":"AQID","use":"enc"}',
+    '{"kty":"oct","k":"AQID","key_ops":["verify"]}',
+    '{"kty":"oct","k":"AQID","key_ops":["sign","sign"]}',
+    '{"kty":"oct","k":"AQID","key_ops":null}',
+    '{"kty":"oct","k":"AQID","key_ops":"sign"}',
+    '{"kty":"oct","k":"AQID","ext":false}',
+    '{"kty":"oct","k":"AQID","alg":["HS256"]}',
+    '{"kty":"oct","k":"AQID","oth":null}'
+  ]) {
+    const bytes = await seal(text);
+    await rejectsCrypto(() => unwrap(bytes),'DataError','private JWK syntax or policy');
+  }
+  const invalidUtf8 = await subtle.encrypt(params,key,new Uint8Array([123,34,120,34,58,34,255,34,125]));
+  await rejectsCrypto(() => unwrap(invalidUtf8),'DataError','strict UTF8 decoding');
+  const hidden = await unwrap(await seal('{"kty":"oct","k":"AQID","ext":false,"key_ops":["sign","verify"]}'),false);
+  check(!hidden.extractable && hidden.usages.join(',') === 'sign', 'JWK restrictions can be narrowed');
+  const duplicate = await unwrap(await seal('{"kty":"wrong","kty":"oct","k":"wrong","k":"AQID","extra":{"nested":[null,true,{"ignored":1}]}}'));
+  check(hex(await subtle.exportKey('raw',duplicate)) === '010203','duplicate property uses last value and extras are ignored');
+  const numeric = await unwrap(await seal('{"kty":"oct","k":1234}'));
+  check(hex(await subtle.exportKey('raw',numeric)) === 'd76df8','dictionary strings use WebIDL conversion');
+  console.log('wrapped JWK import rejects malformed material and enforces embedded policy');
+})();
+"#;
+
+#[test]
+fn unwrap_key_validates_private_jwk_material_and_restrictions() {
+    public_case(
+        UNWRAP_JWK_POLICY,
+        &["wrapped JWK import rejects malformed material and enforces embedded policy"],
+    );
+}
+
+const UNWRAP_PRIVATE_JWK: &str = r#"
+(async function () {
+  const subtle = crypto.subtle, params = {name:'AES-GCM',iv:new Uint8Array(12)};
+  const key = await subtle.importKey('raw',new Uint8Array(16),'AES-GCM',false,['encrypt','unwrapKey']);
+  const wrapped = await subtle.encrypt(params,key,new TextEncoder().encode('{"kty":"oct","k":"AQID"}'));
+  const parse = JSON.parse, stringify = JSON.stringify, importKey = subtle.importKey, decrypt = subtle.decrypt;
+  const poison = () => { throw new Error('decrypted JWK reached guest code'); };
+  JSON.parse = poison; JSON.stringify = poison; subtle.importKey = poison; subtle.decrypt = poison;
+  for (const field of ['alg','use','key_ops','ext']) {
+    Object.defineProperty(Object.prototype,field,{configurable:true,get:poison});
+  }
+  let restored;
+  try { restored = await subtle.unwrapKey('jwk',wrapped,key,params,{name:'HMAC',hash:'SHA-256'},true,['sign']); }
+  finally {
+    JSON.parse = parse; JSON.stringify = stringify; subtle.importKey = importKey; subtle.decrypt = decrypt;
+    for (const field of ['alg','use','key_ops','ext']) delete Object.prototype[field];
+  }
+  check(hex(await subtle.exportKey('raw',restored)) === '010203', 'native parser does not consult guest prototypes or replacements');
+  console.log('JWK unwrapping keeps authenticated plaintext private from guest hooks');
+})();
+"#;
+
+#[test]
+fn unwrap_key_keeps_plaintext_private_from_guest_json_and_prototype_hooks() {
+    public_case(
+        UNWRAP_PRIVATE_JWK,
+        &["JWK unwrapping keeps authenticated plaintext private from guest hooks"],
+    );
+}
+
+const UNWRAP_SNAPSHOTS: &str = r#"
+(async function () {
+  const subtle = crypto.subtle;
+  const key = await subtle.importKey('raw',new Uint8Array(16),'AES-GCM',false,['unwrapKey']);
+  const wrapped = unhex('0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf');
+  const events = [], iv = new Uint8Array(12).fill(1);
+  const format = {toString(){events.push('format');return 'raw';}};
+  const usages = {[Symbol.iterator](){events.push('usages');return ['sign'][Symbol.iterator]();}};
+  const promise = subtle.unwrapKey(format,wrapped,key,{
+    get name(){events.push('name');return 'AES-GCM';},
+    get additionalData(){events.push('aad');return undefined;},
+    get iv(){events.push('iv');return iv;},
+    get tagLength(){events.push('tag');iv.fill(0);return 128;}
+  },{
+    get name(){events.push('target');return 'HMAC';},
+    get hash(){events.push('hash');return 'SHA-256';},
+    get length(){events.push('length');return 128;}
+  },true,usages);
+  wrapped.fill(255); iv.fill(255);
+  check(events.join(',') === 'format,usages,name,name,aad,iv,tag,target,hash,length',
+    'WebIDL conversions then unwrap and import normalization');
+  const restored = await promise;
+  check(hex(await subtle.exportKey('raw',restored)) === hex(new Uint8Array(16)), 'ciphertext and parameters cannot change after return');
+  const marker = {kind:'import-conversion-failed'};
+  await subtle.unwrapKey('raw',new Uint8Array(32),key,{name:'AES-GCM',iv:new Uint8Array(12)},
+    {get name(){throw marker;}},false,['sign']).then(
+      () => { throw new Error('throwing import algorithm unexpectedly succeeded'); },
+      error => check(error === marker,'normalization preserves arbitrary thrown identity')
+    );
+  console.log('key unwrapping preserves conversion order snapshots and thrown identity');
+})();
+"#;
+
+#[test]
+fn unwrap_key_preserves_conversion_order_snapshots_and_errors() {
+    public_case(
+        UNWRAP_SNAPSHOTS,
+        &["key unwrapping preserves conversion order snapshots and thrown identity"],
+    );
+}
+
+#[test]
+fn unwrap_key_snapshots_ciphertext_before_normalization_getters_per_webcrypto() {
+    // W3C WebCrypto 14.3.12 steps 2–6 copy wrappedKey before normalization.
+    // Node 24 copies later; this specification case is native-only.
+    // https://www.w3.org/TR/webcrypto/#SubtleCrypto-method-unwrapKey
+    public_case(
+        r#"
+(async function () {
+  const subtle = crypto.subtle;
+  const key = await subtle.importKey('raw',new Uint8Array(16),'AES-GCM',false,['unwrapKey']);
+  const wrapped = unhex('0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf');
+  const restored = await subtle.unwrapKey('raw',wrapped,key,{
+    get name(){wrapped.fill(255);return 'AES-GCM';},iv:new Uint8Array(12)
+  },'AES-GCM',true,['encrypt']);
+  check(hex(await subtle.exportKey('raw',restored)) === hex(new Uint8Array(16)),
+    'normalization cannot alter the snapshotted ciphertext');
+  console.log('ciphertext is copied before normalization getters');
+})();
+"#,
+        &["ciphertext is copied before normalization getters"],
+    );
+}
+
+#[test]
+fn key_wrapping_first_class_calls_recheck_the_live_host_effect_boundary() {
+    for (method, arguments, capability) in [
+        (
+            "wrapKey",
+            "'raw', source, key, parameters",
+            "builtin:SubtleCryptoWrapKey",
+        ),
+        (
+            "unwrapKey",
+            "'raw', wrapped, key, parameters, 'AES-GCM', false, ['encrypt']",
+            "builtin:SubtleCryptoUnwrapKey",
+        ),
+    ] {
+        for invocation in [
+            format!("operation.call(crypto.subtle, {arguments})"),
+            format!("operation.apply(crypto.subtle, [{arguments}])"),
+            format!("Reflect.apply(operation, crypto.subtle, [{arguments}])"),
+            format!("operation.bind(crypto.subtle)({arguments})"),
+        ] {
+            let module = lower(&format!(
+                "(async function () {{\
+                 const source = await crypto.subtle.importKey('raw', new Uint8Array(16), 'AES-GCM', true, ['encrypt']);\
+                 const key = await crypto.subtle.importKey('raw', new Uint8Array(16), 'AES-GCM', false, ['wrapKey','unwrapKey']);\
+                 const wrapped = unhex('0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf');\
+                 const operation = crypto.subtle.{method};\
+                 const parameters = {{name:'AES-GCM',get iv() {{ console.log('algorithm ran'); return new Uint8Array(12); }}}};\
+                 try {{ await {invocation}.catch(() => console.log('promise caught')); }}\
+                 catch (error) {{ console.log('caught'); }} console.log('escaped'); }})();"
+            ));
+            for v8_profile in [false, true] {
+                let hook = Arc::new(StopAesCipher {
+                    capability,
+                    calls: AtomicUsize::new(0),
+                });
+                let mut core =
+                    InterpreterCore::new(config(v8_profile, false), "web-crypto-wrap-live-gate");
+                core.set_gc_stress_interval(Some(7));
+                core.set_hook(hook.clone());
+                let outcome = core.execute(&module);
+                assert!(
+                    matches!(&outcome, Err(InterpreterError::ContainmentActionRequested { action, reason: Some(reason) })
+                    if action == "terminate" && reason == "cipher invocation revoked"),
+                    "{method}, {invocation}, v8={v8_profile}: {outcome:?}"
+                );
+                assert!(core.console_output().is_empty());
+                assert_eq!(hook.calls.load(Ordering::SeqCst), 1);
+                assert_accounting(&core);
+            }
+        }
+    }
+}
+
+#[test]
+fn key_wrapping_snapshot_resources_are_fatal_before_guest_handlers() {
+    let setup = "\
+        const source = await crypto.subtle.importKey('raw', new Uint8Array(16), 'AES-GCM', true, ['encrypt']);\
+        const key = await crypto.subtle.importKey('raw', new Uint8Array(16), 'AES-GCM', false, ['wrapKey','unwrapKey']);\
+        const wrapped = unhex('0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf');\
+        const parameters = {name:'AES-GCM',iv:new Uint8Array(12),additionalData:new ArrayBuffer(4194304)};";
+    let control_module = lower(&format!(
+        "(async function () {{ {setup} return 'prepared'; }})();"
+    ));
+    for (method, invocation) in [
+        (
+            "wrapKey",
+            "crypto.subtle.wrapKey('raw', source, key, parameters)",
+        ),
+        (
+            "unwrapKey",
+            "crypto.subtle.unwrapKey('raw', wrapped, key, parameters, 'AES-GCM', false, ['encrypt'])",
+        ),
+    ] {
+        let module = lower(&format!(
+            "(async function () {{ {setup}\
+             try {{ await {invocation}.catch(() => console.log('promise caught')); }}\
+             catch (error) {{ console.log('caught'); }} console.log('continued'); }})();"
+        ));
+        for v8_profile in [false, true] {
+            for memory_limit in [false, true] {
+                let mut settings = config(v8_profile, false);
+                if memory_limit {
+                    settings.max_total_memory_bytes = 6_291_456;
+                } else {
+                    settings.instruction_budget = 50_000;
+                }
+                // The same keys, ciphertext and 4 MiB source must fit before
+                // testing the extra native snapshot admission and copy work.
+                let mut control =
+                    InterpreterCore::new(settings.clone(), "web-crypto-wrap-resource-control");
+                let prepared = control
+                    .execute(&control_module)
+                    .expect("wrapping inputs fit the same resource limits");
+                assert_fulfilled_crypto_result(&control, &prepared.value, "prepared");
+                assert_accounting(&control);
+
+                let provider = Arc::new(ScriptedRandomHostIo::never());
+                let recorder = recording();
+                let mut core = InterpreterCore::new(settings, "web-crypto-wrap-resource-bound");
+                core.set_host_io(provider.clone(), Some(recorder.clone()));
+                let error = core
+                    .execute(&module)
+                    .expect_err("native wrapping resources terminate execution");
+                if memory_limit {
+                    assert!(
+                        matches!(error, InterpreterError::MemoryBudgetExceeded { .. }),
+                        "{method}, v8={v8_profile}: {error}"
+                    );
+                } else {
+                    assert!(
+                        matches!(error, InterpreterError::BudgetExhausted { .. }),
+                        "{method}, v8={v8_profile}: {error}"
+                    );
+                }
+                assert!(core.console_output().is_empty());
+                assert_eq!(provider.calls.load(Ordering::Acquire), 0);
+                assert!(recorder.finish_execution().unwrap().is_empty());
+                assert_accounting(&core);
+            }
+        }
+    }
+}
+
+#[test]
+fn unwrapped_key_lifecycles_and_authentication_errors_retain_secret_provenance() {
+    for (secret, key_data, wrapped_data, operation) in [
+        (
+            "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf",
+            "new Uint8Array(16)",
+            "unhex(secret)",
+            "const imported = await crypto.subtle.unwrapKey('raw', wrapped, key, parameters, 'AES-GCM', false, ['encrypt']);\
+             console.log(hex(await crypto.subtle.encrypt(parameters, structuredClone(imported), new Uint8Array([1]))));",
+        ),
+        (
+            "00000000000000000000000000000000",
+            "unhex(secret)",
+            "unhex('0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf')",
+            "const imported = await crypto.subtle.unwrapKey('raw', wrapped, key, parameters, 'AES-GCM', false, ['encrypt']);\
+             console.log(hex(await crypto.subtle.encrypt(parameters, structuredClone(imported), new Uint8Array([1]))));",
+        ),
+        (
+            "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bdde",
+            "new Uint8Array(16)",
+            "unhex(secret)",
+            "await crypto.subtle.unwrapKey('raw', wrapped, key, parameters, 'AES-GCM', false, ['encrypt']).then(\
+             () => { throw new Error('authentication unexpectedly succeeded'); },\
+             error => { check(error.name === 'OperationError', 'authenticated failure'); console.log(error.name); });",
+        ),
+    ] {
+        let module = lower_with_secret_key_input(&format!(
+            "const secret = '__web_crypto_key_secret__'; (async function () {{\
+             const key = await crypto.subtle.importKey('raw', {key_data}, 'AES-GCM', false, ['unwrapKey']);\
+             const wrapped = {wrapped_data}, parameters = {{name:'AES-GCM',iv:new Uint8Array(12)}};\
+             {operation} }})();"
+        ));
+        for v8_profile in [false, true] {
+            let mut core =
+                InterpreterCore::new(config(v8_profile, false), "web-crypto-unwrap-secret");
+            core.set_gc_stress_interval(Some(7));
+            core.seed_register(255, Value::str(secret)).unwrap();
+            core.set_register_label(255, Label::Secret).unwrap();
+            let error = core
+                .execute(&module)
+                .expect_err("unwrapping preserves confidentiality in keys and errors");
+            assert!(
+                matches!(&error, InterpreterError::CapabilityDenied { capability }
+                if capability == "console:log:confidentiality"),
+                "{error}"
+            );
+            assert!(core.console_output().is_empty());
+            assert!(core.ifc_runtime_flow_audit().iter().any(|entry| {
+                entry.capability == "console:log"
+                    && entry.source_label == Label::Secret
+                    && entry.decision == IfcRuntimeFlowDecision::Denied
+            }));
             assert_accounting(&core);
         }
     }

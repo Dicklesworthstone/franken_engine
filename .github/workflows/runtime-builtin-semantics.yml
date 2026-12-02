@@ -123,6 +123,7 @@ jobs:
             crates/franken-engine/src/baseline_interpreter/web_crypto/aes_gcm.rs \
             crates/franken-engine/src/baseline_interpreter/web_crypto/keys.rs \
             crates/franken-engine/src/baseline_interpreter/web_crypto/wrapping.rs \
+            crates/franken-engine/src/baseline_interpreter/web_crypto/unwrapping.rs \
             crates/franken-engine/tests/web_crypto.rs \
             crates/franken-engine/src/baseline_interpreter/tests_builtins_and_modules.rs \
             crates/franken-engine/src/baseline_interpreter/core_init_and_state.rs \

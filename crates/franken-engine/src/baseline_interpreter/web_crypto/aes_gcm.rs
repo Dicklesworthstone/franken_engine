@@ -114,8 +114,7 @@ impl InterpreterCore {
                 "CryptoKey does not permit this AES-GCM operation",
             ));
         }
-        let output =
-            self.web_crypto_aes_gcm_bytes(key, &parameters, &data, decrypt, scratch)?;
+        let output = self.web_crypto_aes_gcm_bytes(key, &parameters, &data, decrypt, scratch)?;
         let label = self.json_parse_context_label()?;
         let value = self.web_crypto_output_buffer(&output, &label)?;
         Ok((value, label))

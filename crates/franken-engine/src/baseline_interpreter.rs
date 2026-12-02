@@ -6039,6 +6039,7 @@ impl BuiltinFunction {
                 "deriveBits" => "deriveBits",
                 "deriveKey" => "deriveKey",
                 "wrapKey" => "wrapKey",
+                "unwrapKey" => "unwrapKey",
                 _ => "",
             },
             BuiltinFunctionKind::WebCryptoGetter => match self.module_specifier.as_ref() {
@@ -6666,7 +6667,7 @@ impl BuiltinFunction {
         Some(match self.kind {
             K::WebCryptoMethod => match self.module_specifier.as_ref() {
                 "digest" | "importKey" | "generateKey" | "exportKey" | "sign" | "verify"
-                | "encrypt" | "decrypt" | "deriveBits" | "deriveKey" | "wrapKey" => {
+                | "encrypt" | "decrypt" | "deriveBits" | "deriveKey" | "wrapKey" | "unwrapKey" => {
                     "SubtleCrypto.prototype"
                 }
                 "getRandomValues" | "randomUUID" => "Crypto.prototype",

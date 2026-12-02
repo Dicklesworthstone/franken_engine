@@ -35,9 +35,51 @@ pub(super) enum WebCryptoKeyKind {
     Hkdf,
 }
 
+#[derive(Debug, Clone, Copy)]
 pub(super) struct HmacParameters {
     pub(super) hash: WebCryptoHash,
     pub(super) length: Option<u32>,
+}
+
+/// Fully converted import parameters. Unwrap normalizes these before
+/// authentication and reuses them without running guest getters again.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum WebCryptoImportParameters {
+    Hmac(HmacParameters),
+    AesGcm,
+    Pbkdf2,
+    Hkdf,
+}
+
+/// Only immutable policy facts survive private JWK parsing. In particular,
+/// encoded key material and arbitrary decrypted strings are never retained here.
+pub(super) struct WebCryptoJwkRestrictions {
+    pub(super) algorithm: Option<&'static str>,
+    pub(super) intended_use: Option<&'static str>,
+    pub(super) operations: Option<u8>,
+    pub(super) duplicate_operations: bool,
+    pub(super) extractable: Option<bool>,
+}
+
+pub(super) fn recognized_jwk_algorithm(name: &str) -> &'static str {
+    match name {
+        "HS1" => "HS1",
+        "HS256" => "HS256",
+        "HS384" => "HS384",
+        "HS512" => "HS512",
+        "A128GCM" => "A128GCM",
+        "A192GCM" => "A192GCM",
+        "A256GCM" => "A256GCM",
+        _ => "",
+    }
+}
+
+pub(super) fn recognized_jwk_use(name: &str) -> &'static str {
+    match name {
+        "sig" => "sig",
+        "enc" => "enc",
+        _ => "",
+    }
 }
 
 #[derive(Default)]
@@ -58,7 +100,7 @@ pub(super) fn key_type_error(expected: &str) -> InterpreterError {
     }
 }
 
-fn usage_bit(name: &str) -> Option<u8> {
+pub(super) fn usage_bit(name: &str) -> Option<u8> {
     match name {
         "sign" => Some(WEB_CRYPTO_USAGE_SIGN),
         "verify" => Some(WEB_CRYPTO_USAGE_VERIFY),
@@ -515,6 +557,161 @@ impl InterpreterCore {
         }
     }
 
+    pub(super) fn normalize_web_crypto_import_parameters(
+        &mut self,
+        module: &Ir3Module,
+        algorithm: Value,
+        scratch: &mut u64,
+    ) -> Result<WebCryptoImportParameters, InterpreterError> {
+        match self.web_crypto_key_algorithm_name(module, &algorithm, scratch)? {
+            WebCryptoKeyKind::Hmac => self
+                .web_crypto_hmac_parameters(module, algorithm, scratch)
+                .map(WebCryptoImportParameters::Hmac),
+            // AES import uses Algorithm, not AesKeyGenParams. Its length
+            // comes from the material; length/hash getters must not run.
+            WebCryptoKeyKind::AesGcm => Ok(WebCryptoImportParameters::AesGcm),
+            WebCryptoKeyKind::Pbkdf2 => Ok(WebCryptoImportParameters::Pbkdf2),
+            WebCryptoKeyKind::Hkdf => Ok(WebCryptoImportParameters::Hkdf),
+        }
+    }
+
+    pub(super) fn validate_web_crypto_import_policy(
+        &mut self,
+        parameters: WebCryptoImportParameters,
+        format: &str,
+        extractable: bool,
+        usages: u8,
+    ) -> Result<(), InterpreterError> {
+        match parameters {
+            WebCryptoImportParameters::Hmac(parameters) => {
+                if parameters.length == Some(0) {
+                    return Err(
+                        self.web_crypto_dom_error("DataError", "HMAC key length must not be zero")
+                    );
+                }
+                self.web_crypto_validate_hmac_usages(usages)
+            }
+            WebCryptoImportParameters::AesGcm => self.web_crypto_validate_aes_usages(usages),
+            WebCryptoImportParameters::Pbkdf2 | WebCryptoImportParameters::Hkdf => {
+                if format != "raw" {
+                    return Err(self.web_crypto_dom_error(
+                        "NotSupportedError",
+                        "Derivation base keys only support raw import",
+                    ));
+                }
+                self.web_crypto_validate_derivation_usages(usages)?;
+                if extractable {
+                    return Err(self.web_crypto_dom_error(
+                        "SyntaxError",
+                        "Derivation base keys must not be extractable",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Import already-owned native bytes without creating a guest carrier.
+    /// Both importKey and unwrapKey share key lengths, JWK restrictions and
+    /// publication; only their argument conversion/snapshot boundaries differ.
+    pub(super) fn finish_web_crypto_import_key(
+        &mut self,
+        parameters: WebCryptoImportParameters,
+        mut material: Zeroizing<Vec<u8>>,
+        format: &str,
+        restrictions: Option<WebCryptoJwkRestrictions>,
+        extractable: bool,
+        usages: u8,
+    ) -> Result<(Value, Label), InterpreterError> {
+        self.validate_web_crypto_import_policy(parameters, format, extractable, usages)?;
+        let algorithm = match parameters {
+            WebCryptoImportParameters::Hmac(parameters) => {
+                let available = u32::try_from(material.len().saturating_mul(8))
+                    .map_err(|_| self.web_crypto_dom_error("DataError", "HMAC key is too large"))?;
+                if available == 0 {
+                    return Err(self
+                        .web_crypto_dom_error("DataError", "HMAC key material must not be empty"));
+                }
+                let length_bits = parameters.length.unwrap_or(available);
+                if length_bits > available || available - length_bits >= 8 {
+                    return Err(self.web_crypto_dom_error("DataError", "Invalid HMAC key length"));
+                }
+                mask_partial_key_byte(&mut material, length_bits);
+                WebCryptoKeyAlgorithm::Hmac {
+                    hash: parameters.hash,
+                    length_bits,
+                }
+            }
+            WebCryptoImportParameters::AesGcm => {
+                if !matches!(material.len(), 16 | 24 | 32) {
+                    return Err(self.web_crypto_dom_error(
+                        "DataError",
+                        "AES-GCM key must contain 128, 192 or 256 bits",
+                    ));
+                }
+                WebCryptoKeyAlgorithm::AesGcm {
+                    length_bits: (material.len() as u32) * 8,
+                }
+            }
+            // Empty passwords and input key material are valid bases.
+            WebCryptoImportParameters::Pbkdf2 => WebCryptoKeyAlgorithm::Pbkdf2,
+            WebCryptoImportParameters::Hkdf => WebCryptoKeyAlgorithm::Hkdf,
+        };
+        if let Some(restrictions) = restrictions {
+            if restrictions
+                .algorithm
+                .is_some_and(|name| Some(name) != key_jwk_algorithm(algorithm))
+            {
+                return Err(
+                    self.web_crypto_dom_error("DataError", "JWK algorithm does not match the key")
+                );
+            }
+            let intended_use = match algorithm {
+                WebCryptoKeyAlgorithm::Hmac { .. } => "sig",
+                WebCryptoKeyAlgorithm::AesGcm { .. } => "enc",
+                WebCryptoKeyAlgorithm::Pbkdf2 | WebCryptoKeyAlgorithm::Hkdf => {
+                    return Err(self.web_crypto_dom_error(
+                        "NotSupportedError",
+                        "Derivation base keys only support raw import",
+                    ));
+                }
+            };
+            if usages != 0
+                && restrictions
+                    .intended_use
+                    .is_some_and(|name| name != intended_use)
+            {
+                return Err(
+                    self.web_crypto_dom_error("DataError", "JWK use does not match the key")
+                );
+            }
+            if restrictions.duplicate_operations
+                || restrictions
+                    .operations
+                    .is_some_and(|operations| usages & !operations != 0)
+            {
+                return Err(self.web_crypto_dom_error(
+                    "DataError",
+                    "JWK key_ops do not permit the requested usages",
+                ));
+            }
+            if extractable && restrictions.extractable == Some(false) {
+                return Err(self.web_crypto_dom_error("DataError", "JWK is not extractable"));
+            }
+        }
+        self.web_crypto_require_nonempty_usages(usages)?;
+        let label = self.json_parse_context_label()?;
+        let key = self.alloc_web_crypto_key(
+            algorithm,
+            material,
+            extractable,
+            usages,
+            &key_usage_names(usages),
+            label.clone(),
+        )?;
+        Ok((key, label))
+    }
+
     fn prepare_web_crypto_import_key(
         &mut self,
         module: &Ir3Module,
@@ -541,43 +738,12 @@ impl InterpreterCore {
         let extractable = extractable.is_truthy();
         let usages =
             self.web_crypto_key_usages(module, self.arg_or_undefined(args, 4)?, scratch)?;
-        let kind = self.web_crypto_key_algorithm_name(module, &algorithm, scratch)?;
-        let parameters = match kind {
-            WebCryptoKeyKind::Hmac => {
-                let parameters = self.web_crypto_hmac_parameters(module, algorithm, scratch)?;
-                if parameters.length == Some(0) {
-                    return Err(
-                        self.web_crypto_dom_error("DataError", "HMAC key length must not be zero")
-                    );
-                }
-                self.web_crypto_validate_hmac_usages(usages)?;
-                Some(parameters)
-            }
-            WebCryptoKeyKind::AesGcm => {
-                // AES import uses Algorithm, not AesKeyGenParams. Its length
-                // comes from the material; incidental length/hash getters
-                // on the dictionary must never run.
-                self.web_crypto_validate_aes_usages(usages)?;
-                None
-            }
-            WebCryptoKeyKind::Pbkdf2 | WebCryptoKeyKind::Hkdf => {
-                if format.as_str() != Some("raw") {
-                    return Err(self.web_crypto_dom_error(
-                        "NotSupportedError",
-                        "Derivation base keys only support raw import",
-                    ));
-                }
-                self.web_crypto_validate_derivation_usages(usages)?;
-                if extractable {
-                    return Err(self.web_crypto_dom_error(
-                        "SyntaxError",
-                        "Derivation base keys must not be extractable",
-                    ));
-                }
-                None
-            }
-        };
-        let mut material = if format.as_str() == Some("raw") {
+        let parameters = self.normalize_web_crypto_import_parameters(module, algorithm, scratch)?;
+        let format = format.as_str().expect("validated KeyFormat");
+        // Preserve importKey's existing conversion and error order. The
+        // shared native finish step repeats only callback-free validation.
+        self.validate_web_crypto_import_policy(parameters, format, extractable, usages)?;
+        let material = if format == "raw" {
             self.web_crypto_snapshot_buffer_source(&input, scratch)?
         } else if let Some(jwk) = &jwk {
             if jwk.key_type.as_ref().and_then(JsString::as_str) != Some("oct") {
@@ -602,103 +768,32 @@ impl InterpreterCore {
                 self.web_crypto_dom_error("NotSupportedError", "Unsupported secret key format")
             );
         };
-        let algorithm = if let Some(parameters) = parameters {
-            let available = u32::try_from(material.len().saturating_mul(8))
-                .map_err(|_| self.web_crypto_dom_error("DataError", "HMAC key is too large"))?;
-            if available == 0 {
-                return Err(
-                    self.web_crypto_dom_error("DataError", "HMAC key material must not be empty")
-                );
-            }
-            let length_bits = parameters.length.unwrap_or(available);
-            if length_bits > available || available - length_bits >= 8 {
-                return Err(self.web_crypto_dom_error("DataError", "Invalid HMAC key length"));
-            }
-            mask_partial_key_byte(&mut material, length_bits);
-            WebCryptoKeyAlgorithm::Hmac {
-                hash: parameters.hash,
-                length_bits,
-            }
-        } else {
-            match kind {
-                WebCryptoKeyKind::AesGcm => {
-                    if !matches!(material.len(), 16 | 24 | 32) {
-                        return Err(self.web_crypto_dom_error(
-                            "DataError",
-                            "AES-GCM key must contain 128, 192 or 256 bits",
-                        ));
-                    }
-                    WebCryptoKeyAlgorithm::AesGcm {
-                        length_bits: (material.len() as u32) * 8,
-                    }
-                }
-                // Empty passwords and input key material are valid bases.
-                WebCryptoKeyKind::Pbkdf2 => WebCryptoKeyAlgorithm::Pbkdf2,
-                WebCryptoKeyKind::Hkdf => WebCryptoKeyAlgorithm::Hkdf,
-                WebCryptoKeyKind::Hmac => {
-                    return Err(InterpreterError::InternalError {
-                        details: "missing normalized HMAC import parameters".to_string(),
-                    });
-                }
-            }
-        };
-        if let Some(jwk) = jwk {
-            if jwk
+        let restrictions = jwk.map(|jwk| WebCryptoJwkRestrictions {
+            algorithm: jwk
                 .algorithm
                 .as_ref()
-                .is_some_and(|name| name.as_str() != key_jwk_algorithm(algorithm))
-            {
-                return Err(
-                    self.web_crypto_dom_error("DataError", "JWK algorithm does not match the key")
-                );
-            }
-            let intended_use = match kind {
-                WebCryptoKeyKind::Hmac => "sig",
-                WebCryptoKeyKind::AesGcm => "enc",
-                WebCryptoKeyKind::Pbkdf2 | WebCryptoKeyKind::Hkdf => {
-                    return Err(self.web_crypto_dom_error(
-                        "NotSupportedError",
-                        "Derivation base keys only support raw import",
-                    ));
-                }
-            };
-            if usages != 0
-                && jwk
-                    .intended_use
-                    .as_ref()
-                    .is_some_and(|name| name.as_str() != Some(intended_use))
-            {
-                return Err(
-                    self.web_crypto_dom_error("DataError", "JWK use does not match the key")
-                );
-            }
-            if jwk.duplicate_operations
-                || jwk.operations.as_ref().is_some_and(|operations| {
-                    key_usage_names(usages)
-                        .iter()
-                        .any(|name| !operations.contains(&JsString::from(name.as_str())))
-                })
-            {
-                return Err(self.web_crypto_dom_error(
-                    "DataError",
-                    "JWK key_ops do not permit the requested usages",
-                ));
-            }
-            if extractable && jwk.extractable == Some(false) {
-                return Err(self.web_crypto_dom_error("DataError", "JWK is not extractable"));
-            }
-        }
-        self.web_crypto_require_nonempty_usages(usages)?;
-        let label = self.json_parse_context_label()?;
-        let key = self.alloc_web_crypto_key(
-            algorithm,
+                .map(|name| recognized_jwk_algorithm(name.as_str().unwrap_or(""))),
+            intended_use: jwk
+                .intended_use
+                .as_ref()
+                .map(|name| recognized_jwk_use(name.as_str().unwrap_or(""))),
+            operations: jwk.operations.as_ref().map(|operations| {
+                operations
+                    .iter()
+                    .filter_map(|name| name.as_str().and_then(usage_bit))
+                    .fold(0, |mask, bit| mask | bit)
+            }),
+            duplicate_operations: jwk.duplicate_operations,
+            extractable: jwk.extractable,
+        });
+        self.finish_web_crypto_import_key(
+            parameters,
             material,
+            format,
+            restrictions,
             extractable,
             usages,
-            &key_usage_names(usages),
-            label.clone(),
-        )?;
-        Ok((key, label))
+        )
     }
 
     fn prepare_web_crypto_generate_key(
@@ -1015,6 +1110,7 @@ impl InterpreterCore {
                 "generateKey" => self.prepare_web_crypto_generate_key(module, args, &mut scratch),
                 "exportKey" => self.prepare_web_crypto_export_key(module, args, &mut scratch),
                 "wrapKey" => self.prepare_web_crypto_wrap_key(module, args, &mut scratch),
+                "unwrapKey" => self.prepare_web_crypto_unwrap_key(module, args, &mut scratch),
                 "sign" | "verify" => {
                     self.prepare_web_crypto_authenticate(module, method, args, &mut scratch)
                 }

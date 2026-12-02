@@ -6,7 +6,7 @@
 
 use super::keys::{
     HmacParameters, WEB_CRYPTO_USAGE_DERIVE_BITS, WEB_CRYPTO_USAGE_DERIVE_KEY, WebCryptoKeyKind,
-    key_type_error, key_usage_names, mask_partial_key_byte,
+    key_type_error, mask_partial_key_byte,
 };
 use super::*;
 use crate::crypto_kdf_zeroized::{
@@ -37,6 +37,7 @@ enum DerivedKeyParameters {
     Hmac(HmacParameters),
     AesGcm { length: Option<u32> },
     AesKw { length: Option<u32> },
+    Ed25519,
     Pbkdf2,
     Hkdf,
 }
@@ -159,6 +160,18 @@ impl InterpreterCore {
             }),
             WebCryptoKeyKind::Pbkdf2 => Ok(DerivedKeyParameters::Pbkdf2),
             WebCryptoKeyKind::Hkdf => Ok(DerivedKeyParameters::Hkdf),
+            WebCryptoKeyKind::Ed25519 => {
+                if for_length {
+                    Err(self.web_crypto_dom_error(
+                        "NotSupportedError",
+                        "Ed25519 does not support derived key lengths",
+                    ))
+                } else {
+                    // importKey normalization succeeds before the independent
+                    // get-key-length normalization rereads the algorithm.
+                    Ok(DerivedKeyParameters::Ed25519)
+                }
+            }
         }
     }
 
@@ -201,10 +214,16 @@ impl InterpreterCore {
                 Ok(Some(*length))
             }
             DerivedKeyParameters::Pbkdf2 | DerivedKeyParameters::Hkdf => Ok(None),
+            DerivedKeyParameters::Ed25519 => Err(self.web_crypto_dom_error(
+                "NotSupportedError",
+                "Ed25519 does not support derived key lengths",
+            )),
             DerivedKeyParameters::AesGcm { length: None }
-            | DerivedKeyParameters::AesKw { length: None } => Err(InterpreterError::InternalError {
-                details: "missing normalized derived AES key length".to_string(),
-            }),
+            | DerivedKeyParameters::AesKw { length: None } => {
+                Err(InterpreterError::InternalError {
+                    details: "missing normalized derived AES key length".to_string(),
+                })
+            }
         }
     }
 
@@ -264,6 +283,16 @@ impl InterpreterCore {
                     length_bits: (material.len() as u32) * 8,
                 }
             }
+            DerivedKeyParameters::Ed25519 => {
+                return self
+                    .publish_web_crypto_ed25519_key(
+                        WebCryptoKeyType::Public,
+                        material,
+                        extractable,
+                        usages,
+                    )
+                    .map(|(key, _)| key);
+            }
             DerivedKeyParameters::Pbkdf2 | DerivedKeyParameters::Hkdf => {
                 self.web_crypto_validate_derivation_usages(usages)?;
                 if extractable {
@@ -282,10 +311,10 @@ impl InterpreterCore {
         self.web_crypto_require_nonempty_usages(usages)?;
         self.alloc_web_crypto_key(
             algorithm,
+            WebCryptoKeyType::Secret,
             material,
             extractable,
             usages,
-            &key_usage_names(usages),
             label.clone(),
         )
     }

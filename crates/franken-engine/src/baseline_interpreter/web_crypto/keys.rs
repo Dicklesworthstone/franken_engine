@@ -1,4 +1,4 @@
-//! WebCrypto secret keys and derivation bases. The key's immutable native
+//! WebCrypto keys and derivation bases. The key's immutable native
 //! state is authoritative; the mutable algorithm/usages views are metadata.
 
 use super::*;
@@ -14,6 +14,24 @@ pub(in crate::baseline_interpreter) const WEB_CRYPTO_USAGE_DERIVE_BITS: u8 = 32;
 pub(in crate::baseline_interpreter) const WEB_CRYPTO_USAGE_WRAP_KEY: u8 = 64;
 pub(in crate::baseline_interpreter) const WEB_CRYPTO_USAGE_UNWRAP_KEY: u8 = 128;
 
+/// Immutable authority, independent of writable CryptoKey metadata views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::baseline_interpreter) enum WebCryptoKeyType {
+    Secret,
+    Public,
+    Private,
+}
+
+impl WebCryptoKeyType {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Secret => "secret",
+            Self::Public => "public",
+            Self::Private => "private",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::baseline_interpreter) enum WebCryptoKeyAlgorithm {
     Hmac {
@@ -26,6 +44,7 @@ pub(in crate::baseline_interpreter) enum WebCryptoKeyAlgorithm {
     AesKw {
         length_bits: u32,
     },
+    Ed25519,
     Pbkdf2,
     Hkdf,
 }
@@ -35,6 +54,7 @@ pub(super) enum WebCryptoKeyKind {
     Hmac,
     AesGcm,
     AesKw,
+    Ed25519,
     Pbkdf2,
     Hkdf,
 }
@@ -52,6 +72,7 @@ pub(super) enum WebCryptoImportParameters {
     Hmac(HmacParameters),
     AesGcm,
     AesKw,
+    Ed25519,
     Pbkdf2,
     Hkdf,
 }
@@ -68,6 +89,8 @@ pub(super) struct WebCryptoJwkRestrictions {
 
 pub(super) fn recognized_jwk_algorithm(name: &str) -> &'static str {
     match name {
+        "Ed25519" => "Ed25519",
+        "EdDSA" => "EdDSA",
         "HS1" => "HS1",
         "HS256" => "HS256",
         "HS384" => "HS384",
@@ -94,6 +117,9 @@ pub(super) fn recognized_jwk_use(name: &str) -> &'static str {
 struct JsonWebKeyData {
     algorithm: Option<JsString>,
     material: Option<JsString>,
+    curve: Option<JsString>,
+    public_material: Option<JsString>,
+    private_material: Option<JsString>,
     key_type: Option<JsString>,
     intended_use: Option<JsString>,
     operations: Option<BTreeSet<JsString>>,
@@ -155,6 +181,7 @@ pub(super) fn key_jwk_algorithm(algorithm: WebCryptoKeyAlgorithm) -> Option<&'st
         WebCryptoKeyAlgorithm::AesKw { length_bits: 128 } => Some("A128KW"),
         WebCryptoKeyAlgorithm::AesKw { length_bits: 192 } => Some("A192KW"),
         WebCryptoKeyAlgorithm::AesKw { length_bits: 256 } => Some("A256KW"),
+        WebCryptoKeyAlgorithm::Ed25519 => Some("Ed25519"),
         WebCryptoKeyAlgorithm::AesGcm { .. }
         | WebCryptoKeyAlgorithm::AesKw { .. }
         | WebCryptoKeyAlgorithm::Pbkdf2
@@ -366,6 +393,9 @@ impl InterpreterCore {
                 let text = self.web_crypto_key_string(module, value, scratch)?;
                 match name {
                     "alg" => jwk.algorithm = Some(text),
+                    "crv" => jwk.curve = Some(text),
+                    "d" => jwk.private_material = Some(text),
+                    "x" => jwk.public_material = Some(text),
                     "k" => jwk.material = Some(text),
                     "kty" => jwk.key_type = Some(text),
                     "use" => jwk.intended_use = Some(text),
@@ -395,6 +425,7 @@ impl InterpreterCore {
             Some(name) if name.eq_ignore_ascii_case("HMAC") => Ok(WebCryptoKeyKind::Hmac),
             Some(name) if name.eq_ignore_ascii_case("AES-GCM") => Ok(WebCryptoKeyKind::AesGcm),
             Some(name) if name.eq_ignore_ascii_case("AES-KW") => Ok(WebCryptoKeyKind::AesKw),
+            Some(name) if name.eq_ignore_ascii_case("Ed25519") => Ok(WebCryptoKeyKind::Ed25519),
             Some(name) if name.eq_ignore_ascii_case("PBKDF2") => Ok(WebCryptoKeyKind::Pbkdf2),
             Some(name) if name.eq_ignore_ascii_case("HKDF") => Ok(WebCryptoKeyKind::Hkdf),
             _ => Err(self.web_crypto_dom_error("NotSupportedError", "Unrecognized algorithm name")),
@@ -594,6 +625,7 @@ impl InterpreterCore {
             // comes from the material; length/hash getters must not run.
             WebCryptoKeyKind::AesGcm => Ok(WebCryptoImportParameters::AesGcm),
             WebCryptoKeyKind::AesKw => Ok(WebCryptoImportParameters::AesKw),
+            WebCryptoKeyKind::Ed25519 => Ok(WebCryptoImportParameters::Ed25519),
             WebCryptoKeyKind::Pbkdf2 => Ok(WebCryptoImportParameters::Pbkdf2),
             WebCryptoKeyKind::Hkdf => Ok(WebCryptoImportParameters::Hkdf),
         }
@@ -613,10 +645,26 @@ impl InterpreterCore {
                         self.web_crypto_dom_error("DataError", "HMAC key length must not be zero")
                     );
                 }
-                self.web_crypto_validate_hmac_usages(usages)
+                self.web_crypto_validate_hmac_usages(usages)?;
             }
-            WebCryptoImportParameters::AesGcm => self.web_crypto_validate_aes_usages(usages),
-            WebCryptoImportParameters::AesKw => self.web_crypto_validate_aes_kw_usages(usages),
+            WebCryptoImportParameters::AesGcm => self.web_crypto_validate_aes_usages(usages)?,
+            WebCryptoImportParameters::AesKw => self.web_crypto_validate_aes_kw_usages(usages)?,
+            WebCryptoImportParameters::Ed25519 => {
+                return match format {
+                    "raw" | "spki" => {
+                        self.web_crypto_validate_ed25519_usages(WebCryptoKeyType::Public, usages)
+                    }
+                    "pkcs8" => {
+                        self.web_crypto_validate_ed25519_usages(WebCryptoKeyType::Private, usages)
+                    }
+                    // The presence of d selects a JWK's type after conversion.
+                    "jwk" => Ok(()),
+                    _ => Err(self.web_crypto_dom_error(
+                        "NotSupportedError",
+                        "Unsupported Ed25519 key format",
+                    )),
+                };
+            }
             WebCryptoImportParameters::Pbkdf2 | WebCryptoImportParameters::Hkdf => {
                 if format != "raw" {
                     return Err(self.web_crypto_dom_error(
@@ -631,9 +679,66 @@ impl InterpreterCore {
                         "Derivation base keys must not be extractable",
                     ));
                 }
-                Ok(())
+                return Ok(());
             }
         }
+        if !matches!(format, "raw" | "jwk") {
+            return Err(
+                self.web_crypto_dom_error("NotSupportedError", "Unsupported secret key format")
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_web_crypto_jwk_restrictions(
+        &mut self,
+        algorithm: WebCryptoKeyAlgorithm,
+        restrictions: WebCryptoJwkRestrictions,
+        extractable: bool,
+        usages: u8,
+    ) -> Result<(), InterpreterError> {
+        if restrictions.algorithm.is_some_and(|name| {
+            if algorithm == WebCryptoKeyAlgorithm::Ed25519 {
+                !matches!(name, "Ed25519" | "EdDSA")
+            } else {
+                Some(name) != key_jwk_algorithm(algorithm)
+            }
+        }) {
+            return Err(
+                self.web_crypto_dom_error("DataError", "JWK algorithm does not match the key")
+            );
+        }
+        let intended_use = match algorithm {
+            WebCryptoKeyAlgorithm::Hmac { .. } | WebCryptoKeyAlgorithm::Ed25519 => "sig",
+            WebCryptoKeyAlgorithm::AesGcm { .. } | WebCryptoKeyAlgorithm::AesKw { .. } => "enc",
+            WebCryptoKeyAlgorithm::Pbkdf2 | WebCryptoKeyAlgorithm::Hkdf => {
+                return Err(self.web_crypto_dom_error(
+                    "NotSupportedError",
+                    "Derivation base keys only support raw import",
+                ));
+            }
+        };
+        if usages != 0
+            && restrictions
+                .intended_use
+                .is_some_and(|name| name != intended_use)
+        {
+            return Err(self.web_crypto_dom_error("DataError", "JWK use does not match the key"));
+        }
+        if restrictions.duplicate_operations
+            || restrictions
+                .operations
+                .is_some_and(|operations| usages & !operations != 0)
+        {
+            return Err(self.web_crypto_dom_error(
+                "DataError",
+                "JWK key_ops do not permit the requested usages",
+            ));
+        }
+        if extractable && restrictions.extractable == Some(false) {
+            return Err(self.web_crypto_dom_error("DataError", "JWK is not extractable"));
+        }
+        Ok(())
     }
 
     /// Import already-owned native bytes without creating a guest carrier.
@@ -689,60 +794,38 @@ impl InterpreterCore {
                     length_bits: (material.len() as u32) * 8,
                 }
             }
+            WebCryptoImportParameters::Ed25519 => {
+                let mut scratch = 0;
+                let result = self.finish_web_crypto_ed25519_import(
+                    material,
+                    format,
+                    extractable,
+                    usages,
+                    &mut scratch,
+                );
+                self.json_release_temporary(scratch);
+                return result;
+            }
             // Empty passwords and input key material are valid bases.
             WebCryptoImportParameters::Pbkdf2 => WebCryptoKeyAlgorithm::Pbkdf2,
             WebCryptoImportParameters::Hkdf => WebCryptoKeyAlgorithm::Hkdf,
         };
         if let Some(restrictions) = restrictions {
-            if restrictions
-                .algorithm
-                .is_some_and(|name| Some(name) != key_jwk_algorithm(algorithm))
-            {
-                return Err(
-                    self.web_crypto_dom_error("DataError", "JWK algorithm does not match the key")
-                );
-            }
-            let intended_use = match algorithm {
-                WebCryptoKeyAlgorithm::Hmac { .. } => "sig",
-                WebCryptoKeyAlgorithm::AesGcm { .. } | WebCryptoKeyAlgorithm::AesKw { .. } => "enc",
-                WebCryptoKeyAlgorithm::Pbkdf2 | WebCryptoKeyAlgorithm::Hkdf => {
-                    return Err(self.web_crypto_dom_error(
-                        "NotSupportedError",
-                        "Derivation base keys only support raw import",
-                    ));
-                }
-            };
-            if usages != 0
-                && restrictions
-                    .intended_use
-                    .is_some_and(|name| name != intended_use)
-            {
-                return Err(
-                    self.web_crypto_dom_error("DataError", "JWK use does not match the key")
-                );
-            }
-            if restrictions.duplicate_operations
-                || restrictions
-                    .operations
-                    .is_some_and(|operations| usages & !operations != 0)
-            {
-                return Err(self.web_crypto_dom_error(
-                    "DataError",
-                    "JWK key_ops do not permit the requested usages",
-                ));
-            }
-            if extractable && restrictions.extractable == Some(false) {
-                return Err(self.web_crypto_dom_error("DataError", "JWK is not extractable"));
-            }
+            self.validate_web_crypto_jwk_restrictions(
+                algorithm,
+                restrictions,
+                extractable,
+                usages,
+            )?;
         }
         self.web_crypto_require_nonempty_usages(usages)?;
         let label = self.json_parse_context_label()?;
         let key = self.alloc_web_crypto_key(
             algorithm,
+            WebCryptoKeyType::Secret,
             material,
             extractable,
             usages,
-            &key_usage_names(usages),
             label.clone(),
         )?;
         Ok((key, label))
@@ -776,35 +859,7 @@ impl InterpreterCore {
             self.web_crypto_key_usages(module, self.arg_or_undefined(args, 4)?, scratch)?;
         let parameters = self.normalize_web_crypto_import_parameters(module, algorithm, scratch)?;
         let format = format.as_str().expect("validated KeyFormat");
-        // Preserve importKey's existing conversion and error order. The
-        // shared native finish step repeats only callback-free validation.
-        self.validate_web_crypto_import_policy(parameters, format, extractable, usages)?;
-        let material = if format == "raw" {
-            self.web_crypto_snapshot_buffer_source(&input, scratch)?
-        } else if let Some(jwk) = &jwk {
-            if jwk.key_type.as_ref().and_then(JsString::as_str) != Some("oct") {
-                return Err(self.web_crypto_dom_error("DataError", "Secret JWK kty must be oct"));
-            }
-            let Some(encoded) = jwk.material.as_ref().and_then(JsString::as_str) else {
-                return Err(
-                    self.web_crypto_dom_error("DataError", "Secret JWK requires key material")
-                );
-            };
-            self.reserve_web_crypto_key_temporary(scratch, encoded.len() as u64)?;
-            self.web_crypto_charge_bytes(encoded.len())?;
-            Zeroizing::new(
-                base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .decode(encoded)
-                    .map_err(|_| {
-                        self.web_crypto_dom_error("DataError", "Invalid JWK base64url key")
-                    })?,
-            )
-        } else {
-            return Err(
-                self.web_crypto_dom_error("NotSupportedError", "Unsupported secret key format")
-            );
-        };
-        let restrictions = jwk.map(|jwk| WebCryptoJwkRestrictions {
+        let restrictions = jwk.as_ref().map(|jwk| WebCryptoJwkRestrictions {
             algorithm: jwk
                 .algorithm
                 .as_ref()
@@ -822,6 +877,46 @@ impl InterpreterCore {
             duplicate_operations: jwk.duplicate_operations,
             extractable: jwk.extractable,
         });
+        if matches!(parameters, WebCryptoImportParameters::Ed25519)
+            && let Some(jwk) = &jwk
+        {
+            return self.finish_web_crypto_ed25519_jwk_import(
+                super::ed25519::Ed25519Jwk {
+                    key_type: jwk.key_type.as_ref().and_then(JsString::as_str),
+                    curve: jwk.curve.as_ref().and_then(JsString::as_str),
+                    public: jwk.public_material.as_ref().and_then(JsString::as_str),
+                    private: jwk.private_material.as_ref().and_then(JsString::as_str),
+                    is_private: jwk.private_material.is_some(),
+                },
+                restrictions.expect("converted JWK restrictions"),
+                extractable,
+                usages,
+                scratch,
+            );
+        }
+        // Preserve importKey's conversion and error order. Shared native
+        // finish steps repeat only callback-free policy and material checks.
+        self.validate_web_crypto_import_policy(parameters, format, extractable, usages)?;
+        let material = if let Some(jwk) = &jwk {
+            if jwk.key_type.as_ref().and_then(JsString::as_str) != Some("oct") {
+                return Err(self.web_crypto_dom_error("DataError", "Secret JWK kty must be oct"));
+            }
+            let Some(encoded) = jwk.material.as_ref().and_then(JsString::as_str) else {
+                return Err(
+                    self.web_crypto_dom_error("DataError", "Secret JWK requires key material")
+                );
+            };
+            self.reserve_web_crypto_key_temporary(scratch, encoded.len() as u64)?;
+            self.web_crypto_charge_bytes(encoded.len())?;
+            let mut material = Zeroizing::new(vec![0; encoded.len()]);
+            let decoded_length = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode_slice(encoded, material.as_mut_slice())
+                .map_err(|_| self.web_crypto_dom_error("DataError", "Invalid JWK base64url key"))?;
+            material.truncate(decoded_length);
+            material
+        } else {
+            self.web_crypto_snapshot_buffer_source(&input, scratch)?
+        };
         self.finish_web_crypto_import_key(
             parameters,
             material,
@@ -897,11 +992,10 @@ impl InterpreterCore {
                         "AES-KW key length must be 128, 192 or 256 bits",
                     ));
                 }
-                (
-                    WebCryptoKeyAlgorithm::AesKw { length_bits },
-                    length_bits,
-                    3,
-                )
+                (WebCryptoKeyAlgorithm::AesKw { length_bits }, length_bits, 3)
+            }
+            WebCryptoKeyKind::Ed25519 => {
+                return self.generate_web_crypto_ed25519_key_pair(extractable, usages, scratch);
             }
             WebCryptoKeyKind::Pbkdf2 | WebCryptoKeyKind::Hkdf => {
                 return Err(self.web_crypto_dom_error(
@@ -952,10 +1046,10 @@ impl InterpreterCore {
         mask_partial_key_byte(&mut material, length_bits);
         let key = self.alloc_web_crypto_key(
             algorithm,
+            WebCryptoKeyType::Secret,
             material,
             extractable,
             usages,
-            &key_usage_names(usages),
             label.clone(),
         )?;
         Ok((key, label))
@@ -1013,9 +1107,8 @@ impl InterpreterCore {
         }
         let data = self.arg_or_undefined(args, if verify { 3 } else { 2 })?;
         self.web_crypto_validate_buffer_source(&data)?;
-        if self.web_crypto_key_algorithm_name(module, &algorithm, scratch)?
-            != WebCryptoKeyKind::Hmac
-        {
+        let kind = self.web_crypto_key_algorithm_name(module, &algorithm, scratch)?;
+        if !matches!(kind, WebCryptoKeyKind::Hmac | WebCryptoKeyKind::Ed25519) {
             return Err(self.web_crypto_dom_error(
                 "NotSupportedError",
                 "Algorithm does not support signing or verification",
@@ -1037,6 +1130,14 @@ impl InterpreterCore {
                 "InvalidAccessError",
                 "CryptoKey does not permit this operation",
             ));
+        }
+        if kind == WebCryptoKeyKind::Ed25519 {
+            return self.web_crypto_ed25519_authenticate(
+                key,
+                signature.as_ref().map(|bytes| bytes.as_slice()),
+                &data,
+                scratch,
+            );
         }
         let WebCryptoKeyAlgorithm::Hmac { hash, .. } = algorithm else {
             return Err(self.web_crypto_dom_error(
@@ -1095,6 +1196,13 @@ impl InterpreterCore {
         if !extractable {
             return Err(
                 self.web_crypto_dom_error("InvalidAccessError", "CryptoKey is not extractable")
+            );
+        }
+        if algorithm == WebCryptoKeyAlgorithm::Ed25519 {
+            return self.export_web_crypto_ed25519_key(
+                key,
+                format.as_str().expect("validated KeyFormat"),
+                scratch,
             );
         }
         if !matches!(format.as_str(), Some("raw" | "jwk")) {

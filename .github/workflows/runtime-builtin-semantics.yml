@@ -57,6 +57,13 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git diff --exit-code
 
+      - name: Select the reference Node runtime
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+
       - name: Execute filesystem facade and callback controls on Node
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         shell: bash
@@ -125,6 +132,9 @@ jobs:
             crates/franken-engine/src/baseline_interpreter/web_crypto/aes_gcm.rs \
             crates/franken-engine/src/baseline_interpreter/web_crypto/aes_kw.rs \
             crates/franken-engine/src/crypto_key_wrap.rs \
+            crates/franken-engine/src/crypto_ed25519.rs \
+            crates/franken-engine/src/baseline_interpreter/web_crypto/ed25519.rs \
+            crates/franken-engine/src/baseline_interpreter/web_crypto/derive.rs \
             crates/franken-engine/src/baseline_interpreter/web_crypto/keys.rs \
             crates/franken-engine/src/baseline_interpreter/web_crypto/wrapping.rs \
             crates/franken-engine/src/baseline_interpreter/web_crypto/unwrapping.rs \
@@ -186,6 +196,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --no-default-features -p frankenengine-engine --lib crypto_key_wrap::tests:: \
+            -- --nocapture --test-threads=1
+          cargo test --locked --no-default-features -p frankenengine-engine --lib crypto_ed25519::tests:: \
             -- --nocapture --test-threads=1
           cargo test --locked --no-default-features -p frankenengine-engine --test web_crypto \
             -- --nocapture --test-threads=1

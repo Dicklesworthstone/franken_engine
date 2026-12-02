@@ -4898,7 +4898,9 @@ lz4_flex = { version = "0.14", optional = true }
 zstd = { version = "0.14", optional = true }
 brotli = "9.0"
 subtle = "2.6"
-ed25519-dalek = "2.0"
+ed25519-dalek = { version = "2.0", features = ["pkcs8"] }
+# Wipe the RFC 8410 codec owners and private DER scratch as well as dalek keys.
+ed25519 = { version = "2.2.3", features = ["zeroize"] }
 p256 = { version = "0.13", default-features = false, features = [
     "std",
     "ecdsa",

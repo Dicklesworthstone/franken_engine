@@ -11,7 +11,7 @@ const { spawnSync } = require('node:child_process');
 const nativePath = path.resolve(__dirname, '../crates/franken-engine/tests/web_crypto.rs');
 const native = fs.readFileSync(nativePath, 'utf8');
 const fixtures = new Map();
-for (const match of native.matchAll(/\bconst\s+([A-Z_]+):\s*&str\s*=\s*r#"([\s\S]*?)"#;/g)) {
+for (const match of native.matchAll(/\bconst\s+([A-Z0-9_]+):\s*&str\s*=\s*r#"([\s\S]*?)"#;/g)) {
   fixtures.set(match[1], match[2]);
 }
 const helpers = fixtures.get('JS_HELPERS');
@@ -63,6 +63,11 @@ const cases = [
   ['AES_KW_POLICY', ['AES-KW rejects tampering invalid lengths and unauthorized key usage']],
   ['AES_KW_PRIVATE_JWK', ['AES-KW aligns private JWK serialization without exposing plaintext to guest hooks']],
   ['AES_KW_NORMALIZATION', ['AES-KW normalizes only its registered parameters and snapshots ciphertext']],
+  ['ED25519_VECTORS', ['Ed25519 matches RFC8032 signatures across raw and DER key formats']],
+  ['ED25519_KEY_FORMATS', ['Ed25519 raw SPKI PKCS8 and JWK keys retain native type usages and extractability']],
+  ['ED25519_POLICY', ['Ed25519 validates key material formats and independent public private authority']],
+  ['ED25519_WRAPPING', ['Ed25519 keys wrap and unwrap through authenticated AES formats without guest plaintext hooks']],
+  ['ED25519_SNAPSHOTS', ['Ed25519 snapshots native inputs and preserves normalization and rejection identity']],
   ['PBKDF_VECTORS', ['PBKDF2 independent vectors cover every hash empty inputs and multiple blocks']],
   ['HKDF_VECTORS', ['HKDF RFC5869 and independent hash vectors cover empty inputs and expansion limit']],
   ['KDF_KEY_LIFECYCLE', ['KDF raw-only base keys preserve private material usages and clone identity']],
@@ -88,7 +93,10 @@ function run(name, body, expected, goal = 'commonjs') {
   passed++;
   console.log('PASS reference ' + name);
 }
-for (const [name, expected] of cases) run(name, fixtures.get(name), expected);
+for (const [name, expected] of cases) {
+  const prefix = name.startsWith('ED25519_') ? fixtures.get('ED25519_HELPERS') + '\n' : '';
+  run(name, prefix + fixtures.get(name), expected);
+}
 
 run('GENERATED_HMAC_MATERIAL', fixtures.get('GENERATED_HMAC_MATERIAL') +
   '\ngeneratedHmacMaterial().then(() => console.log("HMAC key generation shape"));',
@@ -101,6 +109,11 @@ run('GENERATED_AES_MATERIAL', fixtures.get('GENERATED_AES_MATERIAL') +
 run('GENERATED_AES_KW_MATERIAL', fixtures.get('GENERATED_AES_KW_MATERIAL') +
   '\ngeneratedAesKwMaterial().then(() => console.log("AES-KW generation and private roundtrip"));',
   ['AES-KW generation and private roundtrip']);
+
+run('GENERATED_ED25519_MATERIAL', fixtures.get('ED25519_HELPERS') + '\n' +
+  fixtures.get('GENERATED_ED25519_MATERIAL') +
+  '\ngeneratedEd25519Material().then(() => console.log("Ed25519 key pair generation and private roundtrip"));',
+  ['Ed25519 key pair generation and private roundtrip']);
 
 for (const [name, goal] of [['MODULE_CJS', 'commonjs'], ['MODULE_ESM', 'module']]) {
   const source = fixtures.get(name) + '\n' + fixtures.get('MODULE_IDENTITIES') +

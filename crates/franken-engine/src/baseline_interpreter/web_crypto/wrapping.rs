@@ -6,7 +6,9 @@
 //! or alter the wrapped key's authority.
 
 use super::aes_gcm::AesGcmParameters;
-use super::keys::{WEB_CRYPTO_USAGE_WRAP_KEY, WebCryptoKeyKind, key_jwk_algorithm, key_usage_names};
+use super::keys::{
+    WEB_CRYPTO_USAGE_WRAP_KEY, WebCryptoKeyKind, key_jwk_algorithm, key_usage_names,
+};
 use super::*;
 use base64::Engine as _;
 
@@ -85,6 +87,14 @@ impl InterpreterCore {
         if !extractable {
             return Err(
                 self.web_crypto_dom_error("InvalidAccessError", "CryptoKey is not extractable")
+            );
+        }
+        if algorithm == WebCryptoKeyAlgorithm::Ed25519 {
+            return self.web_crypto_ed25519_export_bytes(
+                key,
+                format.as_str().expect("validated KeyFormat"),
+                pad_jwk,
+                scratch,
             );
         }
         if !matches!(format.as_str(), Some("raw" | "jwk")) {

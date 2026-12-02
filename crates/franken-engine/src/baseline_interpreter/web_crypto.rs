@@ -11,10 +11,11 @@ use sha2::Sha384;
 mod aes_gcm;
 mod aes_kw;
 mod derive;
+mod ed25519;
 mod keys;
 mod unwrapping;
 mod wrapping;
-pub(super) use keys::WebCryptoKeyAlgorithm;
+pub(super) use keys::{WebCryptoKeyAlgorithm, WebCryptoKeyType};
 
 const CRYPTO_SINGLETON: &str = "\0franken-engine/web-crypto";
 const SUBTLE_SINGLETON: &str = "\0franken-engine/subtle-crypto";
@@ -357,6 +358,7 @@ impl InterpreterCore {
                         });
                     };
                     let Some(CryptoObjectState::WebCryptoKey {
+                        key_type,
                         extractable,
                         algorithm_object,
                         usages_object,
@@ -369,7 +371,7 @@ impl InterpreterCore {
                         });
                     };
                     Ok(match property {
-                        "key-type" => Value::str("secret"),
+                        "key-type" => Value::str(key_type.name()),
                         "key-extractable" => Value::Bool(*extractable),
                         "key-algorithm" => Value::Object(*algorithm_object),
                         "key-usages" => Value::Object(*usages_object),
@@ -746,10 +748,10 @@ impl InterpreterCore {
     fn alloc_web_crypto_key(
         &mut self,
         algorithm: WebCryptoKeyAlgorithm,
+        key_type: WebCryptoKeyType,
         material: Zeroizing<Vec<u8>>,
         extractable: bool,
         usages: u8,
-        usage_names: &[String],
         label: Label,
     ) -> Result<Value, InterpreterError> {
         let pins = self.gc_pin_network_values(std::iter::empty());
@@ -771,14 +773,19 @@ impl InterpreterCore {
                     .alloc_object_with_properties(&[
                         (
                             "name",
-                            Value::str(if matches!(algorithm, WebCryptoKeyAlgorithm::AesKw { .. }) {
-                                "AES-KW"
-                            } else {
-                                "AES-GCM"
-                            }),
+                            Value::str(
+                                if matches!(algorithm, WebCryptoKeyAlgorithm::AesKw { .. }) {
+                                    "AES-KW"
+                                } else {
+                                    "AES-GCM"
+                                },
+                            ),
                         ),
                         ("length", Value::Int(i64::from(length_bits))),
                     ])?,
+                WebCryptoKeyAlgorithm::Ed25519 => {
+                    self.alloc_object_with_properties(&[("name", Value::str("Ed25519"))])?
+                }
                 WebCryptoKeyAlgorithm::Pbkdf2 | WebCryptoKeyAlgorithm::Hkdf => {
                     let name = if algorithm == WebCryptoKeyAlgorithm::Pbkdf2 {
                         "PBKDF2"
@@ -790,7 +797,7 @@ impl InterpreterCore {
             };
             self.gc_pin_network_values([Value::Object(algorithm_object)]);
             self.join_object_mutation_label(algorithm_object, &label)?;
-            let usage_values: Vec<Value> = usage_names
+            let usage_values: Vec<Value> = keys::key_usage_names(usages)
                 .iter()
                 .map(|name| Value::str(name.as_str()))
                 .collect();
@@ -804,6 +811,7 @@ impl InterpreterCore {
             self.join_object_mutation_label(key, &label)?;
             let state = CryptoObjectState::WebCryptoKey {
                 algorithm,
+                key_type,
                 material,
                 extractable,
                 usages,
@@ -848,6 +856,7 @@ impl InterpreterCore {
             self.web_crypto_charge_bytes(material_length)?;
             let Some(CryptoObjectState::WebCryptoKey {
                 algorithm,
+                key_type,
                 material,
                 extractable,
                 usages,
@@ -863,34 +872,15 @@ impl InterpreterCore {
             // Serialize the internal algorithm and policy, not mutable cached
             // metadata or user-added properties. Material remains opaque even
             // for a non-extractable key and is zeroized with the clone's state.
-            let mut names = Vec::new();
-            if usages & keys::WEB_CRYPTO_USAGE_ENCRYPT != 0 {
-                names.push("encrypt".to_string());
-            }
-            if usages & keys::WEB_CRYPTO_USAGE_DECRYPT != 0 {
-                names.push("decrypt".to_string());
-            }
-            if usages & keys::WEB_CRYPTO_USAGE_SIGN != 0 {
-                names.push("sign".to_string());
-            }
-            if usages & keys::WEB_CRYPTO_USAGE_VERIFY != 0 {
-                names.push("verify".to_string());
-            }
-            if usages & keys::WEB_CRYPTO_USAGE_DERIVE_KEY != 0 {
-                names.push("deriveKey".to_string());
-            }
-            if usages & keys::WEB_CRYPTO_USAGE_DERIVE_BITS != 0 {
-                names.push("deriveBits".to_string());
-            }
-            if usages & keys::WEB_CRYPTO_USAGE_WRAP_KEY != 0 {
-                names.push("wrapKey".to_string());
-            }
-            if usages & keys::WEB_CRYPTO_USAGE_UNWRAP_KEY != 0 {
-                names.push("unwrapKey".to_string());
-            }
             let label = lifecycle_label.join(context);
-            let Value::Object(clone) =
-                self.alloc_web_crypto_key(algorithm, material, extractable, usages, &names, label)?
+            let Value::Object(clone) = self.alloc_web_crypto_key(
+                algorithm,
+                key_type,
+                material,
+                extractable,
+                usages,
+                label,
+            )?
             else {
                 unreachable!("native CryptoKey allocation")
             };
@@ -1227,10 +1217,10 @@ mod resource_tests {
                     hash: WebCryptoHash::Sha256,
                     length_bits: 256,
                 },
+                WebCryptoKeyType::Secret,
                 Zeroizing::new(vec![0x42; 32]),
                 false,
                 keys::WEB_CRYPTO_USAGE_SIGN,
-                &["sign".to_string()],
                 Label::Public,
             )
             .unwrap()

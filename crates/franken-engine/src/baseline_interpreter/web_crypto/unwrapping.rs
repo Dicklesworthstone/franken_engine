@@ -417,6 +417,9 @@ impl<'de> Deserialize<'de> for PrivatePrimes {
 struct PrivateJwk {
     algorithm: Option<PrivateText>,
     material: Option<PrivateText>,
+    curve: Option<PrivateText>,
+    public_material: Option<PrivateText>,
+    private_material: Option<PrivateText>,
     key_type: Option<PrivateText>,
     intended_use: Option<PrivateText>,
     operations: Option<PrivateOperations>,
@@ -467,6 +470,9 @@ impl<'de> Deserialize<'de> for PrivateJwk {
                         }
                         match name {
                             "alg" => jwk.algorithm = Some(value),
+                            "crv" => jwk.curve = Some(value),
+                            "d" => jwk.private_material = Some(value),
+                            "x" => jwk.public_material = Some(value),
                             "k" => jwk.material = Some(value),
                             "kty" => jwk.key_type = Some(value),
                             "use" => jwk.intended_use = Some(value),
@@ -525,7 +531,7 @@ impl InterpreterCore {
         extractable: bool,
         usages: u8,
         scratch: &mut u64,
-    ) -> Result<(Zeroizing<Vec<u8>>, WebCryptoJwkRestrictions), InterpreterError> {
+    ) -> Result<(Value, Label), InterpreterError> {
         // Admit the worst-case retained string/set overhead before serde can
         // allocate. Unknown JSON values are skipped, not materialized. Include
         // comparison work for key_ops duplicate detection before parsing too.
@@ -563,24 +569,6 @@ impl InterpreterCore {
         {
             return Err(self.web_crypto_dom_error("DataError", "Invalid wrapped JWK key"));
         }
-        // JSON and dictionary conversion precede import, while the import
-        // algorithm's usage policy precedes kty and material validation.
-        self.validate_web_crypto_import_policy(parameters, "jwk", extractable, usages)?;
-        if jwk.key_type.as_ref().and_then(PrivateText::as_str) != Some("oct") {
-            return Err(self.web_crypto_dom_error("DataError", "Secret JWK kty must be oct"));
-        }
-        let Some(encoded) = jwk.material.as_ref().and_then(PrivateText::as_str) else {
-            return Err(self.web_crypto_dom_error("DataError", "Secret JWK requires key material"));
-        };
-        self.reserve_web_crypto_key_temporary(scratch, encoded.len() as u64)?;
-        self.web_crypto_charge_bytes(encoded.len())?;
-        // Own the decode destination before parsing so malformed base64 also
-        // wipes any partial key bytes written before the decoder reports error.
-        let mut material = Zeroizing::new(vec![0; encoded.len()]);
-        let decoded_length = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode_slice(encoded, material.as_mut_slice())
-            .map_err(|_| self.web_crypto_dom_error("DataError", "Invalid JWK base64url key"))?;
-        material.truncate(decoded_length);
         let restrictions = WebCryptoJwkRestrictions {
             algorithm: jwk
                 .algorithm
@@ -599,7 +587,47 @@ impl InterpreterCore {
                 .is_some_and(|operations| operations.duplicate),
             extractable: jwk.extractable,
         };
-        Ok((material, restrictions))
+        if matches!(parameters, WebCryptoImportParameters::Ed25519) {
+            return self.finish_web_crypto_ed25519_jwk_import(
+                super::ed25519::Ed25519Jwk {
+                    key_type: jwk.key_type.as_ref().and_then(PrivateText::as_str),
+                    curve: jwk.curve.as_ref().and_then(PrivateText::as_str),
+                    public: jwk.public_material.as_ref().and_then(PrivateText::as_str),
+                    private: jwk.private_material.as_ref().and_then(PrivateText::as_str),
+                    is_private: jwk.private_material.is_some(),
+                },
+                restrictions,
+                extractable,
+                usages,
+                scratch,
+            );
+        }
+        // JSON and dictionary conversion precede import, while the import
+        // algorithm's usage policy precedes kty and material validation.
+        self.validate_web_crypto_import_policy(parameters, "jwk", extractable, usages)?;
+        if jwk.key_type.as_ref().and_then(PrivateText::as_str) != Some("oct") {
+            return Err(self.web_crypto_dom_error("DataError", "Secret JWK kty must be oct"));
+        }
+        let Some(encoded) = jwk.material.as_ref().and_then(PrivateText::as_str) else {
+            return Err(self.web_crypto_dom_error("DataError", "Secret JWK requires key material"));
+        };
+        self.reserve_web_crypto_key_temporary(scratch, encoded.len() as u64)?;
+        self.web_crypto_charge_bytes(encoded.len())?;
+        // Own the decode destination before parsing so malformed base64 also
+        // wipes any partial key bytes written before the decoder reports error.
+        let mut material = Zeroizing::new(vec![0; encoded.len()]);
+        let decoded_length = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode_slice(encoded, material.as_mut_slice())
+            .map_err(|_| self.web_crypto_dom_error("DataError", "Invalid JWK base64url key"))?;
+        material.truncate(decoded_length);
+        self.finish_web_crypto_import_key(
+            parameters,
+            material,
+            "jwk",
+            Some(restrictions),
+            extractable,
+            usages,
+        )
     }
 
     pub(super) fn prepare_web_crypto_unwrap_key(
@@ -645,37 +673,23 @@ impl InterpreterCore {
 
         // Authentication completes before a key parser or publication runs.
         // A failed tag never releases a plaintext carrier to the guest.
-        let plaintext = self.web_crypto_wrapping_bytes(key, &parameters, &wrapped, true, scratch)?;
+        let plaintext =
+            self.web_crypto_wrapping_bytes(key, &parameters, &wrapped, true, scratch)?;
         let format = format.as_str().expect("validated KeyFormat");
-        let (material, restrictions) = match format {
-            "raw" => (plaintext, None),
-            "jwk" => {
-                let (material, restrictions) = self.web_crypto_private_jwk(
-                    &plaintext,
-                    imported_parameters,
-                    extractable,
-                    usages,
-                    scratch,
-                )?;
-                (material, Some(restrictions))
-            }
-            _ => {
-                self.validate_web_crypto_import_policy(
-                    imported_parameters,
-                    format,
-                    extractable,
-                    usages,
-                )?;
-                return Err(
-                    self.web_crypto_dom_error("NotSupportedError", "Unsupported secret key format")
-                );
-            }
-        };
+        if format == "jwk" {
+            return self.web_crypto_private_jwk(
+                &plaintext,
+                imported_parameters,
+                extractable,
+                usages,
+                scratch,
+            );
+        }
         self.finish_web_crypto_import_key(
             imported_parameters,
-            material,
+            plaintext,
             format,
-            restrictions,
+            None,
             extractable,
             usages,
         )

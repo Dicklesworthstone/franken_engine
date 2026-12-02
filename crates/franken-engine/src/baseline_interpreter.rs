@@ -1264,6 +1264,7 @@ enum CryptoObjectState {
     /// Web Crypto policy and key material stay outside guest-visible metadata.
     WebCryptoKey {
         algorithm: web_crypto::WebCryptoKeyAlgorithm,
+        key_type: web_crypto::WebCryptoKeyType,
         material: Zeroizing<Vec<u8>>,
         extractable: bool,
         usages: u8,

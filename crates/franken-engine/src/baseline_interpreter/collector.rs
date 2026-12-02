@@ -2822,6 +2822,7 @@ mod tests {
                     hash: web_crypto::WebCryptoHash::Sha256,
                     length_bits: 256,
                 },
+                key_type: web_crypto::WebCryptoKeyType::Secret,
                 material: Zeroizing::new(vec![0x42; 32]),
                 extractable: false,
                 usages: 0,

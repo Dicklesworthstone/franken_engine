@@ -3989,3 +3989,599 @@ fn explicit_digest_receiver_provenance_reaches_the_private_completion_task() {
         }));
     }
 }
+
+const ED25519_HELPERS: &str = r#"
+const edSeed = '9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60';
+const edPublic = 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a';
+const edSignature = 'e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b';
+const edPkcs8Prefix = '302e020100300506032b657004220420';
+const edSpkiPrefix = '302a300506032b6570032100';
+function edBase64url(value) {
+  let text = '';
+  for (const byte of new Uint8Array(value)) text += String.fromCharCode(byte);
+  return btoa(text).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function edJwk(isPrivate) {
+  const key = {kty:'OKP',crv:'Ed25519',x:edBase64url(unhex(edPublic)),ext:true,
+    key_ops:isPrivate ? ['sign'] : ['verify']};
+  if (isPrivate) key.d = edBase64url(unhex(edSeed));
+  return key;
+}
+async function edKeys(extractable = true) {
+  return {
+    privateKey: await crypto.subtle.importKey('pkcs8',unhex(edPkcs8Prefix + edSeed),'Ed25519',extractable,['sign']),
+    publicKey: await crypto.subtle.importKey('raw',unhex(edPublic),'Ed25519',extractable,['verify'])
+  };
+}
+"#;
+
+fn ed25519_public_case(source: &str, expected: &[&str]) {
+    public_case(&format!("{ED25519_HELPERS}\n{source}"), expected);
+}
+
+const ED25519_VECTORS: &str = r#"
+(async function () {
+  const vectors = [
+    [edSeed,edPublic,'',edSignature],
+    ['4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb',
+     '3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c','72',
+     '92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00'],
+    ['c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7',
+     'fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025','af82',
+     '6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a'],
+    ['833fe62409237b9d62ec77587520911e9a759cec1d19755b7da901b96dca3d42',
+     'ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf',
+     'ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f',
+     'dc2a4459e7369633a52b1bf277839a00201009a3efbf3ecb69bea2186c26b58909351fc9ac90b3ecfdfbc7c66431e0303dca179c138ac17ad9bef1177331a704']
+  ];
+  for (const [seed,publicBytes,message,signature] of vectors) {
+    const privateKey = await crypto.subtle.importKey('pkcs8',unhex(edPkcs8Prefix + seed),'eD25519',false,['sign']);
+    const publicKey = await crypto.subtle.importKey('raw',unhex(publicBytes),'Ed25519',true,['verify']);
+    check(privateKey.type === 'private' && publicKey.type === 'public','native asymmetric key types');
+    check(privateKey.algorithm.name === 'Ed25519' && Object.keys(privateKey.algorithm).join(',') === 'name',
+      'Ed25519 has no caller-selected hash or curve parameters');
+    const signed = await Reflect.apply(crypto.subtle.sign,crypto.subtle,['Ed25519',privateKey,unhex(message)]);
+    check(signed instanceof ArrayBuffer && signed.byteLength === 64 && hex(signed) === signature,'RFC8032 signing known answer');
+    check(await crypto.subtle.verify.call(crypto.subtle,'Ed25519',publicKey,unhex(signature),unhex(message)),
+      'RFC8032 independent signature verifies');
+    const publicDer = await crypto.subtle.exportKey('spki',publicKey);
+    check(hex(publicDer) === edSpkiPrefix + publicBytes,'public DER contains the exact published public key');
+    const reconstructed = await crypto.subtle.importKey('spki',publicDer,'Ed25519',false,['verify']);
+    check(await crypto.subtle.verify('Ed25519',reconstructed,signed,unhex(message)),'SPKI key is functional');
+    check(!await crypto.subtle.verify('Ed25519',publicKey,signed,unhex(message + '00')),'changed message is rejected');
+    const corrupt = new Uint8Array(signed); corrupt[0] ^= 1;
+    check(!await crypto.subtle.verify('Ed25519',publicKey,corrupt,unhex(message)),'changed signature is rejected');
+    for (const length of [0,1,32,63,65,128]) {
+      check(await crypto.subtle.verify('Ed25519',publicKey,new Uint8Array(length),unhex(message)) === false,
+        'malformed signature length returns false instead of rejecting');
+    }
+  }
+  console.log('Ed25519 matches RFC8032 signatures across raw and DER key formats');
+})();
+"#;
+
+#[test]
+fn ed25519_matches_rfc8032_signing_and_verification_vectors() {
+    ed25519_public_case(
+        ED25519_VECTORS,
+        &["Ed25519 matches RFC8032 signatures across raw and DER key formats"],
+    );
+}
+
+const ED25519_KEY_FORMATS: &str = r#"
+(async function () {
+  const subtle = crypto.subtle, keys = await edKeys();
+  for (const isPrivate of [false,true]) {
+    const source = isPrivate ? keys.privateKey : keys.publicKey;
+    const jwk = await subtle.exportKey('jwk',source);
+    check(jwk.kty === 'OKP' && jwk.crv === 'Ed25519' && jwk.x === edBase64url(unhex(edPublic)) &&
+      jwk.ext === true && jwk.key_ops.join(',') === (isPrivate ? 'sign' : 'verify'),'OKP JWK metadata');
+    check(jwk.alg === 'Ed25519','canonical JWK algorithm identifier');
+    check(isPrivate ? jwk.d === edBase64url(unhex(edSeed)) : !('d' in jwk),'private bytes appear only in private JWK exports');
+    for (const format of isPrivate ? ['pkcs8','jwk'] : ['raw','spki','jwk']) {
+      const material = await subtle.exportKey(format,source);
+      const restored = await subtle.importKey(format,material,'Ed25519',true,isPrivate ? ['sign','sign'] : ['verify','verify']);
+      const clone = structuredClone(restored);
+      check(clone !== restored && clone instanceof CryptoKey && clone.type === source.type &&
+        clone.usages.join(',') === source.usages.join(',') && clone.algorithm.name === 'Ed25519','clone preserves native key type and policy');
+      if (isPrivate) {
+        check(hex(await subtle.exportKey('pkcs8',clone)) === edPkcs8Prefix + edSeed,'version-zero private DER roundtrip');
+        check(hex(await subtle.sign('Ed25519',clone,new Uint8Array())) === edSignature,'imported private key signs');
+      } else {
+        check(hex(await subtle.exportKey('raw',clone)) === edPublic,'public bytes roundtrip');
+        check(await subtle.verify('Ed25519',clone,unhex(edSignature),new Uint8Array()),'imported public key verifies');
+      }
+    }
+    Object.defineProperty(source,'type',{value:isPrivate ? 'public' : 'private'});
+    Object.defineProperty(source,'extractable',{value:false});
+    source.algorithm.name = 'HMAC'; source.usages.length = 0;
+    const restored = structuredClone(source);
+    check(restored.type === (isPrivate ? 'private' : 'public') && restored.extractable &&
+      restored.algorithm.name === 'Ed25519' && restored.usages.join(',') === (isPrivate ? 'sign' : 'verify'),
+      'mutable metadata cannot change native asymmetric authority');
+  }
+  for (const format of ['raw','spki','jwk']) {
+    const material = format === 'raw' ? unhex(edPublic) :
+      format === 'spki' ? unhex(edSpkiPrefix + edPublic) : edJwk(false);
+    const publicKey = await subtle.importKey(format,material,'Ed25519',true,[]);
+    check(publicKey.type === 'public' && publicKey.usages.length === 0,'public imports may have no usages');
+    check(hex(await subtle.exportKey('raw',structuredClone(publicKey))) === edPublic,'empty-usage public key can be cloned and exported');
+  }
+  const nonextractable = await edKeys(false);
+  for (const key of [nonextractable.privateKey,nonextractable.publicKey]) {
+    const clone = structuredClone(key);
+    check(!clone.extractable,'clone cannot grant extractability');
+    await rejectsCrypto(() => subtle.exportKey('jwk',clone),'InvalidAccessError','nonextractable key export');
+  }
+  check(hex(await subtle.sign('Ed25519',nonextractable.privateKey,new Uint8Array())) === edSignature,
+    'nonextractable private keys remain useful');
+  console.log('Ed25519 raw SPKI PKCS8 and JWK keys retain native type usages and extractability');
+})();
+"#;
+
+#[test]
+fn ed25519_key_formats_and_clones_preserve_native_authority() {
+    ed25519_public_case(
+        ED25519_KEY_FORMATS,
+        &["Ed25519 raw SPKI PKCS8 and JWK keys retain native type usages and extractability"],
+    );
+}
+
+const ED25519_POLICY: &str = r#"
+(async function () {
+  const subtle = crypto.subtle, keys = await edKeys(), empty = new Uint8Array();
+  for (const [format,key] of [['spki',keys.privateKey],['pkcs8',keys.publicKey]]) {
+    await rejectsCrypto(() => subtle.exportKey(format,key),'InvalidAccessError','format must match native key type');
+  }
+  for (const length of [0,31,33,64]) {
+    await rejectsCrypto(() => subtle.importKey('raw',new Uint8Array(length),'Ed25519',true,['verify']),
+      'DataError','raw public key length');
+  }
+  for (const [format,data,usages] of [
+    ['raw',unhex(edPublic),['sign']],['spki',unhex(edSpkiPrefix + edPublic),['sign']],
+    ['pkcs8',unhex(edPkcs8Prefix + edSeed),['verify']],
+  ]) {
+    await rejectsCrypto(() => subtle.importKey(format,data,'Ed25519',true,usages),'SyntaxError','key type usage restriction');
+  }
+  for (const usages of [[],['verify'],['deriveBits'],['sign','encrypt']]) {
+    await rejectsCrypto(() => subtle.generateKey('Ed25519',true,usages),'SyntaxError','invalid key pair usages');
+  }
+  await rejectsCrypto(() => subtle.importKey('pkcs8',unhex(edPkcs8Prefix + edSeed),'Ed25519',true,[]),
+    'SyntaxError','private keys require a usage');
+  for (const changes of [
+    {kty:'EC'},{crv:'X25519'},{alg:'HS256'},{use:'enc'},{key_ops:['verify']},{ext:false},
+    {x:edBase64url(new Uint8Array(31))},{d:edBase64url(new Uint8Array(31))},
+    {x:edBase64url(new Uint8Array(32))},
+  ]) {
+    const jwk = Object.assign(edJwk(true),changes);
+    await rejectsCrypto(() => subtle.importKey('jwk',jwk,'Ed25519',true,['sign']),
+      'DataError','invalid private JWK material or policy');
+  }
+  for (const alg of ['Ed25519','EdDSA']) {
+    const jwk = edJwk(true); jwk.alg = alg;
+    const key = await subtle.importKey('jwk',jwk,'Ed25519',true,['sign']);
+    check(hex(await subtle.sign('Ed25519',key,empty)) === edSignature,'registered JWK aliases import');
+  }
+  for (const [format,data] of [
+    ['spki','302a300506032b6571032100' + edPublic],
+    ['spki','302c300706032b65700500032100' + edPublic],
+    ['pkcs8','3030020100300706032b6570050004220420' + edSeed],
+    ['pkcs8','302c020100300506032b65700420' + edSeed],
+  ]) {
+    await rejectsCrypto(() => subtle.importKey(format,unhex(data),'Ed25519',true,
+      format === 'pkcs8' ? ['sign'] : ['verify']),'DataError','invalid Ed25519 DER structure');
+  }
+  for (const fill of [0,255]) {
+    const bytes = new Uint8Array(32); bytes.fill(fill);
+    const publicKey = await subtle.importKey('raw',bytes,'Ed25519',true,['verify']);
+    check(hex(await subtle.exportKey('raw',publicKey)) === hex(bytes),'public encodings are preserved at import');
+    check(await subtle.verify('Ed25519',publicKey,new Uint8Array(64),empty) === false,
+      'invalid point or signature is a failed verification');
+  }
+  Object.defineProperty(keys.publicKey,'type',{value:'private'});
+  keys.publicKey.usages.push('sign');
+  Object.defineProperty(keys.privateKey,'type',{value:'public'});
+  keys.privateKey.usages.push('verify');
+  await rejectsCrypto(() => subtle.sign('Ed25519',keys.publicKey,empty),'InvalidAccessError','forged public metadata cannot sign');
+  await rejectsCrypto(() => subtle.verify('Ed25519',keys.privateKey,unhex(edSignature),empty),
+    'InvalidAccessError','forged private metadata cannot verify');
+  const hmac = await subtle.importKey('raw',new Uint8Array([1]),{name:'HMAC',hash:'SHA-256'},true,['sign']);
+  await rejectsCrypto(() => subtle.sign('Ed25519',hmac,empty),'InvalidAccessError','secret keys cannot become asymmetric keys');
+  await rejectsCrypto(() => subtle.sign('HMAC',keys.privateKey,empty),'InvalidAccessError','private keys cannot become HMAC keys');
+  await rejectsCrypto(() => subtle.encrypt('Ed25519',keys.publicKey,empty),'NotSupportedError','Ed25519 is not a cipher');
+  console.log('Ed25519 validates key material formats and independent public private authority');
+})();
+"#;
+
+#[test]
+fn ed25519_key_policy_rejects_invalid_material_and_forged_authority() {
+    ed25519_public_case(
+        ED25519_POLICY,
+        &["Ed25519 validates key material formats and independent public private authority"],
+    );
+}
+
+const ED25519_WRAPPING: &str = r#"
+(async function () {
+  const subtle = crypto.subtle, keys = await edKeys(), empty = new Uint8Array();
+  for (const name of ['AES-GCM','AES-KW']) {
+    const wrapper = await subtle.importKey('raw',new Uint8Array(32),name,false,['wrapKey','unwrapKey']);
+    const params = name === 'AES-GCM' ? {name,iv:new Uint8Array(12)} : name;
+    for (const [source,formats,usage] of [
+      [keys.privateKey,['pkcs8','jwk'],'sign'],[keys.publicKey,['raw','spki','jwk'],'verify']
+    ]) {
+      for (const format of formats) {
+        if (name === 'AES-KW' && format === 'spki') {
+          await rejectsCrypto(() => subtle.wrapKey(format,source,wrapper,params),'OperationError','KW does not pad binary SPKI');
+          continue;
+        }
+        const wrapped = await subtle.wrapKey(format,source,wrapper,params);
+        const restored = await subtle.unwrapKey(format,wrapped,structuredClone(wrapper),params,'Ed25519',false,[usage]);
+        check(restored.type === source.type && restored.algorithm.name === 'Ed25519' &&
+          !restored.extractable && restored.usages.join(',') === usage,'unwrapped asymmetric native policy');
+        if (usage === 'sign') check(hex(await subtle.sign('Ed25519',restored,empty)) === edSignature,'unwrapped private seed signs');
+        else check(await subtle.verify('Ed25519',restored,unhex(edSignature),empty),'unwrapped public key verifies');
+        await rejectsCrypto(() => subtle.exportKey('jwk',restored),'InvalidAccessError','unwrap cannot grant extractability');
+        if (usage === 'verify') {
+          const passive = await subtle.unwrapKey(format,wrapped,wrapper,params,'Ed25519',true,[]);
+          check(passive.type === 'public' && passive.usages.length === 0 &&
+            hex(await subtle.exportKey('raw',passive)) === edPublic,'unwrapped public keys may have no usages');
+        }
+      }
+    }
+    const wrapped = new Uint8Array(await subtle.wrapKey('pkcs8',keys.privateKey,wrapper,params));
+    wrapped[0] ^= 1;
+    await rejectsCrypto(() => subtle.unwrapKey('pkcs8',wrapped,wrapper,params,'Ed25519',true,['verify']),
+      'OperationError','authentication precedes private import policy');
+  }
+  const wrapper = await subtle.importKey('raw',new Uint8Array(16),'AES-GCM',false,['wrapKey','unwrapKey']);
+  const params = {name:'AES-GCM',iv:new Uint8Array(12)};
+  const parse = JSON.parse, stringify = JSON.stringify, importKey = subtle.importKey, exportKey = subtle.exportKey;
+  const poison = () => { throw new Error('private Ed25519 material reached guest serialization'); };
+  JSON.parse = poison; JSON.stringify = poison; subtle.importKey = poison; subtle.exportKey = poison;
+  Object.defineProperty(Object.prototype,'toJSON',{configurable:true,get:poison});
+  let restored;
+  try {
+    const wrapped = await subtle.wrapKey('jwk',structuredClone(keys.privateKey),wrapper,params);
+    restored = await subtle.unwrapKey('jwk',wrapped,wrapper,params,'Ed25519',false,['sign']);
+  } finally {
+    JSON.parse = parse; JSON.stringify = stringify; subtle.importKey = importKey; subtle.exportKey = exportKey;
+    delete Object.prototype.toJSON;
+  }
+  check(hex(await subtle.sign('Ed25519',restored,empty)) === edSignature,'private JWK roundtrip bypasses guest hooks');
+  console.log('Ed25519 keys wrap and unwrap through authenticated AES formats without guest plaintext hooks');
+})();
+"#;
+
+#[test]
+fn ed25519_wrapping_restores_native_keys_without_exposing_private_material() {
+    ed25519_public_case(
+        ED25519_WRAPPING,
+        &[
+            "Ed25519 keys wrap and unwrap through authenticated AES formats without guest plaintext hooks",
+        ],
+    );
+}
+
+const ED25519_SNAPSHOTS: &str = r#"
+(async function () {
+  const subtle = crypto.subtle, events = [];
+  const algorithm = {
+    get name(){events.push('name');return 'eD25519';},
+    get hash(){throw new Error('Ed25519 hash getter');},
+    get namedCurve(){throw new Error('Ed25519 curve getter');},
+    get context(){throw new Error('Ed25519 context getter');}
+  };
+  const backing = new Uint8Array(52); backing.set(unhex(edPkcs8Prefix + edSeed),2);
+  const pending = subtle.importKey('pkcs8',new DataView(backing.buffer,2,48),algorithm,true,['sign']);
+  backing.fill(255);
+  const key = await pending;
+  check(events.join(',') === 'name','Ed25519 only normalizes registered algorithm parameters');
+  check(hex(await subtle.exportKey('pkcs8',key)) === edPkcs8Prefix + edSeed,'import snapshots exact view before returning');
+  const message = new Uint8Array([72]), original = message.slice();
+  events.length = 0;
+  const signed = subtle.sign(algorithm,key,message); message[0] ^= 1;
+  const signature = new Uint8Array(await signed);
+  check(events.join(',') === 'name','sign uses name-only normalization');
+  const publicKey = await subtle.importKey('raw',unhex(edPublic),'Ed25519',true,['verify']);
+  const good = subtle.verify('Ed25519',publicKey,signature,original);
+  signature.fill(0); original.fill(0);
+  check(await good === true,'verify snapshots signature and message before returning');
+  const marker = {identity:'Ed25519-conversion'};
+  await subtle.sign({get name(){throw marker;}},key,new Uint8Array()).then(
+    () => {throw new Error('throwing algorithm fulfilled');},
+    error => check(error === marker,'Ed25519 preserves thrown getter identity')
+  );
+  const jwk = edJwk(true);
+  const imported = subtle.importKey('jwk',jwk,'Ed25519',true,['sign']);
+  jwk.d = edBase64url(new Uint8Array(32)); jwk.x = jwk.d; jwk.key_ops.length = 0;
+  check(hex(await subtle.sign('Ed25519',await imported,new Uint8Array())) === edSignature,
+    'JWK conversion snapshots material and policy');
+  console.log('Ed25519 snapshots native inputs and preserves normalization and rejection identity');
+})();
+"#;
+
+#[test]
+fn ed25519_normalization_and_snapshots_preserve_observable_order() {
+    ed25519_public_case(
+        ED25519_SNAPSHOTS,
+        &["Ed25519 snapshots native inputs and preserves normalization and rejection identity"],
+    );
+}
+
+const GENERATED_ED25519_MATERIAL: &str = r#"
+async function generatedEd25519Material() {
+  let result;
+  for (const [extractable,usages] of [[true,['verify','sign','sign']],[false,['sign','verify']],[false,['sign']]]) {
+    const pending = crypto.subtle.generateKey('eD25519',extractable,usages);
+    check(pending instanceof Promise,'key pair generation returns a native Promise');
+    const pair = await pending;
+    check(pair.privateKey instanceof CryptoKey && pair.publicKey instanceof CryptoKey &&
+      pair.privateKey !== pair.publicKey,'distinct native key pair members');
+    check(pair.privateKey.type === 'private' && pair.publicKey.type === 'public' &&
+      pair.privateKey.algorithm.name === 'Ed25519' && pair.publicKey.algorithm.name === 'Ed25519',
+      'generated asymmetric type and algorithm');
+    check(pair.privateKey.extractable === extractable && pair.publicKey.extractable === true,
+      'public generation extractability is independent of private policy');
+    check(pair.privateKey.usages.join(',') === 'sign' &&
+      pair.publicKey.usages.join(',') === (usages.includes('verify') ? 'verify' : ''),'key pair usage intersection');
+    const raw = await crypto.subtle.exportKey('raw',structuredClone(pair.publicKey));
+    check(raw.byteLength === 32,'generated public width');
+    const signature = await crypto.subtle.sign('Ed25519',structuredClone(pair.privateKey),new Uint8Array());
+    const verifier = await crypto.subtle.importKey('raw',raw,'Ed25519',false,['verify']);
+    check(await crypto.subtle.verify('Ed25519',verifier,signature,new Uint8Array()),'generated pair signs and verifies');
+    if (extractable) {
+      const privateData = await crypto.subtle.exportKey('pkcs8',pair.privateKey);
+      const restored = await crypto.subtle.importKey('pkcs8',privateData,'Ed25519',false,['sign']);
+      check(hex(await crypto.subtle.sign('Ed25519',restored,new Uint8Array())) === hex(signature),
+        'generated private DER roundtrip');
+      result = hex(raw) + ':' + hex(privateData) + ':' + hex(signature);
+    } else {
+      await rejectsCrypto(() => crypto.subtle.exportKey('pkcs8',pair.privateKey),'InvalidAccessError',
+        'private generation policy remains nonextractable');
+    }
+  }
+  return result;
+}
+"#;
+
+#[test]
+fn ed25519_generated_key_pairs_consume_exact_entropy_and_replay_privately() {
+    let module = lower(&format!(
+        "{ED25519_HELPERS}\n{GENERATED_ED25519_MATERIAL}\ngeneratedEd25519Material();"
+    ));
+    let seed: Vec<u8> = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect();
+    let material = vec![seed, vec![0x55; 32], vec![0x66; 32]];
+    let expected = concat!(
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a:",
+        "302e020100300506032b657004220420",
+        "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60:",
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb",
+        "8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+    );
+    for v8_profile in [false, true] {
+        let provider = Arc::new(ScriptedRandomHostIo::bytes(material.clone()));
+        let recorder = recording();
+        let mut core =
+            InterpreterCore::new(config(v8_profile, true), "web-crypto-ed25519-generation");
+        core.set_gc_stress_interval(Some(7));
+        core.set_host_io(provider.clone(), Some(recorder.clone()));
+        let result = core
+            .execute(&module)
+            .expect("Ed25519 key pair completes privately");
+        assert_fulfilled_crypto_result(&core, &result.value, expected);
+        assert!(result.console_output.is_empty());
+        assert_eq!(provider.calls.load(Ordering::Acquire), 3);
+        assert_accounting(&core);
+        let entries = recorder.finish_execution().unwrap();
+        let expected_entries: Vec<_> = material
+            .iter()
+            .map(|bytes| {
+                (
+                    HostIoRequest::RandomRead { byte_len: 32 },
+                    Ok(HostIoResponse::RandomRead {
+                        bytes: bytes.clone(),
+                    }),
+                )
+            })
+            .collect();
+        assert_eq!(entries, expected_entries);
+        let never = Arc::new(ScriptedRandomHostIo::never());
+        let replay = Arc::new(InMemoryHostIoTranscript::replaying(entries.clone()));
+        replay.begin_execution().unwrap();
+        let mut replayed =
+            InterpreterCore::new(config(v8_profile, true), "web-crypto-ed25519-replay");
+        replayed.set_gc_stress_interval(Some(7));
+        replayed.set_host_io(never.clone(), Some(replay.clone()));
+        let outcome = replayed.execute(&module).expect("Ed25519 key pair replays");
+        assert_fulfilled_crypto_result(&replayed, &outcome.value, expected);
+        assert!(outcome.console_output.is_empty());
+        assert_eq!(never.calls.load(Ordering::Acquire), 0);
+        assert_eq!(replay.finish_execution().unwrap(), entries);
+        assert_eq!(outcome.instructions_executed, result.instructions_executed);
+        assert_accounting(&replayed);
+    }
+}
+
+#[test]
+fn ed25519_strict_verification_and_private_formats_follow_the_webcrypto_contract() {
+    // WebCrypto requires canonical, non-small-order Ed25519 points. Its raw
+    // private export error is InvalidAccessError, unlike Node 24's
+    // NotSupportedError, so this explicit spec check is native-only.
+    ed25519_public_case(
+        r#"
+        (async function () {
+          const keys = await edKeys(), empty = new Uint8Array();
+          await rejectsCrypto(() => crypto.subtle.exportKey('raw',keys.privateKey),'InvalidAccessError',
+            'private seeds cannot be exported as raw public keys');
+          for (const hexPoint of ['01' + '00'.repeat(31),'ed' + 'ff'.repeat(30) + '7f','ff'.repeat(32)]) {
+            const key = await crypto.subtle.importKey('raw',unhex(hexPoint),'Ed25519',true,['verify']);
+            const identity = new Uint8Array(64); identity[0] = 1;
+            check(await crypto.subtle.verify('Ed25519',key,identity,empty) === false,
+              'small-order and noncanonical public points cannot verify');
+          }
+          const highScalar = unhex(edSignature);
+          highScalar.set(unhex('edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010'),32);
+          check(await crypto.subtle.verify('Ed25519',keys.publicKey,highScalar,empty) === false,
+            'noncanonical scalar must not reduce modulo the group order');
+          const identityR = unhex(edSignature); identityR.fill(0,0,32); identityR[0] = 1;
+          check(await crypto.subtle.verify('Ed25519',keys.publicKey,identityR,empty) === false,'small-order R is rejected');
+          for (const [format,bytes,usage] of [
+            ['pkcs8',edPkcs8Prefix + edSeed + '00','sign'],['spki',edSpkiPrefix + edPublic + '00','verify']
+          ]) {
+            await rejectsCrypto(() => crypto.subtle.importKey(format,unhex(bytes),'Ed25519',true,[usage]),
+              'DataError','DER must be consumed completely');
+          }
+          console.log('strict Ed25519 verification and private format policy');
+        })();
+        "#,
+        &["strict Ed25519 verification and private format policy"],
+    );
+}
+
+#[test]
+fn ed25519_key_message_signature_and_failure_results_retain_secret_provenance() {
+    // Private computations are allowed: an authenticator or a verification
+    // result is not a declassification boundary.
+    for (secret, private_data, public_data, operation) in [
+        (
+            "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+            "unhex(edPkcs8Prefix + secret)",
+            "unhex(edPublic)",
+            "console.log(hex(await crypto.subtle.sign('Ed25519',privateKey,new Uint8Array())));",
+        ),
+        (
+            "classified message",
+            "unhex(edPkcs8Prefix + edSeed)",
+            "unhex(edPublic)",
+            "console.log(hex(await crypto.subtle.sign('Ed25519',privateKey,new TextEncoder().encode(secret))));",
+        ),
+        (
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+            "unhex(edPkcs8Prefix + edSeed)",
+            "unhex(secret)",
+            "console.log(await crypto.subtle.verify('Ed25519',publicKey,unhex(edSignature),new Uint8Array()));",
+        ),
+        (
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+            "unhex(edPkcs8Prefix + edSeed)",
+            "unhex(edPublic)",
+            "console.log(await crypto.subtle.verify('Ed25519',publicKey,unhex(secret),new Uint8Array()));",
+        ),
+        (
+            "classified control",
+            "unhex(edPkcs8Prefix + edSeed)",
+            "unhex(edPublic)",
+            "if (secret) console.log(await crypto.subtle.verify('Ed25519',publicKey,unhex(edSignature),new Uint8Array()));",
+        ),
+        (
+            "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+            "unhex(edPkcs8Prefix + secret)",
+            "unhex(edPublic)",
+            "await crypto.subtle.exportKey('raw',privateKey).catch(error => console.log(error.name));",
+        ),
+    ] {
+        let module = lower_with_secret_key_input(&format!(
+            "{ED25519_HELPERS}\nconst secret = '__web_crypto_key_secret__'; (async function () {{\
+             const privateKey = await crypto.subtle.importKey('pkcs8',{private_data},'Ed25519',true,['sign']);\
+             const publicKey = await crypto.subtle.importKey('raw',{public_data},'Ed25519',true,['verify']);\
+             {operation} }})();"
+        ));
+        for v8_profile in [false, true] {
+            let mut core =
+                InterpreterCore::new(config(v8_profile, false), "web-crypto-ed25519-secret");
+            core.set_gc_stress_interval(Some(7));
+            core.seed_register(255, Value::str(secret)).unwrap();
+            core.set_register_label(255, Label::Secret).unwrap();
+            let error = core
+                .execute(&module)
+                .expect_err("Ed25519 results cannot flow to a public sink");
+            assert!(
+                matches!(&error, InterpreterError::CapabilityDenied { capability }
+                if capability == "console:log:confidentiality"),
+                "{error}"
+            );
+            assert!(core.console_output().is_empty());
+            assert_accounting(&core);
+        }
+    }
+}
+
+#[test]
+fn ed25519_generation_does_not_declassify_the_public_member_of_the_key_pair() {
+    let module = lower(
+        "(async function () { const pair = await crypto.subtle.generateKey('Ed25519',false,['sign']);\
+         console.log(new Uint8Array(await crypto.subtle.exportKey('raw',pair.publicKey))[0]); })();",
+    );
+    for v8_profile in [false, true] {
+        let provider = Arc::new(ScriptedRandomHostIo::bytes([vec![0x55; 32]]));
+        let recorder = recording();
+        let mut core = InterpreterCore::new(
+            config(v8_profile, true),
+            "web-crypto-ed25519-public-provenance",
+        );
+        core.set_gc_stress_interval(Some(7));
+        core.set_host_io(provider.clone(), Some(recorder.clone()));
+        let error = core
+            .execute(&module)
+            .expect_err("public key extractability is not declassification");
+        assert!(
+            matches!(&error, InterpreterError::CapabilityDenied { capability }
+            if capability == "console:log:confidentiality"),
+            "{error}"
+        );
+        assert_eq!(provider.calls.load(Ordering::Acquire), 1);
+        assert!(core.console_output().is_empty());
+        assert_eq!(recorder.finish_execution().unwrap().len(), 1);
+        assert_accounting(&core);
+    }
+}
+
+#[test]
+fn ed25519_message_work_limits_are_fatal_before_guest_handlers() {
+    for invocation in [
+        "crypto.subtle.sign('Ed25519',keys.privateKey,message)",
+        "crypto.subtle.verify('Ed25519',keys.publicKey,unhex(edSignature),message)",
+    ] {
+        let setup = format!(
+            "{ED25519_HELPERS}\nconst keys = await edKeys(); const message = new ArrayBuffer(4194304);"
+        );
+        for v8_profile in [false, true] {
+            let mut settings = config(v8_profile, false);
+            settings.instruction_budget = 80_000;
+            let mut control =
+                InterpreterCore::new(settings.clone(), "web-crypto-ed25519-work-control");
+            let prepared = control
+                .execute(&lower(&format!(
+                    "(async function () {{ {setup} return 'prepared'; }})();"
+                )))
+                .expect("key and source preparation fit the same work limit");
+            assert_fulfilled_crypto_result(&control, &prepared.value, "prepared");
+            assert_accounting(&control);
+            let module = lower(&format!(
+                "(async function () {{ {setup}\
+                 try {{ await {invocation}.catch(() => console.log('promise caught')); }}\
+                 catch (error) {{ console.log('caught'); }} console.log('continued'); }})();"
+            ));
+            let provider = Arc::new(ScriptedRandomHostIo::never());
+            let recorder = recording();
+            let mut core = InterpreterCore::new(settings, "web-crypto-ed25519-work-bound");
+            core.set_host_io(provider.clone(), Some(recorder.clone()));
+            let error = core
+                .execute(&module)
+                .expect_err("Ed25519 hashing work terminates execution");
+            assert!(
+                matches!(error, InterpreterError::BudgetExhausted { .. }),
+                "{error}"
+            );
+            assert!(core.console_output().is_empty());
+            assert_eq!(provider.calls.load(Ordering::Acquire), 0);
+            assert!(recorder.finish_execution().unwrap().is_empty());
+            assert_accounting(&core);
+        }
+    }
+}

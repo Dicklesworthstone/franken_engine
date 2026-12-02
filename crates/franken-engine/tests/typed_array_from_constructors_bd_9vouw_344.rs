@@ -48,3 +48,72 @@ console.log(out.join(' '));
         ]
     );
 }
+
+#[test]
+fn typed_array_create_rejects_invalid_empty_views_before_returning() {
+    let source = r#"
+const outcomes = [];
+function Detached() {
+  const buffer = new ArrayBuffer(0);
+  const view = new Uint8Array(buffer);
+  buffer.transfer();
+  return view;
+}
+function OutOfBounds() {
+  const buffer = new ArrayBuffer(8, { maxByteLength: 16 });
+  const view = new Uint8Array(buffer, 4, 2);
+  buffer.resize(0);
+  return view;
+}
+function ValidEmpty() {
+  const buffer = new ArrayBuffer(8, { maxByteLength: 16 });
+  return new Uint8Array(buffer, 8);
+}
+for (const constructor of [Detached, OutOfBounds, ValidEmpty]) {
+  for (const operation of ['iterable', 'arrayLike', 'of']) {
+    try {
+      const result = operation === 'of' ? Uint8Array.of.call(constructor)
+        : Uint8Array.from.call(constructor, operation === 'iterable' ? [] : { length: 0 });
+      outcomes.push(constructor.name + ':' + operation + ':' + result.length);
+    } catch (error) {
+      outcomes.push(constructor.name + ':' + operation + ':' + error.name);
+    }
+  }
+}
+outcomes.join(' ');
+"#;
+    let outcome = HybridRouter::default()
+        .eval(source)
+        .unwrap_or_else(|error| panic!("evaluation failed: {error}"));
+    assert_eq!(
+        outcome.value,
+        "Detached:iterable:TypeError Detached:arrayLike:TypeError Detached:of:TypeError \
+         OutOfBounds:iterable:TypeError OutOfBounds:arrayLike:TypeError OutOfBounds:of:TypeError \
+         ValidEmpty:iterable:0 ValidEmpty:arrayLike:0 ValidEmpty:of:0"
+    );
+}
+
+#[test]
+fn typed_array_from_uses_constructor_mutations_and_stops_before_later_getters() {
+    let source = r#"
+const events = [];
+const source = {
+  get length() { events.push('length'); return 2; },
+  get 0() { events.push('first'); return 1; },
+  get 1() { throw Error('second index must stay unread'); }
+};
+function Destination(length) {
+  events.push('ctor:' + length);
+  Object.defineProperty(source, '0', { value: 7 });
+  return new BigInt64Array(length);
+}
+let error;
+try { Uint8Array.from.call(Destination, source); }
+catch (caught) { error = caught.name; }
+error + ' ' + events.join(',');
+"#;
+    let outcome = HybridRouter::default()
+        .eval(source)
+        .unwrap_or_else(|error| panic!("evaluation failed: {error}"));
+    assert_eq!(outcome.value, "TypeError length,ctor:2");
+}

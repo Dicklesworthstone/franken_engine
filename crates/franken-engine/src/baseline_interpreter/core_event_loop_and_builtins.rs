@@ -11789,11 +11789,11 @@ impl InterpreterCore {
     /// allocates directly; any other constructor (a subclass, or a function
     /// returning a typed array) goes through TypedArrayCreate (bd-9vouw.344).
     /// A non-constructor `this`, an unbound call included, is a TypeError.
-    /// `from` collects its source as `Array.from` does (iterables,
-    /// array-likes), then maps and converts each value in order, so a
-    /// throwing conversion stops the mapper there. No-claim: an array-like
-    /// source's elements are all read before the first mapper call (the
-    /// specification interleaves each read with its mapping).
+    /// `from` collects an iterable before constructing its destination. An
+    /// array-like supplies its length first, then each indexed Get is
+    /// interleaved with mapping, conversion, and the destination write. The
+    /// distinction is observable when a constructor, getter, or mapper mutates
+    /// later source elements, and avoids retaining an array-like-sized list.
     pub(super) fn typed_array_static_call(
         &mut self,
         module: &Ir3Module,
@@ -11801,6 +11801,11 @@ impl InterpreterCore {
         receiver: Value,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
+        enum Input {
+            Collected(std::vec::IntoIter<Value>),
+            ArrayLike { receiver: Value, length: usize },
+        }
+
         let intrinsic_kind = match &receiver {
             Value::BuiltinFunction(constructor)
                 if constructor.kind == BuiltinFunctionKind::StandardConstructor =>
@@ -11823,7 +11828,13 @@ impl InterpreterCore {
         let mut retained = 0;
         let outcome = (|| {
             let mut label = self.join_arg_range_label(args)?;
-            let (values, mapper, this_arg) = if builtin.display_name() == "of" {
+            if let Some(context) = self.active_execution_context_label() {
+                label = label.join(context);
+            }
+            if let Some(pending) = self.pending_hostcall_result_label.as_ref() {
+                label = label.join(pending);
+            }
+            let (mut input, mapper, this_arg) = if builtin.display_name() == "of" {
                 let length = args.count as usize;
                 let mut items = Vec::new();
                 StringOutputBuffer::grow_vec(self, &mut items, length, length, &mut retained)?;
@@ -11836,7 +11847,11 @@ impl InterpreterCore {
                     )?;
                     items.push(value);
                 }
-                (items, Value::Undefined, Value::Undefined)
+                (
+                    Input::Collected(items.into_iter()),
+                    Value::Undefined,
+                    Value::Undefined,
+                )
             } else {
                 let mapper = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
                 if !matches!(mapper, Value::Undefined) && !mapper.is_callable() {
@@ -11861,72 +11876,51 @@ impl InterpreterCore {
                         label = label.join(mutation);
                     }
                 }
-                // Collect source elements directly into an admitted native Vec
-                // without materializing an uncollected intermediate JS Array.
+                // GetMethod happens exactly once, even for an accessor that
+                // returns nullish. Capture the chosen method: calling the
+                // general for-of initializer here would read it again.
+                // Native locals stay live across these guest observations.
                 self.gc_nested_request = None;
-                let items = if let Value::Object(source_id) = source
-                    && let Some(view) = self.typed_array_view_for_object(source_id)?
-                    && !self.array_from_has_explicit_iterator(source_id)?
-                {
-                    let mut items = Vec::new();
-                    StringOutputBuffer::grow_vec(
-                        self,
-                        &mut items,
-                        view.length,
-                        view.length,
+                let method = self.iterator_protocol_method(
+                    module,
+                    source.clone(),
+                    &RuntimePropertyKey::Symbol(WellKnownSymbol::Iterator.id()),
+                )?;
+                self.observe_scoped_callback_result()?;
+                if let Some(pending) = self.pending_hostcall_result_label.as_ref() {
+                    label = label.join(pending);
+                }
+                let input = if let Some(method) = method {
+                    let values = self.typed_array_from_collect_iterable(
+                        module,
+                        source,
+                        method,
+                        &mut label,
                         &mut retained,
                     )?;
-                    let values = self.typed_array_values_in_range(&view, 0, view.length)?;
-                    for value in values {
-                        StringOutputBuffer::reserve(
-                            self,
-                            &mut retained,
-                            Self::estimate_value_bytes(&value),
-                        )?;
-                        items.push(value);
-                    }
-                    items
-                } else if let Some(items) =
-                    self.typed_array_iterable_source(Some(module), &source, &mut retained)?
-                {
-                    if let Some(pending) = self.pending_hostcall_result_label.as_ref() {
-                        label = label.join(pending);
-                    }
-                    items
-                } else if matches!(source, Value::Str(_)) {
-                    let iterator = self.init_for_of_iterator(Some(module), source)?;
-                    let mut items = Vec::new();
-                    while let Some(value) =
-                        self.advance_for_of_iterator(Some(module), iterator.clone())?
-                    {
-                        if let Some(pending) = self.pending_hostcall_result_label.as_ref() {
-                            label = label.join(pending);
-                        }
-                        let required = items.len().saturating_add(1);
-                        StringOutputBuffer::grow_vec(
-                            self,
-                            &mut items,
-                            required,
-                            usize::MAX,
-                            &mut retained,
-                        )?;
-                        StringOutputBuffer::reserve(
-                            self,
-                            &mut retained,
-                            Self::estimate_value_bytes(&value),
-                        )?;
-                        items.push(value);
-                    }
-                    if let Some(pending) = self.pending_hostcall_result_label.as_ref() {
-                        label = label.join(pending);
-                    }
-                    items
+                    Input::Collected(values.into_iter())
                 } else {
-                    let source_id = match source {
-                        Value::Object(id) => id,
-                        primitive => self.alloc_primitive_wrapper(primitive)?,
+                    // ToObject preserves callable and exotic object identity;
+                    // a primitive wrapper supplies own String indices/length.
+                    let source = if source.is_object_like() {
+                        source
+                    } else {
+                        Value::Object(self.alloc_primitive_wrapper(source)?)
                     };
-                    let length = self.generic_length(Some(module), source_id)?;
+                    let length = self.iterator_protocol_value_property(
+                        Some(module),
+                        source.clone(),
+                        &Self::generic_length_key(),
+                    )?;
+                    self.observe_scoped_callback_result()?;
+                    let number = self.scoped_conversion(|core| {
+                        core.conversion_to_number(Some(module), length, false)
+                    })?;
+                    let length = if number.is_nan() || number <= 0.0 {
+                        0
+                    } else {
+                        number.min(9_007_199_254_740_991.0).trunc() as u64
+                    };
                     if let Some(pending) = self.pending_hostcall_result_label.as_ref() {
                         label = label.join(pending);
                     }
@@ -11936,27 +11930,12 @@ impl InterpreterCore {
                                 "array-like length {length} exceeds host addressable size"
                             ),
                         })?;
-                    let mut items = Vec::new();
-                    StringOutputBuffer::grow_vec(self, &mut items, length, length, &mut retained)?;
-                    for index in 0..length {
-                        let value = self.generic_get(
-                            Some(module),
-                            source_id,
-                            &Self::generic_index_key(index as u64),
-                        )?;
-                        if let Some(pending) = self.pending_hostcall_result_label.as_ref() {
-                            label = label.join(pending);
-                        }
-                        StringOutputBuffer::reserve(
-                            self,
-                            &mut retained,
-                            Self::estimate_value_bytes(&value),
-                        )?;
-                        items.push(value);
+                    Input::ArrayLike {
+                        receiver: source,
+                        length,
                     }
-                    items
                 };
-                (items, mapper, this_arg)
+                (input, mapper, this_arg)
             };
             if let Some(pending) = self.pending_hostcall_result_label.as_ref() {
                 label = label.join(pending);
@@ -11964,11 +11943,15 @@ impl InterpreterCore {
             // Keep the collected source admitted across constructor, mapper,
             // and valueOf calls. Native locals also keep the target alive.
             self.gc_nested_request = None;
+            let length = match &input {
+                Input::Collected(values) => values.len(),
+                Input::ArrayLike { length, .. } => *length,
+            };
             let target = match intrinsic_kind {
-                Some(kind) => self.alloc_typed_array_with_fresh_buffer(kind, values.len())?,
+                Some(kind) => self.alloc_typed_array_with_fresh_buffer(kind, length)?,
                 None => {
                     let created =
-                        self.typed_array_create(module, receiver, values.len(), &label)?;
+                        self.typed_array_create(module, receiver, length, &label)?;
                     if let Some(pending) = self.pending_hostcall_result_label.as_ref() {
                         label = label.join(pending);
                     }
@@ -11985,42 +11968,153 @@ impl InterpreterCore {
                         got: "object".to_string(),
                     })?,
             };
-            for (index, value) in values.into_iter().enumerate() {
-                let mapped = if matches!(mapper, Value::Undefined) {
-                    value
-                } else {
-                    let (mapped, callback_label) = self
-                        .invoke_inline_method_call_with_argument_label(
-                            Some(module),
-                            mapper.clone(),
-                            this_arg.clone(),
-                            vec![value, Value::Int(index as i64)],
-                            (label != Label::Public).then(|| label.clone()),
-                        )?;
-                    label = label.join(&callback_label);
-                    mapped
+            if label != Label::Public {
+                self.join_binary_storage_label(target, &label)?;
+            }
+            for index in 0..length {
+                self.json_charge_work()?;
+                let value = match &mut input {
+                    Input::Collected(values) => values
+                        .next()
+                        .expect("the collected source retains its captured length"),
+                    Input::ArrayLike { receiver, .. } => self.iterator_protocol_value_property(
+                        Some(module),
+                        receiver.clone(),
+                        &Self::generic_index_key(index as u64),
+                    )?,
                 };
-                // TypedArrayCreate precedes mapping; each mapped result is
-                // converted and written before the next mapper runs. There is
-                // no second native list retaining every mapped payload.
-                let element = self.typed_array_element_value(Some(module), kind, mapped)?;
-                if let Some(coercion_label) = self.pending_hostcall_result_label.as_ref() {
-                    label = label.join(coercion_label);
+                self.observe_scoped_callback_result()?;
+                if let Some(pending) = self.pending_hostcall_result_label.as_ref() {
+                    label = label.join(pending);
                 }
-                self.typed_array_indexed_set_property(target, &index.to_string(), &element)?;
-                if intrinsic_kind.is_none() && label != Label::Public {
+                // A live indexed value and a mapper's result remain admitted
+                // while their callbacks/conversions allocate. Neither payload
+                // survives this element; array-likes need no source-sized list.
+                let value_bytes = if matches!(&input, Input::ArrayLike { .. }) {
+                    Self::estimate_value_bytes(&value)
+                } else {
+                    // Moving an item out of the list does not release its
+                    // existing reservation until the entire operation ends.
+                    0
+                };
+                self.json_reserve_temporary(value_bytes)?;
+                let stored = (|| {
+                    let mapped = if matches!(mapper, Value::Undefined) {
+                        value
+                    } else {
+                        let (mapped, callback_label) = self
+                            .invoke_inline_method_call_with_argument_label(
+                                Some(module),
+                                mapper.clone(),
+                                this_arg.clone(),
+                                vec![value, Value::Int(index as i64)],
+                                Some(label.clone()),
+                            )?;
+                        label = label.join(&callback_label);
+                        mapped
+                    };
+                    let mapped_bytes = if matches!(mapper, Value::Undefined) {
+                        // The value merely moved; its existing owner already
+                        // admits this payload throughout numeric conversion.
+                        0
+                    } else {
+                        Self::estimate_value_bytes(&mapped)
+                    };
+                    self.json_reserve_temporary(mapped_bytes)?;
+                    let written = (|| {
+                        let element =
+                            self.typed_array_element_value(Some(module), kind, mapped)?;
+                        if let Some(coercion) = self.pending_hostcall_result_label.as_ref() {
+                            label = label.join(coercion);
+                        }
+                        // Admit provenance before mutating a constructor's
+                        // externally reachable result, including partial writes.
+                        if label != Label::Public {
+                            self.join_binary_storage_label(target, &label)?;
+                        }
+                        self.typed_array_indexed_set_property(
+                            target,
+                            &index.to_string(),
+                            &element,
+                        )?;
+                        Ok::<(), InterpreterError>(())
+                    })();
+                    self.json_release_temporary(mapped_bytes);
+                    written
+                })();
+                self.json_release_temporary(value_bytes);
+                stored?;
+            }
+            if let Some(pending) = self.pending_hostcall_result_label.as_ref() {
+                label = label.join(pending);
+                if label != Label::Public {
                     self.join_binary_storage_label(target, &label)?;
                 }
             }
-            // Both intrinsic and constructed results retain the arguments',
-            // source's, mapper's, and coercion's provenance in their binary
-            // storage.
-            self.join_binary_storage_label(target, &label)?;
             self.join_into_pending_hostcall_result_label(Some(label))?;
             Ok(Value::Object(target))
         })();
         self.json_release_temporary(retained);
         outcome
+    }
+
+    /// IterableToList for %TypedArray%.from. The method and `next` are each
+    /// acquired once, and iteration finishes before construction or mapping.
+    /// An intrinsic next on a native iterator can step its canonical state
+    /// directly: no intermediate iterator-result object is visible to guests.
+    fn typed_array_from_collect_iterable(
+        &mut self,
+        module: &Ir3Module,
+        source: Value,
+        method: Value,
+        label: &mut Label,
+        retained: &mut u64,
+    ) -> Result<Vec<Value>, InterpreterError> {
+        let (iterator, method_label) = self.invoke_inline_method_call_with_argument_label(
+            Some(module),
+            method,
+            source.clone(),
+            Vec::new(),
+            Some(label.clone()),
+        )?;
+        *label = label.join(&method_label);
+        self.join_into_pending_hostcall_result_label(Some(method_label))?;
+        let init = self.prepare_custom_iterator_result(module, iterator)?;
+        self.observe_scoped_callback_result()?;
+        if let Some(pending) = self.pending_hostcall_result_label.as_ref() {
+            *label = label.join(pending);
+        }
+        let native = match (&init.iterator_receiver, &init.next_method) {
+            (Some(Value::Iterator(handle)), Some(Value::BuiltinFunction(next)))
+                if *next
+                    == BuiltinFunction::iterator_prototype_next(
+                        self.iterator_intrinsic_prototype_name(*handle),
+                    ) || *next == BuiltinFunction::iterator_next(*handle) =>
+            {
+                Some(Value::Iterator(*handle))
+            }
+            _ => None,
+        };
+        let iterator = match native {
+            Some(iterator) => iterator,
+            None => self.init_iterator_from_state(source, init, IterationKind::ForOf)?,
+        };
+        let mut values = Vec::new();
+        loop {
+            self.json_charge_work()?;
+            let next = self.advance_for_of_iterator(Some(module), iterator.clone())?;
+            self.observe_scoped_callback_result()?;
+            if let Some(pending) = self.pending_hostcall_result_label.as_ref() {
+                *label = label.join(pending);
+            }
+            let Some(value) = next else {
+                return Ok(values);
+            };
+            let required = values.len().saturating_add(1);
+            StringOutputBuffer::grow_vec(self, &mut values, required, usize::MAX, retained)?;
+            StringOutputBuffer::reserve(self, retained, Self::estimate_value_bytes(&value))?;
+            values.push(value);
+        }
     }
 
     /// ES2020 22.2.4.6 TypedArrayCreate(constructor, «length»): construct
@@ -12050,24 +12144,36 @@ impl InterpreterCore {
             .unwrap_or(&Label::Public)
             .join(&label);
         self.replace_pending_hostcall_result_label(Some(label))?;
-        let created_length = match &result {
+        let created_view = match &result {
             Value::Object(object_id) => self
                 .heap
                 .get(object_id.0 as usize)
                 .and_then(|object| object.typed_array.as_deref())
-                .map(|view| view.length),
+                .cloned(),
             _ => None,
         };
-        let (Value::Object(created), Some(created_length)) = (&result, created_length) else {
+        let (Value::Object(created), Some(created_view)) = (&result, created_view) else {
             return Err(InterpreterError::TypeError {
                 expected: "typed array from the %TypedArray% constructor".to_string(),
                 got: result.type_name().to_string(),
             });
         };
-        if created_length < length {
+        // ValidateTypedArray precedes the length check, including when zero
+        // elements were requested. A detached or out-of-bounds view may also
+        // report length zero, but it is never a valid constructor result.
+        if created_view.bounds.is_some_and(|bounds| bounds.out_of_bounds)
+            || self.buffer_resizability(created_view.buffer)?.1
+        {
+            return Err(InterpreterError::TypeError {
+                expected: "attached, in-bounds typed array from the %TypedArray% constructor"
+                    .to_string(),
+                got: "a detached or out-of-bounds typed array".to_string(),
+            });
+        }
+        if created_view.length < length {
             return Err(InterpreterError::TypeError {
                 expected: format!("typed array of length {length} or more from the constructor"),
-                got: format!("length {created_length}"),
+                got: format!("length {}", created_view.length),
             });
         }
         Ok(*created)

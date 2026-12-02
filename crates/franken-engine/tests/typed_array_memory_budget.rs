@@ -447,6 +447,248 @@ fn typed_array_from_keeps_iterator_and_mapper_validation_order() {
 }
 
 #[test]
+fn typed_array_from_interleaves_array_like_reads_mapping_and_writes() {
+    check(
+        r#"
+        const events = [];
+        const target = new Uint16Array(3);
+        let later = 4;
+        const source = {
+          get [Symbol.iterator]() { events.push('iterator'); return undefined; },
+          get length() {
+            events.push('length');
+            return { valueOf() { events.push('length-value'); return 3; } };
+          },
+          get 0() { events.push('get:0'); return 3; },
+          get 1() { events.push('get:1:' + target[0]); return later; },
+          get 2() { events.push('get:2:' + target[1]); return 5; }
+        };
+        function Destination(length) {
+          events.push('ctor:' + length);
+          later = 8;
+          return target;
+        }
+        const receiver = { offset: 10 };
+        const result = Uint16Array.from.call(Destination, source, function(value, index) {
+          events.push('map:' + index + ':' + this.offset);
+          if (index === 0) later = 20;
+          return { valueOf() { events.push('value:' + index); return value + 10; } };
+        }, receiver);
+        console.log(result === target, target.join(','));
+        console.log(events.join(','));
+        "#,
+        &[
+            "true 13,30,15",
+            "iterator,length,length-value,ctor:3,get:0,map:0:10,value:0,get:1:13,map:1:10,value:1,get:2:30,map:2:10,value:2",
+        ],
+        1_048_576,
+        false,
+    );
+}
+
+#[test]
+fn typed_array_from_array_like_abrupt_steps_preserve_partial_writes() {
+    check(
+        r#"
+        for (const failure of ['construct', 'get', 'map', 'convert']) {
+          const events = [];
+          const target = new Uint8Array(3);
+          const source = {
+            get length() { events.push('length'); return 3; },
+            get 0() { events.push('get:0'); return 1; },
+            get 1() {
+              events.push('get:1');
+              if (failure === 'get') throw Error('get');
+              return 2;
+            },
+            get 2() { throw Error('later index must not be read'); }
+          };
+          function Destination() {
+            events.push('ctor');
+            return failure === 'construct' ? {} : target;
+          }
+          try {
+            Uint8Array.from.call(Destination, source, function(value, index) {
+              events.push('map:' + index);
+              if (failure === 'map' && index === 1) throw Error('map');
+              return { valueOf() {
+                events.push('value:' + index);
+                if (failure === 'convert' && index === 1) throw Error('convert');
+                return value + 10;
+              }};
+            });
+          } catch (error) {
+            console.log(failure, error.name, events.join(','), target.join(','));
+          }
+        }
+        "#,
+        &[
+            "construct TypeError length,ctor 0,0,0",
+            "get Error length,ctor,get:0,map:0,value:0,get:1 11,0,0",
+            "map Error length,ctor,get:0,map:0,value:0,get:1,map:1 11,0,0",
+            "convert Error length,ctor,get:0,map:0,value:0,get:1,map:1,value:1 11,0,0",
+        ],
+        1_048_576,
+        false,
+    );
+}
+
+#[test]
+fn typed_array_from_reads_nullish_iterator_getters_once_and_keeps_object_identity() {
+    check(
+        r#"
+        let reads = 0;
+        const array = [1, 2];
+        Object.defineProperty(array, Symbol.iterator, {
+          get() { reads++; return null; }
+        });
+        const fromArray = Uint8Array.from(array, function(value, index) {
+          if (index === 0) array[1] = 9;
+          return value;
+        });
+        const typed = new Uint8Array([3, 4]);
+        Object.defineProperty(typed, Symbol.iterator, {
+          get() { reads++; return undefined; }
+        });
+        const fromTyped = Uint8Array.from(typed, function(value, index) {
+          if (index === 0) typed[1] = 8;
+          return value;
+        });
+        function callable(first, second) {}
+        callable[0] = 7;
+        callable[1] = 9;
+        const iterator = (function* () { throw Error('must not iterate'); })();
+        iterator[Symbol.iterator] = undefined;
+        iterator.length = 2;
+        iterator[0] = 3;
+        iterator[1] = 4;
+        const promise = Promise.resolve(0);
+        promise.length = 2;
+        promise[0] = 6;
+        promise[1] = 8;
+        console.log(fromArray.join(','), fromTyped.join(','), reads);
+        console.log(Uint8Array.from(callable).join(','),
+          Uint8Array.from(iterator).join(','), Uint8Array.from(promise).join(','));
+        Object.defineProperty(String.prototype, Symbol.iterator, {
+          configurable: true,
+          get() { reads++; return null; }
+        });
+        console.log(Uint8Array.from('12').join(','),
+          Uint16Array.from('\ud800\udc00', function(unit) { return unit.charCodeAt(0); }).join(','),
+          reads);
+        "#,
+        &["1,9 3,8 2", "7,9 3,4 6,8", "1,2 55296,56320 4"],
+        1_048_576,
+        false,
+    );
+}
+
+#[test]
+fn typed_array_from_caches_iterator_methods_and_collects_before_construction() {
+    check(
+        r#"
+        const events = [];
+        const values = [1, 2];
+        let index = 0;
+        const iterator = {
+          get next() {
+            events.push('get-next');
+            return function() {
+              events.push('next:' + index);
+              Object.defineProperty(iterator, 'next', {
+                value() { throw Error('next was read twice'); }, configurable: true
+              });
+              return index < values.length
+                ? { value: values[index++], done: false }
+                : { done: true };
+            };
+          }
+        };
+        const source = {
+          get [Symbol.iterator]() {
+            events.push('get-iterator');
+            return function() { events.push('iterator'); return iterator; };
+          },
+          get length() { throw Error('iterable length must not be read'); }
+        };
+        function Destination(length) {
+          events.push('ctor:' + length);
+          values[0] = 9;
+          return new Uint8Array(length);
+        }
+        const result = Uint8Array.from.call(Destination, source, function(value, index) {
+          events.push('map:' + index);
+          values[1] = 8;
+          return value;
+        });
+        console.log(result.join(','), values.join(','), events.join(','));
+        "#,
+        &["1,2 9,8 get-iterator,iterator,get-next,next:0,next:1,next:2,ctor:2,map:0,map:1"],
+        1_048_576,
+        false,
+    );
+}
+
+#[test]
+fn typed_array_from_observes_native_iterator_next_replacement_and_getter() {
+    check(
+        r#"
+        const source = new Uint8Array([3, 4]);
+        const prototype = Object.getPrototypeOf([][Symbol.iterator]());
+        const original = prototype.next;
+        let reads = 0;
+        Object.defineProperty(prototype, 'next', {
+          configurable: true,
+          get() { reads++; return original; }
+        });
+        const first = Uint8Array.from([1, 2]);
+        let calls = 0;
+        Object.defineProperty(prototype, 'next', {
+          configurable: true,
+          value() {
+            calls++;
+            return calls < 3 ? { value: calls * 10, done: false } : { done: true };
+          }
+        });
+        const second = Uint8Array.from(source);
+        Object.defineProperty(prototype, 'next', { value: original, configurable: true });
+        console.log(first.join(','), reads, second.join(','), calls);
+        "#,
+        &["1,2 1 10,20 3"],
+        1_048_576,
+        false,
+    );
+}
+
+#[test]
+fn typed_array_from_array_like_does_not_retain_every_source_element() {
+    // The destination fits, while an eager native Value list does not. This
+    // is the non-iterable algorithm, whose source need not be collected.
+    check(
+        "const result = Uint8Array.from({ length: 32768 }); console.log(result.length, result[32767]);",
+        &["32768 0"],
+        524_288,
+        false,
+    );
+    check(
+        r#"
+        const source = new Proxy({ length: 32 }, {
+          get(target, key) {
+            if (key === Symbol.iterator) return undefined;
+            if (key === 'length') return target.length;
+            return '0'.repeat(16384);
+          }
+        });
+        const result = Uint8Array.from(source);
+        console.log(result.length, result[0], result[31]);
+        "#,
+        &["32 0 0"],
+        524_288,
+        false,
+    );
+}
+
+#[test]
 fn typed_array_static_calls_release_sources_after_abrupt_completion() {
     check(
         r#"

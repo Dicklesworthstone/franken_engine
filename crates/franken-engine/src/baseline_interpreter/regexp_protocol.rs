@@ -82,6 +82,9 @@ impl InterpreterCore {
                 .properties
                 .keys()
                 .any(|key| key.as_str() != "lastIndex")
+            || object.contains_own_runtime_property(&RuntimePropertyKey::Symbol(
+                WellKnownSymbol::Match.id(),
+            ))
         {
             return false;
         }
@@ -94,10 +97,63 @@ impl InterpreterCore {
                 .get(prototype.0 as usize)
                 .is_some_and(|prototype| {
                     prototype.deleted_virtual_keys.is_empty()
+                        && !prototype.contains_own_runtime_property(&RuntimePropertyKey::Symbol(
+                            WellKnownSymbol::Match.id(),
+                        ))
                         && PROTOCOL_PROTOTYPE_NAMES
                             .iter()
                             .all(|name| prototype.properties.get(name).is_none())
                 })
+    }
+
+    /// Split and matchAll construct a new matcher through SpeciesConstructor.
+    /// A pristine instance does not prove that the realm's RegExp constructor
+    /// still supplies its intrinsic species. Inspect the own descriptor without
+    /// invoking guest code: overridden or inherited getters must run only in
+    /// the specification algorithm, after ToString of the input.
+    pub(super) fn regexp_has_intrinsic_species(&self, module: &Ir3Module) -> bool {
+        let intrinsic = BuiltinFunction::standard_constructor("RegExp");
+        let constructor = Value::BuiltinFunction(intrinsic.clone());
+        let backing = match self.function_own_property_object(module, &constructor) {
+            Ok(None) => return true,
+            Ok(Some(backing)) => backing,
+            Err(_) => return false,
+        };
+        let Some(object) = self.heap.get(backing.0 as usize) else {
+            return false;
+        };
+        // Even a descriptor with unchanged identity may carry confidential
+        // provenance. Let the ordinary property read observe that metadata.
+        if !object.property_labels.is_empty()
+            || self
+                .object_mutation_labels
+                .get(&backing)
+                .is_some_and(|label| *label != Label::Public)
+        {
+            return false;
+        }
+        match object
+            .properties
+            .baseline_symbol_property(core_symbol_id(WellKnownSymbol::Species.id()))
+        {
+            Some(BaselineSymbolProperty::Accessor {
+                get: Some(Value::BuiltinFunction(getter)),
+                ..
+            }) => {
+                *getter
+                    == BuiltinFunction::prototype_getter(
+                        "RegExp",
+                        prototype_getters::SPECIES_GETTER_KEY,
+                    )
+            }
+            Some(BaselineSymbolProperty::Data(Value::Undefined | Value::Null)) => true,
+            Some(BaselineSymbolProperty::Data(Value::BuiltinFunction(species))) => {
+                *species == intrinsic
+            }
+            // Deletion can expose a getter on Function.prototype or a custom
+            // prototype. Do not walk or call it speculatively in a fast guard.
+            _ => false,
+        }
     }
 
     /// RegExp.prototype[@@match / @@search / @@replace / @@split] for a
@@ -221,8 +277,9 @@ impl InterpreterCore {
         // A pristine RegExp's flags are its slot, read with no observable
         // step; the non-global TypeError must still precede ToString(this)
         // (a throwing `this` toString ran first on the matcher path).
-        if search.is_object_like()
-            && self.regexp_is_pristine(&search)
+        // regexp_is_pristine also proves @@match is the intrinsic method:
+        // IsRegExp must observe an own or inherited override before flags.
+        if self.regexp_is_pristine(&search)
             && let Some((_, flags)) = self.regexp_source_flags_from_value(&search)
         {
             if !flags.contains('g') {
@@ -233,9 +290,7 @@ impl InterpreterCore {
             }
             return Ok(());
         }
-        if !search.is_object_like()
-            || self.regexp_is_pristine(&search)
-            || !self.is_regexp_observable(module, &search)?
+        if !search.is_object_like() || !self.is_regexp_observable(module, &search)?
         {
             return Ok(());
         }
@@ -1075,7 +1130,7 @@ impl InterpreterCore {
                 }
             }
         }
-        if self.regexp_is_pristine(&rx_value) {
+        if self.regexp_is_pristine(&rx_value) && self.regexp_has_intrinsic_species(module) {
             return self.string_match_all_value(&input, &rx_value, &observed);
         }
         self.regexp_symbol_method_generic(

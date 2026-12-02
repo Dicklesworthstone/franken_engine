@@ -16,7 +16,154 @@
 
 #![forbid(unsafe_code)]
 
-use frankenengine_engine::HybridRouter;
+use frankenengine_engine::{
+    HybridRouter, JsEngine, QuickJsInspiredNativeEngine, V8InspiredNativeEngine,
+};
+
+fn check_profiles(source: &str, expected: &str) {
+    for (profile, result) in [
+        ("routed", HybridRouter::default().eval(source)),
+        ("baseline", QuickJsInspiredNativeEngine.eval(source)),
+        ("throughput", V8InspiredNativeEngine.eval(source)),
+    ] {
+        let outcome = result.unwrap_or_else(|error| panic!("{profile}: {error}\n{source}"));
+        assert_eq!(outcome.value, expected, "{profile}\n{source}");
+    }
+}
+
+#[test]
+fn regexp_species_overrides_reach_string_and_symbol_matchers() {
+    check_profiles(
+        r#"
+const Native = RegExp, trace = [];
+Object.defineProperty(RegExp, Symbol.species, { configurable: true, get() {
+    trace.push('species');
+    return function(pattern, flags) {
+        trace.push(pattern.source + ':' + flags);
+        return new Native('b', flags);
+    };
+}});
+const out = [
+    'a,b,c'.split(/,/).join('|'),
+    /,/[Symbol.split]('a,b,c').join('|'),
+    [...'aba'.matchAll(/a/g)].map(m => m.index).join(','),
+    [.../a/g[Symbol.matchAll]('aba')].map(m => m.index).join(','),
+    [...'aba'.matchAll('a')].map(m => m.index).join(','),
+    /,/[Symbol.split]('a,b', 0).length
+];
+out.push(trace.join('|'));
+out.join(';');
+"#,
+        "a,|,c;a,|,c;1;1;1;0;species|,:y|species|,:y|species|a:g|species|a:g|species|a:g|species|,:y",
+    );
+}
+
+#[test]
+fn regexp_species_failures_precede_matching_even_with_zero_split_limit() {
+    check_profiles(
+        r#"
+const marker = {}, out = [];
+let gets = 0;
+Object.defineProperty(RegExp, Symbol.species, { configurable: true, get() {
+    gets++; throw marker;
+}});
+const calls = [
+    () => 'a,b'.split(/,/, 0),
+    () => /,/[Symbol.split]('a,b', 0),
+    () => 'a'.matchAll(/a/g),
+    () => /a/g[Symbol.matchAll]('a'),
+    () => 'a'.matchAll('a')
+];
+for (const call of calls) {
+    try { call(); out.push('miss'); } catch (error) { out.push(error === marker); }
+}
+for (const species of [1, {}, () => {}]) {
+    Object.defineProperty(RegExp, Symbol.species, { configurable: true, value: species });
+    for (const call of calls) {
+        try { call(); out.push('miss'); } catch (error) { out.push(error instanceof TypeError); }
+    }
+}
+out.every(value => value === true) + ':' + out.length + ':' + gets;
+"#,
+        "true:20:5",
+    );
+}
+
+#[test]
+fn regexp_species_deletion_exposes_inherited_constructor_hooks() {
+    check_profiles(
+        r#"
+const Native = RegExp, trace = [];
+delete RegExp[Symbol.species];
+Object.defineProperty(Function.prototype, Symbol.species, { get() {
+    trace.push(this === Native);
+    return function(pattern, flags) { return new Native('b', flags); };
+}});
+const split = 'a,b,c'.split(/,/).join('|');
+const indices = [...'aba'.matchAll(/a/g)].map(match => match.index).join(',');
+[split, indices, trace.join(',')].join(';');
+"#,
+        "a,|,c;1;true,true",
+    );
+}
+
+#[test]
+fn regexp_species_reads_follow_input_conversion_and_precede_limit_conversion() {
+    check_profiles(
+        r#"
+const Native = RegExp, trace = [];
+Object.defineProperty(RegExp, Symbol.species, { get() {
+    trace.push('species');
+    return function(pattern, flags) {
+        trace.push('construct:' + flags);
+        return new Native(pattern, flags);
+    };
+}});
+const subject = { toString() { trace.push('string'); return 'a,b'; } };
+const limit = { valueOf() { trace.push('limit'); return 1; } };
+const result = /,/[Symbol.split](subject, limit);
+result.join('|') + ';' + trace.join('|');
+"#,
+        "a;string|species|construct:y|limit",
+    );
+}
+
+#[test]
+fn regexp_match_overrides_are_observed_before_global_flag_checks() {
+    check_profiles(
+        r#"
+const out = [], trace = [];
+const re = /a/;
+Object.defineProperty(re, Symbol.match, { get() { trace.push('isRegExp'); return false; } });
+out.push([...'aba'.matchAll(re)].map(match => match.index).join(','));
+out.push('aba'.replaceAll(re, 'X'));
+const bad = /a/g;
+Object.defineProperty(bad, Symbol.match, { get() { throw 'match getter'; } });
+for (const call of [() => 'aba'.matchAll(bad), () => 'aba'.replaceAll(bad, 'X')]) {
+    try { call(); out.push('miss'); } catch (error) { out.push(error); }
+}
+out.push(trace.join('|'));
+out.join(';');
+"#,
+        "0;Xba;match getter;match getter;isRegExp|isRegExp|isRegExp",
+    );
+}
+
+#[test]
+fn regexp_match_search_and_replace_do_not_consult_species() {
+    check_profiles(
+        r#"
+Object.defineProperty(RegExp, Symbol.species, { get() { throw 'unexpected species read'; } });
+[
+    'aba'.match(/a/g).join(','),
+    'aba'.search(/b/),
+    'aba'.replace(/a/g, 'X'),
+    /a/g[Symbol.replace]('aba', 'Y')
+].join(';');
+"#,
+        "a,a;1;XbX;YbY",
+    );
+}
 
 fn check(source: &str, expected: &str) {
     let value = match HybridRouter::default().eval(source) {

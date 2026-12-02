@@ -11623,6 +11623,7 @@ impl InterpreterCore {
     /// replacements run after matching and can keep the matcher path.
     fn regexp_symbol_method_can_use_matcher(
         &self,
+        module: &Ir3Module,
         method: &str,
         receiver: &Value,
         string: &Value,
@@ -11630,11 +11631,19 @@ impl InterpreterCore {
     ) -> bool {
         self.regexp_is_pristine(receiver)
             && !string.is_object_like()
+            && (!matches!(method, "@@split" | "@@matchAll")
+                || self.regexp_has_intrinsic_species(module))
             && match method {
                 "@@replace" => !extra.is_object_like() || extra.is_callable(),
                 "@@split" => {
                     !extra.is_object_like() && !matches!(extra, Value::Symbol(_) | Value::BigInt(_))
                 }
+                // The direct symbol method accepts a non-global RegExp.
+                // String.matchAll can reach it when IsRegExp was overridden
+                // to false; the native helper assumes a global matcher.
+                "@@matchAll" => self
+                    .regexp_source_flags_from_value(receiver)
+                    .is_some_and(|(_, flags)| flags.contains('g')),
                 _ => true,
             }
     }
@@ -11671,16 +11680,7 @@ impl InterpreterCore {
         // bd-9vouw.257: a receiver whose reads are observable (a user exec,
         // an overridden flags getter, a subclass, a plain object) runs the
         // ES2024 22.2.6 algorithms instead of the matcher.
-        // A direct @@matchAll of a non-global RegExp yields its one match
-        // (only String.prototype.matchAll requires the g flag); the
-        // matcher path refused it.
-        let non_global_match_all = method == "@@matchAll"
-            && self
-                .regexp_source_flags_from_value(&receiver)
-                .is_some_and(|(_, flags)| !flags.contains('g'));
-        if non_global_match_all
-            || !self.regexp_symbol_method_can_use_matcher(method, &receiver, &string, &extra)
-        {
+        if !self.regexp_symbol_method_can_use_matcher(module, method, &receiver, &string, &extra) {
             if let Some(result) = self.regexp_symbol_method_generic(
                 module,
                 method,
@@ -12216,7 +12216,7 @@ impl InterpreterCore {
             return Ok(None);
         };
         let extra = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
-        if self.regexp_symbol_method_can_use_matcher(method, pattern, receiver, &extra) {
+        if self.regexp_symbol_method_can_use_matcher(module, method, pattern, receiver, &extra) {
             return Ok(None);
         }
         let mut label = self

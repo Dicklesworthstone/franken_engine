@@ -6483,6 +6483,8 @@ fn explicit_native_buffer_hostcalls_keep_finite_flow_and_execute_bd_nx5cb() {
             capability: "builtin:BufferObjectReadUInt32LE".to_string(),
             arg_count: 2,
         },
+        // Script completion returns register r0 populated by Pop.
+        Ir1Op::Pop,
         Ir1Op::Return,
     ]);
     let ir2 = lower_ir1_to_ir2(&ir1)
@@ -16711,6 +16713,10 @@ fn bd_xewby_untrusted_lowering_rejects_process_argv() {
 
 #[test]
 fn typeof_placeholders_never_shadow_later_ambient_authority_bd_d0n7u() {
+    // 96bd528ff / 5f0178f03 moved `fetch` and `crypto` binding retrieval to
+    // pure loads with runtime invocation capability gates (`net:request`,
+    // `RandomRead`). Verify lowering-time ambient-authority identifiers across
+    // all four distinct effect classes remain denied after a `typeof` probe.
     for (label, source, expected_effect) in [
         (
             "require",
@@ -16718,14 +16724,15 @@ fn typeof_placeholders_never_shadow_later_ambient_authority_bd_d0n7u() {
             EffectKind::FsRead,
         ),
         (
-            "fetch",
-            "typeof fetch; fetch('http://127.0.0.1:9/');",
+            "WebSocket",
+            "typeof WebSocket; new WebSocket('ws://127.0.0.1:9/');",
             EffectKind::NetConnect,
         ),
+        ("eval", "typeof eval; eval('1');", EffectKind::Eval),
         (
-            "crypto",
-            "typeof crypto; crypto.getHashes();",
-            EffectKind::RandomRead,
+            "process.env",
+            "typeof process; process.env;",
+            EffectKind::EnvRead,
         ),
     ] {
         let error = lower_script_with_grant_bd_xewby(source, AmbientAuthorityGrant::DenyAll)
@@ -16927,13 +16934,18 @@ fn a_body_inherits_markers_only_for_names_its_code_mentions_bd_9vouw_223() {
 /// every binding before (their match lists, copied).
 #[test]
 fn binding_flow_shape_sweeps_match_full_sweeps_bd_9vouw_227() {
-    const SHAPES: [FlowValueShape; 18] = [
+    const SHAPES: [FlowValueShape; 22] = [
         FlowValueShape::Unknown,
         FlowValueShape::Primitive,
         FlowValueShape::Callable,
         FlowValueShape::CallableContainer,
         FlowValueShape::ArrayIsArrayFunction,
         FlowValueShape::FunctionConstructor,
+        FlowValueShape::BufferConstructor,
+        FlowValueShape::BufferStaticFactoryMethod(BufferStaticFactoryKind::From),
+        FlowValueShape::BufferStaticPrimitiveMethod,
+        FlowValueShape::ConsoleNamespace,
+        FlowValueShape::ConsoleIntrinsicMethod,
         FlowValueShape::EventEmitterConstructor,
         FlowValueShape::EventEmitterObject,
         FlowValueShape::EventEmitterFluentMethod,
@@ -16945,7 +16957,6 @@ fn binding_flow_shape_sweeps_match_full_sweeps_bd_9vouw_227() {
         FlowValueShape::ClosedResult,
         FlowValueShape::BufferObject,
         FlowValueShape::ConstantsObject,
-        FlowValueShape::Primitive,
     ];
     let mut tracked = BindingFlowShapes::default();
     let mut reference = BTreeMap::<BindingId, FlowValueShape>::new();
@@ -16969,6 +16980,11 @@ fn binding_flow_shape_sweeps_match_full_sweeps_bd_9vouw_227() {
                             | FlowValueShape::Callable
                             | FlowValueShape::ArrayIsArrayFunction
                             | FlowValueShape::FunctionConstructor
+                            | FlowValueShape::BufferConstructor
+                            | FlowValueShape::BufferStaticFactoryMethod(_)
+                            | FlowValueShape::BufferStaticPrimitiveMethod
+                            | FlowValueShape::ConsoleNamespace
+                            | FlowValueShape::ConsoleIntrinsicMethod
                             | FlowValueShape::EventEmitterObject
                             | FlowValueShape::BufferObject
                             | FlowValueShape::ClosedResult
@@ -16998,7 +17014,8 @@ fn binding_flow_shape_sweeps_match_full_sweeps_bd_9vouw_227() {
             }
             _ => {
                 let binding_id = u32::try_from(next() % 64).expect("small id");
-                let shape = SHAPES[usize::try_from(next() % 18).expect("small index")];
+                let shape =
+                    SHAPES[usize::try_from(next() % SHAPES.len() as u64).expect("small index")];
                 tracked.insert(binding_id, shape);
                 reference.insert(binding_id, shape);
             }

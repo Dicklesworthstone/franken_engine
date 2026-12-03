@@ -649,6 +649,13 @@ pub struct LoweringContext {
     /// CommonJS bindings, module authority, or any builtin capability.
     #[serde(default)]
     pub preserve_runtime_module_loads: bool,
+    /// Keep static ESM `import`/`export ... from` of Node core modules on the
+    /// runtime `ImportModule` boundary so runtime-loaded ESM modules share
+    /// realm-owned native namespaces, honor prelinking and cached native
+    /// failures, and pass through live import hooks, while preserving legacy
+    /// free-`require` facade rewrites when no installed resolver is active.
+    #[serde(default)]
+    pub preserve_runtime_esm_core_imports: bool,
     /// When enabled, unshadowed `Function(...)` / `new Function(...)` calls
     /// require `EffectKind::Eval` at lowering time (rejecting dynamic codegen
     /// under `AmbientAuthorityGrant::DenyAll`).
@@ -676,6 +683,7 @@ impl LoweringContext {
             host_io_exception_provenance: HostIoExceptionProvenance::Unknown,
             authenticated_commonjs_runtime_bindings: false,
             preserve_runtime_module_loads: false,
+            preserve_runtime_esm_core_imports: false,
             forbid_dynamic_codegen: false,
             typed_hostcall_annotations: None,
         }
@@ -711,6 +719,14 @@ impl LoweringContext {
     /// cannot replace these requests with lowering-time facade authority.
     pub fn with_preserved_runtime_module_loads(mut self) -> Self {
         self.preserve_runtime_module_loads = true;
+        self
+    }
+
+    /// Preserve static ESM imports and re-exports of Node core modules on the
+    /// runtime `ImportModule` boundary without disabling legacy free-`require`
+    /// facade rewrites.
+    pub fn with_preserved_runtime_esm_core_imports(mut self) -> Self {
+        self.preserve_runtime_esm_core_imports = true;
         self
     }
 
@@ -1081,12 +1097,19 @@ fn lower_ir0_to_ir3_unit(
 ) -> Result<LoweringPipelineOutput, LoweringPipelineError> {
     let mut events = Vec::<LoweringEvent>::new();
 
+    let runtime_module_loads = if context.preserve_runtime_module_loads {
+        RuntimeModuleLoadPreservation::All
+    } else if context.preserve_runtime_esm_core_imports {
+        RuntimeModuleLoadPreservation::EsmCoreImports
+    } else {
+        RuntimeModuleLoadPreservation::None
+    };
     let ir1_result = match lower_ir0_to_ir1_with_authenticated_runtime_bindings(
         ir0,
         context.ambient_authority_grant,
         context.authenticated_commonjs_runtime_bindings,
         bounded_imports,
-        context.preserve_runtime_module_loads,
+        runtime_module_loads,
         true,
         context.forbid_dynamic_codegen,
         context.typed_hostcall_annotations.as_deref(),
@@ -1414,6 +1437,13 @@ pub fn lower_ir0_to_ir1(
 /// consults so statically allowlisted `process.<shape>` reads lower in a trusted
 /// top-level eval while bare/computed access, env values, and every other
 /// ambient surface stay denied.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuntimeModuleLoadPreservation {
+    None,
+    EsmCoreImports,
+    All,
+}
+
 fn lower_ir0_to_ir1_with_ambient_grant(
     ir0: &Ir0Module,
     ambient_grant: AmbientAuthorityGrant,
@@ -1423,7 +1453,7 @@ fn lower_ir0_to_ir1_with_ambient_grant(
         ambient_grant,
         false,
         false,
-        false,
+        RuntimeModuleLoadPreservation::None,
         false,
         false,
         None,
@@ -1447,7 +1477,7 @@ fn lower_ir0_to_ir1_with_authenticated_runtime_bindings(
     ambient_grant: AmbientAuthorityGrant,
     authenticated_commonjs_runtime_bindings: bool,
     bounded_imports: bool,
-    preserve_runtime_module_loads: bool,
+    preserve_runtime_module_loads: RuntimeModuleLoadPreservation,
     allow_fs_module_object: bool,
     forbid_dynamic_codegen: bool,
     typed_hostcall_annotations: Option<&[TypedHostcallAnnotation]>,
@@ -1478,11 +1508,15 @@ fn lower_ir0_to_ir1_on_current_stack(
     ambient_grant: AmbientAuthorityGrant,
     authenticated_commonjs_runtime_bindings: bool,
     bounded_imports: bool,
-    preserve_runtime_module_loads: bool,
+    preserve_runtime_module_loads: RuntimeModuleLoadPreservation,
     allow_fs_module_object: bool,
     forbid_dynamic_codegen: bool,
     typed_hostcall_annotations: Option<&[TypedHostcallAnnotation]>,
 ) -> Result<LoweringPassResult<Ir1Module>, LoweringPipelineError> {
+    let preserve_all_runtime_module_loads =
+        preserve_runtime_module_loads == RuntimeModuleLoadPreservation::All;
+    let preserve_esm_core_imports =
+        preserve_runtime_module_loads != RuntimeModuleLoadPreservation::None;
     verify_schema_version(&ir0.header).map_err(lowering_error_from_ir_error)?;
     verify_ir0_script_global_schema(ir0).map_err(lowering_error_from_ir_error)?;
     verify_ir0_import_attributes_schema(ir0).map_err(lowering_error_from_ir_error)?;
@@ -1528,7 +1562,7 @@ fn lower_ir0_to_ir1_on_current_stack(
     // An import of a core module with a `require` facade becomes that
     // `require` (before the util rewrite, which builds `require('util')`).
     let imports_rewritten;
-    let ir0 = match if preserve_runtime_module_loads {
+    let ir0 = match if preserve_esm_core_imports {
         None
     } else {
         esm_core_imports::rewrite_core_module_imports(&ir0.tree)
@@ -1544,9 +1578,12 @@ fn lower_ir0_to_ir1_on_current_stack(
         None => ir0,
     };
     // A free `require('path')` the path facade cannot claim builds the
-    // engine's path module.
+    // engine's path module. Authenticated CommonJS already owns a real runtime
+    // `require` serving the realm-shared `path` provider (matching
+    // `util_module::rewrite_commonjs_util_requires` below).
     let path_rewritten;
-    let ir0 = match if preserve_runtime_module_loads {
+    let ir0 = match if preserve_all_runtime_module_loads || authenticated_commonjs_runtime_bindings
+    {
         None
     } else {
         path_module::rewrite_path_requires(&ir0.tree)?
@@ -1563,7 +1600,7 @@ fn lower_ir0_to_ir1_on_current_stack(
     };
     // A free `require('util')` builds the engine's util module.
     let util_rewritten;
-    let ir0 = match if preserve_runtime_module_loads {
+    let ir0 = match if preserve_all_runtime_module_loads {
         None
     } else if authenticated_commonjs_runtime_bindings {
         util_module::rewrite_commonjs_util_requires(&ir0.tree)?
@@ -1621,7 +1658,7 @@ fn lower_ir0_to_ir1_on_current_stack(
     typed_hostcall_guard.validate_sites(&ir0.tree.body)?;
     let mut bindings = Vec::<ResolvedBinding>::with_capacity(estimated_bindings);
     let mut binding_lookup = BTreeMap::<String, BindingId>::new();
-    if preserve_runtime_module_loads {
+    if preserve_all_runtime_module_loads {
         binding_lookup.insert(PRESERVE_RUNTIME_MODULE_LOADS_SENTINEL.to_string(), 0);
     }
     if forbid_dynamic_codegen {
@@ -1629,7 +1666,7 @@ fn lower_ir0_to_ir1_on_current_stack(
     }
     // ESM alias recognizers have no require callee on which to check the
     // sentinel. Keep their source declarations as runtime imports too.
-    let builtin_facade_body: &[Statement] = if preserve_runtime_module_loads {
+    let builtin_facade_body: &[Statement] = if preserve_all_runtime_module_loads {
         &[]
     } else {
         &ir0.tree.body

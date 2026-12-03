@@ -13407,6 +13407,8 @@ impl InterpreterCore {
         };
         let lowering_ctx = if self.module_resolver.is_some() {
             lowering_ctx.with_preserved_runtime_module_loads()
+        } else if !is_cjs && self.config.module_root.is_some() {
+            lowering_ctx.with_preserved_runtime_esm_core_imports()
         } else {
             lowering_ctx
         };
@@ -13969,20 +13971,28 @@ impl InterpreterCore {
                     }
                     return Err(refusal.clone());
                 }
-                let next_deps: Vec<String> = rec
+                let batch_bytes: u64 = rec
                     .static_dependencies
                     .iter()
                     .filter(|dep| !visited.contains(dep.as_str()))
-                    .cloned()
-                    .collect();
-                for dep in next_deps {
-                    let dep_bytes = Self::estimate_string_bytes(&dep)
-                        .saturating_add(128)
-                        .saturating_mul(2);
-                    self.json_reserve_temporary(dep_bytes)?;
-                    temporary_bytes = temporary_bytes.saturating_add(dep_bytes);
-                    visited.insert(dep.clone());
-                    worklist.push(dep);
+                    .fold(0u64, |acc, dep| {
+                        acc.saturating_add(
+                            Self::estimate_string_bytes(dep)
+                                .saturating_add(128)
+                                .saturating_mul(2),
+                        )
+                    });
+                if batch_bytes > 0 {
+                    self.json_reserve_temporary(batch_bytes)?;
+                    temporary_bytes = temporary_bytes.saturating_add(batch_bytes);
+                    if let Some(rec) = self.module_state.modules.get(&current) {
+                        for dep in &rec.static_dependencies {
+                            if !visited.contains(dep.as_str()) {
+                                visited.insert(dep.clone());
+                                worklist.push(dep.clone());
+                            }
+                        }
+                    }
                 }
             }
             Ok(())

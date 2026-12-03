@@ -9789,6 +9789,11 @@ impl InterpreterCore {
         self.pending_finally_entry = None;
         self.pending_captures.clear();
         self.scope_chain = ScopeChain::new();
+        for idx in 0..self.heap.value.len() {
+            self.heap
+                .value
+                .set_slot_shape_id(idx, shape_ic::SHAPE_ID_UNVERIFIED);
+        }
         self.shape_table.clear();
         self.ic_store.clear();
         self.runtime_name_references.clear();

@@ -4374,14 +4374,11 @@ impl InterpreterCore {
                         break;
                     }
                     let result = match self.registers.value[base + src] {
-                        Value::Int(n)
-                            if n != 0 && (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&n) =>
-                        {
+                        Value::Int(0) => Value::Float(Float64::new(-0.0)),
+                        Value::Int(n) if (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&n) => {
                             Value::Int(-n)
                         }
-                        Value::Float(f) if !f.is_nan() && f.inner() != 0.0 => {
-                            js_number_to_value(-f.inner())
-                        }
+                        Value::Float(f) if !f.is_nan() => Value::Float(Float64::new(-f.inner())),
                         _ => break,
                     };
                     write_static_reg!(dst, result);
@@ -6721,6 +6718,21 @@ mod tests {
                 "#,
                 Value::Int(20_564),
                 500,
+            ),
+            (
+                "unary_neg_zero_and_float_parity",
+                r#"
+                    var acc = 0;
+                    for (var i = 0; i < 40; i++) {
+                        var negInt = -i;
+                        var negFloat = -(i + 0.5);
+                        var negNegZero = -(-0.0);
+                        acc = acc + negInt + negFloat + negNegZero;
+                    }
+                    Math.round(acc * 2);
+                "#,
+                Value::Int(-3_160),
+                600,
             ),
         ];
 

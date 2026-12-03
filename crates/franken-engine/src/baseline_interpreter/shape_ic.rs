@@ -527,6 +527,10 @@ pub(super) struct ModuleIcTable {
     /// Per-header cooldown preventing bail-thrashing on loops whose body
     /// consistently hits an unspecialized op/type before completing 1 iteration.
     header_skip: Vec<u8>,
+    /// Consecutive zero-progress bail streak per header so a one-time cold
+    /// iteration-0 warmup bail retries immediately on iteration 1 before
+    /// escalating cooldown (`0 -> 4 -> 16 -> 64`).
+    header_bail_streak: Vec<u8>,
 }
 
 impl ModuleIcTable {
@@ -534,6 +538,7 @@ impl ModuleIcTable {
         Self {
             slots: vec![IpIcSlot::Empty; len],
             header_skip: vec![0u8; len],
+            header_bail_streak: vec![0u8; len],
         }
     }
 
@@ -551,8 +556,18 @@ impl ModuleIcTable {
 
     #[inline(always)]
     pub(super) fn note_header_bail(&mut self, header_ip: usize) {
-        if let Some(counter) = self.header_skip.get_mut(header_ip) {
-            *counter = 64;
+        if let (Some(counter), Some(streak)) = (
+            self.header_skip.get_mut(header_ip),
+            self.header_bail_streak.get_mut(header_ip),
+        ) {
+            let next_streak = streak.saturating_add(1);
+            *streak = next_streak;
+            *counter = match next_streak {
+                1 => 0,
+                2 => 4,
+                3 => 16,
+                _ => 64,
+            };
         }
     }
 
@@ -560,6 +575,9 @@ impl ModuleIcTable {
     pub(super) fn note_header_progress(&mut self, header_ip: usize) {
         if let Some(counter) = self.header_skip.get_mut(header_ip) {
             *counter = 0;
+        }
+        if let Some(streak) = self.header_bail_streak.get_mut(header_ip) {
+            *streak = 0;
         }
     }
 }
@@ -788,5 +806,89 @@ mod tests {
         let meta_data = table.meta(shape_all_data).expect("data shape metadata");
         assert!(meta_data.key_slots.contains_key("lazy"));
         assert!(meta_data.accessor_keys.is_empty());
+    }
+
+    #[test]
+    fn module_ic_table_header_bail_backoff_retries_once_then_backs_off() {
+        let mut table = ModuleIcTable::new(8);
+        assert!(!table.should_skip_header(3));
+
+        // 1st zero-progress bail (e.g. cold iteration-0 warmup): immediate retry on next iter.
+        table.note_header_bail(3);
+        assert!(!table.should_skip_header(3));
+
+        // 2nd consecutive bail: short 4-iteration cooldown.
+        table.note_header_bail(3);
+        for _ in 0..4 {
+            assert!(table.should_skip_header(3));
+        }
+        assert!(!table.should_skip_header(3));
+
+        // 3rd consecutive bail: 16-iteration cooldown.
+        table.note_header_bail(3);
+        for _ in 0..16 {
+            assert!(table.should_skip_header(3));
+        }
+        assert!(!table.should_skip_header(3));
+
+        // 4th consecutive bail: capped 64-iteration cooldown.
+        table.note_header_bail(3);
+        for _ in 0..64 {
+            assert!(table.should_skip_header(3));
+        }
+        assert!(!table.should_skip_header(3));
+
+        // Any real progress resets both skip counter and streak.
+        table.note_header_bail(3);
+        table.note_header_progress(3);
+        assert!(!table.should_skip_header(3));
+        table.note_header_bail(3);
+        assert!(!table.should_skip_header(3));
+    }
+
+    #[test]
+    fn reset_repeat_execution_state_clears_heap_shape_ids_before_clearing_shape_table() {
+        let mut core = InterpreterCore::new(
+            super::super::InterpreterConfig::quickjs_defaults(),
+            "shape-reset-repeat",
+        );
+        let first_idx = core.heap.value.len();
+        let mut first = HeapObject::new();
+        first.properties.insert("a".to_string(), Value::Int(1));
+        core.heap.value.push(first);
+        let first_oid = ObjectId(first_idx as u32);
+        let first_shape = core.ensure_plain_object_shape_id(first_oid);
+        assert_ne!(first_shape, SHAPE_ID_UNVERIFIED);
+
+        core.reset_repeat_execution_state()
+            .expect("repeat reset succeeds");
+        assert_eq!(
+            core.heap.value.slot_shape_id(first_idx),
+            Some(SHAPE_ID_UNVERIFIED),
+            "repeat reset must clear cached slot shape_ids alongside shape_table.clear()"
+        );
+
+        // Allocate a different shape so it claims the old numeric ShapeId in the fresh table.
+        let second_idx = core.heap.value.len();
+        let mut second = HeapObject::new();
+        second.properties.insert("x".to_string(), Value::Int(10));
+        second.properties.insert("y".to_string(), Value::Int(20));
+        core.heap.value.push(second);
+        let second_oid = ObjectId(second_idx as u32);
+        let second_shape = core.ensure_plain_object_shape_id(second_oid);
+        assert_eq!(second_shape, first_shape);
+
+        let re_interned_first = core.ensure_plain_object_shape_id(first_oid);
+        assert_ne!(re_interned_first, SHAPE_ID_UNVERIFIED);
+        assert_ne!(
+            re_interned_first, second_shape,
+            "retained heap object must not alias the newly interned shape id"
+        );
+        let first_meta = core
+            .shape_table
+            .meta(re_interned_first)
+            .expect("re-interned shape metadata");
+        assert!(first_meta.key_slots.contains_key("a"));
+        assert!(!first_meta.key_slots.contains_key("x"));
     }
 }

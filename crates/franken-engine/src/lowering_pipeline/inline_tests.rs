@@ -14113,7 +14113,7 @@ fn module_and_commonjs_bindings_shadow_immutable_global_names() {
             AmbientAuthorityGrant::DenyAll,
             true,
             false,
-            false,
+            RuntimeModuleLoadPreservation::None,
             false,
             false,
             None,

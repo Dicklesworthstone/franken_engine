@@ -8876,6 +8876,14 @@ pub(super) fn collect_immediately_invoked_capabilities(
     ops: &[Ir1Op],
     required: &mut BTreeSet<String>,
 ) {
+    collect_immediately_invoked_capabilities_with_legacy_markers(ops, required, true);
+}
+
+pub(super) fn collect_immediately_invoked_capabilities_with_legacy_markers(
+    ops: &[Ir1Op],
+    required: &mut BTreeSet<String>,
+    allow_legacy_string_hostcall_markers: bool,
+) {
     let mut pending = vec![ops];
     while let Some(ops) = pending.pop() {
         for pair in ops.windows(2) {
@@ -8891,7 +8899,9 @@ pub(super) fn collect_immediately_invoked_capabilities(
                 continue;
             };
             for op in body_ops {
-                if let (_, Some(capability), _) = classify_ir1_op(op) {
+                if let (_, Some(capability), _) =
+                    classify_ir1_op_with_legacy_markers(op, allow_legacy_string_hostcall_markers)
+                {
                     required.insert(capability.0);
                 }
             }
@@ -8909,6 +8919,7 @@ pub(super) fn collect_immediately_invoked_capabilities(
 pub(super) fn collect_native_module_initializer_capabilities(
     ir1: &Ir1Module,
     required: &mut BTreeSet<String>,
+    allow_legacy_string_hostcall_markers: bool,
 ) {
     let native_bindings: BTreeSet<BindingId> = ir1
         .scopes
@@ -8946,17 +8957,34 @@ pub(super) fn collect_native_module_initializer_capabilities(
         };
         if let Some(body) = initializers.remove(binding_id) {
             for op in body {
-                if let (_, Some(capability), _) = classify_ir1_op(op) {
+                if let (_, Some(capability), _) =
+                    classify_ir1_op_with_legacy_markers(op, allow_legacy_string_hostcall_markers)
+                {
                     required.insert(capability.0);
                 }
             }
-            collect_immediately_invoked_capabilities(body, required);
+            collect_immediately_invoked_capabilities_with_legacy_markers(
+                body,
+                required,
+                allow_legacy_string_hostcall_markers,
+            );
         }
     }
 }
 
 pub(super) fn classify_ir1_op(
     op: &Ir1Op,
+) -> (
+    EffectBoundary,
+    Option<CapabilityTag>,
+    Option<FlowAnnotation>,
+) {
+    classify_ir1_op_with_legacy_markers(op, true)
+}
+
+pub(super) fn classify_ir1_op_with_legacy_markers(
+    op: &Ir1Op,
+    allow_legacy_string_hostcall_markers: bool,
 ) -> (
     EffectBoundary,
     Option<CapabilityTag>,
@@ -9024,7 +9052,9 @@ pub(super) fn classify_ir1_op(
         Ir1Op::LoadLiteral {
             value: Ir1Literal::String(raw),
         } => {
-            if let Some(capability) = extract_hostcall_capability(raw) {
+            if allow_legacy_string_hostcall_markers
+                && let Some(capability) = extract_hostcall_capability(raw)
+            {
                 return (
                     EffectBoundary::HostcallEffect,
                     Some(CapabilityTag(capability)),
@@ -10254,6 +10284,7 @@ pub(super) fn summarize_function_body(
         },
         enclosing_labels,
         host_io_exception_provenance,
+        true,
         summary_depth,
     )
 }
@@ -10262,6 +10293,7 @@ pub(super) fn summarize_function_body_with_params(
     input: FunctionBodySummaryInput<'_>,
     enclosing_labels: &BTreeMap<BindingId, Label>,
     host_io_exception_provenance: HostIoExceptionProvenance,
+    allow_legacy_string_hostcall_markers: bool,
     summary_depth: usize,
 ) -> Label {
     // bd-9vouw.153: each pass of an enclosing body's fixed point summarized
@@ -10294,7 +10326,9 @@ pub(super) fn summarize_function_body_with_params(
     if let Some(key) = &key
         && let Some(label) = FUNCTION_SUMMARY_MEMO.with(|memo| {
             memo.borrow().as_ref().and_then(|memo| {
-                (memo.provenance == host_io_exception_provenance)
+                (memo.provenance == host_io_exception_provenance
+                    && memo.allow_legacy_string_hostcall_markers
+                        == allow_legacy_string_hostcall_markers)
                     .then(|| memo.entries.get(key).cloned())
                     .flatten()
             })
@@ -10306,12 +10340,14 @@ pub(super) fn summarize_function_body_with_params(
         input,
         enclosing_labels,
         host_io_exception_provenance,
+        allow_legacy_string_hostcall_markers,
         summary_depth,
     );
     if let Some(key) = key {
         FUNCTION_SUMMARY_MEMO.with(|memo| {
             if let Some(memo) = memo.borrow_mut().as_mut()
                 && memo.provenance == host_io_exception_provenance
+                && memo.allow_legacy_string_hostcall_markers == allow_legacy_string_hostcall_markers
             {
                 memo.entries.insert(key, label.clone());
             }
@@ -10333,6 +10369,7 @@ pub(super) struct FunctionSummaryKey {
 
 pub(super) struct FunctionSummaryMemo {
     pub(super) provenance: HostIoExceptionProvenance,
+    pub(super) allow_legacy_string_hostcall_markers: bool,
     pub(super) entries: std::collections::HashMap<FunctionSummaryKey, Label>,
 }
 
@@ -10350,10 +10387,14 @@ pub(super) struct FunctionSummaryMemoScope {
 }
 
 impl FunctionSummaryMemoScope {
-    pub(super) fn enter(provenance: HostIoExceptionProvenance) -> Self {
+    pub(super) fn enter(
+        provenance: HostIoExceptionProvenance,
+        allow_legacy_string_hostcall_markers: bool,
+    ) -> Self {
         let saved = FUNCTION_SUMMARY_MEMO.with(|memo| {
             memo.replace(Some(FunctionSummaryMemo {
                 provenance,
+                allow_legacy_string_hostcall_markers,
                 entries: std::collections::HashMap::new(),
             }))
         });
@@ -10374,6 +10415,7 @@ pub(super) fn summarize_function_body_uncached(
     input: FunctionBodySummaryInput<'_>,
     enclosing_labels: &BTreeMap<BindingId, Label>,
     host_io_exception_provenance: HostIoExceptionProvenance,
+    allow_legacy_string_hostcall_markers: bool,
     summary_depth: usize,
 ) -> Label {
     let FunctionBodySummaryInput {
@@ -10452,6 +10494,7 @@ pub(super) fn summarize_function_body_uncached(
             global_root_cells: &mut global_root_cells,
             global_mutation_label: &mut global_mutation_label,
             bounded_imports: false,
+            allow_legacy_string_hostcall_markers,
             program_label_ceiling: &ceiling,
             param_body_ids: Some(&external_body_ids),
             param_mutation_label: Some(&mut param_mutation),
@@ -10490,6 +10533,7 @@ pub(super) fn summarize_function_body_uncached(
             global_root_cells: &mut global_root_cells,
             global_mutation_label: &mut global_mutation_label,
             bounded_imports: false,
+            allow_legacy_string_hostcall_markers,
             program_label_ceiling: &ceiling,
             param_body_ids: Some(&external_body_ids),
             param_mutation_label: Some(&mut again_param_mutation),
@@ -11221,6 +11265,7 @@ struct FlowSimEnv<'a> {
     global_root_cells: &'a mut BTreeSet<CanonicalCell>,
     global_mutation_label: &'a mut Label,
     bounded_imports: bool,
+    allow_legacy_string_hostcall_markers: bool,
     program_label_ceiling: &'a Label,
     param_body_ids: Option<&'a BTreeSet<BindingId>>,
     param_mutation_label: Option<&'a mut Label>,
@@ -11449,7 +11494,11 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
         let mut operation_exception_label_override = None;
         let inferred = match op.inner() {
             Ir1Op::LoadLiteral { value } => {
-                let label = infer_data_label_for_op(op.inner(), &BTreeMap::new(), Label::Public);
+                let label = if env.allow_legacy_string_hostcall_markers {
+                    infer_data_label_for_op(op.inner(), &BTreeMap::new(), Label::Public)
+                } else {
+                    Label::Public
+                };
                 let mut flow_value = fresh_shaped_flow_value(
                     label.clone(),
                     FlowValueShape::Primitive,
@@ -12570,6 +12619,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     },
                     &enclosing_view,
                     host_io_exception_provenance,
+                    env.allow_legacy_string_hostcall_markers,
                     summary_depth.saturating_add(1),
                 );
                 let dst_cell = env.resolve(*binding_id);
@@ -12619,6 +12669,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     },
                     &enclosing_view,
                     host_io_exception_provenance,
+                    env.allow_legacy_string_hostcall_markers,
                     summary_depth.saturating_add(1),
                 );
                 let mut value = fresh_shaped_flow_value(
@@ -13609,9 +13660,25 @@ pub(super) fn ir2_ops_contain_try_begin(ops: &[Ir2Op]) -> bool {
     ops.iter().any(|op| ir1_op_contains_try_begin(&op.inner))
 }
 
+#[derive(Clone, Copy)]
+struct CeilingScanFlags {
+    bounded_imports: bool,
+    allow_legacy_string_hostcall_markers: bool,
+    has_try_begin: bool,
+    op_catchable: bool,
+}
+
 pub(super) fn ir2_flow_label_ceiling(
     ops: &[Ir2Op],
     host_io_exception_provenance: HostIoExceptionProvenance,
+) -> Label {
+    ir2_flow_label_ceiling_with_legacy_markers(ops, host_io_exception_provenance, true)
+}
+
+pub(super) fn ir2_flow_label_ceiling_with_legacy_markers(
+    ops: &[Ir2Op],
+    host_io_exception_provenance: HostIoExceptionProvenance,
+    allow_legacy_string_hostcall_markers: bool,
 ) -> Label {
     let bounded_imports = ops_assume_bounded_imports(ops);
     let has_try_begin = ir2_ops_contain_try_begin(ops);
@@ -13646,13 +13713,21 @@ pub(super) fn ir2_flow_label_ceiling(
         } else {
             !active_top_level_catch_regions.is_empty()
         };
+        let op_allow_legacy = if matches!(&op.inner, Ir1Op::LoadLiteral { .. }) {
+            allow_legacy_string_hostcall_markers && op.effect == EffectBoundary::HostcallEffect
+        } else {
+            allow_legacy_string_hostcall_markers
+        };
         accumulate_ir1_flow_label_ceiling(
             &op.inner,
             prev_op,
             host_io_exception_provenance,
-            bounded_imports,
-            has_try_begin,
-            op_catchable,
+            CeilingScanFlags {
+                bounded_imports,
+                allow_legacy_string_hostcall_markers: op_allow_legacy,
+                has_try_begin,
+                op_catchable,
+            },
             &mut ceiling,
         );
         prev_op = Some(&op.inner);
@@ -13660,13 +13735,11 @@ pub(super) fn ir2_flow_label_ceiling(
     ceiling
 }
 
-pub(super) fn accumulate_ir1_flow_label_ceiling(
+fn accumulate_ir1_flow_label_ceiling(
     op: &Ir1Op,
     prev_op: Option<&Ir1Op>,
     host_io_exception_provenance: HostIoExceptionProvenance,
-    bounded_imports: bool,
-    has_try_begin: bool,
-    op_catchable: bool,
+    flags: CeilingScanFlags,
     ceiling: &mut Label,
 ) {
     if *ceiling == Label::TopSecret {
@@ -13675,6 +13748,10 @@ pub(super) fn accumulate_ir1_flow_label_ceiling(
     let contribution = match op {
         Ir1Op::DeclareFunction { body_ops, .. } | Ir1Op::CreateFunction { body_ops, .. } => {
             let mut inner_prev: Option<&Ir1Op> = None;
+            let nested_flags = CeilingScanFlags {
+                op_catchable: flags.has_try_begin,
+                ..flags
+            };
             for inner in body_ops {
                 // Any `try` in the unit could dynamically enclose a call into a
                 // nested function, so nested ops conservatively use `has_try_begin`.
@@ -13682,9 +13759,7 @@ pub(super) fn accumulate_ir1_flow_label_ceiling(
                     inner,
                     inner_prev,
                     host_io_exception_provenance,
-                    bounded_imports,
-                    has_try_begin,
-                    has_try_begin,
+                    nested_flags,
                     ceiling,
                 );
                 inner_prev = Some(inner);
@@ -13692,13 +13767,20 @@ pub(super) fn accumulate_ir1_flow_label_ceiling(
             return;
         }
         // Only a legacy hostcall marker literal can carry a label above Public.
-        Ir1Op::LoadLiteral { .. } => infer_data_label_for_op(op, &BTreeMap::new(), Label::Public),
+        Ir1Op::LoadLiteral { .. } => {
+            if flags.allow_legacy_string_hostcall_markers {
+                infer_data_label_for_op(op, &BTreeMap::new(), Label::Public)
+            } else {
+                Label::Public
+            }
+        }
         // Loading a module runs code this IR does not contain, unless the unit
         // is bounded (bd-j8f7q) and the module is a local file or a package,
         // whose own ceiling the interpreter checks against the bound before
         // running it.
         Ir1Op::ImportModule { specifier, .. }
-            if bounded_imports && specifier.as_str().is_some_and(is_bounded_import_specifier) =>
+            if flags.bounded_imports
+                && specifier.as_str().is_some_and(is_bounded_import_specifier) =>
         {
             IFC_BOUNDED_IMPORT_LABEL
         }
@@ -13706,14 +13788,15 @@ pub(super) fn accumulate_ir1_flow_label_ceiling(
         // An ImportCall's namespace is bounded like a static import's: in a
         // bounded unit the interpreter checks whichever module it loads.
         Ir1Op::HostCall { capability, .. }
-            if bounded_imports && capability == crate::capability::DYNAMIC_IMPORT_CAPABILITY =>
+            if flags.bounded_imports
+                && capability == crate::capability::DYNAMIC_IMPORT_CAPABILITY =>
         {
             IFC_BOUNDED_IMPORT_LABEL
         }
         Ir1Op::HostCall {
             capability,
             arg_count,
-        } if !has_try_begin
+        } if !flags.has_try_begin
             && matches!(
                 capability.as_str(),
                 "builtin:CryptoRandomBytes" | "builtin:CryptoRandomInt"
@@ -13723,9 +13806,11 @@ pub(super) fn accumulate_ir1_flow_label_ceiling(
         {
             Label::Public
         }
-        Ir1Op::HostCall { capability, .. } => {
-            hostcall_flow_label_ceiling(capability, host_io_exception_provenance, op_catchable)
-        }
+        Ir1Op::HostCall { capability, .. } => hostcall_flow_label_ceiling(
+            capability,
+            host_io_exception_provenance,
+            flags.op_catchable,
+        ),
         Ir1Op::LoadBinding { .. }
         | Ir1Op::LoadName { .. }
         | Ir1Op::ResolveNameStatus { .. }
@@ -14092,6 +14177,7 @@ pub(super) fn compute_whole_program_flow_fixpoint(
     ops: &[Ir2Op],
     host_io_exception_provenance: HostIoExceptionProvenance,
     program_label_ceiling: &Label,
+    allow_legacy_string_hostcall_markers: bool,
 ) -> Result<WholeProgramFlowFixpoint, LoweringPipelineError> {
     let bounded_imports = ops_assume_bounded_imports(ops);
     let root_catch_events = ir2_catch_region_events(ops)?;
@@ -14152,7 +14238,10 @@ pub(super) fn compute_whole_program_flow_fixpoint(
         }
     }
     let mut global_mutation_label = Label::Public;
-    let memo_scope = FunctionSummaryMemoScope::enter(host_io_exception_provenance);
+    let memo_scope = FunctionSummaryMemoScope::enter(
+        host_io_exception_provenance,
+        allow_legacy_string_hostcall_markers,
+    );
     let mut fixed_point: Option<(
         ScopeSimulationResult,
         Vec<(BodySliceKey, ScopeSimulationResult)>,
@@ -14174,6 +14263,7 @@ pub(super) fn compute_whole_program_flow_fixpoint(
                 global_root_cells: &mut global_root_cells,
                 global_mutation_label: &mut global_mutation_label,
                 bounded_imports,
+                allow_legacy_string_hostcall_markers,
                 program_label_ceiling,
                 param_body_ids: None,
                 param_mutation_label: None,
@@ -14203,6 +14293,7 @@ pub(super) fn compute_whole_program_flow_fixpoint(
                 global_root_cells: &mut global_root_cells,
                 global_mutation_label: &mut global_mutation_label,
                 bounded_imports,
+                allow_legacy_string_hostcall_markers,
                 program_label_ceiling,
                 param_body_ids: None,
                 param_mutation_label: None,
@@ -14246,6 +14337,7 @@ pub(super) fn compute_whole_program_flow_fixpoint(
                 global_root_cells: &mut global_root_cells,
                 global_mutation_label: &mut global_mutation_label,
                 bounded_imports,
+                allow_legacy_string_hostcall_markers,
                 program_label_ceiling,
                 param_body_ids: None,
                 param_mutation_label: None,
@@ -14278,6 +14370,7 @@ pub(super) fn compute_whole_program_flow_fixpoint(
                 global_root_cells: &mut global_root_cells,
                 global_mutation_label: &mut global_mutation_label,
                 bounded_imports,
+                allow_legacy_string_hostcall_markers,
                 program_label_ceiling,
                 param_body_ids: None,
                 param_mutation_label: None,
@@ -14400,14 +14493,20 @@ fn apply_ir2_flow_annotations(
 pub(super) fn infer_ir2_flow_annotations(
     ir2: &mut Ir2Module,
     host_io_exception_provenance: HostIoExceptionProvenance,
+    allow_legacy_string_hostcall_markers: bool,
 ) -> Result<FlowInferenceMetrics, LoweringPipelineError> {
-    let flow_label_ceiling = ir2_flow_label_ceiling(&ir2.ops, host_io_exception_provenance);
+    let flow_label_ceiling = ir2_flow_label_ceiling_with_legacy_markers(
+        &ir2.ops,
+        host_io_exception_provenance,
+        allow_legacy_string_hostcall_markers,
+    );
     if ir2_ops_contain_nested_functions(&ir2.ops) {
         let catch_region_events = ir2_catch_region_events(&ir2.ops)?;
         let fixpoint = compute_whole_program_flow_fixpoint(
             &ir2.ops,
             host_io_exception_provenance,
             &flow_label_ceiling,
+            allow_legacy_string_hostcall_markers,
         )?;
         let (inferred_labels, catch_entry_store_indexes, hmac_update_indexes) =
             fixpoint.root_result;
@@ -14425,6 +14524,7 @@ pub(super) fn infer_ir2_flow_annotations(
         host_io_exception_provenance,
         &flow_label_ceiling,
         BTreeMap::new(),
+        allow_legacy_string_hostcall_markers,
     )
 }
 
@@ -14436,10 +14536,14 @@ pub(super) fn infer_ir2_flow_annotations_bounded(
     host_io_exception_provenance: HostIoExceptionProvenance,
     flow_label_ceiling: &Label,
     binding_labels: BTreeMap<BindingId, Label>,
+    allow_legacy_string_hostcall_markers: bool,
 ) -> Result<FlowInferenceMetrics, LoweringPipelineError> {
     let bounded_imports = ops_assume_bounded_imports(&ir2.ops);
     let catch_region_events = ir2_catch_region_events(&ir2.ops)?;
-    let memo_scope = FunctionSummaryMemoScope::enter(host_io_exception_provenance);
+    let memo_scope = FunctionSummaryMemoScope::enter(
+        host_io_exception_provenance,
+        allow_legacy_string_hostcall_markers,
+    );
     let mut cell_labels = binding_labels
         .into_iter()
         .map(|(bid, label)| ((0usize, bid), label))
@@ -14470,6 +14574,7 @@ pub(super) fn infer_ir2_flow_annotations_bounded(
             global_root_cells: &mut global_root_cells,
             global_mutation_label: &mut global_mutation_label,
             bounded_imports,
+            allow_legacy_string_hostcall_markers,
             program_label_ceiling: flow_label_ceiling,
             param_body_ids: None,
             param_mutation_label: None,
@@ -14508,6 +14613,7 @@ pub(super) fn infer_ir2_flow_annotations_bounded(
             global_root_cells: &mut global_root_cells,
             global_mutation_label: &mut global_mutation_label,
             bounded_imports,
+            allow_legacy_string_hostcall_markers,
             program_label_ceiling: flow_label_ceiling,
             param_body_ids: None,
             param_mutation_label: None,
@@ -14761,13 +14867,15 @@ pub(super) fn annotate_nested_body_ops(
     body_ops: &[Ir1Op],
     host_io_exception_provenance: HostIoExceptionProvenance,
     program_label_ceiling: &Label,
+    allow_legacy_string_hostcall_markers: bool,
 ) -> Result<Vec<Ir2Op>, LoweringPipelineError> {
     let mut ir2 = Ir2Module::new(
         ContentHash::compute(b"nested-function-body"),
         "nested_function_body",
     );
     for op in body_ops {
-        let (effect, required_capability, flow) = classify_ir1_op(op);
+        let (effect, required_capability, flow) =
+            classify_ir1_op_with_legacy_markers(op, allow_legacy_string_hostcall_markers);
         ir2.ops.push(Ir2Op {
             inner: op.clone(),
             effect,
@@ -14785,6 +14893,7 @@ pub(super) fn annotate_nested_body_ops(
         host_io_exception_provenance,
         program_label_ceiling,
         external_bindings,
+        allow_legacy_string_hostcall_markers,
     )?;
     Ok(ir2.ops)
 }
@@ -14843,6 +14952,7 @@ pub(super) fn annotate_nested_body_ops_from_fixpoint(
     host_io_exception_provenance: HostIoExceptionProvenance,
     program_label_ceiling: &Label,
     fixpoint: Option<&WholeProgramFlowFixpoint>,
+    allow_legacy_string_hostcall_markers: bool,
 ) -> Result<Vec<Ir2Op>, LoweringPipelineError> {
     if body_ops.is_empty() {
         return Ok(Vec::new());
@@ -14853,7 +14963,8 @@ pub(super) fn annotate_nested_body_ops_from_fixpoint(
     {
         let mut ir2_ops = Vec::with_capacity(body_ops.len());
         for op in body_ops {
-            let (effect, required_capability, flow) = classify_ir1_op(op);
+            let (effect, required_capability, flow) =
+                classify_ir1_op_with_legacy_markers(op, allow_legacy_string_hostcall_markers);
             ir2_ops.push(Ir2Op {
                 inner: op.clone(),
                 effect,
@@ -14877,6 +14988,7 @@ pub(super) fn annotate_nested_body_ops_from_fixpoint(
         body_ops,
         host_io_exception_provenance,
         program_label_ceiling,
+        allow_legacy_string_hostcall_markers,
     )
 }
 
@@ -14885,6 +14997,7 @@ fn collect_annotated_nested_from_ir1(
     host_io_exception_provenance: HostIoExceptionProvenance,
     program_label_ceiling: &Label,
     fixpoint: &WholeProgramFlowFixpoint,
+    allow_legacy_string_hostcall_markers: bool,
     out: &mut Vec<Ir2Op>,
 ) -> Result<(), LoweringPipelineError> {
     for op in ops {
@@ -14896,12 +15009,14 @@ fn collect_annotated_nested_from_ir1(
             host_io_exception_provenance,
             program_label_ceiling,
             Some(fixpoint),
+            allow_legacy_string_hostcall_markers,
         )?;
         collect_annotated_nested_from_ir1(
             body_ops,
             host_io_exception_provenance,
             program_label_ceiling,
             fixpoint,
+            allow_legacy_string_hostcall_markers,
             out,
         )?;
         out.extend(annotated);
@@ -14913,6 +15028,7 @@ pub(super) fn collect_annotated_nested_function_bodies(
     ops: &[Ir2Op],
     host_io_exception_provenance: HostIoExceptionProvenance,
     program_label_ceiling: &Label,
+    allow_legacy_string_hostcall_markers: bool,
     out: &mut Vec<Ir2Op>,
 ) -> Result<(), LoweringPipelineError> {
     if !ir2_ops_contain_nested_functions(ops) {
@@ -14922,6 +15038,7 @@ pub(super) fn collect_annotated_nested_function_bodies(
         ops,
         host_io_exception_provenance,
         program_label_ceiling,
+        allow_legacy_string_hostcall_markers,
     )?;
     for op in ops {
         let Some(body_ops) = nested_function_body_ops(&op.inner) else {
@@ -14932,12 +15049,14 @@ pub(super) fn collect_annotated_nested_function_bodies(
             host_io_exception_provenance,
             program_label_ceiling,
             Some(&fixpoint),
+            allow_legacy_string_hostcall_markers,
         )?;
         collect_annotated_nested_from_ir1(
             body_ops,
             host_io_exception_provenance,
             program_label_ceiling,
             &fixpoint,
+            allow_legacy_string_hostcall_markers,
             out,
         )?;
         out.extend(annotated);

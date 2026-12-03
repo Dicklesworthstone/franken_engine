@@ -1105,12 +1105,20 @@ fn lower_ir0_to_ir3_unit(
         }
     };
 
+    // Once the typed-hostcall preparation boundary has run (exact call-site
+    // annotations supplied, even if empty), string/template/regex literals must
+    // remain pure data rather than triggering legacy `"hostcall<\"cap\">"` marker
+    // promotion. Direct raw-IR callers without typed annotations preserve legacy
+    // string-marker fixtures.
+    let allow_legacy_string_hostcall_markers = context.typed_hostcall_annotations.is_none();
+
     // Each pass hashed its output module; the next pass reuses that hash
     // while the module is unchanged (bd-9vouw.382).
     let mut ir2_result = match lower_ir1_to_ir2_with_input_hash(
         &ir1_result.module,
         context.host_io_exception_provenance,
         content_hash_from_hash_string(&ir1_result.witness.output_hash),
+        allow_legacy_string_hostcall_markers,
     ) {
         Ok(result) => {
             events.push(success_event(context, "ir1_to_ir2_lowered"));
@@ -1172,6 +1180,7 @@ fn lower_ir0_to_ir3_unit(
         context.host_io_exception_provenance,
         context.authenticated_commonjs_runtime_bindings,
         ir2_hash,
+        allow_legacy_string_hostcall_markers,
     ) {
         Ok(result) => {
             events.push(success_event(context, "ir2_to_ir3_lowered"));
@@ -8985,7 +8994,7 @@ fn lower_ir1_to_ir2_with_host_io_exception_provenance(
     ir1: &Ir1Module,
     host_io_exception_provenance: HostIoExceptionProvenance,
 ) -> Result<LoweringPassResult<Ir2Module>, LoweringPipelineError> {
-    lower_ir1_to_ir2_with_input_hash(ir1, host_io_exception_provenance, None)
+    lower_ir1_to_ir2_with_input_hash(ir1, host_io_exception_provenance, None, true)
 }
 
 /// [`lower_ir1_to_ir2_with_host_io_exception_provenance`] given `ir1`'s
@@ -8996,6 +9005,7 @@ fn lower_ir1_to_ir2_with_input_hash(
     ir1: &Ir1Module,
     host_io_exception_provenance: HostIoExceptionProvenance,
     input_hash: Option<ContentHash>,
+    allow_legacy_string_hostcall_markers: bool,
 ) -> Result<LoweringPassResult<Ir2Module>, LoweringPipelineError> {
     verify_schema_version(&ir1.header).map_err(lowering_error_from_ir_error)?;
     verify_ir1_derived_constructor_schema(ir1).map_err(lowering_error_from_ir_error)?;
@@ -9014,7 +9024,8 @@ fn lower_ir1_to_ir2_with_input_hash(
 
     let mut required_capabilities = BTreeSet::<String>::new();
     for op in &ir1.ops {
-        let (effect, required_capability, flow) = classify_ir1_op(op);
+        let (effect, required_capability, flow) =
+            classify_ir1_op_with_legacy_markers(op, allow_legacy_string_hostcall_markers);
         if let Some(capability) = &required_capability {
             required_capabilities.insert(capability.0.clone());
         }
@@ -9052,15 +9063,27 @@ fn lower_ir1_to_ir2_with_input_hash(
     // Initialization runs inside native factories and their first-use caches.
     // Keep its authority in IR2 without importing capabilities from methods
     // that initialization merely creates. IFC still checks every nested body.
-    collect_immediately_invoked_capabilities(&ir1.ops, &mut required_capabilities);
-    collect_native_module_initializer_capabilities(ir1, &mut required_capabilities);
+    collect_immediately_invoked_capabilities_with_legacy_markers(
+        &ir1.ops,
+        &mut required_capabilities,
+        allow_legacy_string_hostcall_markers,
+    );
+    collect_native_module_initializer_capabilities(
+        ir1,
+        &mut required_capabilities,
+        allow_legacy_string_hostcall_markers,
+    );
     native_module_authority::collect(ir1, &mut required_capabilities);
     ir2.required_capabilities = required_capabilities
         .into_iter()
         .map(CapabilityTag)
         .collect();
     ir2.diagnostic_locations = ir1.diagnostic_locations.clone();
-    let flow_metrics = infer_ir2_flow_annotations(&mut ir2, host_io_exception_provenance)?;
+    let flow_metrics = infer_ir2_flow_annotations(
+        &mut ir2,
+        host_io_exception_provenance,
+        allow_legacy_string_hostcall_markers,
+    )?;
 
     let source_hash_matches = ir2.header.source_hash.as_ref() == Some(&ir1_hash);
     let hostcall_effects_have_capability = ir2
@@ -9421,6 +9444,7 @@ fn lower_ir2_to_ir3_with_host_io_exception_provenance(
         host_io_exception_provenance,
         authenticated_commonjs_runtime_bindings,
         None,
+        true,
     )
 }
 
@@ -9432,18 +9456,24 @@ fn lower_ir2_to_ir3_with_input_hash(
     host_io_exception_provenance: HostIoExceptionProvenance,
     authenticated_commonjs_runtime_bindings: bool,
     input_hash: Option<ContentHash>,
+    allow_legacy_string_hostcall_markers: bool,
 ) -> Result<LoweringPassResult<Ir3Module>, LoweringPipelineError> {
     verify_schema_version(&ir2.header).map_err(lowering_error_from_ir_error)?;
     // Nested function bodies are re-annotated below for their runtime flow
     // guards; they share the whole lowering unit's bound (bd-9vouw.1) and
     // whole-program capture fixpoint (bd-cx8gb).
-    let program_label_ceiling = ir2_flow_label_ceiling(&ir2.ops, host_io_exception_provenance);
+    let program_label_ceiling = ir2_flow_label_ceiling_with_legacy_markers(
+        &ir2.ops,
+        host_io_exception_provenance,
+        allow_legacy_string_hostcall_markers,
+    );
     let whole_program_flow = ir2_ops_contain_nested_functions(&ir2.ops)
         .then(|| {
             compute_whole_program_flow_fixpoint(
                 &ir2.ops,
                 host_io_exception_provenance,
                 &program_label_ceiling,
+                allow_legacy_string_hostcall_markers,
             )
         })
         .transpose()?;
@@ -12851,6 +12881,7 @@ fn lower_ir2_to_ir3_with_input_hash(
             host_io_exception_provenance,
             &program_label_ceiling,
             whole_program_flow.as_ref(),
+            allow_legacy_string_hostcall_markers,
         )?;
         // bd-9vouw.23: register-resident locals get their registers up front,
         // below every temporary, as root bindings do. Pinned lazily, a local
@@ -15191,13 +15222,18 @@ fn build_ir2_flow_proof_artifact(
 
     // Nested bodies are checked under the same authenticated host-I/O
     // provenance and whole-program bound as the top-level pass.
-    let program_label_ceiling =
-        ir2_flow_label_ceiling(&ir2.ops, context.host_io_exception_provenance);
+    let allow_legacy_string_hostcall_markers = context.typed_hostcall_annotations.is_none();
+    let program_label_ceiling = ir2_flow_label_ceiling_with_legacy_markers(
+        &ir2.ops,
+        context.host_io_exception_provenance,
+        allow_legacy_string_hostcall_markers,
+    );
     let mut nested_body_ops = Vec::new();
     collect_annotated_nested_function_bodies(
         &ir2.ops,
         context.host_io_exception_provenance,
         &program_label_ceiling,
+        allow_legacy_string_hostcall_markers,
         &mut nested_body_ops,
     )?;
     for (op_index, op) in ir2.ops.iter().chain(nested_body_ops.iter()).enumerate() {

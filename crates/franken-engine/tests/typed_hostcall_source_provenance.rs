@@ -5,7 +5,7 @@
 use frankenengine_engine::ast::ParseGoal;
 use frankenengine_engine::capability::APPLY_HOSTCALL_TARGET_PREFIX;
 use frankenengine_engine::ifc_artifacts::Label;
-use frankenengine_engine::ir_contract::{Ir0Module, Ir1Literal, Ir1Op};
+use frankenengine_engine::ir_contract::{Ir0Module, Ir1Literal, Ir1Op, Ir3Instruction};
 use frankenengine_engine::lowering_pipeline::{
     LoweringContext, LoweringPipelineError, LoweringPipelineOutput, lower_ir0_to_ir3,
 };
@@ -510,5 +510,52 @@ fn dynamic_with_resolution_cannot_silently_discard_an_annotation() {
     assert!(
         matches!(error, LoweringPipelineError::TypedHostcallContract { .. }),
         "{error:?}"
+    );
+}
+
+#[test]
+fn literal_hostcall_marker_text_stays_pure_data_when_typed_annotations_are_active() {
+    let source = r#"
+const quoted = 'hostcall<"fs:write">("secret", "altered")';
+const template = `hostcall<"fs:write">("template-secret")`;
+const pattern = /hostcall<"fs:write">/;
+function nested() {
+    return 'hostcall<"net:request">("nested-secret")';
+}
+hostcall<"console:log">(quoted, template, pattern.source, nested());
+"#;
+    let output = lower(source);
+    assert!(
+        !output
+            .ir2
+            .required_capabilities
+            .iter()
+            .any(|cap| matches!(cap.0.as_str(), "fs:write" | "net:request")),
+        "literal text must not add hostcall authority: {:?}",
+        output.ir2.required_capabilities
+    );
+    assert!(
+        !output
+            .ir3
+            .required_capabilities
+            .iter()
+            .any(|cap| matches!(cap.0.as_str(), "fs:write" | "net:request")),
+        "literal text must not add IR3 hostcall authority: {:?}",
+        output.ir3.required_capabilities
+    );
+    assert!(
+        !output.ir3.instructions.iter().any(|instruction| matches!(
+            instruction,
+            Ir3Instruction::HostCall { capability, .. }
+                if matches!(capability.0.as_str(), "fs:write" | "net:request")
+        )),
+        "literal text must not emit HostCall instructions"
+    );
+    assert!(
+        output
+            .ir3
+            .required_capabilities
+            .iter()
+            .any(|cap| cap.0 == "console:log")
     );
 }

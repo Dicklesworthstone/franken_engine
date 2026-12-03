@@ -1593,41 +1593,52 @@ fn buffer_from_hook_observations_follow_bytes_and_original_exceptions() {
     use frankenengine_engine::capability::RuntimeCapability;
     use frankenengine_engine::ifc_artifacts::Label;
 
+    // Use lexical bindings (`const`/`let`) rather than top-level Script `var`
+    // bindings so `input` stays in its own declarative binding cell instead of
+    // writing to `globalThis` (which legitimately taints `globalThis`'s object
+    // mutation label and would both mask missing error-label propagation on
+    // `var result` and spill onto unrelated `var original` reads).
     let cases = [
         (
-            "var source = { get valueOf() { return input; }, length: 1, 0: 65 }; \
+            "const source = { get valueOf() { return input; }, length: 1, 0: 65 }; \
              Buffer.from(source)[0];",
             Value::Int(65),
             true,
         ),
         (
-            "var source = { get valueOf() { return input; } }; \
-             var result; try { Buffer.from(source); } catch (error) { result = error.code; } result;",
+            "const source = { get valueOf() { return input; } }; \
+             let result; try { Buffer.from(source); } catch (error) { result = error.code; } result;",
             Value::str("ERR_INVALID_ARG_TYPE"),
             true,
         ),
         (
-            "var token = {}; \
-             var source = { get valueOf() { return input; }, get length() { throw token; } }; \
-             var result; try { Buffer.from(source); } catch (error) { result = error === token; } result;",
+            "const token = {}; \
+             const source = { get valueOf() { return input; }, get length() { throw token; } }; \
+             let result; try { Buffer.from(source); } catch (error) { result = error === token; } result;",
             Value::Bool(true),
             true,
         ),
         (
-            "var source = { get valueOf() { return input; } }; \
+            "const source = { get valueOf() { return input; } }; \
              try { Buffer.from(source); } catch (error) {} 'after';",
             Value::str("after"),
             false,
         ),
         (
-            "var backing = new ArrayBuffer(1); var original = new Uint8Array(backing); \
+            "const backing = new ArrayBuffer(1); const original = new Uint8Array(backing); \
              original[0] = 65; Buffer.from(backing, { valueOf() { return input; } }); original[0];",
             Value::Int(65),
             false,
         ),
+        (
+            "const backing = new ArrayBuffer(1); const original = new Uint8Array(backing); \
+             original[0] = 65; const view = Buffer.from(backing, { valueOf() { return input; } }); view[0];",
+            Value::Int(65),
+            true,
+        ),
     ];
     for (program, expected, carries_observation) in cases {
-        let source = format!("var input = 'buffer-from-runtime-input'; {program}");
+        let source = format!("const input = 'buffer-from-runtime-input'; {program}");
         for label in [Label::Public, Label::Secret] {
             for mut config in [
                 InterpreterConfig::quickjs_defaults(),

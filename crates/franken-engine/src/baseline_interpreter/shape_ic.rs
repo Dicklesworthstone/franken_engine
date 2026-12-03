@@ -13,7 +13,7 @@
 //! - `#![forbid(unsafe_code)]`, deterministic `BTreeMap` layout, zero `#[allow]`.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Weak;
 
 use crate::deterministic_replay::{DeterministicEventWitness, NondeterminismSource};
@@ -267,8 +267,8 @@ struct ShapeSignature {
     is_frozen: bool,
     is_builtin_prototype: bool,
     all_indices_writable: bool,
-    /// Ordered `(property_name, physical_slot, is_writable_data)` triples.
-    slots: Vec<(String, u32, bool)>,
+    /// Ordered `(property_name, physical_slot, is_writable_data, is_accessor)` tuples.
+    slots: Vec<(String, u32, bool, bool)>,
 }
 
 /// Deterministic metadata recorded for a verified hidden-class `ShapeId`.
@@ -278,8 +278,24 @@ pub(super) struct ShapeMeta {
     pub(super) is_frozen: bool,
     pub(super) is_builtin_prototype: bool,
     pub(super) all_indices_writable: bool,
-    /// Map from well-formed ordinary key -> `(physical_slot, is_writable_data)`.
+    /// Map from well-formed ordinary data key -> `(physical_slot, is_writable_data)`.
+    /// Accessor keys are excluded so `PropRead`/`PropWrite`/`GlobalName` ICs
+    /// always bail out to Tier-R on accessor slots while sibling plain data
+    /// properties on the same object (e.g. `globalThis` alongside lazy
+    /// `crypto`/`File`/`FormData` accessors) remain fully IC-accelerated.
     pub(super) key_slots: BTreeMap<String, (usize, bool)>,
+    /// Own well-formed accessor keys on this shape so prototype/add/create
+    /// guards never look past or overwrite an own accessor.
+    pub(super) accessor_keys: BTreeSet<String>,
+}
+
+impl ShapeMeta {
+    /// Whether this shape defines `key` as either an own ordinary data property
+    /// or an own accessor property.
+    #[inline]
+    pub(super) fn contains_own_key(&self, key: &str) -> bool {
+        self.key_slots.contains_key(key) || self.accessor_keys.contains(key)
+    }
 }
 
 /// Bounded deterministic hidden-class table owned by `InterpreterCore`.
@@ -287,6 +303,7 @@ pub(super) struct ShapeMeta {
 pub(super) struct ShapeTable {
     by_signature: BTreeMap<ShapeSignature, u32>,
     metas: Vec<ShapeMeta>,
+    empty_plain_shape_id: u32,
 }
 
 const MAX_SHAPES: usize = 4096;
@@ -295,6 +312,19 @@ impl ShapeTable {
     pub(super) fn clear(&mut self) {
         self.by_signature.clear();
         self.metas.clear();
+        self.empty_plain_shape_id = SHAPE_ID_UNVERIFIED;
+    }
+
+    /// Cached deterministic `ShapeId` for a freshly allocated empty plain
+    /// object (`HeapObject::new()`, non-array, non-frozen, non-prototype).
+    #[inline]
+    pub(super) fn empty_plain_shape_id(&mut self) -> u32 {
+        if self.empty_plain_shape_id != SHAPE_ID_UNVERIFIED {
+            return self.empty_plain_shape_id;
+        }
+        let shape_id = self.intern_plain_object(&HeapObject::new(), false);
+        self.empty_plain_shape_id = shape_id;
+        shape_id
     }
 
     #[inline]
@@ -321,19 +351,21 @@ impl ShapeTable {
         let ordinary_entries = object.properties.ordinary_slot_entries();
         let mut slots = Vec::with_capacity(ordinary_entries.len());
         for (name, slot, value) in &ordinary_entries {
-            if *name == "__proto__" || matches!(value, Value::Accessor { .. }) {
+            if *name == "__proto__" {
                 return SHAPE_ID_UNVERIFIED;
             }
             let Ok(slot_u32) = u32::try_from(*slot) else {
                 return SHAPE_ID_UNVERIFIED;
             };
-            let writable = !object.is_frozen
+            let is_accessor = matches!(value, Value::Accessor { .. });
+            let writable = !is_accessor
+                && !object.is_frozen
                 && !(object.is_array && *name == "length")
                 && object
                     .property_attributes
                     .get(&RuntimePropertyKey::String(JsString::from(*name)))
                     .is_none_or(|attrs| attrs.writable);
-            slots.push(((*name).to_string(), slot_u32, writable));
+            slots.push(((*name).to_string(), slot_u32, writable, is_accessor));
         }
         let all_indices_writable = !object.is_frozen
             && object.properties.exact_len() == object.properties.len()
@@ -356,8 +388,13 @@ impl ShapeTable {
             return SHAPE_ID_UNVERIFIED;
         }
         let mut key_slots = BTreeMap::new();
-        for (name, slot, writable) in &signature.slots {
-            key_slots.insert(name.clone(), (*slot as usize, *writable));
+        let mut accessor_keys = BTreeSet::new();
+        for (name, slot, writable, is_accessor) in &signature.slots {
+            if *is_accessor {
+                accessor_keys.insert(name.clone());
+            } else {
+                key_slots.insert(name.clone(), (*slot as usize, *writable));
+            }
         }
         let shape_id = (self.metas.len() + 1) as u32;
         self.metas.push(ShapeMeta {
@@ -366,6 +403,7 @@ impl ShapeTable {
             is_builtin_prototype: signature.is_builtin_prototype,
             all_indices_writable: signature.all_indices_writable,
             key_slots,
+            accessor_keys,
         });
         self.by_signature.insert(signature, shape_id);
         shape_id
@@ -457,6 +495,14 @@ pub(super) enum IpIcSlot {
         object_proto_shape_id: u32,
         key: JsString,
         steps: u32,
+        to_shape_id: u32,
+        to_slot: usize,
+    },
+    /// Monomorphic own-property creation (`CreateDataProperty`) shape transition
+    /// on a plain extensible object literal (e.g. `{ a: i, b: i + 1 }`).
+    CreateProp {
+        from_shape_id: u32,
+        key: JsString,
         to_shape_id: u32,
         to_slot: usize,
     },
@@ -708,5 +754,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn shape_table_keeps_sibling_data_slots_when_object_also_owns_accessor() {
+        let mut table = ShapeTable::default();
+        let mut obj = HeapObject::new();
+        obj.properties.insert("count".to_string(), Value::Int(1));
+        obj.properties.insert(
+            "lazy".to_string(),
+            Value::Accessor {
+                get: None,
+                set: None,
+            },
+        );
+        let shape_with_accessor = table.intern_plain_object(&obj, false);
+        assert_ne!(
+            shape_with_accessor, SHAPE_ID_UNVERIFIED,
+            "sibling data properties must remain IC-eligible alongside own accessors"
+        );
+        let meta = table.meta(shape_with_accessor).expect("shape metadata");
+        assert!(meta.key_slots.contains_key("count"));
+        assert!(!meta.key_slots.contains_key("lazy"));
+        assert!(meta.accessor_keys.contains("lazy"));
+        assert!(meta.contains_own_key("count"));
+        assert!(meta.contains_own_key("lazy"));
+
+        // Converting the accessor into a data property must assign a distinct ShapeId.
+        obj.properties.insert("lazy".to_string(), Value::Int(2));
+        let shape_all_data = table.intern_plain_object(&obj, false);
+        assert_ne!(shape_all_data, SHAPE_ID_UNVERIFIED);
+        assert_ne!(shape_all_data, shape_with_accessor);
+        let meta_data = table.meta(shape_all_data).expect("data shape metadata");
+        assert!(meta_data.key_slots.contains_key("lazy"));
+        assert!(meta_data.accessor_keys.is_empty());
     }
 }

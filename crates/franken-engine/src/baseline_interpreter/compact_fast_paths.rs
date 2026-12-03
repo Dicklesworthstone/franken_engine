@@ -31,9 +31,10 @@ use super::shape_ic::{
 use super::{
     BuiltinFunctionKind, CallFrame, CatchFrame, CompactLoopQuantum, CompactTier1Program, Float64,
     HeapObject, InterpreterCore, InterpreterError, Ir3Module, Label, MAX_SAFE_INTEGER,
-    MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES, MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES,
-    MIN_SAFE_INTEGER, ObjectId, RuntimePropertyKey, Value, estimate_index_property_entry_bytes,
-    js_int_add, js_int_mod, js_int_mul, js_int_sub, js_number_to_value, register_file_slot_limit,
+    MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES, MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES,
+    MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES, MIN_SAFE_INTEGER, ObjectId, RuntimePropertyKey, Value,
+    estimate_index_property_entry_bytes, js_int_add, js_int_mod, js_int_mul, js_int_sub,
+    js_number_to_value, register_file_slot_limit,
 };
 
 /// Verified metadata for a function eligible to run on the flat register-window
@@ -1085,7 +1086,7 @@ impl InterpreterCore {
             return None;
         }
         let receiver_meta = self.shape_table.meta(receiver_shape_id)?;
-        if receiver_meta.key_slots.contains_key(key_str) {
+        if receiver_meta.contains_own_key(key_str) {
             return None;
         }
         let (is_array, receiver_proto, is_null_proto, has_brand, has_own) = {
@@ -1328,7 +1329,7 @@ impl InterpreterCore {
             || meta.is_frozen
             || meta.is_builtin_prototype
             || !meta.all_indices_writable
-            || meta.key_slots.contains_key(key_str)
+            || meta.contains_own_key(key_str)
         {
             return None;
         }
@@ -1867,8 +1868,11 @@ impl InterpreterCore {
                     let old_bytes = Self::estimate_value_bytes(slot);
                     est_mem = est_mem.saturating_sub(old_bytes);
                     reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
+                    let old = std::mem::replace(slot, $val);
+                    super::drop_value_cold(old);
+                } else {
+                    super::overwrite_value_fast(slot, $val);
                 }
-                *slot = $val;
                 total_writes += 1;
                 if phys + 1 > max_reg_written_end {
                     max_reg_written_end = phys + 1;
@@ -1891,7 +1895,7 @@ impl InterpreterCore {
                     if self.memory_request_exceeds_budget(next_mem, max_mem) {
                         false
                     } else {
-                        self.registers.value[phys] = val;
+                        super::overwrite_value_fast(&mut self.registers.value[phys], val);
                         est_mem = next_mem;
                         reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
                         reg_bytes_added = reg_bytes_added.saturating_add(new_bytes);
@@ -2524,8 +2528,11 @@ impl InterpreterCore {
                                 let old_bytes = Self::estimate_value_bytes(slot);
                                 est_mem = est_mem.saturating_sub(old_bytes);
                                 reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
+                                let old = std::mem::replace(slot, Value::Undefined);
+                                super::drop_value_cold(old);
+                            } else {
+                                super::overwrite_value_fast(slot, Value::Undefined);
                             }
-                            *slot = Value::Undefined;
                         }
                     }
                     if window_end < max_reg_written_end {
@@ -2537,7 +2544,7 @@ impl InterpreterCore {
 
                     // Copy arguments into callee parameter registers 0..copy_count.
                     for (i, val) in arg_buf.into_iter().take(copy_count).enumerate() {
-                        self.registers.value[next_base + i] = val;
+                        super::overwrite_value_fast(&mut self.registers.value[next_base + i], val);
                     }
                     total_writes += copy_count as u64;
 
@@ -2729,10 +2736,7 @@ impl InterpreterCore {
                         (prototype, instance_shape_id)
                     };
 
-                    let mut object = HeapObject::new();
-                    object.prototype = Some(prototype);
-                    object.constructor_function = Some(func_idx);
-                    let obj_bytes = Self::estimate_heap_object_bytes(&object);
+                    let obj_bytes = MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES;
                     let scope_clone_frames = if meta.scope_inert_leaf {
                         1u64
                     } else {
@@ -2754,12 +2758,12 @@ impl InterpreterCore {
                         break;
                     }
 
-                    self.heap.value.push(object);
-                    if instance_shape_id != SHAPE_ID_UNVERIFIED {
-                        self.heap
-                            .value
-                            .set_slot_shape_id(id_u32 as usize, instance_shape_id);
-                    }
+                    self.heap.value.push_plain_empty(
+                        Some(prototype),
+                        Some(func_idx),
+                        false,
+                        instance_shape_id,
+                    );
                     est_mem = est_mem.saturating_add(obj_bytes);
                     let this_id = ObjectId(id_u32);
                     // Tier-R Construct performs 2 mutate_heap calls:
@@ -2786,8 +2790,11 @@ impl InterpreterCore {
                                 let old_bytes = Self::estimate_value_bytes(slot);
                                 est_mem = est_mem.saturating_sub(old_bytes);
                                 reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
+                                let old = std::mem::replace(slot, Value::Undefined);
+                                super::drop_value_cold(old);
+                            } else {
+                                super::overwrite_value_fast(slot, Value::Undefined);
                             }
-                            *slot = Value::Undefined;
                         }
                     }
                     if window_end < max_reg_written_end {
@@ -2797,7 +2804,7 @@ impl InterpreterCore {
                     total_writes += 1;
 
                     for (i, val) in arg_buf.into_iter().take(copy_count).enumerate() {
-                        self.registers.value[next_base + i] = val;
+                        super::overwrite_value_fast(&mut self.registers.value[next_base + i], val);
                     }
                     total_writes += copy_count as u64;
 
@@ -3327,6 +3334,7 @@ impl InterpreterCore {
                                             && !obj.is_null_prototype
                                             && obj.prototype == *receiver_proto
                                             && obj.brand().is_none()
+                                            && obj.properties.exact_len() == obj.properties.len()
                                     }) && receiver_proto.is_none_or(|pid| {
                                         self.heap.value.slot_shape_id(pid.0 as usize)
                                             == Some(*proto_shape_id)
@@ -3365,20 +3373,15 @@ impl InterpreterCore {
                                 {
                                     break;
                                 }
-                                let key_owned = key_utf8.to_string();
-                                let slot_matches =
-                                    if let Some(obj) = self.heap.value.get_mut(oid.0 as usize) {
-                                        obj.properties.insert(key_owned, val);
-                                        to_shape_id != SHAPE_ID_UNVERIFIED
-                                            && obj.properties.ordinary_key_at_slot(to_slot)
-                                                == Some(key_utf8)
-                                    } else {
-                                        break;
-                                    };
-                                if slot_matches {
-                                    self.heap
-                                        .value
-                                        .set_slot_shape_id(oid.0 as usize, to_shape_id);
+                                if !self.heap.value.insert_plain_property_with_delta(
+                                    oid.0 as usize,
+                                    key_utf8,
+                                    val,
+                                    new_bytes,
+                                    to_slot,
+                                    to_shape_id,
+                                ) {
+                                    break;
                                 }
                                 est_mem = next_mem;
                                 note_remembered!(oid);
@@ -3598,13 +3601,15 @@ impl InterpreterCore {
                     let Ok(id_u32) = u32::try_from(self.heap.value.len()) else {
                         break;
                     };
-                    let object = HeapObject::new();
-                    let obj_bytes = Self::estimate_heap_object_bytes(&object);
+                    let obj_bytes = MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES;
                     let next_mem = est_mem.saturating_add(obj_bytes);
                     if self.memory_request_exceeds_budget(next_mem, max_mem) {
                         break;
                     }
-                    self.heap.value.push(object);
+                    let empty_shape_id = self.shape_table.empty_plain_shape_id();
+                    self.heap
+                        .value
+                        .push_plain_empty(None, None, false, empty_shape_id);
                     est_mem = next_mem;
                     // +1 seed_epoch for mutate_heap, +1 inside write_static_reg!
                     total_writes += 1;
@@ -3629,15 +3634,14 @@ impl InterpreterCore {
                     let Ok(id_u32) = u32::try_from(self.heap.value.len()) else {
                         break;
                     };
-                    let mut object = HeapObject::new();
-                    object.is_array = true;
-                    object.cached_dense_length = Some(0);
-                    let obj_bytes = Self::estimate_heap_object_bytes(&object);
+                    let obj_bytes = MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES;
                     let next_mem = est_mem.saturating_add(obj_bytes);
                     if self.memory_request_exceeds_budget(next_mem, max_mem) {
                         break;
                     }
-                    self.heap.value.push(object);
+                    self.heap
+                        .value
+                        .push_plain_empty(None, None, true, SHAPE_ID_UNVERIFIED);
                     est_mem = next_mem;
                     // +1 seed_epoch for mutate_heap, +1 inside write_static_reg!
                     total_writes += 1;
@@ -3827,8 +3831,11 @@ impl InterpreterCore {
                                         est_mem = est_mem.saturating_sub(old_bytes);
                                         reg_bytes_released =
                                             reg_bytes_released.saturating_add(old_bytes);
+                                        let old = std::mem::replace(slot, Value::Undefined);
+                                        super::drop_value_cold(old);
+                                    } else {
+                                        super::overwrite_value_fast(slot, Value::Undefined);
                                     }
-                                    *slot = Value::Undefined;
                                 }
                             }
                             if window_end < max_reg_written_end {
@@ -3837,7 +3844,10 @@ impl InterpreterCore {
                             max_reg_written_end = window_end;
                             total_writes += 1;
                             for (i, val) in arg_buf.into_iter().take(copy_count).enumerate() {
-                                self.registers.value[next_base + i] = val;
+                                super::overwrite_value_fast(
+                                    &mut self.registers.value[next_base + i],
+                                    val,
+                                );
                             }
                             total_writes += copy_count as u64;
                             fast_frames.push(FastFrame {
@@ -4137,11 +4147,80 @@ impl InterpreterCore {
                     if self.memory_request_exceeds_budget(next_mem, max_mem) {
                         break;
                     }
-                    let key_owned = key_str.to_string();
-                    if let Some(obj) = self.heap.value.get_mut(oid.0 as usize) {
-                        obj.properties.insert(key_owned, val);
+                    let from_shape_id = self
+                        .heap
+                        .value
+                        .slot_shape_id(oid.0 as usize)
+                        .unwrap_or(SHAPE_ID_UNVERIFIED);
+                    let ic_slot = &mut ic_table.slots[ip];
+                    let hit = match ic_slot {
+                        IpIcSlot::CreateProp {
+                            from_shape_id: cached_from,
+                            key,
+                            to_shape_id,
+                            to_slot,
+                        } if from_shape_id != SHAPE_ID_UNVERIFIED
+                            && from_shape_id == *cached_from
+                            && key == key_js =>
+                        {
+                            Some((*to_shape_id, *to_slot))
+                        }
+                        _ => None,
+                    };
+                    if let Some((to_shape_id, to_slot)) = hit {
+                        if !self.heap.value.insert_plain_property_with_delta(
+                            oid.0 as usize,
+                            key_str,
+                            val,
+                            new_bytes,
+                            to_slot,
+                            to_shape_id,
+                        ) {
+                            break;
+                        }
                     } else {
-                        break;
+                        let key_js_owned = key_js.clone();
+                        let key_utf8 = key_js_owned.as_str().unwrap_or_default();
+                        let learn_transition = from_shape_id != SHAPE_ID_UNVERIFIED
+                            && Self::canonical_array_index_key(key_utf8).is_none()
+                            && self.shape_table.meta(from_shape_id).is_some_and(|meta| {
+                                !meta.is_array
+                                    && !meta.is_frozen
+                                    && !meta.is_builtin_prototype
+                                    && meta.all_indices_writable
+                                    && !meta.contains_own_key(key_utf8)
+                            })
+                            && self.heap.value.get(oid.0 as usize).is_some_and(|obj| {
+                                obj.property_attributes.is_empty()
+                                    && obj.property_labels.exact_is_empty()
+                            });
+                        if !self.heap.value.insert_plain_property_with_delta(
+                            oid.0 as usize,
+                            key_utf8,
+                            val,
+                            new_bytes,
+                            usize::MAX,
+                            SHAPE_ID_UNVERIFIED,
+                        ) {
+                            break;
+                        }
+                        if learn_transition {
+                            let to_shape_id = self.ensure_plain_object_shape_id(oid);
+                            if to_shape_id != SHAPE_ID_UNVERIFIED
+                                && let Some(to_slot) = self
+                                    .heap
+                                    .value
+                                    .get(oid.0 as usize)
+                                    .and_then(|o| o.properties.ordinary_slot_of(key_utf8))
+                            {
+                                *ic_slot = IpIcSlot::CreateProp {
+                                    from_shape_id,
+                                    key: key_js_owned,
+                                    to_shape_id,
+                                    to_slot,
+                                };
+                            }
+                        }
                     }
                     est_mem = next_mem;
                     note_remembered!(oid);
@@ -4200,7 +4279,21 @@ impl InterpreterCore {
                                 {
                                     break;
                                 }
-                                Some(Value::Str(a.concat(&JsString::from(dec))))
+                                if let Some(a_str) = a.as_str()
+                                    && let Some(total) = a_str.len().checked_add(dec.len())
+                                    && total <= 64
+                                {
+                                    let mut out = [0u8; 64];
+                                    out[..a_str.len()].copy_from_slice(a_str.as_bytes());
+                                    out[a_str.len()..total].copy_from_slice(dec.as_bytes());
+                                    if let Ok(combined) = std::str::from_utf8(&out[..total]) {
+                                        Some(Value::Str(JsString::from(combined)))
+                                    } else {
+                                        Some(Value::Str(a.concat(&JsString::from(dec))))
+                                    }
+                                } else {
+                                    Some(Value::Str(a.concat(&JsString::from(dec))))
+                                }
                             }
                             (Value::Int(n), Value::Str(b)) => {
                                 let mut buf = [0u8; 24];
@@ -4211,7 +4304,21 @@ impl InterpreterCore {
                                 {
                                     break;
                                 }
-                                Some(Value::Str(JsString::from(dec).concat(b)))
+                                if let Some(b_str) = b.as_str()
+                                    && let Some(total) = dec.len().checked_add(b_str.len())
+                                    && total <= 64
+                                {
+                                    let mut out = [0u8; 64];
+                                    out[..dec.len()].copy_from_slice(dec.as_bytes());
+                                    out[dec.len()..total].copy_from_slice(b_str.as_bytes());
+                                    if let Ok(combined) = std::str::from_utf8(&out[..total]) {
+                                        Some(Value::Str(JsString::from(combined)))
+                                    } else {
+                                        Some(Value::Str(JsString::from(dec).concat(b)))
+                                    }
+                                } else {
+                                    Some(Value::Str(JsString::from(dec).concat(b)))
+                                }
                             }
                             _ => None,
                         };
@@ -6483,6 +6590,179 @@ mod tests {
                 core_i.estimated_memory_bytes(),
                 core_i.recompute_estimated_memory_bytes(),
                 "estimated_memory_bytes drift for {label}"
+            );
+            assert!(
+                core_i.tier_i_specialized_instructions_executed >= min_specialized,
+                "expected >= {min_specialized} hoisted Tier-I specialized ops for {label}, got {}",
+                core_i.tier_i_specialized_instructions_executed
+            );
+        }
+    }
+
+    #[test]
+    fn fast_tarjan_wave12a_alloc_shape_and_overwrite_parity() {
+        let cases: &[(&str, &str, Value, u64)] = &[
+            (
+                "object_literal_create_prop_shape_transitions",
+                r#"
+                    var sum = 0;
+                    for (var i = 0; i < 64; i++) {
+                        var obj = { a: i, b: i + 1, c: i + 2 };
+                        sum = sum + obj.a + obj.b + obj.c;
+                    }
+                    sum;
+                "#,
+                Value::Int(6_240),
+                1_000,
+            ),
+            (
+                "str_int_stack_concat_edge_cases",
+                r#"
+                    var total = 0;
+                    var longPrefix = "0123456789012345678901234567890123456789012345678901234567891234";
+                    for (var i = 0; i < 32; i++) {
+                        var s1 = "x" + i;
+                        var s2 = i + "y";
+                        var s3 = "" + (-i);
+                        var s4 = longPrefix + i;
+                        var s5 = i + longPrefix;
+                        total = total + s1.length + s2.length + s3.length + s4.length + s5.length;
+                    }
+                    total;
+                "#,
+                Value::Int(4_461),
+                500,
+            ),
+            (
+                "float_and_mixed_register_overwrite_fast",
+                r#"
+                    var acc = 0.5;
+                    var tmp = "seed";
+                    for (var i = 0; i < 64; i++) {
+                        tmp = i * 1.25;
+                        acc = acc + tmp;
+                        if ((i & 7) === 0) {
+                            tmp = "s" + i;
+                        }
+                    }
+                    Math.round(acc * 4);
+                "#,
+                Value::Int(10_082),
+                400,
+            ),
+            (
+                "class_construct_push_plain_empty_and_prop_add",
+                r#"
+                    class Point {
+                        constructor(x, y) {
+                            this.x = x;
+                            this.y = y;
+                        }
+                        sum() {
+                            return this.x + this.y;
+                        }
+                    }
+                    var total = 0;
+                    for (var i = 0; i < 64; i++) {
+                        var p = new Point(i, i * 2);
+                        total = total + p.sum();
+                    }
+                    total;
+                "#,
+                Value::Int(6_048),
+                1_000,
+            ),
+            (
+                "empty_array_object_graph_in_hoisted_loop",
+                r#"
+                    var nodes = [];
+                    var i = 0;
+                    while (i < 40) {
+                        nodes.push({ id: i, edges: [] });
+                        i = i + 1;
+                    }
+                    var j = 0;
+                    while (j < nodes.length) {
+                        if (j + 1 < nodes.length) nodes[j].edges.push(nodes[j + 1]);
+                        if (j + 2 < nodes.length) nodes[j].edges.push(nodes[j + 2]);
+                        j = j + 1;
+                    }
+                    var count = 0;
+                    var k = 0;
+                    while (k < nodes.length) {
+                        count = count + nodes[k].edges.length;
+                        k = k + 1;
+                    }
+                    count;
+                "#,
+                Value::Int(77),
+                400,
+            ),
+            (
+                "global_accessors_keep_sibling_global_ic_and_invoke_getters",
+                r#"
+                    var calls = 0;
+                    Object.defineProperty(globalThis, "customLazyGlobal", {
+                        get: function () {
+                            calls = calls + 1;
+                            return 10;
+                        },
+                        configurable: true
+                    });
+                    var sum = 0;
+                    for (var i = 0; i < 64; i++) {
+                        sum = sum + i;
+                        if ((i & 15) === 0) {
+                            sum = sum + customLazyGlobal;
+                        }
+                    }
+                    delete globalThis.customLazyGlobal;
+                    sum * 10 + calls;
+                "#,
+                Value::Int(20_564),
+                500,
+            ),
+        ];
+
+        for &(label, src, ref expected, min_specialized) in cases {
+            let module = lower_script(src);
+            let prog = CompactTier1Program::compile(&module).expect("compact program");
+            let mut cfg_r = InterpreterConfig::quickjs_defaults();
+            cfg_r.instruction_budget = 500_000;
+            cfg_r.granted_capabilities = test_capabilities();
+            let mut core_r = InterpreterCore::new(cfg_r, &format!("w12a-{label}"));
+            let res_r = core_r.execute(&module).expect("Tier-R");
+
+            let mut cfg_i = InterpreterConfig::quickjs_defaults();
+            cfg_i.instruction_budget = 500_000;
+            cfg_i.granted_capabilities = test_capabilities();
+            let mut core_i = InterpreterCore::new(cfg_i, &format!("w12a-{label}"));
+            let res_i = core_i
+                .execute_with_trace_handoff(&module, Some(&prog), TraceHandoff::RetainInCore)
+                .expect("Tier-I");
+
+            assert_eq!(res_r.value, *expected, "Tier-R value mismatch for {label}");
+            assert_eq!(
+                res_i.value, res_r.value,
+                "Tier-I value mismatch for {label}"
+            );
+            assert_eq!(
+                res_i.instructions_executed, res_r.instructions_executed,
+                "instruction count mismatch for {label}"
+            );
+            assert_eq!(
+                core_i.estimated_memory_bytes(),
+                core_r.estimated_memory_bytes(),
+                "estimated_memory_bytes mismatch for {label}"
+            );
+            assert_eq!(
+                core_i.estimated_memory_bytes(),
+                core_i.recompute_estimated_memory_bytes(),
+                "estimated_memory_bytes drift for {label}"
+            );
+            assert_eq!(
+                core_i.nondeterminism_trace, core_r.nondeterminism_trace,
+                "nondeterminism_trace mismatch for {label}"
             );
             assert!(
                 core_i.tier_i_specialized_instructions_executed >= min_specialized,

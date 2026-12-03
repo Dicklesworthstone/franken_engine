@@ -9274,6 +9274,40 @@ impl Clone for HeapSlot {
     }
 }
 
+#[cold]
+#[inline(never)]
+pub(super) fn drop_value_cold(value: Value) {
+    drop(value);
+}
+
+/// Overwrite a `Value` slot without emitting an out-of-line `drop_glue::<Value>`
+/// call on the hot primitive/handle path. Any heap-owning variant (including
+/// future non-exhaustive variants) is dropped cleanly through `drop_value_cold`.
+#[inline(always)]
+pub(super) fn overwrite_value_fast(slot: &mut Value, value: Value) {
+    let old = std::mem::replace(slot, value);
+    match old {
+        Value::Undefined
+        | Value::Null
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Float(_)
+        | Value::Object(_)
+        | Value::Function(_)
+        | Value::Closure(_)
+        | Value::Iterator(_)
+        | Value::GeneratorFunction(_)
+        | Value::Generator(_)
+        | Value::AsyncFunction(_)
+        | Value::AsyncFunctionObject(_)
+        | Value::AsyncGeneratorFunction(_)
+        | Value::AsyncGeneratorObject(_)
+        | Value::Promise(_)
+        | Value::Symbol(_) => {}
+        other => drop_value_cold(other),
+    }
+}
+
 impl HeapSlot {
     fn new(object: HeapObject) -> Box<Self> {
         let measured_bytes = Cell::new(InterpreterCore::estimate_heap_object_bytes(&object));
@@ -9406,7 +9440,7 @@ impl Heap {
         {
             return false;
         }
-        *existing = value;
+        overwrite_value_fast(existing, value);
         true
     }
 
@@ -9498,7 +9532,50 @@ impl Heap {
         {
             return false;
         }
-        *existing = value;
+        overwrite_value_fast(existing, value);
+        true
+    }
+
+    /// Insert a brand-new well-formed own data property onto an existing plain
+    /// object (caller verified `!contains_key`, `exact_len() == len()`,
+    /// `!is_array`, `!is_frozen`, `extensible()`, not exotic), updating
+    /// `measured_bytes` incrementally without dirtying the slot and transitioning
+    /// `shape_id` to `to_shape_id` when `expected_slot` matches `key`.
+    #[inline]
+    pub(super) fn insert_plain_property_with_delta(
+        &mut self,
+        index: usize,
+        key: &str,
+        value: Value,
+        new_entry_bytes: u64,
+        expected_slot: usize,
+        to_shape_id: u32,
+    ) -> bool {
+        let Some(slot) = self
+            .chunks
+            .get_mut(index / HEAP_CHUNK_SLOTS)
+            .and_then(Option::as_mut)
+            .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
+            .and_then(Option::as_deref_mut)
+        else {
+            return false;
+        };
+        slot.object.properties.insert(key.to_string(), value);
+        if !slot.dirty.get() {
+            let slot_bytes = slot.measured_bytes.get().saturating_add(new_entry_bytes);
+            slot.measured_bytes.set(slot_bytes);
+            let total_bytes = self.measured_bytes.get().saturating_add(new_entry_bytes);
+            self.measured_bytes.set(total_bytes);
+        }
+        slot.dense_moves_plain.set(None);
+        let next_shape = if to_shape_id != shape_ic::SHAPE_ID_UNVERIFIED
+            && slot.object.properties.ordinary_key_at_slot(expected_slot) == Some(key)
+        {
+            to_shape_id
+        } else {
+            shape_ic::SHAPE_ID_UNVERIFIED
+        };
+        slot.shape_id.set(next_shape);
         true
     }
 
@@ -9949,6 +10026,54 @@ impl Heap {
         let total = self.measured_bytes.get_mut();
         *total = total.saturating_add(slot.measured_bytes.get());
         // Only a full chunk is ever released, so the tail chunk is resident.
+        let chunk = self
+            .chunks
+            .last_mut()
+            .and_then(Option::as_mut)
+            .expect("the allocation tail chunk is resident");
+        chunk.slots.push(Some(slot));
+        chunk.live += 1;
+        self.len += 1;
+        self.live += 1;
+    }
+
+    /// Append a freshly allocated empty plain object or array, bypassing
+    /// redundant empty-map measurement (`MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES`)
+    /// and stamping an already-verified `shape_id` (`0` = unverified).
+    #[inline]
+    pub(super) fn push_plain_empty(
+        &mut self,
+        prototype: Option<ObjectId>,
+        constructor_function: Option<u32>,
+        is_array: bool,
+        shape_id: u32,
+    ) {
+        if self.len.is_multiple_of(HEAP_CHUNK_SLOTS) {
+            self.chunks.push(Some(HeapChunk {
+                slots: Vec::with_capacity(HEAP_CHUNK_SLOTS),
+                live: 0,
+            }));
+        }
+        let mut object = HeapObject::new();
+        object.prototype = prototype;
+        object.constructor_function = constructor_function;
+        if is_array {
+            object.is_array = true;
+            object.cached_dense_length = Some(0);
+        }
+        debug_assert_eq!(
+            InterpreterCore::estimate_heap_object_bytes(&object),
+            MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES
+        );
+        let slot = Box::new(HeapSlot {
+            object,
+            measured_bytes: Cell::new(MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES),
+            dirty: Cell::new(false),
+            dense_moves_plain: Cell::new(None),
+            shape_id: Cell::new(shape_id),
+        });
+        let total = self.measured_bytes.get_mut();
+        *total = total.saturating_add(MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES);
         let chunk = self
             .chunks
             .last_mut()

@@ -5223,15 +5223,38 @@ impl InterpreterCore {
     }
 
     pub(super) fn estimate_heap_object_bytes(object: &HeapObject) -> u64 {
-        let properties = Self::estimate_ordered_property_map_bytes(&object.properties);
-        let property_labels =
-            Self::estimate_execution_seed_ordered_label_map_bytes(&object.property_labels);
-        let property_attributes = Self::saturating_sum(
-            object
-                .property_attributes
-                .keys()
-                .map(Self::estimate_property_attributes_entry_bytes),
-        );
+        let properties = if object.properties.exact_is_empty()
+            && object
+                .properties
+                .baseline_symbol_properties()
+                .next()
+                .is_none()
+        {
+            0
+        } else {
+            Self::estimate_ordered_property_map_bytes(&object.properties)
+        };
+        let property_labels = if object.property_labels.exact_is_empty()
+            && object
+                .property_labels
+                .baseline_symbol_properties()
+                .next()
+                .is_none()
+        {
+            0
+        } else {
+            Self::estimate_execution_seed_ordered_label_map_bytes(&object.property_labels)
+        };
+        let property_attributes = if object.property_attributes.is_empty() {
+            0
+        } else {
+            Self::saturating_sum(
+                object
+                    .property_attributes
+                    .keys()
+                    .map(Self::estimate_property_attributes_entry_bytes),
+            )
+        };
         let array_buffer_bytes = object
             .array_buffer
             .as_ref()

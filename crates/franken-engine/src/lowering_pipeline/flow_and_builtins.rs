@@ -9158,6 +9158,13 @@ pub(super) struct FlowValue {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BufferStaticFactoryKind {
+    From,
+    Alloc,
+    Concat,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FlowValueShape {
     Unknown,
     Primitive,
@@ -9170,6 +9177,21 @@ pub(super) enum FlowValueShape {
     /// The runtime-injected global `Function` constructor. Construction from
     /// primitive source fragments produces a summarized callable.
     FunctionConstructor,
+    /// Global `Buffer` constructor read while no global-surface mutation or
+    /// opaque operation has been observed in the lowering unit.
+    BufferConstructor,
+    /// Pristine `Buffer.from` / `alloc` / `allocUnsafe` / `concat` static
+    /// factory method read from [`Self::BufferConstructor`].
+    BufferStaticFactoryMethod(BufferStaticFactoryKind),
+    /// Pristine primitive-returning `Buffer` static method (`byteLength`,
+    /// `compare`, `isBuffer`, `isEncoding`) read from [`Self::BufferConstructor`].
+    BufferStaticPrimitiveMethod,
+    /// Global `console` namespace read while no global-surface mutation or
+    /// opaque operation has been observed in the lowering unit.
+    ConsoleNamespace,
+    /// Pristine intrinsic method read from [`Self::ConsoleNamespace`] for the
+    /// unreachable guest-fallback arm of guarded console dispatch.
+    ConsoleIntrinsicMethod,
     /// Authenticated constructor reference returned by the finite
     /// `builtin:EventEmitterConstructorRef` hostcall.
     EventEmitterConstructor,
@@ -9241,6 +9263,11 @@ pub(super) fn invalidate_nonprimitive_flow_shapes(values: &mut [FlowValue]) {
                 | FlowValueShape::Callable
                 | FlowValueShape::ArrayIsArrayFunction
                 | FlowValueShape::FunctionConstructor
+                | FlowValueShape::BufferConstructor
+                | FlowValueShape::BufferStaticFactoryMethod(_)
+                | FlowValueShape::BufferStaticPrimitiveMethod
+                | FlowValueShape::ConsoleNamespace
+                | FlowValueShape::ConsoleIntrinsicMethod
                 | FlowValueShape::EventEmitterObject
                 // bd-zco6t: BufferObject must survive GetProperty/CallMethod
                 // on unrelated `fs.*` members and `console.log` so
@@ -9274,6 +9301,11 @@ pub(super) fn nonprimitive_binding_sweep_resets(shape: FlowValueShape) -> bool {
             | FlowValueShape::Callable
             | FlowValueShape::ArrayIsArrayFunction
             | FlowValueShape::FunctionConstructor
+            | FlowValueShape::BufferConstructor
+            | FlowValueShape::BufferStaticFactoryMethod(_)
+            | FlowValueShape::BufferStaticPrimitiveMethod
+            | FlowValueShape::ConsoleNamespace
+            | FlowValueShape::ConsoleIntrinsicMethod
             | FlowValueShape::EventEmitterObject
             // Named `buf` must still be BufferObject after `fs.readSync`
             // / `fs.closeSync` so the later `buf.toString` hostcall
@@ -10472,6 +10504,9 @@ pub(super) fn summarize_function_body_uncached(
     let mut opaque_external_cells = BTreeSet::new();
     let mut global_root_cells = BTreeSet::new();
     let mut global_mutation_label = Label::Public;
+    // Standalone function summaries may be invoked after outer code mutates
+    // globals, so never assume global static builtins stay pristine here.
+    let mut global_surface_mutated = true;
     let ceiling = Label::TopSecret;
 
     // The pass that changes no binding label read the fixed point
@@ -10493,6 +10528,7 @@ pub(super) fn summarize_function_body_uncached(
             opaque_external_cells: &mut opaque_external_cells,
             global_root_cells: &mut global_root_cells,
             global_mutation_label: &mut global_mutation_label,
+            global_surface_mutated: &mut global_surface_mutated,
             bounded_imports: false,
             allow_legacy_string_hostcall_markers,
             program_label_ceiling: &ceiling,
@@ -10532,6 +10568,7 @@ pub(super) fn summarize_function_body_uncached(
             opaque_external_cells: &mut opaque_external_cells,
             global_root_cells: &mut global_root_cells,
             global_mutation_label: &mut global_mutation_label,
+            global_surface_mutated: &mut global_surface_mutated,
             bounded_imports: false,
             allow_legacy_string_hostcall_markers,
             program_label_ceiling: &ceiling,
@@ -11168,6 +11205,7 @@ fn hostcall_mutation_kind(capability: &str) -> HostcallMutationKind {
         || matches!(
             capability,
             "builtin:ObjectKeys"
+                | "builtin:IsConsoleIntrinsic"
                 | "builtin:BufferIsBuffer"
                 | "builtin:ArrayIsArrayFunction"
                 | "builtin:BufferObjectToString"
@@ -11264,6 +11302,10 @@ struct FlowSimEnv<'a> {
     opaque_external_cells: &'a mut BTreeSet<CanonicalCell>,
     global_root_cells: &'a mut BTreeSet<CanonicalCell>,
     global_mutation_label: &'a mut Label,
+    /// Monotonic flag set whenever any global binding, global-root property,
+    /// prototype, opaque external module, or unsummarized call may mutate
+    /// global static builtins (such as `Buffer.from` / `console.log`).
+    global_surface_mutated: &'a mut bool,
     bounded_imports: bool,
     allow_legacy_string_hostcall_markers: bool,
     program_label_ceiling: &'a Label,
@@ -11299,6 +11341,15 @@ impl<'a> FlowSimEnv<'a> {
             false
         } else {
             *self.global_mutation_label = joined;
+            true
+        }
+    }
+
+    fn record_global_surface_mutation(&mut self) -> bool {
+        if *self.global_surface_mutated {
+            false
+        } else {
+            *self.global_surface_mutated = true;
             true
         }
     }
@@ -11454,6 +11505,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
     let mut stream_states = BTreeMap::<usize, StreamCallbackSummary>::new();
     let mut pipeline_rejections = BTreeMap::<usize, Label>::new();
     let mut binding_stream_infos = BTreeMap::<BindingId, StreamFlowInfo>::new();
+    let mut last_pristine_console_guard_identity: Option<usize> = None;
     // bd-qzf31: `StreamFlowInfo::CallbackCarrier` never enters bindings or
     // `FlowSimEnv` and is consumed solely by the four stream-constructor
     // hostcalls in this same `ops` slice (`stream_constructor_summary`).
@@ -11564,6 +11616,10 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     .map_or(Label::Internal, |poison| Label::Internal.join(poison));
                 let shape = if name == "Function" {
                     FlowValueShape::FunctionConstructor
+                } else if name == "Buffer" && !*env.global_surface_mutated {
+                    FlowValueShape::BufferConstructor
+                } else if name == "console" && !*env.global_surface_mutated {
+                    FlowValueShape::ConsoleNamespace
                 } else if matches!(name.as_str(), "undefined" | "NaN" | "Infinity") {
                     FlowValueShape::Primitive
                 } else if matches!(
@@ -11596,6 +11652,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
             }
             Ir1Op::ResolveNameStatus { .. } => Label::Internal,
             Ir1Op::DeleteName { .. } => {
+                bindings_changed |= env.record_global_surface_mutation();
                 // The boolean delete result observes whether a dynamic name
                 // was resident; treat it as an Internal primitive, mirroring
                 // the dynamic-name load lane.
@@ -11659,6 +11716,11 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     FlowValueShape::OwnKeyArray
                         | FlowValueShape::EventEmitterObject
                         | FlowValueShape::BufferObject
+                        | FlowValueShape::BufferConstructor
+                        | FlowValueShape::BufferStaticFactoryMethod(_)
+                        | FlowValueShape::BufferStaticPrimitiveMethod
+                        | FlowValueShape::ConsoleNamespace
+                        | FlowValueShape::ConsoleIntrinsicMethod
                         | FlowValueShape::ClosedResult
                         | FlowValueShape::FreshArray
                         | FlowValueShape::FreshAggregate
@@ -11673,6 +11735,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 let mut value = pop_flow_value(&mut value_stack)?;
                 let label = value.label.clone();
                 bindings_changed |= env.record_global_mutation(&label);
+                bindings_changed |= env.record_global_surface_mutation();
                 invalidate_nonprimitive_flow_shapes(std::slice::from_mut(&mut value));
                 value_stack.push(value);
                 label
@@ -11709,13 +11772,20 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                             &arg.contained_cells,
                             &call_mutation_label,
                         );
-                        if arg.is_global_root && call_mutation_label > Label::Internal {
-                            bindings_changed |= env.record_global_mutation(&call_mutation_label);
+                        if arg.is_global_root {
+                            bindings_changed |= env.record_global_surface_mutation();
+                            if call_mutation_label > Label::Internal {
+                                bindings_changed |=
+                                    env.record_global_mutation(&call_mutation_label);
+                            }
                         }
                         let cells = flow_value_all_cells(arg);
                         returned_origins.extend(cells.iter().copied());
                         all_arg_cells.extend(cells);
                     }
+                }
+                if !callee_is_summarized || callee.opaque_external {
+                    bindings_changed |= env.record_global_surface_mutation();
                 }
                 if inputs.len() >= 2 && all_arg_cells.len() >= 2 {
                     for arg in &inputs {
@@ -11767,71 +11837,144 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                         receiver_shape
                     );
                 }
-                let args_label = join_flow_values(&inputs);
-                let mut call_mutation_label = if callee.opaque_external || receiver.opaque_external
-                {
-                    env.program_label_ceiling.clone()
-                } else {
-                    callee.label.join(&receiver.label).join(&args_label)
-                };
-                if let Some(poison) = env.active_global_poison() {
-                    call_mutation_label = call_mutation_label.join(poison);
-                }
-                bindings_changed |= env.record_mutation(
-                    &callee.origin_cells,
-                    &callee.contained_cells,
-                    &call_mutation_label,
-                );
-                let mut all_arg_cells = BTreeSet::new();
-                for arg in &inputs {
-                    if arg.shape != FlowValueShape::Primitive {
-                        all_arg_cells.extend(flow_value_all_cells(arg));
-                    }
-                }
-                if receiver_shape != FlowValueShape::Primitive {
-                    bindings_changed |= env.record_mutation(
-                        &receiver.origin_cells,
-                        &receiver.contained_cells,
-                        &call_mutation_label,
-                    );
-                    let receiver_cells = flow_value_all_cells(&receiver);
-                    if !all_arg_cells.is_empty() {
-                        bindings_changed |= env.link_contains(&receiver_cells, &all_arg_cells);
-                    }
-                }
-                if inputs.len() >= 2 && all_arg_cells.len() >= 2 {
-                    for arg in &inputs {
-                        if arg.shape != FlowValueShape::Primitive {
-                            let target_cells = flow_value_all_cells(arg);
-                            bindings_changed |= env.link_contains(&target_cells, &all_arg_cells);
+                let arguments_are_inert = inputs
+                    .iter()
+                    .all(|argument| argument.shape.argument_cannot_run_guest_code());
+                // Pristine `Buffer.*` static calls keep dynamic member lookup
+                // in IR1 (honoring runtime replacement, getters and deletion)
+                // while retaining the exact native Buffer flow contract when
+                // the module performs no global-surface mutation or opaque
+                // call. `pop_flow_values` returns arguments in reverse stack
+                // order, so `inputs.last()` is `arg0`.
+                let buffer_static_call_is_finite = !*env.global_surface_mutated
+                    && receiver_shape == FlowValueShape::BufferConstructor
+                    && match callee_shape {
+                        FlowValueShape::BufferStaticFactoryMethod(
+                            BufferStaticFactoryKind::From,
+                        ) => {
+                            !inputs.is_empty()
+                                && inputs.iter().all(|value| {
+                                    matches!(
+                                        value.shape,
+                                        FlowValueShape::Primitive
+                                            | FlowValueShape::FreshArray
+                                            | FlowValueShape::ClosedResult
+                                    )
+                                })
                         }
-                    }
-                }
-                if callee.opaque_external
-                    || receiver.opaque_external
-                    || call_mutation_label > Label::Public
-                {
+                        FlowValueShape::BufferStaticFactoryMethod(
+                            BufferStaticFactoryKind::Alloc,
+                        ) => {
+                            !inputs.is_empty()
+                                && inputs
+                                    .iter()
+                                    .all(|value| value.shape == FlowValueShape::Primitive)
+                        }
+                        FlowValueShape::BufferStaticFactoryMethod(
+                            BufferStaticFactoryKind::Concat,
+                        ) => inputs.last().is_some_and(|list| {
+                            list.shape == FlowValueShape::FreshArray
+                                && inputs[..inputs.len() - 1]
+                                    .iter()
+                                    .all(|value| value.shape == FlowValueShape::Primitive)
+                        }),
+                        FlowValueShape::BufferStaticPrimitiveMethod => {
+                            !inputs.is_empty() && arguments_are_inert
+                        }
+                        _ => false,
+                    };
+                let console_fallback_is_unreachable = !*env.global_surface_mutated
+                    && receiver_shape == FlowValueShape::ConsoleNamespace
+                    && callee_shape == FlowValueShape::ConsoleIntrinsicMethod;
+                let mut returned_origins = BTreeSet::new();
+                let mut returned_contained = BTreeSet::new();
+                if buffer_static_call_is_finite {
+                    // Pristine `Buffer.*` static methods are read-only on the
+                    // `Buffer` constructor and return fresh Buffer values (with
+                    // `Buffer.from` retaining backing-store aliasing for views
+                    // over an existing ArrayBuffer, mirroring `builtin:BufferFrom`).
+                    let aliases_backing_store = matches!(
+                        callee_shape,
+                        FlowValueShape::BufferStaticFactoryMethod(BufferStaticFactoryKind::From)
+                    );
                     for arg in &inputs {
                         if arg.shape != FlowValueShape::Primitive {
-                            bindings_changed |= env.record_mutation(
-                                &arg.origin_cells,
-                                &arg.contained_cells,
-                                &call_mutation_label,
-                            );
-                            if arg.is_global_root && call_mutation_label > Label::Internal {
-                                bindings_changed |=
-                                    env.record_global_mutation(&call_mutation_label);
+                            if aliases_backing_store {
+                                returned_origins.extend(arg.origin_cells.iter().copied());
+                                returned_contained.extend(arg.contained_cells.iter().copied());
+                            } else {
+                                returned_contained.extend(flow_value_all_cells(arg));
                             }
                         }
                     }
-                }
-                let mut returned_origins = flow_value_all_cells(&callee);
-                if receiver_shape != FlowValueShape::Primitive {
-                    returned_origins.extend(flow_value_all_cells(&receiver));
-                }
-                for arg in &inputs {
-                    if arg.shape != FlowValueShape::Primitive {
-                        returned_origins.extend(flow_value_all_cells(arg));
+                } else {
+                    let args_label = join_flow_values(&inputs);
+                    let mut call_mutation_label =
+                        if callee.opaque_external || receiver.opaque_external {
+                            env.program_label_ceiling.clone()
+                        } else {
+                            callee.label.join(&receiver.label).join(&args_label)
+                        };
+                    if let Some(poison) = env.active_global_poison() {
+                        call_mutation_label = call_mutation_label.join(poison);
+                    }
+                    bindings_changed |= env.record_mutation(
+                        &callee.origin_cells,
+                        &callee.contained_cells,
+                        &call_mutation_label,
+                    );
+                    let mut all_arg_cells = BTreeSet::new();
+                    for arg in &inputs {
+                        if arg.shape != FlowValueShape::Primitive {
+                            all_arg_cells.extend(flow_value_all_cells(arg));
+                        }
+                    }
+                    if receiver_shape != FlowValueShape::Primitive {
+                        bindings_changed |= env.record_mutation(
+                            &receiver.origin_cells,
+                            &receiver.contained_cells,
+                            &call_mutation_label,
+                        );
+                        let receiver_cells = flow_value_all_cells(&receiver);
+                        if !all_arg_cells.is_empty() {
+                            bindings_changed |= env.link_contains(&receiver_cells, &all_arg_cells);
+                        }
+                    }
+                    if inputs.len() >= 2 && all_arg_cells.len() >= 2 {
+                        for arg in &inputs {
+                            if arg.shape != FlowValueShape::Primitive {
+                                let target_cells = flow_value_all_cells(arg);
+                                bindings_changed |=
+                                    env.link_contains(&target_cells, &all_arg_cells);
+                            }
+                        }
+                    }
+                    if callee.opaque_external
+                        || receiver.opaque_external
+                        || call_mutation_label > Label::Public
+                    {
+                        for arg in &inputs {
+                            if arg.shape != FlowValueShape::Primitive {
+                                bindings_changed |= env.record_mutation(
+                                    &arg.origin_cells,
+                                    &arg.contained_cells,
+                                    &call_mutation_label,
+                                );
+                                if arg.is_global_root && call_mutation_label > Label::Internal {
+                                    bindings_changed |=
+                                        env.record_global_mutation(&call_mutation_label);
+                                }
+                            }
+                        }
+                    }
+                    returned_origins = flow_value_all_cells(&callee);
+                    if receiver_shape != FlowValueShape::Primitive {
+                        returned_origins.extend(flow_value_all_cells(&receiver));
+                    }
+                    for arg in &inputs {
+                        if arg.shape != FlowValueShape::Primitive {
+                            returned_origins.extend(flow_value_all_cells(arg));
+                        }
                     }
                 }
                 let result_opaque = callee.opaque_external || receiver.opaque_external;
@@ -11852,13 +11995,8 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                         | FlowValueShape::EventEmitterFluentMethod
                         | FlowValueShape::EventEmitterEmitMethod
                 );
-                // bd-zk58q: an argument that can run guest code (a callback,
-                // or coercion hooks) can throw or return a value that no
-                // operand label covers. `Buffer.from('x').map(() => { throw
-                // secret })` reached its catch as Internal and printed.
-                let arguments_are_inert = inputs
-                    .iter()
-                    .all(|argument| argument.shape.argument_cannot_run_guest_code());
+                let any_arg_is_global_root = inputs.iter().any(|arg| arg.is_global_root);
+                let receiver_is_global_root = receiver.is_global_root;
                 inputs.push(callee);
                 inputs.push(receiver);
                 // Primitive receivers (`str.startsWith`, `str.endsWith`) and
@@ -11871,10 +12009,21 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 // code; otherwise the call fails high, bounded by the lowering
                 // unit's label ceiling (bd-9vouw.1), so programs without a
                 // sensitive source are unaffected.
-                let finite_engine_method = callee_is_summarized
+                let finite_engine_method = buffer_static_call_is_finite
+                    || (console_fallback_is_unreachable && arguments_are_inert)
+                    || callee_is_summarized
                     || ((receiver_shape == FlowValueShape::Primitive
                         || receiver_shape.is_closed())
                         && arguments_are_inert);
+                if !buffer_static_call_is_finite
+                    && !console_fallback_is_unreachable
+                    && (!finite_engine_method
+                        || result_opaque
+                        || receiver_is_global_root
+                        || any_arg_is_global_root)
+                {
+                    bindings_changed |= env.record_global_surface_mutation();
+                }
                 // Payload-less EventEmitter.emit stays fail-high (engine Error).
                 // The payload-throw path is handled via
                 // `operation_exception_is_event_emitter_error` above.
@@ -11886,23 +12035,40 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     Label::TopSecret
                 };
                 // Array.prototype.join on an authenticated Object.keys array
-                // cannot mutate or escape unrelated closed bindings still
-                // live for a later stringify or own-property read.
-                if callee_shape != FlowValueShape::OwnKeyJoinMethod {
+                // and pristine read-only `Buffer.*` static calls cannot mutate
+                // or escape unrelated closed bindings still live for a later
+                // stringify or own-property read.
+                if callee_shape != FlowValueShape::OwnKeyJoinMethod && !buffer_static_call_is_finite
+                {
                     invalidate_nonprimitive_flow_shapes(&mut value_stack);
                     invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
                 }
-                let result_shape = match callee_shape {
-                    FlowValueShape::OwnKeyJoinMethod => FlowValueShape::Primitive,
-                    FlowValueShape::EventEmitterFluentMethod => FlowValueShape::EventEmitterObject,
-                    FlowValueShape::EventEmitterEmitMethod => FlowValueShape::Primitive,
-                    _ if receiver_shape == FlowValueShape::Primitive => FlowValueShape::Primitive,
-                    _ => FlowValueShape::Unknown,
+                let result_shape = if buffer_static_call_is_finite {
+                    match callee_shape {
+                        FlowValueShape::BufferStaticFactoryMethod(_) => {
+                            FlowValueShape::BufferObject
+                        }
+                        FlowValueShape::BufferStaticPrimitiveMethod => FlowValueShape::Primitive,
+                        _ => FlowValueShape::Unknown,
+                    }
+                } else {
+                    match callee_shape {
+                        FlowValueShape::OwnKeyJoinMethod => FlowValueShape::Primitive,
+                        FlowValueShape::EventEmitterFluentMethod => {
+                            FlowValueShape::EventEmitterObject
+                        }
+                        FlowValueShape::EventEmitterEmitMethod => FlowValueShape::Primitive,
+                        _ if receiver_shape == FlowValueShape::Primitive => {
+                            FlowValueShape::Primitive
+                        }
+                        _ => FlowValueShape::Unknown,
+                    }
                 };
                 let mut result =
                     fresh_shaped_flow_value(label.clone(), result_shape, &mut next_identity);
                 if result_shape != FlowValueShape::Primitive {
                     result.origin_cells = returned_origins;
+                    result.contained_cells = returned_contained;
                     result.opaque_external = result_opaque;
                 }
                 value_stack.push(result);
@@ -11918,6 +12084,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 }
             }
             Ir1Op::ImportModule { specifier, .. } => {
+                bindings_changed |= env.record_global_surface_mutation();
                 let label = Label::Internal;
                 invalidate_nonprimitive_flow_shapes(&mut value_stack);
                 invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
@@ -12144,11 +12311,24 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
             Ir1Op::JumpIfFalsyConsume { .. }
             | Ir1Op::JumpIfTruthy { .. }
             | Ir1Op::JumpIfNullish { .. } => {
-                let label = pop_flow_value(&mut value_stack)?.label;
+                let condition = pop_flow_value(&mut value_stack)?;
+                let label = condition.label;
+                // A pristine `console.<method>` guard emitted by
+                // `lower_console_call_to_ir1` (`builtin:IsConsoleIntrinsic` on
+                // an unmutated `ConsoleIntrinsicMethod`) always takes the
+                // native sink branch; preserve retained `BufferObject` /
+                // `ClosedResult` proofs across it while keeping normal branch
+                // invalidation whenever the global surface may be mutated.
+                let is_pristine_console_guard =
+                    matches!(op.inner(), Ir1Op::JumpIfFalsyConsume { .. })
+                        && !*env.global_surface_mutated
+                        && last_pristine_console_guard_identity == Some(condition.identity);
                 invalidate_nonprimitive_flow_shapes(&mut value_stack);
                 invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
-                invalidate_heap_backed_flow_shapes(&mut value_stack);
-                invalidate_heap_backed_binding_flow_shapes(&mut binding_flow_shapes);
+                if !is_pristine_console_guard {
+                    invalidate_heap_backed_flow_shapes(&mut value_stack);
+                    invalidate_heap_backed_binding_flow_shapes(&mut binding_flow_shapes);
+                }
                 label
             }
             Ir1Op::GetProperty { key } => {
@@ -12170,7 +12350,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 // defineProperty and stays excluded; dynamic keys and open
                 // receivers leave the flag false and stay fail-high.
                 operation_exception_is_operand_derived =
-                    matches!(
+                    (matches!(
                         object.shape,
                         FlowValueShape::EventEmitterObject
                             | FlowValueShape::ConstantsObject
@@ -12178,10 +12358,109 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                             | FlowValueShape::BufferObject
                             | FlowValueShape::ClosedResult
                             | FlowValueShape::Primitive
-                    ) && matches!(key, Ir1PropertyKey::Static(_));
+                    ) && matches!(key, Ir1PropertyKey::Static(_)))
+                        || (!*env.global_surface_mutated
+                            && matches!(
+                                (object.shape, key),
+                                (
+                                    FlowValueShape::BufferConstructor,
+                                    Ir1PropertyKey::Static(k)
+                                ) if matches!(
+                                    k.as_str(),
+                                    Some(
+                                        "from"
+                                            | "alloc"
+                                            | "allocUnsafe"
+                                            | "concat"
+                                            | "byteLength"
+                                            | "compare"
+                                            | "isBuffer"
+                                            | "isEncoding"
+                                    )
+                                )
+                            ))
+                        || (!*env.global_surface_mutated
+                            && matches!(
+                                (object.shape, key),
+                                (
+                                    FlowValueShape::ConsoleNamespace,
+                                    Ir1PropertyKey::Static(k)
+                                ) if matches!(
+                                    k.as_str(),
+                                    Some(
+                                        "log"
+                                            | "warn"
+                                            | "error"
+                                            | "info"
+                                            | "debug"
+                                            | "dir"
+                                            | "trace"
+                                            | "table"
+                                            | "assert"
+                                            | "count"
+                                            | "countReset"
+                                            | "time"
+                                            | "timeEnd"
+                                            | "timeLog"
+                                            | "group"
+                                            | "groupCollapsed"
+                                            | "groupEnd"
+                                            | "clear"
+                                    )
+                                )
+                            ));
                 let shape = match (&object.shape, key) {
                     (FlowValueShape::ConstantsObject, _) => FlowValueShape::Primitive,
                     (FlowValueShape::CallableContainer, _) => FlowValueShape::Callable,
+                    (FlowValueShape::BufferConstructor, Ir1PropertyKey::Static(key))
+                        if !*env.global_surface_mutated =>
+                    {
+                        match key.as_str() {
+                            Some("from") => FlowValueShape::BufferStaticFactoryMethod(
+                                BufferStaticFactoryKind::From,
+                            ),
+                            Some("alloc" | "allocUnsafe") => {
+                                FlowValueShape::BufferStaticFactoryMethod(
+                                    BufferStaticFactoryKind::Alloc,
+                                )
+                            }
+                            Some("concat") => FlowValueShape::BufferStaticFactoryMethod(
+                                BufferStaticFactoryKind::Concat,
+                            ),
+                            Some("byteLength" | "compare" | "isBuffer" | "isEncoding") => {
+                                FlowValueShape::BufferStaticPrimitiveMethod
+                            }
+                            _ => FlowValueShape::Unknown,
+                        }
+                    }
+                    (FlowValueShape::ConsoleNamespace, Ir1PropertyKey::Static(key))
+                        if !*env.global_surface_mutated
+                            && matches!(
+                                key.as_str(),
+                                Some(
+                                    "log"
+                                        | "warn"
+                                        | "error"
+                                        | "info"
+                                        | "debug"
+                                        | "dir"
+                                        | "trace"
+                                        | "table"
+                                        | "assert"
+                                        | "count"
+                                        | "countReset"
+                                        | "time"
+                                        | "timeEnd"
+                                        | "timeLog"
+                                        | "group"
+                                        | "groupCollapsed"
+                                        | "groupEnd"
+                                        | "clear"
+                                )
+                            ) =>
+                    {
+                        FlowValueShape::ConsoleIntrinsicMethod
+                    }
                     (FlowValueShape::EventEmitterObject, Ir1PropertyKey::Static(key))
                         if matches!(key.as_str(), Some("on" | "once")) =>
                     {
@@ -12257,6 +12536,11 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                         if matches!(key.as_str(), Some("toString" | "readUInt32LE" | "equals")) =>
                     {
                         FlowValueShape::Callable
+                    }
+                    (FlowValueShape::BufferObject, Ir1PropertyKey::Static(key))
+                        if matches!(key.as_str(), Some("length" | "byteLength" | "byteOffset")) =>
+                    {
+                        FlowValueShape::Primitive
                     }
                     // bd-jux2l: engine-owned arrays (`tls.rootCertificates`,
                     // `tls.getCiphers()`) expose finite `length` and index
@@ -12351,6 +12635,9 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                         | FlowValueShape::Primitive
                         | FlowValueShape::ClosedResult
                         | FlowValueShape::Callable
+                        | FlowValueShape::BufferStaticFactoryMethod(_)
+                        | FlowValueShape::BufferStaticPrimitiveMethod
+                        | FlowValueShape::ConsoleIntrinsicMethod
                         | FlowValueShape::EventEmitterFluentMethod
                         | FlowValueShape::EventEmitterEmitMethod
                 ) && inputs.last().map(|obj| obj.shape) != Some(FlowValueShape::ConstantsObject)
@@ -12388,6 +12675,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 );
                 if object.is_global_root {
                     bindings_changed |= env.record_global_mutation(&write_label);
+                    bindings_changed |= env.record_global_surface_mutation();
                 }
                 if value.shape != FlowValueShape::Primitive {
                     let obj_cells = flow_value_all_cells(&object);
@@ -12426,6 +12714,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 );
                 if object.is_global_root {
                     bindings_changed |= env.record_global_mutation(&write_label);
+                    bindings_changed |= env.record_global_surface_mutation();
                 }
                 let obj_cells = flow_value_all_cells(&object);
                 bindings_changed |= env.link_contains(&obj_cells, &function_cells);
@@ -12469,6 +12758,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 );
                 if object.is_global_root {
                     bindings_changed |= env.record_global_mutation(&write_label);
+                    bindings_changed |= env.record_global_surface_mutation();
                 }
                 inputs.push(object);
                 let label = join_flow_values(&inputs);
@@ -12558,6 +12848,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                         env.record_mutation(&lhs.origin_cells, &lhs.contained_cells, &rhs.label);
                     if lhs.is_global_root {
                         bindings_changed |= env.record_global_mutation(&rhs.label);
+                        bindings_changed |= env.record_global_surface_mutation();
                     }
                     if rhs.shape != FlowValueShape::Primitive {
                         let lhs_cells = flow_value_all_cells(&lhs);
@@ -12780,14 +13071,26 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                             &arg.contained_cells,
                             &construct_mutation_label,
                         );
-                        if arg.is_global_root && construct_mutation_label > Label::Internal {
-                            bindings_changed |=
-                                env.record_global_mutation(&construct_mutation_label);
+                        if arg.is_global_root {
+                            bindings_changed |= env.record_global_surface_mutation();
+                            if construct_mutation_label > Label::Internal {
+                                bindings_changed |=
+                                    env.record_global_mutation(&construct_mutation_label);
+                            }
                         }
                         let cells = flow_value_all_cells(arg);
                         result_contained.extend(cells.iter().copied());
                         all_arg_cells.extend(cells);
                     }
+                }
+                if callee_opaque
+                    || !matches!(
+                        callee_shape,
+                        FlowValueShape::ArrayIsArrayFunction
+                            | FlowValueShape::EventEmitterConstructor
+                    )
+                {
+                    bindings_changed |= env.record_global_surface_mutation();
                 }
                 if arguments.len() >= 2 && all_arg_cells.len() >= 2 {
                     for arg in arguments {
@@ -12946,6 +13249,18 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     == crate::capability::DYNAMIC_IMPORT_CAPABILITY
                     && !env.bounded_imports);
                 let any_input_opaque = inputs.iter().any(|value| value.opaque_external);
+                if is_opaque_loader
+                    || any_input_opaque
+                    || matches!(
+                        target,
+                        "builtin:Eval"
+                            | "builtin:ReflectApply"
+                            | "builtin:ReflectConstruct"
+                            | "builtin:FunctionConstructor"
+                    )
+                {
+                    bindings_changed |= env.record_global_surface_mutation();
+                }
                 match hostcall_mutation_kind(capability) {
                     HostcallMutationKind::ReadOnly => {}
                     HostcallMutationKind::MutatesWithResult => {
@@ -12957,8 +13272,12 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                                     &arg.contained_cells,
                                     &write_label,
                                 );
-                                if arg.is_global_root && write_label > Label::Internal {
-                                    bindings_changed |= env.record_global_mutation(&write_label);
+                                if arg.is_global_root {
+                                    bindings_changed |= env.record_global_surface_mutation();
+                                    if write_label > Label::Internal {
+                                        bindings_changed |=
+                                            env.record_global_mutation(&write_label);
+                                    }
                                 }
                             }
                         }
@@ -12977,8 +13296,12 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                                     &arg.contained_cells,
                                     &write_label,
                                 );
-                                if arg.is_global_root && write_label > Label::Internal {
-                                    bindings_changed |= env.record_global_mutation(&write_label);
+                                if arg.is_global_root {
+                                    bindings_changed |= env.record_global_surface_mutation();
+                                    if write_label > Label::Internal {
+                                        bindings_changed |=
+                                            env.record_global_mutation(&write_label);
+                                    }
                                 }
                                 all_arg_cells.extend(flow_value_all_cells(arg));
                             }
@@ -13579,6 +13902,14 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                                 | "builtin:ProxyRevocable"
                                 | "builtin:RequireObjectCoercible"
                         ) && inputs.iter().any(|value| value.is_global_root));
+                }
+                if capability == "builtin:IsConsoleIntrinsic"
+                    && !*env.global_surface_mutated
+                    && inputs.len() == 2
+                    && inputs[1].shape == FlowValueShape::ConsoleIntrinsicMethod
+                    && inputs[0].shape == FlowValueShape::Primitive
+                {
+                    last_pristine_console_guard_identity = Some(result.identity);
                 }
                 value_stack.push(result);
                 operation_data_label
@@ -14238,6 +14569,7 @@ pub(super) fn compute_whole_program_flow_fixpoint(
         }
     }
     let mut global_mutation_label = Label::Public;
+    let mut global_surface_mutated = false;
     let memo_scope = FunctionSummaryMemoScope::enter(
         host_io_exception_provenance,
         allow_legacy_string_hostcall_markers,
@@ -14262,6 +14594,7 @@ pub(super) fn compute_whole_program_flow_fixpoint(
                 opaque_external_cells: &mut opaque_external_cells,
                 global_root_cells: &mut global_root_cells,
                 global_mutation_label: &mut global_mutation_label,
+                global_surface_mutated: &mut global_surface_mutated,
                 bounded_imports,
                 allow_legacy_string_hostcall_markers,
                 program_label_ceiling,
@@ -14292,6 +14625,7 @@ pub(super) fn compute_whole_program_flow_fixpoint(
                 opaque_external_cells: &mut opaque_external_cells,
                 global_root_cells: &mut global_root_cells,
                 global_mutation_label: &mut global_mutation_label,
+                global_surface_mutated: &mut global_surface_mutated,
                 bounded_imports,
                 allow_legacy_string_hostcall_markers,
                 program_label_ceiling,
@@ -14336,6 +14670,7 @@ pub(super) fn compute_whole_program_flow_fixpoint(
                 opaque_external_cells: &mut opaque_external_cells,
                 global_root_cells: &mut global_root_cells,
                 global_mutation_label: &mut global_mutation_label,
+                global_surface_mutated: &mut global_surface_mutated,
                 bounded_imports,
                 allow_legacy_string_hostcall_markers,
                 program_label_ceiling,
@@ -14369,6 +14704,7 @@ pub(super) fn compute_whole_program_flow_fixpoint(
                 opaque_external_cells: &mut opaque_external_cells,
                 global_root_cells: &mut global_root_cells,
                 global_mutation_label: &mut global_mutation_label,
+                global_surface_mutated: &mut global_surface_mutated,
                 bounded_imports,
                 allow_legacy_string_hostcall_markers,
                 program_label_ceiling,
@@ -14552,6 +14888,7 @@ pub(super) fn infer_ir2_flow_annotations_bounded(
     let mut opaque_external_cells = BTreeSet::new();
     let mut global_root_cells = BTreeSet::new();
     let mut global_mutation_label = Label::Public;
+    let mut global_surface_mutated = false;
     // A reverse binding-dependency chain can otherwise force one complete IR2
     // rescan per binding, making inference quadratic in attacker-controlled
     // source size. The strict pass budget bounds work to O(n) and fails closed
@@ -14573,6 +14910,7 @@ pub(super) fn infer_ir2_flow_annotations_bounded(
             opaque_external_cells: &mut opaque_external_cells,
             global_root_cells: &mut global_root_cells,
             global_mutation_label: &mut global_mutation_label,
+            global_surface_mutated: &mut global_surface_mutated,
             bounded_imports,
             allow_legacy_string_hostcall_markers,
             program_label_ceiling: flow_label_ceiling,
@@ -14612,6 +14950,7 @@ pub(super) fn infer_ir2_flow_annotations_bounded(
             opaque_external_cells: &mut opaque_external_cells,
             global_root_cells: &mut global_root_cells,
             global_mutation_label: &mut global_mutation_label,
+            global_surface_mutated: &mut global_surface_mutated,
             bounded_imports,
             allow_legacy_string_hostcall_markers,
             program_label_ceiling: flow_label_ceiling,
@@ -14812,6 +15151,7 @@ pub(crate) fn sink_clearance_from_capability(capability: &str) -> Label {
             // fall into the generic Secret keyword heuristic below). Real
             // sinks still see the Secret-floor handle/signature label.
             | "builtin:cryptogeneratekeypairsync"
+            | "builtin:cryptorandomfillsync"
             | "builtin:cryptosign"
             | "builtin:cryptoverify"
     ) {

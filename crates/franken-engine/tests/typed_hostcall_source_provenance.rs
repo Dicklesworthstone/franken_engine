@@ -176,15 +176,53 @@ fn a_declassification_substring_cannot_authenticate_a_release_route() {
 
 #[test]
 fn staged_entropy_mutation_keeps_the_buffer_secret_after_discarding_the_result() {
+    // Positive control 1: an untouched `Buffer.alloc(8)` stays Internal across
+    // the whole-program heap-mutation fixpoint (not spuriously fail-high).
+    let public_control = normalize(
+        r#"
+const bytes = Buffer.alloc(8);
+const leak = () => { hostcall<"console:log">(bytes); };
+leak();
+"#,
+    );
+    lower_ir0_to_ir3(
+        &parsed(&public_control),
+        &LoweringContext::new("t", "d", "p")
+            .with_typed_hostcall_annotations(public_control.typed_hostcall_annotations),
+    )
+    .expect("untouched Buffer.alloc(8) remains Internal");
+
     for call in [
         r#"hostcall<"builtin:CryptoRandomFillSync">(bytes);"#,
         r#"hostcall<"builtin:CryptoRandomFillSync">(...[bytes]);"#,
     ] {
+        // Positive control 2: mutating the buffer with CSPRNG entropy without
+        // sending it to a lower sink lowers cleanly (CryptoRandomFillSync does
+        // not falsely self-deny).
+        let no_sink = normalize(&format!(
+            r#"
+const bytes = Buffer.alloc(8);
+{call}
+const observe = () => bytes.length;
+observe();
+"#
+        ));
+        lower_ir0_to_ir3(
+            &parsed(&no_sink),
+            &LoweringContext::new("t", "d", "p")
+                .with_typed_hostcall_annotations(no_sink.typed_hostcall_annotations),
+        )
+        .expect("in-place entropy fill without a lower sink must lower cleanly");
+
+        // Whole-program heap-mutation fixpoint (bd-cx8gb / bd-3900aa874):
+        // discarding CryptoRandomFillSync's return value (direct or staged)
+        // must still taint `bytes` to Secret before the closure's console sink.
         let source = format!(
             r#"
 const bytes = Buffer.alloc(8);
 {call}
-hostcall<"console:log">(bytes);
+const leak = () => {{ hostcall<"console:log">(bytes); }};
+leak();
 "#
         );
         let normalized = normalize(&source);

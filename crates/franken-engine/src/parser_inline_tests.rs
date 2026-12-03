@@ -8137,11 +8137,67 @@ fn constructor_arguments_bind_inside_out_and_precede_result_chains() {
         if matches!(object.as_ref(), Expression::New { arguments, .. }
             if matches!(arguments.as_slice(), [Expression::NumericLiteral(1)]))));
 
+    // Regression: postfix peeling after a constructor's argument list must
+    // stop at the closing `)` so `new Box('b').value`, `new NS.Box('ns').value`,
+    // and `new B().e(1, 1)` keep their constructor arguments inside `New`
+    // rather than peeling them as a `Call` on a zero-arg `new` object.
+    let box_tree = parse_script("new Box('b').value");
+    let Expression::Member {
+        object: box_obj,
+        computed: false,
+        ..
+    } = first_expr(&box_tree)
+    else {
+        panic!("expected member access on constructed Box");
+    };
+    assert!(matches!(
+        box_obj.as_ref(),
+        Expression::New { callee, arguments, .. }
+            if matches!(callee.as_ref(), Expression::Identifier(name) if name == "Box")
+                && arguments.len() == 1
+    ));
+
+    let ns_box_tree = parse_script("new NS.Box('ns').value");
+    let Expression::Member {
+        object: ns_obj,
+        computed: false,
+        ..
+    } = first_expr(&ns_box_tree)
+    else {
+        panic!("expected member access on constructed NS.Box");
+    };
+    assert!(matches!(
+        ns_obj.as_ref(),
+        Expression::New { callee, arguments, .. }
+            if matches!(callee.as_ref(), Expression::Member { .. })
+                && arguments.len() == 1
+    ));
+
+    let call_tree = parse_script("new B().e(1, 1)");
+    let Expression::Call {
+        callee: method_callee,
+        arguments: call_args,
+        ..
+    } = first_expr(&call_tree)
+    else {
+        panic!("expected method call on constructed B");
+    };
+    assert_eq!(call_args.len(), 2);
+    assert!(matches!(
+        method_callee.as_ref(),
+        Expression::Member { object, computed: false, .. }
+            if matches!(object.as_ref(), Expression::New { callee, arguments, .. }
+                if matches!(callee.as_ref(), Expression::Identifier(name) if name == "B")
+                    && arguments.is_empty())
+    ));
+
     for source in [
         "new C?.()",
         "new C?.x()",
         "new C?.[key]()",
         "new C()?.x`tag`",
+        "new C().123.bar",
+        "new C()..bar",
     ] {
         assert!(
             CanonicalEs2020Parser

@@ -208,6 +208,23 @@ fn optional_chains_and_tags_use_the_constructed_value() {
             "function Holder(cb) { this.cb = cb; } new Holder(function original( ) { /* keep */ return 1; }).cb.toString()",
             "function original( ) { /* keep */ return 1; }",
         ),
+        (
+            r#"class Box { constructor(v) { this.value = v; } } new Box("b").value"#,
+            "b",
+        ),
+        (
+            r#"class Box { constructor(v) { this.value = v; } } const NS = { Box }; new NS.Box("ns").value"#,
+            "ns",
+        ),
+        (
+            "class B { constructor(e = Object.is) { this.e = e; } } new B().e(1, 1)",
+            "true",
+        ),
+        ("new class { constructor(v) { this.v = v; } }(7).v", "7"),
+        (
+            "new (function () { return class { constructor(v) { this.v = v; } }; }())(42).v",
+            "42",
+        ),
     ] {
         assert_eq!(eval_value(source), expected, "{source}");
     }

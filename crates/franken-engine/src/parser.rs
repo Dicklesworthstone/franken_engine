@@ -8551,11 +8551,19 @@ fn parse_new_expression(
             let trailing = rest[close + 1..].trim();
             if !trailing.is_empty() {
                 // This suffix operates on the constructed value. Parse the
-                // original source: its subexpressions retain their locations
-                // for Function.prototype.toString and diagnostics.
+                // original source with a lower bound at the constructor's
+                // closing `)` so postfix peeling stops before the constructor's
+                // own argument list and callee chain, while preserving exact
+                // source slices for Function.prototype.toString and diagnostics.
+                let constructor_end = expression.len() - rest.len() + close + 1;
                 if (trailing.starts_with(['.', '[', '(', '`']) || trailing.starts_with("?."))
-                    && let Some(result) =
-                        try_parse_postfix(expression, span, context, recursion_depth)
+                    && let Some(result) = try_parse_postfix_with_min_base(
+                        expression,
+                        constructor_end,
+                        span,
+                        context,
+                        recursion_depth,
+                    )
                 {
                     return result;
                 }
@@ -10562,6 +10570,16 @@ fn try_parse_postfix(
     context: &mut ParseExecutionContext<'_>,
     recursion_depth: u64,
 ) -> Option<ParseResult<Expression>> {
+    try_parse_postfix_with_min_base(expr, 0, span, context, recursion_depth)
+}
+
+fn try_parse_postfix_with_min_base(
+    expr: &str,
+    min_base_end: usize,
+    span: &SourceSpan,
+    context: &mut ParseExecutionContext<'_>,
+    recursion_depth: u64,
+) -> Option<ParseResult<Expression>> {
     enum PeeledLink<'a> {
         TaggedTemplate {
             template_src: &'a str,
@@ -10609,7 +10627,7 @@ fn try_parse_postfix(
     loop {
         let cur = expr[..end].trim_end();
         let cur_len = cur.len();
-        if cur_len == 0 {
+        if cur_len == 0 || cur_len <= min_base_end {
             break;
         }
         let cur_bytes = cur.as_bytes();
@@ -10645,6 +10663,7 @@ fn try_parse_postfix(
             && let Some(&(template_start, close)) = bounds.template_pairs.last()
             && close + 1 == cur_len
             && template_start > 0
+            && template_start >= min_base_end
         {
             let callee_src = cur[..template_start].trim();
             let template_src = cur[template_start..].trim();
@@ -10656,8 +10675,8 @@ fn try_parse_postfix(
                 // `a?.b`x``); a parenthesized one can (bd-9vouw.448).
                 if bounds
                     .optional_positions
-                    .first()
-                    .is_some_and(|&pos| pos < template_start)
+                    .iter()
+                    .any(|&pos| pos >= min_base_end && pos < template_start)
                 {
                     return Some(Err(invalid_syntax_error(
                         "an optional chain cannot tag a template",
@@ -10677,6 +10696,7 @@ fn try_parse_postfix(
             && let Some(&(open_paren, close)) = bounds.paren_pairs.last()
             && close + 1 == cur_len
             && open_paren > 0
+            && open_paren >= min_base_end
         {
             let raw_callee = cur[..open_paren].trim();
             let args_src = &cur[open_paren + 1..cur_len - 1];
@@ -10717,6 +10737,7 @@ fn try_parse_postfix(
             && let Some(&(open_bracket, close)) = bounds.bracket_pairs.last()
             && close + 1 == cur_len
             && open_bracket > 0
+            && open_bracket >= min_base_end
         {
             let raw_object = cur[..open_bracket].trim();
             let prop_src = &cur[open_bracket + 1..cur_len - 1];
@@ -10743,7 +10764,9 @@ fn try_parse_postfix(
         }
 
         // Dot member access: `a.b`, `a?.b`, `a.#b`, `new.target`, `import.meta`.
-        if let Some(&dot_pos) = bounds.dots.last() {
+        if let Some(&dot_pos) = bounds.dots.last()
+            && dot_pos >= min_base_end
+        {
             let raw_object = cur[..dot_pos].trim();
             let property_src = cur[dot_pos + 1..].trim();
             let (object_src, optional) = if let Some(stripped) = raw_object.strip_suffix('?') {
@@ -10843,13 +10866,20 @@ fn try_parse_postfix(
     }
 
     if links.is_empty() && matches!(base_kind, PostfixBase::Normal) {
-        if !bounds.optional_positions.is_empty() {
+        if bounds
+            .optional_positions
+            .iter()
+            .any(|&pos| pos >= min_base_end)
+        {
             return Some(Err(optional_chaining_syntax_error(
                 "unsupported optional chaining form",
                 span,
                 context,
             )));
         }
+        return None;
+    }
+    if min_base_end > 0 && expr[..end].trim_end().len() != min_base_end {
         return None;
     }
 
@@ -11335,6 +11365,7 @@ fn find_first_top_level_paren_pair(s: &str) -> Option<(usize, usize)> {
 }
 
 /// Find the position of the opening `(` that matches the final `)`.
+#[cfg(test)]
 fn find_matching_open_paren(s: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     // Walking right-to-left cannot recover template nesting, so string and

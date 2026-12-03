@@ -12294,9 +12294,20 @@ struct ModuleRuntimeRecord {
     /// Forward star edges complement `star_reexporters`. Resolution walks this
     /// graph so diamonds, cycles, and transitive ambiguity share one rule.
     star_sources: BTreeSet<String>,
+    /// All resolved static ESM dependencies recorded during linking, used to
+    /// verify transitive `static_bounded_ceiling` when an unbounded ESM module
+    /// is later imported under a bounded-imports contract (bd-j8f7q).
+    static_dependencies: BTreeSet<String>,
+    /// True once `static_dependencies` contains every static request of this
+    /// module (or the module has no static requests).
+    static_dependencies_recorded: bool,
     /// The module's static flow label ceiling once it is lowered: every value
     /// it can produce is at most this label (bd-j8f7q import contracts).
     flow_label_ceiling: Option<Label>,
+    /// Flow label ceiling for a static ESM unit (no CommonJS, no dynamic
+    /// `import()`, and all static imports bounded-specifier) assuming every
+    /// static dependency yields at most `IFC_BOUNDED_IMPORT_LABEL` (bd-j8f7q).
+    static_bounded_ceiling: Option<Label>,
     /// Canonical source record pinned before evaluation by an installed
     /// resolver. Repeated loads must authenticate this same record.
     resolved_source_hash: Option<ContentHash>,

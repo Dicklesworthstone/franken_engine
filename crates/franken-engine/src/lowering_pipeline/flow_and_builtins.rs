@@ -14012,6 +14012,20 @@ pub(super) fn ir2_flow_label_ceiling_with_legacy_markers(
     allow_legacy_string_hostcall_markers: bool,
 ) -> Label {
     let bounded_imports = ops_assume_bounded_imports(ops);
+    ir2_flow_label_ceiling_impl(
+        ops,
+        host_io_exception_provenance,
+        allow_legacy_string_hostcall_markers,
+        bounded_imports,
+    )
+}
+
+fn ir2_flow_label_ceiling_impl(
+    ops: &[Ir2Op],
+    host_io_exception_provenance: HostIoExceptionProvenance,
+    allow_legacy_string_hostcall_markers: bool,
+    bounded_imports: bool,
+) -> Label {
     let has_try_begin = ir2_ops_contain_try_begin(ops);
     // Top-level code sits at the bottom of the call stack: a `BeginTry` inside
     // a nested function (such as an inlined pure module like `util`) can never
@@ -15819,6 +15833,71 @@ pub(crate) fn lowered_unit_flow_label_ceiling(
     host_io_exception_provenance: HostIoExceptionProvenance,
 ) -> Label {
     ir2_flow_label_ceiling(&ir2.ops, host_io_exception_provenance)
+}
+
+/// bd-j8f7q: whether every module-loading op in `ops` is a top-level static
+/// `ImportModule` covered by [`is_bounded_import_specifier`], with no dynamic
+/// `import()` anywhere (top-level or nested) and no nested `ImportModule`.
+fn ir2_ops_support_static_bounded_ceiling(ops: &[Ir2Op]) -> bool {
+    let mut nested_worklist = Vec::<&[Ir1Op]>::new();
+    for op in ops {
+        match &op.inner {
+            Ir1Op::ImportModule { specifier, .. } => {
+                if !specifier.as_str().is_some_and(is_bounded_import_specifier) {
+                    return false;
+                }
+            }
+            Ir1Op::HostCall { capability, .. }
+                if capability == crate::capability::DYNAMIC_IMPORT_CAPABILITY =>
+            {
+                return false;
+            }
+            Ir1Op::DeclareFunction { body_ops, .. } | Ir1Op::CreateFunction { body_ops, .. } => {
+                nested_worklist.push(body_ops);
+            }
+            _ => {}
+        }
+    }
+    while let Some(body_ops) = nested_worklist.pop() {
+        for op in body_ops {
+            match op {
+                Ir1Op::ImportModule { .. } => return false,
+                Ir1Op::HostCall { capability, .. }
+                    if capability == crate::capability::DYNAMIC_IMPORT_CAPABILITY =>
+                {
+                    return false;
+                }
+                Ir1Op::DeclareFunction { body_ops, .. }
+                | Ir1Op::CreateFunction { body_ops, .. } => {
+                    nested_worklist.push(body_ops);
+                }
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+/// bd-j8f7q: if a static ESM unit has no dynamic `import()`, no nested
+/// `ImportModule`, and every top-level static `ImportModule` satisfies
+/// [`is_bounded_import_specifier`], return the flow label ceiling it would
+/// have when every static dependency yields at most [`IFC_BOUNDED_IMPORT_LABEL`].
+/// Used only when an already-loaded unbounded ESM module is later imported by
+/// a bounded importer, and only after verifying transitively that every static
+/// dependency in the module graph satisfies the bound.
+pub(crate) fn lowered_unit_static_bounded_flow_label_ceiling(
+    ir2: &Ir2Module,
+    host_io_exception_provenance: HostIoExceptionProvenance,
+) -> Option<Label> {
+    if !ir2_ops_support_static_bounded_ceiling(&ir2.ops) {
+        return None;
+    }
+    Some(ir2_flow_label_ceiling_impl(
+        &ir2.ops,
+        host_io_exception_provenance,
+        true,
+        true,
+    ))
 }
 
 /// Source-name slot of a spilled non-lexical function-body local's

@@ -12582,7 +12582,10 @@ impl InterpreterCore {
                 local_binding_indices: BTreeMap::new(),
                 import_origins: BTreeMap::new(),
                 star_sources: BTreeSet::new(),
+                static_dependencies: BTreeSet::new(),
+                static_dependencies_recorded: false,
                 flow_label_ceiling: None,
+                static_bounded_ceiling: None,
                 resolved_source_hash: None,
                 import_bindings: BTreeMap::new(),
                 star_reexporters: BTreeSet::new(),
@@ -12994,29 +12997,21 @@ impl InterpreterCore {
             self.authorize_wasm_namespace(resolved, style)?;
         }
         let source_hash = delivered.as_ref().map(|source| source.content_hash);
-        if let Some(record) = self.module_state.modules.get(resolved) {
-            if source_hash.is_some() && record.resolved_source_hash != source_hash {
+        if self.module_state.modules.contains_key(resolved) {
+            if let Some(record) = self.module_state.modules.get(resolved)
+                && source_hash.is_some()
+                && record.resolved_source_hash != source_hash
+            {
                 return Err(InterpreterError::ModuleLoweringFailed {
                     specifier: resolved.to_string(),
                     error: "resolved module changed after its first authorized load".to_string(),
                 });
             }
-            match &record.flow_label_ceiling {
-                Some(ceiling) => Self::check_import_flow_bound(resolved, ceiling, import_bound)?,
-                // Still being lowered (a cycle reached it first): its bound is
-                // unknown, so a bounded importer cannot rely on it. A module
-                // that failed to load runs no code, and its error is thrown
-                // again below as on the first import (bd-9vouw.389).
-                None if import_bound.is_some()
-                    && !matches!(record.status, ModuleRuntimeStatus::Failed(_)) =>
-                {
-                    return Err(InterpreterError::ModuleLoweringFailed {
-                        specifier: resolved.to_string(),
-                        error: "module flow label ceiling is not known yet (bd-j8f7q)".to_string(),
-                    });
-                }
-                None => {}
+            if let Some(bound) = import_bound {
+                let allow_deferred_link = matches!(load_kind, ModuleLoadKind::Link(_));
+                self.verify_cached_module_import_flow_bound(resolved, bound, allow_deferred_link)?;
             }
+            let record = &self.module_state.modules[resolved];
             let namespace = record.namespace_object;
             let for_import = !matches!(load_kind, ModuleLoadKind::Require);
             let snapshot_callable_exports = for_import
@@ -13451,6 +13446,16 @@ impl InterpreterCore {
         }
         self.set_module_flow_label_ceiling(resolved, &ceiling)
             .inspect_err(|error| self.fail_module_record(resolved, &error.to_string()))?;
+        if !is_cjs
+            && let Some(static_bounded) =
+                crate::lowering_pipeline::lowered_unit_static_bounded_flow_label_ceiling(
+                    &lowering_output.ir2,
+                    lowering_ctx.host_io_exception_provenance,
+                )
+        {
+            self.set_module_static_bounded_ceiling(resolved, &static_bounded)
+                .inspect_err(|error| self.fail_module_record(resolved, &error.to_string()))?;
+        }
         self.retain_module_program(resolved, &lowering_output.ir3)?;
         self.module_state
             .modules
@@ -13801,6 +13806,191 @@ impl InterpreterCore {
             .expect("module record was checked before flow ceiling admission")
             .flow_label_ceiling = Some(ceiling.clone());
         Ok(())
+    }
+
+    /// Retain a static ESM module's bounded-static-imports ceiling with the
+    /// same eager memory accounting as `set_module_flow_label_ceiling`.
+    pub(super) fn set_module_static_bounded_ceiling(
+        &mut self,
+        specifier: &str,
+        ceiling: &Label,
+    ) -> Result<(), InterpreterError> {
+        let previous_bytes = self
+            .module_state
+            .modules
+            .get(specifier)
+            .ok_or_else(|| InterpreterError::ModuleEvaluationFailed {
+                specifier: specifier.to_string(),
+                reason: "module record missing before static bounded ceiling publication"
+                    .to_string(),
+            })?
+            .static_bounded_ceiling
+            .as_ref()
+            .map(Self::estimate_label_bytes)
+            .unwrap_or(0);
+        let next_bytes = Self::estimate_label_bytes(ceiling);
+        self.check_temporary_memory_budget(next_bytes)?;
+        self.apply_memory_component_delta(previous_bytes, next_bytes)?;
+        self.module_state
+            .modules
+            .get_mut(specifier)
+            .expect("module record was checked before static bounded ceiling admission")
+            .static_bounded_ceiling = Some(ceiling.clone());
+        Ok(())
+    }
+
+    /// Record a resolved static ESM dependency on `specifier` with eager memory
+    /// accounting matching `star_sources`.
+    pub(super) fn record_module_static_dependency(
+        &mut self,
+        specifier: &str,
+        dependency: &str,
+    ) -> Result<(), InterpreterError> {
+        if self
+            .module_state
+            .modules
+            .get(specifier)
+            .is_some_and(|record| record.static_dependencies.contains(dependency))
+        {
+            return Ok(());
+        }
+        self.apply_memory_component_delta(0, Self::module_star_source_bytes(dependency))?;
+        self.module_state
+            .modules
+            .get_mut(specifier)
+            .expect("linking module exists")
+            .static_dependencies
+            .insert(dependency.to_string());
+        Ok(())
+    }
+
+    /// Verify a cached module against a bounded importer's `import_bound`
+    /// (bd-j8f7q).
+    ///
+    /// Fast path: the module's own `flow_label_ceiling` already satisfies
+    /// `bound`.
+    ///
+    /// Diamond-graph path: when a pure static ESM module (no CommonJS, no
+    /// dynamic `import()`, all static requests bounded-specifier) was first
+    /// loaded by an unbounded importer, its conservative `flow_label_ceiling`
+    /// is `TopSecret` only because its own static imports were treated as
+    /// opaque. Verify iteratively that every node reachable through its
+    /// recorded `static_dependencies` satisfies `bound` (either directly via
+    /// `flow_label_ceiling <= bound`, or inductively via
+    /// `static_bounded_ceiling <= bound` with recorded static dependencies).
+    /// Native, Wasm, CommonJS, failed, opaque, dynamic-import, and still-
+    /// lowering modules fail closed.
+    ///
+    /// When `allow_deferred_link` is true (during `link_module_graph` before
+    /// any module evaluates), an `Unlinked` static ESM node whose
+    /// `static_bounded_ceiling <= bound` and whose `static_dependencies` have
+    /// not yet been scanned is deferred so `link_module_graph` re-verifies it
+    /// with `allow_deferred_link = false` once graph discovery completes.
+    pub(super) fn verify_cached_module_import_flow_bound(
+        &mut self,
+        resolved: &str,
+        bound: &Label,
+        allow_deferred_link: bool,
+    ) -> Result<(), InterpreterError> {
+        let Some(record) = self.module_state.modules.get(resolved) else {
+            return Err(InterpreterError::ModuleLoweringFailed {
+                specifier: resolved.to_string(),
+                error: "module flow label ceiling is not known yet (bd-j8f7q)".to_string(),
+            });
+        };
+        let refusal = match &record.flow_label_ceiling {
+            Some(ceiling) if ceiling.can_flow_to(bound) => return Ok(()),
+            Some(ceiling) => {
+                Self::check_import_flow_bound(resolved, ceiling, Some(bound)).unwrap_err()
+            }
+            // Still being lowered (a cycle reached it first): its bound is
+            // unknown, so a bounded importer cannot rely on it. A module that
+            // failed to load runs no code, and its error is thrown again below
+            // as on the first import (bd-9vouw.389).
+            None if matches!(record.status, ModuleRuntimeStatus::Failed(_)) => return Ok(()),
+            None => {
+                return Err(InterpreterError::ModuleLoweringFailed {
+                    specifier: resolved.to_string(),
+                    error: "module flow label ceiling is not known yet (bd-j8f7q)".to_string(),
+                });
+            }
+        };
+        let mut temporary_bytes = 0u64;
+        let root_bytes = Self::estimate_string_bytes(resolved)
+            .saturating_add(128)
+            .saturating_mul(2);
+        self.json_reserve_temporary(root_bytes)?;
+        temporary_bytes = temporary_bytes.saturating_add(root_bytes);
+        let mut visited = BTreeSet::new();
+        visited.insert(resolved.to_string());
+        let mut worklist = vec![resolved.to_string()];
+        let outcome = (|| -> Result<(), InterpreterError> {
+            while let Some(current) = worklist.pop() {
+                self.json_charge_work()?;
+                let Some(rec) = self.module_state.modules.get(&current) else {
+                    return Err(refusal.clone());
+                };
+                if rec.linkage_opaque
+                    || matches!(
+                        rec.status,
+                        ModuleRuntimeStatus::Failed(_) | ModuleRuntimeStatus::LinkedNative
+                    )
+                {
+                    return Err(refusal.clone());
+                }
+                match &rec.flow_label_ceiling {
+                    None => return Err(refusal.clone()),
+                    Some(ceiling) if ceiling.can_flow_to(bound) => continue,
+                    Some(_) => {}
+                }
+                if matches!(
+                    rec.status,
+                    ModuleRuntimeStatus::Unlinked { commonjs: true }
+                        | ModuleRuntimeStatus::Linked { commonjs: true }
+                ) || rec.cjs_module_object.is_some()
+                {
+                    return Err(refusal.clone());
+                }
+                if !rec
+                    .static_bounded_ceiling
+                    .as_ref()
+                    .is_some_and(|own| own.can_flow_to(bound))
+                {
+                    return Err(refusal.clone());
+                }
+                if !rec.static_dependencies_recorded {
+                    if allow_deferred_link
+                        && matches!(
+                            rec.status,
+                            ModuleRuntimeStatus::Unlinked { commonjs: false }
+                        )
+                    {
+                        continue;
+                    }
+                    return Err(refusal.clone());
+                }
+                let next_deps: Vec<String> = rec
+                    .static_dependencies
+                    .iter()
+                    .filter(|dep| !visited.contains(dep.as_str()))
+                    .cloned()
+                    .collect();
+                for dep in next_deps {
+                    let dep_bytes = Self::estimate_string_bytes(&dep)
+                        .saturating_add(128)
+                        .saturating_mul(2);
+                    self.json_reserve_temporary(dep_bytes)?;
+                    temporary_bytes = temporary_bytes.saturating_add(dep_bytes);
+                    visited.insert(dep.clone());
+                    worklist.push(dep);
+                }
+            }
+            Ok(())
+        })();
+        drop(worklist);
+        drop(visited);
+        self.json_release_temporary(temporary_bytes);
+        outcome
     }
 
     /// Refuse an import whose module can produce a label above the

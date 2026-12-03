@@ -25619,9 +25619,10 @@ pub(crate) use flow_and_builtins::{
     PROCESS_NEXT_TICK_VALUE_CAPABILITY, QUERYSTRING_METHOD_NAMES, STATIC_VALUE_CAPABILITY_PREFIX,
     TEMPLATE_OBJECT_CAPABILITY, ZLIB_METHOD_NAMES, crypto_method_capability,
     global_function_capability, is_bounded_import_specifier, is_local_module_specifier,
-    lowered_unit_flow_label_ceiling, object_receiver_static_member_capability,
-    os_method_capability, querystring_method_capability, reflect_member_capability,
-    sink_clearance_from_capability, slot0_static_member_capability, zlib_method_capability,
+    lowered_unit_flow_label_ceiling, lowered_unit_static_bounded_flow_label_ceiling,
+    object_receiver_static_member_capability, os_method_capability, querystring_method_capability,
+    reflect_member_capability, sink_clearance_from_capability, slot0_static_member_capability,
+    zlib_method_capability,
 };
 
 #[cfg(test)]

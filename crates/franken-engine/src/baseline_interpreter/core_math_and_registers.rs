@@ -4535,11 +4535,18 @@ impl InterpreterCore {
                     .iter()
                     .map(|source| Self::module_star_source_bytes(source)),
             );
+            let static_dependencies = Self::saturating_sum(
+                record
+                    .static_dependencies
+                    .iter()
+                    .map(|source| Self::module_star_source_bytes(source)),
+            );
             exports
                 .saturating_add(local_bindings)
                 .saturating_add(binding_indices)
                 .saturating_add(import_origins)
                 .saturating_add(star_sources)
+                .saturating_add(static_dependencies)
                 .saturating_add(Self::saturating_sum(
                     record
                         .cjs_export_names
@@ -4556,6 +4563,13 @@ impl InterpreterCore {
                 .saturating_add(
                     record
                         .flow_label_ceiling
+                        .as_ref()
+                        .map(Self::estimate_label_bytes)
+                        .unwrap_or(0),
+                )
+                .saturating_add(
+                    record
+                        .static_bounded_ceiling
                         .as_ref()
                         .map(Self::estimate_label_bytes)
                         .unwrap_or(0),

@@ -253,6 +253,7 @@ impl InterpreterCore {
         }
         if !module.instructions.iter().any(|instruction| matches!(instruction, Ir3Instruction::ImportModule { .. })) {
             if let Some(record) = self.module_state.modules.get_mut(root) {
+                record.static_dependencies_recorded = true;
                 record.linkage_complete = true;
             }
             return Ok(());
@@ -264,6 +265,7 @@ impl InterpreterCore {
         let mut pending = vec![(root.to_string(), false)];
         let mut visited = BTreeSet::new();
         let mut order = Vec::new();
+        let mut deferred_flow_bounds = Vec::<(String, Label)>::new();
         let outcome = (|| {
             while let Some((specifier, exiting)) = pending.pop() {
                 self.json_charge_work()?;
@@ -307,9 +309,21 @@ impl InterpreterCore {
                         let Ir3Instruction::ImportModule { import_attributes, .. } =
                             &program.instructions[request.instruction]
                         else { unreachable!("link requests come from ImportModule") };
-                        let target = self.prepare_static_module_dependency(&program, requested, import_attributes)?;
+                        let target = self.prepare_static_module_dependency(
+                            &program,
+                            requested,
+                            import_attributes,
+                            &mut deferred_flow_bounds,
+                            &mut temporary_bytes,
+                        )?;
                         self.reserve_module_link_key(&target.specifier, &mut temporary_bytes)?;
                         targets.push(target);
+                    }
+                    for target in &targets {
+                        self.record_module_static_dependency(&specifier, &target.specifier)?;
+                    }
+                    if let Some(record) = self.module_state.modules.get_mut(&specifier) {
+                        record.static_dependencies_recorded = true;
                     }
                     for import in &linkage.imports {
                         let source = &targets[import.request].specifier;
@@ -354,6 +368,13 @@ impl InterpreterCore {
                     return Ok(());
                 }
             }
+            // Re-verify any bounded-import edge that hit an Unlinked static
+            // ESM module before its static dependencies were scanned. Now that
+            // discovery completed, every reachable module must satisfy the
+            // bound strictly without deferral before any body evaluates.
+            for (target_specifier, bound) in &deferred_flow_bounds {
+                self.verify_cached_module_import_flow_bound(target_specifier, bound, false)?;
+            }
             // Every static declaration now exists, including cyclic barrels
             // and distinct paths to the same defining binding.
             for specifier in &order {
@@ -374,6 +395,7 @@ impl InterpreterCore {
         })();
         self.current_module_specifier = previous;
         self.ip = previous_ip;
+        drop(deferred_flow_bounds);
         drop(pending);
         drop(visited);
         drop(order);
@@ -426,7 +448,12 @@ impl InterpreterCore {
     }
 
     fn prepare_static_module_dependency(
-        &mut self, module: &Ir3Module, specifier: &JsString, attributes: &ImportAttributes,
+        &mut self,
+        module: &Ir3Module,
+        specifier: &JsString,
+        attributes: &ImportAttributes,
+        deferred_flow_bounds: &mut Vec<(String, Label)>,
+        temporary_bytes: &mut u64,
     ) -> Result<PreparedLinkDependency, InterpreterError> {
         let specifier = Self::utf8_module_specifier(specifier)?;
         check_hostcall_capability_gate(self, "module_load", u32::try_from(self.ip).unwrap_or(u32::MAX))?;
@@ -472,6 +499,21 @@ impl InterpreterCore {
                 self.cache_pending_module_exception(&resolved)?;
             }
             return Err(error);
+        }
+        if let Some(bound) = import_bound.as_ref()
+            && !self
+                .module_state
+                .modules
+                .get(&resolved)
+                .and_then(|record| record.flow_label_ceiling.as_ref())
+                .is_some_and(|ceiling| ceiling.can_flow_to(bound))
+        {
+            let entry_bytes = Self::estimate_string_bytes(&resolved)
+                .saturating_add(Self::estimate_label_bytes(bound))
+                .saturating_add(64);
+            self.json_reserve_temporary(entry_bytes)?;
+            *temporary_bytes = temporary_bytes.saturating_add(entry_bytes);
+            deferred_flow_bounds.push((resolved.clone(), bound.clone()));
         }
         Ok(PreparedLinkDependency { specifier: resolved, source: true })
     }

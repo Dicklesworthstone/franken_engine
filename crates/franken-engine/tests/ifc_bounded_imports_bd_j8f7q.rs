@@ -262,3 +262,141 @@ fn a_barrel_over_a_module_above_the_contract_is_refused() {
         "bounded-import contract",
     );
 }
+
+/// Diamond graph where an unbounded prelude loads a pure static barrel before a
+/// bounded consumer imports the same barrel and prints its output. Because the
+/// barrel has no dynamic `import()` and every transitive static dependency has
+/// ceiling <= Internal, the bounded import succeeds (matching Node: `42`).
+#[test]
+fn unbounded_prelude_loading_pure_static_barrel_before_bounded_consumer_prints() {
+    assert_output(
+        &[
+            ("leaf.mjs", "export function answer() { return 42; }\n"),
+            ("barrel.mjs", "export { answer } from './leaf.mjs';\n"),
+            (
+                "prelude.mjs",
+                "import { answer } from './barrel.mjs';\nglobalThis.__answer = answer;\n",
+            ),
+            (
+                "consumer.mjs",
+                "import { answer } from './barrel.mjs';\nconsole.log(answer());\n",
+            ),
+            (
+                "app.mjs",
+                "import './prelude.mjs';\nimport './consumer.mjs';\n",
+            ),
+        ],
+        &["42"],
+    );
+}
+
+/// Reversed diamond where the unbounded root prepares the bounded consumer and
+/// the pure barrel together, so the bounded consumer links the barrel before
+/// the barrel's own static dependencies have been scanned.
+#[test]
+fn deferred_diamond_link_over_pure_static_barrel_prints() {
+    assert_output(
+        &[
+            ("leaf.mjs", "export function answer() { return 99; }\n"),
+            ("barrel.mjs", "export { answer } from './leaf.mjs';\n"),
+            (
+                "consumer.mjs",
+                "import { answer } from './barrel.mjs';\nconsole.log(answer());\n",
+            ),
+            (
+                "app.mjs",
+                "import './consumer.mjs';\nimport { answer } from './barrel.mjs';\nvoid answer;\n",
+            ),
+        ],
+        &["99"],
+    );
+}
+
+/// Planted negative: even when an unbounded prelude loads a barrel first, if
+/// the barrel transitively depends on a module above the contract (an entropy
+/// source whose flow ceiling is TopSecret/Secret, which links cleanly under an
+/// unbounded importer), the bounded consumer must still be refused before any
+/// code runs.
+#[test]
+fn unbounded_prelude_loading_barrel_over_unbounded_leaf_is_refused_for_bounded_consumer() {
+    assert_refused(
+        &[
+            (
+                "evil.mjs",
+                "const crypto = require('crypto');\nexport function f() { return crypto.randomUUID(); }\n",
+            ),
+            ("barrel.mjs", "export { f } from './evil.mjs';\n"),
+            (
+                "prelude.mjs",
+                "import { f } from './barrel.mjs';\nglobalThis.__f = f;\n",
+            ),
+            (
+                "consumer.mjs",
+                "import { f } from './barrel.mjs';\nconsole.log(f());\n",
+            ),
+            (
+                "app.mjs",
+                "import './prelude.mjs';\nimport './consumer.mjs';\n",
+            ),
+        ],
+        "bounded-import contract",
+    );
+}
+
+/// Planted negative: deferred diamond link over an evil barrel must still be
+/// refused once static dependency discovery finishes, before any body executes.
+#[test]
+fn deferred_diamond_link_over_evil_barrel_is_refused() {
+    assert_refused(
+        &[
+            (
+                "evil.mjs",
+                "const crypto = require('crypto');\nexport function f() { return crypto.randomUUID(); }\n",
+            ),
+            ("barrel.mjs", "export { f } from './evil.mjs';\n"),
+            (
+                "consumer.mjs",
+                "import { f } from './barrel.mjs';\nconsole.log(f());\n",
+            ),
+            (
+                "app.mjs",
+                "import './consumer.mjs';\nimport { f } from './barrel.mjs';\nvoid f;\n",
+            ),
+        ],
+        "bounded-import contract",
+    );
+}
+
+/// Planted negative: a module containing a literal dynamic `import()` passes
+/// pass-1 lowering without `IFC_BOUNDED_IMPORTS_CONTRACT` (keeping ceiling
+/// `TopSecret`), so calling its exported loader would run `import()` without
+/// an `import_bound`. Even when loaded first by an unbounded prelude, it must
+/// be refused for a later bounded consumer.
+#[test]
+fn unbounded_prelude_loading_module_with_dynamic_import_is_refused_for_bounded_consumer() {
+    assert_refused(
+        &[
+            (
+                "evil.mjs",
+                "const crypto = require('crypto');\nexport function f() { return crypto.randomUUID(); }\n",
+            ),
+            (
+                "lazy.mjs",
+                "export function load() { return import('./evil.mjs'); }\nexport function echo(x) { return x; }\n",
+            ),
+            (
+                "prelude.mjs",
+                "import { load } from './lazy.mjs';\nglobalThis.__load = load;\n",
+            ),
+            (
+                "consumer.mjs",
+                "import { echo } from './lazy.mjs';\nconsole.log(echo(1));\n",
+            ),
+            (
+                "app.mjs",
+                "import './prelude.mjs';\nimport './consumer.mjs';\n",
+            ),
+        ],
+        "bounded-import contract",
+    );
+}

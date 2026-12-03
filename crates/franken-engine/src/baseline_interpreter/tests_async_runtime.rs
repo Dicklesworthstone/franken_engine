@@ -12372,6 +12372,8 @@ fn weakmap_and_module_export_duplicates_are_atomic_and_exact_bd_zpn45() {
             specifier.clone(),
             ModuleRuntimeRecord {
                 status: ModuleRuntimeStatus::Evaluating,
+                linkage_complete: false,
+                linkage_opaque: false,
                 namespace_object: namespace,
                 import_meta_object: None,
                 exports: BTreeMap::new(),

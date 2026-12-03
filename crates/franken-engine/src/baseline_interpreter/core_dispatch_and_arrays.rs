@@ -6323,13 +6323,26 @@ impl InterpreterCore {
     /// This iterative walk is equivalent to collecting ResolveExport's
     /// non-null resolutions: a repeated (module, name) contributes nothing,
     /// while two distinct terminal bindings make the name ambiguous.
-    fn resolve_module_export(
+    pub(super) fn resolve_module_export(
         &mut self,
         specifier: &str,
         name: &JsString,
     ) -> Result<ModuleExportResolution, InterpreterError> {
-        self.resolve_module_export_with_readiness(specifier, name, false)
+        self.resolve_module_export_with_readiness(specifier, name, false, false)
             .map(|(resolution, _)| resolution)
+    }
+
+    /// ESM declarations are complete before evaluation. CommonJS retains the
+    /// ordinary-object projection, and public raw IR can compute its module
+    /// requests at runtime. Defer only requirements whose export walk reaches
+    /// an unknown name at either opaque boundary; runtime validation still
+    /// checks those names and any resulting star ambiguity after evaluation.
+    pub(super) fn resolve_module_export_for_linking(
+        &mut self,
+        specifier: &str,
+        name: &JsString,
+    ) -> Result<(ModuleExportResolution, bool), InterpreterError> {
+        self.resolve_module_export_with_readiness(specifier, name, false, true)
     }
 
     /// A required import may reject a missing or ambiguous binding only once
@@ -6342,6 +6355,7 @@ impl InterpreterCore {
         specifier: &str,
         name: &JsString,
         require_evaluated: bool,
+        defer_opaque_exports: bool,
     ) -> Result<(ModuleExportResolution, bool), InterpreterError> {
         let mut walk = ModuleExportWalk::default();
         let outcome = (|| {
@@ -6355,6 +6369,20 @@ impl InterpreterCore {
                     if require_evaluated
                         && self.module_state.modules.get(&key.0).is_some_and(|record| {
                             !matches!(record.status, ModuleRuntimeStatus::Evaluated)
+                        })
+                    {
+                        ready = false;
+                        return Ok(false);
+                    }
+                    if defer_opaque_exports
+                        && self.module_state.modules.get(&key.0).is_some_and(|record| {
+                            !matches!(record.status, ModuleRuntimeStatus::Evaluated)
+                                && !record.local_export_bindings.contains_key(&key.1)
+                                && (record.linkage_opaque
+                                    || record.cjs_module_object.is_some()
+                                    || matches!(record.status,
+                                        ModuleRuntimeStatus::Unlinked { commonjs: true }
+                                        | ModuleRuntimeStatus::Linked { commonjs: true }))
                         })
                     {
                         ready = false;
@@ -6416,8 +6444,9 @@ impl InterpreterCore {
     /// undefined. Export existence depends on binding identity, never its
     /// current value, so a real export of undefined remains valid.
     ///
-    /// This checks completed providers; whole-graph instantiation and deferred
-    /// validation of unfinished cyclic imports remain separate linker work.
+    /// SourceTextModule linking validates static declarations before bodies.
+    /// This also handles hand-built IR and finishes checks whose export names
+    /// depend on an opaque CommonJS wrapper or an unfinished cyclic provider.
     fn check_required_module_export(
         &mut self,
         namespace_object: ObjectId,
@@ -6446,7 +6475,7 @@ impl InterpreterCore {
         self.json_reserve_temporary(specifier_bytes)?;
         let outcome = (|| {
             let (resolution, ready) =
-                self.resolve_module_export_with_readiness(&specifier, name, true)?;
+                self.resolve_module_export_with_readiness(&specifier, name, true, false)?;
             if !ready || matches!(resolution, ModuleExportResolution::Resolved(_)) {
                 return Ok(());
             }
@@ -10408,13 +10437,39 @@ impl InterpreterCore {
         module: &Ir3Module,
         specifier: &str,
     ) -> Result<(), InterpreterError> {
+        self.run_import_hook(module, specifier, false)
+    }
+
+    pub(super) fn run_module_import_hook(
+        &self,
+        module: &Ir3Module,
+        specifier: &str,
+    ) -> Result<(), InterpreterError> {
+        self.run_import_hook(
+            module,
+            specifier,
+            self.static_import_is_prelinked(module, Some(specifier)),
+        )
+    }
+
+    fn run_import_hook(
+        &self,
+        module: &Ir3Module,
+        specifier: &str,
+        revalidate: bool,
+    ) -> Result<(), InterpreterError> {
         if let Some(hook) = self
             .hook
             .as_ref()
             .filter(|hook| hook.instruction_hooks_enabled())
         {
             let ctx = self.hook_context(module);
-            self.enforce_hook_action(hook.pre_import(&ctx, specifier))?;
+            let action = if revalidate {
+                hook.revalidate_import(&ctx, specifier)
+            } else {
+                hook.pre_import(&ctx, specifier)
+            };
+            self.enforce_hook_action(action)?;
         }
         // The import hook runs after the outer HostCall gate. Recheck the
         // narrowed authority before resolver/provider work or cache access.
@@ -15009,7 +15064,14 @@ impl InterpreterCore {
                     import_attributes,
                 } => {
                     self.pending_async_module_import = None;
-                    check_hostcall_capability_gate(self, "module_load", self.ip as u32)?;
+                    let revalidate = self.static_import_is_prelinked(module, None);
+                    let instruction_index = self.ip as u32;
+                    check_hostcall_capability_gate_with_revalidation(
+                        self,
+                        "module_load",
+                        instruction_index,
+                        revalidate,
+                    )?;
                     let specifier_label = self.join_arg_range_label(RegRange {
                         start: specifier,
                         count: 1,

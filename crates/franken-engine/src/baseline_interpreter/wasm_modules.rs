@@ -283,6 +283,78 @@ impl InterpreterCore {
         }
     }
 
+    /// Discover a Wasm leaf's static export names without instantiating it.
+    /// Instantiation can run a start function, so it must wait until the ESM
+    /// graph has passed linking. The ordinary load reauthenticates the source
+    /// and creates the instance only when evaluation reaches this dependency.
+    pub(super) fn prepare_wasm_module_linkage(
+        &mut self,
+        resolved: &str,
+        attributes: &ImportAttributes,
+        delivered: Option<&SharedResolvedModule>,
+        import_bound: Option<&Label>,
+    ) -> Result<Value, InterpreterError> {
+        let label = self.clone_active_execution_context_label()?;
+        Self::check_import_flow_bound(resolved, &label, import_bound)?;
+        self.set_module_flow_label_ceiling(resolved, &label)?;
+        let (origin, source) = self.prepare_wasm_source(resolved, attributes, delivered)?;
+        let mut reserved = source.byte_len().saturating_mul(256)
+            .saturating_add(origin.retained_bytes())
+            .saturating_add(Self::estimate_label_bytes(&label))
+            .saturating_add(4096);
+        self.json_reserve_temporary(reserved)?;
+        let outcome = (|| {
+            self.authorize_wasm_identity(
+                self.generated_function_realm_generation,
+                &origin,
+                resolved,
+            )?;
+            let limits = WasmNumericLimits {
+                max_module_bytes: usize::try_from(
+                    self.config.module_parser_options.budget.max_source_bytes,
+                )
+                .unwrap_or(usize::MAX),
+                max_call_depth: MAX_CALL_DEPTH
+                    .min(u32::try_from(self.config.max_call_depth).unwrap_or(u32::MAX)),
+                max_control_depth: MAX_CONTROL_DEPTH,
+                max_live_values: MAX_LIVE_VALUES,
+                max_stack_values: MAX_LIVE_VALUES,
+                max_locals_per_call: MAX_LIVE_VALUES,
+                max_instructions: self.config.instruction_budget,
+                ..WasmNumericLimits::default()
+            };
+            let bytes = match &source {
+                JsWasmSource::Resolver(source) => crate::wasm_runtime_lane::wasm_source_bytes(
+                    source,
+                    limits.max_module_bytes,
+                )
+                .map_err(|error| Self::wasm_load_error(resolved, error))?,
+                JsWasmSource::Filesystem(bytes) => Cow::Borrowed(bytes.as_slice()),
+            };
+            let local_bytes = WasmNumericVm::expanded_local_bytes(&bytes, &limits)
+                .map_err(|error| Self::wasm_load_error(resolved, error))?;
+            self.json_reserve_temporary(local_bytes)?;
+            reserved = reserved.saturating_add(local_bytes);
+            let vm = WasmNumericVm::parse(&bytes, limits)
+                .map_err(|error| Self::wasm_load_error(resolved, error))?;
+            for name in vm.export_names() {
+                self.json_charge_work()?;
+                self.declare_module_export_binding(resolved, &JsString::from(name), None)?;
+            }
+            let record = self.module_state.modules.get_mut(resolved)
+                .expect("loader created the Wasm namespace before linking");
+            record.status = ModuleRuntimeStatus::LinkedWasm;
+            record.linkage_complete = true;
+            Ok(Value::Object(record.namespace_object))
+        })();
+        drop(source);
+        self.json_release_temporary(reserved);
+        if let Err(error) = &outcome {
+            self.fail_module_record(resolved, &error.to_string());
+        }
+        outcome
+    }
+
     pub(super) fn load_wasm_module(
         &mut self,
         module: &Ir3Module,
@@ -392,6 +464,12 @@ impl InterpreterCore {
                 });
                 bindings.push((name.to_string(), function));
             }
+            for (name, _) in &bindings {
+                self.declare_module_export_binding(resolved, &JsString::from(name.as_str()), None)?;
+            }
+            self.module_state.modules.get_mut(resolved)
+                .expect("Wasm source declarations were admitted")
+                .linkage_complete = true;
             let mut imports = WasmHostImports::new(BTreeSet::new());
             imports
                 .bind_memory_pool(WasmMemoryPool::new(envelope.linear_memory_bytes / 65_536))

@@ -100,6 +100,7 @@ mod json_parse;
 mod json_stringify;
 mod legacy_regexp;
 mod module_integrity;
+mod module_linking;
 mod wasm_filesystem;
 mod wasm_global;
 mod wasm_modules;
@@ -2704,6 +2705,13 @@ fn check_hostcall_capability_gate_with_revalidation(
         } else {
             InterpreterCore::sandbox_interruption()
         });
+    }
+
+    // Linking already recorded this request's successful admission. Keep
+    // the live policy and denial checks above, without recording the same
+    // grant again when evaluation reaches the prepared import.
+    if revalidate_module_load {
+        return Ok(false);
     }
 
     // bd-9vouw.83: an effect-free hostcall in a loop (`JSON.stringify`,
@@ -12107,10 +12115,20 @@ enum ModuleLoadKind<'a> {
     Require,
     Import(&'a ImportAttributes),
     DynamicImport(&'a ImportAttributes),
+    /// Resolve, parse and retain a static dependency without evaluating it.
+    Link(&'a ImportAttributes),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ModuleRuntimeStatus {
+    /// The executable program and export declarations exist, but its static
+    /// dependency graph has not yet completed linking.
+    Unlinked { commonjs: bool },
+    /// Linking succeeded without running this module's body.
+    Linked { commonjs: bool },
+    /// Synthetic leaf export declarations exist; materialization remains lazy.
+    LinkedNative,
+    LinkedWasm,
     Evaluating,
     /// Evaluation reached either this module's top-level await or an imported
     /// module that is still evaluating asynchronously. The executable program
@@ -12184,6 +12202,14 @@ enum CjsCallableExportState {
 #[derive(Debug, Clone)]
 struct ModuleRuntimeRecord {
     status: ModuleRuntimeStatus,
+    /// Static linking completed independently of evaluation. A cached body
+    /// failure must not prevent an earlier dependency of another importer
+    /// from evaluating. Opaque CJS names retain their runtime binding check.
+    linkage_complete: bool,
+    /// Public raw IR can compute its module requests at runtime. Such an
+    /// executable owner is an opaque boundary for source-module backedges;
+    /// its requests always require initial admission when they execute.
+    linkage_opaque: bool,
     namespace_object: ObjectId,
     /// One stable import.meta object per module, retained for the realm.
     import_meta_object: Option<ObjectId>,

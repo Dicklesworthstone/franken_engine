@@ -504,14 +504,19 @@ fn receipts_with_same_content_have_different_timestamps() {
     std::thread::sleep(std::time::Duration::from_millis(10));
     let receipt2 = valid_test_receipt();
 
-    // Everything should be the same except timestamp
+    // Everything caller-supplied is identical; only the generated timestamp advances.
+    assert_eq!(receipt1.receipt_id, receipt2.receipt_id);
     assert_eq!(receipt1.policy_id, receipt2.policy_id);
     assert_eq!(
         receipt1.evidence_hash_chain_root,
         receipt2.evidence_hash_chain_root
     );
     assert_ne!(receipt1.timestamp, receipt2.timestamp);
-    assert_ne!(receipt1.receipt_id, receipt2.receipt_id); // receipt_id includes timestamp
+    assert!(receipt2.timestamp > receipt1.timestamp);
+    assert_ne!(
+        serde_json::to_string(&receipt1).expect("receipt1 serialization should succeed"),
+        serde_json::to_string(&receipt2).expect("receipt2 serialization should succeed"),
+    );
 }
 
 // ---------------------------------------------------------------------------

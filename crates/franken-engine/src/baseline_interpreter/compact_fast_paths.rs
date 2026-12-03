@@ -4858,9 +4858,17 @@ impl InterpreterCore {
         if reg_bytes_released != 0 || reg_bytes_added != 0 {
             let cached = self.registers_value_bytes.get();
             self.registers_value_bytes.set(cached.map(|bytes| {
-                bytes
-                    .saturating_sub(reg_bytes_released)
-                    .saturating_add(reg_bytes_added)
+                // `reg_bytes_released` and `reg_bytes_added` are cumulative
+                // totals across the entire Tier-I burst, so a register written
+                // and later overwritten in the same burst can make
+                // `reg_bytes_released > bytes`. Apply the signed net delta
+                // rather than `bytes.saturating_sub(released).saturating_add(added)`,
+                // which would clamp at zero and permanently inflate the cache.
+                if reg_bytes_added >= reg_bytes_released {
+                    bytes.saturating_add(reg_bytes_added - reg_bytes_released)
+                } else {
+                    bytes.saturating_sub(reg_bytes_released - reg_bytes_added)
+                }
             }));
         }
         if tracked_backedge_delta > 0 {
@@ -6985,5 +6993,46 @@ mod tests {
                 core_i.tier_i_specialized_instructions_executed
             );
         }
+    }
+
+    #[test]
+    fn tier_i_registers_value_bytes_net_delta_avoids_saturating_sub_underflow() {
+        // Starts with registers_value_bytes cached at 0, then in a single
+        // Tier-I burst repeatedly loads a dynamic string into a register and
+        // overwrites it with an integer so `reg_bytes_released > initial_bytes`.
+        let src = r#"
+            var sum = 0;
+            for (var i = 0; i < 64; i++) {
+                var s = "dynamic-register-payload";
+                var n = i + 1;
+                s = n;
+                sum = sum + s;
+            }
+            sum;
+        "#;
+        let module = lower_script(src);
+        let prog = CompactTier1Program::compile(&module).expect("compact program");
+        let mut cfg = InterpreterConfig::quickjs_defaults();
+        cfg.instruction_budget = 500_000;
+        cfg.granted_capabilities = test_capabilities();
+        let mut core = InterpreterCore::new(cfg, "tier-i-reg-bytes-net-delta");
+        // Prime `registers_value_bytes` cache to `Some(0)` before Tier-I runs.
+        assert_eq!(core.registers_memory_bytes(), 0);
+        assert_eq!(core.registers_value_bytes.get(), Some(0));
+
+        let res = core
+            .execute_with_trace_handoff(&module, Some(&prog), TraceHandoff::RetainInCore)
+            .expect("Tier-I execution succeeds");
+        assert_eq!(res.value, Value::Int(2080));
+        assert!(
+            core.tier_i_specialized_instructions_executed > 0,
+            "expected Tier-I fast loop to execute"
+        );
+        // Triggers the debug_assert_eq! in `registers_memory_bytes()`.
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes(),
+            "cached register-file bytes must match exact register sum after Tier-I burst"
+        );
     }
 }

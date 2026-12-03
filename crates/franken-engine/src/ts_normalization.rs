@@ -4102,18 +4102,32 @@ abstract class Base { }"#;
 
     #[test]
     fn extract_capability_intents_multiple() {
-        let source = r#"hostcall<"fs.read"> hostcall<"net.fetch"> hostcall<"fs.read">"#;
-        let intents = extract_capability_intents(source);
+        let source = r#"hostcall<"fs.read">(); hostcall<"net.fetch">(); hostcall<"fs.read">();"#;
+        let output = normalize_typescript_to_es2020(
+            source,
+            &TsNormalizationConfig::default(),
+            "trace-cap-multi",
+            "decision-cap-multi",
+            "policy-cap-multi",
+        )
+        .expect("should normalize typed hostcalls");
         // Deduplicated
-        assert_eq!(intents.len(), 2);
-        assert_eq!(intents[0].capability, "fs.read");
-        assert_eq!(intents[1].capability, "net.fetch");
+        assert_eq!(output.capability_intents.len(), 2);
+        assert_eq!(output.capability_intents[0].capability, "fs.read");
+        assert_eq!(output.capability_intents[1].capability, "net.fetch");
     }
 
     #[test]
     fn extract_capability_intents_none() {
-        let intents = extract_capability_intents("const x = 1;");
-        assert!(intents.is_empty());
+        let output = normalize_typescript_to_es2020(
+            "const x = 1;",
+            &TsNormalizationConfig::default(),
+            "trace-cap-none",
+            "decision-cap-none",
+            "policy-cap-none",
+        )
+        .expect("should normalize plain source");
+        assert!(output.capability_intents.is_empty());
     }
 
     #[test]

@@ -4346,7 +4346,10 @@ fn active_plas_runtime_witness_with_fixture(
             .meta("parse_goal", "script");
     }
     if include_console {
-        for tag in ["console:log", "heap_allocate", "builtin"] {
+        // After 0b4f62be6 guarded console lowering, `console.log(...)` reads the
+        // live `console` binding (`console`) and invokes the native sink
+        // (`console:log`); grant both exact lowered capabilities explicitly.
+        for tag in ["console", "console:log", "heap_allocate", "builtin"] {
             let capability = Capability::new(tag);
             builder = builder.require(capability.clone()).proof(ProofObligation {
                 capability,

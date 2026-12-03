@@ -5619,6 +5619,9 @@ impl ExecutionOrchestrator {
                     ),
                 });
             }
+            if crate::capability::is_language_operation_tag(tag) {
+                continue;
+            }
             if !allowed.contains(tag) {
                 return Err(OrchestratorError::CapabilityWitnessRejected {
                     detail: format!(

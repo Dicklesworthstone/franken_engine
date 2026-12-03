@@ -17219,7 +17219,7 @@ fn buffer_static_summary_fails_high_on_indirect_global_mutations_and_accessors()
     // Standalone `annotate_nested_body_ops` cannot assume an outer caller left
     // `Buffer` unmutated, so `Buffer.from('a')` inside a nested body annotated
     // standalone under a `Secret` ceiling must fail high to `Label::Secret`
-    // and require declassification at `console.log` (`builtin:ConsoleLog`).
+    // and require declassification at `console.log` (`console:log`).
     let nested_src = "function leak() { console.log(Buffer.from('a')); }";
     let tree = parser
         .parse(nested_src, crate::ast::ParseGoal::Script)
@@ -17245,11 +17245,11 @@ fn buffer_static_summary_fails_high_on_indirect_global_mutations_and_accessors()
         .find(|op| {
             matches!(
                 &op.inner,
-                Ir1Op::HostCall { capability, .. } if capability == "builtin:ConsoleLog"
+                Ir1Op::HostCall { capability, .. } if capability == "console:log"
             )
         })
         .and_then(|op| op.flow.as_ref())
-        .expect("builtin:ConsoleLog flow annotation in nested body");
+        .expect("console:log flow annotation in nested body");
     assert_eq!(
         console_flow.data_label,
         Label::Secret,

@@ -173,15 +173,26 @@ jq -n \
     or any(required_evidence_ids[]; (evidence[.].synthetic_only // false) == true)
     or (evidence.real_hot_path_evidence.real_runtime_execution != true);
   def pb: (evidence.pac_bayes_bound // null);
+  def pb_obj: if (pb | type) == "object" then pb else {} end;
   def pb_required:
     (pb != null) or ((src.require_pac_bayes // false) == true);
   def pb_valid_numbers:
     pb != null
+    and ((pb | type) == "object")
+    and ((pb.form // "catoni_2007") == "catoni_2007")
     and ((pb.pac_bound_performance_millionths | type) == "number")
+    and (pb.pac_bound_performance_millionths >= 0)
+    and (pb.pac_bound_performance_millionths <= 1000000)
     and ((pb.complexity_penalty_millionths | type) == "number")
+    and (pb.complexity_penalty_millionths >= 0)
     and ((pb.baseline_performance_millionths | type) == "number")
+    and (pb.baseline_performance_millionths >= 0)
+    and (pb.baseline_performance_millionths <= 1000000)
+    and (((pb.epsilon_millionths // 0) | type) == "number")
+    and ((pb.epsilon_millionths // 0) >= 0)
+    and ((pb.epsilon_millionths // 0) <= 1000000)
     and ((pb.sample_size // 0 | type) == "number")
-    and ((pb.sample_size // 0) > 0)
+    and ((pb.sample_size // 0) >= 100)
     and ((pb.delta_millionths // 0 | type) == "number")
     and ((pb.delta_millionths // 0) > 0)
     and ((pb.delta_millionths // 0) <= 1000000);
@@ -303,13 +314,13 @@ jq -n \
       },
       pac_bayes_assessment: {
         evaluated: pb_required,
-        form: (pb.form // "catoni_2007"),
-        pac_bound_performance_millionths: (pb.pac_bound_performance_millionths // null),
-        complexity_penalty_millionths: (pb.complexity_penalty_millionths // null),
-        baseline_performance_millionths: (pb.baseline_performance_millionths // null),
-        epsilon_millionths: (pb.epsilon_millionths // 0),
-        delta_millionths: (pb.delta_millionths // null),
-        sample_size: (pb.sample_size // null),
+        form: (pb_obj.form // "catoni_2007"),
+        pac_bound_performance_millionths: (pb_obj.pac_bound_performance_millionths // null),
+        complexity_penalty_millionths: (pb_obj.complexity_penalty_millionths // null),
+        baseline_performance_millionths: (pb_obj.baseline_performance_millionths // null),
+        epsilon_millionths: (pb_obj.epsilon_millionths // 0),
+        delta_millionths: (pb_obj.delta_millionths // null),
+        sample_size: (pb_obj.sample_size // null),
         certified_performance_millionths: pb_certified,
         required_threshold_millionths: pb_threshold,
         passed: pb_passed

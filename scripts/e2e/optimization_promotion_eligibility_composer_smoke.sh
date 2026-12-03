@@ -180,6 +180,53 @@ if [[ "$mode" == "selftest" ]]; then
     fi
     validate_outputs "$case_id" "${case_dir}/out" "$expected_json"
   done < <(jq -r '.cases[].case_id' "$fixtures_path")
+
+  # Adversarial Catoni 2007 PAC-Bayes fail-closed bypass drills (bd-cixqu.44.2 / bd-cixqu.44.3):
+  # exact boundary equality, negative complexity penalty, negative epsilon, non-Catoni form,
+  # undersized sample_size (<100), and non-object pac_bayes_bound must all fail closed (exit 42).
+  run_pac_bayes_refusal_drill() {
+    local drill_id="$1"
+    local jq_mutator="$2"
+    local drill_dir="${work_dir}/pac_bayes_${drill_id}"
+    local drill_input="${drill_dir}/input.json"
+    local drill_expected="${drill_dir}/expected.json"
+    mkdir -p "$drill_dir"
+    jq "$jq_mutator" <(jq '.base_input | .case_id = "pac_bayes_drill"' "$fixtures_path") >"$drill_input"
+    jq -n '{
+      decision: "fail_closed",
+      expected_exit_code: 42,
+      required_recommended_state: "fail_closed",
+      required_error_code: "FE-OPT-PROMO-PAC-BAYES-INSUFFICIENT"
+    }' >"$drill_expected"
+    set +e
+    "$producer" --input-json "$drill_input" --source-revision "smoke-pb-${drill_id}" --output-dir "${drill_dir}/out" >/dev/null 2>"${drill_dir}/stderr.txt"
+    actual_exit="$?"
+    set -e
+    if [[ "$actual_exit" != "42" ]]; then
+      record_failure "pac_bayes_${drill_id} expected exit 42 got ${actual_exit}"
+    fi
+    validate_outputs "pac_bayes_${drill_id}" "${drill_dir}/out" "$drill_expected"
+    jq -e '
+      .side_conditions.pac_bayes_bound_cleared == false
+      and .pac_bayes_assessment.evaluated == true
+      and .pac_bayes_assessment.passed == false
+    ' "${drill_dir}/out/optimization_promotion_plan.json" >/dev/null \
+      || record_failure "pac_bayes_${drill_id} pac_bayes_assessment did not fail closed"
+    record_pass "pac_bayes_${drill_id}"
+  }
+
+  run_pac_bayes_refusal_drill "exact_boundary_equality" \
+    '.evidence.pac_bayes_bound.pac_bound_performance_millionths = 924000 | .evidence.pac_bayes_bound.complexity_penalty_millionths = 14000 | .evidence.pac_bayes_bound.baseline_performance_millionths = 900000 | .evidence.pac_bayes_bound.epsilon_millionths = 10000'
+  run_pac_bayes_refusal_drill "negative_complexity_penalty" \
+    '.evidence.pac_bayes_bound.pac_bound_performance_millionths = 900000 | .evidence.pac_bayes_bound.complexity_penalty_millionths = -500000'
+  run_pac_bayes_refusal_drill "negative_epsilon" \
+    '.evidence.pac_bayes_bound.pac_bound_performance_millionths = 900000 | .evidence.pac_bayes_bound.epsilon_millionths = -500000'
+  run_pac_bayes_refusal_drill "non_catoni_form" \
+    '.evidence.pac_bayes_bound.form = "hoeffding"'
+  run_pac_bayes_refusal_drill "undersized_sample_size" \
+    '.evidence.pac_bayes_bound.sample_size = 50'
+  run_pac_bayes_refusal_drill "non_object_payload" \
+    '.evidence.pac_bayes_bound = "bypass"'
 fi
 
 if [[ "$failures" -ne 0 ]]; then

@@ -12570,16 +12570,14 @@ impl InterpreterCore {
                 })?;
                 if cap == "builtin:NativeEventsModule" {
                     self.source_builtin_module(module, NativeBuiltinModule::Events, None)
-                } else if matches!(
-                    cap,
-                    "builtin:NativeWebStreamsModule" | "builtin:NativeBufferModule"
-                ) {
-                    let native = if cap == "builtin:NativeBufferModule" {
-                        NativeBuiltinModule::Buffer
-                    } else {
-                        NativeBuiltinModule::StreamWeb
-                    };
-                    let descriptor = native.record("native-binary-or-web-dependency");
+                } else if cap == "builtin:NativeBufferModule" {
+                    // Script-goal `require('buffer')` / `require('node:buffer')`
+                    // and canonical File/FormData globals share the retained
+                    // native Buffer carrier under Builtin authority without
+                    // requiring ModuleLoad (bd-305gi.3, bd-cskfd).
+                    self.source_builtin_module(module, NativeBuiltinModule::Buffer, None)
+                } else if cap == "builtin:NativeWebStreamsModule" {
+                    let descriptor = NativeBuiltinModule::StreamWeb.record("native-web-dependency");
                     if let Some(missing) = descriptor
                         .required_capabilities
                         .difference(&self.config.granted_capabilities)
@@ -12589,7 +12587,7 @@ impl InterpreterCore {
                             capability: missing.to_string(),
                         });
                     }
-                    self.source_builtin_module(module, native, None)
+                    self.source_builtin_module(module, NativeBuiltinModule::StreamWeb, None)
                 } else if cap == "builtin:NativeStreamModule" {
                     // The filesystem factory may load its canonical Stream
                     // dependency lazily. This private intrinsic preserves the

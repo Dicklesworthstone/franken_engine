@@ -17118,3 +17118,145 @@ fn hmac_update_ingress_clearance_is_internal_while_hash_and_cipher_remain_top_se
         "Hash and Cipher updates stay TopSecret while HMAC update enforces Internal clearance"
     );
 }
+
+#[test]
+fn buffer_static_summary_fails_high_on_indirect_global_mutations_and_accessors() {
+    use crate::parser::Es2020Parser;
+
+    let parser = crate::parser::CanonicalEs2020Parser;
+    let secret_prelude = "const crypto = require('crypto'); const secret = crypto.randomBytes(16);";
+
+    // Every indirect global/prototype/scope mutation or unsummarized accessor
+    // array element must defeat the pristine `Buffer.*` static summary even
+    // when the mutation itself only uses public/internal expressions (so
+    // `SetProperty` alone cannot trigger an unrelated rejection): the
+    // subsequent `Buffer.from(...)` must fail high to the module ceiling
+    // (`TopSecret`) and be denied at `console.log` (`Internal`).
+    for (name, body) in [
+        (
+            "top_level_this_replaces_buffer",
+            "this.Buffer = { from() { return 1; } }; console.log(Buffer.from('a'));",
+        ),
+        (
+            "with_shadows_buffer",
+            "with ({ Buffer: { from() { return 1; } } }) { console.log(Buffer.from('a')); }",
+        ),
+        (
+            "buffer_instance_constructor_mutation",
+            "const b = Buffer.alloc(1); b.constructor.from = () => 1; console.log(Buffer.from('a'));",
+        ),
+        (
+            "dynamic_key_constructor_mutation",
+            "const b = Buffer.alloc(1); const k = 'constructor'; b[k].from = () => 1; console.log(Buffer.from('a'));",
+        ),
+        (
+            "native_buffer_module_alias_mutation",
+            "const { Buffer: B } = require('node:buffer'); B.from = () => 1; console.log(Buffer.from('a'));",
+        ),
+        (
+            "summarized_helper_mutates_buffer",
+            "function poison() { globalThis.Buffer = { from() { return 1; } }; } poison(); console.log(Buffer.from('a'));",
+        ),
+        (
+            "summarized_method_mutates_buffer",
+            "const o = { poison() { globalThis.Buffer = { from() { return 1; } }; } }; o.poison(); console.log(Buffer.from('a'));",
+        ),
+        (
+            "summarized_helper_returns_buffer",
+            "function getBuf() { return Buffer; } getBuf().from = () => 1; console.log(Buffer.from('a'));",
+        ),
+        (
+            "object_getter_mutates_buffer",
+            "const o = { get x() { globalThis.Buffer = { from() { return 1; } }; return 1; } }; o.x; console.log(Buffer.from('a'));",
+        ),
+        (
+            "object_coercion_mutates_buffer",
+            "const s = '' + { toString() { globalThis.Buffer = { from() { return 1; } }; return 'a'; } }; console.log(Buffer.from('a'));",
+        ),
+        (
+            "array_element_with_unsummarized_getter",
+            "console.log(Buffer.from([{ get valueOf() { return Date.now(); } }]));",
+        ),
+    ] {
+        let source = format!("{secret_prelude} {body}");
+        let tree = parser
+            .parse(source.as_str(), crate::ast::ParseGoal::Script)
+            .unwrap_or_else(|err| panic!("parse {name}: {err:?}"));
+        let ir0 = Ir0Module::from_syntax_tree(tree, &format!("{name}.js"));
+        let ctx = LoweringContext::new("trace-audit", "decision-audit", "policy-audit");
+        let err = match lower_ir0_to_ir3(&ir0, &ctx) {
+            Ok(_) => panic!("{name}: mutated/accessor Buffer.from must not pass static IFC"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                err,
+                LoweringPipelineError::UnauthorizedFlow {
+                    source_label: Label::TopSecret,
+                    sink_clearance: Label::Internal,
+                    ..
+                }
+            ),
+            "{name}: expected UnauthorizedFlow TopSecret -> Internal, got {err:?}"
+        );
+    }
+
+    // Positive control: pristine Buffer.from('a') and Buffer.from([1, 2])
+    // alongside an unused Secret source still lower cleanly (proving the
+    // rejections above are not blind over-taint of all Buffer.from calls in
+    // modules containing secrets).
+    let pristine = format!(
+        "{secret_prelude} const b = Buffer.alloc(1); console.log(Buffer.from('a').length, Buffer.from([1, 2]).length, b.length);"
+    );
+    let tree = parser
+        .parse(pristine.as_str(), crate::ast::ParseGoal::Script)
+        .expect("parse pristine Buffer.from control");
+    let ir0 = Ir0Module::from_syntax_tree(tree, "pristine_buffer_control.js");
+    let ctx = LoweringContext::new("trace-audit-ok", "decision-audit-ok", "policy-audit");
+    lower_ir0_to_ir3(&ir0, &ctx)
+        .expect("pristine Buffer.from alongside an unrelated secret must lower cleanly");
+
+    // Standalone `annotate_nested_body_ops` cannot assume an outer caller left
+    // `Buffer` unmutated, so `Buffer.from('a')` inside a nested body annotated
+    // standalone under a `Secret` ceiling must fail high to `Label::Secret`
+    // and require declassification at `console.log` (`builtin:ConsoleLog`).
+    let nested_src = "function leak() { console.log(Buffer.from('a')); }";
+    let tree = parser
+        .parse(nested_src, crate::ast::ParseGoal::Script)
+        .expect("parse standalone nested Buffer.from");
+    let ir0 = Ir0Module::from_syntax_tree(tree, "standalone_nested_buffer.js");
+    let ir1 = lower_ir0_to_ir1(&ir0)
+        .expect("lower standalone nested Buffer.from to IR1")
+        .module;
+    let body_ops = ir1
+        .ops
+        .iter()
+        .find_map(nested_function_body_ops)
+        .expect("nested function body ops");
+    let annotated = annotate_nested_body_ops(
+        body_ops,
+        HostIoExceptionProvenance::Unknown,
+        &Label::Secret,
+        false,
+    )
+    .expect("annotate standalone nested body");
+    let console_flow = annotated
+        .iter()
+        .find(|op| {
+            matches!(
+                &op.inner,
+                Ir1Op::HostCall { capability, .. } if capability == "builtin:ConsoleLog"
+            )
+        })
+        .and_then(|op| op.flow.as_ref())
+        .expect("builtin:ConsoleLog flow annotation in nested body");
+    assert_eq!(
+        console_flow.data_label,
+        Label::Secret,
+        "standalone nested body annotation must not assume global Buffer is unmutated"
+    );
+    assert!(
+        console_flow.declassification_required,
+        "standalone nested console.log(Buffer.from('a')) under Secret ceiling must deny without declassification"
+    );
+}

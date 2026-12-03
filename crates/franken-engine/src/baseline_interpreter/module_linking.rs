@@ -501,12 +501,12 @@ impl InterpreterCore {
             return Err(error);
         }
         if let Some(bound) = import_bound.as_ref()
-            && !self
+            && self
                 .module_state
                 .modules
                 .get(&resolved)
                 .and_then(|record| record.flow_label_ceiling.as_ref())
-                .is_some_and(|ceiling| ceiling.can_flow_to(bound))
+                .is_some_and(|ceiling| !ceiling.can_flow_to(bound))
         {
             let entry_bytes = Self::estimate_string_bytes(&resolved)
                 .saturating_add(Self::estimate_label_bytes(bound))

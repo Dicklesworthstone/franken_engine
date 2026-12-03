@@ -11529,6 +11529,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
     let mut bindings_changed = false;
 
     for (op_index, op) in ops.iter().enumerate() {
+        let adjacent_pristine_console_guard_identity = last_pristine_console_guard_identity.take();
         if let Some(ending) = catch_region_ends.get(&op_index) {
             for catch_label in ending {
                 if active_catch_regions.pop().as_ref() != Some(catch_label) {
@@ -11784,7 +11785,12 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                         all_arg_cells.extend(cells);
                     }
                 }
-                if !callee_is_summarized || callee.opaque_external {
+                // Any guest or deferred-loader call other than the pure
+                // `Array.isArray` intrinsic may mutate global bindings or
+                // return an alias to a global root (`Buffer`, `globalThis`,
+                // `require('node:buffer')`), because function summaries bound
+                // confidentiality labels rather than global-surface purity.
+                if callee_shape != FlowValueShape::ArrayIsArrayFunction {
                     bindings_changed |= env.record_global_surface_mutation();
                 }
                 if inputs.len() >= 2 && all_arg_cells.len() >= 2 {
@@ -12018,6 +12024,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 if !buffer_static_call_is_finite
                     && !console_fallback_is_unreachable
                     && (!finite_engine_method
+                        || callee_shape == FlowValueShape::Callable
                         || result_opaque
                         || receiver_is_global_root
                         || any_arg_is_global_root)
@@ -12164,6 +12171,12 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     .iter()
                     .all(|value| value.shape == FlowValueShape::Primitive);
                 if !operation_exception_is_operand_derived {
+                    if !matches!(
+                        operator,
+                        BinaryOperator::StrictEqual | BinaryOperator::StrictNotEqual
+                    ) {
+                        bindings_changed |= env.record_global_surface_mutation();
+                    }
                     invalidate_nonprimitive_flow_shapes(&mut value_stack);
                     invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
                 }
@@ -12198,6 +12211,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     operand_is_primitive || operator_is_noncoercing;
                 let label = value.label;
                 if !operation_exception_is_operand_derived {
+                    bindings_changed |= env.record_global_surface_mutation();
                     invalidate_nonprimitive_flow_shapes(&mut value_stack);
                     invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
                 }
@@ -12322,7 +12336,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 let is_pristine_console_guard =
                     matches!(op.inner(), Ir1Op::JumpIfFalsyConsume { .. })
                         && !*env.global_surface_mutated
-                        && last_pristine_console_guard_identity == Some(condition.identity);
+                        && adjacent_pristine_console_guard_identity == Some(condition.identity);
                 invalidate_nonprimitive_flow_shapes(&mut value_stack);
                 invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
                 if !is_pristine_console_guard {
@@ -12341,7 +12355,12 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 let result_origins = flow_value_all_cells(&object);
                 let result_opaque = object.opaque_external;
                 let result_is_global_root = object.is_global_root
-                    || matches!(key, Ir1PropertyKey::Static(k) if matches!(k.as_str(), Some("__proto__" | "prototype")));
+                    || matches!(key, Ir1PropertyKey::Dynamic)
+                    || matches!(
+                        key,
+                        Ir1PropertyKey::Static(k)
+                            if matches!(k.as_str(), Some("__proto__" | "prototype" | "constructor"))
+                    );
                 // bd-kx70h: a static read on an UNFORGEABLE engine-branded
                 // receiver is finite (the runtime owns the layout; guest
                 // Object.defineProperty cannot retrofit accessors onto
@@ -12629,6 +12648,12 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 // `length` / index / string-method lookups cannot alias-mutate
                 // other closed values; keep FreshAggregate bindings intact
                 // for later stringify or own-property reads on the same object.
+                if object_shape == FlowValueShape::CallableContainer {
+                    // Reading a property on an object literal that defines
+                    // guest accessors/methods can invoke a getter that mutates
+                    // globals before a subsequent `Buffer.*` or `console.*` call.
+                    bindings_changed |= env.record_global_surface_mutation();
+                }
                 if !matches!(
                     shape,
                     FlowValueShape::OwnKeyJoinMethod
@@ -12704,9 +12729,15 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     inputs.push(key_val);
                 }
                 let mut object = pop_flow_value(&mut value_stack)?;
-                if function_is_summarized {
-                    object.shape = FlowValueShape::CallableContainer;
-                }
+                // Adding an accessor or method mutates an object literal so it
+                // is no longer closed data (`FreshAggregate`); an unsummarized
+                // accessor/method must drop to `Unknown` rather than keeping a
+                // prior `FreshAggregate` proof.
+                object.shape = if function_is_summarized {
+                    FlowValueShape::CallableContainer
+                } else {
+                    FlowValueShape::Unknown
+                };
                 bindings_changed |= env.record_mutation(
                     &object.origin_cells,
                     &object.contained_cells,
@@ -12860,6 +12891,12 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 if rhs.shape != FlowValueShape::Primitive {
                     next_contained.extend(flow_value_all_cells(&rhs));
                 }
+                if matches!(op.inner(), Ir1Op::SpreadIntoArray | Ir1Op::SpreadIntoObject)
+                    && !rhs.shape.is_closed()
+                    && rhs.shape != FlowValueShape::Primitive
+                {
+                    bindings_changed |= env.record_global_surface_mutation();
+                }
                 invalidate_nonprimitive_flow_shapes(&mut value_stack);
                 invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
                 if preserve_identity {
@@ -12885,7 +12922,11 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
             }
             Ir1Op::LoadThis | Ir1Op::LoadNewTarget | Ir1Op::LoadSuper => {
                 let label = Label::Internal;
-                value_stack.push(fresh_flow_value(label.clone(), &mut next_identity));
+                let mut value = fresh_flow_value(label.clone(), &mut next_identity);
+                // Top-level sloppy `this` (and `super` / `new.target` chains)
+                // can alias `globalThis` or intrinsic constructors/prototypes.
+                value.is_global_root = true;
+                value_stack.push(value);
                 label
             }
             Ir1Op::DeclareFunction {
@@ -12992,6 +13033,9 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     FlowValueShape::Unknown
                 };
                 let source_cells = flow_value_all_cells(&source);
+                if !source.shape.is_closed() && source.shape != FlowValueShape::Primitive {
+                    bindings_changed |= env.record_global_surface_mutation();
+                }
                 invalidate_nonprimitive_flow_shapes(&mut value_stack);
                 invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
                 let mut result = fresh_shaped_flow_value(label.clone(), shape, &mut next_identity);
@@ -13018,6 +13062,9 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 };
                 let iterator_shape = iterator.shape;
                 let iterator_cells = flow_value_all_cells(&iterator);
+                if matches!(op.inner(), Ir1Op::ForOfNext { .. }) && !iterator_shape.is_closed() {
+                    bindings_changed |= env.record_global_surface_mutation();
+                }
                 invalidate_nonprimitive_flow_shapes(&mut value_stack);
                 if let Some(top) = value_stack.last_mut() {
                     top.shape = iterator_shape;
@@ -13128,6 +13175,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
             Ir1Op::ConstructSuper { arg_count } => {
                 let inputs = pop_flow_values(&mut value_stack, *arg_count as usize)?;
                 let label = Label::Internal.join(&join_flow_values(&inputs));
+                bindings_changed |= env.record_global_surface_mutation();
                 invalidate_nonprimitive_flow_shapes(&mut value_stack);
                 invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
                 value_stack.push(fresh_flow_value(label.clone(), &mut next_identity));
@@ -13150,6 +13198,12 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                         .ok_or(LoweringPipelineError::ValueStackUnderflow)?
                 };
                 let inputs = pop_flow_values(&mut value_stack, count)?;
+                if inputs
+                    .iter()
+                    .any(|value| value.shape != FlowValueShape::Primitive)
+                {
+                    bindings_changed |= env.record_global_surface_mutation();
+                }
                 let label = join_flow_values(&inputs);
                 invalidate_nonprimitive_flow_shapes(&mut value_stack);
                 invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
@@ -13257,6 +13311,12 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                             | "builtin:ReflectApply"
                             | "builtin:ReflectConstruct"
                             | "builtin:FunctionConstructor"
+                            | "builtin:WithObject"
+                            | "builtin:WithHas"
+                            | "builtin:WithBase"
+                            | "builtin:WithReceiver"
+                            | "builtin:ObjectSetPrototypeOf"
+                            | "builtin:ReflectSetPrototypeOf"
                     )
                 {
                     bindings_changed |= env.record_global_surface_mutation();
@@ -13892,15 +13952,24 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                         }
                     }
                     result.opaque_external = is_opaque_loader || any_input_opaque;
-                    result.is_global_root =
-                        matches!(
+                    result.is_global_root = capability.starts_with("builtin:Native")
+                        || matches!(
                             capability.as_str(),
-                            "builtin:ObjectGetPrototypeOf" | "builtin:ReflectGetPrototypeOf"
-                        ) || (matches!(
+                            "builtin:ObjectGetPrototypeOf"
+                                | "builtin:ReflectGetPrototypeOf"
+                                | "builtin:SloppyThis"
+                                | "builtin:ReflectGet"
+                                | "builtin:ObjectGetOwnPropertyDescriptor"
+                                | "builtin:ObjectGetOwnPropertyDescriptors"
+                                | "builtin:EventEmitterConstructorRef"
+                        )
+                        || (matches!(
                             capability.as_str(),
                             "builtin:Proxy"
                                 | "builtin:ProxyRevocable"
                                 | "builtin:RequireObjectCoercible"
+                                | "builtin:ObjectValues"
+                                | "builtin:ObjectEntries"
                         ) && inputs.iter().any(|value| value.is_global_root));
                 }
                 if capability == "builtin:IsConsoleIntrinsic"
@@ -14875,6 +14944,7 @@ pub(super) fn infer_ir2_flow_annotations(
         &flow_label_ceiling,
         BTreeMap::new(),
         allow_legacy_string_hostcall_markers,
+        false,
     )
 }
 
@@ -14887,6 +14957,7 @@ pub(super) fn infer_ir2_flow_annotations_bounded(
     flow_label_ceiling: &Label,
     binding_labels: BTreeMap<BindingId, Label>,
     allow_legacy_string_hostcall_markers: bool,
+    initial_global_surface_mutated: bool,
 ) -> Result<FlowInferenceMetrics, LoweringPipelineError> {
     let bounded_imports = ops_assume_bounded_imports(&ir2.ops);
     let catch_region_events = ir2_catch_region_events(&ir2.ops)?;
@@ -14902,7 +14973,7 @@ pub(super) fn infer_ir2_flow_annotations_bounded(
     let mut opaque_external_cells = BTreeSet::new();
     let mut global_root_cells = BTreeSet::new();
     let mut global_mutation_label = Label::Public;
-    let mut global_surface_mutated = false;
+    let mut global_surface_mutated = initial_global_surface_mutated;
     // A reverse binding-dependency chain can otherwise force one complete IR2
     // rescan per binding, making inference quadratic in attacker-controlled
     // source size. The strict pass budget bounds work to O(n) and fails closed
@@ -15248,6 +15319,7 @@ pub(super) fn annotate_nested_body_ops(
         program_label_ceiling,
         external_bindings,
         allow_legacy_string_hostcall_markers,
+        true,
     )?;
     Ok(ir2.ops)
 }

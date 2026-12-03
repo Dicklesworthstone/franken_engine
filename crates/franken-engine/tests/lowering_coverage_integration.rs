@@ -1571,7 +1571,7 @@ fn lowering_function_declaration_creates_let_binding() {
         .iter()
         .find(|b| b.name == "add");
     assert!(func_binding.is_some(), "function name should be bound");
-    assert_eq!(func_binding.unwrap().kind, BindingKind::Var);
+    assert_eq!(func_binding.unwrap().kind, BindingKind::FunctionDecl);
 }
 
 // ===========================================================================

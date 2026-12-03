@@ -494,6 +494,9 @@ struct GuardplaneAdapterState {
     selector: ExpectedLossSelector,
     // Unified substrate from AA.1/AA.2
     unified_guardrail_registry: GuardrailRegistry,
+    /// Failure of a security-control update remains terminal for this adapter,
+    /// including policy revalidation that performs no new guardrail update.
+    guardrail_update_failed: bool,
     thresholds: ContainmentThresholds,
     operation_count: u64,
     /// Operations at or above [`SUSPICIOUS_OPERATION_FLOOR_MILLIONTHS`].
@@ -615,6 +618,7 @@ impl GuardplaneAdapter {
                 updater,
                 selector,
                 unified_guardrail_registry,
+                guardrail_update_failed: false,
                 thresholds: ContainmentThresholds::default(),
                 operation_count: 0,
                 suspicious_operation_count: 0,
@@ -725,6 +729,7 @@ impl GuardplaneAdapter {
         // allowing the legacy path to decide alone.
         let unified_blocked_actions = state.unified_guardrail_registry.blocked_actions();
         let unified_action = if !guardrail_errors.is_empty() {
+            state.guardrail_update_failed = true;
             let detail = guardrail_errors
                 .iter()
                 .map(ToString::to_string)
@@ -734,6 +739,8 @@ impl GuardplaneAdapter {
                 .diagnostics
                 .push(GuardplaneDiagnosticRecord::guardrail_update_failed(&detail));
             HookAction::Terminate("unified guardrail update failed closed".to_string())
+        } else if state.guardrail_update_failed {
+            HookAction::Terminate("unified guardrail update previously failed closed".to_string())
         } else if !unified_blocked_actions.is_empty() {
             HookAction::Terminate("unified guardrails triggered".to_string()) // Block if any unified guardrails triggered
         } else {
@@ -780,6 +787,86 @@ impl GuardplaneAdapter {
             expected_loss_millionths: decision.expected_loss_millionths,
         });
 
+        final_action
+    }
+
+    /// A prepared import is one observation, even though evaluation must
+    /// recheck policy after intervening guest work. Read the current posterior,
+    /// threshold and guardrail state without updating evidence, burst counters,
+    /// the change detector, martingale, or the selector's decision counter.
+    fn revalidate_operation(
+        &self,
+        hook_context: &HookContext,
+        operation: GuardplaneOperation,
+    ) -> HookAction {
+        let decision_started = std::time::Instant::now();
+        let mut state = self.lock_state("revalidate_operation");
+        let suspicious_index =
+            if operation.suspicion_millionths() >= SUSPICIOUS_OPERATION_FLOOR_MILLIONTHS {
+                state.suspicious_operation_count
+            } else {
+                0
+            };
+        let evidence = self.build_evidence(&operation, suspicious_index);
+        let neutral = state
+            .updater
+            .preview_likelihoods(&evidence)
+            .iter()
+            .all(|&likelihood| likelihood == MILLION);
+        let posterior = state.updater.posterior().clone();
+        let posterior_delta_millionths = posterior_delta(&posterior);
+        let threshold_action = state.thresholds.evaluate(posterior_delta_millionths);
+        // The selector's matrix has a fixed action/state surface. A private
+        // clone permits the same scoring and malformed-policy refusal without
+        // incrementing the live selector's admission counter.
+        let decision = state.selector.clone().select(&posterior);
+        let action = hook_action_from_decisions(
+            &operation,
+            if neutral {
+                SelectorContainmentAction::Allow
+            } else {
+                decision.action
+            },
+            threshold_action,
+            &posterior,
+            posterior_delta_millionths,
+        );
+        let unified_action = if state.guardrail_update_failed {
+            HookAction::Terminate("unified guardrail update previously failed closed".to_string())
+        } else if !state.unified_guardrail_registry.blocked_actions().is_empty() {
+            HookAction::Terminate("unified guardrails triggered".to_string())
+        } else {
+            HookAction::Allow
+        };
+        let final_action = stricter_hook_action(action, unified_action);
+        if !matches!(final_action, HookAction::Allow) {
+            // A new containment decision must remain visible, but it is not a
+            // second observation of the original request. The posterior and
+            // cumulative evidence statistic below are unchanged.
+            let signal_to_action_latency_ns =
+                u64::try_from(decision_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let decision_index = state.decisions.len();
+            state.signal_latencies.push(GuardplaneSignalLatencyRecord {
+                decision_index,
+                instruction_index: hook_context.instruction_count,
+                operation: operation.clone(),
+                action: final_action.clone(),
+                signal_to_action_latency_ns,
+            });
+            let log_likelihood_ratio_millionths = state.updater.log_likelihood_ratio();
+            state.decisions.push(GuardplaneDecisionRecord {
+                hook_context: hook_context.clone(),
+                operation,
+                posterior: posterior.clone(),
+                risk_state: posterior.map_estimate(),
+                posterior_delta_millionths,
+                log_likelihood_ratio_millionths,
+                selected_action: decision.action,
+                threshold_action,
+                action: final_action.clone(),
+                expected_loss_millionths: decision.expected_loss_millionths,
+            });
+        }
         final_action
     }
 
@@ -994,6 +1081,33 @@ impl InterpreterHook for GuardplaneAdapter {
         )
     }
 
+    fn revalidate_import(&self, ctx: &HookContext, specifier: &str) -> HookAction {
+        if !self.instruction_hooks_enabled {
+            return HookAction::Allow;
+        }
+        self.revalidate_operation(
+            ctx,
+            GuardplaneOperation::Import {
+                specifier: specifier.to_string(),
+            },
+        )
+    }
+
+    fn revalidate_module_load(
+        &self,
+        ctx: &HookContext,
+        capability: &str,
+        allowed: bool,
+    ) -> HookAction {
+        self.revalidate_operation(
+            ctx,
+            GuardplaneOperation::Hostcall {
+                capability: capability.to_string(),
+                allowed,
+            },
+        )
+    }
+
     fn pre_hostcall(&self, ctx: &HookContext, capability: &str, allowed: bool) -> HookAction {
         // Native guest computations have no external effect. Their ordinary
         // calls must not expand the risk transcript once per loop iteration.
@@ -1174,6 +1288,163 @@ mod tests {
             &RuntimeConfig::default(),
             SecurityEpoch::from_raw(1),
         )
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct AdmissionEvidenceSnapshot {
+        operations: u64,
+        suspicious_operations: u64,
+        bayesian_updates: u64,
+        log_likelihood_ratio: i64,
+        posterior: Posterior,
+        guardrail_observations: u64,
+    }
+
+    fn admission_evidence(adapter: &GuardplaneAdapter) -> AdmissionEvidenceSnapshot {
+        let state = adapter.lock_state("test_admission_evidence");
+        AdmissionEvidenceSnapshot {
+            operations: state.operation_count,
+            suspicious_operations: state.suspicious_operation_count,
+            bayesian_updates: state.updater.update_count(),
+            log_likelihood_ratio: state.updater.log_likelihood_ratio(),
+            posterior: state.updater.posterior().clone(),
+            guardrail_observations: state
+                .unified_guardrail_registry
+                .get("unified-ext:test")
+                .expect("adapter guardrail")
+                .observation_count(),
+        }
+    }
+
+    fn import_phase_adapter() -> GuardplaneAdapter {
+        adapter_with_metadata(&[
+            ("guardplane.enable_instruction_hooks", "true"),
+            ("capability_witness.trust_level", "trusted"),
+            ("capability_witness.confidence_millionths", "990000"),
+        ])
+    }
+
+    #[test]
+    fn prepared_import_revalidation_does_not_repeat_admission_evidence() {
+        let adapter = import_phase_adapter();
+        assert_eq!(
+            adapter.pre_hostcall(&test_hook_context(1), "module_load", true),
+            HookAction::Allow,
+        );
+        assert_eq!(
+            adapter.pre_import(&test_hook_context(1), "./dependency.mjs"),
+            HookAction::Allow,
+        );
+        let evidence = admission_evidence(&adapter);
+        let decisions = adapter.decision_records();
+        let latencies = adapter.signal_latency_records();
+        for instruction in 2..18 {
+            assert_eq!(
+                adapter.revalidate_module_load(
+                    &test_hook_context(instruction),
+                    "module_load",
+                    true,
+                ),
+                HookAction::Allow,
+            );
+            assert_eq!(
+                adapter.revalidate_import(
+                    &test_hook_context(instruction),
+                    "./dependency.mjs",
+                ),
+                HookAction::Allow,
+            );
+        }
+        assert_eq!(admission_evidence(&adapter), evidence);
+        assert_eq!(adapter.decision_records(), decisions);
+        assert_eq!(adapter.signal_latency_records(), latencies);
+    }
+
+    #[test]
+    fn prepared_import_revalidation_uses_current_policy_without_new_evidence() {
+        let adapter = import_phase_adapter();
+        assert_eq!(
+            adapter.pre_import(&test_hook_context(1), "./dependency.mjs"),
+            HookAction::Allow,
+        );
+        // Change the real posterior between admission and evaluation. The
+        // previously allowed request is not a permanent policy grant.
+        adapter
+            .lock_state("test_policy_changed_after_admission")
+            .updater
+            .reset(Posterior::from_millionths(0, 0, MILLION, 0));
+        let evidence = admission_evidence(&adapter);
+        let decision_count = adapter.decision_records().len();
+        assert!(!matches!(
+            adapter.revalidate_import(&test_hook_context(2), "./dependency.mjs"),
+            HookAction::Allow,
+        ));
+        assert!(!matches!(
+            adapter.revalidate_module_load(&test_hook_context(2), "module_load", true),
+            HookAction::Allow,
+        ));
+        assert_eq!(admission_evidence(&adapter), evidence);
+        assert_eq!(adapter.decision_records().len(), decision_count + 2);
+        for decision in adapter.decision_records().iter().skip(decision_count) {
+            assert_eq!(decision.posterior, evidence.posterior);
+            assert_eq!(
+                decision.log_likelihood_ratio_millionths,
+                evidence.log_likelihood_ratio,
+            );
+        }
+    }
+
+    #[test]
+    fn revalidation_preserves_terminal_guardrail_update_failure() {
+        let adapter = import_phase_adapter();
+        // An active control with an invalid likelihood ratio returns a real
+        // InvalidObservation error from GuardrailRegistry::update_stream.
+        let faulty_guardrail = EProcessGuardrail::new(
+            "import-revalidation-fault",
+            "guardplane-decisions",
+            "invalid likelihood configuration",
+            StoppingThreshold::try_from_log_millionths(1_000_000)
+                .expect("positive stopping threshold"),
+            ExpectedLossMatrix::new(
+                BTreeMap::from([
+                    ("Allow".to_string(), 0),
+                    ("Terminate".to_string(), MILLION),
+                ]),
+                UNIFIED_ACTION_BLOCK_THRESHOLD_MILLIONTHS,
+            ),
+            SecurityEpoch::from_raw(1),
+            Box::new(ThresholdLikelihoodRatio {
+                threshold_millionths: 500_000,
+                high_ratio_millionths: 0,
+                low_ratio_millionths: 0,
+            }),
+        );
+        adapter
+            .lock_state("test_add_faulty_guardrail")
+            .unified_guardrail_registry
+            .add(faulty_guardrail);
+        assert!(matches!(
+            adapter.pre_import(&test_hook_context(1), "./dependency.mjs"),
+            HookAction::Terminate(_),
+        ));
+        // Making the failed control inactive cannot turn an already failed
+        // admission into an allow during a read-only revalidation.
+        adapter
+            .lock_state("test_suspend_faulty_guardrail")
+            .unified_guardrail_registry
+            .get_mut("import-revalidation-fault")
+            .expect("faulty guardrail")
+            .suspend("failed control removed from the active stream");
+        let evidence = admission_evidence(&adapter);
+        assert!(matches!(
+            adapter.revalidate_import(&test_hook_context(2), "./dependency.mjs"),
+            HookAction::Terminate(_),
+        ));
+        assert!(matches!(
+            adapter.revalidate_module_load(&test_hook_context(2), "module_load", true),
+            HookAction::Terminate(_),
+        ));
+        assert_eq!(admission_evidence(&adapter), evidence);
     }
 
     #[test]

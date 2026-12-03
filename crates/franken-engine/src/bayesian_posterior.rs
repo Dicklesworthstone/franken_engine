@@ -791,6 +791,12 @@ impl BayesianPosteriorUpdater {
         &self.posterior
     }
 
+    /// Inspect likelihoods under the configured model without recording
+    /// another observation or advancing the posterior and change detector.
+    pub fn preview_likelihoods(&self, evidence: &Evidence) -> [i64; 4] {
+        self.likelihood_model.compute_likelihoods(evidence)
+    }
+
     /// Cumulative log-likelihood ratio (millionths).
     pub fn log_likelihood_ratio(&self) -> i64 {
         self.cumulative_llr_millionths

@@ -11400,7 +11400,8 @@ impl InterpreterCore {
         for name in GLOBAL_FUNCTION_VALUES {
             frame.remove_binding(name);
         }
-        self.apply_scope_chain_memory_delta(previous_scope_bytes)
+        self.apply_scope_chain_memory_delta(previous_scope_bytes)?;
+        Ok(())
     }
 
     /// The globals whose values hold no state of their own, so every realm

@@ -86,13 +86,20 @@ fn golden_nested_member_denial_span() {
 
 #[test]
 fn golden_require_denial_points_at_call_site() {
-    // The bare `require` identifier carries no span (deferred by design);
-    // the denial reports the enclosing call expression's span, which under
-    // the statement-granular contract equals the statement span.
-    let source = "const fs = require(\"fs\")";
-    let (accessor, span) = denial_span(source);
+    // Direct `require("fs")` is denied on the call expression, whose span now
+    // points precisely at the call sub-expression rather than the entire
+    // enclosing declaration statement.
+    let prefix = "const fs = ";
+    let call = "require(\"fs\")";
+    let source = format!("{prefix}{call}");
+    let (accessor, span) = denial_span(&source);
     assert_eq!(accessor, "require");
-    assert_eq!(span, Some(single_line_span(source)));
+    let start = prefix.len() as u64;
+    let end = source.len() as u64;
+    assert_eq!(
+        span,
+        Some(SourceSpan::new(start, end, 1, start + 1, 1, end + 1))
+    );
 }
 
 #[test]
@@ -181,9 +188,15 @@ fn golden_bare_eval_denial_has_no_span_by_design() {
 
 #[test]
 fn golden_bare_fetch_denial_has_no_span_by_design() {
-    let (accessor, span) = denial_span("fetch");
-    assert_eq!(accessor, "fetch");
-    assert!(span.is_none());
+    // Bare `fetch` value reads became pure live global lookups (with
+    // `net:request` checked on invocation), while bare ambient-authority
+    // identifiers such as `WebSocket` (NetConnect) and `require` (FsRead)
+    // still fail lowering on the unspanned Identifier arm.
+    for identifier in ["WebSocket", "require"] {
+        let (accessor, span) = denial_span(identifier);
+        assert_eq!(accessor, identifier);
+        assert!(span.is_none());
+    }
 }
 
 #[test]

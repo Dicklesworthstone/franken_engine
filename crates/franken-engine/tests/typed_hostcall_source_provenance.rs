@@ -27,7 +27,7 @@ fn normalize(source: &str) -> TsNormalizationOutput {
 fn parsed(output: &TsNormalizationOutput) -> Ir0Module {
     let tree = CanonicalEs2020Parser
         .parse_with_options(
-            &output.normalized_source,
+            output.normalized_source.as_str(),
             ParseGoal::Script,
             &ParserOptions::default(),
         )
@@ -53,12 +53,14 @@ fn calls(ops: &[Ir1Op]) -> Vec<(String, Option<String>)> {
     for (index, op) in ops.iter().enumerate() {
         match op {
             Ir1Op::HostCall { capability, .. } => {
-                let literal = index.checked_sub(1).and_then(|previous| match &ops[previous] {
-                    Ir1Op::LoadLiteral { value: Ir1Literal::String(value) } => {
-                        value.as_str().map(str::to_string)
-                    }
-                    _ => None,
-                });
+                let literal = index
+                    .checked_sub(1)
+                    .and_then(|previous| match &ops[previous] {
+                        Ir1Op::LoadLiteral {
+                            value: Ir1Literal::String(value),
+                        } => value.as_str().map(str::to_string),
+                        _ => None,
+                    });
                 found.push((capability.clone(), literal));
             }
             Ir1Op::DeclareFunction { body_ops, .. } | Ir1Op::CreateFunction { body_ops, .. } => {
@@ -85,12 +87,16 @@ fn normalized_ranges_include_nested_erasure_and_multibyte_prefixes() {
     let output = normalize(
         "const label: string = '雪'; hostcall<\"console:log\">(hostcall<\"builtin:JsonParse\">('7'));",
     );
-    let sites: Vec<_> = output.typed_hostcall_annotations.iter().map(|site| {
-        (
-            site.capability.as_str(),
-            &output.normalized_source[site.start_offset as usize..site.end_offset as usize],
-        )
-    }).collect();
+    let sites: Vec<_> = output
+        .typed_hostcall_annotations
+        .iter()
+        .map(|site| {
+            (
+                site.capability.as_str(),
+                &output.normalized_source[site.start_offset as usize..site.end_offset as usize],
+            )
+        })
+        .collect();
     assert_eq!(
         sites,
         [
@@ -110,13 +116,17 @@ fn sibling_calls_in_one_statement_keep_distinct_capabilities_and_arguments() {
 #[test]
 fn nested_calls_resolve_before_arguments_without_consuming_an_annotation_queue() {
     let output = lower(r#"hostcall<"console:log">(hostcall<"builtin:JsonParse">("7"));"#);
-    let filtered: Vec<_> = calls(&output.ir1.ops).into_iter()
+    let filtered: Vec<_> = calls(&output.ir1.ops)
+        .into_iter()
         .filter(|(cap, _)| matches!(cap.as_str(), "builtin:JsonParse" | "console:log"))
         .collect();
-    assert_eq!(filtered, [
-        ("builtin:JsonParse".to_string(), Some("7".to_string())),
-        ("console:log".to_string(), None),
-    ]);
+    assert_eq!(
+        filtered,
+        [
+            ("builtin:JsonParse".to_string(), Some("7".to_string())),
+            ("console:log".to_string(), None),
+        ]
+    );
 }
 
 #[test]
@@ -133,7 +143,8 @@ hostcall<"console:log">("outer-after");
 
 #[test]
 fn loop_update_and_body_preserve_their_own_annotations() {
-    let source = r#"for (; false; hostcall<"builtin:JsonParse">("2")) { hostcall<"console:log">("body"); }"#;
+    let source =
+        r#"for (; false; hostcall<"builtin:JsonParse">("2")) { hostcall<"console:log">("body"); }"#;
     assert_call(source, "builtin:JsonParse", "2");
     assert_call(source, "console:log", "body");
 }
@@ -152,7 +163,10 @@ fn shadowed_annotated_hostcalls_remain_ordinary_guest_calls() {
         let source = format!("{shadow}\nhostcall<\"console:log\">(\"real\");");
         let output = lower(&source);
         let calls = calls(&output.ir1.ops);
-        assert!(!calls.iter().any(|(cap, _)| cap == "fs.read"), "{source}\n{calls:?}");
+        assert!(
+            !calls.iter().any(|(cap, _)| cap == "fs.read"),
+            "{source}\n{calls:?}"
+        );
         assert!(calls.contains(&("console:log".to_string(), Some("real".to_string()))));
     }
 }
@@ -161,16 +175,29 @@ fn shadowed_annotated_hostcalls_remain_ordinary_guest_calls() {
 fn local_type_arguments_do_not_need_the_capability_name_grammar() {
     let source = r#"function local(hostcall) { return hostcall<"domain/type">("local"); } hostcall<"console:log">("real");"#;
     let artifacts = ingest_typescript_to_pipeline_artifacts(
-        source, &TsNormalizationConfig::default(), "local.ts", ParseGoal::Script,
-        &ParserOptions::default(), TsIngestionProvenance::new("t", "d", "p"),
-    ).expect("a lexical guest function's string type argument grants no authority");
-    assert!(!calls(&artifacts.lowering_output.ir1.ops).iter().any(|(cap, _)| cap == "domain/type"));
+        source,
+        &TsNormalizationConfig::default(),
+        "local.ts",
+        ParseGoal::Script,
+        &ParserOptions::default(),
+        TsIngestionProvenance::new("t", "d", "p"),
+    )
+    .expect("a lexical guest function's string type argument grants no authority");
+    assert!(
+        !calls(&artifacts.lowering_output.ir1.ops)
+            .iter()
+            .any(|(cap, _)| cap == "domain/type")
+    );
 }
 
 #[test]
 fn unannotated_local_hostcall_is_valid_typescript() {
     let output = lower("const hostcall = (x: number) => x; hostcall(1);");
-    assert!(!calls(&output.ir1.ops).iter().any(|(cap, _)| cap == "hostcall.invoke"));
+    assert!(
+        !calls(&output.ir1.ops)
+            .iter()
+            .any(|(cap, _)| cap == "hostcall.invoke")
+    );
 }
 
 #[test]
@@ -178,7 +205,16 @@ fn member_generics_never_donate_authority_to_direct_calls() {
     let source = r#"const service = { hostcall(value) { return value; } }; service.hostcall<"fs.read">("local"); hostcall<"console:log">("real");"#;
     let normalized = normalize(source);
     assert_eq!(normalized.ordered_hostcall_capabilities, ["console:log"]);
-    assert!(normalized.normalized_source.contains("service.hostcall(\"local\")"));
+    // Ordinary member generic arguments are erased in place (replaced with
+    // spaces by core type erasure to preserve source-map byte offsets), never
+    // captured as hostcall authority.
+    assert!(!normalized.normalized_source.contains("fs.read"));
+    assert!(!normalized.normalized_source.contains("service.hostcall<"));
+    assert!(
+        normalized
+            .normalized_source
+            .contains("service.hostcall           (\"local\")")
+    );
     let output = lower(source);
     let calls = calls(&output.ir1.ops);
     assert!(!calls.iter().any(|(cap, _)| cap == "fs.read"));
@@ -204,14 +240,22 @@ fn mixed_annotated_and_unannotated_intrinsic_calls_fail_at_the_plain_call() {
             &parsed(&output),
             &LoweringContext::new("t", "d", "p")
                 .with_typed_hostcall_annotations(output.typed_hostcall_annotations.clone()),
-        ).expect_err("a typed call cannot annotate another call");
-        let LoweringPipelineError::TypedHostcallContract { detail, span: Some(span) } = error else {
+        )
+        .expect_err("a typed call cannot annotate another call");
+        let LoweringPipelineError::TypedHostcallContract {
+            detail,
+            span: Some(span),
+        } = error
+        else {
             panic!("wrong refusal for {source}: {error:?}");
         };
         assert!(detail.contains("hostcall invocation missing capability annotation"));
-        let refused = &output.normalized_source[span.start_offset as usize..span.end_offset as usize];
+        let refused =
+            &output.normalized_source[span.start_offset as usize..span.end_offset as usize];
         assert!(refused.contains("plain"));
-        assert!(!refused.contains("typed") && !refused.contains("first") && !refused.contains("last"));
+        assert!(
+            !refused.contains("typed") && !refused.contains("first") && !refused.contains("last")
+        );
     }
 }
 
@@ -219,11 +263,19 @@ fn mixed_annotated_and_unannotated_intrinsic_calls_fail_at_the_plain_call() {
 fn ingestion_preserves_the_capability_error_stage_for_mixed_calls() {
     let error = ingest_typescript_to_pipeline_artifacts(
         r#"hostcall("plain"); hostcall<"console:log">("typed");"#,
-        &TsNormalizationConfig::default(), "mixed.ts", ParseGoal::Script,
-        &ParserOptions::default(), TsIngestionProvenance::new("t", "d", "p"),
-    ).expect_err("mixed authority must fail before any execution");
+        &TsNormalizationConfig::default(),
+        "mixed.ts",
+        ParseGoal::Script,
+        &ParserOptions::default(),
+        TsIngestionProvenance::new("t", "d", "p"),
+    )
+    .expect_err("mixed authority must fail before any execution");
     assert_eq!(error.code, TsIngestionErrorCode::CapabilityContractFailed);
-    assert!(error.message.contains("hostcall invocation missing capability annotation"));
+    assert!(
+        error
+            .message
+            .contains("hostcall invocation missing capability annotation")
+    );
 }
 
 #[test]
@@ -236,21 +288,30 @@ fn missing_stale_and_duplicate_metadata_fail_closed() {
     duplicate.push(duplicate[0].clone());
     for annotations in [Vec::new(), stale, duplicate] {
         let error = lower_ir0_to_ir3(
-            &ir0, &LoweringContext::new("t", "d", "p").with_typed_hostcall_annotations(annotations),
-        ).expect_err("incomplete or mismatched source provenance cannot fall back");
-        assert!(matches!(error, LoweringPipelineError::TypedHostcallContract { .. }), "{error:?}");
+            &ir0,
+            &LoweringContext::new("t", "d", "p").with_typed_hostcall_annotations(annotations),
+        )
+        .expect_err("incomplete or mismatched source provenance cannot fall back");
+        assert!(
+            matches!(error, LoweringPipelineError::TypedHostcallContract { .. }),
+            "{error:?}"
+        );
     }
 }
 
 #[test]
 fn source_and_annotation_serialization_preserve_exact_authority() {
     let output = normalize(r#"hostcall<"console:log">(hostcall<"builtin:JsonParse">("7"));"#);
-    let ir0: Ir0Module = serde_json::from_str(&serde_json::to_string(&parsed(&output)).unwrap()).unwrap();
-    let output: TsNormalizationOutput = serde_json::from_str(&serde_json::to_string(&output).unwrap()).unwrap();
+    let ir0: Ir0Module =
+        serde_json::from_str(&serde_json::to_string(&parsed(&output)).unwrap()).unwrap();
+    let output: TsNormalizationOutput =
+        serde_json::from_str(&serde_json::to_string(&output).unwrap()).unwrap();
     let lowered = lower_ir0_to_ir3(
-        &ir0, &LoweringContext::new("t", "d", "p")
+        &ir0,
+        &LoweringContext::new("t", "d", "p")
             .with_typed_hostcall_annotations(output.typed_hostcall_annotations),
-    ).expect("serialized source spans retain typed authority");
+    )
+    .expect("serialized source spans retain typed authority");
     let calls = calls(&lowered.ir1.ops);
     assert!(calls.contains(&("builtin:JsonParse".to_string(), Some("7".to_string()))));
     assert!(calls.iter().any(|(cap, _)| cap == "console:log"));
@@ -261,7 +322,9 @@ fn source_and_annotation_serialization_preserve_exact_authority() {
 fn import_elision_precedes_call_identity_capture() {
     let source = r#"import { Shape } from "./types"; const value: Shape = {}; hostcall<"console:log">("after-import");"#;
     let output = normalize(source);
-    assert!(!output.normalized_source.contains("import"));
+    assert!(!output.normalized_source.contains("import { Shape }"));
+    assert!(!output.normalized_source.contains("./types"));
+    assert!(!output.normalized_source.contains("Shape"));
     let site = &output.typed_hostcall_annotations[0];
     assert_eq!(
         &output.normalized_source[site.start_offset as usize..site.end_offset as usize],
@@ -272,10 +335,17 @@ fn import_elision_precedes_call_identity_capture() {
 
 #[test]
 fn dynamic_with_resolution_cannot_silently_discard_an_annotation() {
-    let output = normalize(r#"with ({}) { hostcall<"console:log">("dynamic"); } hostcall<"console:log">("later");"#);
+    let output = normalize(
+        r#"with ({}) { hostcall<"console:log">("dynamic"); } hostcall<"console:log">("later");"#,
+    );
     let error = lower_ir0_to_ir3(
-        &parsed(&output), &LoweringContext::new("t", "d", "p")
+        &parsed(&output),
+        &LoweringContext::new("t", "d", "p")
             .with_typed_hostcall_annotations(output.typed_hostcall_annotations),
-    ).expect_err("dynamic name resolution has no statically bound hostcall authority");
-    assert!(matches!(error, LoweringPipelineError::TypedHostcallContract { .. }), "{error:?}");
+    )
+    .expect_err("dynamic name resolution has no statically bound hostcall authority");
+    assert!(
+        matches!(error, LoweringPipelineError::TypedHostcallContract { .. }),
+        "{error:?}"
+    );
 }

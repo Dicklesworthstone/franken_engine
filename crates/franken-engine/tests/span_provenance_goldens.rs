@@ -164,18 +164,18 @@ fn golden_call_expression_carries_statement_span() {
 
 #[test]
 fn golden_bare_eval_denial_has_no_span_by_design() {
-    // Bare-identifier accessors carry no span until identifier span
-    // tracking lands (bd-fqlfw.1.1 deferred design). This golden pins the
-    // CURRENT contract so that landing identifier spans forces a conscious
-    // update here rather than a silent behavior change.
-    let (accessor, span) = denial_span("eval(\"1\")");
+    // Direct `eval("1")` is denied in the `Expression::Call` arm (bd-9vouw.191
+    // lowered bare `eval` value reads to an inert function while preserving the
+    // ambient-authority denial on direct calls), so it now carries the exact
+    // call span rather than `None`. Bare identifier denials without a call
+    // wrapper (such as `fetch` below) remain `None`.
+    let source = "eval(\"1\")";
+    let (accessor, span) = denial_span(source);
     assert_eq!(accessor, "eval");
-    // `eval(...)` is rejected on the bare callee identifier; the enclosing
-    // call's span is not consulted by the Identifier-arm denial.
-    assert!(
-        span.is_none(),
-        "bare eval denial unexpectedly carries a span — identifier spans \
-         landed? Update this golden and the AmbientAuthorityViolation doc."
+    assert_eq!(
+        span,
+        Some(single_line_span(source)),
+        "direct eval(...) denial must carry the exact call span"
     );
 }
 
@@ -433,18 +433,32 @@ fn property_every_call_and_member_op_carries_inbounds_span() {
 #[test]
 fn tracked_gap_bare_identifier_statement_op_is_none_not_silent() {
     // DW.STD enumerated gap: a bare identifier reference carries no span
-    // (bd-fqlfw.1.1 deferred identifier spans), so its LoadBinding op is
-    // None when no spanned expression encloses it. Pin this so landing
+    // (bd-fqlfw.1.1 deferred identifier spans), so its load op (`LoadName` for
+    // an unresolvable global or `LoadBinding` for a lexical binding) is None
+    // when no spanned expression encloses it. Pin both forms so landing
     // identifier spans flips this assertion and forces a conscious goldens
     // update rather than silently changing diagnostic behavior.
     let ir2 = lower_script_to_ir2("freeVariable");
-    let load = ir2
+    let load_name = ir2
+        .ops
+        .iter()
+        .find(|op| matches!(&op.inner, Ir1Op::LoadName { name, .. } if name == "freeVariable"))
+        .expect("unresolvable bare identifier must emit a LoadName");
+    assert!(
+        load_name.span.is_none(),
+        "a bare-identifier LoadName unexpectedly carries a span — \
+         identifier spans landed? Update this tracked-gap pin and the \
+         Ir2Op span goldens."
+    );
+
+    let local_ir2 = lower_script_to_ir2("let localVariable = 1; localVariable");
+    let load_binding = local_ir2
         .ops
         .iter()
         .find(|op| matches!(op.inner, Ir1Op::LoadBinding { .. }))
-        .expect("bare identifier must emit a LoadBinding");
+        .expect("declared bare identifier must emit a LoadBinding");
     assert!(
-        load.span.is_none(),
+        load_binding.span.is_none(),
         "a bare-identifier LoadBinding unexpectedly carries a span — \
          identifier spans landed? Update this tracked-gap pin and the \
          Ir2Op span goldens."
@@ -467,12 +481,30 @@ fn golden_ir2_member_ops_carry_exact_member_span() {
     );
     // The object load sits inside the member's op range, so it carries the
     // member span too (no narrower spanned expression encloses it).
-    let load_binding = ir2
+    let load_object = ir2
+        .ops
+        .iter()
+        .find(|op| matches!(&op.inner, Ir1Op::LoadName { name, .. } if name == "obj"))
+        .expect("member lowering must emit the object LoadName");
+    assert_eq!(load_object.span, Some(single_line_span(source)));
+
+    let declared = "const obj = {}; obj.field";
+    let declared_ir2 = lower_script_to_ir2(declared);
+    let member_start = "const obj = {}; ".len() as u64;
+    let expected_member_span = SourceSpan::new(
+        member_start,
+        declared.len() as u64,
+        1,
+        member_start + 1,
+        1,
+        declared.len() as u64 + 1,
+    );
+    let load_binding = declared_ir2
         .ops
         .iter()
         .find(|op| matches!(op.inner, Ir1Op::LoadBinding { .. }))
-        .expect("member lowering must emit the object LoadBinding");
-    assert_eq!(load_binding.span, Some(single_line_span(source)));
+        .expect("member lowering on a lexical binding must emit LoadBinding");
+    assert_eq!(load_binding.span, Some(expected_member_span));
 }
 
 #[test]

@@ -156,6 +156,7 @@ mod tests {
             id: id.to_string(),
             syntax,
             source: source.to_string(),
+            typed_hostcall_annotations: None,
             dependencies: Vec::new(),
             required_capabilities: BTreeSet::from([RuntimeCapability::ModuleLoad]),
             provenance: ModuleProvenance {

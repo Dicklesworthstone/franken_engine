@@ -107,6 +107,7 @@ mod function_prototype_call_apply_tests_current {
                     id: "captured:dependency".into(),
                     syntax: ModuleSyntax::CommonJs,
                     source: " ".repeat(64),
+                    typed_hostcall_annotations: None,
                     dependencies: Vec::new(),
                     required_capabilities: std::collections::BTreeSet::from([
                         RuntimeCapability::ModuleLoad,
@@ -144,6 +145,7 @@ mod function_prototype_call_apply_tests_current {
             id: "captured:dependency".into(),
             syntax: ModuleSyntax::CommonJs,
             source: "module.exports = 42;".into(),
+            typed_hostcall_annotations: None,
             dependencies: Vec::new(),
             required_capabilities: std::collections::BTreeSet::from([
                 RuntimeCapability::ModuleLoad,

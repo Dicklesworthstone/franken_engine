@@ -15,6 +15,7 @@ use crate::capability::RuntimeCapability;
 use crate::deterministic_serde::{CanonicalSink, CanonicalValue, CanonicalWriter, encode_value};
 use crate::hash_tiers::ContentHash;
 use crate::import_attributes::{ImportAttributes, ImportAttributesError};
+use crate::lowering_pipeline::TypedHostcallAnnotation;
 use crate::module_compatibility_matrix::CompatibilityMode;
 
 pub type ResolutionResult<T> = Result<T, Box<ResolutionError>>;
@@ -203,6 +204,10 @@ impl ModuleDependency {
 pub struct ModuleDefinition {
     pub syntax: ModuleSyntax,
     pub source: String,
+    /// Exact typed authority sites in the prepared source. `Some([])` retains
+    /// the typed contract even when no intrinsic call was annotated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed_hostcall_annotations: Option<Vec<TypedHostcallAnnotation>>,
     pub dependencies: Vec<ModuleDependency>,
     pub required_capabilities: BTreeSet<RuntimeCapability>,
     pub provenance_origin: String,
@@ -213,6 +218,7 @@ impl ModuleDefinition {
         Self {
             syntax,
             source: source.into(),
+            typed_hostcall_annotations: None,
             dependencies: Vec::new(),
             required_capabilities: BTreeSet::new(),
             provenance_origin: "<unspecified>".to_string(),
@@ -221,6 +227,14 @@ impl ModuleDefinition {
 
     pub fn with_dependency(mut self, dependency: ModuleDependency) -> Self {
         self.dependencies.push(dependency);
+        self
+    }
+
+    pub fn with_typed_hostcall_annotations(
+        mut self,
+        annotations: impl Into<Option<Vec<TypedHostcallAnnotation>>>,
+    ) -> Self {
+        self.typed_hostcall_annotations = annotations.into();
         self
     }
 
@@ -295,6 +309,9 @@ pub struct ModuleRecord {
     pub id: String,
     pub syntax: ModuleSyntax,
     pub source: String,
+    /// Part of the authenticated record identity, with offsets into `source`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed_hostcall_annotations: Option<Vec<TypedHostcallAnnotation>>,
     pub dependencies: Vec<ModuleDependency>,
     pub required_capabilities: BTreeSet<RuntimeCapability>,
     pub provenance: ModuleProvenance,
@@ -332,6 +349,25 @@ pub struct ModuleMetadata {
 }
 
 impl ModuleRecord {
+    /// Bound all compilation input before hashing or cloning an external
+    /// resolver's payload. Normalized source can be short while its erased
+    /// capability strings and exact-site table are large.
+    pub(crate) fn compilation_input_bytes(&self) -> u64 {
+        let source_bytes = u64::try_from(self.source.len()).unwrap_or(u64::MAX);
+        let Some(annotations) = &self.typed_hostcall_annotations else {
+            return source_bytes;
+        };
+        let table_bytes = u64::try_from(annotations.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(std::mem::size_of::<TypedHostcallAnnotation>() as u64);
+        annotations.iter().fold(
+            source_bytes.saturating_add(table_bytes),
+            |bytes, annotation| {
+                bytes.saturating_add(u64::try_from(annotation.capability.len()).unwrap_or(u64::MAX))
+            },
+        )
+    }
+
     fn from_definition(
         id: String,
         source_kind: ModuleSourceKind,
@@ -341,6 +377,7 @@ impl ModuleRecord {
             id,
             syntax: definition.syntax,
             source: definition.source,
+            typed_hostcall_annotations: definition.typed_hostcall_annotations,
             dependencies: definition.dependencies,
             required_capabilities: definition.required_capabilities,
             provenance: ModuleProvenance {
@@ -370,7 +407,7 @@ impl ModuleRecord {
             .iter()
             .map(|cap| CanonicalValue::str(cap.to_string()))
             .collect();
-        CanonicalValue::map_from_entries([
+        let mut fields = vec![
             ("id", CanonicalValue::str(self.id.clone())),
             ("syntax", CanonicalValue::str(self.syntax.as_str())),
             ("source", CanonicalValue::str(self.source.clone())),
@@ -389,7 +426,28 @@ impl ModuleRecord {
                     ),
                 ]),
             ),
-        ])
+        ];
+        if let Some(annotations) = &self.typed_hostcall_annotations {
+            fields.push((
+                "typed_hostcall_annotations",
+                CanonicalValue::Array(
+                    annotations
+                        .iter()
+                        .map(|annotation| {
+                            CanonicalValue::map_from_entries([
+                                (
+                                    "capability",
+                                    CanonicalValue::str(annotation.capability.clone()),
+                                ),
+                                ("end_offset", CanonicalValue::U64(annotation.end_offset)),
+                                ("start_offset", CanonicalValue::U64(annotation.start_offset)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ));
+        }
+        CanonicalValue::map_from_entries(fields)
     }
 
     pub fn canonical_bytes(&self) -> Vec<u8> {
@@ -409,7 +467,7 @@ impl ModuleRecord {
     /// an owned value tree nor a full encoded source buffer is needed there.
     /// Field order and container clamping match `canonical_value` exactly.
     fn write_canonical<S: CanonicalSink>(&self, writer: &mut CanonicalWriter<S>) {
-        writer.map_header(6);
+        writer.map_header(6 + usize::from(self.typed_hostcall_annotations.is_some()));
         writer.key("dependencies");
         let count = writer.array_header(self.dependencies.len());
         for dependency in self.dependencies.iter().take(count) {
@@ -447,6 +505,19 @@ impl ModuleRecord {
         writer.string(&self.source);
         writer.key("syntax");
         writer.string(self.syntax.as_str());
+        if let Some(annotations) = &self.typed_hostcall_annotations {
+            writer.key("typed_hostcall_annotations");
+            let count = writer.array_header(annotations.len());
+            for annotation in annotations.iter().take(count) {
+                writer.map_header(3);
+                writer.key("capability");
+                writer.string(&annotation.capability);
+                writer.key("end_offset");
+                writer.u64(annotation.end_offset);
+                writer.key("start_offset");
+                writer.u64(annotation.start_offset);
+            }
+        }
     }
 }
 
@@ -461,6 +532,7 @@ impl ModuleRecord {
 pub struct SharedModuleRecord {
     record: ModuleRecord,
     canonical_hash: OnceLock<ContentHash>,
+    compilation_input_bytes: OnceLock<u64>,
 }
 
 impl SharedModuleRecord {
@@ -468,6 +540,7 @@ impl SharedModuleRecord {
         Self {
             record,
             canonical_hash: OnceLock::new(),
+            compilation_input_bytes: OnceLock::new(),
         }
     }
 
@@ -479,6 +552,12 @@ impl SharedModuleRecord {
         *self
             .canonical_hash
             .get_or_init(|| self.record.canonical_hash())
+    }
+
+    pub(crate) fn compilation_input_bytes(&self) -> u64 {
+        *self
+            .compilation_input_bytes
+            .get_or_init(|| self.record.compilation_input_bytes())
     }
 }
 
@@ -722,6 +801,7 @@ impl NativeBuiltinModule {
             id: id.into(),
             syntax: ModuleSyntax::CommonJs,
             source: String::new(),
+            typed_hostcall_annotations: None,
             dependencies: Vec::new(),
             required_capabilities,
             provenance: ModuleProvenance {
@@ -6088,6 +6168,7 @@ mod tests {
                             id: "captured:\0é🚀?instance=1".into(),
                             syntax,
                             source: source.clone(),
+                            typed_hostcall_annotations: None,
                             dependencies: vec![
                                 ModuleDependency::new("./z.cjs", ImportStyle::Require),
                                 ModuleDependency::new("./a.mjs?é", ImportStyle::Import),
@@ -6119,6 +6200,7 @@ mod tests {
             id: "captured:root:module".into(),
             syntax: ModuleSyntax::EsModule,
             source: "export const answer=42;".into(),
+            typed_hostcall_annotations: None,
             dependencies: vec![
                 ModuleDependency::new("./first.cjs", ImportStyle::Require),
                 ModuleDependency::new("./second.mjs", ImportStyle::Import),
@@ -6160,6 +6242,71 @@ mod tests {
                 "changed field {field}"
             );
         }
+    }
+
+    #[test]
+    fn module_record_hash_authenticates_exact_typed_authority_and_contract_presence() {
+        let plain = ModuleRecord::from_definition(
+            "captured:typed".to_string(),
+            ModuleSourceKind::Workspace,
+            ModuleDefinition::new(ModuleSyntax::CommonJs, "hostcall('7');"),
+        );
+        let legacy_json = serde_json::to_value(&plain).unwrap();
+        assert!(legacy_json.get("typed_hostcall_annotations").is_none());
+        let restored: ModuleRecord = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(restored, plain);
+        assert_eq!(restored.canonical_hash(), plain.canonical_hash());
+
+        let mut empty = plain.clone();
+        empty.typed_hostcall_annotations = Some(Vec::new());
+        let mut typed = plain.clone();
+        typed.typed_hostcall_annotations = Some(vec![TypedHostcallAnnotation {
+            start_offset: 0,
+            end_offset: 13,
+            capability: "builtin:JsonParse".to_string(),
+        }]);
+        for record in [&empty, &typed] {
+            assert_eq!(
+                record.canonical_bytes(),
+                encode_value(&record.canonical_value())
+            );
+            assert_eq!(
+                record.canonical_hash(),
+                ContentHash::compute(&record.canonical_bytes())
+            );
+            assert_ne!(record.canonical_hash(), plain.canonical_hash());
+            let roundtrip: ModuleRecord =
+                serde_json::from_slice(&serde_json::to_vec(record).unwrap()).unwrap();
+            assert_eq!(&roundtrip, record);
+            assert_eq!(roundtrip.canonical_hash(), record.canonical_hash());
+        }
+        assert_ne!(empty.canonical_hash(), typed.canonical_hash());
+        for field in 0..3 {
+            let mut changed = typed.clone();
+            let annotation = &mut changed.typed_hostcall_annotations.as_mut().unwrap()[0];
+            match field {
+                0 => annotation.start_offset += 1,
+                1 => annotation.end_offset -= 1,
+                2 => annotation.capability = "fs:write".to_string(),
+                _ => unreachable!(),
+            }
+            assert_ne!(changed.canonical_hash(), typed.canonical_hash());
+            assert_eq!(
+                changed.canonical_bytes(),
+                encode_value(&changed.canonical_value())
+            );
+        }
+    }
+
+    #[test]
+    fn native_module_descriptors_cannot_carry_guest_typed_authority() {
+        let mut record = NativeBuiltinModule::Fs.record("captured:fs");
+        assert_eq!(
+            NativeBuiltinModule::from_record(&record),
+            Some(NativeBuiltinModule::Fs)
+        );
+        record.typed_hostcall_annotations = Some(Vec::new());
+        assert!(NativeBuiltinModule::from_record(&record).is_none());
     }
 
     #[test]

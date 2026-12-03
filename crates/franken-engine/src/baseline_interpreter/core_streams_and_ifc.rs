@@ -12199,16 +12199,19 @@ impl InterpreterCore {
                 import_attributes,
             )?;
         }
-        if u64::try_from(record.source.len()).unwrap_or(u64::MAX)
-            > self.config.module_parser_options.budget.max_source_bytes
-        {
+        let compilation_input_bytes = record.compilation_input_bytes();
+        if compilation_input_bytes > self.config.module_parser_options.budget.max_source_bytes {
             return Err(InterpreterError::ModuleParseFailed {
                 specifier: specifier.to_string(),
-                error: "resolved module exceeds the configured parser source-byte budget"
+                error: "resolved module source and typed provenance exceed the configured parser source-byte budget"
                     .to_string(),
             });
         }
-        self.check_temporary_memory_budget(Self::estimate_string_bytes(&record.source))?;
+        let metadata_bytes = compilation_input_bytes
+            .saturating_sub(u64::try_from(record.source.len()).unwrap_or(u64::MAX));
+        self.check_temporary_memory_budget(
+            Self::estimate_string_bytes(&record.source).saturating_add(metadata_bytes),
+        )?;
         // Only the sealed engine-owned record memoizes this hash. The
         // provider's claim is checked after the same resource checks on every
         // request, even when the ordinary evaluation cache already has it.
@@ -13111,6 +13114,9 @@ impl InterpreterCore {
         }
 
         let source_is_delivered = delivered.is_some();
+        let delivered_typed_hostcall_annotations = delivered
+            .as_ref()
+            .and_then(|source| source.record.typed_hostcall_annotations.clone());
         let native_provider = delivered
             .as_ref()
             .and_then(|source| NativeBuiltinModule::from_record(&source.record));
@@ -13184,7 +13190,7 @@ impl InterpreterCore {
                 }
             }
         } else {
-            (source, None)
+            (source, delivered_typed_hostcall_annotations)
         };
         let source_has_use_strict =
             crate::parser::source_has_use_strict_directive(&source, ParseGoal::Script);

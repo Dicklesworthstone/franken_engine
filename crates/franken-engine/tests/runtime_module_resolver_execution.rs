@@ -26,6 +26,9 @@ use frankenengine_engine::module_resolver::{
     ResolutionResult, node_builtin_specifier,
 };
 use frankenengine_engine::runtime_config::RuntimeConfig;
+use frankenengine_engine::ts_normalization::{
+    TsNormalizationConfig, normalize_typescript_to_es2020,
+};
 use frankenengine_extension_host::host_effect_journal::{
     HostEffectJournalEntry, InMemoryHostEffectJournal,
 };
@@ -94,6 +97,8 @@ enum Corruption {
     None,
     StaleHash,
     ChangeCachedSource,
+    StaleTypedAnnotations,
+    ChangeCachedTypedAnnotations,
     ForgeBuiltin,
     MalformedBuiltinMarker,
     ChangeBuiltinProvider,
@@ -203,6 +208,7 @@ impl OpaqueResolver {
                         ModuleDefinition {
                             syntax: record.syntax,
                             source: record.source,
+                            typed_hostcall_annotations: record.typed_hostcall_annotations,
                             dependencies: record.dependencies,
                             required_capabilities: record.required_capabilities,
                             provenance_origin: record.provenance.origin,
@@ -261,6 +267,25 @@ impl ModuleResolver for OpaqueResolver {
                 }
                 Corruption::ChangeCachedSource if occurrence > 1 => {
                     outcome.module.record.source = "module.exports = { answer: 99 };".to_string();
+                    outcome.module.content_hash = outcome.module.record.canonical_hash();
+                }
+                Corruption::StaleTypedAnnotations => {
+                    outcome
+                        .module
+                        .record
+                        .typed_hostcall_annotations
+                        .as_mut()
+                        .expect("typed dependency")[0]
+                        .capability = "console:error".to_string();
+                }
+                Corruption::ChangeCachedTypedAnnotations if occurrence > 1 => {
+                    outcome
+                        .module
+                        .record
+                        .typed_hostcall_annotations
+                        .as_mut()
+                        .expect("typed dependency")[0]
+                        .capability = "console:error".to_string();
                     outcome.module.content_hash = outcome.module.record.canonical_hash();
                 }
                 Corruption::Panic => panic!("injected resolver panic"),
@@ -478,6 +503,19 @@ impl ModulePolicyHook for RecordingPolicy {
 
 fn definition(syntax: ModuleSyntax, source: &str) -> ModuleDefinition {
     ModuleDefinition::new(syntax, source).require_capability(RuntimeCapability::ModuleLoad)
+}
+
+fn typed_definition(syntax: ModuleSyntax, source: &str) -> ModuleDefinition {
+    let normalized = normalize_typescript_to_es2020(
+        source,
+        &TsNormalizationConfig::default(),
+        "captured-typed-source",
+        "captured-typed-decision",
+        "captured-typed-policy",
+    )
+    .expect("prepare the captured source before delivery");
+    definition(syntax, &normalized.normalized_source)
+        .with_typed_hostcall_annotations(normalized.typed_hostcall_annotations)
 }
 
 fn entry(resolver: &OpaqueResolver, name: &str, syntax: ModuleSyntax) -> ResolutionOutcome {
@@ -2561,6 +2599,373 @@ fn delivered_create_require_and_resolve_reauthorize_after_policy_revocation() {
             );
             assert_eq!(policy.requests.lock().expect("policy log").len(), 3);
         }
+    }
+}
+
+#[test]
+fn delivered_typed_entries_and_dependencies_preserve_exact_hostcall_authority() {
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        for (syntax, name, dependency_name, source_text, dependency_source, style) in [
+            (
+                ModuleSyntax::CommonJs,
+                "entry.cjs",
+                "dep.cjs",
+                r#"const dep = require('./dep.cjs'); hostcall<"console:log">("entry", hostcall<"builtin:JsonParse">("7"), dep.value);"#,
+                r#"hostcall<"console:log">("dependency"); exports.value = 42;"#,
+                ImportStyle::Require,
+            ),
+            (
+                ModuleSyntax::EsModule,
+                "entry.mjs",
+                "dep.mjs",
+                r#"import { value } from './dep.mjs'; hostcall<"console:log">("entry", hostcall<"builtin:JsonParse">("7"), value);"#,
+                r#"hostcall<"console:log">("dependency"); export const value = 42;"#,
+                ImportStyle::Import,
+            ),
+        ] {
+            let resolver = Arc::new(OpaqueResolver::new(vec![
+                (
+                    name,
+                    typed_definition(syntax, source_text).with_dependency(ModuleDependency::new(
+                        format!("./{dependency_name}"),
+                        style,
+                    )),
+                ),
+                (dependency_name, typed_definition(syntax, dependency_source)),
+            ]));
+            let source = entry(&resolver, name, syntax);
+            let installed = ExecutionModuleResolver::new(
+                &source.module.record.id,
+                resolver,
+                Arc::new(AllowAllPolicy),
+            );
+            let result = orchestrator(lane, syntax)
+                .execute_resolved_entry_with_resolver(&package(), &source, installed)
+                .expect("entry and dependency consume their authenticated typed call sites");
+            assert_eq!(lines(&result), ["dependency", "entry 7 42"]);
+            assert!(!result.source_ingestion.normalization_applied);
+        }
+    }
+}
+
+#[test]
+fn standalone_delivered_typed_entry_keeps_prepared_bytes_without_leaking_authority() {
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let resolver = OpaqueResolver::new(vec![(
+            "entry.ts",
+            typed_definition(
+                ModuleSyntax::CommonJs,
+                r#"hostcall<"console:log">("delivered");"#,
+            ),
+        )]);
+        let source = entry(&resolver, "entry.ts", ModuleSyntax::CommonJs);
+        let mut engine = orchestrator(lane, ModuleSyntax::CommonJs);
+        let result = engine
+            .execute_resolved_entry(&package(), &source)
+            .expect("a prepared standalone entry must not lose its annotations to TS detection");
+        assert_eq!(lines(&result), ["delivered"]);
+        assert!(!result.source_ingestion.normalization_applied);
+        assert_eq!(
+            result.source_ingestion.original_source_hash,
+            result.source_ingestion.normalized_source_hash
+        );
+
+        // The next ordinary source deliberately has the same call byte range.
+        // It must never inherit the delivered entry's console authority.
+        let mut ordinary = package();
+        ordinary.source = r#"hostcall("untrusted");"#.to_string();
+        ordinary.source_file = Some("ordinary.js".to_string());
+        let error = engine
+            .execute(&ordinary)
+            .expect_err("typed source provenance lasts for one delivered entry only");
+        assert!(error.to_string().contains("hostcall.invoke"), "{error}");
+        assert!(engine.last_failed_console_output().is_empty());
+    }
+}
+
+#[test]
+fn standalone_delivered_typed_failure_does_not_publish_a_source_only_replay_context() {
+    let source_text = r#"
+hostcall<"console:log">("delivered prefix", hostcall<"builtin:JsonParse">("7"));
+throw "delivered failure";
+"#;
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let resolver = OpaqueResolver::new(vec![(
+            "entry.cjs",
+            typed_definition(ModuleSyntax::CommonJs, source_text),
+        )]);
+        let source = entry(&resolver, "entry.cjs", ModuleSyntax::CommonJs);
+        let mut engine = orchestrator(lane, ModuleSyntax::CommonJs);
+        let error = engine
+            .execute_resolved_entry(&package(), &source)
+            .expect_err("the delivered program throws after executing its typed calls");
+        assert!(error.to_string().contains("delivered failure"), "{error}");
+        assert_eq!(
+            engine
+                .last_failed_console_output()
+                .iter()
+                .map(|entry| entry.message.as_str())
+                .collect::<Vec<_>>(),
+            ["delivered prefix 7"]
+        );
+        assert!(
+            engine.last_failed_execution_replay_context().is_none(),
+            "source-only replay cannot reproduce authenticated delivered annotations"
+        );
+
+        let mut ordinary = package();
+        ordinary.source = source_text.to_string();
+        ordinary.source_file = Some("ordinary.ts".to_string());
+        let mut ordinary_engine = orchestrator(lane, ModuleSyntax::CommonJs);
+        ordinary_engine
+            .execute(&ordinary)
+            .expect_err("ordinary TypeScript reaches the same guest throw");
+        assert!(
+            ordinary_engine
+                .last_failed_execution_replay_context()
+                .is_some(),
+            "ordinary source replay re-normalizes its own typed call sites"
+        );
+    }
+}
+
+#[test]
+fn delivered_empty_or_stale_typed_contracts_fail_before_entry_or_dependency_effects() {
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        for stale in [false, true] {
+            for at_entry in [false, true] {
+                let mut invalid = typed_definition(
+                    ModuleSyntax::CommonJs,
+                    r#"console.log('must not execute'); hostcall<"console:log">("typed");"#,
+                );
+                let annotations = invalid
+                    .typed_hostcall_annotations
+                    .as_mut()
+                    .expect("typed contract");
+                if stale {
+                    annotations[0].end_offset -= 1;
+                } else {
+                    annotations.clear();
+                }
+                let modules = if at_entry {
+                    vec![("entry.cjs", invalid)]
+                } else {
+                    vec![
+                        (
+                            "entry.cjs",
+                            definition(ModuleSyntax::CommonJs, "require('./dep.cjs');"),
+                        ),
+                        ("dep.cjs", invalid),
+                    ]
+                };
+                let resolver = Arc::new(OpaqueResolver::new(modules));
+                let source = entry(&resolver, "entry.cjs", ModuleSyntax::CommonJs);
+                let installed = ExecutionModuleResolver::new(
+                    &source.module.record.id,
+                    resolver,
+                    Arc::new(AllowAllPolicy),
+                );
+                let mut engine = orchestrator(lane, ModuleSyntax::CommonJs);
+                let error = engine
+                    .execute_resolved_entry_with_resolver(&package(), &source, installed)
+                    .expect_err(
+                        "invalid typed provenance cannot fall back to JavaScript authority",
+                    );
+                assert!(
+                    error
+                        .to_string()
+                        .contains("typed hostcall capability contract failed"),
+                    "entry={at_entry}, stale={stale}: {error}"
+                );
+                assert!(engine.last_failed_console_output().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn delivered_typed_entry_authenticates_metadata_without_changing_source_bytes() {
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        for remove_annotations in [false, true] {
+            let resolver = OpaqueResolver::new(vec![(
+                "entry.cjs",
+                typed_definition(
+                    ModuleSyntax::CommonJs,
+                    r#"hostcall<"console:log">("must not execute");"#,
+                ),
+            )]);
+            let mut source = entry(&resolver, "entry.cjs", ModuleSyntax::CommonJs);
+            let prepared_source = source.module.record.source.clone();
+            if remove_annotations {
+                source.module.record.typed_hostcall_annotations = None;
+            } else {
+                source
+                    .module
+                    .record
+                    .typed_hostcall_annotations
+                    .as_mut()
+                    .expect("typed contract")[0]
+                    .capability = "console:error".to_string();
+            }
+            assert_eq!(source.module.record.source, prepared_source);
+            let mut engine = orchestrator(lane, ModuleSyntax::CommonJs);
+            let error = engine
+                .execute_resolved_entry(&package(), &source)
+                .expect_err("the delivered content hash must authenticate typed provenance too");
+            assert!(matches!(
+                error,
+                OrchestratorError::ResolvedEntryRejected { .. }
+            ));
+            assert!(
+                error
+                    .to_string()
+                    .contains("canonical content hash is inconsistent")
+            );
+            assert!(engine.last_failed_console_output().is_empty());
+        }
+    }
+}
+
+#[test]
+fn delivered_typed_dependency_metadata_is_checked_before_initialization_and_cache_hits() {
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        for corruption in [
+            Corruption::StaleTypedAnnotations,
+            Corruption::ChangeCachedTypedAnnotations,
+        ] {
+            let mut resolver = OpaqueResolver::new(vec![
+                (
+                    "entry.cjs",
+                    definition(
+                        ModuleSyntax::CommonJs,
+                        "require('./dep.cjs'); require('./dep.cjs');",
+                    ),
+                ),
+                (
+                    "dep.cjs",
+                    typed_definition(
+                        ModuleSyntax::CommonJs,
+                        r#"hostcall<"console:log">("dependency"); exports.value = 42;"#,
+                    ),
+                ),
+            ]);
+            resolver.corruption = corruption;
+            let resolver = Arc::new(resolver);
+            let source = entry(&resolver, "entry.cjs", ModuleSyntax::CommonJs);
+            let installed = ExecutionModuleResolver::new(
+                &source.module.record.id,
+                resolver,
+                Arc::new(AllowAllPolicy),
+            );
+            let mut engine = orchestrator(lane, ModuleSyntax::CommonJs);
+            let error = engine
+                .execute_resolved_entry_with_resolver(&package(), &source, installed)
+                .expect_err(
+                    "authority-only mutations must invalidate an authenticated cache entry",
+                );
+            let (expected, expected_console) = match corruption {
+                Corruption::StaleTypedAnnotations => {
+                    ("canonical content hash is inconsistent", vec![])
+                }
+                _ => (
+                    "changed after its first authorized load",
+                    vec!["dependency"],
+                ),
+            };
+            assert!(error.to_string().contains(expected), "{error}");
+            assert_eq!(
+                engine
+                    .last_failed_console_output()
+                    .iter()
+                    .map(|entry| entry.message.as_str())
+                    .collect::<Vec<_>>(),
+                expected_console,
+            );
+        }
+    }
+}
+
+#[test]
+fn delivered_typed_provenance_is_budgeted_before_entry_or_dependency_hashing() {
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        for at_entry in [false, true] {
+            let source_text = format!("hostcall<\"{}\">(\"x\");", "x".repeat(256));
+            let oversized = typed_definition(ModuleSyntax::CommonJs, &source_text);
+            assert!(
+                oversized.source.len() < 64,
+                "normalized source alone fits the budget"
+            );
+            let modules = if at_entry {
+                vec![("entry.cjs", oversized)]
+            } else {
+                vec![
+                    (
+                        "entry.cjs",
+                        definition(ModuleSyntax::CommonJs, "require('./dep.cjs');"),
+                    ),
+                    ("dep.cjs", oversized),
+                ]
+            };
+            let mut resolver = OpaqueResolver::new(modules);
+            // Both cases also carry a stale hash. Admission must reject the
+            // oversized provenance before spending work authenticating it.
+            resolver.corruption = Corruption::StaleHash;
+            let resolver = Arc::new(resolver);
+            let mut source = entry(&resolver, "entry.cjs", ModuleSyntax::CommonJs);
+            if at_entry {
+                source.module.record.source.push(' ');
+            }
+            let installed = ExecutionModuleResolver::new(
+                &source.module.record.id,
+                resolver,
+                Arc::new(AllowAllPolicy),
+            );
+            let mut config = OrchestratorConfig {
+                force_lane: Some(lane),
+                parse_goal: ParseGoal::Script,
+                commonjs_entry: true,
+                ..OrchestratorConfig::default()
+            };
+            config.parser_options.budget.max_source_bytes = 64;
+            let mut engine = ExecutionOrchestrator::try_new_lab_with_runtime_config(
+                config,
+                RuntimeConfig::default(),
+            )
+            .expect("bounded native test runtime");
+            let error = engine
+                .execute_resolved_entry_with_resolver(&package(), &source, installed)
+                .expect_err("short code cannot hide an oversized typed compilation input");
+            assert!(
+                error.to_string().contains(
+                    "resolved module source and typed provenance exceed the configured parser source-byte budget"
+                ),
+                "entry={at_entry}: {error}"
+            );
+            assert!(engine.last_failed_console_output().is_empty());
+        }
+    }
+}
+
+#[test]
+fn delivered_typed_annotations_do_not_grant_missing_runtime_capabilities() {
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let resolver = OpaqueResolver::new(vec![(
+            "entry.cjs",
+            typed_definition(
+                ModuleSyntax::CommonJs,
+                r#"hostcall<"fs:write">("blocked.txt", "must not write");"#,
+            ),
+        )]);
+        let source = entry(&resolver, "entry.cjs", ModuleSyntax::CommonJs);
+        let mut engine = orchestrator(lane, ModuleSyntax::CommonJs);
+        let error = engine
+            .execute_resolved_entry(&package(), &source)
+            .expect_err("authenticated annotation transport cannot widen package grants");
+        assert!(
+            error.to_string().contains("capability denied: fs:write"),
+            "{error}"
+        );
+        assert!(engine.last_failed_console_output().is_empty());
     }
 }
 
@@ -7012,6 +7417,7 @@ fn delivered_unknown_native_alias_cannot_use_an_already_cached_provider() {
             ModuleDefinition {
                 syntax: record.syntax,
                 source: record.source,
+                typed_hostcall_annotations: record.typed_hostcall_annotations,
                 dependencies: record.dependencies,
                 required_capabilities: record.required_capabilities,
                 provenance_origin: record.provenance.origin,

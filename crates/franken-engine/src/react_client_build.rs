@@ -32,7 +32,7 @@ use crate::execution_orchestrator::{ExecutionOrchestrator, ExtensionPackage, Orc
 use crate::hash_tiers::ContentHash;
 use crate::import_attributes::ImportAttributes;
 use crate::jsx_tsx_parser::import_call_candidates;
-use crate::lowering_pipeline::AmbientAuthorityGrant;
+use crate::lowering_pipeline::{AmbientAuthorityGrant, TypedHostcallAnnotation};
 use crate::module_resolver::{
     CapabilityPolicyHook, DeterministicModuleResolver, ExecutionModuleResolver, ImportStyle,
     ModuleDefinition, ModuleDependency, ModuleRequest, ModuleResolver, ModuleSyntax,
@@ -98,6 +98,10 @@ pub struct ReactClientModuleAsset {
     pub source_path: String,
     pub asset_path: String,
     pub code: String,
+    /// Exact capability annotations for native execution of these emitted
+    /// bytes. The graph hash commits their presence and complete contents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed_hostcall_annotations: Option<Vec<TypedHostcallAnnotation>>,
     pub source_map: Option<String>,
     pub source_hash: ContentHash,
     pub output_hash: ContentHash,
@@ -1045,7 +1049,7 @@ fn capture_react_module_graph(
         }
         let mut compile_config = config.compile.clone();
         compile_config.lowering_config.source_file = Some(name.clone());
-        let (generated_code, source_map, syntax) = match language {
+        let (generated_code, source_map, syntax, typed_hostcall_annotations) = match language {
             Some(language) => {
                 let compiled =
                     compile_react_module(&source, language, &compile_config).map_err(|error| {
@@ -1058,6 +1062,7 @@ fn capture_react_module_graph(
                     compiled.generated_code,
                     compiled.source_map,
                     ModuleSyntax::EsModule,
+                    compiled.typed_hostcall_annotations,
                 )
             }
             None => {
@@ -1067,7 +1072,7 @@ fn capture_react_module_graph(
                     compile_config.generate_source_maps,
                     config.max_output_bytes - output_bytes,
                 )?;
-                (code, map, ModuleSyntax::Json)
+                (code, map, ModuleSyntax::Json, None)
             }
         };
         let tree = CanonicalEs2020Parser
@@ -1089,6 +1094,7 @@ fn capture_react_module_graph(
                 generated_code.clone()
             },
         )
+        .with_typed_hostcall_annotations(typed_hostcall_annotations.clone())
         .require_capability(RuntimeCapability::ModuleLoad)
         .with_provenance(name.clone());
 
@@ -1233,6 +1239,8 @@ fn capture_react_module_graph(
             )?;
         }
         let mut code = apply_edits(&generated_code, &edits)?;
+        let typed_hostcall_annotations =
+            remap_typed_hostcall_annotations(typed_hostcall_annotations, &generated_code, &edits)?;
         let asset = asset_path(&name);
         let source_map = source_map
             .as_deref()
@@ -1251,9 +1259,16 @@ fn capture_react_module_graph(
             .map_err(|error| {
                 ReactClientBuildError::new("FE-REACT-BUILD-EMIT", format!("{name}: {error}"))
             })?;
+        let typed_provenance_bytes = typed_hostcall_annotations
+            .as_ref()
+            .map(serde_json::to_vec)
+            .transpose()
+            .map_err(serialization_error)?
+            .map_or(0, |bytes| bytes.len());
         output_bytes = output_bytes
             .checked_add(code.len())
             .and_then(|total| total.checked_add(source_map.as_ref().map_or(0, String::len)))
+            .and_then(|total| total.checked_add(typed_provenance_bytes))
             .ok_or_else(|| {
                 ReactClientBuildError::new("FE-REACT-BUILD-LIMIT", "generated output size overflow")
             })?;
@@ -1276,6 +1291,7 @@ fn capture_react_module_graph(
                 output_hash: ContentHash::compute(code.as_bytes()),
                 source_hash: ContentHash::compute(source.as_bytes()),
                 code,
+                typed_hostcall_annotations,
                 source_map,
                 dependencies,
             },
@@ -1482,6 +1498,7 @@ fn capture_react_module_graph(
                 source_hash: ContentHash::compute(pending.source.as_bytes()),
                 output_hash: ContentHash::compute(facade.as_bytes()),
                 code: facade,
+                typed_hostcall_annotations: None,
                 source_map: None,
                 dependencies: published_dependencies,
             },
@@ -2870,6 +2887,7 @@ fn execute_ssr_module_graph(
             .register_workspace_module(
                 format!("/{}", module.asset_path),
                 ModuleDefinition::new(ModuleSyntax::EsModule, module.code.clone())
+                    .with_typed_hostcall_annotations(module.typed_hostcall_annotations.clone())
                     .require_capability(RuntimeCapability::ModuleLoad)
                     .with_provenance(module.source_path.clone()),
             )
@@ -4030,6 +4048,80 @@ fn normalize_dynamic_import_ast(value: &mut serde_json::Value, targets: &BTreeMa
         }
         _ => {}
     }
+}
+
+fn remap_typed_hostcall_annotations(
+    annotations: Option<Vec<TypedHostcallAnnotation>>,
+    source: &str,
+    edits: &[SourceEdit],
+) -> BuildResult<Option<Vec<TypedHostcallAnnotation>>> {
+    let Some(mut annotations) = annotations else {
+        return Ok(None);
+    };
+    let invalid = || {
+        ReactClientBuildError::new(
+            "FE-REACT-BUILD-TYPED-HOSTCALL",
+            "module edits cannot preserve an exact typed hostcall source site",
+        )
+    };
+    // Cumulative edit sizes let each source boundary use a binary search.
+    // An import inside an outer call changes that call's end as well as the
+    // positions of later calls, without consuming or reordering annotations.
+    let mut prefix_sizes = vec![(0usize, 0usize)];
+    let mut previous_end = 0;
+    for edit in edits {
+        if edit.start < previous_end || edit.end < edit.start || edit.end > source.len() {
+            return Err(invalid());
+        }
+        let (removed, inserted) = *prefix_sizes.last().expect("initial edit prefix");
+        prefix_sizes.push((
+            removed
+                .checked_add(edit.end - edit.start)
+                .ok_or_else(invalid)?,
+            inserted
+                .checked_add(edit.replacement.len())
+                .ok_or_else(invalid)?,
+        ));
+        previous_end = edit.end;
+    }
+    let remap = |offset: usize, is_end: bool| -> BuildResult<u64> {
+        let count = edits.partition_point(|edit| {
+            edit.end < offset || (edit.end == offset && (edit.start < edit.end || !is_end))
+        });
+        if edits
+            .get(count)
+            .is_some_and(|edit| edit.start < offset && offset < edit.end)
+        {
+            return Err(invalid());
+        }
+        let (removed, inserted) = prefix_sizes[count];
+        let remapped = offset
+            .checked_sub(removed)
+            .and_then(|offset| offset.checked_add(inserted))
+            .ok_or_else(invalid)?;
+        u64::try_from(remapped).map_err(|_| invalid())
+    };
+    for annotation in &mut annotations {
+        let start = usize::try_from(annotation.start_offset).map_err(|_| invalid())?;
+        let end = usize::try_from(annotation.end_offset).map_err(|_| invalid())?;
+        let callee_end = start.checked_add("hostcall".len()).ok_or_else(invalid)?;
+        if callee_end >= end
+            || source.get(start..callee_end) != Some("hostcall")
+            || source.get(start..end).is_none()
+        {
+            return Err(invalid());
+        }
+        let next_edit = edits.partition_point(|edit| edit.end <= start);
+        if edits
+            .get(next_edit)
+            .is_some_and(|edit| edit.start < callee_end)
+        {
+            return Err(invalid());
+        }
+        annotation.start_offset = remap(start, false)?;
+        annotation.end_offset = remap(end, true)?;
+    }
+    Ok(Some(annotations))
 }
 
 fn apply_edits(source: &str, edits: &[SourceEdit]) -> BuildResult<String> {
@@ -6283,6 +6375,142 @@ export const describe = async () => `loaded:${(await import('./lazy.js')).value}
                 0,
                 binding
             ]
+        );
+    }
+
+    #[test]
+    fn typed_sites_remap_import_edits_before_and_inside_nested_calls() {
+        let source = "import value from './x'; hostcall(import('./y'), hostcall('7'));";
+        let outer_start = source.find("hostcall").unwrap();
+        let inner_start = source.rfind("hostcall").unwrap();
+        let annotations = Some(vec![
+            TypedHostcallAnnotation {
+                start_offset: outer_start as u64,
+                end_offset: source.rfind(';').unwrap() as u64,
+                capability: "outer:operation".to_string(),
+            },
+            TypedHostcallAnnotation {
+                start_offset: inner_start as u64,
+                end_offset: (inner_start + "hostcall('7')".len()) as u64,
+                capability: "inner:operation".to_string(),
+            },
+        ]);
+        let specifier = source.find("'./y'").unwrap();
+        let edits = [
+            SourceEdit {
+                start: 0,
+                end: source.find(';').unwrap() + 1,
+                replacement: "import value from './modules/long-x.mjs';".to_string(),
+            },
+            SourceEdit {
+                start: specifier,
+                end: specifier + "'./y'".len(),
+                replacement: "'./modules/long-y.mjs'".to_string(),
+            },
+        ];
+        let generated = apply_edits(source, &edits).unwrap();
+        let remapped = remap_typed_hostcall_annotations(annotations, source, &edits)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            &generated[remapped[0].start_offset as usize..remapped[0].end_offset as usize],
+            "hostcall(import('./modules/long-y.mjs'), hostcall('7'))"
+        );
+        assert_eq!(
+            &generated[remapped[1].start_offset as usize..remapped[1].end_offset as usize],
+            "hostcall('7')"
+        );
+        assert_eq!(
+            remap_typed_hostcall_annotations(Some(Vec::new()), source, &edits).unwrap(),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            remap_typed_hostcall_annotations(None, source, &edits).unwrap(),
+            None
+        );
+
+        let overwrite = [SourceEdit {
+            start: outer_start,
+            end: outer_start + 8,
+            replacement: "other".to_string(),
+        }];
+        let original = Some(vec![TypedHostcallAnnotation {
+            start_offset: outer_start as u64,
+            end_offset: source.rfind(';').unwrap() as u64,
+            capability: "outer:operation".to_string(),
+        }]);
+        assert_eq!(
+            remap_typed_hostcall_annotations(original, source, &overwrite)
+                .unwrap_err()
+                .code,
+            "FE-REACT-BUILD-TYPED-HOSTCALL"
+        );
+    }
+
+    #[test]
+    fn react_ssr_preserves_typed_authority_through_capture_and_resolver_delivery() {
+        let entry_source = r#"
+import { amount } from './deep/value.ts';
+function local(hostcall) { return hostcall<"domain/type">('local'); }
+export default function App() {
+  const value = hostcall<"builtin:JsonParse">(...['2']);
+  return <section>{amount + value}<span>{local((x) => x)}</span></section>;
+}
+"#;
+        let (_dir, config) = fixture(&[
+            ("entry.tsx", entry_source),
+            (
+                "deep/value.ts",
+                r#"export const amount: number = hostcall<"builtin:JsonParse">('7') + 1;"#,
+            ),
+        ]);
+        let built =
+            build_react_ssr(&config).expect("captured typed calls retain exact builtin targets");
+        assert_eq!(
+            built.rendered_html,
+            "<section>10<span>local</span></section>"
+        );
+        assert_eq!(built.modules.len(), 2);
+        for module in &built.modules {
+            let annotations = module
+                .typed_hostcall_annotations
+                .as_ref()
+                .expect("typed contract retained");
+            assert!(!annotations.is_empty());
+            for annotation in annotations {
+                let site =
+                    &module.code[annotation.start_offset as usize..annotation.end_offset as usize];
+                assert!(
+                    site.starts_with("hostcall(") && site.ends_with(')'),
+                    "{site}"
+                );
+            }
+        }
+        let entry = built
+            .modules
+            .iter()
+            .find(|module| module.source_path == "entry.tsx")
+            .unwrap();
+        assert_eq!(
+            entry.source_hash,
+            ContentHash::compute(entry_source.as_bytes())
+        );
+        built.verify_integrity().unwrap();
+        let decoded: ReactSsrBuild =
+            serde_json::from_slice(&serde_json::to_vec(&built).unwrap()).unwrap();
+        decoded
+            .verify_integrity()
+            .expect("serialized graph retains native authority provenance");
+        assert_eq!(decoded, built);
+        let mut tampered = built;
+        tampered.modules[0]
+            .typed_hostcall_annotations
+            .as_mut()
+            .unwrap()[0]
+            .capability = "fs:write".to_string();
+        assert!(
+            tampered.verify_integrity().is_err(),
+            "graph identity must authenticate the typed target"
         );
     }
 

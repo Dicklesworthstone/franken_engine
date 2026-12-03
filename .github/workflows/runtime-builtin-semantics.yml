@@ -291,6 +291,12 @@ jobs:
             -- --nocapture --test-threads=1
           cargo test --locked --no-default-features -p frankenengine-engine --lib \
             authority_footprint::tests:: -- --nocapture --test-threads=1
+          cargo test --locked --no-default-features -p frankenengine-engine --lib \
+            typed_sites_remap_import_edits_before_and_inside_nested_calls -- --nocapture --test-threads=1
+          cargo test --locked --no-default-features -p frankenengine-engine --lib \
+            react_ssr_preserves_typed_authority_through_capture_and_resolver_delivery -- --nocapture --test-threads=1
+          cargo test --locked --no-default-features -p frankenengine-engine --lib \
+            module_record_hash_authenticates_exact_typed_authority_and_contract_presence -- --nocapture --test-threads=1
 
       - name: Verify Buffer numeric conversion provenance and rollback
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}

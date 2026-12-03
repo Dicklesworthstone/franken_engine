@@ -78,9 +78,9 @@ use crate::lowering_pipeline::{
     LoweringPipelineError, LoweringPipelineOutput, PassWitness, lower_ir0_to_ir3,
 };
 use crate::module_resolver::{
-    ExecutionModuleResolver, MetadataResolutionOutcome, ModulePolicyHook, ModuleRequest,
-    ModuleResolver, ModuleSyntax, ResolutionContext, ResolutionError, ResolutionOutcome,
-    ResolutionResult, SharedResolutionOutcome,
+    ExecutionModuleResolver, MetadataResolutionOutcome, ModulePolicyHook, ModuleRecord,
+    ModuleRequest, ModuleResolver, ModuleSyntax, ResolutionContext, ResolutionError,
+    ResolutionOutcome, ResolutionResult, SharedResolutionOutcome,
 };
 use crate::optimal_stopping::{
     EscalationPolicy, Observation as StoppingObservation, OptimalStoppingCertificate,
@@ -3392,6 +3392,11 @@ impl ExecutionOrchestrator {
     ) -> Result<OrchestratorResult, OrchestratorError> {
         self.ensure_containment_admission(&package.extension_id)?;
         let record = &resolved.module.record;
+        if record.compilation_input_bytes() > self.config.parser_options.budget.max_source_bytes {
+            return Err(OrchestratorError::ResolvedEntryRejected {
+                detail: "resolved module source and typed provenance exceed the configured parser source-byte budget".to_string(),
+            });
+        }
         if record.id.is_empty()
             || resolved.module.canonical_specifier.is_empty()
             || resolved.module.content_hash != record.canonical_hash()
@@ -3471,7 +3476,7 @@ impl ExecutionOrchestrator {
         // Source delivery is already closed-world. Do not reinterpret the
         // opaque resolver id as a filesystem containment root.
         delivered.module_root = None;
-        self.execute_admitted(&delivered, process_spawn_attempt)
+        self.execute_admitted(&delivered, process_spawn_attempt, Some(record))
     }
 
     /// Execute the exact authorized source graph through the ordinary runtime.
@@ -3541,7 +3546,7 @@ impl ExecutionOrchestrator {
         package: &ExtensionPackage,
     ) -> Result<OrchestratorResult, OrchestratorError> {
         let process_spawn_attempt = self.begin_execution_attempt()?;
-        self.execute_admitted(package, process_spawn_attempt)
+        self.execute_admitted(package, process_spawn_attempt, None)
     }
 
     // Public entrypoints consume authority before their own validation. Carry
@@ -3550,6 +3555,7 @@ impl ExecutionOrchestrator {
         &mut self,
         package: &ExtensionPackage,
         process_spawn_attempt: Option<InstalledProcessSpawnAttempt>,
+        delivered_record: Option<&ModuleRecord>,
     ) -> Result<OrchestratorResult, OrchestratorError> {
         let process_spawn = process_spawn_attempt
             .as_ref()
@@ -3588,6 +3594,7 @@ impl ExecutionOrchestrator {
             &trace_id,
             &decision_id,
             host_effect_journal.as_deref(),
+            delivered_record,
         )?;
         self.ensure_not_cancelled()?;
         let PreparedLoweringOutput {
@@ -3919,8 +3926,10 @@ impl ExecutionOrchestrator {
                         .any(|entry| matches!(entry, HostEffectJournalEntry::ProcessSpawn { .. }));
                     if host_effects_recorded
                         && !has_process_effect
-                        // A delivered resolver graph is a separate input
+                        // Delivered source records (including a standalone
+                        // entry's typed provenance) are a separate input
                         // authority absent from this filesystem replay format.
+                        && delivered_record.is_none()
                         && self.module_resolver.is_none()
                         && let Some(capture) = capture
                         && let OrchestratorError::Interpreter(error) = failure.primary_error.as_ref()
@@ -4691,6 +4700,7 @@ impl ExecutionOrchestrator {
                 .as_ref()
                 .map(|attempt| attempt.journal.as_ref())
                 .or(self.host_io_journal.as_deref()),
+            None,
         )
     }
 
@@ -4700,11 +4710,12 @@ impl ExecutionOrchestrator {
         trace_id: &str,
         decision_id: &str,
         host_effect_journal: Option<&InMemoryHostEffectJournal>,
+        delivered_record: Option<&ModuleRecord>,
     ) -> Result<PreparedLoweringOutput, OrchestratorError> {
         let source_label = format!("ext:{}", package.extension_id);
         let effective_source_label = package.source_file.as_deref().unwrap_or(&source_label);
         let (source_ingestion, parse_source, typed_hostcall_annotations) =
-            if self.module_resolver.is_some() {
+            if delivered_record.is_some() || self.module_resolver.is_some() {
                 // Resolver records already carry prepared JavaScript. Their ids
                 // are identities, even if one ends in `.ts`; never normalize
                 // authenticated delivered bytes again based on that label.
@@ -4719,7 +4730,7 @@ impl ExecutionOrchestrator {
                         ..SourceIngestionSummary::default()
                     },
                     package.source.clone(),
-                    None,
+                    delivered_record.and_then(|record| record.typed_hostcall_annotations.clone()),
                 )
             } else {
                 let prepared = prepare_source_entry_for_public_entrypoints(
@@ -8526,6 +8537,7 @@ mod tests {
             id: "delivered:attempt-entry".to_string(),
             syntax: ModuleSyntax::EsModule,
             source: "console.log('delivered entry'); 40 + 2;".to_string(),
+            typed_hostcall_annotations: None,
             dependencies: Vec::new(),
             required_capabilities: BTreeSet::new(),
             provenance: ModuleProvenance {
@@ -8819,6 +8831,7 @@ mod tests {
             id: "delivered:contained-entry".to_string(),
             syntax: ModuleSyntax::EsModule,
             source: "42".to_string(),
+            typed_hostcall_annotations: None,
             dependencies: Vec::new(),
             required_capabilities: BTreeSet::new(),
             provenance: ModuleProvenance {

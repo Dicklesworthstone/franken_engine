@@ -14246,6 +14246,10 @@ impl InterpreterCore {
         if self.profiling_data.is_some()
             || args.count != 3
             || capability.0 != "builtin:ReflectApply"
+            || !self
+                .config
+                .granted_capabilities
+                .contains(&RuntimeCapability::Builtin)
         {
             return Ok(None);
         }

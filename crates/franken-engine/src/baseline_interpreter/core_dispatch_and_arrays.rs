@@ -14323,7 +14323,11 @@ impl InterpreterCore {
                             }
                             BuiltinFunctionKind::StaticHostcall
                                 if args.count >= 3
-                                    && &*builtin.module_specifier == "builtin:ReflectApply" =>
+                                    && &*builtin.module_specifier == "builtin:ReflectApply"
+                                    && self
+                                        .config
+                                        .granted_capabilities
+                                        .contains(&RuntimeCapability::Builtin) =>
                             {
                                 Some((args.start, args.start + 1, args.start + 2))
                             }

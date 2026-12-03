@@ -1,5 +1,7 @@
 //! Synchronous generator protocols execute through the public core pipeline.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 

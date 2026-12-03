@@ -1,5 +1,7 @@
 //! Generator methods execute through the public parser, lowering, and runtime.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeSet;
 
 use frankenengine_core::ast::{Expression, MethodKind, ParseGoal, Statement};

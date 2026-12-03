@@ -1739,7 +1739,15 @@ fn streaming_p256_sign_verify_chains_and_replay_bd_53l89() {
 #[test]
 fn streaming_p256_lifecycle_and_key_errors_bd_53l89() {
     for (body, expected) in [
-        ("crypto.createSign('sha512');", "Invalid digest"),
+        // 4b74e0914 kept SignActive's Node-compliant digest parsing: unknown
+        // digests fail at createSign(), while valid non-SHA-256 digests like
+        // sha512 are rejected when signing with a P-256 key (matching
+        // `createSign_p256_non_sha256_digest_secret`).
+        ("crypto.createSign('not-a-digest');", "Invalid digest"),
+        (
+            "crypto.createSign('sha512').update('abc').sign(pair.privateKey);",
+            "Expected a SHA-256 digest",
+        ),
         (
             "crypto.createSign('sha256').update('abc').sign(pair.publicKey);",
             "private key handle",
@@ -1753,7 +1761,7 @@ fn streaming_p256_lifecycle_and_key_errors_bd_53l89() {
             "Not initialised",
         ),
         (
-            "const v = crypto.createVerify('sha256'); v.verify(pair.publicKey, Buffer.from('invalid')); v.update('late');",
+            "const sig = crypto.createSign('sha256').update('other').sign(pair.privateKey); const v = crypto.createVerify('sha256'); v.verify(pair.publicKey, sig); v.update('late');",
             "Not initialised",
         ),
         (

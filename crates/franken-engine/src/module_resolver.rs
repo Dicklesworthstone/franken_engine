@@ -2236,10 +2236,10 @@ impl DeliveredModuleReplayInputs {
         for event in &self.events {
             self.check_authorizations(event.authorizations(), policy)?;
             for authorization in event.authorizations() {
-                if let ModuleReplayAuthorization::Source { content_hash, .. } = authorization {
-                    if *content_hash != self.entry.module.content_hash {
-                        used.insert(content_hash.to_hex());
-                    }
+                if let ModuleReplayAuthorization::Source { content_hash, .. } = authorization
+                    && *content_hash != self.entry.module.content_hash
+                {
+                    used.insert(content_hash.to_hex());
                 }
             }
             match event {
@@ -2506,10 +2506,10 @@ impl ModuleReplayCapture {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        if state.invalid.is_none() {
-            if let Err(error) = apply(&mut state) {
-                state.invalid = Some(error);
-            }
+        if state.invalid.is_none()
+            && let Err(error) = apply(&mut state)
+        {
+            state.invalid = Some(error);
         }
     }
 
@@ -2619,24 +2619,41 @@ impl ModuleReplayCapture {
         result: &ResolutionResult<MetadataResolutionOutcome>,
     ) {
         self.end(|state| {
-            if let Ok(outcome) = result {
-                if !state.authorizations.iter().any(|authorization| matches!(
-                    authorization, ModuleReplayAuthorization::Metadata {
-                        request: authorized, context: original, metadata, result: Ok(()),
-                    } if authorized == request && original == context && metadata == &outcome.module.metadata
-                )) {
-                    let decision = state.inputs.policy.as_ref()
-                        .ok_or(ModuleReplayError::UnsupportedPolicy)?
-                        .authorize_metadata(request, &outcome.module.metadata, context);
-                    if let Err(error) = &decision {
-                        return Err(ModuleReplayError::InvalidInput(format!("selected metadata is denied: {error}")));
-                    }
-                    state.charge(&(request, context, &outcome.module.metadata, &decision))?;
-                    state.authorizations.push(ModuleReplayAuthorization::Metadata {
-                        request: request.clone(), context: context.clone(),
-                        metadata: outcome.module.metadata.clone(), result: decision,
-                    });
+            if let Ok(outcome) = result
+                && !state.authorizations.iter().any(|authorization| {
+                    matches!(
+                        authorization,
+                        ModuleReplayAuthorization::Metadata {
+                            request: authorized,
+                            context: original,
+                            metadata,
+                            result: Ok(()),
+                        } if authorized == request
+                            && original == context
+                            && metadata == &outcome.module.metadata
+                    )
+                })
+            {
+                let decision = state
+                    .inputs
+                    .policy
+                    .as_ref()
+                    .ok_or(ModuleReplayError::UnsupportedPolicy)?
+                    .authorize_metadata(request, &outcome.module.metadata, context);
+                if let Err(error) = &decision {
+                    return Err(ModuleReplayError::InvalidInput(format!(
+                        "selected metadata is denied: {error}"
+                    )));
                 }
+                state.charge(&(request, context, &outcome.module.metadata, &decision))?;
+                state
+                    .authorizations
+                    .push(ModuleReplayAuthorization::Metadata {
+                        request: request.clone(),
+                        context: context.clone(),
+                        metadata: outcome.module.metadata.clone(),
+                        result: decision,
+                    });
             }
             state.charge(result)?;
             Ok(ModuleReplayEvent::Metadata {

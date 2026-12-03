@@ -12167,7 +12167,7 @@ struct RuntimeCollectionIterator {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RuntimeIteratorState {
     ForIn(RuntimeForInState),
-    ForOf(RuntimeForOfState),
+    ForOf(Box<RuntimeForOfState>),
 }
 
 // ---------------------------------------------------------------------------

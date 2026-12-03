@@ -2395,21 +2395,23 @@ mod memory_accounting_tests {
                     values,
                     next_method,
                 } => {
-                    core.alloc_iterator(RuntimeIteratorState::ForOf(RuntimeForOfState {
-                        values: values.iter().map(H8MemoryValue::to_runtime_value).collect(),
-                        next_index: 0,
-                        array: None,
-                        typed_array: None,
-                        collection: None,
-                        is_string: false,
-                        iterator_receiver: None,
-                        next_method: Some(next_method.to_runtime_value()),
-                        timers_interval: None,
-                        done: false,
-                        closed: false,
-                        return_called: false,
-                        trace_index: 0,
-                    }))?;
+                    core.alloc_iterator(RuntimeIteratorState::ForOf(Box::new(
+                        RuntimeForOfState {
+                            values: values.iter().map(H8MemoryValue::to_runtime_value).collect(),
+                            next_index: 0,
+                            array: None,
+                            typed_array: None,
+                            collection: None,
+                            is_string: false,
+                            iterator_receiver: None,
+                            next_method: Some(next_method.to_runtime_value()),
+                            timers_interval: None,
+                            done: false,
+                            closed: false,
+                            return_called: false,
+                            trace_index: 0,
+                        },
+                    )))?;
                     Ok(())
                 }
                 Self::PushScope => {

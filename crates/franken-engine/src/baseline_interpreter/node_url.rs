@@ -675,8 +675,8 @@ fn node_url_resolve_windows_path(path: &str) -> String {
     };
     let mut resolved = node_path_win32_normalize(&absolute);
     // Unlike normalize, resolve removes a non-root trailing separator.
-    let minimum = if resolved.starts_with("\\\\") {
-        let server_end = resolved[2..].find('\\').map(|index| index + 2);
+    let minimum = if let Some(rest) = resolved.strip_prefix("\\\\") {
+        let server_end = rest.find('\\').map(|index| index + 2);
         server_end
             .and_then(|server_end| {
                 resolved[server_end + 1..]

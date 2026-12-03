@@ -5413,25 +5413,27 @@ impl InterpreterCore {
                 )
             });
         }
-        let handle = self.alloc_iterator(RuntimeIteratorState::ForOf(RuntimeForOfState {
-            values: Vec::new(),
-            next_index: 0,
-            array: None,
-            typed_array: Some(RuntimeTypedArrayIterator {
-                view,
-                kind,
-                object: object_id,
-            }),
-            collection: None,
-            is_string: false,
-            iterator_receiver: None,
-            next_method: None,
-            timers_interval: None,
-            done: false,
-            closed: false,
-            return_called: false,
-            trace_index,
-        }))?;
+        let handle = self.alloc_iterator(RuntimeIteratorState::ForOf(Box::new(
+            RuntimeForOfState {
+                values: Vec::new(),
+                next_index: 0,
+                array: None,
+                typed_array: Some(RuntimeTypedArrayIterator {
+                    view,
+                    kind,
+                    object: object_id,
+                }),
+                collection: None,
+                is_string: false,
+                iterator_receiver: None,
+                next_method: None,
+                timers_interval: None,
+                done: false,
+                closed: false,
+                return_called: false,
+                trace_index,
+            },
+        )))?;
         Ok(Value::Iterator(handle))
     }
 
@@ -10643,26 +10645,28 @@ impl InterpreterCore {
                 )
             });
         }
-        let handle = self.alloc_iterator(RuntimeIteratorState::ForOf(RuntimeForOfState {
-            values: Vec::new(),
-            next_index: 0,
-            array: None,
-            typed_array: None,
-            collection: Some(RuntimeCollectionIterator {
-                collection: collection_id,
-                storage: storage_id,
-                is_map,
-                kind: projection,
-            }),
-            is_string: false,
-            iterator_receiver: None,
-            next_method: None,
-            timers_interval: None,
-            done: false,
-            closed: false,
-            return_called: false,
-            trace_index,
-        }))?;
+        let handle = self.alloc_iterator(RuntimeIteratorState::ForOf(Box::new(
+            RuntimeForOfState {
+                values: Vec::new(),
+                next_index: 0,
+                array: None,
+                typed_array: None,
+                collection: Some(RuntimeCollectionIterator {
+                    collection: collection_id,
+                    storage: storage_id,
+                    is_map,
+                    kind: projection,
+                }),
+                is_string: false,
+                iterator_receiver: None,
+                next_method: None,
+                timers_interval: None,
+                done: false,
+                closed: false,
+                return_called: false,
+                trace_index,
+            },
+        )))?;
         self.collection_iterators
             .entry(storage_id)
             .or_default()
@@ -14924,24 +14928,26 @@ impl InterpreterCore {
                 )
             });
         }
-        let handle = self.alloc_iterator(RuntimeIteratorState::ForOf(RuntimeForOfState {
-            values: Vec::new(),
-            next_index: 0,
-            array: Some(RuntimeArrayIterator {
-                receiver,
-                kind: projection,
-            }),
-            typed_array: None,
-            collection: None,
-            is_string: false,
-            iterator_receiver: None,
-            next_method: None,
-            timers_interval: None,
-            done: false,
-            closed: false,
-            return_called: false,
-            trace_index,
-        }))?;
+        let handle = self.alloc_iterator(RuntimeIteratorState::ForOf(Box::new(
+            RuntimeForOfState {
+                values: Vec::new(),
+                next_index: 0,
+                array: Some(RuntimeArrayIterator {
+                    receiver,
+                    kind: projection,
+                }),
+                typed_array: None,
+                collection: None,
+                is_string: false,
+                iterator_receiver: None,
+                next_method: None,
+                timers_interval: None,
+                done: false,
+                closed: false,
+                return_called: false,
+                trace_index,
+            },
+        )))?;
         Ok(Value::Iterator(handle))
     }
 

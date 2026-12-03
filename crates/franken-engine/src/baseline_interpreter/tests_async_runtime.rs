@@ -11665,7 +11665,7 @@ fn call_frame_super_and_timer_iterator_payloads_are_eagerly_counted_bd_6pdka_bd_
         .expect("super payload accounting");
     assert_eq!(core.estimated_memory_bytes(), baseline + frame_bytes);
 
-    let iterator = RuntimeIteratorState::ForOf(RuntimeForOfState {
+    let iterator = RuntimeIteratorState::ForOf(Box::new(RuntimeForOfState {
         values: Vec::new(),
         next_index: 0,
         array: None,
@@ -11682,7 +11682,7 @@ fn call_frame_super_and_timer_iterator_payloads_are_eagerly_counted_bd_6pdka_bd_
         closed: false,
         return_called: false,
         trace_index: 0,
-    });
+    }));
     let iterator_bytes = InterpreterCore::estimate_iterator_bytes(&iterator);
     core.iterators.push(iterator);
     core.sync_estimated_memory_bytes()

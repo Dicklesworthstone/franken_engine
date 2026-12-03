@@ -17,7 +17,7 @@ fn header_pair_error() -> InterpreterError {
     fetch_type_error("a two-item iterable header pair")
 }
 
-fn normalize_header_pair(name: &mut String, value: &mut String) -> Result<(), InterpreterError> {
+fn normalize_header_pair(name: &mut str, value: &mut String) -> Result<(), InterpreterError> {
     if !http_token(name) {
         return Err(fetch_type_error("a valid HTTP header name"));
     }

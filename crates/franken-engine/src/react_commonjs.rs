@@ -259,12 +259,10 @@ fn record_reexport(
         if let Some(condition) = conditional
             .get("test")
             .and_then(|test| known_condition(test, node_env))
-        {
-            if let Some(branch) =
+            && let Some(branch) =
                 conditional.get(if condition { "consequent" } else { "alternate" })
-            {
-                return record_reexport(branch, name, node_env, analysis);
-            }
+        {
+            return record_reexport(branch, name, node_env, analysis);
         }
         for key in ["consequent", "alternate"] {
             if let Some(branch) = conditional.get(key) {
@@ -515,10 +513,10 @@ fn inspect(
                     .get("left")
                     .and_then(|left| known_condition(left, node_env))
             {
-                if (operator == "LogicalAnd" && left) || (operator == "LogicalOr" && !left) {
-                    if let Some(right) = binary.get("right") {
-                        inspect(right, name, node_env, analysis)?;
-                    }
+                if ((operator == "LogicalAnd" && left) || (operator == "LogicalOr" && !left))
+                    && let Some(right) = binary.get("right")
+                {
+                    inspect(right, name, node_env, analysis)?;
                 }
                 return Ok(());
             }
@@ -552,40 +550,38 @@ fn inspect(
                     "a declaration shadows a reserved CommonJS binding",
                 ));
             }
-            if let Some(assignment) = fields.get("Assignment") {
-                if let Some(left) = assignment.get("left") {
-                    if fixed_environment(left)
-                        || identifier(left)
-                            .is_some_and(|id| matches!(id, "require" | "module" | "process"))
-                    {
-                        return Err(unsupported(
-                            name,
-                            "the captured require binding and build environment cannot be reassigned",
-                        ));
-                    }
-                    if let Some((object, key)) = member(left)
-                        && exports_object(object)
-                    {
-                        record_export(analysis, key);
-                    }
-                    if module_exports(left)
-                        && assignment.get("operator").and_then(Value::as_str) == Some("Assign")
-                        && let Some(right) = assignment.get("right")
-                    {
-                        record_reexport(right, name, node_env, analysis)?;
-                        if let Some(properties) =
-                            right.get("ObjectLiteral").and_then(Value::as_array)
-                        {
-                            for property in properties {
-                                if let Some(key) = property.get("key").and_then(|key| {
-                                    if property.get("computed") == Some(&Value::Bool(true)) {
-                                        string_literal(key)
-                                    } else {
-                                        identifier(key).or_else(|| string_literal(key))
-                                    }
-                                }) {
-                                    record_export(analysis, key);
+            if let Some(assignment) = fields.get("Assignment")
+                && let Some(left) = assignment.get("left")
+            {
+                if fixed_environment(left)
+                    || identifier(left)
+                        .is_some_and(|id| matches!(id, "require" | "module" | "process"))
+                {
+                    return Err(unsupported(
+                        name,
+                        "the captured require binding and build environment cannot be reassigned",
+                    ));
+                }
+                if let Some((object, key)) = member(left)
+                    && exports_object(object)
+                {
+                    record_export(analysis, key);
+                }
+                if module_exports(left)
+                    && assignment.get("operator").and_then(Value::as_str) == Some("Assign")
+                    && let Some(right) = assignment.get("right")
+                {
+                    record_reexport(right, name, node_env, analysis)?;
+                    if let Some(properties) = right.get("ObjectLiteral").and_then(Value::as_array) {
+                        for property in properties {
+                            if let Some(key) = property.get("key").and_then(|key| {
+                                if property.get("computed") == Some(&Value::Bool(true)) {
+                                    string_literal(key)
+                                } else {
+                                    identifier(key).or_else(|| string_literal(key))
                                 }
+                            }) {
+                                record_export(analysis, key);
                             }
                         }
                     }

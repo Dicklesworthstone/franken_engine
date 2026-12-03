@@ -755,7 +755,7 @@ impl GcMarker {
                     closed: _,
                     return_called: _,
                     trace_index: _,
-                } = state;
+                } = state.as_ref();
                 values.iter().for_each(|value| self.value(value));
                 // Exhausted and closed native iterators never read their
                 // source again. Keeping the iterator alive must not retain the

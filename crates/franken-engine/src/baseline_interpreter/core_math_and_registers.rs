@@ -12611,17 +12611,20 @@ impl InterpreterCore {
     /// (bd-9vouw.121), `%ArrayIteratorPrototype%` for the others.
     pub(super) fn iterator_intrinsic_prototype_name(&self, handle: u32) -> &'static str {
         match self.iterators.get(handle as usize) {
-            Some(RuntimeIteratorState::ForOf(RuntimeForOfState {
-                collection: Some(iterator),
-                ..
-            })) if iterator.is_map => MAP_ITERATOR_PROTOTYPE,
-            Some(RuntimeIteratorState::ForOf(RuntimeForOfState {
-                collection: Some(_),
-                ..
-            })) => SET_ITERATOR_PROTOTYPE,
-            Some(RuntimeIteratorState::ForOf(RuntimeForOfState {
-                is_string: true, ..
-            })) => STRING_ITERATOR_PROTOTYPE,
+            Some(RuntimeIteratorState::ForOf(state))
+                if state
+                    .collection
+                    .as_ref()
+                    .is_some_and(|iterator| iterator.is_map) =>
+            {
+                MAP_ITERATOR_PROTOTYPE
+            }
+            Some(RuntimeIteratorState::ForOf(state)) if state.collection.is_some() => {
+                SET_ITERATOR_PROTOTYPE
+            }
+            Some(RuntimeIteratorState::ForOf(state)) if state.is_string => {
+                STRING_ITERATOR_PROTOTYPE
+            }
             _ => ARRAY_ITERATOR_PROTOTYPE,
         }
     }

@@ -443,8 +443,8 @@ mod tests {
         let key = object(&mut core);
         let payload = object(&mut core);
         let iterator = core.iterators.len() as u32;
-        core.iterators
-            .push(RuntimeIteratorState::ForOf(RuntimeForOfState {
+        core.iterators.push(RuntimeIteratorState::ForOf(Box::new(
+            RuntimeForOfState {
                 values: vec![Value::Object(payload)],
                 next_index: 0,
                 array: None,
@@ -458,7 +458,8 @@ mod tests {
                 closed: false,
                 return_called: false,
                 trace_index: 0,
-            }));
+            },
+        )));
         store(&mut core, map, key, Value::Iterator(iterator));
         let mut marker = roots(&core, &[map, key]);
         core.gc_mark_ephemerons(&mut marker);

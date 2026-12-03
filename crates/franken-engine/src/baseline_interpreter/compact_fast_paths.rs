@@ -1595,11 +1595,10 @@ impl InterpreterCore {
             return None;
         }
         let key_owned = key_str.to_string();
-        let to_slot = if let Some(obj) = self.heap.value.get_mut(object_id.0 as usize) {
+        let to_slot = {
+            let obj = self.heap.value.get_mut(object_id.0 as usize)?;
             obj.properties.insert(key_owned, val);
             obj.properties.ordinary_slot_of(key_str)
-        } else {
-            return None;
         };
         let (to_shape_id, to_slot) = match to_slot {
             Some(slot) => (self.ensure_plain_object_shape_id(object_id), slot),

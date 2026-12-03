@@ -68,7 +68,8 @@ impl InterpreterCore {
         // Own every scalar/secret copy before a fallible checkpoint. The
         // RustCrypto SharedSecret also wipes its field bytes when dropped.
         let scalar = Zeroizing::new(private.to_nonzero_scalar());
-        let shared = p256::ecdh::diffie_hellman(&*scalar, public.as_affine());
+        let shared =
+            p256::ecdh::diffie_hellman(std::ops::Deref::deref(&scalar), public.as_affine());
         output.extend_from_slice(&shared.raw_secret_bytes()[..byte_length]);
         mask_partial_key_byte(&mut output, length);
         self.json_charge_work()?;

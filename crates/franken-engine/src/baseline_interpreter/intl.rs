@@ -2938,7 +2938,7 @@ fn intl_check_locale_extensions(
                 .iter()
                 .find(|(name, _)| *name == property)
                 .is_some_and(|(_, value)| match value {
-                    Value::Str(value) => value.to_string() == requested,
+                    Value::Str(value) => value == requested,
                     Value::Bool(value) => requested == if *value { "true" } else { "false" },
                     _ => false,
                 })

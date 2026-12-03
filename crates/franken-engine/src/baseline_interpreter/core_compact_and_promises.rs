@@ -2816,21 +2816,23 @@ impl InterpreterCore {
             });
         }
         let storage = init.collection.as_ref().map(|iterator| iterator.storage);
-        let handle = self.alloc_iterator(RuntimeIteratorState::ForOf(RuntimeForOfState {
-            values: init.values,
-            next_index: 0,
-            array: init.array,
-            typed_array: init.typed_array,
-            collection: init.collection,
-            is_string: init.is_string,
-            iterator_receiver: init.iterator_receiver,
-            next_method: init.next_method,
-            timers_interval: init.timers_interval,
-            done: false,
-            closed: false,
-            return_called: false,
-            trace_index,
-        }))?;
+        let handle = self.alloc_iterator(RuntimeIteratorState::ForOf(Box::new(
+            RuntimeForOfState {
+                values: init.values,
+                next_index: 0,
+                array: init.array,
+                typed_array: init.typed_array,
+                collection: init.collection,
+                is_string: init.is_string,
+                iterator_receiver: init.iterator_receiver,
+                next_method: init.next_method,
+                timers_interval: init.timers_interval,
+                done: false,
+                closed: false,
+                return_called: false,
+                trace_index,
+            },
+        )))?;
         if let Some(storage) = storage {
             self.collection_iterators
                 .entry(storage)

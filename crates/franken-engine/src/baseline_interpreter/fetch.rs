@@ -1667,14 +1667,14 @@ impl InterpreterCore {
                 .saturating_add(MEMORY_ESTIMATE_STRING_BASE_BYTES)
                 .saturating_mul(text_copies);
             self.json_reserve_temporary(text_scratch)?;
-            let result = (|| {
+            let result = {
                 let text = String::from_utf8_lossy(decoded);
                 if method == "json" {
                     self.json_parse_module_source(&text)
                 } else {
                     Ok(Value::str(text.into_owned()))
                 }
-            })();
+            };
             self.json_release_temporary(text_scratch);
             result
         })();

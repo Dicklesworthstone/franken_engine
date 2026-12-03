@@ -23,7 +23,7 @@ impl InterpreterCore {
             let outcome = (|| {
                 let expression = match event {
                     CommonJsExportScan::Step => {
-                        let charge = scan_steps % CJS_SCAN_NODES_PER_WORK_UNIT == 0;
+                        let charge = scan_steps.is_multiple_of(CJS_SCAN_NODES_PER_WORK_UNIT);
                         scan_steps = scan_steps.saturating_add(1);
                         return if charge {
                             self.json_charge_work()
@@ -130,15 +130,14 @@ impl InterpreterCore {
             {
                 // A getter throw becomes undefined, but the exact thrown
                 // value's label still influences that exported undefined.
-                let observed = (|| {
+                (|| {
                     if let Some((thrown, label)) = self.take_pending_exception_slot() {
                         self.json_observe_label(label)?;
                         drop(thrown);
                     }
                     self.observe_scoped_callback_result()?;
                     Ok(Value::Undefined)
-                })();
-                observed
+                })()
             }
             Err(error) => Err(error),
         };

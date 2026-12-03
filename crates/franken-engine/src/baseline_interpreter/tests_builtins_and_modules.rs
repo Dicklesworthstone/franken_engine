@@ -3319,7 +3319,7 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
             format!("test:iterator-return:{discriminator}")
         });
         let handle = core
-            .alloc_iterator(RuntimeIteratorState::ForOf(RuntimeForOfState {
+            .alloc_iterator(RuntimeIteratorState::ForOf(Box::new(RuntimeForOfState {
                 values: vec![Value::Int(1)],
                 next_index: 0,
                 array: None,
@@ -3333,7 +3333,7 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
                 closed: false,
                 return_called: false,
                 trace_index,
-            }))
+            })))
             .expect("test iterator allocation should succeed");
         (handle, trace_index)
     }
@@ -3619,7 +3619,7 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
         let trace_index =
             core.start_iteration_trace(IterationKind::ForOf, || "test:iterator-return".to_string());
         let handle = core
-            .alloc_iterator(RuntimeIteratorState::ForOf(RuntimeForOfState {
+            .alloc_iterator(RuntimeIteratorState::ForOf(Box::new(RuntimeForOfState {
                 values: vec![Value::Int(1)],
                 next_index: 0,
                 array: None,
@@ -3633,7 +3633,7 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
                 closed: false,
                 return_called: false,
                 trace_index,
-            }))
+            })))
             .expect("test iterator allocation should succeed");
 
         core.close_iterator(&module, Value::Iterator(handle), IteratorCloseReason::Break)

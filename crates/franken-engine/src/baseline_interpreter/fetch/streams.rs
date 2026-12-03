@@ -7,6 +7,8 @@ use super::*;
 const BODY_PROTOCOL: &str = "\0franken-engine/fetch-body-stream";
 const STREAM_FACTORY: &str = "\0franken-engine/native-stream/web";
 
+type FetchBodyParts<'a> = (&'a Option<Vec<u8>>, bool, Option<ObjectId>);
+
 impl InterpreterCore {
     pub(in crate::baseline_interpreter) fn fetch_response_signal(
         &self,
@@ -101,10 +103,7 @@ impl InterpreterCore {
         Ok(Some(*stream))
     }
 
-    fn fetch_body_parts(
-        &self,
-        id: ObjectId,
-    ) -> Result<(&Option<Vec<u8>>, bool, Option<ObjectId>), InterpreterError> {
+    fn fetch_body_parts(&self, id: ObjectId) -> Result<FetchBodyParts<'_>, InterpreterError> {
         match self
             .heap
             .get(id.0 as usize)

@@ -2039,6 +2039,7 @@ dependencies = [
  "uuid",
  "wait-timeout",
  "wait4",
+ "x25519-dalek",
  "zeroize",
  "zlib-rs",
  "zstd",

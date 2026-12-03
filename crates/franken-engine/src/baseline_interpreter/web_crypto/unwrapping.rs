@@ -604,6 +604,21 @@ impl InterpreterCore {
                 scratch,
             );
         }
+        if matches!(parameters, WebCryptoImportParameters::X25519) {
+            return self.finish_web_crypto_x25519_jwk_import(
+                super::x25519::X25519Jwk {
+                    key_type: jwk.key_type.as_ref().and_then(PrivateText::as_str),
+                    curve: jwk.curve.as_ref().and_then(PrivateText::as_str),
+                    public: jwk.public_material.as_ref().and_then(PrivateText::as_str),
+                    private: jwk.private_material.as_ref().and_then(PrivateText::as_str),
+                    is_private: jwk.private_material.is_some(),
+                },
+                restrictions,
+                extractable,
+                usages,
+                scratch,
+            );
+        }
         if matches!(
             parameters,
             WebCryptoImportParameters::EcdsaP256 | WebCryptoImportParameters::EcdhP256

@@ -246,6 +246,7 @@ pub(crate) mod crypto_aes_modes;
 pub(crate) mod crypto_ed25519;
 pub mod crypto_kdf_zeroized;
 pub(crate) mod crypto_key_wrap;
+pub(crate) mod crypto_x25519;
 #[cfg(feature = "governance-surfaces")]
 pub mod cut_line_automation;
 pub mod cx_threading;

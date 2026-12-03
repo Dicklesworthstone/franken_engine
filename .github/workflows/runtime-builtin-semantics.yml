@@ -140,11 +140,14 @@ jobs:
             crates/franken-engine/src/crypto_key_wrap.rs \
             crates/franken-engine/src/crypto_ed25519.rs \
             crates/franken-engine/src/baseline_interpreter/web_crypto/ed25519.rs \
+            crates/franken-engine/src/crypto_x25519.rs \
+            crates/franken-engine/src/baseline_interpreter/web_crypto/x25519.rs \
             crates/franken-engine/src/baseline_interpreter/web_crypto/derive.rs \
             crates/franken-engine/src/baseline_interpreter/web_crypto/keys.rs \
             crates/franken-engine/src/baseline_interpreter/web_crypto/wrapping.rs \
             crates/franken-engine/src/baseline_interpreter/web_crypto/unwrapping.rs \
             crates/franken-engine/tests/web_crypto.rs \
+            crates/franken-engine/tests/web_crypto/x25519.rs \
             crates/franken-engine/src/baseline_interpreter/promise_capability.rs \
             crates/franken-engine/src/baseline_interpreter/promise_capability/reactions.rs \
             crates/franken-engine/tests/promise_subclass_bd_9vouw_137.rs \
@@ -214,6 +217,8 @@ jobs:
           cargo test --locked --no-default-features -p frankenengine-engine --lib crypto_key_wrap::tests:: \
             -- --nocapture --test-threads=1
           cargo test --locked --no-default-features -p frankenengine-engine --lib crypto_ed25519::tests:: \
+            -- --nocapture --test-threads=1
+          cargo test --locked --no-default-features -p frankenengine-engine --lib crypto_x25519::tests:: \
             -- --nocapture --test-threads=1
           cargo test --locked --no-default-features -p frankenengine-engine --test web_crypto \
             -- --nocapture --test-threads=1

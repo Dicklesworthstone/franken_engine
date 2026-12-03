@@ -9,7 +9,8 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
 const nativePath = path.resolve(__dirname, '../crates/franken-engine/tests/web_crypto.rs');
-const native = fs.readFileSync(nativePath, 'utf8');
+const native = [nativePath, path.join(path.dirname(nativePath), 'web_crypto/x25519.rs')]
+  .map(file => fs.readFileSync(file, 'utf8')).join('\n');
 const fixtures = new Map();
 for (const match of native.matchAll(/\bconst\s+([A-Z0-9_]+):\s*&str\s*=\s*r#"([\s\S]*?)"#;/g)) {
   fixtures.set(match[1], match[2]);
@@ -86,6 +87,11 @@ const cases = [
   ['ECDH_POLICY', ['ECDH authenticates independent key roles usages algorithms and immutable native authority']],
   ['ECDH_LIFECYCLE', ['ECDH formats clones and authenticated wrapping preserve usable private material and policy']],
   ['ECDH_SNAPSHOTS', ['ECDH captures peer identity before target getters and preserves input snapshots and thrown values']],
+  ['X25519_VECTORS', ['X25519 matches RFC7748 across formats lengths and noncanonical public encodings']],
+  ['X25519_DERIVED_KEYS', ['X25519 derives operational AES HMAC and HKDF keys without implicit hashing']],
+  ['X25519_LIFECYCLE', ['X25519 formats clones and private wrapping retain material and immutable authority']],
+  ['X25519_POLICY', ['X25519 rejects low-order peers malformed keys and forged native permissions']],
+  ['X25519_SNAPSHOTS', ['X25519 snapshots inputs and authenticates peer identity before target getters']],
   ['PBKDF_VECTORS', ['PBKDF2 independent vectors cover every hash empty inputs and multiple blocks']],
   ['HKDF_VECTORS', ['HKDF RFC5869 and independent hash vectors cover empty inputs and expansion limit']],
   ['KDF_KEY_LIFECYCLE', ['KDF raw-only base keys preserve private material usages and clone identity']],
@@ -114,7 +120,8 @@ function run(name, body, expected, goal = 'commonjs') {
 for (const [name, expected] of cases) {
   const prefix = name.startsWith('ED25519_') ? fixtures.get('ED25519_HELPERS') + '\n' :
     name.startsWith('ECDSA_') ? fixtures.get('ECDSA_HELPERS') + '\n' :
-    name.startsWith('ECDH_') ? fixtures.get('ECDH_HELPERS') + '\n' : '';
+    name.startsWith('ECDH_') ? fixtures.get('ECDH_HELPERS') + '\n' :
+    name.startsWith('X25519_') ? fixtures.get('X25519_HELPERS') + '\n' : '';
   run(name, prefix + fixtures.get(name), expected);
 }
 
@@ -148,6 +155,11 @@ run('GENERATED_ECDH_MATERIAL', fixtures.get('ECDH_HELPERS') + '\n' +
   fixtures.get('GENERATED_ECDH_MATERIAL') +
   '\ngeneratedEcdhMaterial().then(() => console.log("ECDH key pair generation and private agreement"));',
   ['ECDH key pair generation and private agreement']);
+
+run('GENERATED_X25519_MATERIAL', fixtures.get('X25519_HELPERS') + '\n' +
+  fixtures.get('GENERATED_X25519_MATERIAL') +
+  '\ngeneratedX25519Material().then(() => console.log("X25519 key pair generation and private agreement"));',
+  ['X25519 key pair generation and private agreement']);
 
 for (const [name, goal] of [['MODULE_CJS', 'commonjs'], ['MODULE_ESM', 'module']]) {
   const source = fixtures.get(name) + '\n' + fixtures.get('MODULE_IDENTITIES') +

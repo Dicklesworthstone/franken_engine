@@ -4902,6 +4902,9 @@ subtle = "2.6"
 ed25519-dalek = { version = "2.0", features = ["pkcs8"] }
 # Wipe the RFC 8410 codec owners and private DER scratch as well as dalek keys.
 ed25519 = { version = "2.2.3", features = ["zeroize"] }
+# Reuse the locked dalek implementation; private scalars and shared secrets
+# must wipe on drop, and entropy remains owned by the engine's host journal.
+x25519-dalek = { version = "2.0.1", default-features = false, features = ["static_secrets", "zeroize"] }
 p256 = { version = "0.13", default-features = false, features = [
     "std",
     "ecdsa",

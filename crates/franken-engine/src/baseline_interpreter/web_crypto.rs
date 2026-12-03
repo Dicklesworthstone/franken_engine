@@ -18,6 +18,7 @@ mod ed25519;
 mod keys;
 mod unwrapping;
 mod wrapping;
+mod x25519;
 pub(super) use keys::{WebCryptoKeyAlgorithm, WebCryptoKeyType};
 
 const CRYPTO_SINGLETON: &str = "\0franken-engine/web-crypto";
@@ -789,6 +790,9 @@ impl InterpreterCore {
                     ])?,
                 WebCryptoKeyAlgorithm::Ed25519 => {
                     self.alloc_object_with_properties(&[("name", Value::str("Ed25519"))])?
+                }
+                WebCryptoKeyAlgorithm::X25519 => {
+                    self.alloc_object_with_properties(&[("name", Value::str("X25519"))])?
                 }
                 WebCryptoKeyAlgorithm::EcdsaP256 | WebCryptoKeyAlgorithm::EcdhP256 => self
                     .alloc_object_with_properties(&[

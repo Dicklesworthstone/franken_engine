@@ -28,6 +28,9 @@ enum DerivationParameters {
     EcdhP256 {
         public: ObjectId,
     },
+    X25519 {
+        public: ObjectId,
+    },
 }
 
 impl DerivationParameters {
@@ -38,6 +41,7 @@ impl DerivationParameters {
                 DerivationKind::Hkdf { .. } => WebCryptoKeyAlgorithm::Hkdf,
             },
             Self::EcdhP256 { .. } => WebCryptoKeyAlgorithm::EcdhP256,
+            Self::X25519 { .. } => WebCryptoKeyAlgorithm::X25519,
         }
     }
 }
@@ -49,6 +53,7 @@ enum DerivedKeyParameters {
     AesCtr { length: Option<u32> },
     AesKw { length: Option<u32> },
     Ed25519,
+    X25519,
     EcdsaP256,
     EcdhP256,
     Pbkdf2,
@@ -89,10 +94,10 @@ impl InterpreterCore {
         scratch: &mut u64,
     ) -> Result<DerivationParameters, InterpreterError> {
         let kind = self.web_crypto_key_algorithm_name(module, algorithm, scratch)?;
-        if kind == WebCryptoKeyKind::Ecdh {
+        if matches!(kind, WebCryptoKeyKind::Ecdh | WebCryptoKeyKind::X25519) {
             if !algorithm.is_object_like() {
                 return Err(key_type_error(
-                    "an ECDH algorithm dictionary with a public key",
+                    "a key agreement algorithm dictionary with a public key",
                 ));
             }
             // Dictionary conversion authenticates and roots the peer before
@@ -100,7 +105,11 @@ impl InterpreterCore {
             // to both successful results and later validation failures.
             let public = self.web_crypto_key_property(module, algorithm, "public")?;
             let public = self.web_crypto_require_key(&public)?;
-            return Ok(DerivationParameters::EcdhP256 { public });
+            return Ok(if kind == WebCryptoKeyKind::X25519 {
+                DerivationParameters::X25519 { public }
+            } else {
+                DerivationParameters::EcdhP256 { public }
+            });
         }
         if !matches!(kind, WebCryptoKeyKind::Pbkdf2 | WebCryptoKeyKind::Hkdf) {
             return Err(self.web_crypto_dom_error(
@@ -234,6 +243,16 @@ impl InterpreterCore {
                     Ok(DerivedKeyParameters::Ed25519)
                 }
             }
+            WebCryptoKeyKind::X25519 => {
+                if for_length {
+                    Err(self.web_crypto_dom_error(
+                        "NotSupportedError",
+                        "X25519 does not support derived key lengths",
+                    ))
+                } else {
+                    Ok(DerivedKeyParameters::X25519)
+                }
+            }
         }
     }
 
@@ -283,6 +302,7 @@ impl InterpreterCore {
             }
             DerivedKeyParameters::Pbkdf2 | DerivedKeyParameters::Hkdf => Ok(None),
             DerivedKeyParameters::Ed25519
+            | DerivedKeyParameters::X25519
             | DerivedKeyParameters::EcdsaP256
             | DerivedKeyParameters::EcdhP256 => Err(self.web_crypto_dom_error(
                 "NotSupportedError",
@@ -385,6 +405,16 @@ impl InterpreterCore {
             DerivedKeyParameters::Ed25519 => {
                 return self
                     .publish_web_crypto_ed25519_key(
+                        WebCryptoKeyType::Public,
+                        material,
+                        extractable,
+                        usages,
+                    )
+                    .map(|(key, _)| key);
+            }
+            DerivedKeyParameters::X25519 => {
+                return self
+                    .publish_web_crypto_x25519_key(
                         WebCryptoKeyType::Public,
                         material,
                         extractable,
@@ -520,13 +550,18 @@ impl InterpreterCore {
             length = self.web_crypto_derived_key_length(parameters)?;
         }
         let (hash, salt, kind) = match parameters {
-            DerivationParameters::EcdhP256 { public } => {
-                // ECDH supports omitted/null length and partial bytes. Keep
+            parameters @ (DerivationParameters::EcdhP256 { public }
+            | DerivationParameters::X25519 { public }) => {
+                // Key agreement supports null length and partial bytes. Keep
                 // the PBKDF2/HKDF byte-alignment rule local to those KDFs.
                 if let Some((import, _)) = &target {
                     self.preflight_web_crypto_derived_key(import)?;
                 }
-                let output = self.web_crypto_ecdh_bits(key, public, length, scratch)?;
+                let output = if matches!(parameters, DerivationParameters::X25519 { .. }) {
+                    self.web_crypto_x25519_bits(key, public, length, scratch)?
+                } else {
+                    self.web_crypto_ecdh_bits(key, public, length, scratch)?
+                };
                 let label = self.json_parse_context_label()?;
                 let value = if let Some((import, _)) = target {
                     self.web_crypto_derived_key_output(

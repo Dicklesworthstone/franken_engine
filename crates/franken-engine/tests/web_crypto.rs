@@ -5,6 +5,9 @@
 //! oracle for shared public fixtures; it does not execute this implementation.
 #![forbid(unsafe_code)]
 
+#[path = "web_crypto/x25519.rs"]
+mod x25519;
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

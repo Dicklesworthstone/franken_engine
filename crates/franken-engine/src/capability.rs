@@ -19,6 +19,15 @@ use crate::ifc_artifacts::Label;
 /// The suffix is the exact inner capability whose result contract is reused.
 pub const APPLY_HOSTCALL_TARGET_PREFIX: &str = "builtin:ApplyHostCall:";
 
+/// Recover a statically bound argument-staging target only when the dispatch
+/// registry accepts the wrapper. Dynamic, empty and nested wrappers carry no
+/// such proof. The wrapper's own Builtin grant is still independently required.
+pub(crate) fn authenticated_apply_hostcall_target(tag: &str) -> Option<&str> {
+    let target = tag.strip_prefix(APPLY_HOSTCALL_TARGET_PREFIX)?;
+    hostcall_registry_row(tag)?;
+    Some(target)
+}
+
 pub mod trust_zone;
 
 // ---------------------------------------------------------------------------

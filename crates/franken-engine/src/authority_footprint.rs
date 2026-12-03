@@ -836,17 +836,28 @@ fn report_from_clean_lowering(
     // Per-op required capabilities → minimal footprint with call sites.
     let mut requirements: std::collections::BTreeMap<String, Vec<SourceLocation>> =
         std::collections::BTreeMap::new();
-    for op in &ir2.ops {
-        if let Some(tag) = &op.required_capability {
-            let entry = requirements.entry(tag.0.clone()).or_default();
-            if let Some(span) = op.span {
+    let mut record_requirement = |tag: &str, span: Option<SourceSpan>| {
+        // Argument staging checks both the builtin wrapper and its immutable
+        // target. Preserve both obligations; classifying only the wrapper as
+        // Builtin would hide filesystem/network authority and declassification.
+        for capability in std::iter::once(tag).chain(
+            tag.strip_prefix(crate::capability::APPLY_HOSTCALL_TARGET_PREFIX)
+                .filter(|target| !target.is_empty()),
+        ) {
+            let entry = requirements.entry(capability.to_string()).or_default();
+            if let Some(span) = span {
                 entry.push(SourceLocation::from(span));
             }
+        }
+    };
+    for op in &ir2.ops {
+        if let Some(tag) = &op.required_capability {
+            record_requirement(&tag.0, op.span);
         }
     }
     // Aggregate module-level tags that never landed on a spanned op still count.
     for tag in &ir2.required_capabilities {
-        requirements.entry(tag.0.clone()).or_default();
+        record_requirement(&tag.0, None);
     }
     for (tag, mut sites) in requirements {
         sites.sort();
@@ -1441,6 +1452,51 @@ export const view = <div>{hostcall<"console:log">("real")}</div>;
                 "a guest generic is not a declassification operation: {report:?}"
             );
         }
+    }
+
+    #[test]
+    fn staged_typed_hostcalls_report_the_delegated_authority_and_receipt_obligation() {
+        let filesystem = analyze_authority_footprint(
+            r#"hostcall<"fs:write">(...["/tmp/output", "data"]);"#,
+            "spread.ts",
+            ParseGoal::Script,
+        );
+        assert!(filesystem.analyzable, "{filesystem:?}");
+        assert!(
+            filesystem.required_capabilities.iter().any(|requirement| {
+                requirement.capability_tag == "fs:write"
+                    && requirement.capability == Some(RuntimeCapability::FsWrite)
+                    && !requirement.call_sites.is_empty()
+            }),
+            "spread must expose its filesystem authority: {filesystem:?}"
+        );
+        assert!(
+            filesystem.required_capabilities.iter().any(|requirement| {
+                requirement.capability_tag == "builtin:ApplyHostCall:fs:write"
+                    && requirement.capability == Some(RuntimeCapability::Builtin)
+            }),
+            "the wrapper still requires builtin authority: {filesystem:?}"
+        );
+
+        let declassification = analyze_authority_footprint(
+            r#"hostcall<"declassify.audit">(...["audit-event"]);"#,
+            "declassify-spread.ts",
+            ParseGoal::Script,
+        );
+        assert!(declassification.analyzable, "{declassification:?}");
+        assert!(
+            declassification
+                .required_capabilities
+                .iter()
+                .any(|requirement| { requirement.capability_tag == "declassify.audit" })
+        );
+        assert!(
+            declassification
+                .findings
+                .iter()
+                .any(|finding| { finding.kind == CheckFindingKind::DeclassificationRequired }),
+            "spread cannot hide the signed receipt requirement: {declassification:?}"
+        );
     }
 
     #[test]

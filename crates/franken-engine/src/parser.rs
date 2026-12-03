@@ -2357,13 +2357,12 @@ impl FunctionSourceMap {
         let last_char = slice.chars().next_back()?;
         let start = slice.as_ptr() as usize;
         let start_offset = self.offset_of(start)?;
-        let end_offset = self.offset_of(start + slice.len() - last_char.len_utf8())?
-            + last_char.len_utf8();
+        let end_offset =
+            self.offset_of(start + slice.len() - last_char.len_utf8())? + last_char.len_utf8();
         original.get(start_offset..end_offset)?;
         let (start_line, start_column) =
             source_position_at_offset(start_offset, &self.line_terminators);
-        let (end_line, end_column) =
-            source_position_at_offset(end_offset, &self.line_terminators);
+        let (end_line, end_column) = source_position_at_offset(end_offset, &self.line_terminators);
         Some(SourceSpan::new(
             start_offset as u64,
             end_offset as u64,

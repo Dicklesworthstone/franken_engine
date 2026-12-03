@@ -11100,9 +11100,13 @@ enum HostcallMutationKind {
 }
 
 fn hostcall_mutation_kind(capability: &str) -> HostcallMutationKind {
-    if matches!(capability, "fs:read" | "builtin:CryptoRandomFillSync") {
+    let target =
+        crate::capability::authenticated_apply_hostcall_target(capability).unwrap_or(capability);
+    if matches!(target, "fs:read" | "builtin:CryptoRandomFillSync") {
         return HostcallMutationKind::MutatesWithResult;
     }
+    // Other wrappers retain conservative carrier aliases. Their aggregate
+    // arguments are not a positional proof of a target's read-only behavior.
     if capability.starts_with("console:")
         || capability.starts_with("builtin:Console")
         || capability.starts_with("builtin:instanceof:")
@@ -12882,10 +12886,12 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 } else {
                     FlowValueShape::Unknown
                 };
+                let target = crate::capability::authenticated_apply_hostcall_target(capability)
+                    .unwrap_or(capability);
                 let is_opaque_loader = matches!(
-                    capability.as_str(),
+                    target,
                     "module:require" | "module:import" | "module.import" | "module_load"
-                ) || (capability
+                ) || (target
                     == crate::capability::DYNAMIC_IMPORT_CAPABILITY
                     && !env.bounded_imports);
                 let any_input_opaque = inputs.iter().any(|value| value.opaque_external);
@@ -13790,6 +13796,9 @@ pub(super) fn hostcall_flow_label_ceiling(
 ) -> Label {
     use crate::capability::{RuntimeCapability, hostcall_registry_row};
 
+    let capability =
+        crate::capability::authenticated_apply_hostcall_target(capability).unwrap_or(capability);
+
     // Loading a module executes code this IR does not contain.
     if matches!(
         capability,
@@ -14596,6 +14605,12 @@ pub(super) fn infer_sink_clearance(
 }
 
 pub(crate) fn sink_clearance_from_capability(capability: &str) -> Label {
+    // Staged arguments cross the same boundary as a direct hostcall. Only an
+    // immutable, registry-accepted target carries that contract: the dynamic
+    // ApplyHostCall builtin and malformed/nested wrappers retain their own
+    // conservative clearance.
+    let capability =
+        crate::capability::authenticated_apply_hostcall_target(capability).unwrap_or(capability);
     // Canonicalizing a property name is internal computation, not disclosure
     // to a sink whose name happens to contain "key". Guest conversion hooks
     // keep their own hostcall gates; operand, callback and exception labels

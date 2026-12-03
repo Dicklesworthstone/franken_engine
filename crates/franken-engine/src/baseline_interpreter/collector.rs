@@ -119,6 +119,9 @@ pub(super) struct GcState {
     /// holds across the armed run loop (the CommonJS entry's saved caller
     /// execution). Roots.
     pinned: Vec<Value>,
+    /// Shared derived-constructor `this` bindings referenced by that saved
+    /// caller execution. Roots.
+    pinned_derived_this_bindings: Vec<u64>,
     /// Set while the event loop runs after the top-level script: collection
     /// may run between jobs whenever no run loop is active.
     event_loop_armed: bool,
@@ -168,6 +171,10 @@ struct NestedPins {
     /// global frame included (bd-9vouw.500); the cells are shared, so their
     /// values when a collection runs are the ones the frames hold.
     scope_frames: Vec<ScopeFrame>,
+    /// Shared derived-constructor `this` bindings referenced by the suspended
+    /// caller call stack while a nested callback (such as a getter or Proxy
+    /// trap during `super(...)`) triggers collection.
+    derived_this_bindings: Vec<u64>,
     /// Async-function records with at least this id, which the caller reads
     /// once the loop returns (the record its isolated call created, and any
     /// it must reject if the call fails), completed or not.
@@ -1084,6 +1091,7 @@ impl InterpreterCore {
     pub(super) fn gc_restore_safe_depth(&mut self, previous: Option<u32>) {
         self.gc.safe_depth = previous;
         self.gc.pinned.clear();
+        self.gc.pinned_derived_this_bindings.clear();
     }
 
     /// Allow collection between event-loop jobs, pinning the values the
@@ -1162,13 +1170,16 @@ impl InterpreterCore {
             }
         }
         let mut scope_frames = Vec::new();
+        let mut derived_this_bindings = Vec::new();
         if let Some(mut marker) = marker {
             scope_frames = marker.deferred_scope_frames.take().unwrap_or_default();
+            derived_this_bindings = marker.derived_this_binding_stack.clone();
             values.extend(Self::gc_marked_values(&marker));
         }
         Some(self.gc_arm_nested_pins(NestedPins {
             values,
             scope_frames,
+            derived_this_bindings,
             async_functions_from,
         }))
     }
@@ -1186,6 +1197,7 @@ impl InterpreterCore {
         Some(self.gc_arm_nested_pins(NestedPins {
             values: values.cloned().collect(),
             scope_frames: Vec::new(),
+            derived_this_bindings: Vec::new(),
             async_functions_from: None,
         }))
     }
@@ -1272,8 +1284,10 @@ impl InterpreterCore {
         let mut marker = self.gc_new_marker();
         marker.module_execution(caller);
         let pinned = Self::gc_marked_values(&marker);
+        let pinned_derived_this_bindings = marker.derived_this_binding_stack;
         let previous = self.gc_arm_top_level();
         self.gc.pinned = pinned;
+        self.gc.pinned_derived_this_bindings = pinned_derived_this_bindings;
         Some(previous)
     }
 
@@ -2496,6 +2510,17 @@ impl InterpreterCore {
             .nested_pins
             .iter()
             .for_each(|pins| m.scope_frames(&pins.scope_frames));
+        self.gc
+            .pinned_derived_this_bindings
+            .iter()
+            .copied()
+            .chain(
+                self.gc
+                    .nested_pins
+                    .iter()
+                    .flat_map(|pins| pins.derived_this_bindings.iter().copied()),
+            )
+            .for_each(|id| m.derived_this_binding(id));
         if let Some(from) = self
             .gc
             .nested_pins

@@ -1029,6 +1029,7 @@ fn nested_multi_arg_hostcall_join_is_operand_order_invariant_bd_wyazf() {
             nested_function_body_ops(&ir2.ops[0].inner).expect("nested body"),
             HostIoExceptionProvenance::Unknown,
             &ir2_flow_label_ceiling(&ir2.ops, HostIoExceptionProvenance::Unknown),
+            true,
         )
         .expect("nested body flow");
         let flow = annotated
@@ -2554,6 +2555,7 @@ fn nested_stream_constructor_inside_non_stream_outer_preserves_provenance_bd_qzf
         &inner_body,
         HostIoExceptionProvenance::default(),
         &Label::TopSecret,
+        true,
     )
     .expect("nested stream body must annotate");
     let catch_label = annotated_inner

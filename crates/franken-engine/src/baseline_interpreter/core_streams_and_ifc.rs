@@ -11387,7 +11387,20 @@ impl InterpreterCore {
         batched_globals.push(("Reflect", reflect));
         batched_globals.push(("Atomics", atomics));
         self.inject_runtime_global_bindings_batch(batched_globals)?;
-        self.seed_global_object()
+        self.seed_global_object()?;
+
+        // Ordinary global functions belong to the realm's object environment.
+        // Their temporary setup cells seed the initial global object, but must
+        // not shadow a later globalThis write, accessor, or deletion. Module
+        // setup reuses that object, so it also removes the freshly injected
+        // copies instead of resetting another module's replacements. Generated
+        // Function realms keep their separate, contained binding registry.
+        let previous_scope_bytes = self.scope_chain_memory_bytes();
+        let frame = self.scope_chain.current_mut()?;
+        for name in GLOBAL_FUNCTION_VALUES {
+            frame.remove_binding(name);
+        }
+        self.apply_scope_chain_memory_delta(previous_scope_bytes)
     }
 
     /// The globals whose values hold no state of their own, so every realm
@@ -11397,10 +11410,11 @@ impl InterpreterCore {
     /// work: `typeof setTimeout` is "function", a stored alias is callable,
     /// and `require('timers').setTimeout === setTimeout` holds via structural
     /// `BuiltinFunction` equality); and (bd-9vouw.17) the standard
-    /// constructors and the bare global functions. Direct calls (`new
-    /// TypeError(m)`, `parseInt(s)`) stay intercepted at lowering; these
-    /// bindings make bare references work: `typeof TypeError`,
-    /// `assert.throws(TypeError, f)`, `[1, 2].map(String)`, `new Array(n)`.
+    /// constructors and the bare global functions. Constructor calls such as
+    /// `new TypeError(m)` retain their lowering paths. Ordinary global-function
+    /// reads and calls resolve the values seeded on the realm's global object;
+    /// these bindings also support references such as `typeof TypeError`,
+    /// `assert.throws(TypeError, f)`, `[1, 2].map(String)`, and `new Array(n)`.
     pub(super) fn stateless_global_values() -> Vec<(&'static str, Value)> {
         let mut values = vec![(
             "Function",

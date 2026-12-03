@@ -4645,9 +4645,13 @@ fn first_hostcall_arg_count(ops: &[Ir1Op], cap: &str) -> Option<u32> {
     })
 }
 
-/// The `arg_count` of the native Fetch HostCall, including its init object.
+/// The argument count of the outer Fetch call in these scalar-call fixtures.
+/// Its callee is a live global value, including when it is the native function.
 fn fetch_arg_count(ops: &[Ir1Op]) -> Option<u32> {
-    first_hostcall_arg_count(ops, "net:fetch")
+    ops.iter().rev().find_map(|op| match op {
+        Ir1Op::Call { arg_count } => Some(*arg_count),
+        _ => None,
+    })
 }
 
 fn ops_have_fs_import_module(ops: &[Ir1Op]) -> bool {
@@ -9316,19 +9320,22 @@ fn esm_named_get_from_non_http_module_does_not_lower_bd_3894s() {
     );
 }
 
-/// The bare `fetch(url)` global selects the native Fetch response and Promise
-/// completion path. Node HTTP keeps its separate request adapters.
+/// The bare `fetch(url)` global resolves its current value. An unmodified
+/// native value owns its Response and Promise completion; replacements remain
+/// ordinary guest calls and Node HTTP keeps its separate request adapters.
 #[test]
 fn fetch_global_lowers_to_native_fetch_bd_3894s() {
     let ops = lower_script_source_ops("fetch('http://127.0.0.1:9/');\n", "fetch_global.js");
     assert!(
-        ops_have_hostcall(&ops, "net:fetch"),
-        "fetch(url) must lower to the native net:fetch hostcall"
+        ops.iter().any(|op| matches!(op,
+            Ir1Op::LoadName { name, allow_missing: false } if name == "fetch")),
+        "fetch(url) must resolve the mutable global function"
     );
     assert!(
-        !ops_have_hostcall(&ops, "net:request"),
-        "fetch(url) must not select the legacy request response shape"
+        !ops_have_hostcall(&ops, "net:fetch") && !ops_have_hostcall(&ops, "net:request"),
+        "fetch(url) must not bypass the live function with a fixed network hostcall"
     );
+    assert_eq!(fetch_arg_count(&ops), Some(1));
 }
 
 /// bd-3894s slice (2): `fetch(url, init)` forwards the request-`init` object
@@ -9342,8 +9349,8 @@ fn fetch_global_with_init_forwards_options_arg_bd_3894s() {
         "fetch_global_init.js",
     );
     assert!(
-        ops_have_hostcall(&ops, "net:fetch"),
-        "fetch(url, init) must lower to the native net:fetch hostcall"
+        !ops_have_hostcall(&ops, "net:fetch"),
+        "fetch(url, init) must invoke the live function value"
     );
     assert_eq!(
         fetch_arg_count(&ops),
@@ -9455,16 +9462,17 @@ fn http_request_with_callback_forwards_to_net_client_request_bd_3894s() {
     );
 }
 
-/// The native Fetch hostcall settles its own Promise with a Response or an
+/// The native Fetch value settles its own Promise with a Response or an
 /// ordinary rejection. Lowering must not synthesize a promise:resolve wrapper
 /// around the legacy request result.
 #[test]
 fn fetch_global_returns_native_promise_bd_3894s() {
     let ops = lower_script_source_ops("fetch('http://127.0.0.1:9/');\n", "fetch_global_promise.js");
     assert!(
-        ops_have_hostcall(&ops, "net:fetch"),
-        "fetch must select the native Promise-producing hostcall"
+        !ops_have_hostcall(&ops, "net:fetch"),
+        "fetch must resolve its native or replaced callable value"
     );
+    assert_eq!(fetch_arg_count(&ops), Some(1));
     assert!(
         !ops_have_hostcall(&ops, "promise:resolve"),
         "fetch must not synthesize a promise:resolve wrapper"
@@ -9472,28 +9480,20 @@ fn fetch_global_returns_native_promise_bd_3894s() {
 }
 
 /// A user-shadowed `fetch` (`const fetch = ...`) stays a local function. The
-/// direct-call recognizer must not turn that binding into a network egress.
+/// live call must not turn that binding into a network egress.
 #[test]
 fn shadowed_fetch_does_not_lower_bd_3894s() {
-    let callee = Expression::Identifier("fetch".to_string());
-
-    // Unshadowed: the bare global selects the native Fetch hostcall.
-    let unshadowed: BTreeMap<String, BindingId> = BTreeMap::new();
-    assert_eq!(
-        fetch_builtin_call_capability(&callee, &unshadowed),
-        Some("net:fetch"),
-        "an unshadowed bare `fetch` must select the native net:fetch hostcall"
+    let ops = lower_script_source_ops(
+        "const fetch = value => value; fetch('local');",
+        "shadowed_fetch.js",
     );
-
-    // Shadowed by a user binding in scope: NOT recognized — this is the gate
-    // that prevents a false egress proof for the user's own `fetch`.
-    let mut shadowed: BTreeMap<String, BindingId> = BTreeMap::new();
-    shadowed.insert("fetch".to_string(), 0);
-    assert_eq!(
-        fetch_builtin_call_capability(&callee, &shadowed),
-        None,
-        "a user-shadowed `fetch` binding must not be recognized as a network egress"
+    assert!(
+        !ops_have_hostcall(&ops, "net:fetch") && !ops_have_hostcall(&ops, "net:request"),
+        "a user-shadowed fetch must not become a network egress"
     );
+    assert!(!ops.iter().any(|op| matches!(op,
+        Ir1Op::LoadName { name, .. } if name == "fetch")));
+    assert_eq!(fetch_arg_count(&ops), Some(1));
 }
 
 /// bd-1xl17.d / bd-15w28 (9bdb551a2, 36688c671): `require('fs').readFileSync(path, 'utf8')`

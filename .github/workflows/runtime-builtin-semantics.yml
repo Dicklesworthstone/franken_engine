@@ -264,6 +264,8 @@ jobs:
             --test regexp_surrogate_pair_quantifier_bd_9vouw_156 \
             --test builtin_brands_bd_9vouw_150 \
             --test script_global_declarations \
+            --test global_functions_parseint_bd_n5lhl \
+            --test util_module_bd_9vouw_109 \
             --test ir_contract_integration \
             --test ir_contract_enrichment_integration \
             --test module_namespace_to_string_tag_bd_9vouw_399 \

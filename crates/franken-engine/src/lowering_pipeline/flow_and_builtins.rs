@@ -7165,32 +7165,6 @@ pub(super) fn http_named_import_call_capability(
     .find(|&capability| binding_lookup.contains_key(&http_named_import_sentinel(name, capability)))
 }
 
-/// bd-3894s (http leg, fetch global): capability for a bare `fetch(url)` call —
-/// the WHATWG/Node global HTTP entry point. Like the timer/global-function
-/// builtins it is invoked as a bare identifier (not a member access), so it is
-/// recognized here rather than by the http member-call recognizer
-/// [`http_builtin_call_capability`]. Fetch remains an external
-/// `net:request` egress surface; it is intentionally separate from the
-/// hermetic plain-HTTP facade. Returns `None` when `fetch` is
-/// shadowed by a user binding in scope (e.g. `const fetch = ...`), so a local
-/// `fetch` is never reinterpreted as the host egress — the fail-closed shadowing
-/// gate shared with [`timer_builtin_call_capability`].
-pub(super) fn fetch_builtin_call_capability(
-    callee: &Expression,
-    binding_lookup: &BTreeMap<String, BindingId>,
-) -> Option<&'static str> {
-    let Expression::Identifier(name) = callee else {
-        return None;
-    };
-    if is_lexically_shadowed(binding_lookup, name) {
-        return None;
-    }
-    match name.as_str() {
-        "fetch" => Some("net:fetch"),
-        _ => None,
-    }
-}
-
 /// bd-201vt: the *async callback* analogue of [`fs_builtin_call_capability`].
 /// Recognizes the idiomatic Node callback forms
 ///   * inline:  `require('fs').readFile(path, cb)` / `.writeFile(path, data, cb)`
@@ -8189,13 +8163,10 @@ pub(super) fn timer_builtin_call_capability(
     }
 }
 
-/// Capability for a bare global function-builtin call (`parseInt("42")`,
-/// `parseFloat("3.5")`, `isNaN(x)`, `isFinite(x)`, `String(value)`). These
-/// standard globals have no binding on the eval scope, so — like the
-/// timer/error interceptions — recognize the bare identifier callee and
-/// route to the canonical `builtin:<name>` hostcall. Returns `None` when the
-/// name is shadowed by a user binding in scope, so a local declaration is never
-/// reinterpreted as the host builtin (bd-n5lhl, bd-wgezf).
+/// Capability for the remaining lowering-only constructor calls, such as
+/// `String(value)`. Ordinary global functions resolve their mutable realm
+/// bindings before evaluating arguments; their saved native values enforce
+/// the same hostcall capability when called.
 pub(super) fn global_function_call_capability(
     callee: &Expression,
     binding_lookup: &BTreeMap<String, BindingId>,
@@ -8203,7 +8174,9 @@ pub(super) fn global_function_call_capability(
     let Expression::Identifier(name) = callee else {
         return None;
     };
-    if is_lexically_shadowed(binding_lookup, name) {
+    if is_lexically_shadowed(binding_lookup, name)
+        || GLOBAL_FUNCTION_VALUE_NAMES.contains(&name.as_str())
+    {
         return None;
     }
     global_function_capability(name.as_str())
@@ -8288,16 +8261,19 @@ pub(super) fn static_member_value_capability(
 /// methods exercise.
 pub(crate) const JSON_VALUE_CAPABILITY: &str = "builtin:static-value:JSON";
 
-pub(super) fn global_function_value_capability(name: &str) -> Option<String> {
-    if !GLOBAL_FUNCTION_VALUE_NAMES.contains(&name) {
-        return None;
-    }
-    global_function_capability(name).map(|tag| format!("{STATIC_VALUE_CAPABILITY_PREFIX}{tag}"))
+/// Pure global-function value retrieval declares Builtin-class authority,
+/// matching the native value factories. Invocation of a saved native value
+/// separately enforces its exact capability, including network authority for
+/// fetch; retrieving that value must not introduce a network effect boundary.
+pub(super) fn runtime_global_function_capability(name: &str) -> Option<&'static str> {
+    GLOBAL_FUNCTION_VALUE_NAMES
+        .contains(&name)
+        .then_some("builtin")
 }
 
-/// Bare global functions dispatched as slot-0 `builtin:*` hostcalls. Shared by
-/// call-site interception above and by the runtime's first-class global
-/// function values (bd-9vouw.17).
+/// Capability tags for canonical callable globals. Shared by the remaining
+/// constructor lowering paths and the runtime's first-class global function
+/// values (bd-9vouw.17).
 pub(crate) fn global_function_capability(name: &str) -> Option<&'static str> {
     match name {
         "fetch" => Some("net:fetch"),
@@ -8995,6 +8971,10 @@ pub(super) fn classify_ir1_op(
                 .map(|_| CapabilityTag("timer".to_string()))
                 .or_else(|| {
                     has_mutable_static_builtins(name).then(|| CapabilityTag("builtin".to_string()))
+                })
+                .or_else(|| {
+                    runtime_global_function_capability(name)
+                        .map(|tag| CapabilityTag(tag.to_string()))
                 })
                 .or_else(|| (name == "console").then(|| CapabilityTag("console".to_string())));
             (EffectBoundary::ReadEffect, capability, None)

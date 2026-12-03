@@ -15291,6 +15291,9 @@ fn lower_ir2_to_ir3_with_input_hash(
                     if has_mutable_static_builtins(name) {
                         required_capabilities.insert("builtin".to_string());
                     }
+                    if let Some(capability) = runtime_global_function_capability(name) {
+                        required_capabilities.insert(capability.to_string());
+                    }
                     if name == "console" {
                         required_capabilities.insert("console".to_string());
                     }
@@ -16644,8 +16647,8 @@ fn required_effect_for_ambient_authority(
             _ => None,
         },
         "require" => Some(EffectKind::FsRead), // Node.js require
-        // This identifier resolves only to the registered native factory
-        // (or a lexical guest binding). It grants no network authority.
+        // Reading the live realm binding (or a lexical guest binding) is
+        // pure. Calling its native value separately checks network authority.
         "fetch" => None,
         "process" => match member_property {
             // Environment VARIABLE VALUE reads (`process.env`, then `.SECRET`).
@@ -19521,18 +19524,14 @@ fn lower_expression_to_ir1_inner(
                     name,
                 )?;
                 ops.push(Ir1Op::LoadBinding { binding_id });
-            } else if let Some(capability) = global_function_value_capability(name) {
-                // bd-9vouw.17: `parseInt` & co. (and `JSON`) read as values
-                // materialize through a declared pure factory hostcall.
-                ops.push(Ir1Op::HostCall {
-                    capability,
-                    arg_count: 0,
-                });
             } else {
                 // An unresolvable ECMAScript Reference is not a synthetic lexical
                 // binding. Resolve it dynamically so a global created by an
                 // earlier sloppy assignment (or injected by the realm) remains
                 // visible, while a genuinely missing ordinary read throws.
+                // Standard global functions also use this path: replacing,
+                // deleting, or installing an accessor on globalThis.parseInt
+                // must affect both the bare name and calls through that name.
                 ops.push(Ir1Op::LoadName {
                     name: name.clone(),
                     allow_missing: false,
@@ -21986,35 +21985,6 @@ fn lower_expression_to_ir1_inner(
                     return Ok(());
                 }
             }
-            if let Some(capability) = fetch_builtin_call_capability(callee, binding_lookup) {
-                // Fetch owns its Promise completion; the native adapter shares
-                // the authorized network effect and builds a buffered Response.
-                // Evaluate every supplied argument, including ignored extras.
-                let arg_count = arguments.len();
-                if arg_count > u32::MAX as usize {
-                    return Err(LoweringPipelineError::TooManyArguments {
-                        count: arg_count,
-                        max: u32::MAX as usize,
-                    });
-                }
-                for arg in arguments {
-                    lower_expression_to_ir1(
-                        arg,
-                        ops,
-                        bindings,
-                        binding_lookup,
-                        binding_index,
-                        root_scope_id,
-                        label_counter,
-                        span_table,
-                    )?;
-                }
-                ops.push(Ir1Op::HostCall {
-                    capability: capability.to_string(),
-                    arg_count: arg_count as u32,
-                });
-                return Ok(());
-            }
             if let Some(capability) = reflect_builtin_call_capability(callee, binding_lookup) {
                 // `Reflect.has/get/set/deleteProperty/apply/construct/ownKeys(...)`
                 // — the `Reflect` global has no eval-scope binding; route the
@@ -22263,11 +22233,11 @@ fn lower_expression_to_ir1_inner(
                 return Ok(());
             }
             if let Some(capability) = global_function_call_capability(callee, binding_lookup) {
-                // Bare global function builtins (`parseInt`/`parseFloat`/`isNaN`/
-                // `isFinite`) have no eval-scope binding; dispatch them as host
-                // calls (bd-n5lhl), using the lowering-only builtin convention —
-                // the handlers read arguments from `args.start` with no receiver
-                // placeholder, so arg_count is exactly `arguments.len()`.
+                // Remaining constructor conversions such as `String(value)`
+                // use the lowering-only builtin convention. Ordinary global
+                // functions take the live callee path below. The handlers
+                // read from `args.start` without a receiver placeholder, so
+                // arg_count is exactly `arguments.len()`.
                 let arg_count = arguments.len();
                 if arg_count > u32::MAX as usize {
                     return Err(LoweringPipelineError::TooManyArguments {

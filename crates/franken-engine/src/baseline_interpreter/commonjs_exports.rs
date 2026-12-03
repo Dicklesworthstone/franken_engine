@@ -14,13 +14,23 @@ impl InterpreterCore {
         specifier: &str,
         statements: &mut [Statement],
     ) -> Result<(), InterpreterError> {
+        const CJS_SCAN_NODES_PER_WORK_UNIT: u64 = 64;
         let mut seen = BTreeSet::new();
         let mut temporary_bytes = 0u64;
+        let mut scan_steps = 0u64;
         let mut refusal = None;
         let scan = visit_commonjs_export_names(statements, |event| {
             let outcome = (|| {
                 let expression = match event {
-                    CommonJsExportScan::Step => return self.json_charge_work(),
+                    CommonJsExportScan::Step => {
+                        let charge = scan_steps % CJS_SCAN_NODES_PER_WORK_UNIT == 0;
+                        scan_steps = scan_steps.saturating_add(1);
+                        return if charge {
+                            self.json_charge_work()
+                        } else {
+                            Ok(())
+                        };
+                    }
                     CommonJsExportScan::ReserveScratch(bytes) => {
                         return self.json_reserve_temporary(bytes);
                     }

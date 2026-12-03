@@ -183,9 +183,10 @@ pub(crate) fn visit_commonjs_export_names(
             self.event(CommonJsExportScan::Step)?;
             if let BindingPattern::ArrayPattern(elements) = pattern {
                 for element in elements {
-                    self.event(CommonJsExportScan::Step)?;
                     if let Some(element) = element {
                         self.pattern(element)?;
+                    } else {
+                        self.event(CommonJsExportScan::Step)?;
                     }
                 }
                 return Ok(());
@@ -199,9 +200,10 @@ pub(crate) fn visit_commonjs_export_names(
                 Expression::Binary { .. } => return self.binary_expression(expression),
                 Expression::ArrayLiteral(elements) => {
                     for element in elements {
-                        self.event(CommonJsExportScan::Step)?;
                         if let Some(element) = element {
                             self.expression(element)?;
+                        } else {
+                            self.event(CommonJsExportScan::Step)?;
                         }
                     }
                     return Ok(());

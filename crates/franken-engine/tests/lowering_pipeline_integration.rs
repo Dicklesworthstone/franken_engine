@@ -2578,11 +2578,30 @@ fn iterator_close_reason_serde_roundtrip() {
 
 #[test]
 fn for_in_for_of_ir2_has_read_effect_for_iteration_ops() {
-    let ir0 = for_of_ir0(Some(VariableDeclarationKind::Let));
-    let ir1 = lower_ir0_to_ir1(&ir0).expect("ir1");
-    let ir2 = lower_ir1_to_ir2(&ir1.module).expect("ir2");
-    // All iteration ops should have ReadEffect classification.
-    let iteration_effects: Vec<_> = ir2
+    // `for..in` property enumeration retains ReadEffect classification.
+    let for_in_ir1 =
+        lower_ir0_to_ir1(&for_in_ir0(Some(VariableDeclarationKind::Let))).expect("for-in ir1");
+    let for_in_ir2 = lower_ir1_to_ir2(&for_in_ir1.module).expect("for-in ir2");
+    let for_in_effects: Vec<_> = for_in_ir2
+        .module
+        .ops
+        .iter()
+        .filter(|op| matches!(op.inner, Ir1Op::ForInInit | Ir1Op::ForInNext { .. }))
+        .map(|op| op.effect)
+        .collect();
+    assert!(!for_in_effects.is_empty());
+    for effect in &for_in_effects {
+        assert_eq!(*effect, EffectBoundary::ReadEffect);
+    }
+
+    // Synchronous `for..of` iterator protocol ops transfer labeled values
+    // inside the interpreter rather than acting as external egress sinks
+    // (commit 7461a931c), so IR2 classifies them as Pure while retaining
+    // provenance across callback/receiver/completion boundaries.
+    let for_of_ir1 =
+        lower_ir0_to_ir1(&for_of_ir0(Some(VariableDeclarationKind::Let))).expect("for-of ir1");
+    let for_of_ir2 = lower_ir1_to_ir2(&for_of_ir1.module).expect("for-of ir2");
+    let for_of_effects: Vec<_> = for_of_ir2
         .module
         .ops
         .iter()
@@ -2594,8 +2613,8 @@ fn for_in_for_of_ir2_has_read_effect_for_iteration_ops() {
         })
         .map(|op| op.effect)
         .collect();
-    assert!(!iteration_effects.is_empty());
-    for effect in &iteration_effects {
-        assert_eq!(*effect, EffectBoundary::ReadEffect);
+    assert!(!for_of_effects.is_empty());
+    for effect in &for_of_effects {
+        assert_eq!(*effect, EffectBoundary::Pure);
     }
 }

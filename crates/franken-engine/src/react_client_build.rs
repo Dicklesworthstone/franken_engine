@@ -2935,8 +2935,11 @@ fn execute_ssr_module_graph(
             )
         })?;
 
-    let installed =
-        ExecutionModuleResolver::new(&resolved_entry.module.record.id, Arc::new(resolver), policy);
+    let installed = ExecutionModuleResolver::new_replayable(
+        &resolved_entry.module.record.id,
+        Arc::new(resolver),
+        policy.as_ref().clone(),
+    );
     let orchestrator_config = OrchestratorConfig {
         parse_goal: ParseGoal::Module,
         auto_size_register_window: true,

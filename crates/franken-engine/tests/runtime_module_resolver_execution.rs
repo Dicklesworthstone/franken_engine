@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 //! Execute delivered module graphs through both real interpreter lanes.
 
+#[path = "runtime_module_resolver_execution/replay.rs"]
+mod replay;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2684,7 +2687,7 @@ fn standalone_delivered_typed_entry_keeps_prepared_bytes_without_leaking_authori
 }
 
 #[test]
-fn standalone_delivered_typed_failure_does_not_publish_a_source_only_replay_context() {
+fn standalone_delivered_typed_failure_retains_authenticated_replay_inputs() {
     let source_text = r#"
 hostcall<"console:log">("delivered prefix", hostcall<"builtin:JsonParse">("7"));
 throw "delivered failure";
@@ -2708,10 +2711,16 @@ throw "delivered failure";
                 .collect::<Vec<_>>(),
             ["delivered prefix 7"]
         );
-        assert!(
-            engine.last_failed_execution_replay_context().is_none(),
-            "source-only replay cannot reproduce authenticated delivered annotations"
-        );
+        let context = engine
+            .last_failed_execution_replay_context()
+            .expect("a delivered failure retains its exact authenticated source contract");
+        let delivered = context
+            .delivered_modules
+            .as_ref()
+            .expect("prepared source cannot use filesystem-only replay");
+        assert_eq!(delivered.entry, source);
+        assert!(delivered.policy.is_some());
+        assert!(context.imported_module_hashes.is_empty());
 
         let mut ordinary = package();
         ordinary.source = source_text.to_string();
@@ -2725,6 +2734,14 @@ throw "delivered failure";
                 .last_failed_execution_replay_context()
                 .is_some(),
             "ordinary source replay re-normalizes its own typed call sites"
+        );
+        assert!(
+            ordinary_engine
+                .last_failed_execution_replay_context()
+                .unwrap()
+                .delivered_modules
+                .is_none(),
+            "ordinary filesystem replay keeps its existing source contract"
         );
     }
 }

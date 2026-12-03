@@ -2460,7 +2460,7 @@ struct PreparedEvalSource {
     parse_goal: ParseGoal,
     preparsed_syntax_tree: Option<ast::SyntaxTree>,
     source_ingestion: SourceIngestionSummary,
-    typed_hostcall_capabilities: Vec<String>,
+    typed_hostcall_annotations: Option<Vec<lowering_pipeline::TypedHostcallAnnotation>>,
     trace_id: String,
     decision_id: String,
     policy_id: String,
@@ -2512,18 +2512,17 @@ fn prepare_eval_source(source: &str, trace_scope: &str) -> EvalResult<PreparedEv
     })?;
     let (parse_goal, preparsed_syntax_tree) =
         infer_parse_goal_with_tree(prepared.prepared_source.as_str());
-    let typed_hostcall_capabilities = prepared
+    let typed_hostcall_annotations = prepared
         .normalization_output
         .as_ref()
-        .map(|out| out.ordered_hostcall_capabilities.clone())
-        .unwrap_or_default();
+        .map(|out| out.typed_hostcall_annotations.clone());
 
     Ok(PreparedEvalSource {
         prepared_source: prepared.prepared_source,
         parse_goal,
         preparsed_syntax_tree,
         source_ingestion: prepared.source_ingestion,
-        typed_hostcall_capabilities,
+        typed_hostcall_annotations,
         trace_id,
         decision_id,
         policy_id,
@@ -2709,7 +2708,7 @@ fn compile_prepared_eval_source(
     .with_host_io_exception_provenance(
         frankenengine_extension_host::host_io::HostIoExceptionProvenance::ProviderInternal,
     )
-    .with_typed_hostcall_capabilities(prepared.typed_hostcall_capabilities);
+    .with_typed_hostcall_annotations(prepared.typed_hostcall_annotations);
     let ir0 =
         Ir0Module::from_syntax_tree_with_source(syntax_tree, "<eval>", &prepared.prepared_source);
     let lowering_output = lower_ir0_to_ir3(&ir0, &lowering_context)

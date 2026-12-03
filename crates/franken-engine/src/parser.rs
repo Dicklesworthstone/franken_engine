@@ -2347,6 +2347,33 @@ impl FunctionSourceMap {
         ))
     }
 
+    /// Exact call-site provenance on the successful parse path. The source
+    /// entry point has already indexed line terminators, including the empty
+    /// index of a single-line program; do not rescan the whole source for
+    /// every call in that common case.
+    fn call_span_of_slice(&self, slice: &str) -> Option<SourceSpan> {
+        let original = self.original.as_ref()?;
+        let slice = slice.trim();
+        let last_char = slice.chars().next_back()?;
+        let start = slice.as_ptr() as usize;
+        let start_offset = self.offset_of(start)?;
+        let end_offset = self.offset_of(start + slice.len() - last_char.len_utf8())?
+            + last_char.len_utf8();
+        original.get(start_offset..end_offset)?;
+        let (start_line, start_column) =
+            source_position_at_offset(start_offset, &self.line_terminators);
+        let (end_line, end_column) =
+            source_position_at_offset(end_offset, &self.line_terminators);
+        Some(SourceSpan::new(
+            start_offset as u64,
+            end_offset as u64,
+            start_line,
+            start_column,
+            end_line,
+            end_column,
+        ))
+    }
+
     /// Resolve the exact 1-based `(line, column)` (UTF-16 code-unit column)
     /// of the first non-whitespace token of `slice` in the original source
     /// (`bd-9vouw.502`).
@@ -10543,6 +10570,7 @@ fn try_parse_postfix(
         Call {
             args_src: &'a str,
             open_paren_slice: &'a str,
+            call_src: &'a str,
             optional: bool,
         },
         ComputedMember {
@@ -10670,6 +10698,7 @@ fn try_parse_postfix(
             links.push(PeeledLink::Call {
                 args_src,
                 open_paren_slice,
+                call_src: cur,
                 optional,
             });
             end = callee_src.len();
@@ -10961,6 +10990,7 @@ fn try_parse_postfix(
             PeeledLink::Call {
                 args_src,
                 open_paren_slice,
+                call_src,
                 optional,
             } => {
                 let diagnostic_site = context
@@ -10989,18 +11019,23 @@ fn try_parse_postfix(
                         )));
                     }
                 }
+                // Capability annotations belong to this exact call, not its
+                // enclosing statement (which may contain several hostcalls).
+                // Native factories without source provenance keep None; a
+                // coincidentally equal statement span cannot authorize them.
+                let call_span = context.function_sources.call_span_of_slice(call_src);
                 current = if optional {
                     Expression::OptionalCall {
                         callee: Box::new(current),
                         arguments,
-                        span: Some(*span),
+                        span: call_span,
                         diagnostic_site,
                     }
                 } else {
                     Expression::Call {
                         callee: Box::new(current),
                         arguments,
-                        span: Some(*span),
+                        span: call_span,
                         diagnostic_site,
                     }
                 };

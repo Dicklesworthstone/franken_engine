@@ -4703,7 +4703,7 @@ impl ExecutionOrchestrator {
     ) -> Result<PreparedLoweringOutput, OrchestratorError> {
         let source_label = format!("ext:{}", package.extension_id);
         let effective_source_label = package.source_file.as_deref().unwrap_or(&source_label);
-        let (source_ingestion, parse_source, typed_hostcall_capabilities) =
+        let (source_ingestion, parse_source, typed_hostcall_annotations) =
             if self.module_resolver.is_some() {
                 // Resolver records already carry prepared JavaScript. Their ids
                 // are identities, even if one ends in `.ts`; never normalize
@@ -4719,7 +4719,7 @@ impl ExecutionOrchestrator {
                         ..SourceIngestionSummary::default()
                     },
                     package.source.clone(),
-                    Vec::new(),
+                    None,
                 )
             } else {
                 let prepared = prepare_source_entry_for_public_entrypoints(
@@ -4732,8 +4732,7 @@ impl ExecutionOrchestrator {
                 let typed_caps = prepared
                     .normalization_output
                     .as_ref()
-                    .map(|out| out.ordered_hostcall_capabilities.clone())
-                    .unwrap_or_default();
+                    .map(|out| out.typed_hostcall_annotations.clone());
                 (
                     prepared.source_ingestion,
                     prepared.prepared_source,
@@ -4837,7 +4836,7 @@ impl ExecutionOrchestrator {
         let lowering_ctx = LoweringContext::new(trace_id, decision_id, &self.config.policy_id)
             .with_ambient_authority_grant(self.ambient_authority_grant)
             .with_host_io_exception_provenance(host_io_exception_provenance)
-            .with_typed_hostcall_capabilities(typed_hostcall_capabilities);
+            .with_typed_hostcall_annotations(typed_hostcall_annotations);
         let lowering_ctx = if commonjs_entry {
             lowering_ctx.with_authenticated_commonjs_runtime_bindings()
         } else {

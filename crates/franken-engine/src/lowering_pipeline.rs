@@ -185,10 +185,20 @@ fn global_object_alias_sentinel(name: &str) -> String {
     format!("{LEXICAL_BINDING_SENTINEL_PREFIX}\0global-object-alias\0{name}")
 }
 
+/// A typed hostcall's exact byte range in the normalized JavaScript source.
+/// Both bounds are required: nested calls can start at the same offset, and
+/// source-order queues cannot distinguish annotated calls from guest calls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypedHostcallAnnotation {
+    pub start_offset: u64,
+    pub end_offset: u64,
+    pub capability: String,
+}
+
 #[derive(Default)]
 struct ActiveTypedHostcallState {
-    by_callee_ptr: BTreeMap<usize, String>,
-    fallback_queue: std::collections::VecDeque<String>,
+    annotations: Option<BTreeMap<(u64, u64), String>>,
+    unmatched_sites: BTreeSet<(u64, u64)>,
 }
 
 thread_local! {
@@ -196,443 +206,145 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-struct ActiveTypedHostcallGuard {
-    installed: bool,
-}
+struct ActiveTypedHostcallGuard;
 
 impl ActiveTypedHostcallGuard {
-    fn install(statements: &[Statement], capabilities: &[String]) -> Self {
-        if capabilities.is_empty() {
-            return Self { installed: false };
-        }
-        let state = collect_lexical_typed_hostcalls(statements, capabilities);
+    fn install(
+        statements: &[Statement],
+        annotations: Option<&[TypedHostcallAnnotation]>,
+    ) -> Result<Self, LoweringPipelineError> {
+        let annotations = annotations
+            .map(|annotations| {
+                let mut sites = BTreeMap::new();
+                for annotation in annotations {
+                    let key = (annotation.start_offset, annotation.end_offset);
+                    if key.0 >= key.1
+                        || sites.insert(key, annotation.capability.clone()).is_some()
+                    {
+                        return Err(LoweringPipelineError::TypedHostcallContract {
+                            detail: "duplicate or invalid typed hostcall source range".to_string(),
+                            span: None,
+                        });
+                    }
+                }
+                Ok(sites)
+            })
+            .transpose()?;
+        // Push even a JavaScript/empty context. Nested lowering must never
+        // borrow authority from an enclosing TypeScript source unit.
         ACTIVE_TYPED_HOSTCALL_CAPABILITIES.with(|stack| {
-            stack.borrow_mut().push(state);
+            stack.borrow_mut().push(ActiveTypedHostcallState {
+                annotations,
+                unmatched_sites: BTreeSet::new(),
+            });
         });
-        Self { installed: true }
+        let guard = Self;
+        guard.validate_sites(statements)?;
+        Ok(guard)
+    }
+
+    fn validate_sites(&self, statements: &[Statement]) -> Result<(), LoweringPipelineError> {
+        let has_annotations = ACTIVE_TYPED_HOSTCALL_CAPABILITIES.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            let state = stack.last_mut().expect("typed hostcall guard is installed");
+            state.unmatched_sites = state
+                .annotations
+                .as_ref()
+                .map(|sites| sites.keys().copied().collect())
+                .unwrap_or_default();
+            !state.unmatched_sites.is_empty()
+        });
+        if !has_annotations {
+            return Ok(());
+        }
+
+        // Reuse the exhaustive syntax walk, including function bodies and
+        // binding defaults. Shadowing is intentionally decided by the real
+        // lexical lowering environment, not a second scope approximation.
+        let search = with_statement::Search {
+            statement: |_| false,
+            expression: |expression| {
+                if let Expression::Call {
+                    callee,
+                    span: Some(span),
+                    ..
+                } = expression
+                    && matches!(callee.as_ref(), Expression::Identifier(name) if name == "hostcall")
+                {
+                    ACTIVE_TYPED_HOSTCALL_CAPABILITIES.with(|stack| {
+                        if let Some(state) = stack.borrow_mut().last_mut() {
+                            state
+                                .unmatched_sites
+                                .remove(&(span.start_offset, span.end_offset));
+                        }
+                    });
+                }
+                false
+            },
+        };
+        for statement in statements {
+            search.in_statement(statement);
+        }
+
+        ACTIVE_TYPED_HOSTCALL_CAPABILITIES.with(|stack| {
+            let stack = stack.borrow();
+            let state = stack.last().expect("typed hostcall guard is installed");
+            match state.unmatched_sites.first() {
+                Some((start, end)) => Err(LoweringPipelineError::TypedHostcallContract {
+                    detail: format!(
+                        "typed hostcall annotation at bytes {start}..{end} has no matching direct source call"
+                    ),
+                    span: None,
+                }),
+                None => Ok(()),
+            }
+        })
     }
 }
 
 impl Drop for ActiveTypedHostcallGuard {
     fn drop(&mut self) {
-        if self.installed {
-            ACTIVE_TYPED_HOSTCALL_CAPABILITIES.with(|stack| {
-                let _ = stack.borrow_mut().pop();
+        ACTIVE_TYPED_HOSTCALL_CAPABILITIES.with(|stack| {
+            let _ = stack.borrow_mut().pop();
+        });
+    }
+}
+
+fn active_typed_hostcall_capability(
+    span: Option<SourceSpan>,
+) -> Result<Option<String>, LoweringPipelineError> {
+    ACTIVE_TYPED_HOSTCALL_CAPABILITIES.with(|stack| {
+        let stack = stack.borrow();
+        let Some(annotations) = stack.last().and_then(|state| state.annotations.as_ref()) else {
+            return Ok(None);
+        };
+        let capability = span
+            .and_then(|span| annotations.get(&(span.start_offset, span.end_offset)))
+            .ok_or_else(|| LoweringPipelineError::TypedHostcallContract {
+                detail: "hostcall invocation missing capability annotation".to_string(),
+                span,
+            })?;
+        if capability.is_empty() {
+            return Err(LoweringPipelineError::TypedHostcallContract {
+                detail: "capability annotation cannot be empty".to_string(),
+                span,
             });
         }
-    }
-}
-
-fn take_active_typed_hostcall_capability(callee: &Expression) -> Option<String> {
-    let ptr = std::ptr::from_ref(callee) as usize;
-    ACTIVE_TYPED_HOSTCALL_CAPABILITIES.with(|stack| {
-        let mut stack = stack.borrow_mut();
-        let state = stack.last_mut()?;
-        state
-            .by_callee_ptr
-            .remove(&ptr)
-            .or_else(|| state.fallback_queue.pop_front())
+        if !capability
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
+        {
+            return Err(LoweringPipelineError::TypedHostcallContract {
+                detail: format!(
+                    "capability annotation `{capability}` is invalid; only [A-Za-z0-9._:-] are allowed"
+                ),
+                span,
+            });
+        }
+        // A source call may be cloned by a semantics-preserving rewrite.
+        // Lookup is immutable so lowering order never reassigns authority.
+        Ok(Some(capability.clone()))
     })
-}
-
-fn collect_lexical_typed_hostcalls(
-    statements: &[Statement],
-    capabilities: &[String],
-) -> ActiveTypedHostcallState {
-    struct LexicalHostcallCollector<'a> {
-        capabilities: &'a [String],
-        cursor: usize,
-        shadow_depth: usize,
-        by_callee_ptr: BTreeMap<usize, String>,
-    }
-
-    impl<'a> LexicalHostcallCollector<'a> {
-        fn scope_declares_hostcall_statements(stmts: &[Statement]) -> bool {
-            stmts.iter().any(|stmt| match stmt {
-                Statement::Import(import) => import.clause.binding_names().contains(&"hostcall"),
-                Statement::VariableDeclaration(vd) => vd
-                    .declarations
-                    .iter()
-                    .any(|d| d.pattern.binding_names().contains(&"hostcall")),
-                Statement::FunctionDeclaration(f) => f.name.as_deref() == Some("hostcall"),
-                Statement::ClassDeclaration(c) => c.name.as_deref() == Some("hostcall"),
-                _ => false,
-            })
-        }
-
-        fn visit_statements(&mut self, stmts: &[Statement]) {
-            let declares = Self::scope_declares_hostcall_statements(stmts);
-            if declares {
-                self.shadow_depth += 1;
-            }
-            for stmt in stmts {
-                self.visit_statement(stmt);
-            }
-            if declares {
-                self.shadow_depth -= 1;
-            }
-        }
-
-        fn visit_statement(&mut self, stmt: &Statement) {
-            match stmt {
-                Statement::Import(_) | Statement::Break(_) | Statement::Continue(_) => {}
-                Statement::Export(export) => {
-                    if let ExportKind::Default(expr) = &export.kind {
-                        self.visit_expression(expr);
-                    }
-                }
-                Statement::VariableDeclaration(vd) => {
-                    for d in &vd.declarations {
-                        self.visit_pattern(&d.pattern);
-                        if let Some(init) = &d.initializer {
-                            self.visit_expression(init);
-                        }
-                    }
-                }
-                Statement::Expression(s) => self.visit_expression(&s.expression),
-                Statement::Block(b) => self.visit_statements(&b.body),
-                Statement::If(s) => {
-                    self.visit_expression(&s.condition);
-                    self.visit_statement(&s.consequent);
-                    if let Some(alt) = &s.alternate {
-                        self.visit_statement(alt);
-                    }
-                }
-                Statement::For(s) => {
-                    let init_declares = s.init.as_deref().is_some_and(|init| {
-                        matches!(init, Statement::VariableDeclaration(vd)
-                            if vd.declarations.iter().any(|d| d.pattern.binding_names().contains(&"hostcall")))
-                    });
-                    if init_declares {
-                        self.shadow_depth += 1;
-                    }
-                    if let Some(init) = &s.init {
-                        self.visit_statement(init);
-                    }
-                    if let Some(cond) = &s.condition {
-                        self.visit_expression(cond);
-                    }
-                    if let Some(upd) = &s.update {
-                        self.visit_expression(upd);
-                    }
-                    self.visit_statement(&s.body);
-                    if init_declares {
-                        self.shadow_depth -= 1;
-                    }
-                }
-                Statement::While(s) => {
-                    self.visit_expression(&s.condition);
-                    self.visit_statement(&s.body);
-                }
-                Statement::With(s) => {
-                    self.visit_expression(&s.object);
-                    self.visit_statement(&s.body);
-                }
-                Statement::DoWhile(s) => {
-                    self.visit_statement(&s.body);
-                    self.visit_expression(&s.condition);
-                }
-                Statement::Return(s) => {
-                    if let Some(arg) = &s.argument {
-                        self.visit_expression(arg);
-                    }
-                }
-                Statement::Throw(s) => self.visit_expression(&s.argument),
-                Statement::TryCatch(s) => {
-                    self.visit_statements(&s.block.body);
-                    if let Some(handler) = &s.handler {
-                        let catches_hostcall = handler.parameter.as_deref() == Some("hostcall");
-                        if catches_hostcall {
-                            self.shadow_depth += 1;
-                        }
-                        self.visit_statements(&handler.body.body);
-                        if catches_hostcall {
-                            self.shadow_depth -= 1;
-                        }
-                    }
-                    if let Some(fin) = &s.finalizer {
-                        self.visit_statements(&fin.body);
-                    }
-                }
-                Statement::Switch(s) => {
-                    self.visit_expression(&s.discriminant);
-                    for case in &s.cases {
-                        if let Some(test) = &case.test {
-                            self.visit_expression(test);
-                        }
-                        self.visit_statements(&case.consequent);
-                    }
-                }
-                Statement::FunctionDeclaration(f) => {
-                    self.visit_function(f.name.as_deref(), &f.params, &f.body.body);
-                }
-                Statement::ClassDeclaration(c) => {
-                    self.visit_class(c.name.as_deref(), c.super_class.as_deref(), &c.body);
-                }
-                Statement::ForIn(s) => {
-                    let binds = s.binding.binding_names().contains(&"hostcall");
-                    if binds {
-                        self.shadow_depth += 1;
-                    }
-                    self.visit_pattern(&s.binding);
-                    self.visit_expression(&s.object);
-                    self.visit_statement(&s.body);
-                    if binds {
-                        self.shadow_depth -= 1;
-                    }
-                }
-                Statement::ForOf(s) => {
-                    let binds = s.binding.binding_names().contains(&"hostcall");
-                    if binds {
-                        self.shadow_depth += 1;
-                    }
-                    self.visit_pattern(&s.binding);
-                    self.visit_expression(&s.iterable);
-                    self.visit_statement(&s.body);
-                    if binds {
-                        self.shadow_depth -= 1;
-                    }
-                }
-                Statement::Labeled(s) => self.visit_statement(&s.body),
-            }
-        }
-
-        fn visit_expression(&mut self, expr: &Expression) {
-            match expr {
-                Expression::New {
-                    callee, arguments, ..
-                } => {
-                    self.visit_expression(callee);
-                    for arg in arguments {
-                        self.visit_expression(arg);
-                    }
-                }
-                Expression::Call { .. }
-                | Expression::OptionalCall { .. }
-                | Expression::Member { .. }
-                | Expression::OptionalMember { .. } => {
-                    let mut side_nodes: Vec<&Expression> = Vec::new();
-                    let mut current = expr;
-                    loop {
-                        match current {
-                            Expression::Call {
-                                callee, arguments, ..
-                            } => {
-                                if self.shadow_depth == 0
-                                    && matches!(callee.as_ref(), Expression::Identifier(name) if name == "hostcall")
-                                    && let Some(cap) = self.capabilities.get(self.cursor)
-                                {
-                                    self.cursor += 1;
-                                    self.by_callee_ptr.insert(
-                                        std::ptr::from_ref(callee.as_ref()) as usize,
-                                        cap.clone(),
-                                    );
-                                }
-                                for arg in arguments.iter().rev() {
-                                    side_nodes.push(arg);
-                                }
-                                current = callee.as_ref();
-                            }
-                            Expression::OptionalCall {
-                                callee, arguments, ..
-                            } => {
-                                for arg in arguments.iter().rev() {
-                                    side_nodes.push(arg);
-                                }
-                                current = callee.as_ref();
-                            }
-                            Expression::Member {
-                                object, property, ..
-                            }
-                            | Expression::OptionalMember {
-                                object, property, ..
-                            } => {
-                                side_nodes.push(property.as_ref());
-                                current = object.as_ref();
-                            }
-                            _ => break,
-                        }
-                    }
-                    self.visit_expression(current);
-                    for node in side_nodes.into_iter().rev() {
-                        self.visit_expression(node);
-                    }
-                }
-                Expression::Await(inner)
-                | Expression::SpreadElement(inner)
-                | Expression::Unary {
-                    argument: inner, ..
-                } => self.visit_expression(inner),
-                Expression::Yield { argument, .. } => {
-                    if let Some(arg) = argument {
-                        self.visit_expression(arg);
-                    }
-                }
-                Expression::Binary { left, right, .. } => {
-                    let mut right_nodes: Vec<&Expression> = vec![right.as_ref()];
-                    let mut current = left.as_ref();
-                    while let Expression::Binary { left, right, .. } = current {
-                        right_nodes.push(right.as_ref());
-                        current = left.as_ref();
-                    }
-                    self.visit_expression(current);
-                    for node in right_nodes.into_iter().rev() {
-                        self.visit_expression(node);
-                    }
-                }
-                Expression::Assignment { left, right, .. } => {
-                    self.visit_expression(left);
-                    self.visit_expression(right);
-                }
-                Expression::Conditional {
-                    test,
-                    consequent,
-                    alternate,
-                } => {
-                    self.visit_expression(test);
-                    self.visit_expression(consequent);
-                    self.visit_expression(alternate);
-                }
-                Expression::ArrayLiteral(elems) => {
-                    for elem in elems.iter().flatten() {
-                        self.visit_expression(elem);
-                    }
-                }
-                Expression::ObjectLiteral(props) => {
-                    for prop in props {
-                        self.visit_expression(&prop.key);
-                        self.visit_expression(&prop.value);
-                    }
-                }
-                Expression::ArrowFunction { params, body, .. } => {
-                    let shadows = params
-                        .iter()
-                        .any(|p| p.pattern.binding_names().contains(&"hostcall"));
-                    if shadows {
-                        self.shadow_depth += 1;
-                    }
-                    for param in params {
-                        self.visit_pattern(&param.pattern);
-                    }
-                    match body {
-                        ArrowBody::Expression(e) => self.visit_expression(e),
-                        ArrowBody::Block(b) => self.visit_statements(&b.body),
-                    }
-                    if shadows {
-                        self.shadow_depth -= 1;
-                    }
-                }
-                Expression::TemplateLiteral { expressions, .. } => {
-                    for e in expressions {
-                        self.visit_expression(e);
-                    }
-                }
-                Expression::Function {
-                    name, params, body, ..
-                } => self.visit_function(name.as_deref(), params, &body.body),
-                Expression::ClassExpression {
-                    name,
-                    super_class,
-                    body,
-                    ..
-                } => self.visit_class(name.as_deref(), super_class.as_deref(), body),
-                Expression::Identifier(_)
-                | Expression::StringLiteral(_)
-                | Expression::NumericLiteral(_)
-                | Expression::BigIntLiteral(_)
-                | Expression::FloatLiteral(_)
-                | Expression::BooleanLiteral(_)
-                | Expression::NullLiteral
-                | Expression::UndefinedLiteral
-                | Expression::This
-                | Expression::SloppyThis
-                | Expression::NewTarget
-                | Expression::ImportMeta
-                | Expression::Raw(_)
-                | Expression::RegExpLiteral { .. }
-                | Expression::Super => {}
-            }
-        }
-
-        fn visit_pattern(&mut self, pattern: &BindingPattern) {
-            match pattern {
-                BindingPattern::Identifier(_) => {}
-                BindingPattern::ObjectPattern(props) => {
-                    for prop in props {
-                        self.visit_expression(&prop.key);
-                        self.visit_pattern(&prop.value);
-                    }
-                }
-                BindingPattern::ArrayPattern(elems) => {
-                    for elem in elems.iter().flatten() {
-                        self.visit_pattern(elem);
-                    }
-                }
-                BindingPattern::Rest(inner) => self.visit_pattern(inner),
-                BindingPattern::AssignmentPattern { left, right } => {
-                    self.visit_pattern(left);
-                    self.visit_expression(right);
-                }
-            }
-        }
-
-        fn visit_function(
-            &mut self,
-            name: Option<&str>,
-            params: &[FunctionParam],
-            body: &[Statement],
-        ) {
-            let shadows = name == Some("hostcall")
-                || params
-                    .iter()
-                    .any(|p| p.pattern.binding_names().contains(&"hostcall"));
-            if shadows {
-                self.shadow_depth += 1;
-            }
-            for param in params {
-                self.visit_pattern(&param.pattern);
-            }
-            self.visit_statements(body);
-            if shadows {
-                self.shadow_depth -= 1;
-            }
-        }
-
-        fn visit_class(
-            &mut self,
-            name: Option<&str>,
-            super_class: Option<&Expression>,
-            body: &[MethodDefinition],
-        ) {
-            let shadows = name == Some("hostcall");
-            if shadows {
-                self.shadow_depth += 1;
-            }
-            if let Some(sc) = super_class {
-                self.visit_expression(sc);
-            }
-            for m in body {
-                self.visit_expression(&m.key);
-                self.visit_function(None, &m.params, &m.body.body);
-            }
-            if shadows {
-                self.shadow_depth -= 1;
-            }
-        }
-    }
-
-    let mut collector = LexicalHostcallCollector {
-        capabilities,
-        cursor: 0,
-        shadow_depth: 0,
-        by_callee_ptr: BTreeMap::new(),
-    };
-    collector.visit_statements(statements);
-    let fallback_queue = capabilities[collector.cursor..].iter().cloned().collect();
-    ActiveTypedHostcallState {
-        by_callee_ptr: collector.by_callee_ptr,
-        fallback_queue,
-    }
 }
 
 /// Whether `name`, as seen from a function body whose enclosing lookup is
@@ -943,10 +655,12 @@ pub struct LoweringContext {
     /// under `AmbientAuthorityGrant::DenyAll`).
     #[serde(default)]
     pub forbid_dynamic_codegen: bool,
-    /// Lexical source-order capability tags extracted from TypeScript
-    /// `hostcall<"cap">(args)` calls before generic type erasure.
+    /// Exact call sites in the normalized source. None is ordinary JavaScript;
+    /// Some, even when empty, requires every unshadowed hostcall to carry its
+    /// own annotation. Syntactic annotations on lexical guest calls grant no
+    /// host authority.
     #[serde(default)]
-    pub typed_hostcall_capabilities: Vec<String>,
+    pub typed_hostcall_annotations: Option<Vec<TypedHostcallAnnotation>>,
 }
 
 impl LoweringContext {
@@ -964,7 +678,7 @@ impl LoweringContext {
             authenticated_commonjs_runtime_bindings: false,
             preserve_runtime_module_loads: false,
             forbid_dynamic_codegen: false,
-            typed_hostcall_capabilities: Vec::new(),
+            typed_hostcall_annotations: None,
         }
     }
 
@@ -1008,10 +722,12 @@ impl LoweringContext {
         self
     }
 
-    /// Bind lowering to lexical source-order capability tags extracted from
-    /// TypeScript `hostcall<"cap">(args)` sites before type erasure.
-    pub fn with_typed_hostcall_capabilities(mut self, capabilities: Vec<String>) -> Self {
-        self.typed_hostcall_capabilities = capabilities;
+    /// Bind each TypeScript annotation to its exact normalized call site.
+    pub fn with_typed_hostcall_annotations(
+        mut self,
+        annotations: impl Into<Option<Vec<TypedHostcallAnnotation>>>,
+    ) -> Self {
+        self.typed_hostcall_annotations = annotations.into();
         self
     }
 }
@@ -1176,6 +892,11 @@ pub enum LoweringPipelineError {
     },
     #[error("deterministic invariant failed: {detail}")]
     InvariantViolation { detail: &'static str },
+    #[error("typed hostcall capability contract failed: {detail} (source span: {span:?})")]
+    TypedHostcallContract {
+        detail: String,
+        span: Option<SourceSpan>,
+    },
     #[error("flow lattice evaluation failed: {detail}")]
     FlowLatticeFailure { detail: String },
     #[error(
@@ -1369,7 +1090,7 @@ fn lower_ir0_to_ir3_unit(
         context.preserve_runtime_module_loads,
         true,
         context.forbid_dynamic_codegen,
-        &context.typed_hostcall_capabilities,
+        context.typed_hostcall_annotations.as_deref(),
     ) {
         Ok(result) => {
             events.push(success_event(context, "ir0_to_ir1_lowered"));
@@ -1697,7 +1418,7 @@ fn lower_ir0_to_ir1_with_ambient_grant(
         false,
         false,
         false,
-        &[],
+        None,
     )
 }
 
@@ -1721,7 +1442,7 @@ fn lower_ir0_to_ir1_with_authenticated_runtime_bindings(
     preserve_runtime_module_loads: bool,
     allow_fs_module_object: bool,
     forbid_dynamic_codegen: bool,
-    typed_hostcall_capabilities: &[String],
+    typed_hostcall_annotations: Option<&[TypedHostcallAnnotation]>,
 ) -> Result<LoweringPassResult<Ir1Module>, LoweringPipelineError> {
     crate::parser::run_with_provisioned_stack(
         "franken-engine-lower",
@@ -1737,7 +1458,7 @@ fn lower_ir0_to_ir1_with_authenticated_runtime_bindings(
                 preserve_runtime_module_loads,
                 allow_fs_module_object,
                 forbid_dynamic_codegen,
-                typed_hostcall_capabilities,
+                typed_hostcall_annotations,
             )
         },
     )
@@ -1752,7 +1473,7 @@ fn lower_ir0_to_ir1_on_current_stack(
     preserve_runtime_module_loads: bool,
     allow_fs_module_object: bool,
     forbid_dynamic_codegen: bool,
-    typed_hostcall_capabilities: &[String],
+    typed_hostcall_annotations: Option<&[TypedHostcallAnnotation]>,
 ) -> Result<LoweringPassResult<Ir1Module>, LoweringPipelineError> {
     verify_schema_version(&ir0.header).map_err(lowering_error_from_ir_error)?;
     verify_ir0_script_global_schema(ir0).map_err(lowering_error_from_ir_error)?;
@@ -1780,6 +1501,8 @@ fn lower_ir0_to_ir1_on_current_stack(
     }
 
     let ir0_hash = ir0.content_hash();
+    let typed_hostcall_guard =
+        ActiveTypedHostcallGuard::install(&ir0.tree.body, typed_hostcall_annotations)?;
     // `with` statements become blocks the rest of lowering handles; the IR1
     // module stays bound to the source tree's hash.
     let rewritten;
@@ -1887,8 +1610,7 @@ fn lower_ir0_to_ir1_on_current_stack(
             limit: MAX_PREALLOC_BINDINGS,
         });
     }
-    let _typed_hostcall_guard =
-        ActiveTypedHostcallGuard::install(&ir0.tree.body, typed_hostcall_capabilities);
+    typed_hostcall_guard.validate_sites(&ir0.tree.body)?;
     let mut bindings = Vec::<ResolvedBinding>::with_capacity(estimated_bindings);
     let mut binding_lookup = BTreeMap::<String, BindingId>::new();
     if preserve_runtime_module_loads {
@@ -22363,7 +22085,7 @@ fn lower_expression_to_ir1_inner(
                 && name == "hostcall"
                 && !is_lexically_shadowed(binding_lookup, name)
             {
-                let resolved_capability = take_active_typed_hostcall_capability(callee.as_ref())
+                let resolved_capability = active_typed_hostcall_capability(*span)?
                     .unwrap_or_else(|| "hostcall.invoke".to_string());
                 for arg in arguments {
                     lower_expression_to_ir1(

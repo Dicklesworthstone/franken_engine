@@ -13153,11 +13153,11 @@ impl InterpreterCore {
             },
         };
         // Delivered sources were already prepared by their capture host.
-        // Normalize filesystem TypeScript before any syntax detection so the
-        // detection and execution parser consume the same JavaScript bytes.
-        let (source, typed_hostcall_capabilities) = if !source_is_delivered
-            && crate::ts_normalization::source_label_has_typescript_extension(resolved)
-        {
+        // Prepare every filesystem source before syntax detection, using the
+        // same classification as the entry point. Typed hostcalls are a DSL
+        // even in .js/.mjs files; treating them as comparison expressions loses
+        // their authority contract. Authenticated delivered bytes remain intact.
+        let (source, typed_hostcall_annotations) = if !source_is_delivered {
             match crate::ts_normalization::prepare_source_entry_for_public_entrypoints(
                 &source,
                 resolved,
@@ -13169,12 +13169,11 @@ impl InterpreterCore {
                     let typed_caps = prepared
                         .normalization_output
                         .as_ref()
-                        .map(|out| out.ordered_hostcall_capabilities.clone())
-                        .unwrap_or_default();
+                        .map(|out| out.typed_hostcall_annotations.clone());
                     (prepared.prepared_source, typed_caps)
                 }
                 Err(crate::ts_normalization::TsNormalizationError::EmptySource) => {
-                    (String::new(), Vec::new())
+                    (String::new(), None)
                 }
                 Err(error) => {
                     self.fail_module_record(resolved, &error.to_string());
@@ -13185,7 +13184,7 @@ impl InterpreterCore {
                 }
             }
         } else {
-            (source, Vec::new())
+            (source, None)
         };
         let source_has_use_strict =
             crate::parser::source_has_use_strict_directive(&source, ParseGoal::Script);
@@ -13333,7 +13332,7 @@ impl InterpreterCore {
             LoweringContext::new(&self.trace_id, "module-import", "baseline_interpreter")
                 .with_ambient_authority_grant(ambient_grant)
                 .with_host_io_exception_provenance(self.filesystem_exception_provenance())
-                .with_typed_hostcall_capabilities(typed_hostcall_capabilities);
+                .with_typed_hostcall_annotations(typed_hostcall_annotations);
         let lowering_ctx = if is_cjs {
             lowering_ctx.with_authenticated_commonjs_runtime_bindings()
         } else {

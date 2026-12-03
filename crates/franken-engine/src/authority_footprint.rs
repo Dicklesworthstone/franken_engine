@@ -49,10 +49,7 @@ use crate::react_compilation_pipeline::{
     ReactCompileConfig, ReactInputLanguage, compile_react_module,
 };
 use crate::react_jsx_lowering::{BuildMode, LoweringDiagnosticSeverity, ReactLoweringConfig};
-use crate::ts_normalization::{
-    CapabilityIntent, TsNormalizationConfig, TsNormalizationError, normalize_typescript_to_es2020,
-    prepare_source_entry_for_public_entrypoints,
-};
+use crate::ts_normalization::prepare_source_entry_for_public_entrypoints;
 
 /// Schema id stamped on every emitted report and `run_manifest.json`.
 pub const AUTHORITY_FOOTPRINT_SCHEMA_VERSION: &str = "franken-engine.authority-footprint.v1";
@@ -661,100 +658,64 @@ pub fn analyze_authority_footprint_with_react_language(
         report.finalize()
     };
 
-    let (prepared_source, capability_intents, typed_hostcall_capabilities, source_map_lookup) =
-        if let Some(react_lang) = react_language {
-            let mut ts_intents = Vec::new();
-            let mut ts_ordered_caps = Vec::new();
-            if react_lang == ReactInputLanguage::Tsx && !source.trim().is_empty() {
-                let mut ts_config = TsNormalizationConfig::default();
-                ts_config.compiler_options.jsx = "preserve".to_string();
-                match normalize_typescript_to_es2020(
-                    source,
-                    &ts_config,
-                    CHECK_TRACE_ID,
-                    CHECK_DECISION_ID,
-                    CHECK_POLICY_ID,
-                ) {
-                    Ok(norm) => {
-                        ts_intents = norm.capability_intents;
-                        ts_ordered_caps = norm.ordered_hostcall_capabilities;
-                    }
-                    Err(TsNormalizationError::EmptySource) => {}
-                    Err(error) => return fail_closed(format!("tsx normalization failed: {error}")),
-                }
-            }
-            let react_config = ReactCompileConfig {
-                lowering_config: ReactLoweringConfig {
-                    runtime_mode: JsxRuntimeMode::Classic,
-                    build_mode: BuildMode::Production,
-                    emit_self: false,
-                    emit_source: false,
-                    ..ReactLoweringConfig::default()
-                },
-                generate_source_maps: true,
-                ..ReactCompileConfig::default()
-            };
-            let compiled = match compile_react_module(source, react_lang, &react_config) {
-                Ok(result) => result,
-                Err(error) => return fail_closed(format!("jsx/tsx compilation failed: {error}")),
-            };
-            if let Some(error_diag) = compiled
-                .diagnostics
-                .iter()
-                .find(|diag| diag.severity == LoweringDiagnosticSeverity::Error)
-            {
-                return fail_closed(format!(
-                    "jsx/tsx lowering error [{}]: {}",
-                    error_diag.code, error_diag.message
-                ));
-            }
-            let lookup = compiled
-                .source_map
-                .as_deref()
-                .and_then(SourceMapLookup::from_source_map_json);
-            let generated = if parse_goal == ParseGoal::Script
-                && compiled.generated_code.trim() == "export {};"
-            {
+    let (prepared_source, typed_hostcall_annotations, source_map_lookup) = if let Some(react_lang) =
+        react_language
+    {
+        let react_config = ReactCompileConfig {
+            lowering_config: ReactLoweringConfig {
+                runtime_mode: JsxRuntimeMode::Classic,
+                build_mode: BuildMode::Production,
+                emit_self: false,
+                emit_source: false,
+                ..ReactLoweringConfig::default()
+            },
+            generate_source_maps: true,
+            ..ReactCompileConfig::default()
+        };
+        let compiled = match compile_react_module(source, react_lang, &react_config) {
+            Ok(result) => result,
+            Err(error) => return fail_closed(format!("jsx/tsx compilation failed: {error}")),
+        };
+        if let Some(error_diag) = compiled
+            .diagnostics
+            .iter()
+            .find(|diag| diag.severity == LoweringDiagnosticSeverity::Error)
+        {
+            return fail_closed(format!(
+                "jsx/tsx lowering error [{}]: {}",
+                error_diag.code, error_diag.message
+            ));
+        }
+        let lookup = compiled
+            .source_map
+            .as_deref()
+            .and_then(SourceMapLookup::from_source_map_json);
+        let generated =
+            if parse_goal == ParseGoal::Script && compiled.generated_code.trim() == "export {};" {
                 ";\n".to_string()
             } else {
                 compiled.generated_code
             };
-            (generated, ts_intents, ts_ordered_caps, lookup)
-        } else {
-            let prepared = match prepare_source_entry_for_public_entrypoints(
-                source,
-                source_label,
-                CHECK_TRACE_ID,
-                CHECK_DECISION_ID,
-                CHECK_POLICY_ID,
-            ) {
-                Ok(prepared) => prepared,
-                Err(error) => return fail_closed(format!("source ingestion failed: {error}")),
-            };
-            // Typed hostcall capability intents (`hostcall<"cap">(args)`) are extracted by
-            // the same TS normalization the runtime ingestion uses, after which the generic
-            // type param is stripped so the ES2020 parser sees a plain call. The lowered IR2
-            // therefore carries no `required_capability` marker for them, so the extracted
-            // intents are threaded into the footprint below. They are only applied on the
-            // clean (fully-lowered) path, never the bounded path, so the report never
-            // asserts a footprint for a region the bounded path did not analyze.
-            let capability_intents = prepared
-                .normalization_output
-                .as_ref()
-                .map(|output| output.capability_intents.clone())
-                .unwrap_or_default();
-            let typed_hostcall_capabilities = prepared
-                .normalization_output
-                .as_ref()
-                .map(|output| output.ordered_hostcall_capabilities.clone())
-                .unwrap_or_default();
-            (
-                prepared.prepared_source,
-                capability_intents,
-                typed_hostcall_capabilities,
-                None,
-            )
+        (generated, compiled.typed_hostcall_annotations, lookup)
+    } else {
+        let prepared = match prepare_source_entry_for_public_entrypoints(
+            source,
+            source_label,
+            CHECK_TRACE_ID,
+            CHECK_DECISION_ID,
+            CHECK_POLICY_ID,
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => return fail_closed(format!("source ingestion failed: {error}")),
         };
+        // Use the runtime's exact normalized call sites. Lexically shadowed
+        // guest functions do not contribute host authority to the report.
+        let typed_hostcall_annotations = prepared
+            .normalization_output
+            .as_ref()
+            .map(|output| output.typed_hostcall_annotations.clone());
+        (prepared.prepared_source, typed_hostcall_annotations, None)
+    };
 
     let parser = CanonicalEs2020Parser;
     let (parse_result, _event_ir) = parser.parse_with_event_ir(
@@ -794,15 +755,12 @@ pub fn analyze_authority_footprint_with_react_language(
         CHECK_DECISION_ID.to_string(),
         CHECK_POLICY_ID.to_string(),
     )
-    .with_typed_hostcall_capabilities(typed_hostcall_capabilities);
+    .with_typed_hostcall_annotations(typed_hostcall_annotations);
 
     let report = match lower_ir0_to_ir3(&ir0, &context) {
-        Ok(output) => report_from_clean_lowering(
-            base(true),
-            &output.ir2,
-            &output.ir2_flow_proof_artifact,
-            &capability_intents,
-        ),
+        Ok(output) => {
+            report_from_clean_lowering(base(true), &output.ir2, &output.ir2_flow_proof_artifact)
+        }
         Err(LoweringPipelineError::AmbientAuthorityViolation {
             required_effect,
             accessor,
@@ -874,7 +832,6 @@ fn report_from_clean_lowering(
     mut report: AuthorityFootprintReport,
     ir2: &Ir2Module,
     flow_proof: &Ir2FlowProofArtifact,
-    capability_intents: &[CapabilityIntent],
 ) -> AuthorityFootprintReport {
     // Per-op required capabilities → minimal footprint with call sites.
     let mut requirements: std::collections::BTreeMap<String, Vec<SourceLocation>> =
@@ -890,13 +847,6 @@ fn report_from_clean_lowering(
     // Aggregate module-level tags that never landed on a spanned op still count.
     for tag in &ir2.required_capabilities {
         requirements.entry(tag.0.clone()).or_default();
-    }
-    // Typed-hostcall capability intents declare a required capability that survives
-    // only in the normalization output: the IR2 op is a plain call once the generic
-    // type param is stripped, so it carries no `required_capability`. They have no
-    // recoverable call-site span yet, so record them site-less.
-    for intent in capability_intents {
-        requirements.entry(intent.capability.clone()).or_default();
     }
     for (tag, mut sites) in requirements {
         sites.sort();
@@ -946,17 +896,18 @@ fn report_from_clean_lowering(
         });
     }
 
-    // Typed hostcalls whose capability names a declassification route are an IFC
+    // Hostcalls whose capability names a declassification route are an IFC
     // obligation in their own right: surface them as FE-CAP-0003 so the report (and
     // the package-level intake that aggregates these findings) records the
-    // signed-receipt requirement. Intents are pre-sorted and deduplicated by the
-    // normalization layer, so iteration order is deterministic.
-    for intent in capability_intents {
+    // signed-receipt requirement. Only resolved IR requirements count: a local
+    // function's erased type argument does not declare ambient authority.
+    for requirement in &report.required_capabilities {
+        let capability = &requirement.capability_tag;
         let already_recorded = flow_proof
             .required_declassifications
             .iter()
-            .any(|ob| ob.capability.as_deref() == Some(intent.capability.as_str()));
-        if is_declassification_capability(&intent.capability) && !already_recorded {
+            .any(|ob| ob.capability.as_deref() == Some(capability.as_str()));
+        if is_declassification_capability(capability) && !already_recorded {
             report.findings.push(CheckFinding {
                 error_code: CheckFindingKind::DeclassificationRequired
                     .error_code()
@@ -965,11 +916,11 @@ fn report_from_clean_lowering(
                 confidence: FindingConfidence::Definite,
                 message: format!(
                     "typed hostcall `{}` declares a declassification route: permitted only under a signed declassification receipt",
-                    intent.capability
+                    capability
                 ),
                 accessor: None,
                 implied_capability: None,
-                location: None,
+                location: requirement.call_sites.first().cloned(),
             });
         }
     }
@@ -1446,6 +1397,66 @@ mod tests {
                     .iter()
                     .any(|f| f.kind == CheckFindingKind::AmbientAuthorityViolation),
                 "expected ambient authority finding for {evasion}"
+            );
+        }
+    }
+
+    #[test]
+    fn typed_hostcall_footprint_uses_resolved_calls_not_shadowed_type_arguments() {
+        for suffix in ["ts", "jsx", "tsx"] {
+            let source = if suffix == "ts" {
+                r#"
+function Local(hostcall) { return hostcall<"declassify.local">("guest"); }
+hostcall<"console:log">("real");
+"#
+            } else {
+                r#"
+export function Local(hostcall) { return <span>{hostcall<"declassify.local">("guest")}</span>; }
+export const view = <div>{hostcall<"console:log">("real")}</div>;
+"#
+            };
+            let report =
+                analyze_authority_footprint(source, &format!("typed.{suffix}"), ParseGoal::Module);
+            assert!(report.analyzable, "{suffix}: {report:?}");
+            let actual = report
+                .required_capabilities
+                .iter()
+                .find(|requirement| requirement.capability_tag == "console:log")
+                .unwrap_or_else(|| panic!("real host authority must survive {suffix}: {report:?}"));
+            assert!(
+                !actual.call_sites.is_empty(),
+                "the real call has source provenance"
+            );
+            assert!(
+                !report
+                    .required_capabilities
+                    .iter()
+                    .any(|requirement| requirement.capability_tag == "declassify.local")
+            );
+            assert!(
+                !report
+                    .findings
+                    .iter()
+                    .any(|finding| finding.kind == CheckFindingKind::DeclassificationRequired),
+                "a guest generic is not a declassification operation: {report:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn jsx_generation_cannot_hide_unannotated_hostcalls_from_a_typed_contract() {
+        for source in [
+            r#"hostcall("plain"); export const view = <div>{hostcall<"console:log">("typed")}</div>;"#,
+            r#"export const view = <div>{hostcall("plain")}</div>;"#,
+        ] {
+            let report = analyze_authority_footprint(source, "missing.tsx", ParseGoal::Module);
+            assert!(!report.analyzable, "{report:?}");
+            assert!(
+                report
+                    .fail_closed_reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("missing capability annotation")),
+                "{report:?}"
             );
         }
     }

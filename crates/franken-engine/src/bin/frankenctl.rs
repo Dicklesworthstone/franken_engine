@@ -2099,6 +2099,9 @@ struct ReactCliCompilationOutput {
     runtime_mode: String,
     generated_code: String,
     source_map: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    typed_hostcall_annotations:
+        Option<Vec<frankenengine_engine::lowering_pipeline::TypedHostcallAnnotation>>,
     input_hash: String,
     generated_code_hash: String,
     config_hash: String,
@@ -5217,11 +5220,10 @@ fn execute_compile(args: CompileArgs) -> Result<i32, String> {
         &source_label,
         &prepared.prepared_source,
     );
-    let typed_hostcall_capabilities = prepared
+    let typed_hostcall_annotations = prepared
         .normalization_output
         .as_ref()
-        .map(|out| out.ordered_hostcall_capabilities.clone())
-        .unwrap_or_default();
+        .map(|out| out.typed_hostcall_annotations.clone());
     let lowering = lower_ir0_to_ir3(
         &ir0,
         &LoweringContext::new(
@@ -5229,7 +5231,7 @@ fn execute_compile(args: CompileArgs) -> Result<i32, String> {
             args.decision_id.clone(),
             args.policy_id.clone(),
         )
-        .with_typed_hostcall_capabilities(typed_hostcall_capabilities),
+        .with_typed_hostcall_annotations(typed_hostcall_annotations),
     )
     .map_err(|error| format!("lowering failed: {error}"))?;
 
@@ -13652,11 +13654,10 @@ fn build_replay_debug_state_producer(
         &source_label,
         &prepared.prepared_source,
     );
-    let typed_hostcall_capabilities = prepared
+    let typed_hostcall_annotations = prepared
         .normalization_output
         .as_ref()
-        .map(|out| out.ordered_hostcall_capabilities.clone())
-        .unwrap_or_default();
+        .map(|out| out.typed_hostcall_annotations.clone());
     let lowering = lower_ir0_to_ir3(
         &ir0,
         &LoweringContext::new(
@@ -13664,7 +13665,7 @@ fn build_replay_debug_state_producer(
             "replay-debug".to_string(),
             "replay-debug".to_string(),
         )
-        .with_typed_hostcall_capabilities(typed_hostcall_capabilities),
+        .with_typed_hostcall_annotations(typed_hostcall_annotations),
     )
     .map_err(|error| format!("lowering failed for `{source_label}`: {error}"))?;
 
@@ -15036,6 +15037,7 @@ fn execute_react_compile(args: ReactCompileArgs) -> Result<i32, String> {
                 build_react_cli_compilation_output(
                     &result.generated_code,
                     result.source_map.as_deref(),
+                    None,
                     &result.metadata,
                     &evidence,
                     language,
@@ -15056,6 +15058,7 @@ fn execute_react_compile(args: ReactCompileArgs) -> Result<i32, String> {
                 build_react_cli_compilation_output(
                     &result.generated_code,
                     result.source_map.as_deref(),
+                    result.typed_hostcall_annotations.as_deref(),
                     &result.metadata,
                     &evidence,
                     language,
@@ -15336,11 +15339,8 @@ fn publish_react_client_build(build: &ReactClientBuild, out_dir: &Path) -> Resul
     build
         .verify_integrity()
         .map_err(|error| format!("invalid React build: {error}"))?;
-    let mut assets = collect_react_module_assets(
-        &build.modules,
-        &build.supporting_assets,
-        &build.entry_asset,
-    )?;
+    let mut assets =
+        collect_react_module_assets(&build.modules, &build.supporting_assets, &build.entry_asset)?;
     let import_map = serde_json::to_string_pretty(&serde_json::json!({
         "imports": build.import_map,
     }))
@@ -15379,8 +15379,7 @@ fn publish_react_ssr_build(build: &ReactSsrBuild, out_dir: &Path) -> Result<Path
     build
         .verify_integrity()
         .map_err(|error| format!("invalid React SSR build: {error}"))?;
-    let mut assets =
-        collect_react_module_assets(&build.modules, &[], &build.entry_asset)?;
+    let mut assets = collect_react_module_assets(&build.modules, &[], &build.entry_asset)?;
     let manifest = serde_json::to_string_pretty(&serde_json::json!({
         "schema_version": build.schema_version,
         "entry_asset": build.entry_asset,
@@ -17545,6 +17544,9 @@ fn react_compile_config(
 fn build_react_cli_compilation_output(
     generated_code: &str,
     source_map: Option<&str>,
+    typed_hostcall_annotations: Option<
+        &[frankenengine_engine::lowering_pipeline::TypedHostcallAnnotation],
+    >,
     metadata: &ReactCompileMetadata,
     evidence: &ReactCompileEvidence,
     language: ReactPipelineInputLanguage,
@@ -17557,6 +17559,7 @@ fn build_react_cli_compilation_output(
             .unwrap_or_else(|| "automatic".to_string()),
         generated_code: generated_code.to_string(),
         source_map: source_map.map(str::to_string),
+        typed_hostcall_annotations: typed_hostcall_annotations.map(<[_]>::to_vec),
         input_hash: evidence.input_spec.source_hash.to_hex(),
         generated_code_hash: evidence.output_spec.code_hash.to_hex(),
         config_hash: metadata.config_hash.to_hex(),

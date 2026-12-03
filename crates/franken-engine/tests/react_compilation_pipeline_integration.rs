@@ -6,10 +6,84 @@
 
 use frankenengine_engine::react_compilation_pipeline::{
     ReactCompileConfig, ReactInputLanguage, compile_react_module, compile_react_source,
-    generate_compilation_evidence,
+    generate_compilation_evidence, generate_module_compilation_evidence,
 };
 use frankenengine_engine::react_jsx_lowering::{CallConvention, LoweredPropValue, PropsEntry};
 use frankenengine_engine::security_epoch::SecurityEpoch;
+
+#[test]
+fn typed_hostcalls_keep_exact_sites_through_jsx_and_runtime_import_insertion() {
+    let source = r#"
+"use client";
+const _fh00000 = "original";
+const \u005ffh00001 = "escaped";
+export const before = hostcall<"console:log">("before");
+export function Local(hostcall) {
+    return <i>{hostcall<"declassify.local">("local")}</i>;
+}
+export const view = <section title={hostcall<"console:log">("title")}>
+    {hostcall<"builtin:JsonParse">("7")}
+</section>;
+hostcall<"console:log">("after");
+"#;
+    for language in [ReactInputLanguage::Jsx, ReactInputLanguage::Tsx] {
+        let config = ReactCompileConfig::default();
+        let compiled = compile_react_module(source, language, &config)
+            .unwrap_or_else(|error| panic!("{language} compilation failed: {error}"));
+        let sites: Vec<_> = compiled
+            .typed_hostcall_annotations
+            .as_ref()
+            .expect("typed contract survives code generation")
+            .iter()
+            .map(|annotation| {
+                (
+                    annotation.capability.as_str(),
+                    &compiled.generated_code
+                        [annotation.start_offset as usize..annotation.end_offset as usize],
+                )
+            })
+            .collect();
+        assert_eq!(
+            sites,
+            [
+                ("console:log", "hostcall(\"before\")"),
+                ("declassify.local", "hostcall(\"local\")"),
+                ("console:log", "hostcall(\"title\")"),
+                ("builtin:JsonParse", "hostcall(\"7\")"),
+                ("console:log", "hostcall(\"after\")"),
+            ]
+        );
+        assert!(
+            !compiled.generated_code.contains("_fh00002"),
+            "temporary markers must not escape"
+        );
+        assert!(compiled.generated_code.contains("\"original\""));
+        assert!(compiled.generated_code.contains("\"escaped\""));
+        let replay =
+            compile_react_module(source, language, &config).expect("deterministic compile");
+        assert_eq!(compiled, replay);
+
+        let receipt = generate_module_compilation_evidence(&compiled, &config, language).unwrap();
+        let mut altered = compiled.clone();
+        altered.typed_hostcall_annotations.as_mut().unwrap()[0].capability = "fs:write".into();
+        let altered_receipt =
+            generate_module_compilation_evidence(&altered, &config, language).unwrap();
+        assert_ne!(
+            receipt.compile_receipt.process_hash, altered_receipt.compile_receipt.process_hash,
+            "the receipt must bind authority metadata as well as generated code"
+        );
+    }
+}
+
+#[test]
+fn react_compilation_preserves_empty_typed_contract_and_plain_jsx_distinction() {
+    let source = "export const view = <div>hello</div>;";
+    let config = ReactCompileConfig::default();
+    let typed = compile_react_module(source, ReactInputLanguage::Tsx, &config).unwrap();
+    assert_eq!(typed.typed_hostcall_annotations, Some(Vec::new()));
+    let plain = compile_react_module(source, ReactInputLanguage::Jsx, &config).unwrap();
+    assert_eq!(plain.typed_hostcall_annotations, None);
+}
 
 /// Execute the actual emitted module with an observable implementation of the
 /// public React factory ABI. No JS engine bindings or expected-output hashes

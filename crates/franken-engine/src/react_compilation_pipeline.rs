@@ -25,6 +25,7 @@ use crate::jsx_tsx_parser::{
     JsxChild, JsxNode, JsxParseError, JsxParseResult, JsxParserConfig, JsxTransformedSource,
     parse_jsx, transform_jsx_with_spans,
 };
+use crate::lowering_pipeline::TypedHostcallAnnotation;
 use crate::parser::{CanonicalEs2020Parser, Es2020Parser, ParseErrorCode};
 use crate::react_jsx_lowering::{
     BuildMode, CallConvention, ElementType, LoweredChild, LoweredElement, LoweredPropValue,
@@ -34,6 +35,7 @@ use crate::react_jsx_lowering::{
 use crate::security_epoch::SecurityEpoch;
 use crate::ts_normalization::{
     TsNormalizationConfig, TsNormalizationError, normalize_typescript_to_es2020,
+    source_uses_typed_hostcall_dsl,
 };
 
 // ---------------------------------------------------------------------------
@@ -112,6 +114,10 @@ pub struct ReactModuleCompileResult {
     pub source: String,
     pub generated_code: String,
     pub source_map: Option<String>,
+    /// Typed hostcall sites in `generated_code`, after JSX and import rewriting.
+    /// `Some`, including an empty list, retains the typed ingestion contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed_hostcall_annotations: Option<Vec<TypedHostcallAnnotation>>,
     pub metadata: ReactCompileMetadata,
     /// Number of emitted JSX elements and fragments, including nested ones.
     pub jsx_elements: usize,
@@ -379,7 +385,9 @@ pub fn compile_react_module(
     language: ReactInputLanguage,
     config: &ReactCompileConfig,
 ) -> Result<ReactModuleCompileResult, ReactCompileError> {
-    let normalized = if language == ReactInputLanguage::Tsx && !source.trim().is_empty() {
+    let uses_typed_contract =
+        language == ReactInputLanguage::Tsx || source_uses_typed_hostcall_dsl(source);
+    let (normalized, normalized_annotations) = if uses_typed_contract && !source.trim().is_empty() {
         let mut ts_config = TsNormalizationConfig::default();
         ts_config.compiler_options.jsx = "preserve".to_string();
         match normalize_typescript_to_es2020(
@@ -389,15 +397,26 @@ pub fn compile_react_module(
             "react-module-normalize",
             REACT_COMPILATION_POLICY_ID,
         ) {
-            Ok(normalized) => normalized.normalized_source,
+            Ok(normalized) => (
+                normalized.normalized_source,
+                Some(normalized.typed_hostcall_annotations),
+            ),
             // A file containing only interfaces/type imports is a valid,
             // empty runtime module. Unsupported syntax uses other variants.
-            Err(TsNormalizationError::EmptySource) => String::new(),
+            Err(TsNormalizationError::EmptySource) => (String::new(), Some(Vec::new())),
             Err(error) => return Err(ReactCompileError::ParseError(error.to_string())),
         }
     } else {
-        source.to_string()
+        (source.to_string(), uses_typed_contract.then(Vec::new))
     };
+    // JSX emission and generated runtime imports change call offsets. Carry
+    // each annotation through those transformations on a unique temporary
+    // callee, then recover its exact parsed site and restore the original name.
+    // Equal-width identifiers keep both generated offsets and source maps valid.
+    let (normalized, hostcall_markers) = mark_typed_hostcall_sites(
+        &normalized,
+        normalized_annotations.as_deref().unwrap_or_default(),
+    )?;
     let locations = OriginalLocations::new(source, &normalized);
     let mut parser_config = config.parser_config.clone();
     parser_config.tsx_mode = language == ReactInputLanguage::Tsx;
@@ -436,9 +455,16 @@ pub fn compile_react_module(
     generated_code.push_str(&transformed.code[..insertion]);
     generated_code.push_str(&injected);
     generated_code.push_str(&transformed.code[insertion..]);
-    if !injected.is_empty() {
-        validate_generated_module(&generated_code)?;
-    }
+    let generated_tree = if injected.is_empty() {
+        parsed
+    } else {
+        validate_generated_module(&generated_code)?
+    };
+    let typed_hostcall_annotations = normalized_annotations
+        .map(|_| {
+            restore_typed_hostcall_sites(&mut generated_code, &generated_tree, &hostcall_markers)
+        })
+        .transpose()?;
     let source_map = config
         .generate_source_maps
         .then(|| {
@@ -477,6 +503,7 @@ pub fn compile_react_module(
         source: source.to_string(),
         generated_code,
         source_map,
+        typed_hostcall_annotations,
         metadata,
         jsx_elements: emitter.jsx_elements,
         diagnostics: emitter.diagnostics,
@@ -497,6 +524,7 @@ pub fn generate_module_compilation_evidence(
         "config_hash": result.metadata.config_hash,
         "output_hash": output_hash,
         "source_map_hash": result.source_map.as_ref().map(|map| ContentHash::compute(map.as_bytes())),
+        "typed_hostcall_annotations": result.typed_hostcall_annotations,
         "jsx_elements": result.jsx_elements,
         "diagnostics": result.diagnostics,
         "feature_families": result.metadata.feature_families,
@@ -591,6 +619,130 @@ fn generate_javascript_output(
     output.push_str(";\n");
     validate_generated_module(&output)?;
     Ok(output)
+}
+
+fn typed_hostcall_transport_error(message: &str) -> ReactCompileError {
+    ReactCompileError::IrGenerationError(format!("typed hostcall provenance: {message}"))
+}
+
+fn mark_typed_hostcall_sites(
+    source: &str,
+    annotations: &[TypedHostcallAnnotation],
+) -> Result<(String, BTreeMap<String, String>), ReactCompileError> {
+    let mut marked = source.to_string();
+    let mut markers = BTreeMap::new();
+    if annotations.is_empty() {
+        return Ok((marked, markers));
+    }
+    // Include escaped identifiers in the collision check. Scan once instead
+    // of searching the whole module again for every annotated call.
+    let decoded = decode_unicode_escapes(source);
+    let occupied: BTreeSet<&str> = decoded
+        .as_bytes()
+        .windows(8)
+        .filter(|bytes| bytes.starts_with(b"_fh") && bytes[3..].iter().all(u8::is_ascii_hexdigit))
+        .filter_map(|bytes| std::str::from_utf8(bytes).ok())
+        .collect();
+    let mut next_marker = 0_u32;
+    let mut sites = BTreeSet::new();
+    for annotation in annotations {
+        let start = usize::try_from(annotation.start_offset)
+            .map_err(|_| typed_hostcall_transport_error("call offset exceeds address space"))?;
+        let end = usize::try_from(annotation.end_offset)
+            .map_err(|_| typed_hostcall_transport_error("call offset exceeds address space"))?;
+        if !sites.insert(start)
+            || start >= end
+            || source
+                .get(start..end)
+                .is_none_or(|call| !call.starts_with("hostcall"))
+        {
+            return Err(typed_hostcall_transport_error(
+                "invalid normalized call site",
+            ));
+        }
+        let marker = loop {
+            if next_marker > 0xfffff {
+                return Err(typed_hostcall_transport_error(
+                    "too many annotated call sites",
+                ));
+            }
+            let candidate = format!("_fh{next_marker:05x}");
+            next_marker += 1;
+            if !occupied.contains(candidate.as_str()) {
+                break candidate;
+            }
+        };
+        marked.replace_range(start..start + "hostcall".len(), &marker);
+        markers.insert(marker, annotation.capability.clone());
+    }
+    Ok((marked, markers))
+}
+
+fn restore_typed_hostcall_sites(
+    source: &mut String,
+    tree: &SyntaxTree,
+    markers: &BTreeMap<String, String>,
+) -> Result<Vec<TypedHostcallAnnotation>, ReactCompileError> {
+    if markers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let serialized = serde_json::to_value(tree)
+        .map_err(|error| ReactCompileError::SerializationError(error.to_string()))?;
+    let mut pending = vec![&serialized];
+    let mut recovered = BTreeMap::new();
+    while let Some(value) = pending.pop() {
+        match value {
+            serde_json::Value::Object(object) => {
+                if let Some(call) = object.get("Call")
+                    && let Some(marker) = call
+                        .get("callee")
+                        .and_then(|callee| callee.get("Identifier"))
+                        .and_then(serde_json::Value::as_str)
+                    && let Some(capability) = markers.get(marker)
+                {
+                    let span: SourceSpan = serde_json::from_value(
+                        call.get("span").cloned().unwrap_or(serde_json::Value::Null),
+                    )
+                    .map_err(|_| typed_hostcall_transport_error("generated call lost its span"))?;
+                    let annotation = TypedHostcallAnnotation {
+                        start_offset: span.start_offset,
+                        end_offset: span.end_offset,
+                        capability: capability.clone(),
+                    };
+                    if recovered.insert(marker.to_string(), annotation).is_some() {
+                        return Err(typed_hostcall_transport_error(
+                            "generated call was duplicated",
+                        ));
+                    }
+                }
+                pending.extend(object.values());
+            }
+            serde_json::Value::Array(array) => pending.extend(array),
+            _ => {}
+        }
+    }
+    if recovered.len() != markers.len() {
+        return Err(typed_hostcall_transport_error("generated call was lost"));
+    }
+    let mut annotations = Vec::with_capacity(recovered.len());
+    for (marker, annotation) in recovered {
+        let start = usize::try_from(annotation.start_offset)
+            .map_err(|_| typed_hostcall_transport_error("call offset exceeds address space"))?;
+        let end = usize::try_from(annotation.end_offset)
+            .map_err(|_| typed_hostcall_transport_error("call offset exceeds address space"))?;
+        if source
+            .get(start..end)
+            .is_none_or(|call| !call.starts_with(&marker))
+        {
+            return Err(typed_hostcall_transport_error(
+                "generated call has an invalid span",
+            ));
+        }
+        source.replace_range(start..start + marker.len(), "hostcall");
+        annotations.push(annotation);
+    }
+    annotations.sort_by_key(|annotation| (annotation.start_offset, annotation.end_offset));
+    Ok(annotations)
 }
 
 fn validate_generated_module(output: &str) -> Result<SyntaxTree, ReactCompileError> {

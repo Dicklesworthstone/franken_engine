@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -8,7 +8,10 @@ use sha2::{Digest, Sha256};
 
 use crate::ast::ParseGoal;
 use crate::ir_contract::{EffectBoundary, Ir0Module};
-use crate::lowering_pipeline::{LoweringContext, LoweringPipelineOutput, lower_ir0_to_ir3};
+use crate::lowering_pipeline::{
+    LoweringContext, LoweringPipelineError, LoweringPipelineOutput, TypedHostcallAnnotation,
+    lower_ir0_to_ir3,
+};
 use crate::parser::{CanonicalEs2020Parser, ParseEventIr, ParserOptions};
 
 mod type_erasure;
@@ -85,6 +88,10 @@ pub struct TsNormalizationOutput {
     pub capability_intents: Vec<CapabilityIntent>,
     #[serde(default)]
     pub ordered_hostcall_capabilities: Vec<String>,
+    /// Exact call-site identity after all source rewrites and type erasure.
+    /// The ordered capability list above is reporting metadata only.
+    #[serde(default)]
+    pub typed_hostcall_annotations: Vec<TypedHostcallAnnotation>,
     pub source_map: Vec<SourceMapEntry>,
     pub witness: TsNormalizationWitness,
     pub events: Vec<NormalizationEvent>,
@@ -309,26 +316,27 @@ pub fn classify_source_language(source_label: Option<&str>, source: &str) -> Sou
 /// template or regular-expression literal or a comment are data, so a plain
 /// JavaScript file such as `const label = 'hostcall<"demo">';` stays
 /// JavaScript and its literal is never rewritten (franken_engine#1).
-fn source_uses_typed_hostcall_dsl(source: &str) -> bool {
+pub(crate) fn source_uses_typed_hostcall_dsl(source: &str) -> bool {
     let Some(code) = typed_hostcall_code_view(source) else {
         return false;
     };
-    typed_hostcall_sites(source, &code).iter().any(|site| {
-        code[site.end..]
-            .trim_start_matches(|ch: char| ch.is_whitespace())
-            .starts_with('(')
-    })
+    !typed_hostcall_sites(source, &code).is_empty()
 }
 
 /// One `hostcall<"cap">` typed-hostcall form found in code position.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TypedHostcallSite {
+    /// Byte range of the complete call before generic type erasure.
+    call_start: usize,
+    call_end: usize,
     /// Byte offset of the `<` that opens the generic parameter list.
     params_start: usize,
     /// Byte offset just past the closing `>`.
     end: usize,
     /// The capability text between the quotes, trimmed.
     capability: String,
+    /// Member/constructor generics are ordinary TypeScript, not authority.
+    direct: bool,
 }
 
 const TYPED_HOSTCALL_MARKER: &str = "hostcall<\"";
@@ -352,6 +360,22 @@ fn typed_hostcall_code_view(source: &str) -> Option<String> {
 /// literal. `code` is [`typed_hostcall_code_view`] of `source`.
 fn typed_hostcall_sites(source: &str, code: &str) -> Vec<TypedHostcallSite> {
     debug_assert_eq!(source.len(), code.len());
+    // Pair parentheses once, including nested call arguments. Scanning from
+    // each annotation to its closing parenthesis would be quadratic for a
+    // deeply nested call tree.
+    let mut open_parens = Vec::new();
+    let mut call_ends = BTreeMap::new();
+    for (offset, byte) in code.bytes().enumerate() {
+        match byte {
+            b'(' => open_parens.push(offset),
+            b')' => {
+                if let Some(open) = open_parens.pop() {
+                    call_ends.insert(open, offset + 1);
+                }
+            }
+            _ => {}
+        }
+    }
     let mut sites = Vec::new();
     for (start, _) in code.match_indices("hostcall<") {
         if !has_token_boundary_before(code, start) {
@@ -375,10 +399,26 @@ fn typed_hostcall_sites(source: &str, code: &str) -> Vec<TypedHostcallSite> {
         if code.as_bytes().get(gt) != Some(&b'>') {
             continue;
         }
+        let after_generic = &code[gt + 1..];
+        let arguments = after_generic.trim_start();
+        if !arguments.starts_with('(') {
+            continue;
+        }
+        let open = gt + 1 + after_generic.len() - arguments.len();
+        let Some(&call_end) = call_ends.get(&open) else {
+            continue;
+        };
+        let before = code[..start].trim_end();
+        let constructor = before.strip_suffix("new").is_some_and(|prefix| {
+            prefix.chars().next_back().is_none_or(|ch| !is_identifier_char(ch))
+        });
         sites.push(TypedHostcallSite {
+            call_start: start,
+            call_end,
             params_start,
             end: gt + 1,
             capability: literal[..close].trim().to_string(),
+            direct: !before.ends_with('.') && !constructor,
         });
     }
     sites
@@ -390,15 +430,6 @@ fn code_contains_typed_hostcall_marker(source: &str) -> bool {
         code.match_indices("hostcall<")
             .any(|(start, _)| source[start + "hostcall<".len()..].starts_with('"'))
     })
-}
-
-/// Whether `source` has an unannotated `hostcall(` call in code position.
-fn code_contains_unannotated_hostcall(source: &str) -> bool {
-    if !source.contains("hostcall(") {
-        return false;
-    }
-    crate::parser::blank_literal_text(&crate::parser::strip_comments_to_whitespace(source))
-        .contains("hostcall(")
 }
 
 pub fn prepare_source_entry_for_public_entrypoints(
@@ -716,8 +747,35 @@ pub fn normalize_typescript_to_es2020(
         return Err(TsNormalizationError::EmptySource);
     }
 
-    let capability_intents = extract_capability_intents(&normalized_source);
-    let ordered_hostcall_capabilities = extract_ordered_hostcall_capabilities(&normalized_source);
+    // Finish all position-changing rewrites before recording call identities.
+    // Generic capability arguments contain only string literals, so leaving
+    // them in place cannot make a type-only imported identifier a value use.
+    let type_erased_imports_elided =
+        elide_type_erased_value_imports(&normalized_newlines, &normalized_source);
+    if type_erased_imports_elided != normalized_source
+        && let Some(first_decision) = decisions
+            .iter_mut()
+            .find(|decision| decision.step == "type_only_import_elision")
+    {
+        first_decision.changed = true;
+    }
+    let normalized_source = type_erased_imports_elided;
+    let (hostcall_stripped, typed_hostcall_annotations) =
+        strip_hostcall_type_params(&normalized_source);
+    let ordered_hostcall_capabilities: Vec<_> = typed_hostcall_annotations
+        .iter()
+        .map(|annotation| annotation.capability.clone())
+        .collect();
+    let capability_intents: Vec<_> = ordered_hostcall_capabilities
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|capability| CapabilityIntent {
+            symbol: "hostcall".to_string(),
+            capability,
+        })
+        .collect();
     decisions.push(build_decision(
         "capability_intent_extraction",
         !capability_intents.is_empty(),
@@ -726,22 +784,12 @@ pub fn normalize_typescript_to_es2020(
 
     // After extracting capability intents, strip the generic type params from
     // hostcall<"cap">(args) so the ES2020 parser sees a plain call expression.
-    let hostcall_stripped = strip_hostcall_type_params(&normalized_source);
     decisions.push(build_decision(
         "hostcall_type_param_stripping",
         hostcall_stripped != normalized_source,
         "Hostcall generic type parameters stripped for ES2020 parser compatibility.",
     ));
-    let type_erased_imports_elided =
-        elide_type_erased_value_imports(&normalized_newlines, &hostcall_stripped);
-    if type_erased_imports_elided != hostcall_stripped
-        && let Some(first_decision) = decisions
-            .iter_mut()
-            .find(|decision| decision.step == "type_only_import_elision")
-    {
-        first_decision.changed = true;
-    }
-    let normalized_source = type_erased_imports_elided;
+    let normalized_source = hostcall_stripped;
     if normalized_source.trim().is_empty() {
         events.push(failure_event(
             trace_id,
@@ -783,6 +831,7 @@ pub fn normalize_typescript_to_es2020(
         normalized_source,
         capability_intents,
         ordered_hostcall_capabilities,
+        typed_hostcall_annotations,
         source_map,
         witness,
         events,
@@ -876,8 +925,8 @@ pub fn ingest_typescript_to_pipeline_artifacts(
         &normalization_output.normalized_source,
     );
     let lowering_context = LoweringContext::new(trace_id, decision_id, policy_id)
-        .with_typed_hostcall_capabilities(
-            normalization_output.ordered_hostcall_capabilities.clone(),
+        .with_typed_hostcall_annotations(
+            normalization_output.typed_hostcall_annotations.clone(),
         );
     let lowering_output = match lower_ir0_to_ir3(&ir0, &lowering_context) {
         Ok(output) => {
@@ -890,14 +939,19 @@ pub fn ingest_typescript_to_pipeline_artifacts(
             output
         }
         Err(error) => {
+            let error_code = if matches!(error, LoweringPipelineError::TypedHostcallContract { .. }) {
+                TsIngestionErrorCode::CapabilityContractFailed
+            } else {
+                TsIngestionErrorCode::LoweringFailed
+            };
             ingestion_events.push(failure_ingestion_event(
                 trace_id,
                 decision_id,
                 policy_id,
-                TsIngestionErrorCode::LoweringFailed,
+                error_code,
             ));
             return Err(TsIngestionError::new(
-                TsIngestionErrorCode::LoweringFailed,
+                error_code,
                 error.to_string(),
                 ingestion_events,
             ));
@@ -1268,102 +1322,30 @@ fn validate_capability_contracts(
     normalization_output: &TsNormalizationOutput,
     lowering_output: &LoweringPipelineOutput,
 ) -> Result<(), String> {
-    let mut declared_capabilities = BTreeSet::<String>::new();
-    for intent in &normalization_output.capability_intents {
-        let capability = intent.capability.trim();
-        if capability.is_empty() {
-            return Err("capability annotation cannot be empty".to_string());
-        }
-        if !is_valid_capability_annotation(capability) {
-            return Err(format!(
-                "capability annotation `{capability}` is invalid; only [A-Za-z0-9._:-] are allowed"
-            ));
-        }
-        declared_capabilities.insert(capability.to_string());
-    }
-
     // Only code counts: literal or comment text that spells the DSL is data.
     let has_annotation_marker =
         code_contains_typed_hostcall_marker(&normalization_output.normalized_source);
-    let has_unannotated_hostcall =
-        code_contains_unannotated_hostcall(&normalization_output.normalized_source);
-
-    if has_annotation_marker && declared_capabilities.is_empty() {
+    if has_annotation_marker {
         return Err(
-            "hostcall capability annotation marker detected but no valid annotations extracted"
+            "hostcall capability annotation marker remains after normalization"
                 .to_string(),
         );
     }
-    if has_unannotated_hostcall && declared_capabilities.is_empty() {
-        return Err("hostcall invocation missing capability annotation".to_string());
-    }
-
-    if declared_capabilities.is_empty() {
-        return Ok(());
-    }
-
-    let mut hostcall_contract_capabilities = BTreeSet::<String>::new();
-    let mut has_hostcall_invoke_fallback = false;
     for op in &lowering_output.ir2.ops {
         if !matches!(op.effect, EffectBoundary::HostcallEffect) {
             continue;
         }
-
-        let Some(capability) = op.required_capability.as_ref() else {
+        if op.required_capability.is_none() {
             return Err("hostcall effect missing required capability tag".to_string());
-        };
-
-        if capability.0 == "hostcall.invoke" {
-            has_hostcall_invoke_fallback = true;
-            continue;
-        }
-
-        hostcall_contract_capabilities.insert(capability.0.clone());
-    }
-    for cap in &lowering_output.ir2.required_capabilities {
-        if cap.0 == "hostcall.invoke" {
-            has_hostcall_invoke_fallback = true;
-            continue;
-        }
-        hostcall_contract_capabilities.insert(cap.0.clone());
-    }
-    for cap in &lowering_output.ir3.required_capabilities {
-        if cap.0 == "hostcall.invoke" {
-            has_hostcall_invoke_fallback = true;
-            continue;
-        }
-        hostcall_contract_capabilities.insert(cap.0.clone());
-    }
-
-    // When TS normalization strips type annotations from `hostcall<"cap">()`,
-    // the parser sees a plain `hostcall()` call and the lowering pipeline tags
-    // it with the `hostcall.invoke` fallback.  The declared capability intents
-    // extracted from the original source are authoritative — accept them when
-    // matching `hostcall.invoke` ops exist in the IR.
-    if has_hostcall_invoke_fallback {
-        for cap in &declared_capabilities {
-            hostcall_contract_capabilities.insert(cap.clone());
         }
     }
-
-    let missing_in_contract = declared_capabilities
-        .difference(&hostcall_contract_capabilities)
-        .cloned()
-        .collect::<Vec<_>>();
-    if !missing_in_contract.is_empty() {
-        return Err(format!(
-            "capability annotations missing in IR contract: {}",
-            missing_in_contract.join(", ")
-        ));
-    }
-
+    // Exact source-site binding and missing-annotation rejection run before
+    // IR1 is emitted, through LoweringContext::typed_hostcall_annotations.
+    // A set of capability names cannot prove that association, and a generic
+    // hostcall.invoke must never stand in for another declared capability.
+    // Syntactic intents on shadowed guest functions may legitimately produce
+    // no host effect at all; the real lexical environment decides that.
     Ok(())
-}
-
-fn is_valid_capability_annotation(value: &str) -> bool {
-    value
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b':' | b'_' | b'-'))
 }
 
 fn elide_type_only_imports(source: &str) -> String {
@@ -2751,49 +2733,39 @@ fn lower_simple_jsx(source: &str) -> String {
 /// Only typed-hostcall forms in code position are rewritten; string, template
 /// and regex literal contents and comments are copied unchanged
 /// (franken_engine#1).
-fn strip_hostcall_type_params(source: &str) -> String {
+fn strip_hostcall_type_params(source: &str) -> (String, Vec<TypedHostcallAnnotation>) {
     let Some(code) = typed_hostcall_code_view(source) else {
-        return source.to_string();
+        return (source.to_string(), Vec::new());
     };
+    let sites = typed_hostcall_sites(source, &code);
     let mut output = String::with_capacity(source.len());
     let mut copied = 0usize;
-    for site in typed_hostcall_sites(source, &code) {
+    let mut removed = 0usize;
+    let mut erased_ranges = Vec::with_capacity(sites.len());
+    for site in &sites {
         output.push_str(&source[copied..site.params_start]);
         copied = site.end;
+        removed += site.end - site.params_start;
+        erased_ranges.push((site.end, removed));
     }
     output.push_str(&source[copied..]);
-    output
-}
-
-fn extract_ordered_hostcall_capabilities(source: &str) -> Vec<String> {
-    let Some(code) = typed_hostcall_code_view(source) else {
-        return Vec::new();
+    let remap = |offset: usize| -> u64 {
+        let erased = erased_ranges.partition_point(|(end, _)| *end <= offset);
+        let removed = erased.checked_sub(1).map_or(0, |index| erased_ranges[index].1);
+        (offset - removed) as u64
     };
-    typed_hostcall_sites(source, &code)
+    let annotations = sites
         .into_iter()
-        .map(|site| site.capability)
-        .collect()
-}
-
-fn extract_capability_intents(source: &str) -> Vec<CapabilityIntent> {
-    let Some(code) = typed_hostcall_code_view(source) else {
-        return Vec::new();
-    };
-    let mut intents = typed_hostcall_sites(source, &code)
-        .into_iter()
-        .map(|site| CapabilityIntent {
-            symbol: "hostcall".to_string(),
+        .filter(|site| site.direct)
+        .map(|site| TypedHostcallAnnotation {
+            start_offset: remap(site.call_start),
+            // Include erasures in nested argument calls, not only this site's
+            // own type parameters and text preceding its callee.
+            end_offset: remap(site.call_end),
             capability: site.capability,
         })
         .collect::<Vec<_>>();
-
-    intents.sort_by(|left, right| {
-        left.symbol
-            .cmp(&right.symbol)
-            .then_with(|| left.capability.cmp(&right.capability))
-    });
-    intents.dedup();
-    intents
+    (output, annotations)
 }
 
 fn build_identity_source_map(original: &str, normalized: &str) -> Vec<SourceMapEntry> {

@@ -290,7 +290,11 @@ fn contained_ir4_roundtrip_binds_outcome_and_schema_bd_9vouw_7() {
     assert_eq!(json["outcome"], "Contained");
     assert_eq!(
         json["header"]["schema_version"],
-        serde_json::json!({"major": 0, "minor": 16, "patch": 0})
+        serde_json::json!({
+            "major": IrSchemaVersion::CURRENT.major,
+            "minor": IrSchemaVersion::CURRENT.minor,
+            "patch": IrSchemaVersion::CURRENT.patch,
+        })
     );
     let restored: Ir4Module = serde_json::from_value(json).unwrap();
     assert_eq!(restored, witness);
@@ -357,7 +361,11 @@ fn contained_ir4_rejects_peer_schema_versions_bd_9vouw_7() {
     let ir3_hash = ContentHash::compute(b"contained-ir4-peer");
     for (minor, reason) in [
         (15, "skipped engine minor"),
-        (17, "unsupported future minor"),
+        (19, "skipped engine minor"),
+        (
+            IrSchemaVersion::CURRENT.minor + 1,
+            "unsupported future minor",
+        ),
     ] {
         for patch in [0, u32::MAX] {
             let mut witness = Ir4Module::new(ir3_hash, "peer.js");

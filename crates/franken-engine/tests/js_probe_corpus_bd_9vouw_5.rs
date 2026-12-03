@@ -393,3 +393,112 @@ fn negative_fault_injection_trips_two_way_ratchet_with_readable_diff() {
     assert_eq!(stale_problems.len(), 1);
     assert!(stale_problems[0].contains("21_sloppy_with_args: now matches Node"));
 }
+
+/// bd-slb7a: `http.get` response objects must populate `statusCode`,
+/// `statusMessage`, and lowercase `headers` alongside streamed `data`/`end`
+/// chunks. Expected output is pinned against Node (`node -e`):
+/// `status 200 OK text/plain bd-slb7a ok-from-loopback`.
+#[test]
+fn http_get_loopback_response_populates_status_code_status_message_and_headers_bd_slb7a() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use frankenengine_engine::baseline_interpreter::LaneChoice;
+    use frankenengine_engine::execution_orchestrator::{
+        ExecutionOrchestrator, ExtensionPackage, LabFixtureExecutionOrchestratorExt as _,
+        OrchestratorConfig,
+    };
+    use frankenengine_extension_host::host_io::{
+        HostIoRecorder as _, InMemoryHostIoTranscript, SandboxedHostIo,
+    };
+
+    let sandbox_root = tempfile::tempdir().expect("sandbox root");
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+        let address = listener.local_addr().expect("loopback addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept loopback client");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("read timeout");
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .expect("write timeout");
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") && request.len() < 16384 {
+                let n = stream.read(&mut buf).expect("read request");
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..n]);
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Probe: bd-slb7a\r\nContent-Length: 17\r\n\r\nok-from-loopback\n",
+                )
+                .expect("write response");
+            stream.flush().expect("flush response");
+            request
+        });
+
+        let transcript = Arc::new(InMemoryHostIoTranscript::recording());
+        let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig {
+            force_lane: Some(lane),
+            ..OrchestratorConfig::default()
+        });
+        orchestrator.set_host_io(
+            Arc::new(SandboxedHostIo::with_root(sandbox_root.path()).expect("sandboxed host io")),
+            Some(transcript.clone()),
+        );
+        let source = format!(
+            "const http = require('http');\n\
+             http.get('http://{address}/index.html', (res) => {{\n\
+               let b = '';\n\
+               res.on('data', c => b += c);\n\
+               res.on('end', () => console.log('status', res.statusCode, res.statusMessage, res.headers['content-type'], res.headers['x-probe'], b.trim()));\n\
+             }});\n"
+        );
+        let package = ExtensionPackage {
+            extension_id: format!("bd-slb7a-http-get-{lane:?}"),
+            source,
+            source_file: None,
+            module_root: None,
+            capabilities: vec![
+                "vm_dispatch".to_string(),
+                "heap_allocate".to_string(),
+                "builtin".to_string(),
+                "console".to_string(),
+                "network_egress".to_string(),
+            ],
+            version: "1.0.0".to_string(),
+            metadata: BTreeMap::new(),
+        };
+        let result = orchestrator
+            .execute(&package)
+            .unwrap_or_else(|error| panic!("{lane:?}: http.get loopback probe failed: {error}"));
+        let request = server.join().expect("loopback server thread");
+        assert!(
+            request.starts_with(b"GET /index.html HTTP/1.1\r\n"),
+            "{lane:?}: unexpected HTTP request: {:?}",
+            String::from_utf8_lossy(&request)
+        );
+        let lines: Vec<&str> = result
+            .console_output
+            .iter()
+            .map(|entry| entry.message.as_str())
+            .collect();
+        assert_eq!(
+            lines,
+            ["status 200 OK text/plain bd-slb7a ok-from-loopback"],
+            "{lane:?}: http.get response must match Node output"
+        );
+        assert_eq!(
+            transcript.recorded_entries().len(),
+            1,
+            "{lane:?}: expected exactly one host HTTP request"
+        );
+    }
+}

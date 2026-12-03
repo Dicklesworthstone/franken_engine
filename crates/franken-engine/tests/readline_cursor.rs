@@ -48,11 +48,16 @@ fn run(body: &str, expected: &str, shadowed: bool) {
                 } else {
                     InterpreterConfig::quickjs_defaults()
                 };
+                // Stream scheduling (`%StreamNextTick` ->
+                // `builtin:ProcessNextTick`) requires explicit `Timer`
+                // authority (enforced by `stream_constructor_signals`), while
+                // continuing to withhold all host I/O and module-loader grants.
                 config.granted_capabilities = [
                     RuntimeCapability::VmDispatch,
                     RuntimeCapability::HeapAllocate,
                     RuntimeCapability::Builtin,
                     RuntimeCapability::Console,
+                    RuntimeCapability::Timer,
                 ]
                 .into_iter()
                 .collect();

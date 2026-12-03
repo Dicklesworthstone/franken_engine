@@ -1446,7 +1446,7 @@ fn pipeline_integration_verification_script_emits_expected_artifacts_and_routes(
     assert!(script.contains("specimens_dir"));
     assert!(script.contains("reports_dir"));
     assert!(script.contains("step_logs_dir"));
-    assert!(script.contains("rch exec -- env"));
+    assert!(script.contains("rch exec --require-remote -- env"));
     assert!(script.contains("\"PATH=${toolchain_bin_dir}:${PATH}\""));
     assert!(script.contains("cargo run -p frankenengine-engine --bin frankenctl --"));
     assert!(script.contains("extract_json_report_from_step_log()"));
@@ -2826,7 +2826,7 @@ fn frankenctl_replay_trace_without_compare_is_not_a_run_report() {
     );
     let stderr = String::from_utf8(output.stderr).expect("stderr should be utf8");
     assert!(
-        stderr.contains("requires a replayable frankenctl run report"),
+        stderr.contains("requires a replayable frankenctl run or agent-sandbox report"),
         "stderr should explain the run-report requirement: {stderr}"
     );
 

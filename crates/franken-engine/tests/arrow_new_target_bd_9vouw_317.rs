@@ -9,6 +9,8 @@
 //! initializer and a generator. Node v22.2.0 gives this line; Bun 1.4.2
 //! agrees.
 
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::parser::ParseErrorCode;
 use frankenengine_engine::parser_api_stability::{parse_module, parse_script};
 use frankenengine_engine::{EvalErrorCode, HybridRouter};

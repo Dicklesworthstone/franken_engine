@@ -4,6 +4,8 @@
 //! answered true forever (`while (re.test(s)) n++` never ended) and a sticky
 //! regex matched anywhere. The original state cases use Node v22.2.0 output.
 
+#![forbid(unsafe_code)]
+
 use frankenengine_engine::HybridRouter;
 
 fn check_both_profiles(source: &str, expected: &str) {

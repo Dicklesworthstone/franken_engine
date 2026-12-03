@@ -882,3 +882,100 @@ test('transform sizing terminal transitions complete the admitted write and reta
     }
   }
 });
+
+test('late transform enqueue cannot poison asynchronous readable cancellation', async () => {
+  for (const api of [reference, candidate()]) {
+    for (const queued of [false, true]) {
+      let controller, calls = 0;
+      const finish = deferred(), reason = { cancelled: true };
+      const stream = new api.TransformStream({
+        start(c) { controller = c; },
+        cancel(value) {
+          calls++;
+          assert.equal(value, reason);
+          return finish.promise;
+        },
+      });
+      const writer = stream.writable.getWriter();
+      const closed = assert.rejects(writer.closed, error => error === reason);
+      const writes = queued ? [
+        assert.rejects(writer.write('first'), error => error === reason),
+        assert.rejects(writer.write('second'), error => error === reason),
+      ] : [];
+      await ticks();
+      let settled = false;
+      const cancellation = stream.readable.cancel(reason).then(() => { settled = true; });
+      assert.throws(() => controller.enqueue('late'), TypeError);
+      await ticks();
+      assert.equal(settled, false);
+      assert.equal(writer.desiredSize, queued ? -1 : 1);
+      finish.resolve();
+      await cancellation;
+      await Promise.all([closed, ...writes]);
+      assert.equal(calls, 1);
+      writer.releaseLock();
+      assert.equal(stream.readable.locked, false);
+      assert.equal(stream.writable.locked, false);
+    }
+  }
+});
+test('transform enqueue throws the readable stored error after a reentrant size failure', async () => {
+  for (const api of [reference, candidate()]) {
+    for (const reason of [undefined, null, false, 0, '', { original: true }]) {
+      let controller, sizes = 0;
+      const secondary = { secondary: true };
+      const stream = new api.TransformStream({ start(c) { controller = c; } }, undefined, {
+        highWaterMark: 1,
+        size() {
+          sizes++;
+          controller.error(reason);
+          throw secondary;
+        },
+      });
+      const writer = stream.writable.getWriter();
+      const closed = assert.rejects(writer.closed, error => error === reason);
+      await assert.rejects(writer.write('chunk'), error => error === reason);
+      await closed;
+      const reader = stream.readable.getReader();
+      await assert.rejects(reader.read(), error => error === reason);
+      await assert.rejects(reader.closed, error => error === reason);
+      assert.equal(sizes, 1);
+      reader.releaseLock();
+      writer.releaseLock();
+    }
+  }
+});
+
+test('an admitted transform enqueue preserves an empty stored error after cancellation or termination', async () => {
+  for (const api of [reference, candidate()]) {
+    for (const action of ['cancel', 'terminate']) {
+      let controller, cleanup;
+      const finish = deferred(), reason = { cancelled: true }, secondary = { size: true };
+      const stream = new api.TransformStream({
+        start(c) { controller = c; },
+        cancel() { return finish.promise; },
+      }, undefined, {
+        highWaterMark: 1,
+        size() {
+          if (action === 'terminate') controller.terminate();
+          else cleanup = stream.readable.cancel(reason).catch(error => error);
+          throw secondary;
+        },
+      });
+      const writer = stream.writable.getWriter();
+      const closed = writer.closed.catch(error => error);
+      await ticks();
+      assert.throws(() => controller.enqueue('chunk'), error => error === undefined);
+      if (action === 'cancel') {
+        finish.resolve();
+        assert.equal(await cleanup, secondary);
+        assert.equal(await closed, secondary);
+      } else assert.equal((await closed) instanceof TypeError, true);
+      const reader = stream.readable.getReader();
+      assert.equal((await reader.read()).done, true);
+      await reader.closed;
+      reader.releaseLock();
+      writer.releaseLock();
+    }
+  }
+});

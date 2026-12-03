@@ -1493,8 +1493,16 @@
     clearTransform(t); transformPressure(t, false);
   }
   function enqueueTransform(t, value) {
+    // A late enqueue rejects only this call. In particular, it must not
+    // replace a pending readable cancellation's reason on the writable side.
+    if (!canEnqueue(t.readState)) throw invalid('Stream is closed or closing');
     try { enqueue(t.readState, value); }
-    catch (error) { errorTransform(t, error); throw error; }
+    catch (error) {
+      errorTransform(t, error);
+      // A size callback can error the readable before throwing a different
+      // value. The readable's first stored error owns the enqueue completion.
+      throw t.readState.error;
+    }
     if (!needsPull(t.readState)) transformPressure(t, true);
   }
   function performTransform(t, value) {

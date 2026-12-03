@@ -674,7 +674,7 @@ resolved.text().then((text) => {
 /// Unrelated public object URLs in the same isolate stay Public.
 #[test]
 fn url_object_urls_preserve_ifc_labels_against_guessed_url_laundering_bd_cskfd() {
-    let cases: [(&str, Label, &[Option<u64>]); 4] = [
+    let cases: [(&str, Label, &[Option<u64>]); 5] = [
         (
             "const secret = 'label-marker'; const b = new Blob([secret]); URL.createObjectURL(b);",
             Label::Secret,
@@ -694,10 +694,23 @@ fn url_object_urls_preserve_ifc_labels_against_guessed_url_laundering_bd_cskfd()
             Label::Secret,
             &[None, Some(1)],
         ),
+        // b999106e3: once a classified Blob is registered into the shared
+        // object URL registry, the registry's monotone mutation label protects
+        // subsequent lookups against revocation/counter side channels.
         (
             "const { resolveObjectURL } = require('buffer'); const secret = 'label-marker'; \
              const pub = new Blob(['open']); const uPub = URL.createObjectURL(pub); \
              const sec = new Blob([secret]); URL.createObjectURL(sec); \
+             resolveObjectURL(uPub).size;",
+            Label::Secret,
+            &[None, Some(257)],
+        ),
+        // Public control: an unrelated classified Blob that never enters the
+        // object URL registry must not taint lookups of a public object URL.
+        (
+            "const { resolveObjectURL } = require('buffer'); const secret = 'label-marker'; \
+             const pub = new Blob(['open']); const uPub = URL.createObjectURL(pub); \
+             const sec = new Blob([secret]); void sec; \
              resolveObjectURL(uPub).size;",
             Label::Public,
             &[None, Some(257)],

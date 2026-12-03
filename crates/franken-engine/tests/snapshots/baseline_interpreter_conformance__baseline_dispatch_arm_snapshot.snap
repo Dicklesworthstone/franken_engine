@@ -125,6 +125,7 @@ builtin:HttpsAgent
 builtin:HttpsGet
 builtin:HttpsRequest
 builtin:ImportMeta
+builtin:IsConsoleIntrinsic
 builtin:JsonIsRawJson
 builtin:JsonParse
 builtin:JsonRawJson
@@ -166,6 +167,7 @@ builtin:MathSin
 builtin:MathSqrt
 builtin:MathTan
 builtin:MathTrunc
+builtin:NativeBinaryPrimordials
 builtin:NativeBufferConstructor
 builtin:NetConnect
 builtin:NetCreateServer
@@ -362,9 +364,7 @@ builtin:TlsRootCertificates
 builtin:ToPropertyKey
 builtin:TypeError
 builtin:URIError
-builtin:Uint8Array
 builtin:Url
-builtin:UrlFileUrlToPath
 builtin:UrlFormat
 builtin:UrlParse
 builtin:UrlResolveObjectUrl

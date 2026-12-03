@@ -4836,15 +4836,6 @@ impl BuiltinFunction {
         }
     }
 
-    fn iterator_self(iterator_handle: u32) -> Self {
-        Self {
-            kind: BuiltinFunctionKind::IteratorSelf,
-            module_specifier: BuiltinModuleSpecifier::default(),
-            iterator_handle: Some(iterator_handle),
-            bound_object: None,
-        }
-    }
-
     fn string_char_at() -> Self {
         Self {
             kind: BuiltinFunctionKind::StringCharAt,

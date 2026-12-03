@@ -3679,31 +3679,6 @@ impl InterpreterCore {
         Ok(Value::Object(result_id))
     }
 
-    pub(super) fn iterator_property_value(&self, iterator_handle: u32, key: &str) -> Value {
-        match key {
-            "next" => Value::BuiltinFunction(BuiltinFunction::iterator_prototype_next(
-                self.iterator_intrinsic_prototype_name(iterator_handle),
-            )),
-            _ => Value::Undefined,
-        }
-    }
-
-    pub(super) fn iterator_runtime_property_value(
-        &self,
-        iterator_handle: u32,
-        key: &RuntimePropertyKey,
-    ) -> Value {
-        match key {
-            RuntimePropertyKey::String(key) => key.as_str().map_or(Value::Undefined, |key| {
-                self.iterator_property_value(iterator_handle, key)
-            }),
-            RuntimePropertyKey::Symbol(symbol) if *symbol == WellKnownSymbol::Iterator.id() => {
-                Value::BuiltinFunction(BuiltinFunction::iterator_self(iterator_handle))
-            }
-            RuntimePropertyKey::Symbol(_) => Value::Undefined,
-        }
-    }
-
     // =====================================================================
     // E4.T3 (`bd-fqlfw.4.3`): String.prototype family — intrinsic-table
     // generated dispatch, coexisting with the legacy `BuiltinFunctionKind`

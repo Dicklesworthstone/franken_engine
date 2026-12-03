@@ -3595,18 +3595,6 @@ impl InterpreterCore {
         Ok(value)
     }
 
-    /// `typed_array_prepare_value` for every element, in order.
-    pub(super) fn typed_array_prepare_values(
-        &mut self,
-        kind: TypedArrayKind,
-        values: Vec<Value>,
-    ) -> Result<Vec<Value>, InterpreterError> {
-        values
-            .into_iter()
-            .map(|value| self.typed_array_prepare_value(kind, value))
-            .collect()
-    }
-
     /// The TypeError for copying between a BigInt and a Number typed array
     /// (ES2020 22.2.3.23.2 step 21, 22.2.4.3 step 16).
     pub(super) fn typed_array_content_type_check(
@@ -4102,24 +4090,6 @@ impl InterpreterCore {
         })();
         self.json_release_temporary(retained);
         outcome
-    }
-
-    pub(super) fn typed_array_offset_arg(
-        &mut self,
-        module: &Ir3Module,
-        kind: TypedArrayKind,
-        args: RegRange,
-        offset: u32,
-        field: &str,
-    ) -> Result<usize, InterpreterError> {
-        let Some(value) = self.builtin_arg(args, offset)? else {
-            return Ok(0);
-        };
-        if matches!(value, Value::Undefined) {
-            return Ok(0);
-        }
-        let value = self.object_to_number_primitive(Some(module), value)?;
-        self.typed_array_index_from_value(kind, field, &value)
     }
 
     pub(super) fn typed_array_relative_index_arg(

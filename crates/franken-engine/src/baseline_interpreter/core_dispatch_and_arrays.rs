@@ -6035,6 +6035,7 @@ impl InterpreterCore {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn register_module_export(
         &mut self,
         name: &str,

@@ -111,12 +111,15 @@ impl InterpreterCore {
         &mut self,
         module: &Ir3Module,
     ) -> Result<Option<ModuleLinkage>, InterpreterError> {
+        const LINKAGE_SCAN_INSTRUCTIONS_PER_WORK_UNIT: usize = 64;
         let mut linkage = ModuleLinkage::default();
         let mut registers = BTreeMap::<Reg, LinkValue>::new();
         let mut bindings = BTreeMap::<u32, LinkValue>::new();
         let mut imports = BTreeSet::<u32>::new();
         for (index, instruction) in module.instructions.iter().enumerate() {
-            self.json_charge_work()?;
+            if index.is_multiple_of(LINKAGE_SCAN_INSTRUCTIONS_PER_WORK_UNIT) {
+                self.json_charge_work()?;
+            }
             match instruction {
                 Ir3Instruction::LoadStr { dst, pool_index } => {
                     Self::linkage_string(module, *pool_index)?;

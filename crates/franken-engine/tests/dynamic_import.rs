@@ -33,6 +33,7 @@ fn run(root: &Path, entry: &str, goal: ParseGoal, lane: LaneChoice) -> Result<Ve
     ExecutionOrchestrator::new(OrchestratorConfig {
         force_lane: Some(lane),
         parse_goal: goal,
+        commonjs_entry: goal == ParseGoal::Script,
         ..OrchestratorConfig::default()
     })
     .execute(&package)
@@ -386,6 +387,26 @@ main();",
         ParseGoal::Module,
         &["evaluate once", "original", "true original"],
     );
+}
+
+#[test]
+fn unhandled_top_level_await_dynamic_import_rejection_still_fails_the_program() {
+    let root = tempfile::tempdir().expect("module root");
+    std::fs::write(
+        root.path().join("failed.mjs"),
+        "await Promise.resolve(); throw { tag: 'unhandled' };",
+    )
+    .expect("write failed.mjs");
+    std::fs::write(root.path().join("entry.mjs"), "import('./failed.mjs');")
+        .expect("write entry.mjs");
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let error = run(root.path(), "entry.mjs", ParseGoal::Module, lane)
+            .expect_err("unhandled dynamic import rejection must fail the program");
+        assert!(
+            error.contains("uncaught exception: [object]"),
+            "{lane:?}: {error}"
+        );
+    }
 }
 
 #[test]
@@ -1323,6 +1344,16 @@ mod static_import_hooks {
             .collect()
     }
 
+    fn result_output(
+        result: &frankenengine_engine::baseline_interpreter::ExecutionResult,
+    ) -> Vec<String> {
+        result
+            .console_output
+            .iter()
+            .map(|line| line.message.clone())
+            .collect()
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum LaterPolicy {
         Unchanged,
@@ -1469,7 +1500,7 @@ mod static_import_hooks {
                 let result = core
                     .execute(&module)
                     .expect("one import does not consume two admission observations");
-                assert_eq!(output(&core), expected);
+                assert_eq!(result_output(&result), expected);
                 assert_eq!(
                     result
                         .hostcall_decisions
@@ -1596,7 +1627,7 @@ mod static_import_hooks {
                     .execute(&module)
                     .expect("computed public-IR module specifiers remain executable");
                 assert!(matches!(result.value, Value::Object(_)));
-                assert_eq!(output(&core), expected_output);
+                assert_eq!(result_output(&result), expected_output);
                 assert_eq!(*hook.imports.lock().unwrap(), expected_imports);
                 assert!(hook.revalidations.lock().unwrap().is_empty());
                 assert_eq!(hook.loads.load(Ordering::SeqCst), expected_imports.len());
@@ -1695,10 +1726,11 @@ mod static_import_hooks {
             let hook = Arc::new(PhaseAwareImports::new(4, LaterPolicy::Unchanged));
             let mut core = interpreter(root.path(), v8_profile);
             core.set_hook(hook.clone());
-            core.execute(&module)
+            let result = core
+                .execute(&module)
                 .expect("a source backedge to the active raw entry remains executable");
             assert_eq!(
-                output(&core),
+                result_output(&result),
                 [
                     "cyclic provider",
                     "second computed provider",

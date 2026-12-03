@@ -8671,6 +8671,14 @@ impl InterpreterCore {
                     self.cache_pending_module_exception(specifier)?;
                 }
                 let (reason, rejection_label) = self.dynamic_import_rejection(error, &label)?;
+                // Only guest-facing import Promises report unhandled rejection;
+                // this internal evaluation Promise is never exposed to guest
+                // code and is always observed by its static or dynamic importer.
+                self.promise_store
+                    .mark_rejection_handled(evaluation_promise)
+                    .map_err(|failure| InterpreterError::InternalError {
+                        details: failure.to_string(),
+                    })?;
                 self.reject_promise(evaluation_promise, reason, rejection_label)
             }
         }

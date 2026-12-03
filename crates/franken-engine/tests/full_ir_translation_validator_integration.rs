@@ -313,9 +313,15 @@ fn validation_with_direct_ir_jumps() {
         "direct_compilation"
     );
 
-    // Should still validate successfully
+    // Direct IR level jumps remain structurally accepted as transformation
+    // steps, while the overall pipeline fails closed because no global
+    // invariant checker is wired (bd-bnx59).
     let result = ctx.validate_full_pipeline();
-    assert!(result.pipeline_validation_successful);
+    assert_eq!(result.verified_transformation_steps, 1);
+    assert!(result.failed_transformation_steps.is_empty());
+    assert!(!result.global_invariants_maintained);
+    assert!(!result.pipeline_validation_successful);
+    assert!(!result.semantic_equivalence_end_to_end);
 }
 
 /// Test complex control flow across IR levels.

@@ -10761,6 +10761,8 @@ fn commonjs_finalization_keeps_exact_named_exports_bd_b12xs_6() {
         specifier.clone(),
         ModuleRuntimeRecord {
             status: ModuleRuntimeStatus::Evaluating,
+            linkage_complete: false,
+            linkage_opaque: false,
             namespace_object,
             import_meta_object: None,
             exports: BTreeMap::new(),

@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -1956,6 +1956,1325 @@ pub trait ModuleResolver {
     ) -> ResolutionResult<Vec<ResolutionOutcome>>;
 }
 
+/// Explicit bounds for retained resolver inputs, including erased typed authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModuleReplayLimits {
+    pub max_source_bytes: u64,
+    pub max_graph_bytes: u64,
+    pub max_events: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModuleReplayError {
+    UnsupportedPolicy,
+    InvalidInput(String),
+    BudgetExceeded,
+    Divergence(String),
+    Poisoned,
+}
+
+impl fmt::Display for ModuleReplayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedPolicy => {
+                f.write_str("module replay requires an explicitly frozen capability policy")
+            }
+            Self::InvalidInput(detail) => write!(f, "module replay input is invalid: {detail}"),
+            Self::BudgetExceeded => {
+                f.write_str("module replay input exceeds its configured limits")
+            }
+            Self::Divergence(detail) => write!(f, "module replay divergence: {detail}"),
+            Self::Poisoned => f.write_str("module replay state lock is poisoned"),
+        }
+    }
+}
+
+impl std::error::Error for ModuleReplayError {}
+
+/// A selected executable route refers to immutable, deduplicated record bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleReplayResolution {
+    pub request_specifier: String,
+    pub canonical_specifier: String,
+    pub content_hash: ContentHash,
+    pub probe_sequence: Vec<String>,
+    pub event: ResolutionEvent,
+}
+
+/// Preserve each actual policy query, including rejected candidates and path
+/// disclosures that do not return an executable module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModuleReplayAuthorization {
+    Source {
+        request: ModuleRequest,
+        context: ResolutionContext,
+        content_hash: ContentHash,
+        result: ResolutionResult<()>,
+    },
+    Metadata {
+        request: ModuleRequest,
+        context: ResolutionContext,
+        metadata: ModuleMetadata,
+        result: ResolutionResult<()>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModuleReplayEvent {
+    Load {
+        request: ModuleRequest,
+        context: ResolutionContext,
+        authorizations: Vec<ModuleReplayAuthorization>,
+        result: ResolutionResult<ModuleReplayResolution>,
+    },
+    Metadata {
+        request: ModuleRequest,
+        context: ResolutionContext,
+        paths: Option<Vec<String>>,
+        authorizations: Vec<ModuleReplayAuthorization>,
+        result: ResolutionResult<MetadataResolutionOutcome>,
+    },
+    LookupPaths {
+        request: ModuleRequest,
+        context: ResolutionContext,
+        authorizations: Vec<ModuleReplayAuthorization>,
+        result: ResolutionResult<Option<Vec<String>>>,
+    },
+}
+
+impl ModuleReplayEvent {
+    fn request_context(&self) -> (&ModuleRequest, &ResolutionContext) {
+        match self {
+            Self::Load {
+                request, context, ..
+            }
+            | Self::Metadata {
+                request, context, ..
+            }
+            | Self::LookupPaths {
+                request, context, ..
+            } => (request, context),
+        }
+    }
+
+    fn authorizations(&self) -> &[ModuleReplayAuthorization] {
+        match self {
+            Self::Load { authorizations, .. }
+            | Self::Metadata { authorizations, .. }
+            | Self::LookupPaths { authorizations, .. } => authorizations,
+        }
+    }
+}
+
+/// Inputs of one delivered-source execution. The enclosing failure-context
+/// signature authenticates this complete value, not just the source hashes.
+/// A missing policy is incomplete input and is never replayed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveredModuleReplayInputs {
+    pub entry: ResolutionOutcome,
+    pub policy: Option<CapabilityPolicyHook>,
+    pub source_locations: BTreeMap<String, ModuleSourceLocation>,
+    pub records: BTreeMap<String, ModuleRecord>,
+    pub events: Vec<ModuleReplayEvent>,
+}
+
+struct ModuleReplaySizeCounter {
+    bytes: u64,
+    limit: u64,
+}
+
+impl std::io::Write for ModuleReplaySizeCounter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let next = self
+            .bytes
+            .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        if next > self.limit {
+            return Err(std::io::Error::other("module replay input budget exceeded"));
+        }
+        self.bytes = next;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn module_replay_encoded_size<T: Serialize + ?Sized>(
+    value: &T,
+    limit: u64,
+) -> Result<u64, ModuleReplayError> {
+    let mut counter = ModuleReplaySizeCounter { bytes: 0, limit };
+    serde_json::to_writer(&mut counter, value).map_err(|error| {
+        if error.is_io() {
+            ModuleReplayError::BudgetExceeded
+        } else {
+            ModuleReplayError::InvalidInput(format!("serialization failed: {error}"))
+        }
+    })?;
+    Ok(counter.bytes)
+}
+
+fn validate_module_replay_record(
+    record: &ModuleRecord,
+    expected: ContentHash,
+    limits: ModuleReplayLimits,
+) -> Result<(), ModuleReplayError> {
+    if record.compilation_input_bytes() > limits.max_source_bytes {
+        return Err(ModuleReplayError::BudgetExceeded);
+    }
+    if record.id.is_empty() || record.canonical_hash() != expected {
+        return Err(ModuleReplayError::InvalidInput(
+            "module identity or canonical content hash differs".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+impl DeliveredModuleReplayInputs {
+    fn record(&self, hash: ContentHash) -> Result<&ModuleRecord, ModuleReplayError> {
+        if hash == self.entry.module.content_hash {
+            return Ok(&self.entry.module.record);
+        }
+        self.records.get(&hash.to_hex()).ok_or_else(|| {
+            ModuleReplayError::InvalidInput("resolution refers to absent record bytes".to_string())
+        })
+    }
+
+    fn check_authorizations(
+        &self,
+        authorizations: &[ModuleReplayAuthorization],
+        policy: &dyn ModulePolicyHook,
+    ) -> Result<(), ModuleReplayError> {
+        for authorization in authorizations {
+            let (actual, expected) = match authorization {
+                ModuleReplayAuthorization::Source {
+                    request,
+                    context,
+                    content_hash,
+                    result,
+                } => (
+                    policy.authorize(request, self.record(*content_hash)?, context),
+                    result,
+                ),
+                ModuleReplayAuthorization::Metadata {
+                    request,
+                    context,
+                    metadata,
+                    result,
+                } => (
+                    policy.authorize_metadata(request, metadata, context),
+                    result,
+                ),
+            };
+            if &actual != expected {
+                return Err(ModuleReplayError::Divergence(
+                    "frozen module policy decision differs".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate(&self, limits: ModuleReplayLimits) -> Result<(), ModuleReplayError> {
+        if self.events.len() > limits.max_events {
+            return Err(ModuleReplayError::BudgetExceeded);
+        }
+        module_replay_encoded_size(self, limits.max_graph_bytes)?;
+        validate_module_replay_record(
+            &self.entry.module.record,
+            self.entry.module.content_hash,
+            limits,
+        )?;
+        if self.entry.module.request_specifier.is_empty()
+            || self.entry.module.canonical_specifier.is_empty()
+        {
+            return Err(ModuleReplayError::InvalidInput(
+                "entry route identity is empty".to_string(),
+            ));
+        }
+        let Some(policy) = &self.policy else {
+            return Err(ModuleReplayError::InvalidInput(
+                "delivered module inputs lack their frozen policy".to_string(),
+            ));
+        };
+        // This frozen policy inspects request identity and required capabilities;
+        // the entry was selected before execution and has no resolver event.
+        let entry_request = ModuleRequest::new(
+            self.entry.module.request_specifier.clone(),
+            if self.entry.module.record.syntax == ModuleSyntax::EsModule {
+                ImportStyle::Import
+            } else {
+                ImportStyle::Require
+            },
+        );
+        let entry_context = ResolutionContext::new(
+            self.entry.event.trace_id.clone(),
+            self.entry.event.decision_id.clone(),
+            self.entry.event.policy_id.clone(),
+        );
+        policy
+            .authorize(&entry_request, &self.entry.module.record, &entry_context)
+            .map_err(|error| {
+                ModuleReplayError::InvalidInput(format!("entry is not authorized: {error}"))
+            })?;
+        for (hash, record) in &self.records {
+            if record.compilation_input_bytes() > limits.max_source_bytes {
+                return Err(ModuleReplayError::BudgetExceeded);
+            }
+            if record.id.is_empty()
+                || record.canonical_hash().to_hex() != *hash
+                || hash == &self.entry.module.content_hash.to_hex()
+            {
+                return Err(ModuleReplayError::InvalidInput(
+                    "deduplicated module record identity differs".to_string(),
+                ));
+            }
+        }
+        let mut used = BTreeSet::new();
+        for event in &self.events {
+            self.check_authorizations(event.authorizations(), policy)?;
+            for authorization in event.authorizations() {
+                if let ModuleReplayAuthorization::Source { content_hash, .. } = authorization {
+                    if *content_hash != self.entry.module.content_hash {
+                        used.insert(content_hash.to_hex());
+                    }
+                }
+            }
+            match event {
+                ModuleReplayEvent::Load {
+                    request,
+                    context,
+                    result: Ok(resolution),
+                    ..
+                } => {
+                    let record = self.record(resolution.content_hash)?;
+                    if resolution.request_specifier != request.specifier
+                        || resolution.canonical_specifier.is_empty()
+                    {
+                        return Err(ModuleReplayError::InvalidInput(
+                            "captured load route does not match its request".to_string(),
+                        ));
+                    }
+                    if !event.authorizations().iter().any(|authorization| matches!(
+                        authorization,
+                        ModuleReplayAuthorization::Source {
+                            request: authorized, context: original, content_hash, result: Ok(()),
+                        } if authorized == request && original == context && *content_hash == resolution.content_hash
+                    )) {
+                        return Err(ModuleReplayError::InvalidInput(
+                            "loaded target lacks its exact policy authorization".to_string(),
+                        ));
+                    }
+                    policy
+                        .authorize(request, record, context)
+                        .map_err(|error| {
+                            ModuleReplayError::InvalidInput(format!(
+                                "captured load is not authorized: {error}"
+                            ))
+                        })?;
+                    if resolution.content_hash != self.entry.module.content_hash {
+                        used.insert(resolution.content_hash.to_hex());
+                    }
+                }
+                ModuleReplayEvent::Metadata {
+                    request,
+                    context,
+                    result: Ok(outcome),
+                    ..
+                } => {
+                    if outcome.module.request_specifier != request.specifier
+                        || outcome.module.canonical_specifier.is_empty()
+                    {
+                        return Err(ModuleReplayError::InvalidInput(
+                            "captured metadata route does not match its request".to_string(),
+                        ));
+                    }
+                    if !event.authorizations().iter().any(|authorization| matches!(
+                        authorization,
+                        ModuleReplayAuthorization::Metadata {
+                            request: authorized, context: original, metadata, result: Ok(()),
+                        } if authorized == request && original == context && metadata == &outcome.module.metadata
+                    )) {
+                        return Err(ModuleReplayError::InvalidInput(
+                            "metadata target lacks its exact policy authorization".to_string(),
+                        ));
+                    }
+                    policy
+                        .authorize_metadata(request, &outcome.module.metadata, context)
+                        .map_err(|error| {
+                            ModuleReplayError::InvalidInput(format!(
+                                "captured metadata is not authorized: {error}"
+                            ))
+                        })?;
+                }
+                ModuleReplayEvent::LookupPaths {
+                    request,
+                    context,
+                    authorizations,
+                    result: Ok(paths),
+                } => {
+                    let authorized = |id: Option<&str>| {
+                        authorizations.iter().any(|authorization| {
+                            matches!(authorization, ModuleReplayAuthorization::Metadata {
+                            request: authorized, context: original, metadata, result: Ok(()),
+                        } if authorized == request && original == context
+                            && id.is_none_or(|id| metadata.id == id))
+                        })
+                    };
+                    if paths.as_ref().map_or_else(
+                        || !authorized(None),
+                        |paths| paths.iter().any(|path| !authorized(Some(path))),
+                    ) {
+                        return Err(ModuleReplayError::InvalidInput(
+                            "lookup-path disclosure lacks its exact metadata authorization"
+                                .to_string(),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if used.len() != self.records.len() || self.records.keys().any(|key| !used.contains(key)) {
+            return Err(ModuleReplayError::InvalidInput(
+                "unreferenced module record bytes".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn replay(
+        &self,
+        limits: ModuleReplayLimits,
+    ) -> Result<(ResolutionOutcome, Option<ExecutionModuleResolver>), ModuleReplayError> {
+        self.validate(limits)?;
+        let policy = self
+            .policy
+            .as_ref()
+            .ok_or(ModuleReplayError::UnsupportedPolicy)?;
+        let mut records = BTreeMap::new();
+        records.insert(
+            self.entry.module.content_hash.to_hex(),
+            Arc::new(SharedModuleRecord::new(self.entry.module.record.clone())),
+        );
+        for (hash, record) in &self.records {
+            records.insert(
+                hash.clone(),
+                Arc::new(SharedModuleRecord::new(record.clone())),
+            );
+        }
+        let cursor = Arc::new(Mutex::new(ModuleReplayCursor {
+            expected: self.events.len(),
+            ..ModuleReplayCursor::default()
+        }));
+        let replay = Arc::new(TapeModuleResolver {
+            events: self.events.clone(),
+            records,
+            cursor: Arc::clone(&cursor),
+        });
+        let mut resolver = ExecutionModuleResolver::new_replayable(
+            self.entry.module.record.id.clone(),
+            replay,
+            policy.clone(),
+        )
+        .with_source_locations(self.source_locations.clone());
+        resolver.replay_cursor = Some(cursor);
+        Ok((self.entry.clone(), Some(resolver)))
+    }
+}
+
+struct ModuleReplayCaptureState {
+    inputs: DeliveredModuleReplayInputs,
+    limits: ModuleReplayLimits,
+    charged_bytes: u64,
+    active: bool,
+    authorizations: Vec<ModuleReplayAuthorization>,
+    invalid: Option<ModuleReplayError>,
+    // The retained Arc keeps the address stable and the record immutable.
+    // Hash keys alone never authenticate provider-owned mutable bytes.
+    shared_records: BTreeMap<usize, Arc<SharedModuleRecord>>,
+    shared_hashes: BTreeSet<String>,
+    reserved_shared_hashes: BTreeSet<String>,
+    validation_bytes_remaining: u64,
+}
+
+impl ModuleReplayCaptureState {
+    fn charge<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), ModuleReplayError> {
+        let remaining = self
+            .limits
+            .max_graph_bytes
+            .saturating_sub(self.charged_bytes);
+        let bytes = module_replay_encoded_size(value, remaining)?;
+        self.charged_bytes = self.charged_bytes.saturating_add(bytes).saturating_add(256);
+        if self.charged_bytes > self.limits.max_graph_bytes {
+            return Err(ModuleReplayError::BudgetExceeded);
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, record: &ModuleRecord) -> Result<ContentHash, ModuleReplayError> {
+        self.record_with_shared_owner(record, None)
+    }
+
+    fn record_with_shared_owner(
+        &mut self,
+        record: &ModuleRecord,
+        owner: Option<&Arc<SharedModuleRecord>>,
+    ) -> Result<ContentHash, ModuleReplayError> {
+        let address = std::ptr::from_ref(record) as usize;
+        if let Some(retained) = self.shared_records.get(&address)
+            && std::ptr::eq(retained.record(), record)
+        {
+            return Ok(retained.canonical_hash());
+        }
+        if record.compilation_input_bytes() > self.limits.max_source_bytes {
+            return Err(ModuleReplayError::BudgetExceeded);
+        }
+        // Bound all record fields before hashing; the source-byte budget also
+        // includes erased capability strings and their exact-site table.
+        if self.validation_bytes_remaining == 0 {
+            return Err(ModuleReplayError::BudgetExceeded);
+        }
+        let bytes = module_replay_encoded_size(
+            record,
+            self.limits
+                .max_graph_bytes
+                .min(self.validation_bytes_remaining),
+        )?;
+        self.validation_bytes_remaining = self.validation_bytes_remaining.saturating_sub(bytes);
+        let hash = owner.map_or_else(|| record.canonical_hash(), |owner| owner.canonical_hash());
+        if record.id.is_empty() {
+            return Err(ModuleReplayError::InvalidInput(
+                "module id is empty".to_string(),
+            ));
+        }
+        if !self.reserved_shared_hashes.contains(&hash.to_hex()) {
+            // Reserve one immutable owner on the first observation, even if
+            // the original provider delivers owned bytes. Replay delivers
+            // shared bytes, and must fit the same capture limits. The entry
+            // record also needs this reservation when a cycle resolves it.
+            self.charged_bytes = self.charged_bytes.saturating_add(bytes).saturating_add(80);
+            if self.charged_bytes > self.limits.max_graph_bytes {
+                return Err(ModuleReplayError::BudgetExceeded);
+            }
+            self.reserved_shared_hashes.insert(hash.to_hex());
+        }
+        if hash != self.inputs.entry.module.content_hash
+            && !self.inputs.records.contains_key(&hash.to_hex())
+        {
+            self.charged_bytes = self.charged_bytes.saturating_add(bytes).saturating_add(80);
+            if self.charged_bytes > self.limits.max_graph_bytes {
+                return Err(ModuleReplayError::BudgetExceeded);
+            }
+            self.inputs.records.insert(hash.to_hex(), record.clone());
+        }
+        if let Some(owner) = owner
+            && !self.shared_hashes.contains(&hash.to_hex())
+        {
+            // Consume the existing reservation once. Fresh equivalent
+            // allocations cannot grow the retained pointer cache.
+            self.shared_hashes.insert(hash.to_hex());
+            self.shared_records.insert(address, Arc::clone(owner));
+        }
+        Ok(hash)
+    }
+}
+
+/// Attempt-local recorder. An overflow or malformed provider response disables
+/// export; it never changes the original resolver or policy outcome.
+#[derive(Clone)]
+pub struct ModuleReplayCapture {
+    state: Arc<Mutex<ModuleReplayCaptureState>>,
+}
+
+struct ModuleReplayLoadRef<'a> {
+    request_specifier: &'a str,
+    canonical_specifier: &'a str,
+    record: &'a ModuleRecord,
+    shared_owner: Option<&'a Arc<SharedModuleRecord>>,
+    content_hash: ContentHash,
+    probe_sequence: &'a [String],
+    event: &'a ResolutionEvent,
+}
+
+impl ModuleReplayCapture {
+    fn mutate(
+        &self,
+        apply: impl FnOnce(&mut ModuleReplayCaptureState) -> Result<(), ModuleReplayError>,
+    ) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if state.invalid.is_none() {
+            if let Err(error) = apply(&mut state) {
+                state.invalid = Some(error);
+            }
+        }
+    }
+
+    fn begin(
+        &self,
+        request: &ModuleRequest,
+        context: &ResolutionContext,
+        paths: Option<&[String]>,
+    ) {
+        self.mutate(|state| {
+            if state.active {
+                return Err(ModuleReplayError::InvalidInput(
+                    "concurrent or reentrant module resolution cannot form a serial tape"
+                        .to_string(),
+                ));
+            }
+            if state.inputs.events.len() >= state.limits.max_events {
+                return Err(ModuleReplayError::BudgetExceeded);
+            }
+            state.charge(&(request, context, paths))?;
+            state.active = true;
+            state.authorizations.clear();
+            Ok(())
+        });
+    }
+
+    fn end(
+        &self,
+        build: impl FnOnce(
+            &mut ModuleReplayCaptureState,
+        ) -> Result<ModuleReplayEvent, ModuleReplayError>,
+    ) {
+        self.mutate(|state| {
+            if !state.active {
+                return Err(ModuleReplayError::InvalidInput(
+                    "resolution has no active capture".to_string(),
+                ));
+            }
+            let event = build(state)?;
+            state.inputs.events.push(event);
+            state.active = false;
+            Ok(())
+        });
+    }
+
+    fn load(
+        &self,
+        request: &ModuleRequest,
+        context: &ResolutionContext,
+        result: Result<ModuleReplayLoadRef<'_>, &ResolutionError>,
+    ) {
+        self.end(|state| {
+            let result = match result {
+                Ok(outcome) => {
+                    let hash = state.record_with_shared_owner(outcome.record, outcome.shared_owner)?;
+                    if hash != outcome.content_hash {
+                        return Err(ModuleReplayError::InvalidInput(
+                            "resolver claimed an incorrect canonical record hash".to_string(),
+                        ));
+                    }
+                    if !state.authorizations.iter().any(|authorization| matches!(
+                        authorization, ModuleReplayAuthorization::Source {
+                            request: authorized, context: original, content_hash, result: Ok(()),
+                        } if authorized == request && original == context && *content_hash == hash
+                    )) {
+                        let decision = state.inputs.policy.as_ref()
+                            .ok_or(ModuleReplayError::UnsupportedPolicy)?
+                            .authorize(request, outcome.record, context);
+                        if let Err(error) = &decision {
+                            return Err(ModuleReplayError::InvalidInput(format!("selected source is denied: {error}")));
+                        }
+                        state.charge(&(request, context, hash, &decision))?;
+                        state.authorizations.push(ModuleReplayAuthorization::Source {
+                            request: request.clone(), context: context.clone(),
+                            content_hash: hash, result: decision,
+                        });
+                    }
+                    state.charge(&(
+                        outcome.request_specifier, outcome.canonical_specifier,
+                        outcome.content_hash, outcome.probe_sequence, outcome.event,
+                    ))?;
+                    Ok(ModuleReplayResolution {
+                        request_specifier: outcome.request_specifier.to_string(),
+                        canonical_specifier: outcome.canonical_specifier.to_string(),
+                        content_hash: outcome.content_hash,
+                        probe_sequence: outcome.probe_sequence.to_vec(),
+                        event: outcome.event.clone(),
+                    })
+                }
+                Err(error) => {
+                    state.charge(error)?;
+                    Err(Box::new(error.clone()))
+                }
+            };
+            Ok(ModuleReplayEvent::Load {
+                request: request.clone(), context: context.clone(),
+                authorizations: std::mem::take(&mut state.authorizations), result,
+            })
+        });
+    }
+
+    fn metadata(
+        &self,
+        request: &ModuleRequest,
+        context: &ResolutionContext,
+        paths: Option<&[String]>,
+        result: &ResolutionResult<MetadataResolutionOutcome>,
+    ) {
+        self.end(|state| {
+            if let Ok(outcome) = result {
+                if !state.authorizations.iter().any(|authorization| matches!(
+                    authorization, ModuleReplayAuthorization::Metadata {
+                        request: authorized, context: original, metadata, result: Ok(()),
+                    } if authorized == request && original == context && metadata == &outcome.module.metadata
+                )) {
+                    let decision = state.inputs.policy.as_ref()
+                        .ok_or(ModuleReplayError::UnsupportedPolicy)?
+                        .authorize_metadata(request, &outcome.module.metadata, context);
+                    if let Err(error) = &decision {
+                        return Err(ModuleReplayError::InvalidInput(format!("selected metadata is denied: {error}")));
+                    }
+                    state.charge(&(request, context, &outcome.module.metadata, &decision))?;
+                    state.authorizations.push(ModuleReplayAuthorization::Metadata {
+                        request: request.clone(), context: context.clone(),
+                        metadata: outcome.module.metadata.clone(), result: decision,
+                    });
+                }
+            }
+            state.charge(result)?;
+            Ok(ModuleReplayEvent::Metadata {
+                request: request.clone(), context: context.clone(),
+                paths: paths.map(<[String]>::to_vec),
+                authorizations: std::mem::take(&mut state.authorizations),
+                result: result.clone(),
+            })
+        });
+    }
+
+    fn lookup_paths(
+        &self,
+        request: &ModuleRequest,
+        context: &ResolutionContext,
+        result: &ResolutionResult<Option<Vec<String>>>,
+    ) {
+        self.end(|state| {
+            state.charge(result)?;
+            Ok(ModuleReplayEvent::LookupPaths {
+                request: request.clone(),
+                context: context.clone(),
+                authorizations: std::mem::take(&mut state.authorizations),
+                result: result.clone(),
+            })
+        });
+    }
+
+    pub fn finish(&self) -> Result<DeliveredModuleReplayInputs, ModuleReplayError> {
+        let state = self.state.lock().map_err(|_| ModuleReplayError::Poisoned)?;
+        if let Some(error) = &state.invalid {
+            return Err(error.clone());
+        }
+        if state.active {
+            return Err(ModuleReplayError::InvalidInput(
+                "resolution capture is incomplete".to_string(),
+            ));
+        }
+        state.inputs.validate(state.limits)?;
+        Ok(state.inputs.clone())
+    }
+}
+
+struct RecordingModulePolicy<'a> {
+    policy: &'a dyn ModulePolicyHook,
+    capture: &'a ModuleReplayCapture,
+}
+
+impl ModulePolicyHook for RecordingModulePolicy<'_> {
+    fn authorize(
+        &self,
+        request: &ModuleRequest,
+        record: &ModuleRecord,
+        context: &ResolutionContext,
+    ) -> ResolutionResult<()> {
+        let result = self.policy.authorize(request, record, context);
+        self.capture.mutate(|state| {
+            if result.is_err() {
+                // The explicitly frozen CapabilityPolicyHook authorizes source
+                // and metadata through the same identity/capability function.
+                // Canonicalize denied source queries to metadata so capture
+                // never exports bytes that the policy refused to disclose.
+                // A different runtime denial fails frozen-policy validation.
+                state.charge(&(
+                    request,
+                    context,
+                    &record.id,
+                    &record.required_capabilities,
+                    &record.provenance,
+                    &result,
+                ))?;
+                state
+                    .authorizations
+                    .push(ModuleReplayAuthorization::Metadata {
+                        request: request.clone(),
+                        context: context.clone(),
+                        metadata: ModuleMetadata {
+                            id: record.id.clone(),
+                            required_capabilities: record.required_capabilities.clone(),
+                            provenance: record.provenance.clone(),
+                            target: ModuleMetadataTarget::Filename,
+                        },
+                        result: result.clone(),
+                    });
+                return Ok(());
+            }
+            let content_hash = state.record(record)?;
+            state.charge(&(request, context, content_hash, &result))?;
+            state
+                .authorizations
+                .push(ModuleReplayAuthorization::Source {
+                    request: request.clone(),
+                    context: context.clone(),
+                    content_hash,
+                    result: result.clone(),
+                });
+            Ok(())
+        });
+        result
+    }
+
+    fn authorize_metadata(
+        &self,
+        request: &ModuleRequest,
+        metadata: &ModuleMetadata,
+        context: &ResolutionContext,
+    ) -> ResolutionResult<()> {
+        let result = self.policy.authorize_metadata(request, metadata, context);
+        self.capture.mutate(|state| {
+            state.charge(&(request, context, metadata, &result))?;
+            state
+                .authorizations
+                .push(ModuleReplayAuthorization::Metadata {
+                    request: request.clone(),
+                    context: context.clone(),
+                    metadata: metadata.clone(),
+                    result: result.clone(),
+                });
+            Ok(())
+        });
+        result
+    }
+}
+
+struct RecordingModuleResolver {
+    inner: Arc<dyn ModuleResolver + Send + Sync>,
+    capture: ModuleReplayCapture,
+}
+
+impl ModuleResolver for RecordingModuleResolver {
+    fn resolve(
+        &self,
+        request: &ModuleRequest,
+        context: &ResolutionContext,
+        policy: &dyn ModulePolicyHook,
+    ) -> ResolutionResult<ResolutionOutcome> {
+        self.capture.begin(request, context, None);
+        let result = self.inner.resolve(
+            request,
+            context,
+            &RecordingModulePolicy {
+                policy,
+                capture: &self.capture,
+            },
+        );
+        self.capture.load(
+            request,
+            context,
+            result
+                .as_ref()
+                .map(|outcome| ModuleReplayLoadRef {
+                    request_specifier: &outcome.module.request_specifier,
+                    canonical_specifier: &outcome.module.canonical_specifier,
+                    record: &outcome.module.record,
+                    content_hash: outcome.module.content_hash,
+                    shared_owner: None,
+                    probe_sequence: &outcome.module.probe_sequence,
+                    event: &outcome.event,
+                })
+                .map_err(|error| error.as_ref()),
+        );
+        result
+    }
+
+    fn resolve_shared(
+        &self,
+        request: &ModuleRequest,
+        context: &ResolutionContext,
+        policy: &dyn ModulePolicyHook,
+    ) -> ResolutionResult<SharedResolutionOutcome> {
+        self.capture.begin(request, context, None);
+        let result = self.inner.resolve_shared(
+            request,
+            context,
+            &RecordingModulePolicy {
+                policy,
+                capture: &self.capture,
+            },
+        );
+        self.capture.load(
+            request,
+            context,
+            result
+                .as_ref()
+                .map(|outcome| ModuleReplayLoadRef {
+                    request_specifier: &outcome.module.request_specifier,
+                    canonical_specifier: &outcome.module.canonical_specifier,
+                    record: outcome.module.record.record(),
+                    content_hash: outcome.module.content_hash,
+                    shared_owner: Some(&outcome.module.record),
+                    probe_sequence: &outcome.module.probe_sequence,
+                    event: &outcome.event,
+                })
+                .map_err(|error| error.as_ref()),
+        );
+        result
+    }
+
+    fn resolve_metadata(
+        &self,
+        request: &ModuleRequest,
+        context: &ResolutionContext,
+        policy: &dyn ModulePolicyHook,
+    ) -> ResolutionResult<MetadataResolutionOutcome> {
+        self.capture.begin(request, context, None);
+        let result = self.inner.resolve_metadata(
+            request,
+            context,
+            &RecordingModulePolicy {
+                policy,
+                capture: &self.capture,
+            },
+        );
+        self.capture.metadata(request, context, None, &result);
+        result
+    }
+
+    fn resolve_require_metadata_from_paths(
+        &self,
+        request: &ModuleRequest,
+        paths: &[String],
+        context: &ResolutionContext,
+        policy: &dyn ModulePolicyHook,
+    ) -> ResolutionResult<MetadataResolutionOutcome> {
+        self.capture.begin(request, context, Some(paths));
+        let result = self.inner.resolve_require_metadata_from_paths(
+            request,
+            paths,
+            context,
+            &RecordingModulePolicy {
+                policy,
+                capture: &self.capture,
+            },
+        );
+        self.capture
+            .metadata(request, context, Some(paths), &result);
+        result
+    }
+
+    fn require_lookup_paths(
+        &self,
+        request: &ModuleRequest,
+        context: &ResolutionContext,
+        policy: &dyn ModulePolicyHook,
+    ) -> ResolutionResult<Option<Vec<String>>> {
+        self.capture.begin(request, context, None);
+        let result = self.inner.require_lookup_paths(
+            request,
+            context,
+            &RecordingModulePolicy {
+                policy,
+                capture: &self.capture,
+            },
+        );
+        self.capture.lookup_paths(request, context, &result);
+        result
+    }
+
+    fn resolve_chain(
+        &self,
+        request: &ModuleRequest,
+        context: &ResolutionContext,
+        policy: &dyn ModulePolicyHook,
+    ) -> ResolutionResult<Vec<ResolutionOutcome>> {
+        self.capture.mutate(|_| {
+            Err(ModuleReplayError::InvalidInput(
+                "whole-graph resolution is not a runtime request".to_string(),
+            ))
+        });
+        self.inner.resolve_chain(request, context, policy)
+    }
+}
+
+#[derive(Default)]
+struct ModuleReplayCursor {
+    next: usize,
+    expected: usize,
+    divergence: Option<String>,
+}
+
+struct TapeModuleResolver {
+    events: Vec<ModuleReplayEvent>,
+    records: BTreeMap<String, Arc<SharedModuleRecord>>,
+    cursor: Arc<Mutex<ModuleReplayCursor>>,
+}
+
+impl TapeModuleResolver {
+    fn refusal(
+        &self,
+        request: &ModuleRequest,
+        context: &ResolutionContext,
+        detail: impl Into<String>,
+    ) -> Box<ResolutionError> {
+        let detail = detail.into();
+        if let Ok(mut cursor) = self.cursor.lock() {
+            cursor.divergence.get_or_insert_with(|| detail.clone());
+        }
+        Box::new(
+            ResolutionError::new(
+                ResolutionErrorCode::PolicyDenied,
+                format!("module replay divergence: {detail}"),
+                context,
+            )
+            .with_resolution_attempt(request.specifier.clone(), None, None, Vec::new()),
+        )
+    }
+
+    fn next(
+        &self,
+        request: &ModuleRequest,
+        context: &ResolutionContext,
+        kind: &str,
+        paths: Option<&[String]>,
+        policy: &dyn ModulePolicyHook,
+    ) -> ResolutionResult<ModuleReplayEvent> {
+        let event = {
+            let mut cursor = self.cursor.lock().map_err(|_| {
+                Box::new(ResolutionError::new(
+                    ResolutionErrorCode::PolicyDenied,
+                    "module replay state lock is poisoned",
+                    context,
+                ))
+            })?;
+            let existing_failure = cursor.divergence.clone();
+            if let Some(detail) = existing_failure {
+                drop(cursor);
+                return Err(self.refusal(request, context, detail));
+            }
+            let Some(event) = self.events.get(cursor.next) else {
+                drop(cursor);
+                return Err(self.refusal(request, context, "extra module resolution request"));
+            };
+            let kind_matches = match event {
+                ModuleReplayEvent::Load { .. } => kind == "load",
+                ModuleReplayEvent::Metadata {
+                    paths: recorded, ..
+                } => kind == "metadata" && recorded.as_deref() == paths,
+                ModuleReplayEvent::LookupPaths { .. } => kind == "lookup_paths",
+            };
+            if !kind_matches || event.request_context() != (request, context) {
+                let index = cursor.next;
+                drop(cursor);
+                return Err(self.refusal(
+                    request,
+                    context,
+                    format!("module request, context or operation differs at event {index}",),
+                ));
+            }
+            cursor.next += 1;
+            event.clone()
+        };
+        for authorization in event.authorizations() {
+            let (actual, expected) = match authorization {
+                ModuleReplayAuthorization::Source {
+                    request: authorized,
+                    context: original,
+                    content_hash,
+                    result,
+                } => {
+                    let Some(record) = self.records.get(&content_hash.to_hex()) else {
+                        return Err(self.refusal(request, context, "policy record is absent"));
+                    };
+                    (
+                        policy.authorize(authorized, record.record(), original),
+                        result,
+                    )
+                }
+                ModuleReplayAuthorization::Metadata {
+                    request: authorized,
+                    context: original,
+                    metadata,
+                    result,
+                } => (
+                    policy.authorize_metadata(authorized, metadata, original),
+                    result,
+                ),
+            };
+            if &actual != expected {
+                return Err(self.refusal(request, context, "frozen policy decision differs"));
+            }
+        }
+        Ok(event)
+    }
+}
+
+impl ModuleResolver for TapeModuleResolver {
+    fn resolve(
+        &self,
+        request: &ModuleRequest,
+        context: &ResolutionContext,
+        policy: &dyn ModulePolicyHook,
+    ) -> ResolutionResult<ResolutionOutcome> {
+        let shared = self.resolve_shared(request, context, policy)?;
+        Ok(ResolutionOutcome {
+            module: ResolvedModule {
+                request_specifier: shared.module.request_specifier,
+                canonical_specifier: shared.module.canonical_specifier,
+                record: shared.module.record.record().clone(),
+                content_hash: shared.module.content_hash,
+                probe_sequence: shared.module.probe_sequence,
+            },
+            event: shared.event,
+        })
+    }
+
+    fn resolve_shared(
+        &self,
+        request: &ModuleRequest,
+        context: &ResolutionContext,
+        policy: &dyn ModulePolicyHook,
+    ) -> ResolutionResult<SharedResolutionOutcome> {
+        let ModuleReplayEvent::Load { result, .. } =
+            self.next(request, context, "load", None, policy)?
+        else {
+            return Err(self.refusal(request, context, "load event has incorrect kind"));
+        };
+        let resolution = result?;
+        let Some(record) = self.records.get(&resolution.content_hash.to_hex()) else {
+            return Err(self.refusal(request, context, "loaded record is absent"));
+        };
+        Ok(SharedResolutionOutcome {
+            module: SharedResolvedModule {
+                request_specifier: resolution.request_specifier,
+                canonical_specifier: resolution.canonical_specifier,
+                record: Arc::clone(record),
+                content_hash: resolution.content_hash,
+                probe_sequence: resolution.probe_sequence,
+            },
+            event: resolution.event,
+        })
+    }
+
+    fn resolve_metadata(
+        &self,
+        request: &ModuleRequest,
+        context: &ResolutionContext,
+        policy: &dyn ModulePolicyHook,
+    ) -> ResolutionResult<MetadataResolutionOutcome> {
+        let ModuleReplayEvent::Metadata { result, .. } =
+            self.next(request, context, "metadata", None, policy)?
+        else {
+            return Err(self.refusal(request, context, "metadata event has incorrect kind"));
+        };
+        let outcome = result?;
+        Ok(outcome)
+    }
+
+    fn resolve_require_metadata_from_paths(
+        &self,
+        request: &ModuleRequest,
+        paths: &[String],
+        context: &ResolutionContext,
+        policy: &dyn ModulePolicyHook,
+    ) -> ResolutionResult<MetadataResolutionOutcome> {
+        let ModuleReplayEvent::Metadata { result, .. } =
+            self.next(request, context, "metadata", Some(paths), policy)?
+        else {
+            return Err(self.refusal(request, context, "metadata event has incorrect kind"));
+        };
+        let outcome = result?;
+        Ok(outcome)
+    }
+
+    fn require_lookup_paths(
+        &self,
+        request: &ModuleRequest,
+        context: &ResolutionContext,
+        policy: &dyn ModulePolicyHook,
+    ) -> ResolutionResult<Option<Vec<String>>> {
+        let ModuleReplayEvent::LookupPaths { result, .. } =
+            self.next(request, context, "lookup_paths", None, policy)?
+        else {
+            return Err(self.refusal(request, context, "lookup-path event has incorrect kind"));
+        };
+        result
+    }
+
+    fn resolve_chain(
+        &self,
+        request: &ModuleRequest,
+        context: &ResolutionContext,
+        _policy: &dyn ModulePolicyHook,
+    ) -> ResolutionResult<Vec<ResolutionOutcome>> {
+        Err(self.refusal(
+            request,
+            context,
+            "whole-graph resolution is not a recorded runtime request",
+        ))
+    }
+}
+
+/// Closed resolver for an already-delivered standalone entry. Native descriptors
+/// and their metadata are the complete registry; guest paths never reach a host
+/// filesystem, package search, or process-global lookup.
+struct NativeOnlyModuleResolver;
+
+impl NativeOnlyModuleResolver {
+    fn refused(
+        request: &ModuleRequest,
+        context: &ResolutionContext,
+        detail: impl Into<String>,
+    ) -> Box<ResolutionError> {
+        Box::new(
+            ResolutionError::new(ResolutionErrorCode::UnsupportedSpecifier, detail, context)
+                .with_resolution_attempt(request.specifier.clone(), None, None, Vec::new()),
+        )
+    }
+}
+
+impl ModuleResolver for NativeOnlyModuleResolver {
+    fn resolve(
+        &self,
+        request: &ModuleRequest,
+        context: &ResolutionContext,
+        policy: &dyn ModulePolicyHook,
+    ) -> ResolutionResult<ResolutionOutcome> {
+        let builtin = NativeBuiltinModule::from_specifier(&request.specifier).ok_or_else(|| {
+            Self::refused(
+                request,
+                context,
+                "standalone delivered modules admit only native builtin loads",
+            )
+        })?;
+        let canonical = builtin.canonical_specifier();
+        let record = builtin.record(format!("builtin:{canonical}"));
+        validate_import_attributes(request.style, record.syntax, &request.import_attributes)
+            .map_err(|error| {
+                Box::new(
+                    ResolutionError::new(
+                        ResolutionErrorCode::InvalidImportAttributes,
+                        error.to_string(),
+                        context,
+                    )
+                    .with_resolution_attempt(
+                        request.specifier.clone(),
+                        Some(canonical.to_string()),
+                        Some(ModuleSourceKind::BuiltIn),
+                        vec![request.specifier.clone()],
+                    ),
+                )
+            })?;
+        policy.authorize(request, &record, context)?;
+        let content_hash = record.canonical_hash();
+        Ok(ResolutionOutcome {
+            module: ResolvedModule {
+                request_specifier: request.specifier.clone(),
+                canonical_specifier: canonical.to_string(),
+                record,
+                content_hash,
+                probe_sequence: vec![request.specifier.clone()],
+            },
+            event: success_event(context),
+        })
+    }
+
+    fn resolve_metadata(
+        &self,
+        request: &ModuleRequest,
+        context: &ResolutionContext,
+        policy: &dyn ModulePolicyHook,
+    ) -> ResolutionResult<MetadataResolutionOutcome> {
+        validate_metadata_import_attributes(&request.import_attributes)
+            .map_err(|error| Self::refused(request, context, error.to_string()))?;
+        let canonical = node_builtin_specifier(&request.specifier).ok_or_else(|| {
+            Self::refused(
+                request,
+                context,
+                "standalone delivered modules admit only known builtin metadata",
+            )
+        })?;
+        let metadata = ModuleMetadata {
+            id: if request.style == ImportStyle::Import {
+                canonical.to_string()
+            } else {
+                format!("builtin:{canonical}")
+            },
+            required_capabilities: BTreeSet::from([RuntimeCapability::ModuleLoad]),
+            provenance: ModuleProvenance {
+                kind: ModuleSourceKind::BuiltIn,
+                origin: canonical.to_string(),
+            },
+            target: if request.style == ImportStyle::Import {
+                ModuleMetadataTarget::AbsoluteUrl(canonical.to_string())
+            } else {
+                ModuleMetadataTarget::Filename
+            },
+        };
+        policy.authorize_metadata(request, &metadata, context)?;
+        Ok(MetadataResolutionOutcome {
+            module: ResolvedModuleMetadata {
+                request_specifier: request.specifier.clone(),
+                canonical_specifier: canonical.to_string(),
+                metadata,
+                probe_sequence: vec![request.specifier.clone()],
+            },
+            event: success_event(context),
+        })
+    }
+
+    fn resolve_require_metadata_from_paths(
+        &self,
+        request: &ModuleRequest,
+        _paths: &[String],
+        context: &ResolutionContext,
+        policy: &dyn ModulePolicyHook,
+    ) -> ResolutionResult<MetadataResolutionOutcome> {
+        if request.style != ImportStyle::Require {
+            return Err(Self::refused(
+                request,
+                context,
+                "explicit search paths require CommonJS metadata resolution",
+            ));
+        }
+        // Builtins do not depend on directory hints. Non-builtin names are
+        // refused by resolve_metadata without examining any supplied path.
+        self.resolve_metadata(request, context, policy)
+    }
+
+    fn require_lookup_paths(
+        &self,
+        request: &ModuleRequest,
+        context: &ResolutionContext,
+        policy: &dyn ModulePolicyHook,
+    ) -> ResolutionResult<Option<Vec<String>>> {
+        self.resolve_metadata(request, context, policy)?;
+        Ok(None)
+    }
+
+    fn resolve_chain(
+        &self,
+        request: &ModuleRequest,
+        context: &ResolutionContext,
+        policy: &dyn ModulePolicyHook,
+    ) -> ResolutionResult<Vec<ResolutionOutcome>> {
+        Ok(vec![self.resolve(request, context, policy)?])
+    }
+}
+
 /// Runtime-owned resolver installation used by native execution.
 ///
 /// The resolver and policy must be thread-safe because interpreter lanes run on
@@ -1970,6 +3289,8 @@ pub struct ExecutionModuleResolver {
     resolver: Arc<dyn ModuleResolver + Send + Sync>,
     policy: Arc<dyn ModulePolicyHook + Send + Sync>,
     source_locations: Arc<BTreeMap<String, ModuleSourceLocation>>,
+    frozen_policy: Option<CapabilityPolicyHook>,
+    replay_cursor: Option<Arc<Mutex<ModuleReplayCursor>>>,
 }
 
 struct ExecutionModulePolicy<'a>(&'a dyn ModulePolicyHook);
@@ -2002,7 +3323,7 @@ impl ModulePolicyHook for ExecutionModulePolicy<'_> {
 ///
 /// These values never authorize an I/O operation or serve as resolver keys.
 /// The URL may distinguish separate ESM query/fragment instances of one file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModuleSourceLocation {
     pub filename: PathBuf,
     pub url: String,
@@ -2021,6 +3342,133 @@ impl ModuleSourceLocation {
 }
 
 impl ExecutionModuleResolver {
+    /// Opt in to deterministic replay using a serializable, immutable policy.
+    /// Generic policy hooks remain supported by new(), without capture export.
+    pub fn new_replayable(
+        entry_referrer: impl Into<String>,
+        resolver: Arc<dyn ModuleResolver + Send + Sync>,
+        policy: CapabilityPolicyHook,
+    ) -> Self {
+        Self {
+            entry_referrer: entry_referrer.into(),
+            resolver,
+            policy: Arc::new(policy.clone()),
+            source_locations: Arc::default(),
+            frozen_policy: Some(policy),
+            replay_cursor: None,
+        }
+    }
+
+    /// Seal standalone delivery against ambient filesystem and package lookup.
+    pub fn native_only(entry_referrer: impl Into<String>, policy: CapabilityPolicyHook) -> Self {
+        Self::new_replayable(entry_referrer, Arc::new(NativeOnlyModuleResolver), policy)
+    }
+
+    pub fn capture_policy(&self) -> Option<&CapabilityPolicyHook> {
+        self.frozen_policy.as_ref()
+    }
+
+    pub fn replay_policy(&self) -> Option<&CapabilityPolicyHook> {
+        self.replay_cursor.as_ref().and(self.frozen_policy.as_ref())
+    }
+
+    /// Install an attempt-local recorder, after bounding every borrowed entry
+    /// and policy field. Failure to start capture leaves this resolver intact.
+    pub fn start_replay_capture(
+        &self,
+        entry: &ResolutionOutcome,
+        limits: ModuleReplayLimits,
+    ) -> Result<(Self, ModuleReplayCapture), ModuleReplayError> {
+        let policy = self
+            .frozen_policy
+            .as_ref()
+            .ok_or(ModuleReplayError::UnsupportedPolicy)?;
+        let empty_records: BTreeMap<String, ModuleRecord> = BTreeMap::new();
+        let empty_events: Vec<ModuleReplayEvent> = Vec::new();
+        // A borrowed mirror measures the exact initial JSON shape before any
+        // source, origin, or policy input is cloned.
+        #[derive(Serialize)]
+        struct InitialInputs<'a> {
+            entry: &'a ResolutionOutcome,
+            policy: &'a CapabilityPolicyHook,
+            source_locations: &'a BTreeMap<String, ModuleSourceLocation>,
+            records: &'a BTreeMap<String, ModuleRecord>,
+            events: &'a Vec<ModuleReplayEvent>,
+        }
+        let charged_bytes = module_replay_encoded_size(
+            &InitialInputs {
+                entry,
+                policy,
+                source_locations: self.source_locations.as_ref(),
+                records: &empty_records,
+                events: &empty_events,
+            },
+            limits.max_graph_bytes,
+        )?;
+        validate_module_replay_record(&entry.module.record, entry.module.content_hash, limits)?;
+        if self.entry_referrer != entry.module.record.id {
+            return Err(ModuleReplayError::InvalidInput(
+                "entry referrer differs from delivered record".to_string(),
+            ));
+        }
+        let inputs = DeliveredModuleReplayInputs {
+            entry: entry.clone(),
+            policy: Some(policy.clone()),
+            source_locations: self.source_locations.as_ref().clone(),
+            records: empty_records,
+            events: empty_events,
+        };
+        inputs.validate(limits)?;
+        let capture = ModuleReplayCapture {
+            state: Arc::new(Mutex::new(ModuleReplayCaptureState {
+                inputs,
+                limits,
+                charged_bytes,
+                active: false,
+                authorizations: Vec::new(),
+                invalid: None,
+                shared_records: BTreeMap::new(),
+                shared_hashes: BTreeSet::new(),
+                reserved_shared_hashes: BTreeSet::new(),
+                validation_bytes_remaining: limits.max_graph_bytes.saturating_mul(2),
+            })),
+        };
+        let resolver = Self {
+            entry_referrer: self.entry_referrer.clone(),
+            resolver: Arc::new(RecordingModuleResolver {
+                inner: Arc::clone(&self.resolver),
+                capture: capture.clone(),
+            }),
+            policy: Arc::clone(&self.policy),
+            source_locations: Arc::clone(&self.source_locations),
+            frozen_policy: self.frozen_policy.clone(),
+            replay_cursor: self.replay_cursor.clone(),
+        };
+        Ok((resolver, capture))
+    }
+
+    /// A replay is complete only when every resolver outcome was consumed.
+    /// Keep divergence sticky so a guest cannot recover a trusted receipt by
+    /// catching an earlier resolver error or executing fewer requests.
+    pub fn finish_replay(&self) -> Result<(), ModuleReplayError> {
+        let Some(cursor) = &self.replay_cursor else {
+            return Ok(());
+        };
+        let mut cursor = cursor.lock().map_err(|_| ModuleReplayError::Poisoned)?;
+        if let Some(detail) = &cursor.divergence {
+            return Err(ModuleReplayError::Divergence(detail.clone()));
+        }
+        if cursor.next != cursor.expected {
+            let detail = format!(
+                "unconsumed module resolution events: consumed {} of {}",
+                cursor.next, cursor.expected
+            );
+            cursor.divergence = Some(detail.clone());
+            return Err(ModuleReplayError::Divergence(detail));
+        }
+        Ok(())
+    }
+
     pub fn new(
         entry_referrer: impl Into<String>,
         resolver: Arc<dyn ModuleResolver + Send + Sync>,
@@ -2031,6 +3479,8 @@ impl ExecutionModuleResolver {
             resolver,
             policy,
             source_locations: Arc::default(),
+            frozen_policy: None,
+            replay_cursor: None,
         }
     }
 
@@ -2065,6 +3515,8 @@ impl ExecutionModuleResolver {
             resolver: wrap(Arc::clone(&self.resolver)),
             policy: Arc::clone(&self.policy),
             source_locations: Arc::clone(&self.source_locations),
+            frozen_policy: self.frozen_policy.clone(),
+            replay_cursor: self.replay_cursor.clone(),
         }
     }
 
@@ -3992,6 +5444,561 @@ fn parent_directory(path: &str) -> String {
     match normalized.rfind('/') {
         Some(0) | None => "/".to_string(),
         Some(index) => normalized[..index].to_string(),
+    }
+}
+
+#[cfg(test)]
+mod module_replay_tests {
+    use super::*;
+
+    fn limits() -> ModuleReplayLimits {
+        ModuleReplayLimits {
+            max_source_bytes: 64 * 1024,
+            max_graph_bytes: 1024 * 1024,
+            max_events: 32,
+        }
+    }
+
+    fn context() -> ResolutionContext {
+        ResolutionContext::new("replay-trace", "replay-decision", "replay-policy")
+    }
+
+    fn fixture(child_source: &str) -> (ResolutionOutcome, ExecutionModuleResolver) {
+        let mut registry = DeterministicModuleResolver::new("/captured");
+        registry
+            .register_workspace_module(
+                "/captured/entry.cjs",
+                ModuleDefinition::new(ModuleSyntax::CommonJs, "module.exports = 0;")
+                    .require_capability(RuntimeCapability::ModuleLoad),
+            )
+            .unwrap();
+        registry
+            .register_workspace_module(
+                "/captured/child.cjs",
+                ModuleDefinition::new(ModuleSyntax::CommonJs, child_source)
+                    .require_capability(RuntimeCapability::ModuleLoad),
+            )
+            .unwrap();
+        let entry = registry
+            .resolve(
+                &ModuleRequest::new("/captured/entry.cjs", ImportStyle::Require),
+                &context(),
+                &AllowAllPolicy,
+            )
+            .unwrap();
+        let installed = ExecutionModuleResolver::new_replayable(
+            &entry.module.record.id,
+            Arc::new(registry),
+            CapabilityPolicyHook::new(BTreeSet::from([
+                RuntimeCapability::ModuleLoad,
+                RuntimeCapability::Builtin,
+            ])),
+        )
+        .with_source_locations(BTreeMap::from([(
+            entry.module.record.id.clone(),
+            ModuleSourceLocation {
+                filename: PathBuf::from("/captured/entry.cjs"),
+                url: "file:///captured/entry.cjs".to_string(),
+            },
+        )]));
+        (entry, installed)
+    }
+
+    fn child_request(entry: &ResolutionOutcome) -> ModuleRequest {
+        ModuleRequest::new("./child.cjs", ImportStyle::Require)
+            .with_referrer(&entry.module.record.id)
+    }
+
+    #[test]
+    fn capture_replays_ordered_routes_metadata_absence_and_deduplicated_bytes() {
+        let (entry, installed) = fixture("module.exports = 42;");
+        let request = child_request(&entry);
+        let metadata_request = ModuleRequest::new("node:path", ImportStyle::Require)
+            .with_referrer(&entry.module.record.id);
+        let absent = ModuleRequest::new("./absent.cjs", ImportStyle::Require)
+            .with_referrer(&entry.module.record.id);
+        let explicit_paths = vec!["/never-read/one".to_string(), "/never-read/two".to_string()];
+        let (recording, capture) = installed.start_replay_capture(&entry, limits()).unwrap();
+        let first = recording.resolve_shared(&request, &context()).unwrap();
+        let second = recording.resolve_shared(&request, &context()).unwrap();
+        assert_eq!(first.module.record.record(), second.module.record.record());
+        let metadata = recording
+            .resolve_require_metadata_from_paths(&metadata_request, &explicit_paths, &context())
+            .unwrap();
+        let lookup = recording
+            .require_lookup_paths(&metadata_request, &context())
+            .unwrap();
+        let missing = recording.resolve(&absent, &context()).unwrap_err();
+        let inputs = capture.finish().unwrap();
+        assert_eq!(inputs.records.len(), 1);
+        assert_eq!(inputs.events.len(), 5);
+        assert_eq!(inputs.source_locations, *installed.source_locations);
+        let decoded: DeliveredModuleReplayInputs =
+            serde_json::from_slice(&serde_json::to_vec(&inputs).unwrap()).unwrap();
+        assert_eq!(decoded, inputs);
+        let (replayed_entry, replay) = decoded.replay(limits()).unwrap();
+        assert_eq!(replayed_entry, entry);
+        let replay = replay.unwrap();
+        let (replay, replay_capture) = replay.start_replay_capture(&entry, limits()).unwrap();
+        let replayed = replay.resolve_shared(&request, &context()).unwrap();
+        assert_eq!(
+            replayed.module.record.record(),
+            first.module.record.record()
+        );
+        let replayed_again = replay.resolve_shared(&request, &context()).unwrap();
+        assert!(Arc::ptr_eq(
+            &replayed.module.record,
+            &replayed_again.module.record
+        ));
+        assert_eq!(
+            replay
+                .resolve_require_metadata_from_paths(&metadata_request, &explicit_paths, &context())
+                .unwrap(),
+            metadata,
+        );
+        assert_eq!(
+            replay
+                .require_lookup_paths(&metadata_request, &context())
+                .unwrap(),
+            lookup
+        );
+        assert_eq!(replay.resolve(&absent, &context()).unwrap_err(), missing);
+        replay.finish_replay().unwrap();
+        // Replay recapture is byte-for-byte stable, including callbacks, route
+        // contexts, source locations and the absence result.
+        assert_eq!(replay_capture.finish().unwrap(), inputs);
+    }
+
+    #[test]
+    fn frozen_policy_denial_is_preserved_and_cannot_be_reinterpreted_as_absence() {
+        let (entry, mut installed) = fixture("module.exports = 'DENIED_SOURCE_LITERAL';");
+        let denied_policy = installed
+            .capture_policy()
+            .unwrap()
+            .clone()
+            .deny_specifier("./child.cjs");
+        installed = ExecutionModuleResolver::new_replayable(
+            installed.entry_referrer(),
+            Arc::clone(&installed.resolver),
+            denied_policy,
+        );
+        let request = child_request(&entry);
+        let (recording, capture) = installed.start_replay_capture(&entry, limits()).unwrap();
+        let denied = recording.resolve(&request, &context()).unwrap_err();
+        assert_eq!(denied.code, ResolutionErrorCode::PolicyDenied);
+        let inputs = capture.finish().unwrap();
+        assert!(
+            inputs.records.is_empty(),
+            "denied source queries retain only policy identity"
+        );
+        assert!(
+            !serde_json::to_string(&inputs)
+                .unwrap()
+                .contains("DENIED_SOURCE_LITERAL")
+        );
+        let (_, replay) = inputs.replay(limits()).unwrap();
+        let replay = replay.unwrap();
+        assert_eq!(replay.resolve(&request, &context()).unwrap_err(), denied);
+        replay.finish_replay().unwrap();
+        let mut changed = inputs;
+        changed.policy.as_mut().unwrap().denied_specifiers.clear();
+        assert!(matches!(
+            changed.validate(limits()),
+            Err(ModuleReplayError::Divergence(_))
+        ));
+    }
+
+    #[test]
+    fn resolver_event_overflow_preserves_original_resolution() {
+        let (entry, installed) = fixture("module.exports = 42;");
+        let request = child_request(&entry);
+        let expected = installed.resolve(&request, &context()).unwrap();
+        let constrained = ModuleReplayLimits {
+            max_events: 1,
+            ..limits()
+        };
+        let (recording, capture) = installed.start_replay_capture(&entry, constrained).unwrap();
+        assert_eq!(recording.resolve(&request, &context()).unwrap(), expected);
+        assert_eq!(recording.resolve(&request, &context()).unwrap(), expected);
+        assert_eq!(
+            capture.finish().unwrap_err(),
+            ModuleReplayError::BudgetExceeded
+        );
+    }
+
+    #[test]
+    fn resolver_byte_overflow_preserves_original_resolution() {
+        let (entry, installed) = fixture(&"x".repeat(16 * 1024));
+        let request = child_request(&entry);
+        let expected = installed.resolve(&request, &context()).unwrap();
+        let (_, empty_capture) = installed.start_replay_capture(&entry, limits()).unwrap();
+        let initial = empty_capture.finish().unwrap();
+        let bytes = module_replay_encoded_size(&initial, u64::MAX).unwrap();
+        let constrained = ModuleReplayLimits {
+            max_graph_bytes: bytes + 2048,
+            ..limits()
+        };
+        let (recording, capture) = installed.start_replay_capture(&entry, constrained).unwrap();
+        assert_eq!(recording.resolve(&request, &context()).unwrap(), expected);
+        assert_eq!(
+            capture.finish().unwrap_err(),
+            ModuleReplayError::BudgetExceeded
+        );
+    }
+
+    #[test]
+    fn owned_delivery_replays_and_recaptures_at_the_same_graph_budget_boundary() {
+        let (entry, installed) = fixture(&"x".repeat(32 * 1024));
+        let child = child_request(&entry);
+        let cycle = ModuleRequest::new("/captured/entry.cjs", ImportStyle::Require)
+            .with_referrer(&entry.module.record.id);
+        let capture_owned =
+            |max_graph_bytes| -> Result<DeliveredModuleReplayInputs, ModuleReplayError> {
+                let constrained = ModuleReplayLimits {
+                    max_graph_bytes,
+                    ..limits()
+                };
+                let (recording, capture) = installed.start_replay_capture(&entry, constrained)?;
+                recording
+                    .resolve(&child, &context())
+                    .expect("owned child fixture");
+                recording
+                    .resolve(&cycle, &context())
+                    .expect("owned entry cycle fixture");
+                capture.finish()
+            };
+
+        // Find the actual admission boundary through the public capture API.
+        // This remains meaningful when serialization or resource accounting
+        // changes, and gives replay no spare budget to hide delivery differences.
+        let mut low = 0;
+        let mut high = limits().max_graph_bytes;
+        assert!(capture_owned(high).is_ok());
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if capture_owned(middle).is_ok() {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        let inputs = capture_owned(high).expect("minimum admitted owned graph");
+        assert_eq!(
+            inputs.records.len(),
+            1,
+            "entry cycle uses the existing entry bytes"
+        );
+        assert_eq!(
+            capture_owned(high - 1).unwrap_err(),
+            ModuleReplayError::BudgetExceeded,
+        );
+        let constrained = ModuleReplayLimits {
+            max_graph_bytes: high,
+            ..limits()
+        };
+        let (replayed_entry, replay) = inputs.replay(constrained).unwrap();
+        let (recording, capture) = replay
+            .unwrap()
+            .start_replay_capture(&replayed_entry, constrained)
+            .unwrap();
+        recording.resolve_shared(&child, &context()).unwrap();
+        recording.resolve_shared(&cycle, &context()).unwrap();
+        recording.finish_replay().unwrap();
+        assert_eq!(
+            capture
+                .finish()
+                .expect("shared replay fits the original owned-delivery budget"),
+            inputs,
+        );
+    }
+
+    #[test]
+    fn repeated_immutable_shared_records_replay_without_rehashing_source() {
+        struct StableSharedRecord(Arc<SharedModuleRecord>);
+
+        impl ModuleResolver for StableSharedRecord {
+            fn resolve(
+                &self,
+                request: &ModuleRequest,
+                context: &ResolutionContext,
+                policy: &dyn ModulePolicyHook,
+            ) -> ResolutionResult<ResolutionOutcome> {
+                let outcome = self.resolve_shared(request, context, policy)?;
+                Ok(ResolutionOutcome {
+                    module: ResolvedModule {
+                        request_specifier: outcome.module.request_specifier,
+                        canonical_specifier: outcome.module.canonical_specifier,
+                        record: outcome.module.record.record().clone(),
+                        content_hash: outcome.module.content_hash,
+                        probe_sequence: outcome.module.probe_sequence,
+                    },
+                    event: outcome.event,
+                })
+            }
+
+            fn resolve_shared(
+                &self,
+                request: &ModuleRequest,
+                context: &ResolutionContext,
+                policy: &dyn ModulePolicyHook,
+            ) -> ResolutionResult<SharedResolutionOutcome> {
+                policy.authorize(request, self.0.record(), context)?;
+                Ok(SharedResolutionOutcome {
+                    module: SharedResolvedModule {
+                        request_specifier: request.specifier.clone(),
+                        canonical_specifier: self.0.id.clone(),
+                        record: Arc::clone(&self.0),
+                        content_hash: self.0.canonical_hash(),
+                        probe_sequence: vec![request.specifier.clone()],
+                    },
+                    event: success_event(context),
+                })
+            }
+
+            fn resolve_chain(
+                &self,
+                request: &ModuleRequest,
+                context: &ResolutionContext,
+                policy: &dyn ModulePolicyHook,
+            ) -> ResolutionResult<Vec<ResolutionOutcome>> {
+                Ok(vec![self.resolve(request, context, policy)?])
+            }
+        }
+
+        let (entry, owned) = fixture(&"x".repeat(64 * 1024));
+        let request = child_request(&entry);
+        let expected = owned.resolve(&request, &context()).unwrap();
+        let shared = ExecutionModuleResolver::new_replayable(
+            &entry.module.record.id,
+            Arc::new(StableSharedRecord(Arc::new(SharedModuleRecord::new(
+                expected.module.record.clone(),
+            )))),
+            owned.capture_policy().unwrap().clone(),
+        );
+        let constrained = ModuleReplayLimits {
+            max_events: 128,
+            ..limits()
+        };
+        let (recording, capture) = shared.start_replay_capture(&entry, constrained).unwrap();
+        for _ in 0..96 {
+            let actual = recording.resolve_shared(&request, &context()).unwrap();
+            assert_eq!(actual.module.record.record(), &expected.module.record);
+        }
+        let inputs = capture
+            .finish()
+            .expect("cached source does not spend validation work per hit");
+        assert_eq!(inputs.records.len(), 1);
+        assert_eq!(inputs.events.len(), 96);
+        let (_, replay) = inputs.replay(constrained).unwrap();
+        let replay = replay.unwrap();
+        for _ in 0..96 {
+            assert_eq!(
+                replay
+                    .resolve_shared(&request, &context())
+                    .unwrap()
+                    .module
+                    .record
+                    .record(),
+                &expected.module.record,
+            );
+        }
+        replay.finish_replay().unwrap();
+
+        // Owned results can be mutated between calls and must be revalidated.
+        // The independent work ceiling disables export, without changing any
+        // original result, before repeated fresh bytes consume unbounded work.
+        let (recording, capture) = owned.start_replay_capture(&entry, constrained).unwrap();
+        for _ in 0..96 {
+            assert_eq!(recording.resolve(&request, &context()).unwrap(), expected);
+        }
+        assert_eq!(
+            capture.finish().unwrap_err(),
+            ModuleReplayError::BudgetExceeded
+        );
+    }
+
+    #[test]
+    fn missing_changed_or_extra_requests_remain_sticky_replay_failures() {
+        let (entry, installed) = fixture("module.exports = 1;");
+        let request = child_request(&entry);
+        let (recording, capture) = installed.start_replay_capture(&entry, limits()).unwrap();
+        recording.resolve(&request, &context()).unwrap();
+        let inputs = capture.finish().unwrap();
+
+        let (_, replay) = inputs.replay(limits()).unwrap();
+        let replay = replay.unwrap();
+        assert!(matches!(
+            replay.finish_replay(),
+            Err(ModuleReplayError::Divergence(_))
+        ));
+        assert_eq!(
+            replay.resolve(&request, &context()).unwrap_err().code,
+            ResolutionErrorCode::PolicyDenied
+        );
+
+        let (_, replay) = inputs.replay(limits()).unwrap();
+        let replay = replay.unwrap();
+        let changed_context =
+            ResolutionContext::new("changed-trace", "replay-decision", "replay-policy");
+        assert!(
+            replay
+                .resolve(&request, &changed_context)
+                .unwrap_err()
+                .message
+                .contains("module replay divergence")
+        );
+        assert!(replay.resolve(&request, &context()).is_err());
+        assert!(replay.finish_replay().is_err());
+
+        let (_, replay) = inputs.replay(limits()).unwrap();
+        let replay = replay.unwrap();
+        replay.resolve(&request, &context()).unwrap();
+        assert!(replay.resolve(&request, &context()).is_err());
+        assert!(replay.finish_replay().is_err());
+    }
+
+    #[test]
+    fn exact_search_hints_and_import_attributes_are_part_of_tape_requests() {
+        let (entry, installed) = fixture("module.exports = 1;");
+        let request =
+            ModuleRequest::new("path", ImportStyle::Require).with_referrer(&entry.module.record.id);
+        let paths = vec!["/captured/search".to_string()];
+        let (recording, capture) = installed.start_replay_capture(&entry, limits()).unwrap();
+        recording
+            .resolve_require_metadata_from_paths(&request, &paths, &context())
+            .unwrap();
+        let inputs = capture.finish().unwrap();
+        let (_, replay) = inputs.replay(limits()).unwrap();
+        let replay = replay.unwrap();
+        assert!(
+            replay
+                .resolve_require_metadata_from_paths(&request, &[], &context())
+                .is_err()
+        );
+        assert!(replay.finish_replay().is_err());
+
+        let request = child_request(&entry);
+        let (recording, capture) = installed.start_replay_capture(&entry, limits()).unwrap();
+        recording.resolve(&request, &context()).unwrap();
+        let (_, replay) = capture.finish().unwrap().replay(limits()).unwrap();
+        let replay = replay.unwrap();
+        let changed = request.with_import_attributes(
+            ImportAttributes::new(BTreeMap::from([("type".to_string(), "json".to_string())]))
+                .unwrap(),
+        );
+        assert!(replay.resolve(&changed, &context()).is_err());
+        assert!(replay.finish_replay().is_err());
+    }
+
+    #[test]
+    fn arbitrary_hooks_and_incomplete_or_oversized_inputs_do_not_export_replay() {
+        let (entry, installed) = fixture("module.exports = 1;");
+        let generic = ExecutionModuleResolver::new(
+            &entry.module.record.id,
+            Arc::clone(&installed.resolver),
+            Arc::new(AllowAllPolicy),
+        );
+        assert!(matches!(
+            generic.start_replay_capture(&entry, limits()),
+            Err(ModuleReplayError::UnsupportedPolicy),
+        ));
+        let (_, capture) = installed.start_replay_capture(&entry, limits()).unwrap();
+        let inputs = capture.finish().unwrap();
+        let mut incomplete = inputs.clone();
+        incomplete.policy = None;
+        assert!(incomplete.replay(limits()).is_err());
+        let mut changed = inputs.clone();
+        changed.entry.module.record.typed_hostcall_annotations = Some(Vec::new());
+        assert!(changed.validate(limits()).is_err());
+        assert_eq!(
+            inputs.validate(ModuleReplayLimits {
+                max_source_bytes: 1,
+                ..limits()
+            }),
+            Err(ModuleReplayError::BudgetExceeded),
+        );
+        assert_eq!(
+            inputs.validate(ModuleReplayLimits {
+                max_graph_bytes: 1,
+                ..limits()
+            }),
+            Err(ModuleReplayError::BudgetExceeded),
+        );
+        let mut stale = entry;
+        stale.module.record.source.push_str(&"large".repeat(1024));
+        assert!(matches!(
+            installed.start_replay_capture(
+                &stale,
+                ModuleReplayLimits {
+                    max_source_bytes: 1,
+                    ..limits()
+                }
+            ),
+            Err(ModuleReplayError::BudgetExceeded),
+        ));
+    }
+
+    #[test]
+    fn standalone_native_only_has_no_path_resolution_fallback() {
+        let (entry, installed) = fixture("module.exports = 1;");
+        let sealed = ExecutionModuleResolver::native_only(
+            &entry.module.record.id,
+            installed.capture_policy().unwrap().clone(),
+        );
+        let (recording, capture) = sealed.start_replay_capture(&entry, limits()).unwrap();
+        let native = ModuleRequest::new("node:path", ImportStyle::Require)
+            .with_referrer(&entry.module.record.id);
+        let loaded = recording.resolve(&native, &context()).unwrap();
+        assert_eq!(
+            NativeBuiltinModule::from_record(&loaded.module.record),
+            Some(NativeBuiltinModule::Path)
+        );
+        assert_eq!(
+            recording.require_lookup_paths(&native, &context()).unwrap(),
+            None
+        );
+        let metadata_only = ModuleRequest::new("node:async_hooks", ImportStyle::Require)
+            .with_referrer(&entry.module.record.id);
+        assert!(
+            recording
+                .resolve_metadata(&metadata_only, &context())
+                .is_ok()
+        );
+        assert_eq!(
+            recording
+                .resolve(&metadata_only, &context())
+                .unwrap_err()
+                .code,
+            ResolutionErrorCode::UnsupportedSpecifier,
+        );
+        for specifier in [
+            "./child.cjs",
+            "/captured/child.cjs",
+            "file:///captured/child.cjs",
+            "some-package",
+        ] {
+            let request = ModuleRequest::new(specifier, ImportStyle::Require)
+                .with_referrer(&entry.module.record.id);
+            assert_eq!(
+                recording.resolve(&request, &context()).unwrap_err().code,
+                ResolutionErrorCode::UnsupportedSpecifier
+            );
+            assert_eq!(
+                recording
+                    .require_lookup_paths(&request, &context())
+                    .unwrap_err()
+                    .code,
+                ResolutionErrorCode::UnsupportedSpecifier
+            );
+        }
+        let inputs = capture.finish().unwrap();
+        assert_eq!(
+            inputs.records.len(),
+            1,
+            "only the authenticated native descriptor is captured"
+        );
+        assert_eq!(inputs.events.len(), 12);
+        assert!(inputs.replay(limits()).unwrap().1.is_some());
     }
 }
 

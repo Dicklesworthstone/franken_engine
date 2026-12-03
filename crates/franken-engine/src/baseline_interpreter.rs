@@ -100,6 +100,7 @@ mod json_parse;
 mod json_stringify;
 mod legacy_regexp;
 mod module_integrity;
+mod module_linking;
 mod wasm_filesystem;
 mod wasm_global;
 mod wasm_modules;
@@ -2567,6 +2568,23 @@ fn check_hostcall_capability_gate(
     capability_tag: &str,
     instruction_index: u32,
 ) -> Result<bool, InterpreterError> {
+    check_hostcall_capability_gate_with_revalidation(
+        interpreter,
+        capability_tag,
+        instruction_index,
+        false,
+    )
+}
+
+/// Revalidation crosses the same live capability membrane. Its hook consults
+/// current policy without treating an already admitted module request as a
+/// second observation.
+fn check_hostcall_capability_gate_with_revalidation(
+    interpreter: &mut InterpreterCore,
+    capability_tag: &str,
+    instruction_index: u32,
+    revalidate_module_load: bool,
+) -> Result<bool, InterpreterError> {
     // Keep the operation spelling for the live hook: an exact witness denial
     // of env:read must still match even though its authority/evidence key is
     // env_read. The native Promise read changes only completion of the SAME
@@ -2624,19 +2642,28 @@ fn check_hostcall_capability_gate(
     // the hook cannot grant authority or suppress its denial evidence.
     let hook_action = interpreter.hook.as_ref().map(|hook| {
         let recordable_operation = recordable_capability_tag(operation_tag);
-        hook.pre_hostcall(
-            &HookContext {
-                extension_id: interpreter
-                    .config
-                    .extension_id
-                    .clone()
-                    .unwrap_or_else(|| "extension:current".to_string()),
-                instruction_count: interpreter.instructions_executed,
-                current_ip: instruction_index as usize,
-            },
-            recordable_operation.as_ref(),
-            !capability_denied,
-        )
+        let context = HookContext {
+            extension_id: interpreter
+                .config
+                .extension_id
+                .clone()
+                .unwrap_or_else(|| "extension:current".to_string()),
+            instruction_count: interpreter.instructions_executed,
+            current_ip: instruction_index as usize,
+        };
+        if revalidate_module_load {
+            hook.revalidate_module_load(
+                &context,
+                recordable_operation.as_ref(),
+                !capability_denied,
+            )
+        } else {
+            hook.pre_hostcall(
+                &context,
+                recordable_operation.as_ref(),
+                !capability_denied,
+            )
+        }
     });
 
     // Applying Sandbox changes the authority of the operation which triggered
@@ -2678,6 +2705,13 @@ fn check_hostcall_capability_gate(
         } else {
             InterpreterCore::sandbox_interruption()
         });
+    }
+
+    // Linking already recorded this request's successful admission. Keep
+    // the live policy and denial checks above, without recording the same
+    // grant again when evaluation reaches the prepared import.
+    if revalidate_module_load {
+        return Ok(false);
     }
 
     // bd-9vouw.83: an effect-free hostcall in a loop (`JSON.stringify`,
@@ -12147,10 +12181,20 @@ enum ModuleLoadKind<'a> {
     Require,
     Import(&'a ImportAttributes),
     DynamicImport(&'a ImportAttributes),
+    /// Resolve, parse and retain a static dependency without evaluating it.
+    Link(&'a ImportAttributes),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ModuleRuntimeStatus {
+    /// The executable program and export declarations exist, but its static
+    /// dependency graph has not yet completed linking.
+    Unlinked { commonjs: bool },
+    /// Linking succeeded without running this module's body.
+    Linked { commonjs: bool },
+    /// Synthetic leaf export declarations exist; materialization remains lazy.
+    LinkedNative,
+    LinkedWasm,
     Evaluating,
     /// Evaluation reached either this module's top-level await or an imported
     /// module that is still evaluating asynchronously. The executable program
@@ -12224,6 +12268,14 @@ enum CjsCallableExportState {
 #[derive(Debug, Clone)]
 struct ModuleRuntimeRecord {
     status: ModuleRuntimeStatus,
+    /// Static linking completed independently of evaluation. A cached body
+    /// failure must not prevent an earlier dependency of another importer
+    /// from evaluating. Opaque CJS names retain their runtime binding check.
+    linkage_complete: bool,
+    /// Public raw IR can compute its module requests at runtime. Such an
+    /// executable owner is an opaque boundary for source-module backedges;
+    /// its requests always require initial admission when they execute.
+    linkage_opaque: bool,
     namespace_object: ObjectId,
     /// One stable import.meta object per module, retained for the realm.
     import_meta_object: Option<ObjectId>,
@@ -14856,8 +14908,9 @@ mod evidence_log_signing_key_tests {
     }
 }
 
-/// `pre_import` is part of the stable hook contract and is invoked on
-/// `ImportModule` during module loading.
+/// Import admission precedes source preparation. When evaluation reaches an
+/// already linked static request, the revalidation hooks consult current
+/// policy. Legacy implementations retain their checks through the defaults.
 pub trait InterpreterHook: Send + Sync {
     /// Whether this hook observes guest instruction activity in addition to
     /// live hostcall decisions. Existing hooks retain their full contract.
@@ -14900,6 +14953,28 @@ pub trait InterpreterHook: Send + Sync {
     fn pre_allocation(&self, ctx: &HookContext, kind: AllocKind, size_hint: usize) -> HookAction;
 
     fn pre_import(&self, ctx: &HookContext, specifier: &str) -> HookAction;
+
+    /// Recheck an already admitted static request when evaluation reaches it.
+    /// An earlier dependency may have changed policy after graph preparation.
+    /// Stateful hooks should consult current policy without counting the same
+    /// request as new evidence. The default repeats the legacy callback so an
+    /// existing hook's import-specific denial is never silently bypassed.
+    fn revalidate_import(&self, ctx: &HookContext, specifier: &str) -> HookAction {
+        self.pre_import(ctx, specifier)
+    }
+
+    /// Recheck module-load policy after its source was admitted for linking.
+    /// `allowed` is a fresh capability/sandbox decision, not a cached grant;
+    /// returning Allow cannot override a denial. The default invokes the
+    /// legacy live hook, while phase-aware hooks can avoid duplicate evidence.
+    fn revalidate_module_load(
+        &self,
+        ctx: &HookContext,
+        capability: &str,
+        allowed: bool,
+    ) -> HookAction {
+        self.pre_hostcall(ctx, capability, allowed)
+    }
 
     /// Observe the live capability decision before any hostcall effect.
     /// `allowed` reports the existing capability membrane; returning Allow

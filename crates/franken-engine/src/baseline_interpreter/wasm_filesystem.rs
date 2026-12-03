@@ -124,6 +124,10 @@ impl InterpreterCore {
         let record = self.module_state.modules.get_mut(resolved).ok_or_else(|| {
             Self::wasm_load_error(resolved, "filesystem Wasm namespace was not admitted")
         })?;
+        if record.resolved_source_hash.is_some_and(|previous| previous != content_hash) {
+            return Err(Self::wasm_load_error(resolved,
+                "filesystem Wasm source changed after its first authorized read"));
+        }
         record.resolved_source_hash = Some(content_hash);
         Ok((
             JsWasmOrigin::Filesystem {

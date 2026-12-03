@@ -10018,6 +10018,173 @@ mod failed_run_input_compatibility_tests {
             expected.as_bytes()
         );
     }
+
+    #[test]
+    fn captured_module_failure_round_trips_through_authenticated_cli_replay() {
+        use frankenengine_engine::module_resolver::{
+            CapabilityPolicyHook, DeterministicModuleResolver, ExecutionModuleResolver,
+            ImportStyle, ModuleDefinition, ModuleRequest, ModuleResolver, ModuleSyntax,
+            ResolutionContext,
+        };
+
+        let directory =
+            std::env::temp_dir().join(format!("frankenctl-captured-failure-{}", current_unix_ns()));
+        fs::create_dir_all(&directory).expect("report directory");
+        let report_path = directory.join("failure.json");
+        let trust_path = directory.join("trust.json");
+        let replay_path = directory.join("replay.json");
+        let mut resolver = DeterministicModuleResolver::new("/captured");
+        let source = "const value = require('./dep.cjs'); console.log(value); \
+                      throw new Error('captured failure');";
+        resolver
+            .register_workspace_module(
+                "/captured/entry.cjs",
+                ModuleDefinition::new(ModuleSyntax::CommonJs, source),
+            )
+            .expect("entry registration");
+        resolver
+            .register_workspace_module(
+                "/captured/dep.cjs",
+                ModuleDefinition::new(ModuleSyntax::CommonJs, "module.exports = 42;"),
+            )
+            .expect("dependency registration");
+        let policy = CapabilityPolicyHook::new(BTreeSet::from([
+            RuntimeCapability::ModuleLoad,
+            RuntimeCapability::Builtin,
+        ]));
+        let entry = resolver
+            .resolve(
+                &ModuleRequest::new("/captured/entry.cjs", ImportStyle::Require),
+                &ResolutionContext::new("capture", "entry", "captured-cli-policy"),
+                &policy,
+            )
+            .expect("authorized entry");
+        let installed = ExecutionModuleResolver::new_replayable(
+            &entry.module.record.id,
+            Arc::new(resolver),
+            policy,
+        );
+        let config = OrchestratorConfig {
+            commonjs_entry: true,
+            auto_size_register_window: true,
+            trace_id_prefix: "frankenctl-run".to_string(),
+            policy_id: "captured-cli-policy".to_string(),
+            ..OrchestratorConfig::default()
+        };
+        let authority = RuntimeEvidenceAuthority::generate_runtime_owned(
+            "frankenctl-captured-failure-test",
+            config.epoch,
+            1,
+            None,
+        )
+        .expect("runtime authority");
+        let limits = ExecutionLimitOverrides::default();
+        let mut orchestrator = ExecutionOrchestrator::try_new_with_runtime_config_and_authority(
+            config.clone(),
+            run_runtime_config(None, &limits),
+            AmbientAuthorityGrant::DenyAll,
+            authority.clone(),
+        )
+        .expect("orchestrator");
+        let io = Arc::new(ReportHostIo::recording_denials());
+        orchestrator.set_host_io(io.clone(), Some(io));
+        let package = ExtensionPackage {
+            extension_id: "captured-cli".to_string(),
+            source: "unused package placeholder".to_string(),
+            source_file: None,
+            module_root: None,
+            capabilities: vec!["module_load".to_string(), "builtin".to_string()],
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            metadata: BTreeMap::new(),
+        };
+        let error = orchestrator
+            .execute_resolved_entry_with_resolver(&package, &entry, installed)
+            .expect_err("guest throws after importing the captured dependency");
+        let execution = orchestrator
+            .last_failed_execution_replay_context()
+            .expect("committed exact failure");
+        assert!(execution.imported_module_hashes.is_empty());
+        assert!(
+            !execution
+                .delivered_modules
+                .as_ref()
+                .expect("captured module inputs")
+                .events
+                .is_empty()
+        );
+        let input_path = Path::new("unused-placeholder.cjs");
+        let context = FailedRunEmitContext {
+            input: input_path,
+            out: Some(&report_path),
+            parse_goal: config.parse_goal,
+            instruction_budget: None,
+            parser_max_token_count: None,
+            limits,
+            commonjs_entry: true,
+            profile_execution: false,
+            emit_evidence_trust: Some(&trust_path),
+            package: &package,
+            source_label: "unused-placeholder.cjs",
+            policy_id: &config.policy_id,
+            epoch: config.epoch,
+            replay_cell_close_budget_ms: config.cell_close_budget_ms,
+            clock_epoch_ms: None,
+            evidence_authority: &authority,
+            configured_evidence: None,
+            capability_witness: None,
+            data_contract_ingress: None,
+            agent_sandbox_manifest: None,
+        };
+        assert_eq!(
+            emit_orchestration_failure(
+                "run",
+                input_path,
+                Some(&report_path),
+                &orchestrator,
+                &error,
+                Some(&context),
+            )
+            .expect("signed failure report"),
+            2
+        );
+        let report: serde_json::Value = load_json_file(&report_path).expect("failure JSON");
+        assert_eq!(report["replay_input"]["source"], source);
+        assert_eq!(
+            report["replay_input"]["source_label"],
+            "/captured/entry.cjs"
+        );
+        let args = ReplayArgs {
+            trace: report_path.clone(),
+            compare_trace: None,
+            mode: ReplayMode::Strict,
+            out: Some(replay_path.clone()),
+            fleet_trace: None,
+            evidence_trust: Some(ReplayEvidenceTrustArgs {
+                snapshot: trust_path,
+                expected_digest: report["evidence_trust_snapshot_digest"]
+                    .as_str()
+                    .expect("independent trust pin")
+                    .to_string(),
+            }),
+            witness_trust: None,
+        };
+        assert_eq!(
+            execute_replay(args.clone()).expect("captured graph replay"),
+            0
+        );
+        let replay: serde_json::Value = load_json_file(&replay_path).expect("replay JSON");
+        assert_eq!(replay["complete"], true);
+        assert_eq!(replay["evidence_authenticated"], true);
+        assert_eq!(replay["failed_execution_content_match"], true);
+        assert_eq!(replay["divergence_count"], 0);
+
+        let mut changed = report;
+        changed["replay_input"]["execution"]["delivered_modules"]["entry"]["module"]["record"]["source"] =
+            serde_json::Value::String("throw 'changed source';".to_string());
+        write_json_file(&report_path, &changed).expect("changed report");
+        let rejected = execute_replay(args).expect_err("captured source is signed");
+        assert!(rejected.contains("signed replay input"), "{rejected}");
+    }
 }
 
 fn emit_orchestration_failure(
@@ -10101,9 +10268,15 @@ fn emit_orchestration_failure(
                     InterpreterError::CapabilityDenied { capability } => Some(capability.clone()),
                     _ => None,
                 };
+                let delivered_entry = execution
+                    .delivered_modules
+                    .as_ref()
+                    .map(|modules| &modules.entry.module.record);
                 let input_payload = FailedRunReplayInput {
-                    source: ctx.package.source.clone(),
-                    source_label: ctx.source_label.to_string(),
+                    source: delivered_entry
+                        .map_or_else(|| ctx.package.source.clone(), |entry| entry.source.clone()),
+                    source_label: delivered_entry
+                        .map_or_else(|| ctx.source_label.to_string(), |entry| entry.id.clone()),
                     extension_id: ctx.package.extension_id.clone(),
                     parse_goal: ctx.parse_goal.as_str().to_string(),
                     policy_id: ctx.policy_id.to_string(),
@@ -10115,7 +10288,11 @@ fn emit_orchestration_failure(
                     limits: ctx.limits,
                     commonjs_entry: ctx.commonjs_entry,
                     profile_execution: ctx.profile_execution,
-                    module_root: ctx.package.module_root.clone(),
+                    module_root: if delivered_entry.is_some() {
+                        None
+                    } else {
+                        ctx.package.module_root.clone()
+                    },
                     denied_capability,
                     capabilities: Some(ctx.package.capabilities.clone()),
                     capability_witness: ctx.capability_witness.cloned(),
@@ -13330,6 +13507,33 @@ fn execute_failed_run_report_replay(
             return Err("failed-run filesystem exception provenance is not replayable".to_string());
         }
     }
+    let delivered_replay = input
+        .execution
+        .as_ref()
+        .and_then(|execution| {
+            execution
+                .delivered_modules
+                .as_ref()
+                .map(|modules| (execution, modules))
+        })
+        .map(|(execution, modules)| {
+            if !execution.imported_module_hashes.is_empty() || input.module_root.is_some() {
+                return Err(
+                    "delivered-module replay cannot contain filesystem module inputs".to_string(),
+                );
+            }
+            if modules.entry.module.record.source != input.source
+                || modules.entry.module.record.id != input.source_label
+            {
+                return Err(
+                    "delivered-module entry differs from the signed replay source".to_string(),
+                );
+            }
+            modules
+                .replay(orchestrator.module_replay_limits())
+                .map_err(|error| format!("delivered-module replay inputs are invalid: {error}"))
+        })
+        .transpose()?;
     // Every failed replay uses an exact recording, even when it is empty.
     // Neither the manifest's root nor its budgeted live provider is reopened.
     let replay_io = Arc::new(ReportHostIo::replaying(
@@ -13347,7 +13551,16 @@ fn execute_failed_run_report_replay(
     let mut randomness_transcript_match = input.execution.as_ref().map(|_| false);
     let mut replayed_events = 0;
 
-    match orchestrator.execute(&package) {
+    let execution = match delivered_replay {
+        Some((entry, Some(resolver))) => {
+            orchestrator.execute_resolved_entry_with_resolver(&package, &entry, resolver)
+        }
+        Some((_, None)) => {
+            return Err("delivered-module replay requires a sealed resolver".to_string());
+        }
+        None => orchestrator.execute(&package),
+    };
+    match execution {
         Ok(_) => {
             divergences.push(format!(
                 "expected {expected_outcome}, but re-execution completed without failure"

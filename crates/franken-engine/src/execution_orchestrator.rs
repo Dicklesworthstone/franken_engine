@@ -78,9 +78,10 @@ use crate::lowering_pipeline::{
     LoweringPipelineError, LoweringPipelineOutput, PassWitness, lower_ir0_to_ir3,
 };
 use crate::module_resolver::{
-    ExecutionModuleResolver, MetadataResolutionOutcome, ModulePolicyHook, ModuleRecord,
-    ModuleRequest, ModuleResolver, ModuleSyntax, ResolutionContext, ResolutionError,
-    ResolutionOutcome, ResolutionResult, SharedResolutionOutcome,
+    CapabilityPolicyHook, DeliveredModuleReplayInputs, ExecutionModuleResolver,
+    MetadataResolutionOutcome, ModulePolicyHook, ModuleRecord, ModuleReplayCapture,
+    ModuleReplayLimits, ModuleRequest, ModuleResolver, ModuleSyntax, ResolutionContext,
+    ResolutionError, ResolutionOutcome, ResolutionResult, SharedResolutionOutcome,
 };
 use crate::optimal_stopping::{
     EscalationPolicy, Observation as StoppingObservation, OptimalStoppingCertificate,
@@ -1758,6 +1759,10 @@ pub struct FailedExecutionReplayContext {
     pub randomness_transcript: NondeterminismTrace,
     pub host_effect_transcript: Vec<(HostIoRequest, HostIoOutcome)>,
     pub imported_module_hashes: BTreeMap<String, String>,
+    /// Exact delivered source, typed provenance, policy and ordered resolver
+    /// inputs. Omission preserves the encoding of filesystem-only reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_modules: Option<DeliveredModuleReplayInputs>,
 }
 
 impl FailedExecutionReplayContext {
@@ -3381,7 +3386,66 @@ impl ExecutionOrchestrator {
         resolved: &ResolutionOutcome,
     ) -> Result<OrchestratorResult, OrchestratorError> {
         let process_spawn_attempt = self.begin_execution_attempt()?;
-        self.execute_resolved_entry_admitted(package, resolved, process_spawn_attempt)
+        self.ensure_containment_admission(&package.extension_id)?;
+        if !resolved.module.record.dependencies.is_empty() {
+            return Err(OrchestratorError::ResolvedEntryRejected {
+                detail: format!(
+                    "module '{}' declares {} dependency edge(s); runtime resolver injection is required for graph execution",
+                    resolved.module.record.id,
+                    resolved.module.record.dependencies.len()
+                ),
+            });
+        }
+        // A delivered identity is never a filesystem base. Even a failed
+        // optional lookup must be deterministic and must not stat local paths.
+        let resolver = ExecutionModuleResolver::native_only(
+            &resolved.module.record.id,
+            CapabilityPolicyHook::new(self.module_replay_capabilities(package)),
+        );
+        self.execute_resolved_entry_with_resolver_admitted(
+            package,
+            resolved,
+            resolver,
+            process_spawn_attempt,
+        )
+    }
+
+    /// Bound replay recording independently of how many resolver calls guest
+    /// code makes. Exceeding these limits disables capture without changing
+    /// the original execution; replay rejects inputs exceeding the same bounds.
+    #[must_use]
+    pub fn module_replay_limits(&self) -> ModuleReplayLimits {
+        let (_, deterministic_memory) = self.execution_budget_for_lane(LaneChoice::QuickJs);
+        let (_, throughput_memory) = self.execution_budget_for_lane(LaneChoice::V8);
+        ModuleReplayLimits {
+            max_source_bytes: self.config.parser_options.budget.max_source_bytes,
+            max_graph_bytes: deterministic_memory
+                .min(throughput_memory)
+                .min(64 * 1024 * 1024),
+            max_events: 16_384,
+        }
+    }
+
+    fn module_replay_capabilities(
+        &self,
+        package: &ExtensionPackage,
+    ) -> BTreeSet<RuntimeCapability> {
+        let mut granted = Self::execution_capabilities(package);
+        if let Some(witness) = self.capability_witness.as_ref() {
+            let allowed = witness
+                .required_capabilities
+                .iter()
+                .filter_map(|tag| RuntimeCapability::from_tag_str(tag))
+                .collect::<BTreeSet<_>>();
+            let denied = witness
+                .denied_capabilities
+                .iter()
+                .filter_map(|tag| RuntimeCapability::from_tag_str(tag))
+                .collect::<BTreeSet<_>>();
+            granted
+                .retain(|capability| allowed.contains(capability) && !denied.contains(capability));
+        }
+        granted
     }
 
     fn execute_resolved_entry_admitted(
@@ -3389,6 +3453,7 @@ impl ExecutionOrchestrator {
         package: &ExtensionPackage,
         resolved: &ResolutionOutcome,
         process_spawn_attempt: Option<InstalledProcessSpawnAttempt>,
+        module_replay_capture: Option<ModuleReplayCapture>,
     ) -> Result<OrchestratorResult, OrchestratorError> {
         self.ensure_containment_admission(&package.extension_id)?;
         let record = &resolved.module.record;
@@ -3476,7 +3541,12 @@ impl ExecutionOrchestrator {
         // Source delivery is already closed-world. Do not reinterpret the
         // opaque resolver id as a filesystem containment root.
         delivered.module_root = None;
-        self.execute_admitted(&delivered, process_spawn_attempt, Some(record))
+        self.execute_admitted(
+            &delivered,
+            process_spawn_attempt,
+            Some(resolved),
+            module_replay_capture,
+        )
     }
 
     /// Execute the exact authorized source graph through the ordinary runtime.
@@ -3492,6 +3562,21 @@ impl ExecutionOrchestrator {
         resolver: ExecutionModuleResolver,
     ) -> Result<OrchestratorResult, OrchestratorError> {
         let process_spawn_attempt = self.begin_execution_attempt()?;
+        self.execute_resolved_entry_with_resolver_admitted(
+            package,
+            resolved,
+            resolver,
+            process_spawn_attempt,
+        )
+    }
+
+    fn execute_resolved_entry_with_resolver_admitted(
+        &mut self,
+        package: &ExtensionPackage,
+        resolved: &ResolutionOutcome,
+        resolver: ExecutionModuleResolver,
+        process_spawn_attempt: Option<InstalledProcessSpawnAttempt>,
+    ) -> Result<OrchestratorResult, OrchestratorError> {
         self.ensure_containment_admission(&package.extension_id)?;
         if resolver.entry_referrer() != resolved.module.record.id {
             return Err(OrchestratorError::ResolvedEntryRejected {
@@ -3499,11 +3584,38 @@ impl ExecutionOrchestrator {
                     .to_string(),
             });
         }
+        let granted = self.module_replay_capabilities(package);
+        if resolver
+            .replay_policy()
+            .is_some_and(|policy| !policy.granted_capabilities.is_subset(&granted))
+        {
+            return Err(OrchestratorError::ResolvedEntryRejected {
+                detail: "replayed module policy exceeds the current execution authority"
+                    .to_string(),
+            });
+        }
+        let capture = resolver
+            .capture_policy()
+            .filter(|policy| policy.granted_capabilities.is_subset(&granted))
+            .and_then(|_| {
+                resolver
+                    .start_replay_capture(resolved, self.module_replay_limits())
+                    .ok()
+            });
+        let (resolver, module_replay_capture) = match capture {
+            Some((recording, capture)) => (recording, Some(capture)),
+            None => (resolver, None),
+        };
         let previous = self
             .module_resolver
             .replace((resolver, resolved.module.content_hash));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.execute_resolved_entry_admitted(package, resolved, process_spawn_attempt)
+            self.execute_resolved_entry_admitted(
+                package,
+                resolved,
+                process_spawn_attempt,
+                module_replay_capture,
+            )
         }));
         self.module_resolver = previous;
         match result {
@@ -3546,7 +3658,7 @@ impl ExecutionOrchestrator {
         package: &ExtensionPackage,
     ) -> Result<OrchestratorResult, OrchestratorError> {
         let process_spawn_attempt = self.begin_execution_attempt()?;
-        self.execute_admitted(package, process_spawn_attempt, None)
+        self.execute_admitted(package, process_spawn_attempt, None, None)
     }
 
     // Public entrypoints consume authority before their own validation. Carry
@@ -3555,7 +3667,8 @@ impl ExecutionOrchestrator {
         &mut self,
         package: &ExtensionPackage,
         process_spawn_attempt: Option<InstalledProcessSpawnAttempt>,
-        delivered_record: Option<&ModuleRecord>,
+        delivered_entry: Option<&ResolutionOutcome>,
+        module_replay_capture: Option<ModuleReplayCapture>,
     ) -> Result<OrchestratorResult, OrchestratorError> {
         let process_spawn = process_spawn_attempt
             .as_ref()
@@ -3594,7 +3707,7 @@ impl ExecutionOrchestrator {
             &trace_id,
             &decision_id,
             host_effect_journal.as_deref(),
-            delivered_record,
+            delivered_entry.map(|entry| &entry.module.record),
         )?;
         self.ensure_not_cancelled()?;
         let PreparedLoweringOutput {
@@ -3891,6 +4004,27 @@ impl ExecutionOrchestrator {
                         })
                         .collect()
                 };
+            // Resolver replay is an input boundary just like host I/O.
+            // A caught mismatch or an unconsumed tail must prevent both a
+            // success receipt and certification of a matching failure prefix.
+            if let Some((resolver, _)) = self.module_resolver.as_ref()
+                && let Err(error) = resolver.finish_replay()
+            {
+                let finish_error =
+                    OrchestratorError::Interpreter(InterpreterError::ModuleReadFailed {
+                        specifier: source_label.clone(),
+                        error: format!("delivered module replay is incomplete: {error}"),
+                    });
+                return Err(match execution {
+                    Ok(_) => finish_error.into(),
+                    Err(primary_error) => PendingPostCellFailure {
+                        primary_error: Box::new(primary_error),
+                        additional_errors: vec![finish_error],
+                        uncommitted_evidence_chain: None,
+                        containment_saga_failure: None,
+                    },
+                });
+            }
             let (routed, guardplane_report) = match execution {
                 Ok(executed) => executed,
                 Err(primary_error) => {
@@ -3913,6 +4047,22 @@ impl ExecutionOrchestrator {
                             return Err(failure);
                         }
                     };
+                    // Delivered records cannot be mixed with live filesystem
+                    // imports. A bounded capture failure leaves the original
+                    // outcome intact, but cannot produce a replay claim.
+                    let delivered_modules =
+                        if imported_module_hashes.is_empty() && delivered_entry.is_some() {
+                            module_replay_capture
+                                .as_ref()
+                                .and_then(|capture| capture.finish().ok())
+                        } else {
+                            None
+                        };
+                    let module_inputs_recorded = if delivered_entry.is_some() {
+                        delivered_modules.is_some()
+                    } else {
+                        self.module_resolver.is_none()
+                    };
                     let capture = self
                         .failed_execution_capture
                         .lock()
@@ -3926,13 +4076,10 @@ impl ExecutionOrchestrator {
                         .any(|entry| matches!(entry, HostEffectJournalEntry::ProcessSpawn { .. }));
                     if host_effects_recorded
                         && !has_process_effect
-                        // Delivered source records (including a standalone
-                        // entry's typed provenance) are a separate input
-                        // authority absent from this filesystem replay format.
-                        && delivered_record.is_none()
-                        && self.module_resolver.is_none()
+                        && module_inputs_recorded
                         && let Some(capture) = capture
-                        && let OrchestratorError::Interpreter(error) = failure.primary_error.as_ref()
+                        && let OrchestratorError::Interpreter(error) =
+                            failure.primary_error.as_ref()
                         && *error == capture.error
                         && !matches!(error, InterpreterError::Cancelled)
                     {
@@ -3945,6 +4092,7 @@ impl ExecutionOrchestrator {
                             randomness_transcript: capture.randomness_transcript,
                             host_effect_transcript,
                             imported_module_hashes,
+                            delivered_modules,
                         };
                         if let Err(error) = context.randomness_transcript.validate_for_replay() {
                             failure

@@ -670,8 +670,8 @@ fn exports_carry_the_values_the_module_assigned_bd_9vouw_222() {
     );
 }
 
-// Required named bindings are checked after their provider has completed.
-// These cases do not claim a whole-graph link-before-evaluation barrier.
+// Required named bindings are checked during linking. Captured output also
+// detects provider or importer bodies that execute before a link failure.
 fn assert_import_syntax_error(files: &[(&str, &str)], diagnostic: &str) {
     let root = persistent_module_root("bd_332pq_err");
     for (name, source) in LIBRARY.iter().chain(files) {
@@ -704,9 +704,38 @@ fn assert_import_syntax_error(files: &[(&str, &str)], diagnostic: &str) {
         assert!(error.contains(diagnostic), "{lane:?}: {error}");
         assert!(
             runtime.last_failed_console_output().is_empty(),
-            "{lane:?}: importer body ran after a rejected required binding"
+            "{lane:?}: a module body ran before a rejected required binding"
         );
     }
+}
+
+#[test]
+fn entry_link_failure_precedes_earlier_sibling_side_effects_and_throws() {
+    assert_import_syntax_error(
+        &[
+            (
+                "legacy.cjs",
+                "console.log('commonjs body must not run'); module.exports = { value: 1 };",
+            ),
+            (
+                "earlier.mjs",
+                "console.log('earlier body must not run'); throw new Error('earlier evaluation must not precede linking');",
+            ),
+            (
+                "provider.mjs",
+                "console.log('provider body must not run'); export const available = 7;",
+            ),
+            (
+                "bad.mjs",
+                "import { missing } from './provider.mjs'; console.log('bad body must not run', missing);",
+            ),
+            (
+                "app.mjs",
+                "import './legacy.cjs'; import './earlier.mjs'; import './bad.mjs'; console.log('entry body must not run');",
+            ),
+        ],
+        "does not provide an export named 'missing'",
+    );
 }
 
 #[test]

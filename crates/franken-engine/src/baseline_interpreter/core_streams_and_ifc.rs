@@ -9937,6 +9937,11 @@ impl InterpreterCore {
         module: &Ir3Module,
         compact_tier1: Option<&CompactTier1Program>,
     ) -> Result<LabeledReturn, InterpreterError> {
+        if !self.config.commonjs_entry {
+            // SourceTextModule linking precedes every body in the graph,
+            // including an earlier side-effect-only import of the entry.
+            self.link_module_graph(module, &module.header.source_label)?;
+        }
         let result = if self.config.commonjs_entry {
             // bd-rff5g: a host-declared CommonJS entry, lowered with the
             // authenticated wrapper bindings, runs exactly like a module
@@ -12567,6 +12572,8 @@ impl InterpreterCore {
             specifier.to_string(),
             ModuleRuntimeRecord {
                 status: ModuleRuntimeStatus::Evaluating,
+                linkage_complete: false,
+                linkage_opaque: false,
                 namespace_object,
                 import_meta_object: None,
                 exports: BTreeMap::new(),
@@ -12854,6 +12861,7 @@ impl InterpreterCore {
             Ok(value)
         })();
         let export_value = self.finish_property_read_observation(observation, selected)?;
+        let callable_export = export_value.is_callable();
         if let Value::Object(object_id) = export_value {
             let properties = {
                 let object = self
@@ -12882,6 +12890,9 @@ impl InterpreterCore {
                 }
                 self.register_module_export_exact(key, value)?;
             }
+        }
+        if !callable_export {
+            self.publish_missing_cjs_link_exports(&context.module_specifier)?;
         }
         Ok(())
     }
@@ -12950,7 +12961,9 @@ impl InterpreterCore {
         let empty_attributes = ImportAttributes::default();
         let (style, attributes) = match load_kind {
             ModuleLoadKind::Require => (ImportStyle::Require, &empty_attributes),
-            ModuleLoadKind::Import(attributes) | ModuleLoadKind::DynamicImport(attributes) => {
+            ModuleLoadKind::Import(attributes)
+            | ModuleLoadKind::DynamicImport(attributes)
+            | ModuleLoadKind::Link(attributes) => {
                 (ImportStyle::Import, attributes)
             }
         };
@@ -13009,11 +13022,34 @@ impl InterpreterCore {
             let snapshot_callable_exports = for_import
                 && record.cjs_module_object.is_some()
                 && matches!(record.status, ModuleRuntimeStatus::Evaluated);
+            // A previously linked module may have a cached evaluation failure.
+            // Linking another graph needs its export identities, and must leave
+            // that completion to evaluation after earlier dependencies run.
+            if matches!(load_kind, ModuleLoadKind::Link(_)) && record.linkage_complete {
+                return Ok(Value::Object(namespace));
+            }
             // The ESM loader remembers a failed CommonJS translation even
             // after require successfully reloads the wrapper. Keep its exact
             // completion independently of the CommonJS cache status.
             if for_import && record.evaluation_exception.is_some() {
                 return self.rethrow_cached_module_exception(resolved);
+            }
+            if matches!(load_kind, ModuleLoadKind::Link(_))
+                && (!matches!(record.status, ModuleRuntimeStatus::Failed(_))
+                    || record.retryable_cjs_failure)
+            {
+                return Ok(Value::Object(namespace));
+            }
+            if let ModuleRuntimeStatus::Unlinked { commonjs }
+            | ModuleRuntimeStatus::Linked { commonjs } = record.status
+            {
+                let program = record.compiled_module.clone().ok_or_else(|| {
+                    InterpreterError::ModuleEvaluationFailed {
+                        specifier: resolved.to_string(),
+                        reason: "prepared module has no retained program".to_string(),
+                    }
+                })?;
+                return self.evaluate_prepared_module(&program, resolved, commonjs, for_import);
             }
             if record.retryable_cjs_failure {
                 let program = record.compiled_module.clone().ok_or_else(|| {
@@ -13025,6 +13061,10 @@ impl InterpreterCore {
                 self.retry_failed_cjs_module(&program, resolved, for_import)?;
                 return Ok(Value::Object(namespace));
             }
+            let deferred_leaf = matches!(
+                record.status,
+                ModuleRuntimeStatus::LinkedNative | ModuleRuntimeStatus::LinkedWasm
+            );
             let async_promise = match &record.status {
                 ModuleRuntimeStatus::AsyncEvaluating => {
                     Some(record.evaluation_promise.ok_or_else(|| {
@@ -13034,7 +13074,13 @@ impl InterpreterCore {
                         }
                     })?)
                 }
-                ModuleRuntimeStatus::Evaluating | ModuleRuntimeStatus::Evaluated => None,
+                ModuleRuntimeStatus::Evaluating
+                | ModuleRuntimeStatus::Evaluated
+                | ModuleRuntimeStatus::LinkedNative
+                | ModuleRuntimeStatus::LinkedWasm => None,
+                ModuleRuntimeStatus::Unlinked { .. } | ModuleRuntimeStatus::Linked { .. } => {
+                    unreachable!("prepared programs were handled before cache settlement")
+                }
                 ModuleRuntimeStatus::Failed(reason) => {
                     if record.evaluation_exception.is_some() {
                         return self.rethrow_cached_module_exception(resolved);
@@ -13076,15 +13122,29 @@ impl InterpreterCore {
             if snapshot_callable_exports {
                 self.materialize_cjs_callable_exports(resolved)?;
             }
-            return Ok(Value::Object(namespace));
+            if !deferred_leaf {
+                return Ok(Value::Object(namespace));
+            }
         }
 
         let namespace_object = self.ensure_module_record(module, resolved)?;
-        if let Some(record) = self.module_state.modules.get_mut(resolved) {
+        if let Some(record) = self.module_state.modules.get_mut(resolved)
+            && source_hash.is_some()
+        {
+            // A deferred filesystem Wasm leaf already pins the bytes read
+            // during linking. Do not erase that identity before evaluation.
             record.resolved_source_hash = source_hash;
         }
 
         if syntax == ModuleSyntax::Wasm {
+            if matches!(load_kind, ModuleLoadKind::Link(_)) {
+                return self.prepare_wasm_module_linkage(
+                    resolved,
+                    attributes,
+                    delivered.as_ref(),
+                    import_bound,
+                );
+            }
             let outcome = self.load_wasm_module(
                 module,
                 resolved,
@@ -13392,16 +13452,55 @@ impl InterpreterCore {
         self.set_module_flow_label_ceiling(resolved, &ceiling)
             .inspect_err(|error| self.fail_module_record(resolved, &error.to_string()))?;
         self.retain_module_program(resolved, &lowering_output.ir3)?;
-        let eval_result = if is_cjs {
-            self.evaluate_cjs_ir3(
-                &lowering_output.ir3,
-                resolved,
-                !matches!(load_kind, ModuleLoadKind::Require),
-            )
-            .map(|()| false)
-        } else {
-            self.evaluate_module_ir3(&lowering_output.ir3, resolved)
-        };
+        self.module_state
+            .modules
+            .get_mut(resolved)
+            .expect("lowered module has its record")
+            .status = ModuleRuntimeStatus::Unlinked { commonjs: is_cjs };
+        if is_cjs {
+            self.declare_cjs_link_exports(resolved)?;
+            self.module_state.modules.get_mut(resolved)
+                .expect("CommonJS static declarations are retained")
+                .linkage_complete = true;
+        }
+        if matches!(load_kind, ModuleLoadKind::Link(_)) {
+            return Ok(Value::Object(namespace_object));
+        }
+        self.evaluate_prepared_module(
+            &lowering_output.ir3,
+            resolved,
+            is_cjs,
+            !matches!(load_kind, ModuleLoadKind::Require),
+        )
+    }
+
+    /// Evaluate a retained program only after all static requests have linked.
+    /// Providers prepared by a failed importer remain available to another
+    /// importer without rereading or executing their source during linking.
+    fn evaluate_prepared_module(
+        &mut self,
+        program: &Ir3Module,
+        resolved: &str,
+        is_cjs: bool,
+        for_import: bool,
+    ) -> Result<Value, InterpreterError> {
+        let namespace_object = self.module_state.modules[resolved].namespace_object;
+        let eval_result = (|| {
+            if !is_cjs {
+                self.link_module_graph(program, resolved)?;
+            }
+            self.module_state
+                .modules
+                .get_mut(resolved)
+                .expect("prepared module has its record")
+                .status = ModuleRuntimeStatus::Evaluating;
+            if is_cjs {
+                self.evaluate_cjs_ir3(program, resolved, for_import)
+                    .map(|()| false)
+            } else {
+                self.evaluate_module_ir3(program, resolved)
+            }
+        })();
         match eval_result {
             Ok(async_evaluating) => {
                 if let Some(record) = self.module_state.modules.get_mut(resolved) {
@@ -13411,7 +13510,7 @@ impl InterpreterCore {
                         ModuleRuntimeStatus::Evaluated
                     };
                 }
-                if is_cjs && !matches!(load_kind, ModuleLoadKind::Require) {
+                if is_cjs && for_import {
                     self.materialize_cjs_callable_exports(resolved)?;
                 }
                 if !async_evaluating {
@@ -13438,7 +13537,7 @@ impl InterpreterCore {
                         && (matches!(err, InterpreterError::UncaughtException { .. })
                             || Self::js_catchable_error_name(&err).is_some());
                 }
-                if (!is_cjs || !matches!(load_kind, ModuleLoadKind::Require))
+                if (!is_cjs || for_import)
                     && matches!(&err, InterpreterError::UncaughtException { .. })
                 {
                     self.cache_pending_module_exception(resolved)?;
@@ -13573,7 +13672,7 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         *native_effect = false;
         let specifier = Self::utf8_module_specifier(specifier)?;
-        self.run_pre_import_hook(module, specifier)?;
+        self.run_module_import_hook(module, specifier)?;
         let delivered = self
             .module_resolver
             .as_ref()
@@ -14469,7 +14568,7 @@ impl InterpreterCore {
             // A CommonJS cache hit must not reset a separately evaluated
             // native ESM facade, including an in-flight or failed facade
             // whose private id was also supplied by the resolver.
-            if new_record {
+            if new_record || matches!(record.status, ModuleRuntimeStatus::LinkedNative) {
                 record.status = ModuleRuntimeStatus::Evaluated;
             }
         }
@@ -15488,15 +15587,8 @@ impl InterpreterCore {
     /// supported properties only on the first ESM load. Authorization has
     /// already run for this request, including cache hits. Path and PathPosix
     /// share their default object but keep distinct facades.
-    pub(super) fn native_builtin_namespace(
-        &mut self,
-        module: &Ir3Module,
-        request_specifier: &str,
-        native: NativeBuiltinModule,
-        value: Value,
-        import_bound: Option<&Label>,
-    ) -> Result<Value, InterpreterError> {
-        let specifier = match native {
+    pub(super) fn native_builtin_namespace_specifier(native: NativeBuiltinModule) -> &'static str {
+        match native {
             NativeBuiltinModule::Console => "\0franken-engine/native-console/esm",
             NativeBuiltinModule::Buffer => "\0franken-engine/native-buffer/esm",
             NativeBuiltinModule::Crypto => "\0franken-engine/native-crypto/esm",
@@ -15535,7 +15627,18 @@ impl InterpreterCore {
             NativeBuiltinModule::DiagnosticsChannel => {
                 "\0franken-engine/native-diagnostics_channel/esm"
             }
-        };
+        }
+    }
+
+    pub(super) fn native_builtin_namespace(
+        &mut self,
+        module: &Ir3Module,
+        request_specifier: &str,
+        native: NativeBuiltinModule,
+        value: Value,
+        import_bound: Option<&Label>,
+    ) -> Result<Value, InterpreterError> {
+        let specifier = Self::native_builtin_namespace_specifier(native);
         let object = match &value {
             Value::Object(object) => *object,
             function => self
@@ -15612,7 +15715,15 @@ impl InterpreterCore {
                         details: "a native namespace cannot evaluate asynchronously".to_string(),
                     });
                 }
-                ModuleRuntimeStatus::Evaluated => {}
+                ModuleRuntimeStatus::Evaluated | ModuleRuntimeStatus::LinkedNative => {}
+                ModuleRuntimeStatus::Unlinked { .. }
+                | ModuleRuntimeStatus::Linked { .. }
+                | ModuleRuntimeStatus::LinkedWasm => {
+                    return Err(InterpreterError::ModuleLoweringFailed {
+                        specifier: request_specifier.to_string(),
+                        error: "native namespace identity belongs to a source module".to_string(),
+                    });
+                }
             }
         }
         let namespace = self.ensure_module_record(module, specifier)?;
@@ -16171,14 +16282,14 @@ impl InterpreterCore {
             Some("mjs" | "mts") => Some(ParseGoal::Module),
             Some("cjs" | "cts") => Some(ParseGoal::Script),
             Some("json") => Some(match load_kind {
-                ModuleLoadKind::Import(_) => ParseGoal::Module,
+                ModuleLoadKind::Import(_) | ModuleLoadKind::Link(_) => ParseGoal::Module,
                 ModuleLoadKind::Require | ModuleLoadKind::DynamicImport(_) => ParseGoal::Script,
             }),
             Some("js" | "ts" | "tsx") => self.package_parse_goal_for_module(resolved)?,
             _ => match load_kind {
                 ModuleLoadKind::DynamicImport(_) => self.package_parse_goal_for_module(resolved)?,
                 ModuleLoadKind::Require => Some(ParseGoal::Script),
-                ModuleLoadKind::Import(_) => Some(ParseGoal::Module),
+                ModuleLoadKind::Import(_) | ModuleLoadKind::Link(_) => Some(ParseGoal::Module),
             },
         })
     }

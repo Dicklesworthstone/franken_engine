@@ -8,13 +8,13 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 
 | Metric | Count |
 | --- | ---: |
-| Source module files | 869 |
-| lib.rs public module exports | 629 |
+| Source module files | 908 |
+| lib.rs public module exports | 630 |
 | Disabled lib.rs exports | 0 |
 | Gate module files | 62 |
 | Release binary targets | 74 |
 | Missing exported source files | 0 |
-| Unexported root module files | 12 |
+| Unexported root module files | 17 |
 
 ## Drift Checks
 
@@ -96,6 +96,7 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 - `baseline_interpreter::collector` — `crates/franken-engine/src/baseline_interpreter/collector.rs`
 - `baseline_interpreter::collector::ephemerons` — `crates/franken-engine/src/baseline_interpreter/collector/ephemerons.rs`
 - `baseline_interpreter::collector::network` — `crates/franken-engine/src/baseline_interpreter/collector/network.rs`
+- `baseline_interpreter::commonjs_exports` — `crates/franken-engine/src/baseline_interpreter/commonjs_exports.rs`
 - `baseline_interpreter::compact_fast_paths` — `crates/franken-engine/src/baseline_interpreter/compact_fast_paths.rs`
 - `baseline_interpreter::core_compact_and_promises` — `crates/franken-engine/src/baseline_interpreter/core_compact_and_promises.rs`
 - `baseline_interpreter::core_dispatch_and_arrays` — `crates/franken-engine/src/baseline_interpreter/core_dispatch_and_arrays.rs`
@@ -103,9 +104,22 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 - `baseline_interpreter::core_init_and_state` — `crates/franken-engine/src/baseline_interpreter/core_init_and_state.rs`
 - `baseline_interpreter::core_math_and_registers` — `crates/franken-engine/src/baseline_interpreter/core_math_and_registers.rs`
 - `baseline_interpreter::core_objects_and_descriptors` — `crates/franken-engine/src/baseline_interpreter/core_objects_and_descriptors.rs`
+- `baseline_interpreter::core_objects_and_descriptors::brotli_codec` — `crates/franken-engine/src/baseline_interpreter/core_objects_and_descriptors/brotli_codec.rs`
 - `baseline_interpreter::core_streams_and_ifc` — `crates/franken-engine/src/baseline_interpreter/core_streams_and_ifc.rs`
+- `baseline_interpreter::crypto_signatures` — `crates/franken-engine/src/baseline_interpreter/crypto_signatures.rs`
 - `baseline_interpreter::date_locale` — `crates/franken-engine/src/baseline_interpreter/date_locale.rs`
 - `baseline_interpreter::event_target` — `crates/franken-engine/src/baseline_interpreter/event_target.rs`
+- `baseline_interpreter::fetch` — `crates/franken-engine/src/baseline_interpreter/fetch.rs`
+- `baseline_interpreter::fetch::form_data` — `crates/franken-engine/src/baseline_interpreter/fetch/form_data.rs`
+- `baseline_interpreter::fetch::form_data_codec` — `crates/franken-engine/src/baseline_interpreter/fetch/form_data_codec.rs`
+- `baseline_interpreter::fetch::integrity` — `crates/franken-engine/src/baseline_interpreter/fetch/integrity.rs`
+- `baseline_interpreter::fetch::local_url` — `crates/franken-engine/src/baseline_interpreter/fetch/local_url.rs`
+- `baseline_interpreter::fetch::local_url_codec` — `crates/franken-engine/src/baseline_interpreter/fetch/local_url_codec.rs`
+- `baseline_interpreter::fetch::mime` — `crates/franken-engine/src/baseline_interpreter/fetch/mime.rs`
+- `baseline_interpreter::fetch::objects` — `crates/franken-engine/src/baseline_interpreter/fetch/objects.rs`
+- `baseline_interpreter::fetch::request` — `crates/franken-engine/src/baseline_interpreter/fetch/request.rs`
+- `baseline_interpreter::fetch::streams` — `crates/franken-engine/src/baseline_interpreter/fetch/streams.rs`
+- `baseline_interpreter::form_data_intrinsics` — `crates/franken-engine/src/baseline_interpreter/form_data_intrinsics.rs`
 - `baseline_interpreter::inspect` — `crates/franken-engine/src/baseline_interpreter/inspect.rs`
 - `baseline_interpreter::intl` — `crates/franken-engine/src/baseline_interpreter/intl.rs`
 - `baseline_interpreter::intl_segmenter` — `crates/franken-engine/src/baseline_interpreter/intl_segmenter.rs`
@@ -129,6 +143,7 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 - `baseline_interpreter::lane_router` — `crates/franken-engine/src/baseline_interpreter/lane_router.rs`
 - `baseline_interpreter::legacy_regexp` — `crates/franken-engine/src/baseline_interpreter/legacy_regexp.rs`
 - `baseline_interpreter::module_integrity` — `crates/franken-engine/src/baseline_interpreter/module_integrity.rs`
+- `baseline_interpreter::node_url` — `crates/franken-engine/src/baseline_interpreter/node_url.rs`
 - `baseline_interpreter::number_locale` — `crates/franken-engine/src/baseline_interpreter/number_locale.rs`
 - `baseline_interpreter::object_integrity` — `crates/franken-engine/src/baseline_interpreter/object_integrity.rs`
 - `baseline_interpreter::package_resolution` — `crates/franken-engine/src/baseline_interpreter/package_resolution.rs`
@@ -136,6 +151,7 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 - `baseline_interpreter::primitive_conversion` — `crates/franken-engine/src/baseline_interpreter/primitive_conversion.rs`
 - `baseline_interpreter::process_lifecycle_tests` — `crates/franken-engine/src/baseline_interpreter/process_lifecycle_tests.rs`
 - `baseline_interpreter::promise_capability` — `crates/franken-engine/src/baseline_interpreter/promise_capability.rs`
+- `baseline_interpreter::promise_capability::reactions` — `crates/franken-engine/src/baseline_interpreter/promise_capability/reactions.rs`
 - `baseline_interpreter::promise_capability::tests` — `crates/franken-engine/src/baseline_interpreter/promise_capability/tests.rs`
 - `baseline_interpreter::prototype_getters` — `crates/franken-engine/src/baseline_interpreter/prototype_getters.rs`
 - `baseline_interpreter::reflect_invocation` — `crates/franken-engine/src/baseline_interpreter/reflect_invocation.rs`
@@ -166,6 +182,7 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 - `baseline_interpreter::regexp_backtrack::execution::search_regressions` — `crates/franken-engine/src/baseline_interpreter/regexp_backtrack/execution/search_regressions.rs`
 - `baseline_interpreter::regexp_backtrack::execution::tests` — `crates/franken-engine/src/baseline_interpreter/regexp_backtrack/execution/tests.rs`
 - `baseline_interpreter::regexp_backtrack::input_tests` — `crates/franken-engine/src/baseline_interpreter/regexp_backtrack/input_tests.rs`
+- `baseline_interpreter::regexp_backtrack::surrogate_tests` — `crates/franken-engine/src/baseline_interpreter/regexp_backtrack/surrogate_tests.rs`
 - `baseline_interpreter::regexp_input` — `crates/franken-engine/src/baseline_interpreter/regexp_input.rs`
 - `baseline_interpreter::regexp_protocol` — `crates/franken-engine/src/baseline_interpreter/regexp_protocol.rs`
 - `baseline_interpreter::regexp_syntax` — `crates/franken-engine/src/baseline_interpreter/regexp_syntax.rs`
@@ -187,6 +204,7 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 - `baseline_interpreter::tests_core_suite::compact_constants` — `crates/franken-engine/src/baseline_interpreter/tests_core_suite/compact_constants.rs`
 - `baseline_interpreter::tests_core_suite::compact_properties` — `crates/franken-engine/src/baseline_interpreter/tests_core_suite/compact_properties.rs`
 - `baseline_interpreter::tests_core_suite::compact_resumption` — `crates/franken-engine/src/baseline_interpreter/tests_core_suite/compact_resumption.rs`
+- `baseline_interpreter::tests_core_suite::crypto_signatures` — `crates/franken-engine/src/baseline_interpreter/tests_core_suite/crypto_signatures.rs`
 - `baseline_interpreter::tests_core_suite_part2` — `crates/franken-engine/src/baseline_interpreter/tests_core_suite_part2.rs`
 - `baseline_interpreter::tests_regressions_and_ifc` — `crates/franken-engine/src/baseline_interpreter/tests_regressions_and_ifc.rs`
 - `baseline_interpreter::text_codec` — `crates/franken-engine/src/baseline_interpreter/text_codec.rs`
@@ -199,7 +217,21 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 - `baseline_interpreter::text_codec::japanese::tests` — `crates/franken-engine/src/baseline_interpreter/text_codec/japanese/tests.rs`
 - `baseline_interpreter::text_codec::prefix_tests` — `crates/franken-engine/src/baseline_interpreter/text_codec/prefix_tests.rs`
 - `baseline_interpreter::text_codec::single_byte` — `crates/franken-engine/src/baseline_interpreter/text_codec/single_byte.rs`
+- `baseline_interpreter::wasm_filesystem` — `crates/franken-engine/src/baseline_interpreter/wasm_filesystem.rs`
 - `baseline_interpreter::wasm_global` — `crates/franken-engine/src/baseline_interpreter/wasm_global.rs`
+- `baseline_interpreter::wasm_modules` — `crates/franken-engine/src/baseline_interpreter/wasm_modules.rs`
+- `baseline_interpreter::web_crypto` — `crates/franken-engine/src/baseline_interpreter/web_crypto.rs`
+- `baseline_interpreter::web_crypto::aes_gcm` — `crates/franken-engine/src/baseline_interpreter/web_crypto/aes_gcm.rs`
+- `baseline_interpreter::web_crypto::aes_kw` — `crates/franken-engine/src/baseline_interpreter/web_crypto/aes_kw.rs`
+- `baseline_interpreter::web_crypto::aes_modes` — `crates/franken-engine/src/baseline_interpreter/web_crypto/aes_modes.rs`
+- `baseline_interpreter::web_crypto::derive` — `crates/franken-engine/src/baseline_interpreter/web_crypto/derive.rs`
+- `baseline_interpreter::web_crypto::ecdh` — `crates/franken-engine/src/baseline_interpreter/web_crypto/ecdh.rs`
+- `baseline_interpreter::web_crypto::ecdsa` — `crates/franken-engine/src/baseline_interpreter/web_crypto/ecdsa.rs`
+- `baseline_interpreter::web_crypto::ed25519` — `crates/franken-engine/src/baseline_interpreter/web_crypto/ed25519.rs`
+- `baseline_interpreter::web_crypto::keys` — `crates/franken-engine/src/baseline_interpreter/web_crypto/keys.rs`
+- `baseline_interpreter::web_crypto::unwrapping` — `crates/franken-engine/src/baseline_interpreter/web_crypto/unwrapping.rs`
+- `baseline_interpreter::web_crypto::wrapping` — `crates/franken-engine/src/baseline_interpreter/web_crypto/wrapping.rs`
+- `baseline_interpreter::web_crypto::x25519` — `crates/franken-engine/src/baseline_interpreter/web_crypto/x25519.rs`
 - `bayesian_error_recovery` — `crates/franken-engine/src/bayesian_error_recovery.rs`
 - `bayesian_posterior` — `crates/franken-engine/src/bayesian_posterior.rs`
 - `behavioral_diff` — `crates/franken-engine/src/behavioral_diff.rs`
@@ -307,7 +339,12 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 - `cross_platform_reproducibility` — `crates/franken-engine/src/cross_platform_reproducibility.rs`
 - `cross_repo_contract` — `crates/franken-engine/src/cross_repo_contract.rs`
 - `cross_workload_transfer` — `crates/franken-engine/src/cross_workload_transfer.rs`
+- `crypto_aead` — `crates/franken-engine/src/crypto_aead.rs`
+- `crypto_aes_modes` — `crates/franken-engine/src/crypto_aes_modes.rs`
+- `crypto_ed25519` — `crates/franken-engine/src/crypto_ed25519.rs`
 - `crypto_kdf_zeroized` — `crates/franken-engine/src/crypto_kdf_zeroized.rs`
+- `crypto_key_wrap` — `crates/franken-engine/src/crypto_key_wrap.rs`
+- `crypto_x25519` — `crates/franken-engine/src/crypto_x25519.rs`
 - `cut_line_automation` — `crates/franken-engine/src/cut_line_automation.rs`
 - `cx_threading` — `crates/franken-engine/src/cx_threading.rs`
 - `dark_matter_saturation_gate` — `crates/franken-engine/src/dark_matter_saturation_gate.rs`
@@ -490,6 +527,7 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 - `lowering_gap_inventory` — `crates/franken-engine/src/lowering_gap_inventory.rs`
 - `lowering_parity_evidence` — `crates/franken-engine/src/lowering_parity_evidence.rs`
 - `lowering_pipeline` — `crates/franken-engine/src/lowering_pipeline.rs`
+- `lowering_pipeline::commonjs_exports` — `crates/franken-engine/src/lowering_pipeline/commonjs_exports.rs`
 - `lowering_pipeline::diagnostics_channel_module_tests` — `crates/franken-engine/src/lowering_pipeline/diagnostics_channel_module_tests.rs`
 - `lowering_pipeline::esm_core_imports` — `crates/franken-engine/src/lowering_pipeline/esm_core_imports.rs`
 - `lowering_pipeline::flow_and_builtins` — `crates/franken-engine/src/lowering_pipeline/flow_and_builtins.rs`
@@ -646,6 +684,7 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 - `rch_validation_telemetry` — `crates/franken-engine/src/rch_validation_telemetry.rs`
 - `rch_worker_registry` — `crates/franken-engine/src/rch_worker_registry.rs`
 - `react_client_build` — `crates/franken-engine/src/react_client_build.rs`
+- `react_commonjs` — `crates/franken-engine/src/react_commonjs.rs`
 - `react_compilation_pipeline` — `crates/franken-engine/src/react_compilation_pipeline.rs`
 - `react_compile_operator_surface` — `crates/franken-engine/src/react_compile_operator_surface.rs`
 - `react_compile_run_parity` — `crates/franken-engine/src/react_compile_run_parity.rs`
@@ -1029,502 +1068,503 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 - `cross_platform_reproducibility` — line 239
 - `cross_repo_contract` — line 241
 - `cross_workload_transfer` — line 243
-- `crypto_kdf_zeroized` — line 244
-- `cut_line_automation` — line 246
-- `cx_threading` — line 247
-- `dark_matter_saturation_gate` — line 249
-- `data_contract` — line 250
-- `declassification_pipeline` — line 251
-- `delegate_cell_harness` — line 253
-- `delegation_chain` — line 255
-- `demo_claim_linkage_gate` — line 257
-- `demotion_rollback` — line 258
-- `descent_certificate_gate` — line 260
-- `detection_delay_bound_proof` — line 262
-- `deterministic_probabilistic_telemetry` — line 264
-- `deterministic_replay` — line 265
-- `deterministic_serde` — line 266
-- `deterministic_sim_scheduler` — line 267
-- `differential_oracle` — line 268
-- `differential_oracle_perf` — line 269
-- `differential_privacy_posterior` — line 271
-- `disruption_scorecard` — line 273
-- `disruptive_floor_metric_gate` — line 274
-- `distribution_shift_monitor` — line 276
-- `docs_accuracy_gate` — line 278
-- `dp_budget_accountant` — line 280
-- `dual_backend_parser` — line 282
-- `e2e_harness` — line 284
-- `e8_analyzed_subset` — line 285
-- `e9_equivalence_receipts` — line 287
-- `e9_first_activation` — line 289
-- `e9_shadow_candidate_discovery` — line 291
-- `effect_set` — line 292
-- `engine_object_id` — line 293
-- `engine_product_blocker_ledger` — line 295
-- `entropic_policy_morphing` — line 297
-- `entropy_evidence_compressor` — line 298
-- `epoch_barrier` — line 299
-- `epoch_invalidation` — line 301
-- `eprocess_guardrail` — line 302
-- `erasure_bandwidth_accounting` — line 303
-- `erasure_reconstruction_receipts` — line 304
-- `error_code` — line 305
-- `escape_analysis_certificate` — line 307
-- `esm_cjs_interop_parity` — line 309
-- `esm_cjs_parity_evidence` — line 311
-- `esm_loader` — line 313
-- `evidence_contract` — line 314
-- `evidence_emission` — line 315
-- `evidence_ledger` — line 316
-- `evidence_manifest` — line 317
-- `evidence_ordering` — line 318
-- `evidence_replay_checker` — line 319
-- `exception_translation_validator` — line 321
-- `execution_cell` — line 322
-- `execution_orchestrator` — line 323
-- `execution_truth_ledger` — line 325
-- `expected_info_value_scoring` — line 327
-- `expected_loss_selector` — line 328
-- `extension_host_authority_guard` — line 330
-- `extension_host_lifecycle` — line 331
-- `extension_host_topology_assessment` — line 333
-- `extension_lifecycle_manager` — line 334
-- `extension_registry` — line 336
-- `feature_parity_tracker` — line 337
-- `federated_posterior_aggregation` — line 339
-- `flamegraph_pipeline` — line 341
-- `fleet_checkpoint_recovery` — line 342
-- `fleet_checkpoint_store` — line 343
-- `fleet_checkpoint_v2` — line 344
-- `fleet_convergence` — line 345
-- `fleet_convergence_harness` — line 347
-- `fleet_counterfactual_report` — line 349
-- `fleet_immune_protocol` — line 350
-- `fleet_privacy_budget` — line 352
-- `fleet_simulator` — line 353
-- `fleet_trace_total_order` — line 354
-- `fleet_transport` — line 355
-- `flow_envelope` — line 357
-- `flow_lattice` — line 358
-- `forensic_causation_operator` — line 359
-- `forensic_query_api` — line 360
-- `forensic_replayer` — line 361
-- `fork_detection` — line 362
-- `frankenlab_bridge_contract` — line 364
-- `frankenlab_extension_lifecycle` — line 365
-- `frankenlab_gap_matrix` — line 367
-- `frankenlab_harness_migration` — line 369
-- `frankenlab_release_gate` — line 370
-- `frankenlab_release_gate_promotion` — line 372
-- `frankenlab_surface_gap_matrix` — line 374
-- `frankentui_adapter` — line 376
-- `frir_schema` — line 378
-- `frontier_complex_cartography` — line 380
-- `frontier_demo_gate` — line 382
-- `frontier_hole_governance` — line 384
-- `frx_lockstep_oracle` — line 385
-- `full_ir_translation_validator` — line 387
-- `ga_exit_evidence_package` — line 389
-- `galaxy_brain_explainability` — line 391
-- `gc` — line 392
-- `gc_pause` — line 394
-- `generator_translation_validator` — line 396
-- `global_coherence_checker` — line 398
-- `golden_vectors` — line 400
-- `governance_context` — line 402
-- `governance_hooks` — line 404
-- `governance_mechanism` — line 406
-- `governance_scorecard` — line 408
-- `guardplane_adapter` — line 409
-- `guardplane_calibration` — line 411
-- `guardplane_integration` — line 413
-- `hardware_board_claim_gate` — line 415
-- `hardware_code_layout_gate` — line 417
-- `hardware_code_layout_governance` — line 419
-- `hardware_localization_residual` — line 421
-- `hardware_parameter_manifold` — line 423
-- `hash_tiers` — line 424
-- `hierarchical_delta_debug` — line 425
-- `hindsight_boundary_capture` — line 426
-- `hindsight_escalation_bundle` — line 428
-- `hindsight_trace_escalator` — line 430
-- `hole_witness_generator` — line 432
-- `hook_effect_contract` — line 434
-- `hostcall_batch_transport` — line 436
-- `hostcall_capability_translation_validator` — line 438
-- `hostcall_conformance_governance` — line 440
-- `hostcall_effects_migration` — line 441
-- `hostcall_session_governance_gate` — line 443
-- `hostcall_session_protocol` — line 445
-- `hostcall_telemetry` — line 446
-- `hot_path_telemetry_kernel` — line 448
-- `hybrid_lane_router` — line 449
-- `idempotency_key` — line 450
-- `ifc_artifacts` — line 451
-- `ifc_label_translation_validator` — line 453
-- `ifc_provenance_index` — line 454
-- `import_attributes` — line 455
-- `incentive_governance_mechanism` — line 457
-- `incident_replay_bundle` — line 458
-- `interleaving_explorer` — line 460
-- `intl_surface_contract` — line 462
-- `intrinsics_codegen` — line 463
-- `intrinsics_table` — line 464
-- `ir_contract` — line 465
-- `iterator_protocol` — line 466
-- `iterator_protocol_translation_validator` — line 468
-- `js_runtime_lane` — line 469
-- `js_string` — line 470
-- `json_capabilities` — line 472
-- `jsx_tsx_parser` — line 473
-- `kernel_shift_monitor` — line 475
-- `kernel_synthesis_contract` — line 476
-- `kernelized_shift_guard` — line 478
-- `key_attestation` — line 480
-- `key_derivation` — line 481
-- `kl_rate_limited_adversary` — line 483
-- `lab_runtime` — line 484
-- `lamport_evidence_annotation` — line 485
-- `lamport_total_order_merger` — line 486
-- `law_mining` — line 487
-- `law_promotion_lifecycle` — line 489
-- `law_promotion_pack` — line 491
-- `law_proof_refutation` — line 493
-- `lean_proof_producer` — line 494
-- `lease_tracker` — line 495
-- `live_revocation_first_gate_example` — line 497
-- `lowering_arena` — line 498
-- `lowering_gap_inventory` — line 499
-- `lowering_parity_evidence` — line 501
-- `lowering_pipeline` — line 502
-- `macos_arm64_worker` — line 504
-- `marker_stream` — line 505
-- `martingale_decision_ledger` — line 506
-- `metadata_locality_governance_gate` — line 508
-- `metadata_substrate_governance` — line 510
-- `metadata_substrate_inventory` — line 512
-- `metadata_substrate_optimized` — line 514
-- `migration_compatibility` — line 515
-- `migration_contract` — line 517
-- `migration_kit` — line 519
-- `milestone_release_test_evidence_integrator` — line 521
-- `minimal_causal_set_inference` — line 522
-- `minimal_causal_set_minimality_gate` — line 524
-- `minimized_repro_extraction` — line 526
-- `mmr_proof` — line 527
-- `mock_seam_guardrail` — line 529
-- `module_async_evaluation` — line 531
-- `module_cache` — line 533
-- `module_compatibility_matrix` — line 534
-- `module_index_parity_gate` — line 536
-- `module_live_binding` — line 538
-- `module_resolver` — line 539
-- `monitor_scheduler` — line 540
-- `moonshot_contract` — line 542
-- `moonshot_disruption_track` — line 544
-- `moonshot_weekly_report` — line 546
-- `native_addon_cohort_gate` — line 548
-- `native_addon_membrane` — line 550
-- `native_addon_parity_gate` — line 552
-- `native_capsule_fixed_probe` — line 554
-- `nitrosketch_telemetry` — line 556
-- `non_use_certificate` — line 557
-- `northstar_scorecard` — line 559
-- `novelty_scoring_contract` — line 560
-- `novelty_synthesis_engine` — line 562
-- `npm_compatibility_matrix` — line 564
-- `object_model` — line 565
-- `obligation_channel` — line 566
-- `obligation_integration` — line 567
-- `obligation_leak_policy` — line 569
-- `observability_channel_model` — line 571
-- `observability_probe_design` — line 573
-- `observability_publication_bundle` — line 575
-- `observability_quality_sentinel` — line 577
-- `obstruction_certificate` — line 579
-- `obstruction_witness_emitter` — line 581
-- `offline_synthesis_pipeline` — line 583
-- `one_lever_policy` — line 585
-- `operator_diagnostic_contract` — line 587
-- `opportunity_matrix` — line 589
-- `optimal_stopping` — line 590
-- `optimization_baseline` — line 592
-- `optimization_proof_carriers` — line 594
-- `optimized_metadata_substrate` — line 596
-- `oracle_release_gate` — line 598
-- `orchestration_context_contract` — line 600
-- `outcome_capability_narrowing` — line 602
-- `pac_bayes_bound` — line 604
-- `package_intake` — line 605
-- `parallel_interference_gate` — line 607
-- `parallel_parser` — line 609
-- `parser` — line 610
-- `parser_api_stability` — line 611
-- `parser_arena` — line 612
-- `parser_error_recovery` — line 614
-- `parser_event_ast_equivalence` — line 616
-- `parser_evidence_indexer` — line 618
-- `parser_frontier_evidence` — line 620
-- `parser_gap_inventory` — line 621
-- `parser_multi_engine_harness` — line 622
-- `parser_oracle` — line 623
-- `performance_regression_gate` — line 625
-- `performance_statistical_validation` — line 627
-- `persistence_homology` — line 629
-- `persistent_cache_contract` — line 631
-- `phase_gate` — line 633
-- `plas_benchmark_bundle` — line 635
-- `plas_burn_in_gate` — line 637
-- `plas_lockstep` — line 639
-- `plas_release_gate` — line 641
-- `policy_as_data_security` — line 643
-- `policy_backtest` — line 645
-- `policy_checkpoint` — line 646
-- `policy_controller` — line 647
-- `policy_theorem_compiler` — line 648
-- `policy_theorem_engine` — line 649
-- `polymorphic_inline_cache` — line 651
-- `portfolio_governor` — line 653
-- `pre_signed_demotion_fallback` — line 654
-- `primitive_adoption_schema` — line 656
-- `principal_key_roles` — line 658
-- `privacy_learning_contract` — line 660
-- `production_feature_catalog_gate` — line 662
-- `production_hardening_exit_gate` — line 664
-- `profiling` — line 665
-- `promise_model` — line 666
-- `promotion_gate_runner` — line 668
-- `proof_artifact` — line 669
-- `proof_backed_compression` — line 671
-- `proof_bundle_status_panel` — line 673
-- `proof_chain_composition` — line 675
-- `proof_evidence_index` — line 677
-- `proof_ingestion` — line 679
-- `proof_obligations` — line 681
-- `proof_release_gate` — line 683
-- `proof_schema` — line 684
-- `proof_specialization_linkage` — line 686
-- `proof_specialization_receipt` — line 687
-- `proof_spine_claim_gate` — line 688
-- `quarantine_deescalation` — line 690
-- `quarantine_mesh_gate` — line 691
-- `quarantine_propagation` — line 692
-- `queueing_admission_control` — line 693
-- `quickening_feedback_lattice` — line 695
-- `rch_validation_telemetry` — line 697
-- `rch_worker_registry` — line 699
-- `react_client_build` — line 700
-- `react_compilation_pipeline` — line 701
-- `react_compile_operator_surface` — line 703
-- `react_compile_run_parity` — line 705
-- `react_compile_verification` — line 707
-- `react_doctor_preflight` — line 708
-- `react_ecosystem_compatibility` — line 710
-- `react_jsx_lowering` — line 711
-- `react_lane_inference` — line 713
-- `react_mismatch_catalog` — line 714
-- `react_module_graph_verifier` — line 716
-- `react_package_cohort` — line 718
-- `react_repro_triage` — line 720
-- `react_specialization_benchmark_gate` — line 722
-- `react_ssr_verification` — line 724
-- `receipt_verifier_pipeline` — line 725
-- `recovery_artifact` — line 726
-- `red_team_compromise_rate_metric_gate` — line 727
-- `regexp_deterministic_engine` — line 729
-- `regexp_string_governance` — line 731
-- `regexp_string_governance_gate` — line 733
-- `regime_detector` — line 734
-- `regime_shift_detector` — line 736
-- `regime_signature_feature` — line 737
-- `region_lifecycle` — line 738
-- `regret_bounded_router` — line 739
-- `release_checklist_gate` — line 741
-- `release_gate` — line 742
-- `remote_capability_gate` — line 743
-- `remote_computation_registry` — line 744
-- `render_lane_specializer` — line 746
-- `replacement_lineage_log` — line 747
-- `replay_coverage_metric_gate` — line 748
-- `replay_time_travel` — line 749
-- `replay_vaccine` — line 751
-- `replication_checklist` — line 753
-- `replication_claim` — line 755
-- `reproducibility_provenance_pack` — line 756
-- `reputation` — line 758
-- `research_artifact_registry` — line 760
-- `resolver_package_index` — line 762
-- `resource_certificate_consumer` — line 763
-- `resource_certificate_governance` — line 765
-- `resource_certificate_governance_gate` — line 767
-- `resource_escalation_control` — line 769
-- `revocation_chain` — line 770
-- `revocation_enforcement` — line 772
-- `revocation_freshness` — line 774
-- `rgc_cross_arch_reproducibility` — line 776
-- `rgc_execution_waves` — line 777
-- `rgc_planning_track` — line 778
-- `rgc_test_harness` — line 779
-- `rollback_governance_extension` — line 781
-- `rollback_safemode_synthesizer` — line 783
-- `rollout_controller` — line 785
-- `rough_path_regime_geometry` — line 787
-- `runtime_comparison_gate` — line 788
-- `runtime_config` — line 789
-- `runtime_decision_core` — line 791
-- `runtime_decision_theory` — line 792
-- `runtime_diagnostics_cli` — line 793
-- `runtime_explain_bundle` — line 794
-- `runtime_explain_views` — line 795
-- `runtime_hotspot_optimization_campaign` — line 797
-- `runtime_image_contract` — line 799
-- `runtime_kernel_lane_charter` — line 801
-- `runtime_lockstep_helpers` — line 802
-- `runtime_observability` — line 803
-- `s3_fifo_cache_gate` — line 805
-- `safe_mode_fallback` — line 806
-- `safety_decision_router` — line 807
-- `saga_orchestrator` — line 808
-- `scalar_replacement_engine` — line 810
-- `scheduler_invariants` — line 812
-- `scheduler_lane` — line 813
-- `secure_aggregation` — line 815
-- `secure_multi_execution_kernel` — line 816
-- `security_conformance` — line 818
-- `security_e2e` — line 819
-- `security_epoch` — line 820
-- `self_adjusting_resolution_graph` — line 822
-- `self_replacement` — line 823
-- `self_replacement_lineage_operator` — line 825
-- `semantic_canonical_basis` — line 827
-- `semantic_contract_baseline` — line 829
-- `semantic_cover_schema` — line 831
-- `semantic_dark_matter_engine` — line 833
-- `semantic_flattening_inventory` — line 835
-- `semantic_transport_ledger` — line 837
-- `semantic_twin` — line 839
-- `semantic_twin_state_space` — line 841
-- `seqlock_candidate_inventory` — line 843
-- `seqlock_fastpath` — line 845
-- `seqlock_reader_writer_contract` — line 847
-- `seqlock_rollout_guard` — line 849
-- `session_hostcall_channel` — line 851
-- `session_signing_batch` — line 852
-- `shadow_ablation_engine` — line 854
-- `shadow_adoption_gates` — line 856
-- `shadow_decision_composer` — line 857
-- `shadow_evidence_journal` — line 858
-- `shadow_handoff_contracts` — line 860
-- `shadow_replay_fixtures` — line 862
-- `shadow_replay_verifier` — line 863
-- `shadow_service_interface` — line 865
-- `shape_transition_algebra` — line 867
-- `shipped_path_matrix` — line 868
-- `shipped_path_parity_verifier` — line 870
-- `sibling_integration_benchmark_gate` — line 872
-- `sibling_repo_verification` — line 874
-- `signature_drift_gate` — line 875
-- `signature_preimage` — line 876
-- `simd_lexer` — line 877
-- `simd_morsel_kernel` — line 879
-- `slot_differential` — line 881
-- `slot_registry` — line 882
-- `sme` — line 883
-- `sorted_multisig` — line 884
-- `specialization_conformance` — line 886
-- `specialization_index` — line 887
-- `specialization_lane_gate` — line 889
-- `specialization_perf_release_gate` — line 891
-- `specialization_rollback_gate` — line 893
-- `spectral_fleet_convergence` — line 894
-- `stage_envelope_certificate` — line 895
-- `statement_translation_validator` — line 897
-- `static_analysis_graph` — line 899
-- `static_authority_analyzer` — line 901
-- `static_semantics` — line 902
-- `stdlib` — line 903
-- `stdlib_workload_verification` — line 905
-- `storage_adapter` — line 906
-- `structural_causal_model` — line 908
-- `submodular_moonshot_selection` — line 910
-- `submodular_portfolio` — line 912
-- `succinct_witness_compiler` — line 914
-- `superblock_formation` — line 916
-- `superoptimization_gate` — line 918
-- `supervision` — line 920
-- `support_bundle_export` — line 921
-- `supremacy_cell_matrix` — line 923
-- `supremacy_evidence_bundle` — line 925
-- `supremacy_verdict_engine` — line 927
-- `swarm_control_loop` — line 929
-- `swarm_execution_queue_runner` — line 931
-- `synthesis_budget` — line 933
-- `synthesis_eligibility_envelope` — line 935
-- `synthesis_kernel_promotion` — line 937
-- `tail_latency_control_plane` — line 938
-- `tail_latency_feedback_control` — line 940
-- `technical_report` — line 942
-- `tee_attestation_policy` — line 943
-- `tee_live_quote` — line 945
-- `test262_conformance_runner` — line 946
-- `test262_harness` — line 947
-- `test262_release_gate` — line 948
-- `test_depth_gate` — line 950
-- `test_flake_quarantine_workflow` — line 952
-- `test_harness_deterministic` — line 954
-- `test_logging_schema` — line 955
-- `test_taxonomy` — line 957
-- `third_party_verifier` — line 958
-- `threshold_signing` — line 960
-- `throughput_disruptive_floor_metric_gate` — line 962
-- `tier_eligibility_substrate` — line 964
-- `tier_telemetry_contract` — line 966
-- `tier_up_profiler` — line 968
-- `time_travel_debugger` — line 969
-- `timescale_separation_certificate` — line 971
-- `tls_x509_metadata` — line 972
-- `trace` — line 973
-- `trace_fusion` — line 975
-- `trace_fusion_superinstruction` — line 977
-- `trace_independence` — line 978
-- `transfer_governance_gate` — line 980
-- `translation_validation` — line 982
-- `translation_validation_proof_carrier` — line 983
-- `translation_validation_receipt` — line 985
-- `transparency_log` — line 987
-- `transport_certificate_ledger` — line 988
-- `tropical_semiring` — line 989
-- `trust_card` — line 991
-- `trust_economics` — line 992
-- `ts_module_resolution` — line 1001
-- `ts_normalization` — line 1002
-- `ts_normalization_evidence` — line 1004
-- `ts_resolution_manifest` — line 1006
-- `ts_shipped_path_evidence` — line 1008
-- `typed_array_fast_lane` — line 1010
-- `typed_persistence_models` — line 1011
-- `unified_authority_algebra` — line 1012
-- `unit_test_taxonomy` — line 1014
-- `universal_dominance_ratchet` — line 1016
-- `vectorized_builtin_governance` — line 1018
-- `vectorized_lane_contract` — line 1020
-- `vectorized_lane_governance_gate` — line 1022
-- `verification_coverage_contract` — line 994
-- `version_matrix_lane` — line 1024
-- `versioned_rewrite_pack` — line 1026
-- `wasm_runtime_lane` — line 1027
-- `wave_handoff_contract` — line 1028
-- `windows_x64_worker` — line 996
-- `worker_env_capture` — line 998
-- `workload_corpus_gate` — line 1030
-- `workload_embedding` — line 1032
-- `workload_manifold_transfer` — line 1034
-- `workload_policy_manifold` — line 1036
-- `workload_preflight_doctor` — line 1038
-- `workload_transfer_prior` — line 1040
-- `zero_placeholder_gate` — line 1041
-- `zero_placeholder_scan` — line 1042
+- `crypto_kdf_zeroized` — line 247
+- `cut_line_automation` — line 251
+- `cx_threading` — line 252
+- `dark_matter_saturation_gate` — line 254
+- `data_contract` — line 255
+- `declassification_pipeline` — line 256
+- `delegate_cell_harness` — line 258
+- `delegation_chain` — line 260
+- `demo_claim_linkage_gate` — line 262
+- `demotion_rollback` — line 263
+- `descent_certificate_gate` — line 265
+- `detection_delay_bound_proof` — line 267
+- `deterministic_probabilistic_telemetry` — line 269
+- `deterministic_replay` — line 270
+- `deterministic_serde` — line 271
+- `deterministic_sim_scheduler` — line 272
+- `differential_oracle` — line 273
+- `differential_oracle_perf` — line 274
+- `differential_privacy_posterior` — line 276
+- `disruption_scorecard` — line 278
+- `disruptive_floor_metric_gate` — line 279
+- `distribution_shift_monitor` — line 281
+- `docs_accuracy_gate` — line 283
+- `dp_budget_accountant` — line 285
+- `dual_backend_parser` — line 287
+- `e2e_harness` — line 289
+- `e8_analyzed_subset` — line 290
+- `e9_equivalence_receipts` — line 292
+- `e9_first_activation` — line 294
+- `e9_shadow_candidate_discovery` — line 296
+- `effect_set` — line 297
+- `engine_object_id` — line 298
+- `engine_product_blocker_ledger` — line 300
+- `entropic_policy_morphing` — line 302
+- `entropy_evidence_compressor` — line 303
+- `epoch_barrier` — line 304
+- `epoch_invalidation` — line 306
+- `eprocess_guardrail` — line 307
+- `erasure_bandwidth_accounting` — line 308
+- `erasure_reconstruction_receipts` — line 309
+- `error_code` — line 310
+- `escape_analysis_certificate` — line 312
+- `esm_cjs_interop_parity` — line 314
+- `esm_cjs_parity_evidence` — line 316
+- `esm_loader` — line 318
+- `evidence_contract` — line 319
+- `evidence_emission` — line 320
+- `evidence_ledger` — line 321
+- `evidence_manifest` — line 322
+- `evidence_ordering` — line 323
+- `evidence_replay_checker` — line 324
+- `exception_translation_validator` — line 326
+- `execution_cell` — line 327
+- `execution_orchestrator` — line 328
+- `execution_truth_ledger` — line 330
+- `expected_info_value_scoring` — line 332
+- `expected_loss_selector` — line 333
+- `extension_host_authority_guard` — line 335
+- `extension_host_lifecycle` — line 336
+- `extension_host_topology_assessment` — line 338
+- `extension_lifecycle_manager` — line 339
+- `extension_registry` — line 341
+- `feature_parity_tracker` — line 342
+- `federated_posterior_aggregation` — line 344
+- `flamegraph_pipeline` — line 346
+- `fleet_checkpoint_recovery` — line 347
+- `fleet_checkpoint_store` — line 348
+- `fleet_checkpoint_v2` — line 349
+- `fleet_convergence` — line 350
+- `fleet_convergence_harness` — line 352
+- `fleet_counterfactual_report` — line 354
+- `fleet_immune_protocol` — line 355
+- `fleet_privacy_budget` — line 357
+- `fleet_simulator` — line 358
+- `fleet_trace_total_order` — line 359
+- `fleet_transport` — line 360
+- `flow_envelope` — line 362
+- `flow_lattice` — line 363
+- `forensic_causation_operator` — line 364
+- `forensic_query_api` — line 365
+- `forensic_replayer` — line 366
+- `fork_detection` — line 367
+- `frankenlab_bridge_contract` — line 369
+- `frankenlab_extension_lifecycle` — line 370
+- `frankenlab_gap_matrix` — line 372
+- `frankenlab_harness_migration` — line 374
+- `frankenlab_release_gate` — line 375
+- `frankenlab_release_gate_promotion` — line 377
+- `frankenlab_surface_gap_matrix` — line 379
+- `frankentui_adapter` — line 381
+- `frir_schema` — line 383
+- `frontier_complex_cartography` — line 385
+- `frontier_demo_gate` — line 387
+- `frontier_hole_governance` — line 389
+- `frx_lockstep_oracle` — line 390
+- `full_ir_translation_validator` — line 392
+- `ga_exit_evidence_package` — line 394
+- `galaxy_brain_explainability` — line 396
+- `gc` — line 397
+- `gc_pause` — line 399
+- `generator_translation_validator` — line 401
+- `global_coherence_checker` — line 403
+- `golden_vectors` — line 405
+- `governance_context` — line 407
+- `governance_hooks` — line 409
+- `governance_mechanism` — line 411
+- `governance_scorecard` — line 413
+- `guardplane_adapter` — line 414
+- `guardplane_calibration` — line 416
+- `guardplane_integration` — line 418
+- `hardware_board_claim_gate` — line 420
+- `hardware_code_layout_gate` — line 422
+- `hardware_code_layout_governance` — line 424
+- `hardware_localization_residual` — line 426
+- `hardware_parameter_manifold` — line 428
+- `hash_tiers` — line 429
+- `hierarchical_delta_debug` — line 430
+- `hindsight_boundary_capture` — line 431
+- `hindsight_escalation_bundle` — line 433
+- `hindsight_trace_escalator` — line 435
+- `hole_witness_generator` — line 437
+- `hook_effect_contract` — line 439
+- `hostcall_batch_transport` — line 441
+- `hostcall_capability_translation_validator` — line 443
+- `hostcall_conformance_governance` — line 445
+- `hostcall_effects_migration` — line 446
+- `hostcall_session_governance_gate` — line 448
+- `hostcall_session_protocol` — line 450
+- `hostcall_telemetry` — line 451
+- `hot_path_telemetry_kernel` — line 453
+- `hybrid_lane_router` — line 454
+- `idempotency_key` — line 455
+- `ifc_artifacts` — line 456
+- `ifc_label_translation_validator` — line 458
+- `ifc_provenance_index` — line 459
+- `import_attributes` — line 460
+- `incentive_governance_mechanism` — line 462
+- `incident_replay_bundle` — line 463
+- `interleaving_explorer` — line 465
+- `intl_surface_contract` — line 467
+- `intrinsics_codegen` — line 468
+- `intrinsics_table` — line 469
+- `ir_contract` — line 470
+- `iterator_protocol` — line 471
+- `iterator_protocol_translation_validator` — line 473
+- `js_runtime_lane` — line 474
+- `js_string` — line 475
+- `json_capabilities` — line 477
+- `jsx_tsx_parser` — line 478
+- `kernel_shift_monitor` — line 480
+- `kernel_synthesis_contract` — line 481
+- `kernelized_shift_guard` — line 483
+- `key_attestation` — line 485
+- `key_derivation` — line 486
+- `kl_rate_limited_adversary` — line 488
+- `lab_runtime` — line 489
+- `lamport_evidence_annotation` — line 490
+- `lamport_total_order_merger` — line 491
+- `law_mining` — line 492
+- `law_promotion_lifecycle` — line 494
+- `law_promotion_pack` — line 496
+- `law_proof_refutation` — line 498
+- `lean_proof_producer` — line 499
+- `lease_tracker` — line 500
+- `live_revocation_first_gate_example` — line 502
+- `lowering_arena` — line 503
+- `lowering_gap_inventory` — line 504
+- `lowering_parity_evidence` — line 506
+- `lowering_pipeline` — line 507
+- `macos_arm64_worker` — line 509
+- `marker_stream` — line 510
+- `martingale_decision_ledger` — line 511
+- `metadata_locality_governance_gate` — line 513
+- `metadata_substrate_governance` — line 515
+- `metadata_substrate_inventory` — line 517
+- `metadata_substrate_optimized` — line 519
+- `migration_compatibility` — line 520
+- `migration_contract` — line 522
+- `migration_kit` — line 524
+- `milestone_release_test_evidence_integrator` — line 526
+- `minimal_causal_set_inference` — line 527
+- `minimal_causal_set_minimality_gate` — line 529
+- `minimized_repro_extraction` — line 531
+- `mmr_proof` — line 532
+- `mock_seam_guardrail` — line 534
+- `module_async_evaluation` — line 536
+- `module_cache` — line 538
+- `module_compatibility_matrix` — line 539
+- `module_index_parity_gate` — line 541
+- `module_live_binding` — line 543
+- `module_resolver` — line 544
+- `monitor_scheduler` — line 545
+- `moonshot_contract` — line 547
+- `moonshot_disruption_track` — line 549
+- `moonshot_weekly_report` — line 551
+- `native_addon_cohort_gate` — line 553
+- `native_addon_membrane` — line 555
+- `native_addon_parity_gate` — line 557
+- `native_capsule_fixed_probe` — line 559
+- `nitrosketch_telemetry` — line 561
+- `non_use_certificate` — line 562
+- `northstar_scorecard` — line 564
+- `novelty_scoring_contract` — line 565
+- `novelty_synthesis_engine` — line 567
+- `npm_compatibility_matrix` — line 569
+- `object_model` — line 570
+- `obligation_channel` — line 571
+- `obligation_integration` — line 572
+- `obligation_leak_policy` — line 574
+- `observability_channel_model` — line 576
+- `observability_probe_design` — line 578
+- `observability_publication_bundle` — line 580
+- `observability_quality_sentinel` — line 582
+- `obstruction_certificate` — line 584
+- `obstruction_witness_emitter` — line 586
+- `offline_synthesis_pipeline` — line 588
+- `one_lever_policy` — line 590
+- `operator_diagnostic_contract` — line 592
+- `opportunity_matrix` — line 594
+- `optimal_stopping` — line 595
+- `optimization_baseline` — line 597
+- `optimization_proof_carriers` — line 599
+- `optimized_metadata_substrate` — line 601
+- `oracle_release_gate` — line 603
+- `orchestration_context_contract` — line 605
+- `outcome_capability_narrowing` — line 607
+- `pac_bayes_bound` — line 609
+- `package_intake` — line 610
+- `parallel_interference_gate` — line 612
+- `parallel_parser` — line 614
+- `parser` — line 615
+- `parser_api_stability` — line 616
+- `parser_arena` — line 617
+- `parser_error_recovery` — line 619
+- `parser_event_ast_equivalence` — line 621
+- `parser_evidence_indexer` — line 623
+- `parser_frontier_evidence` — line 625
+- `parser_gap_inventory` — line 626
+- `parser_multi_engine_harness` — line 627
+- `parser_oracle` — line 628
+- `performance_regression_gate` — line 630
+- `performance_statistical_validation` — line 632
+- `persistence_homology` — line 634
+- `persistent_cache_contract` — line 636
+- `phase_gate` — line 638
+- `plas_benchmark_bundle` — line 640
+- `plas_burn_in_gate` — line 642
+- `plas_lockstep` — line 644
+- `plas_release_gate` — line 646
+- `policy_as_data_security` — line 648
+- `policy_backtest` — line 650
+- `policy_checkpoint` — line 651
+- `policy_controller` — line 652
+- `policy_theorem_compiler` — line 653
+- `policy_theorem_engine` — line 654
+- `polymorphic_inline_cache` — line 656
+- `portfolio_governor` — line 658
+- `pre_signed_demotion_fallback` — line 659
+- `primitive_adoption_schema` — line 661
+- `principal_key_roles` — line 663
+- `privacy_learning_contract` — line 665
+- `production_feature_catalog_gate` — line 667
+- `production_hardening_exit_gate` — line 669
+- `profiling` — line 670
+- `promise_model` — line 671
+- `promotion_gate_runner` — line 673
+- `proof_artifact` — line 674
+- `proof_backed_compression` — line 676
+- `proof_bundle_status_panel` — line 678
+- `proof_chain_composition` — line 680
+- `proof_evidence_index` — line 682
+- `proof_ingestion` — line 684
+- `proof_obligations` — line 686
+- `proof_release_gate` — line 688
+- `proof_schema` — line 689
+- `proof_specialization_linkage` — line 691
+- `proof_specialization_receipt` — line 692
+- `proof_spine_claim_gate` — line 693
+- `quarantine_deescalation` — line 695
+- `quarantine_mesh_gate` — line 696
+- `quarantine_propagation` — line 697
+- `queueing_admission_control` — line 698
+- `quickening_feedback_lattice` — line 700
+- `rch_validation_telemetry` — line 702
+- `rch_worker_registry` — line 704
+- `react_client_build` — line 705
+- `react_commonjs` — line 706
+- `react_compilation_pipeline` — line 707
+- `react_compile_operator_surface` — line 709
+- `react_compile_run_parity` — line 711
+- `react_compile_verification` — line 713
+- `react_doctor_preflight` — line 714
+- `react_ecosystem_compatibility` — line 716
+- `react_jsx_lowering` — line 717
+- `react_lane_inference` — line 719
+- `react_mismatch_catalog` — line 720
+- `react_module_graph_verifier` — line 722
+- `react_package_cohort` — line 724
+- `react_repro_triage` — line 726
+- `react_specialization_benchmark_gate` — line 728
+- `react_ssr_verification` — line 730
+- `receipt_verifier_pipeline` — line 731
+- `recovery_artifact` — line 732
+- `red_team_compromise_rate_metric_gate` — line 733
+- `regexp_deterministic_engine` — line 735
+- `regexp_string_governance` — line 737
+- `regexp_string_governance_gate` — line 739
+- `regime_detector` — line 740
+- `regime_shift_detector` — line 742
+- `regime_signature_feature` — line 743
+- `region_lifecycle` — line 744
+- `regret_bounded_router` — line 745
+- `release_checklist_gate` — line 747
+- `release_gate` — line 748
+- `remote_capability_gate` — line 749
+- `remote_computation_registry` — line 750
+- `render_lane_specializer` — line 752
+- `replacement_lineage_log` — line 753
+- `replay_coverage_metric_gate` — line 754
+- `replay_time_travel` — line 755
+- `replay_vaccine` — line 757
+- `replication_checklist` — line 759
+- `replication_claim` — line 761
+- `reproducibility_provenance_pack` — line 762
+- `reputation` — line 764
+- `research_artifact_registry` — line 766
+- `resolver_package_index` — line 768
+- `resource_certificate_consumer` — line 769
+- `resource_certificate_governance` — line 771
+- `resource_certificate_governance_gate` — line 773
+- `resource_escalation_control` — line 775
+- `revocation_chain` — line 776
+- `revocation_enforcement` — line 778
+- `revocation_freshness` — line 780
+- `rgc_cross_arch_reproducibility` — line 782
+- `rgc_execution_waves` — line 783
+- `rgc_planning_track` — line 784
+- `rgc_test_harness` — line 785
+- `rollback_governance_extension` — line 787
+- `rollback_safemode_synthesizer` — line 789
+- `rollout_controller` — line 791
+- `rough_path_regime_geometry` — line 793
+- `runtime_comparison_gate` — line 794
+- `runtime_config` — line 795
+- `runtime_decision_core` — line 797
+- `runtime_decision_theory` — line 798
+- `runtime_diagnostics_cli` — line 799
+- `runtime_explain_bundle` — line 800
+- `runtime_explain_views` — line 801
+- `runtime_hotspot_optimization_campaign` — line 803
+- `runtime_image_contract` — line 805
+- `runtime_kernel_lane_charter` — line 807
+- `runtime_lockstep_helpers` — line 808
+- `runtime_observability` — line 809
+- `s3_fifo_cache_gate` — line 811
+- `safe_mode_fallback` — line 812
+- `safety_decision_router` — line 813
+- `saga_orchestrator` — line 814
+- `scalar_replacement_engine` — line 816
+- `scheduler_invariants` — line 818
+- `scheduler_lane` — line 819
+- `secure_aggregation` — line 821
+- `secure_multi_execution_kernel` — line 822
+- `security_conformance` — line 824
+- `security_e2e` — line 825
+- `security_epoch` — line 826
+- `self_adjusting_resolution_graph` — line 828
+- `self_replacement` — line 829
+- `self_replacement_lineage_operator` — line 831
+- `semantic_canonical_basis` — line 833
+- `semantic_contract_baseline` — line 835
+- `semantic_cover_schema` — line 837
+- `semantic_dark_matter_engine` — line 839
+- `semantic_flattening_inventory` — line 841
+- `semantic_transport_ledger` — line 843
+- `semantic_twin` — line 845
+- `semantic_twin_state_space` — line 847
+- `seqlock_candidate_inventory` — line 849
+- `seqlock_fastpath` — line 851
+- `seqlock_reader_writer_contract` — line 853
+- `seqlock_rollout_guard` — line 855
+- `session_hostcall_channel` — line 857
+- `session_signing_batch` — line 858
+- `shadow_ablation_engine` — line 860
+- `shadow_adoption_gates` — line 862
+- `shadow_decision_composer` — line 863
+- `shadow_evidence_journal` — line 864
+- `shadow_handoff_contracts` — line 866
+- `shadow_replay_fixtures` — line 868
+- `shadow_replay_verifier` — line 869
+- `shadow_service_interface` — line 871
+- `shape_transition_algebra` — line 873
+- `shipped_path_matrix` — line 874
+- `shipped_path_parity_verifier` — line 876
+- `sibling_integration_benchmark_gate` — line 878
+- `sibling_repo_verification` — line 880
+- `signature_drift_gate` — line 881
+- `signature_preimage` — line 882
+- `simd_lexer` — line 883
+- `simd_morsel_kernel` — line 885
+- `slot_differential` — line 887
+- `slot_registry` — line 888
+- `sme` — line 889
+- `sorted_multisig` — line 890
+- `specialization_conformance` — line 892
+- `specialization_index` — line 893
+- `specialization_lane_gate` — line 895
+- `specialization_perf_release_gate` — line 897
+- `specialization_rollback_gate` — line 899
+- `spectral_fleet_convergence` — line 900
+- `stage_envelope_certificate` — line 901
+- `statement_translation_validator` — line 903
+- `static_analysis_graph` — line 905
+- `static_authority_analyzer` — line 907
+- `static_semantics` — line 908
+- `stdlib` — line 909
+- `stdlib_workload_verification` — line 911
+- `storage_adapter` — line 912
+- `structural_causal_model` — line 914
+- `submodular_moonshot_selection` — line 916
+- `submodular_portfolio` — line 918
+- `succinct_witness_compiler` — line 920
+- `superblock_formation` — line 922
+- `superoptimization_gate` — line 924
+- `supervision` — line 926
+- `support_bundle_export` — line 927
+- `supremacy_cell_matrix` — line 929
+- `supremacy_evidence_bundle` — line 931
+- `supremacy_verdict_engine` — line 933
+- `swarm_control_loop` — line 935
+- `swarm_execution_queue_runner` — line 937
+- `synthesis_budget` — line 939
+- `synthesis_eligibility_envelope` — line 941
+- `synthesis_kernel_promotion` — line 943
+- `tail_latency_control_plane` — line 944
+- `tail_latency_feedback_control` — line 946
+- `technical_report` — line 948
+- `tee_attestation_policy` — line 949
+- `tee_live_quote` — line 951
+- `test262_conformance_runner` — line 952
+- `test262_harness` — line 953
+- `test262_release_gate` — line 954
+- `test_depth_gate` — line 956
+- `test_flake_quarantine_workflow` — line 958
+- `test_harness_deterministic` — line 960
+- `test_logging_schema` — line 961
+- `test_taxonomy` — line 963
+- `third_party_verifier` — line 964
+- `threshold_signing` — line 966
+- `throughput_disruptive_floor_metric_gate` — line 968
+- `tier_eligibility_substrate` — line 970
+- `tier_telemetry_contract` — line 972
+- `tier_up_profiler` — line 974
+- `time_travel_debugger` — line 975
+- `timescale_separation_certificate` — line 977
+- `tls_x509_metadata` — line 978
+- `trace` — line 979
+- `trace_fusion` — line 981
+- `trace_fusion_superinstruction` — line 983
+- `trace_independence` — line 984
+- `transfer_governance_gate` — line 986
+- `translation_validation` — line 988
+- `translation_validation_proof_carrier` — line 989
+- `translation_validation_receipt` — line 991
+- `transparency_log` — line 993
+- `transport_certificate_ledger` — line 994
+- `tropical_semiring` — line 995
+- `trust_card` — line 997
+- `trust_economics` — line 998
+- `ts_module_resolution` — line 1007
+- `ts_normalization` — line 1008
+- `ts_normalization_evidence` — line 1010
+- `ts_resolution_manifest` — line 1012
+- `ts_shipped_path_evidence` — line 1014
+- `typed_array_fast_lane` — line 1016
+- `typed_persistence_models` — line 1017
+- `unified_authority_algebra` — line 1018
+- `unit_test_taxonomy` — line 1020
+- `universal_dominance_ratchet` — line 1022
+- `vectorized_builtin_governance` — line 1024
+- `vectorized_lane_contract` — line 1026
+- `vectorized_lane_governance_gate` — line 1028
+- `verification_coverage_contract` — line 1000
+- `version_matrix_lane` — line 1030
+- `versioned_rewrite_pack` — line 1032
+- `wasm_runtime_lane` — line 1033
+- `wave_handoff_contract` — line 1034
+- `windows_x64_worker` — line 1002
+- `worker_env_capture` — line 1004
+- `workload_corpus_gate` — line 1036
+- `workload_embedding` — line 1038
+- `workload_manifold_transfer` — line 1040
+- `workload_policy_manifold` — line 1042
+- `workload_preflight_doctor` — line 1044
+- `workload_transfer_prior` — line 1046
+- `zero_placeholder_gate` — line 1047
+- `zero_placeholder_scan` — line 1048
 
 ## Disabled lib.rs Exports
 
@@ -1680,6 +1720,11 @@ None.
 
 - `acceptance_ledger`
 - `authority_migration`
+- `crypto_aead`
+- `crypto_aes_modes`
+- `crypto_ed25519`
+- `crypto_key_wrap`
+- `crypto_x25519`
 - `intrinsics_array_table`
 - `moonshot_ranking_report`
 - `parser_inline_tests`

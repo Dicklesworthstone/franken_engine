@@ -10481,7 +10481,11 @@ impl InterpreterCore {
                 // including observable coercion and attributes changed by it.
                 // This covers Reflect.set, Object.assign and borrowed array
                 // writes as well as direct assignment and Proxy forwarding.
-                return self.proxy_aware_define_own_property(
+                let write_label = self
+                    .active_inline_callback_context_label
+                    .clone()
+                    .unwrap_or(Label::Public);
+                return self.proxy_aware_define_own_property_with_label(
                     module,
                     receiver_id,
                     key.clone(),
@@ -10489,6 +10493,7 @@ impl InterpreterCore {
                         value: Some(value),
                         ..PropertyDescriptorFields::default()
                     },
+                    &write_label,
                     depth + 1,
                 );
             }

@@ -122,3 +122,60 @@ console.log(out.join(' '));
         [r##"0 0 1 0 0 0,1 020202 0-10-20-30 0 0 ["length"] true"##]
     );
 }
+
+#[test]
+fn empty_array_literal_descriptor_and_object_graph_length_parity() {
+    // Regression: merge 4b74e0914 routed Array `length` writes in [[Set]]
+    // through `array_set_length_by_definition`, which skipped storing `length`
+    // when `old_length == 0 && final_length == 0` even if `NewArray` had not
+    // yet materialized an own `"length"` entry. That left `[].length ===
+    // undefined`, `"length" in [] === false`, and broke `macro_object_graph`
+    // (summing `nodes[999].edges.length` produced `NaN` instead of `1997`).
+    let source = r##"
+const a = [];
+const desc = Object.getOwnPropertyDescriptor(a, 'length');
+const frozenEmpty = [];
+Object.defineProperty(frozenEmpty, 'length', { value: 0, writable: false });
+const frozenDesc = Object.getOwnPropertyDescriptor(frozenEmpty, 'length');
+const reflected = [];
+const reflectOk = Reflect.set(reflected, 'length', 0);
+
+const nodes = [];
+for (let i = 0; i < 100; i++) {
+  nodes.push({ id: i, edges: [] });
+}
+for (let j = 0; j < nodes.length; j++) {
+  if (j + 1 < nodes.length) nodes[j].edges.push(nodes[j + 1]);
+  if (j + 2 < nodes.length) nodes[j].edges.push(nodes[j + 2]);
+}
+let edgeCount = 0;
+for (let k = 0; k < nodes.length; k++) {
+  edgeCount += nodes[k].edges.length;
+}
+console.log([
+  a.length,
+  'length' in a,
+  JSON.stringify(desc),
+  frozenEmpty.length,
+  frozenDesc.writable,
+  reflectOk,
+  reflected.length,
+  nodes[99].edges.length,
+  edgeCount
+].join(' | '));
+"##;
+    let outcome = HybridRouter::default()
+        .eval(source)
+        .unwrap_or_else(|error| panic!("evaluation failed: {error}"));
+    let lines: Vec<&str> = outcome
+        .console_output
+        .iter()
+        .map(|entry| entry.message.as_str())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            r##"0 | true | {"value":0,"writable":true,"enumerable":false,"configurable":false} | 0 | false | true | 0 | 0 | 197"##
+        ]
+    );
+}

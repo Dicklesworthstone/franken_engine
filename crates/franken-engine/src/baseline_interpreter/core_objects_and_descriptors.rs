@@ -1292,7 +1292,8 @@ impl InterpreterCore {
             .get(array_id.0 as usize)
             .ok_or(InterpreterError::ObjectNotFound { id: array_id.0 })?;
         let attributes = object.own_property_attributes(key);
-        let old_length = match object.own_runtime_property_value(key) {
+        let current_value = object.own_runtime_property_value(key);
+        let old_length = match current_value {
             Some(Value::Int(length)) => length,
             _ => 0,
         };
@@ -1311,7 +1312,13 @@ impl InterpreterCore {
             None
         };
         let final_length = kept.unwrap_or(new_length);
-        if final_length != old_length {
+        // `NewArray` allocates arrays with no materialized own `length` entry
+        // until `emit_empty_array_length_store` (or an element definition)
+        // stores it. Materialize `length` whenever the own property is missing
+        // or not already the exact `Value::Int(final_length)` — otherwise
+        // `[]`'s initial `length = 0` store sees `old_length == 0 == final_length`
+        // and leaves `[].length === undefined`.
+        if !matches!(current_value, Some(Value::Int(current)) if current == final_length) {
             self.set_object_runtime_property(array_id, key.clone(), Value::Int(final_length))?;
         }
         if descriptor.writable == Some(false) {

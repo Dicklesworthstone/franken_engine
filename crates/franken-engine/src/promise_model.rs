@@ -1387,7 +1387,7 @@ impl PromiseStore {
 
     /// Mutate a Promise record in place, keeping the store's resident-memory
     /// totals exact (bd-9vouw.31).
-    fn update<R>(
+    pub(crate) fn update<R>(
         &mut self,
         handle: PromiseHandle,
         mutate: impl FnOnce(&mut PromiseRecord) -> R,

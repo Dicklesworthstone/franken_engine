@@ -6,6 +6,7 @@
 //! guest operations or changing the serialized IR schema.
 
 use super::*;
+use crate::ir_contract::Reg;
 
 #[derive(Clone, Copy)]
 enum LinkValue {
@@ -181,9 +182,9 @@ impl InterpreterCore {
                     }
                 }
                 Ir3Instruction::GetProperty { obj, key, dst } => {
-                    let value = match (registers.get(obj), registers.get(key)) {
+                    let value = match (registers.get(obj).copied(), registers.get(key).copied()) {
                         (Some(LinkValue::Namespace(request)), Some(LinkValue::String(name))) => {
-                            Some(LinkValue::Binding { request: *request, name: *name })
+                            Some(LinkValue::Binding { request, name })
                         }
                         _ => None,
                     };
@@ -195,24 +196,24 @@ impl InterpreterCore {
                 Ir3Instruction::ExportBinding {
                     local_name_pool_index: Some(local), namespace_reexport: true, ..
                 } => {
-                    let Some(LinkValue::Namespace(request)) = bindings.get(local) else {
+                    let Some(LinkValue::Namespace(request)) = bindings.get(local).copied() else {
                         return Err(Self::module_linkage_error(module,
                             "namespace re-export has no static module origin"));
                     };
-                    linkage.imports.push(LinkImport { local: *local, request: *request, name: None });
+                    linkage.imports.push(LinkImport { local: *local, request, name: None });
                 }
                 Ir3Instruction::ExportBinding { .. } => {}
                 Ir3Instruction::HostCall { capability, args, dst }
                     if capability.0 == crate::lowering_pipeline::MODULE_EXPORT_STAR_HOSTCALL =>
                 {
-                    let Some(LinkValue::Namespace(request)) = registers.get(&args.start) else {
+                    let Some(LinkValue::Namespace(request)) = registers.get(&args.start).copied() else {
                         return Err(Self::module_linkage_error(module,
                             "star re-export has no static module origin"));
                     };
                     if args.count != 1 {
                         return Err(Self::module_linkage_error(module, "invalid star re-export arity"));
                     }
-                    linkage.stars.push(*request);
+                    linkage.stars.push(request);
                     registers.remove(dst);
                 }
                 Ir3Instruction::LoadUndefined { dst }

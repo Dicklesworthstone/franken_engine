@@ -303,7 +303,7 @@ impl InterpreterCore {
             .saturating_add(Self::estimate_label_bytes(&label))
             .saturating_add(4096);
         self.json_reserve_temporary(reserved)?;
-        let outcome = (|| {
+        let outcome: Result<Value, InterpreterError> = (|| {
             self.authorize_wasm_identity(
                 self.generated_function_realm_generation,
                 &origin,
@@ -603,7 +603,7 @@ impl InterpreterCore {
                 Self::wasm_load_error(&wasm.canonical_specifier, "unknown export identity")
             })?;
         self.json_reserve_temporary(wasm.activation_bytes)?;
-        let outcome = (|| {
+        let outcome: Result<Value, InterpreterError> = (|| {
             let mut label = Some(self.join_arg_range_label(args)?);
             let mut arguments = Vec::with_capacity(export.signature.params.len());
             for (index, ty) in export.signature.params.iter().enumerate() {

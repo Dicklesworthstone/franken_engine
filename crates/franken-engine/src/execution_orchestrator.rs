@@ -3435,12 +3435,12 @@ impl ExecutionOrchestrator {
             let allowed = witness
                 .required_capabilities
                 .iter()
-                .filter_map(|tag| RuntimeCapability::from_tag_str(tag))
+                .filter_map(|tag| RuntimeCapability::from_tag_str(tag.as_str()))
                 .collect::<BTreeSet<_>>();
             let denied = witness
                 .denied_capabilities
                 .iter()
-                .filter_map(|tag| RuntimeCapability::from_tag_str(tag))
+                .filter_map(|tag| RuntimeCapability::from_tag_str(tag.as_str()))
                 .collect::<BTreeSet<_>>();
             granted
                 .retain(|capability| allowed.contains(capability) && !denied.contains(capability));

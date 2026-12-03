@@ -277,6 +277,10 @@ jobs:
             --test object_json_globals_bd9a8cz2 \
             --test crypto_builtin_bd_2z157 \
             --test runtime_module_resolver_execution \
+            --test typed_hostcall_source_provenance \
+            --test typescript_module_imports_bd_9vouw_430 \
+            --test typed_hostcall_literals_and_regexp_bounds_issues_1_2 \
+            --test react_compilation_pipeline_integration \
             --test url_values_bd_9vouw_157 \
             --test fs_callbacks \
             --test cyclic_array_join_stack_bd_9vouw_481 \
@@ -285,6 +289,14 @@ jobs:
             --test array_iterator_live \
             --test buffer_builtin_bd_ys3f4 \
             -- --nocapture --test-threads=1
+          cargo test --locked --no-default-features -p frankenengine-engine --lib \
+            authority_footprint::tests:: -- --nocapture --test-threads=1
+          cargo test --locked --no-default-features -p frankenengine-engine --lib \
+            typed_sites_remap_import_edits_before_and_inside_nested_calls -- --nocapture --test-threads=1
+          cargo test --locked --no-default-features -p frankenengine-engine --lib \
+            react_ssr_preserves_typed_authority_through_capture_and_resolver_delivery -- --nocapture --test-threads=1
+          cargo test --locked --no-default-features -p frankenengine-engine --lib \
+            module_record_hash_authenticates_exact_typed_authority_and_contract_presence -- --nocapture --test-threads=1
 
       - name: Verify Buffer numeric conversion provenance and rollback
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}

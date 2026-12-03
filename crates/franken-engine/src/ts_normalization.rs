@@ -410,7 +410,10 @@ fn typed_hostcall_sites(source: &str, code: &str) -> Vec<TypedHostcallSite> {
         };
         let before = code[..start].trim_end();
         let constructor = before.strip_suffix("new").is_some_and(|prefix| {
-            prefix.chars().next_back().is_none_or(|ch| !is_identifier_char(ch))
+            prefix
+                .chars()
+                .next_back()
+                .is_none_or(|ch| !is_identifier_char(ch))
         });
         sites.push(TypedHostcallSite {
             call_start: start,
@@ -925,9 +928,7 @@ pub fn ingest_typescript_to_pipeline_artifacts(
         &normalization_output.normalized_source,
     );
     let lowering_context = LoweringContext::new(trace_id, decision_id, policy_id)
-        .with_typed_hostcall_annotations(
-            normalization_output.typed_hostcall_annotations.clone(),
-        );
+        .with_typed_hostcall_annotations(normalization_output.typed_hostcall_annotations.clone());
     let lowering_output = match lower_ir0_to_ir3(&ir0, &lowering_context) {
         Ok(output) => {
             ingestion_events.push(success_ingestion_event(
@@ -939,7 +940,8 @@ pub fn ingest_typescript_to_pipeline_artifacts(
             output
         }
         Err(error) => {
-            let error_code = if matches!(error, LoweringPipelineError::TypedHostcallContract { .. }) {
+            let error_code = if matches!(error, LoweringPipelineError::TypedHostcallContract { .. })
+            {
                 TsIngestionErrorCode::CapabilityContractFailed
             } else {
                 TsIngestionErrorCode::LoweringFailed
@@ -1327,8 +1329,7 @@ fn validate_capability_contracts(
         code_contains_typed_hostcall_marker(&normalization_output.normalized_source);
     if has_annotation_marker {
         return Err(
-            "hostcall capability annotation marker remains after normalization"
-                .to_string(),
+            "hostcall capability annotation marker remains after normalization".to_string(),
         );
     }
     for op in &lowering_output.ir2.ops {
@@ -2751,7 +2752,9 @@ fn strip_hostcall_type_params(source: &str) -> (String, Vec<TypedHostcallAnnotat
     output.push_str(&source[copied..]);
     let remap = |offset: usize| -> u64 {
         let erased = erased_ranges.partition_point(|(end, _)| *end <= offset);
-        let removed = erased.checked_sub(1).map_or(0, |index| erased_ranges[index].1);
+        let removed = erased
+            .checked_sub(1)
+            .map_or(0, |index| erased_ranges[index].1);
         (offset - removed) as u64
     };
     let annotations = sites
@@ -4101,33 +4104,37 @@ abstract class Base { }"#;
     }
 
     #[test]
-    fn extract_capability_intents_multiple() {
+    fn normalization_extracts_capability_intents_from_calls() {
         let source = r#"hostcall<"fs.read">(); hostcall<"net.fetch">(); hostcall<"fs.read">();"#;
         let output = normalize_typescript_to_es2020(
             source,
             &TsNormalizationConfig::default(),
-            "trace-cap-multi",
-            "decision-cap-multi",
-            "policy-cap-multi",
+            "t",
+            "d",
+            "p",
         )
-        .expect("should normalize typed hostcalls");
+        .expect("typed call annotations normalize");
+        let intents = output.capability_intents;
         // Deduplicated
-        assert_eq!(output.capability_intents.len(), 2);
-        assert_eq!(output.capability_intents[0].capability, "fs.read");
-        assert_eq!(output.capability_intents[1].capability, "net.fetch");
+        assert_eq!(intents.len(), 2);
+        assert_eq!(intents[0].capability, "fs.read");
+        assert_eq!(intents[1].capability, "net.fetch");
     }
 
     #[test]
-    fn extract_capability_intents_none() {
-        let output = normalize_typescript_to_es2020(
-            "const x = 1;",
-            &TsNormalizationConfig::default(),
-            "trace-cap-none",
-            "decision-cap-none",
-            "policy-cap-none",
-        )
-        .expect("should normalize plain source");
-        assert!(output.capability_intents.is_empty());
+    fn normalization_never_extracts_authority_from_non_calls() {
+        for source in ["const x = 1;", r#"const value = hostcall<"fs.read">;"#] {
+            let output = normalize_typescript_to_es2020(
+                source,
+                &TsNormalizationConfig::default(),
+                "t",
+                "d",
+                "p",
+            )
+            .expect("normalization does not infer authority from a type argument alone");
+            assert!(output.capability_intents.is_empty());
+            assert!(output.typed_hostcall_annotations.is_empty());
+        }
     }
 
     #[test]

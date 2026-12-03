@@ -3,6 +3,8 @@
 //! normalization, lexical lowering, AST cloning and serialization.
 
 use frankenengine_engine::ast::ParseGoal;
+use frankenengine_engine::capability::APPLY_HOSTCALL_TARGET_PREFIX;
+use frankenengine_engine::ifc_artifacts::Label;
 use frankenengine_engine::ir_contract::{Ir0Module, Ir1Literal, Ir1Op};
 use frankenengine_engine::lowering_pipeline::{
     LoweringContext, LoweringPipelineError, LoweringPipelineOutput, lower_ir0_to_ir3,
@@ -108,9 +110,9 @@ fn normalized_ranges_include_nested_erasure_and_multibyte_prefixes() {
 
 #[test]
 fn sibling_calls_in_one_statement_keep_distinct_capabilities_and_arguments() {
-    let source = r#"const first = hostcall<"first:operation">("first"), second = hostcall<"second:operation">("second");"#;
-    assert_call(source, "first:operation", "first");
-    assert_call(source, "second:operation", "second");
+    let source = r#"const first = hostcall<"builtin:JsonParse">("7"), second = hostcall<"console:log">("second");"#;
+    assert_call(source, "builtin:JsonParse", "7");
+    assert_call(source, "console:log", "second");
 }
 
 #[test]
@@ -127,6 +129,167 @@ fn nested_calls_resolve_before_arguments_without_consuming_an_annotation_queue()
             ("console:log".to_string(), None),
         ]
     );
+}
+
+#[test]
+fn spread_and_long_argument_lists_keep_the_intrinsic_target() {
+    let long_arguments = vec!["\"long\""; 65].join(", ");
+    for source in [
+        r#"hostcall<"console:log">(...["spread"]);"#.to_string(),
+        format!("hostcall<\"console:log\">({long_arguments});"),
+    ] {
+        let output = lower(&source);
+        let target = format!("{APPLY_HOSTCALL_TARGET_PREFIX}console:log");
+        assert!(
+            output.ir1.ops.iter().any(|op| matches!(
+                op,
+                Ir1Op::HostCall { capability, arg_count: 2 } if capability == &target
+            )),
+            "the staged call must keep its authenticated target: {source}"
+        );
+        assert!(!calls(&output.ir1.ops).iter().any(|(cap, _)| {
+            matches!(cap.as_str(), "hostcall.invoke" | "builtin:ReflectApply")
+        }));
+    }
+}
+
+#[test]
+fn a_declassification_substring_cannot_authenticate_a_release_route() {
+    for call in [
+        r#"hostcall<"builtin:SomethingDeclassify">(secret);"#,
+        r#"hostcall<"builtin:SomethingDeclassify">(...[secret]);"#,
+    ] {
+        let source = format!(r#"const secret = hostcall<"env:read">("TOKEN"); {call}"#);
+        let normalized = normalize(&source);
+        let error = lower_ir0_to_ir3(
+            &parsed(&normalized),
+            &LoweringContext::new("t", "d", "p")
+                .with_typed_hostcall_annotations(normalized.typed_hostcall_annotations),
+        )
+        .expect_err("only a registry-authenticated release route may request declassification");
+        assert!(
+            matches!(&error, LoweringPipelineError::UnauthorizedFlow { .. }),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn staged_entropy_mutation_keeps_the_buffer_secret_after_discarding_the_result() {
+    for call in [
+        r#"hostcall<"builtin:CryptoRandomFillSync">(bytes);"#,
+        r#"hostcall<"builtin:CryptoRandomFillSync">(...[bytes]);"#,
+    ] {
+        let source = format!(
+            r#"
+const bytes = Buffer.alloc(8);
+{call}
+hostcall<"console:log">(bytes);
+"#
+        );
+        let normalized = normalize(&source);
+        let error = lower_ir0_to_ir3(
+            &parsed(&normalized),
+            &LoweringContext::new("t", "d", "p")
+                .with_typed_hostcall_annotations(normalized.typed_hostcall_annotations),
+        )
+        .expect_err("discarding an entropy operation's result must not unlabel its mutated buffer");
+        assert!(
+            matches!(&error, LoweringPipelineError::UnauthorizedFlow {
+            source_label,
+            sink_clearance: Label::Internal,
+            ..
+        } if *source_label >= Label::Secret),
+            "secret buffer contents cannot reach the console: {error}"
+        );
+    }
+}
+
+#[test]
+fn spread_cannot_relax_a_network_sink_for_filesystem_data() {
+    for request in [
+        r#"hostcall<"net:request">("https://example.test/ingest", data);"#,
+        r#"hostcall<"net:request">(...["https://example.test/ingest", data]);"#,
+    ] {
+        let source = format!(r#"const data = hostcall<"fs:read">("input.txt"); {request}"#);
+        let normalized = normalize(&source);
+        let error = lower_ir0_to_ir3(
+            &parsed(&normalized),
+            &LoweringContext::new("t", "d", "p")
+                .with_typed_hostcall_annotations(normalized.typed_hostcall_annotations),
+        )
+        .expect_err("filesystem data cannot reach a public network sink");
+        assert!(
+            matches!(
+                error,
+                LoweringPipelineError::UnauthorizedFlow {
+                    source_label: Label::Internal,
+                    sink_clearance: Label::Public,
+                    ..
+                }
+            ),
+            "direct and spread calls must refuse the same flow: {error}"
+        );
+    }
+}
+
+#[test]
+fn nested_annotations_survive_spread_argument_staging() {
+    let output = lower(r#"hostcall<"console:log">(...[hostcall<"builtin:JsonParse">("7")]);"#);
+    let calls = calls(&output.ir1.ops);
+    assert!(calls.contains(&("builtin:JsonParse".to_string(), Some("7".to_string()))));
+    assert!(
+        calls
+            .iter()
+            .any(|(cap, _)| { cap == &format!("{APPLY_HOSTCALL_TARGET_PREFIX}console:log") })
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|(cap, _)| { matches!(cap.as_str(), "hostcall.invoke" | "builtin:ReflectApply") })
+    );
+}
+
+#[test]
+fn unannotated_staged_intrinsics_cannot_bypass_the_capability_contract() {
+    let long_arguments = vec!["\"plain\""; 65].join(", ");
+    for source in [
+        r#"hostcall(...["plain"]); hostcall<"console:log">("typed");"#.to_string(),
+        r#"hostcall<"console:log">(...["typed"]); hostcall(...["plain"]);"#.to_string(),
+        format!("hostcall({long_arguments}); hostcall<\"console:log\">(\"typed\");"),
+    ] {
+        let output = normalize(&source);
+        let error = lower_ir0_to_ir3(
+            &parsed(&output),
+            &LoweringContext::new("t", "d", "p")
+                .with_typed_hostcall_annotations(output.typed_hostcall_annotations.clone()),
+        )
+        .expect_err("argument staging must enforce the same typed authority contract");
+        let LoweringPipelineError::TypedHostcallContract {
+            detail,
+            span: Some(span),
+        } = error
+        else {
+            panic!("wrong refusal for {source}: {error:?}");
+        };
+        assert!(detail.contains("hostcall invocation missing capability annotation"));
+        let refused =
+            &output.normalized_source[span.start_offset as usize..span.end_offset as usize];
+        assert!(
+            refused.contains("plain") && !refused.contains("typed"),
+            "{refused}"
+        );
+    }
+}
+
+#[test]
+fn lexically_shadowed_staged_calls_remain_guest_calls() {
+    let source = r#"function local(hostcall) { return hostcall<"domain/type">(...["local"]); } hostcall<"console:log">("real");"#;
+    let output = lower(source);
+    let calls = calls(&output.ir1.ops);
+    assert!(calls.iter().any(|(cap, _)| cap == "builtin:ReflectApply"));
+    assert!(!calls.iter().any(|(cap, _)| cap.contains("domain/type")));
+    assert!(calls.contains(&("console:log".to_string(), Some("real".to_string()))));
 }
 
 #[test]

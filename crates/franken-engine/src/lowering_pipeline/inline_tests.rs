@@ -4113,6 +4113,66 @@ fn extract_hostcall_capability_missing_close() {
 // -- sink_clearance_from_capability --
 
 #[test]
+fn staged_hostcall_ceiling_preserves_external_exception_provenance() {
+    for provenance in [
+        HostIoExceptionProvenance::Unknown,
+        HostIoExceptionProvenance::ProviderInternal,
+    ] {
+        for target in [
+            "fs:read",
+            "env:read",
+            "net:request",
+            "module:require",
+            "builtin:ToPropertyKey",
+        ] {
+            let wrapper = format!("{APPLY_HOSTCALL_TARGET_PREFIX}{target}");
+            for has_try_begin in [false, true] {
+                assert_eq!(
+                    hostcall_flow_label_ceiling(&wrapper, provenance, has_try_begin),
+                    hostcall_flow_label_ceiling(target, provenance, has_try_begin),
+                    "argument staging must retain source and exception ceilings for {target}",
+                );
+            }
+        }
+    }
+    assert_eq!(
+        hostcall_flow_label_ceiling(
+            "builtin:ApplyHostCall:fs:read",
+            HostIoExceptionProvenance::Unknown,
+            true
+        ),
+        Label::TopSecret
+    );
+}
+
+#[test]
+fn staged_hostcall_sink_clearance_preserves_the_authenticated_target_contract() {
+    for (target, expected) in [
+        ("net:request", Label::Public),
+        ("fs:write", Label::Internal),
+        ("builtin:ToPropertyKey", Label::TopSecret),
+    ] {
+        let wrapper = format!("{APPLY_HOSTCALL_TARGET_PREFIX}{target}");
+        assert_eq!(sink_clearance_from_capability(target), expected);
+        assert_eq!(sink_clearance_from_capability(&wrapper), expected);
+    }
+    for unauthenticated in ["builtin:ApplyHostCall", "builtin:ApplyHostCall:"] {
+        assert_eq!(
+            sink_clearance_from_capability(unauthenticated),
+            Label::Internal
+        );
+    }
+    // An invalid nested wrapper keeps the existing name-based fallback;
+    // it cannot inherit ToPropertyKey's audited TopSecret clearance.
+    assert_eq!(
+        sink_clearance_from_capability(
+            "builtin:ApplyHostCall:builtin:ApplyHostCall:builtin:ToPropertyKey"
+        ),
+        Label::Secret
+    );
+}
+
+#[test]
 fn sink_clearance_hostcall_invoke() {
     assert_eq!(
         sink_clearance_from_capability("hostcall.invoke"),
@@ -14708,10 +14768,10 @@ fn sink_label_to_clearance_custom_level_4_plus_is_open() {
 #[test]
 fn flow_capability_supports_declassification_true_cases() {
     let cases = [
-        CapabilityTag("ifc.declassify".to_string()),
-        CapabilityTag("ifc.declassification.route".to_string()),
-        CapabilityTag("DECLASSIFY".to_string()),
-        CapabilityTag("auto_declassification".to_string()),
+        CapabilityTag("declassify.audit".to_string()),
+        CapabilityTag("declassify:release".to_string()),
+        CapabilityTag("declassify".to_string()),
+        CapabilityTag("builtin:ApplyHostCall:declassify.audit".to_string()),
     ];
     for cap in &cases {
         assert!(
@@ -14729,6 +14789,12 @@ fn flow_capability_supports_declassification_false_cases() {
         CapabilityTag("module.import".to_string()),
         CapabilityTag("ifc.check_flow".to_string()),
         CapabilityTag("network.write".to_string()),
+        CapabilityTag("ifc.declassify".to_string()),
+        CapabilityTag("ifc.declassification.route".to_string()),
+        CapabilityTag("DECLASSIFY".to_string()),
+        CapabilityTag("auto_declassification".to_string()),
+        CapabilityTag("builtin:SomethingDeclassify".to_string()),
+        CapabilityTag("builtin:ApplyHostCall:builtin:SomethingDeclassify".to_string()),
     ];
     for cap in &cases {
         assert!(

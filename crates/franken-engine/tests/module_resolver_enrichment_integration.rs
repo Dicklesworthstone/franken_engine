@@ -672,6 +672,7 @@ fn enrichment_module_record_canonical_hash_deterministic() {
         id: "mod1".to_string(),
         syntax: ModuleSyntax::EsModule,
         source: "export default 42;".to_string(),
+        typed_hostcall_annotations: None,
         dependencies: vec![],
         required_capabilities: BTreeSet::new(),
         provenance: ModuleProvenance {
@@ -690,6 +691,7 @@ fn enrichment_module_record_canonical_bytes_nonempty() {
         id: "mod1".to_string(),
         syntax: ModuleSyntax::CommonJs,
         source: "module.exports = {};".to_string(),
+        typed_hostcall_annotations: None,
         dependencies: vec![ModuleDependency::new("path", ImportStyle::Require)],
         required_capabilities: BTreeSet::new(),
         provenance: ModuleProvenance {
@@ -795,6 +797,7 @@ fn enrichment_allow_all_policy_always_ok() {
         id: "mod".to_string(),
         syntax: ModuleSyntax::EsModule,
         source: "x".to_string(),
+        typed_hostcall_annotations: None,
         dependencies: vec![],
         required_capabilities: {
             let mut s = BTreeSet::new();
@@ -824,6 +827,7 @@ fn enrichment_resolved_module_serde_roundtrip() {
             id: "mod1".to_string(),
             syntax: ModuleSyntax::EsModule,
             source: "export default 42;".to_string(),
+            typed_hostcall_annotations: None,
             dependencies: vec![],
             required_capabilities: BTreeSet::new(),
             provenance: ModuleProvenance {
@@ -849,6 +853,7 @@ fn enrichment_resolution_outcome_serde_roundtrip() {
                 id: "m".to_string(),
                 syntax: ModuleSyntax::CommonJs,
                 source: "s".to_string(),
+                typed_hostcall_annotations: None,
                 dependencies: vec![],
                 required_capabilities: BTreeSet::new(),
                 provenance: ModuleProvenance {

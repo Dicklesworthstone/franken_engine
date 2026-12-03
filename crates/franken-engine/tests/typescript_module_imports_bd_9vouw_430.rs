@@ -109,7 +109,7 @@ fn imported_typescript_and_empty_modules_load() {
 }
 
 #[test]
-fn imported_typed_hostcalls_keep_their_exact_dispatch_after_nested_calls_and_hoisting() {
+fn imported_typed_hostcalls_keep_exact_dispatch_through_nested_calls_hoisting_and_spread() {
     for extension in ["js", "mjs", "ts"] {
         let root = module_root(&format!("typed_dispatch_{extension}"));
         write_imported_module(
@@ -125,11 +125,12 @@ for (let index = 0; index < 1; hostcall<"console:log">("update"), index++) {
     hostcall<"console:log">("body");
 }
 nested();
+hostcall<"console:log">(...["spread", hostcall<"builtin:JsonParse">("43")]);
 "#,
         );
         assert_eq!(
             run_module(&root, "main.mjs"),
-            ["body", "update", "nested 42", "entry"],
+            ["body", "update", "nested 42", "spread 43", "entry"],
             "imported .{extension} calls must retain their own dispatch tags"
         );
     }
@@ -152,7 +153,7 @@ const member = object.hostcall<"net:request">("member");
 hostcall<"console:log">(local, member);
 {
     const hostcall = value => value + "-block";
-    console.log(hostcall<"fs:read">("block"));
+    console.log(hostcall<"fs:read">(...["block"]));
 }
 const quoted = 'hostcall<"fs:write">("sentinel", "altered")';
 const template = `hostcall<"console:log">("literal")`;
@@ -188,6 +189,10 @@ fn imported_mixed_hostcalls_reject_missing_annotations_before_module_effects() {
             (
                 "plain_last",
                 "hostcall<\"console:log\">('typed'); hostcall('plain');",
+            ),
+            (
+                "plain_spread",
+                "hostcall<\"console:log\">('typed'); hostcall(...['plain']);",
             ),
         ] {
             let root = module_root(&format!("typed_missing_{extension}_{label}"));
@@ -228,7 +233,7 @@ fn imported_typed_hostcalls_reach_the_exact_runtime_capability_gate() {
 export const loaded = true;
 console.log("before");
 try {{
-    hostcall<"fs:write">({target_literal}, "changed");
+    hostcall<"fs:write">(...[{target_literal}, "changed"]);
 }} catch (error) {{
     console.log("caught");
 }}

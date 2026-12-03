@@ -218,8 +218,7 @@ impl ActiveTypedHostcallGuard {
                 let mut sites = BTreeMap::new();
                 for annotation in annotations {
                     let key = (annotation.start_offset, annotation.end_offset);
-                    if key.0 >= key.1
-                        || sites.insert(key, annotation.capability.clone()).is_some()
+                    if key.0 >= key.1 || sites.insert(key, annotation.capability.clone()).is_some()
                     {
                         return Err(LoweringPipelineError::TypedHostcallContract {
                             detail: "duplicate or invalid typed hostcall source range".to_string(),
@@ -15356,8 +15355,13 @@ fn sink_label_to_clearance(label: &Label) -> Clearance {
 }
 
 fn flow_capability_supports_declassification(capability: &CapabilityTag) -> bool {
-    let normalized = capability.0.to_ascii_lowercase();
-    normalized.contains("declassify") || normalized.contains("declassification")
+    let target = crate::capability::authenticated_apply_hostcall_target(&capability.0)
+        .unwrap_or(&capability.0);
+    crate::capability::hostcall_registry_row(target).is_some_and(|row| {
+        row.authority == Some(crate::capability::RuntimeCapability::Declassify)
+            && row.result_contract
+                == crate::capability::HostcallResultContract::AuthenticatedRelease
+    })
 }
 
 fn flow_requires_runtime_checkpoint(
@@ -20967,6 +20971,54 @@ fn lower_expression_to_ir1_inner(
                 ops.push(Ir1Op::CallMethod { arg_count });
                 return Ok(());
             }
+            if let Expression::Identifier(name) = callee.as_ref()
+                && name == "hostcall"
+                && !is_lexically_shadowed(binding_lookup, name)
+            {
+                // Resolve the intrinsic before generic argument staging. A
+                // spread or a long argument list must keep this call's exact
+                // authority instead of becoming a guest ReflectApply call.
+                let resolved_capability = active_typed_hostcall_capability(*span)?
+                    .unwrap_or_else(|| "hostcall.invoke".to_string());
+                if stages_argument_array(arguments) {
+                    return lower_spread_apply_hostcall_to_ir1(
+                        &resolved_capability,
+                        &[],
+                        arguments,
+                        ops,
+                        bindings,
+                        binding_lookup,
+                        binding_index,
+                        root_scope_id,
+                        label_counter,
+                        span_table,
+                    );
+                }
+                for arg in arguments {
+                    lower_expression_to_ir1(
+                        arg,
+                        ops,
+                        bindings,
+                        binding_lookup,
+                        binding_index,
+                        root_scope_id,
+                        label_counter,
+                        span_table,
+                    )?;
+                }
+                let arg_count = arguments.len();
+                if arg_count > u32::MAX as usize {
+                    return Err(LoweringPipelineError::TooManyArguments {
+                        count: arg_count,
+                        max: u32::MAX as usize,
+                    });
+                }
+                ops.push(Ir1Op::HostCall {
+                    capability: resolved_capability,
+                    arg_count: arg_count as u32,
+                });
+                return Ok(());
+            }
             // Spread in call arguments (bd-hsv77): `f(a, ...xs, b)` must expand
             // the spread into positional args. Build the argument array (reusing
             // the array-literal spread lowering) and dispatch via
@@ -22077,37 +22129,6 @@ fn lower_expression_to_ir1_inner(
                 }
                 ops.push(Ir1Op::HostCall {
                     capability: "module:require".to_string(),
-                    arg_count: arg_count as u32,
-                });
-                return Ok(());
-            }
-            if let Expression::Identifier(name) = callee.as_ref()
-                && name == "hostcall"
-                && !is_lexically_shadowed(binding_lookup, name)
-            {
-                let resolved_capability = active_typed_hostcall_capability(*span)?
-                    .unwrap_or_else(|| "hostcall.invoke".to_string());
-                for arg in arguments {
-                    lower_expression_to_ir1(
-                        arg,
-                        ops,
-                        bindings,
-                        binding_lookup,
-                        binding_index,
-                        root_scope_id,
-                        label_counter,
-                        span_table,
-                    )?;
-                }
-                let arg_count = arguments.len();
-                if arg_count > u32::MAX as usize {
-                    return Err(LoweringPipelineError::TooManyArguments {
-                        count: arg_count,
-                        max: u32::MAX as usize,
-                    });
-                }
-                ops.push(Ir1Op::HostCall {
-                    capability: resolved_capability,
                     arg_count: arg_count as u32,
                 });
                 return Ok(());

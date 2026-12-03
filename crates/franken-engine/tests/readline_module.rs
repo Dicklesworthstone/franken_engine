@@ -16,10 +16,20 @@ fn run(source: &str, lane: LaneChoice) -> Vec<String> {
         source: source.into(),
         source_file: None,
         module_root: None,
-        capabilities: ["vm_dispatch", "heap_allocate", "builtin", "console"]
-            .into_iter()
-            .map(str::to_string)
-            .collect(),
+        // Stream scheduling (`%StreamNextTick` -> `builtin:ProcessNextTick`)
+        // requires explicit `timer` authority (enforced by
+        // `stream_constructor_signals`), while still withholding all host I/O
+        // and module-loader grants (`fs_*`, `network_egress`, `module_load`).
+        capabilities: [
+            "vm_dispatch",
+            "heap_allocate",
+            "builtin",
+            "console",
+            "timer",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect(),
         version: "1.0.0".into(),
         metadata: BTreeMap::new(),
     };

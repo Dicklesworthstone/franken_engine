@@ -36,7 +36,7 @@ pub(super) const EVENT_TARGET_FAMILY: [&str; 6] = [
 /// (specifier, owner, name) of each method: the specifier names the
 /// `EventTargetMethod` builtin, the owner and name give its `name` and
 /// `length` (`builtin_function_lengths`).
-pub(super) const EVENT_TARGET_METHODS: [(&str, &str, &str); 49] = [
+pub(super) const EVENT_TARGET_METHODS: [(&str, &str, &str); 50] = [
     (
         "EventTarget.addEventListener",
         "EventTarget.prototype",
@@ -106,6 +106,11 @@ pub(super) const EVENT_TARGET_METHODS: [(&str, &str, &str); 49] = [
         "Intl.NumberFormat.boundFormat",
         "Intl.NumberFormat.boundFormat",
         "",
+    ),
+    (
+        "Intl.NumberFormat.formatToParts",
+        "Intl.NumberFormat.prototype",
+        "formatToParts",
     ),
     (
         "Intl.NumberFormat.resolvedOptions",

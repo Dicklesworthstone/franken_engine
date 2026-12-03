@@ -221,6 +221,11 @@ impl InterpreterCore {
         self.set_object_property(props, "length".to_string(), Value::Int(0))?;
         self.set_object_property(props, "name".to_string(), Value::str(service))?;
         self.set_object_property(props, "prototype".to_string(), Value::Object(proto))?;
+        self.set_object_property(
+            props,
+            "supportedLocalesOf".to_string(),
+            supported_locales_method(service),
+        )?;
         self.mark_builtin_members_non_enumerable(props)?;
         self.mark_materialized_constructor_name_and_length(props)?;
         self.set_own_property_attributes(

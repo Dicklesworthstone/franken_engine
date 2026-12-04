@@ -3913,6 +3913,12 @@ impl DeterministicModuleResolver {
             None
         };
         if let Some(url) = parsed {
+            if !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
+                return Err(failed(
+                    ResolutionErrorCode::UnsupportedSpecifier,
+                    "metadata file URL must not include credentials or port",
+                ));
+            }
             let encoded_path = url.path().to_ascii_lowercase();
             if encoded_path.contains("%2f")
                 || encoded_path.contains("%5c")
@@ -4242,7 +4248,13 @@ impl DeterministicModuleResolver {
                     ),
                 )
             })?;
-            if url.scheme() != "file" || url.query().is_some() || url.fragment().is_some() {
+            if url.scheme() != "file"
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.port().is_some()
+            {
                 return Err(Box::new(
                     ResolutionError::new(
                         ResolutionErrorCode::UnsupportedSpecifier,
@@ -6548,6 +6560,8 @@ mod tests {
             "file:///workspace/a%5Cb.cjs",
             "file:///workspace/a%00b.cjs",
             "file://remote.example/workspace/package.cjs",
+            "file://user:pass@localhost/workspace/package.cjs",
+            "file://localhost:8080/workspace/package.cjs",
             "file:///workspace/package.cjs?v=1",
             "file:///workspace/package.cjs#frag",
         ] {

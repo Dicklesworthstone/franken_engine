@@ -18527,6 +18527,13 @@ impl InterpreterCore {
             BuiltinFunctionKind::SetImmediate => "builtin:SetImmediate",
             BuiltinFunctionKind::ClearImmediate => "builtin:ClearImmediate",
             BuiltinFunctionKind::QueueMicrotask => "builtin:QueueMicrotask",
+            // Writable realm clock/PRNG globals lower through LoadName +
+            // property lookup (bd-1piai) rather than static HostCall ops; keep
+            // their live capability and guardplane boundary aligned with direct
+            // hostcall dispatch without double-counting HostCall instructions.
+            BuiltinFunctionKind::DateNow => "builtin:DateNow",
+            BuiltinFunctionKind::PerformanceNow => "builtin:PerformanceNow",
+            BuiltinFunctionKind::MathRandom => "builtin:MathRandom",
             BuiltinFunctionKind::CryptoUpdate | BuiltinFunctionKind::CryptoCipherUpdate => {
                 "builtin:CryptoObjectUpdate"
             }

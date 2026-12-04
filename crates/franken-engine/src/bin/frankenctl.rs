@@ -15296,7 +15296,20 @@ fn execute_react_build(args: ReactBuildArgs) -> Result<i32, String> {
         ));
     }
     let contract = parse_react_capability_contract()?;
-    let row = select_react_build_row(&contract, args.target)?;
+    execute_react_build_with_contract(args, &contract)
+}
+
+fn execute_react_build_with_contract(
+    args: ReactBuildArgs,
+    contract: &ReactCapabilityContract,
+) -> Result<i32, String> {
+    if !args.entry.exists() {
+        return Err(format!(
+            "react build requires an existing --entry <path> (missing `{}`)",
+            args.entry.display()
+        ));
+    }
+    let row = select_react_build_row(contract, args.target)?;
     let mut output = build_react_cli_report(
         &args.trace_id,
         &args.decision_id,

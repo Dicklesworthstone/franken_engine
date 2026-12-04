@@ -15079,7 +15079,7 @@ fn lower_ir2_to_ir3_with_input_hash(
                     if timer_global_capability(name).is_some() {
                         required_capabilities.insert("timer".to_string());
                     }
-                    if has_mutable_static_builtins(name) {
+                    if has_runtime_builtin_global_capability(name) {
                         required_capabilities.insert("builtin".to_string());
                     }
                     if let Some(capability) = runtime_global_function_capability(name) {

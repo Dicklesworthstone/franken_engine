@@ -3211,7 +3211,11 @@ fn witness_cli_observes_native_executions_before_independent_approval() {
     );
     assert_eq!(observed.lifecycle_state, LifecycleState::Draft);
     assert!(observed.promotion_signatures.is_empty());
-    for tag in ["builtin:DateNow", "console:log"] {
+    // Writable `Date` global lowers via `LoadName("Date")` -> `"builtin"`
+    // (bd-1piai) while `console.log` emits `"console"` and `"console:log"`.
+    // Retaining all three tags matches `ir3.required_capabilities` for runtime
+    // admission; runtime `Date.now()` still enforces `builtin:DateNow`.
+    for tag in ["builtin", "console", "console:log"] {
         let capability = PolicyCapability::new(tag);
         assert!(
             observed.required_capabilities.contains(&capability),
@@ -4246,6 +4250,60 @@ fn execute_react_build_returns_blocked_exit_code_for_unshipped_target() {
     )
     .expect("react build fixture should write");
 
+    let mut contract =
+        parse_react_capability_contract().expect("embedded react contract should parse");
+    let ssr_row = contract
+        .capability_rows
+        .iter_mut()
+        .find(|row| row.capability_id == "react-ssr-entrypoint")
+        .expect("react-ssr-entrypoint row should exist");
+    ssr_row.support_status = "unsupported".to_string();
+
+    let exit_code = execute_react_build_with_contract(
+        ReactBuildArgs {
+            entry: entry.clone(),
+            target: ReactBuildTarget::Ssr,
+            root: None,
+            out_dir: None,
+            runtime_mode: ReactRuntimeMode::Automatic,
+            build_mode: None,
+            externals: BTreeMap::new(),
+            out: Some(out.clone()),
+            trace_id: "trace-react-build".to_string(),
+            decision_id: "decision-react-build".to_string(),
+            policy_id: "policy-react-build".to_string(),
+        },
+        &contract,
+    )
+    .expect("react build execution should succeed");
+
+    assert_eq!(exit_code, 25);
+    let output: serde_json::Value = load_json_file(&out).expect("react build output should parse");
+    assert_eq!(output["support_status"].as_str(), Some("unsupported"));
+    assert_eq!(output["shipped"].as_bool(), Some(false));
+    assert_eq!(output["blocked"].as_bool(), Some(true));
+    assert!(output["ssr_build"].is_null());
+
+    let _ = fs::remove_file(entry);
+    let _ = fs::remove_file(out);
+}
+
+#[test]
+fn execute_react_build_runs_gated_preview_ssr_target() {
+    let entry = std::env::temp_dir().join(format!(
+        "frankenctl-react-build-ssr-preview-{}.jsx",
+        current_unix_ns()
+    ));
+    let out = std::env::temp_dir().join(format!(
+        "frankenctl-react-build-ssr-preview-report-{}.json",
+        current_unix_ns()
+    ));
+    fs::write(
+        &entry,
+        "export default function App() { return <main />; }\n",
+    )
+    .expect("react build fixture should write");
+
     let exit_code = execute_react_build(ReactBuildArgs {
         entry: entry.clone(),
         target: ReactBuildTarget::Ssr,
@@ -4255,16 +4313,22 @@ fn execute_react_build_returns_blocked_exit_code_for_unshipped_target() {
         build_mode: None,
         externals: BTreeMap::new(),
         out: Some(out.clone()),
-        trace_id: "trace-react-build".to_string(),
-        decision_id: "decision-react-build".to_string(),
-        policy_id: "policy-react-build".to_string(),
+        trace_id: "trace-react-build-ssr".to_string(),
+        decision_id: "decision-react-build-ssr".to_string(),
+        policy_id: "policy-react-build-ssr".to_string(),
     })
-    .expect("react build execution should succeed");
+    .expect("react ssr gated preview execution should succeed");
 
-    assert_eq!(exit_code, 25);
+    assert_eq!(exit_code, 0);
     let output: serde_json::Value = load_json_file(&out).expect("react build output should parse");
-    assert_eq!(output["support_status"].as_str(), Some("unsupported"));
-    assert_eq!(output["blocked"].as_bool(), Some(true));
+    assert_eq!(output["support_status"].as_str(), Some("gated_preview"));
+    assert_eq!(output["shipped"].as_bool(), Some(false));
+    assert_eq!(output["blocked"].as_bool(), Some(false));
+    assert_eq!(output["diagnostic"]["error_code"].as_str(), Some("OK"));
+    assert_eq!(
+        output["ssr_build"]["rendered_html"].as_str(),
+        Some("<main></main>")
+    );
 
     let _ = fs::remove_file(entry);
     let _ = fs::remove_file(out);

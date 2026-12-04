@@ -1272,3 +1272,38 @@ fn finish(
         transcript,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observed_replay_caps_repeated_divergent_requests_in_defense_in_depth() {
+        let replay = ObservedReplay {
+            replay: InMemoryHostIoTranscript::replaying(Vec::new()),
+            expected_request_hashes: Vec::new(),
+            retention_limit: MAX_RETAINED_HOST_BYTES_PER_EXECUTION,
+            state: Mutex::new(ObservedReplayState::default()),
+        };
+        replay.begin_execution().expect("begin replay");
+        let request = HostIoRequest::FsWrite {
+            path: "not-in-tape".to_string(),
+            data: vec![b'x'; 1024],
+        };
+        for _ in 0..64 {
+            let outcome = replay.replay(&request).expect("replay returns denial");
+            assert!(outcome.is_err());
+        }
+        let state = replay.state.lock().expect("state lock");
+        assert_eq!(state.attempted.len(), 1);
+        assert!(state.diverged);
+        assert!(
+            state
+                .recording_error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("repeated host requests")),
+            "unexpected recording_error: {:?}",
+            state.recording_error
+        );
+    }
+}

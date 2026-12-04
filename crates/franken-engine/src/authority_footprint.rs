@@ -844,6 +844,14 @@ fn report_from_clean_lowering(
             tag.strip_prefix(crate::capability::APPLY_HOSTCALL_TARGET_PREFIX)
                 .filter(|target| !target.is_empty()),
         ) {
+            // Pure ECMAScript language-operation tags (e.g. destructuring,
+            // `arguments`, `builtin:IsConsoleIntrinsic`) require zero host
+            // authority by construction (matching `capability.rs`,
+            // `baseline_interpreter.rs`, and `execution_orchestrator.rs`);
+            // exclude them from the static footprint and synthesized witnesses.
+            if crate::capability::is_language_operation_tag(capability) {
+                continue;
+            }
             let entry = requirements.entry(capability.to_string()).or_default();
             if let Some(span) = span {
                 entry.push(SourceLocation::from(span));
@@ -1577,5 +1585,57 @@ export const view = <div>{hostcall<"console:log">("real")}</div>;
             end_column: 1,
         };
         assert_eq!(lookup.remap_location(&giant), giant);
+    }
+
+    #[test]
+    fn language_operation_tags_are_excluded_from_required_capabilities() {
+        let console_clock = analyze_authority_footprint(
+            "console.log(Date.now());\n",
+            "clock.js",
+            ParseGoal::Script,
+        );
+        assert!(console_clock.analyzable, "{console_clock:?}");
+        assert_eq!(
+            console_clock.outcome(),
+            CheckOutcome::Clean,
+            "{console_clock:?}"
+        );
+        let console_tags: Vec<&str> = console_clock
+            .required_capabilities
+            .iter()
+            .map(|req| req.capability_tag.as_str())
+            .collect();
+        assert_eq!(
+            console_tags,
+            vec!["builtin", "console", "console:log"],
+            "builtin:IsConsoleIntrinsic must not leak into required_capabilities, while Date.now() declares builtin: {console_clock:?}"
+        );
+        assert!(
+            console_clock
+                .required_capabilities
+                .iter()
+                .all(|req| req.capability.is_some()),
+            "every reported capability must map to a RuntimeCapability: {console_clock:?}"
+        );
+
+        let pure_language_ops = analyze_authority_footprint(
+            "function sum() { return arguments.length; }\n\
+             const { a, ...rest } = { a: 1, b: 2 };\n\
+             const [x, y] = [a, rest.b];\n\
+             const Date = { now() { return 0; } };\n\
+             sum(x, y, Date.now());\n",
+            "pure-ops.js",
+            ParseGoal::Script,
+        );
+        assert!(pure_language_ops.analyzable, "{pure_language_ops:?}");
+        assert_eq!(
+            pure_language_ops.outcome(),
+            CheckOutcome::Clean,
+            "{pure_language_ops:?}"
+        );
+        assert!(
+            pure_language_ops.required_capabilities.is_empty(),
+            "pure language operations must require zero host authority: {pure_language_ops:?}"
+        );
     }
 }

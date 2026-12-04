@@ -8210,6 +8210,14 @@ pub(super) fn has_mutable_static_builtins(name: &str) -> bool {
     )
 }
 
+/// Standard global namespaces whose live methods exercise `RuntimeCapability::Builtin`
+/// through first-class builtin values (`LoadName` + property call) rather than
+/// static `HostCall` instructions. Includes `has_mutable_static_builtins` plus
+/// the writable clock/PRNG globals (`Date`, `Math`, `performance`).
+pub(super) fn has_runtime_builtin_global_capability(name: &str) -> bool {
+    has_mutable_static_builtins(name) || matches!(name, "Date" | "Math" | "performance")
+}
+
 pub(super) fn is_mutable_static_builtin_receiver(
     object: &Expression,
     binding_lookup: &BTreeMap<String, BindingId>,
@@ -8998,7 +9006,8 @@ pub(super) fn classify_ir1_op_with_legacy_markers(
             let capability = timer_global_capability(name)
                 .map(|_| CapabilityTag("timer".to_string()))
                 .or_else(|| {
-                    has_mutable_static_builtins(name).then(|| CapabilityTag("builtin".to_string()))
+                    has_runtime_builtin_global_capability(name)
+                        .then(|| CapabilityTag("builtin".to_string()))
                 })
                 .or_else(|| {
                     runtime_global_function_capability(name)

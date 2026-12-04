@@ -555,17 +555,21 @@ fn caught_replay_divergence_cannot_accumulate_unmetered_request_copies() {
         1,
         "retain only the first unexpected request"
     );
+    // Replay exhaustion is a fatal host fault (`HostIoError::Denied` ->
+    // `InterpreterError::InternalError`), so the guest's `try/catch` cannot
+    // swallow it to loop 64 times or return `0`.
     assert!(
         baseline
-            .recording_error
+            .replay_error
             .as_deref()
-            .unwrap()
-            .contains("repeated host requests")
+            .is_some_and(|err| err.contains("exhausted")),
+        "expected replay exhaustion evidence, got {:?}",
+        baseline.replay_error
     );
     assert!(matches!(
         baseline.completion,
         NativeObservedCompletion::Failed {
-            class: NativeObservationFailureClass::ResourceLimit,
+            class: NativeObservationFailureClass::RuntimeFailure,
             ..
         }
     ));

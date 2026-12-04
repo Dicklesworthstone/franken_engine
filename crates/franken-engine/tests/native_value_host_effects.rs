@@ -338,10 +338,33 @@ fn timer_value_effects_are_guarded_through_forwarding_in_both_lanes_bd_9vouw_7()
             let result = allowed.result.expect("authorized timer effect completes");
             assert_eq!(result.result.requested_hook_action, None);
             assert_eq!(result.result.console_output.len(), output_count);
-            assert_eq!(
-                only_decision(&allowed.adapter, tag).action,
-                HookAction::Allow
-            );
+            if tag == "builtin:QueueMicrotask" {
+                // Allowed QueueMicrotask intentionally skips the guardplane
+                // risk transcript unless denied (guardplane_adapter.rs), while
+                // still passing the live interpreter capability gate.
+                assert!(
+                    allowed.adapter.decision_records().iter().all(|record| {
+                        !matches!(
+                            &record.operation,
+                            GuardplaneOperation::Hostcall { capability, .. } if capability == tag
+                        )
+                    }),
+                    "allowed {tag} skips guardplane transcript expansion on {lane:?}"
+                );
+                assert!(
+                    result
+                        .result
+                        .hostcall_decisions
+                        .iter()
+                        .any(|decision| decision.capability.0 == tag && decision.allowed),
+                    "allowed {tag} still crosses the live capability gate on {lane:?}"
+                );
+            } else {
+                assert_eq!(
+                    only_decision(&allowed.adapter, tag).action,
+                    HookAction::Allow
+                );
+            }
             let stopped = execute(&module, lane, None, Some(tag));
             let result = stopped.result.expect("timer containment is structured");
             let decision = only_decision(&stopped.adapter, tag);
@@ -380,5 +403,84 @@ fn direct_console_hostcall_still_has_one_live_decision_bd_9vouw_7() {
             only_decision(&run.adapter, "console:log").action,
             HookAction::Allow
         );
+    }
+}
+
+#[test]
+fn clock_and_random_value_calls_require_builtin_authority_in_both_lanes() {
+    let cases = [
+        ("builtin:DateNow", "Date.now();"),
+        ("builtin:DateNow", "const now = Date.now; now();"),
+        ("builtin:DateNow", "Date.now.call(null);"),
+        ("builtin:DateNow", "Date.now.apply(null, []);"),
+        (
+            "builtin:DateNow",
+            "const bound = Date.now.bind(null); bound();",
+        ),
+        ("builtin:PerformanceNow", "performance.now();"),
+        ("builtin:PerformanceNow", "const p = performance.now; p();"),
+        ("builtin:MathRandom", "Math.random();"),
+        ("builtin:MathRandom", "const rnd = Math.random; rnd();"),
+        ("builtin:MathRandom", "Math.random.call(null);"),
+    ];
+    for (tag, source) in cases {
+        let module = lower(source);
+        assert_value_path(&module, tag);
+        assert!(
+            module
+                .required_capabilities
+                .iter()
+                .any(|cap| cap.0 == "builtin"),
+            "writable global load must declare builtin authority in IR3: {source}"
+        );
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            let allowed = execute(&module, lane, None, None);
+            let result = allowed
+                .result
+                .expect("authorized clock/PRNG call completes");
+            assert_eq!(result.result.requested_hook_action, None);
+            assert_eq!(
+                result
+                    .result
+                    .hostcall_decisions
+                    .iter()
+                    .filter(|decision| decision.capability.0 == tag && decision.allowed)
+                    .count(),
+                1,
+                "allowed {tag} must cross the live capability gate exactly once on {lane:?}: {source}"
+            );
+            assert!(
+                allowed.adapter.decision_records().iter().all(|record| {
+                    !matches!(
+                        &record.operation,
+                        GuardplaneOperation::Hostcall { capability, .. } if capability == tag
+                    )
+                }),
+                "allowed Builtin-class {tag} must not expand the guardplane risk transcript on {lane:?}"
+            );
+
+            let denied = execute(&module, lane, Some(RuntimeCapability::Builtin), None);
+            assert!(
+                matches!(
+                    denied.result,
+                    Err(InterpreterError::CapabilityDenied { ref capability })
+                        if capability == tag
+                ),
+                "missing Builtin grant must deny {tag} on {lane:?}: {:?}",
+                denied.result
+            );
+            assert!(matches!(
+                only_decision(&denied.adapter, tag).operation,
+                GuardplaneOperation::Hostcall { allowed: false, .. }
+            ));
+
+            let contained = execute(&module, lane, None, Some(tag));
+            let result = contained
+                .result
+                .expect("witness-denied clock/PRNG call produces structured containment");
+            let decision = only_decision(&contained.adapter, tag);
+            assert_ne!(decision.action, HookAction::Allow);
+            assert_eq!(result.result.requested_hook_action, Some(decision.action));
+        }
     }
 }

@@ -17079,3 +17079,1596 @@ pub(super) fn failure_event(
         error_code: Some(error_code.to_string()),
     }
 }
+
+/// ES2020 IsAnonymousFunctionDefinition (14.1.12): an anonymous function,
+/// arrow or class expression.
+pub(super) fn is_anonymous_function_definition(expression: &Expression) -> bool {
+    matches!(
+        expression,
+        Expression::Function { name: None, .. }
+            | Expression::ArrowFunction { .. }
+            | Expression::ClassExpression { name: None, .. }
+    )
+}
+
+/// ES2020 NamedEvaluation: an anonymous function, arrow or class definition
+/// bound directly to a name takes that name, so `var f = function () {}` has
+/// `f.name === "f"`. Call it after `expression` was lowered into
+/// `ops[start..]`.
+///
+/// Only the descriptor's display name changes. Unlike a named function
+/// expression the definition gets no self binding, so its body keeps
+/// resolving the outer binding. IR3 picks the self binding by matching the
+/// name against the free variables, so the name is left off when it would
+/// coincide with one.
+pub(super) fn name_anonymous_function_definition(
+    ops: &mut [Ir1Op],
+    start: usize,
+    expression: &Expression,
+    name: &str,
+) {
+    if !is_anonymous_function_definition(expression) {
+        return;
+    }
+    let Some(emitted) = ops.get_mut(start..) else {
+        return;
+    };
+    if matches!(expression, Expression::ClassExpression { .. }) {
+        // The class lowering declares the constructor before any other
+        // function (heritage and members come after it).
+        if let Some(Ir1Op::DeclareFunction {
+            name: constructor_name,
+            free_vars,
+            ..
+        }) = emitted
+            .iter_mut()
+            .find(|op| matches!(op, Ir1Op::DeclareFunction { .. }))
+            && !free_vars.iter().any(|free_var| free_var == name)
+        {
+            *constructor_name = name.to_string();
+        }
+    } else if let Some(Ir1Op::CreateFunction {
+        name: function_name @ None,
+        free_vars,
+        ..
+    }) = emitted.last_mut()
+        && !free_vars.iter().any(|free_var| free_var == name)
+    {
+        *function_name = Some(name.to_string());
+    }
+}
+
+/// ES2022 15.7.10 ClassFieldDefinitionEvaluation: an anonymous function,
+/// arrow or class initializer of a non-computed field takes the field's name
+/// (`handler = () => {}` has `name === "handler"`). The initializer body is
+/// `return <initializer>;`, so its definition ends right before the Return.
+pub(super) fn name_class_field_initializer(
+    field: &crate::ast::MethodDefinition,
+    body_ops: &mut [Ir1Op],
+    name: &str,
+) {
+    if field.kind != MethodKind::Field || (field.computed && field.private_name().is_none()) {
+        return;
+    }
+    let [
+        crate::ast::Statement::Return(crate::ast::ReturnStatement {
+            argument: Some(initializer),
+            ..
+        }),
+    ] = field.body.body.as_slice()
+    else {
+        return;
+    };
+    if let Some((Ir1Op::Return, definition)) = body_ops.split_last_mut() {
+        name_anonymous_function_definition(definition, 0, initializer, name);
+    }
+}
+
+/// Keep nested arrow bodies out of the generic expression lowerer's large
+/// recursive frame. A callback can retain several local bindings while its
+/// body creates more callbacks; lowering those children through the same
+/// monolithic match kept every parent's large frame live and could exhaust a
+/// normal test-thread stack for otherwise shallow source.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_lower_arrow_expression_to_ir1(
+    expression: &Expression,
+    ops: &mut Vec<Ir1Op>,
+    bindings: &mut Vec<ResolvedBinding>,
+    binding_lookup: &mut BTreeMap<String, BindingId>,
+    binding_index: &mut BindingId,
+    root_scope_id: ScopeId,
+    span_table: &mut Ir1SpanCollector,
+) -> Result<bool, LoweringPipelineError> {
+    let Expression::ArrowFunction {
+        params,
+        body,
+        is_async,
+        source_text,
+    } = expression
+    else {
+        return Ok(false);
+    };
+
+    let mut body_ops = Vec::new();
+    let mut body_bindings = Vec::new();
+    let mut body_lookup = BTreeMap::new();
+    seed_timers_module_alias_sentinels(&mut body_lookup, binding_lookup);
+    seed_zlib_module_alias_sentinels(&mut body_lookup, binding_lookup);
+    seed_cluster_module_alias_sentinels(&mut body_lookup, binding_lookup);
+    seed_child_process_module_alias_sentinels(&mut body_lookup, binding_lookup);
+    seed_fs_module_alias_sentinels(&mut body_lookup, binding_lookup);
+    seed_events_module_sentinels(&mut body_lookup, binding_lookup);
+    seed_stream_module_sentinels(&mut body_lookup, binding_lookup);
+    seed_net_module_alias_sentinels(&mut body_lookup, binding_lookup);
+    seed_tls_module_alias_sentinels(&mut body_lookup, binding_lookup);
+    let mut body_binding_index: BindingId = 0;
+    let body_scope = ScopeId { depth: 0, index: 0 };
+    let mut body_label_counter: u32 = 0;
+    let mut param_names: Vec<String> = Vec::with_capacity(params.len());
+    let mut destructure_params: Vec<(String, &BindingPattern)> = Vec::with_capacity(params.len());
+    for (index, param) in params.iter().enumerate() {
+        push_param_slot(index, param, &mut param_names, &mut destructure_params);
+    }
+    let rest_param_index = rest_param_index_of(params);
+    for pname in &param_names {
+        let _ = alloc_binding(
+            &mut body_bindings,
+            &mut body_lookup,
+            &mut body_binding_index,
+            body_scope,
+            pname,
+            BindingKind::Parameter,
+        )
+        .map_err(LoweringPipelineError::SemanticViolation)?;
+        suppress_stream_module_sentinel(&mut body_lookup, pname);
+        suppress_net_module_sentinel(&mut body_lookup, pname);
+        suppress_zlib_module_sentinel(&mut body_lookup, pname);
+        suppress_cluster_module_sentinel(&mut body_lookup, pname);
+        suppress_child_process_module_sentinel(&mut body_lookup, pname);
+        suppress_events_module_sentinel(&mut body_lookup, pname);
+    }
+    allocate_destructure_param_bindings(
+        &destructure_params,
+        &mut body_bindings,
+        &mut body_lookup,
+        &mut body_binding_index,
+        body_scope,
+    )?;
+    let mut body_spans = Ir1SpanCollector::default();
+    let parameter_prologue = lower_function_parameter_prologue(
+        &destructure_params,
+        None,
+        true,
+        binding_lookup,
+        &mut body_ops,
+        &mut body_bindings,
+        &body_lookup,
+        &mut body_binding_index,
+        body_scope,
+        &mut body_label_counter,
+        &mut body_spans,
+    )?;
+    let body_statements = match body {
+        ArrowBody::Block(block) => Some(block.body.as_slice()),
+        ArrowBody::Expression(_) => None,
+    };
+    let pre_lower_names = prepare_function_body_bindings(
+        body_statements,
+        None,
+        true,
+        &MentionedNames::of_arrow(params, body),
+        binding_lookup,
+        &mut body_lookup,
+        &mut body_binding_index,
+    );
+    merge_parameter_prologue_state(&parameter_prologue, &mut body_lookup, &mut body_ops);
+    match body {
+        ArrowBody::Expression(expr) => lower_expression_to_ir1(
+            expr,
+            &mut body_ops,
+            &mut body_bindings,
+            &mut body_lookup,
+            &mut body_binding_index,
+            body_scope,
+            &mut body_label_counter,
+            &mut body_spans,
+        )?,
+        ArrowBody::Block(block) => {
+            // Function declarations are hoisted (ES2020 14.1.22
+            // FunctionDeclarationInstantiation), as in function bodies: a
+            // helper declared after the arrow's `return` was undefined.
+            for stmt in hoisted_statement_order(&block.body) {
+                lower_statement_to_ir1(
+                    stmt,
+                    &mut body_ops,
+                    &mut body_bindings,
+                    &mut body_lookup,
+                    &mut body_binding_index,
+                    body_scope,
+                    &mut body_label_counter,
+                    &mut body_spans,
+                )?;
+            }
+        }
+    }
+    if !matches!(body_ops.last(), Some(Ir1Op::Return)) {
+        if matches!(body, ArrowBody::Block(_)) {
+            body_ops.push(Ir1Op::LoadLiteral {
+                value: Ir1Literal::Undefined,
+            });
+        }
+        body_ops.push(Ir1Op::Return);
+    }
+    let (mut arrow_free_vars, mut arrow_free_var_ids) = collect_free_vars(
+        &body_lookup,
+        &pre_lower_names,
+        bindings,
+        binding_lookup,
+        binding_index,
+        root_scope_id,
+    );
+    append_parameter_prologue_captures(
+        &parameter_prologue,
+        None,
+        &mut arrow_free_vars,
+        &mut arrow_free_var_ids,
+        bindings,
+        binding_lookup,
+        binding_index,
+        root_scope_id,
+    );
+    let arrow_runtime_global_loads = rewrite_unresolved_function_body_loads(
+        &mut body_ops,
+        &body_lookup,
+        &pre_lower_names,
+        binding_lookup,
+        &parameter_prologue,
+        None,
+        &mut body_spans.diagnostic_locations,
+    );
+    let arrow_child_captured_locals =
+        collect_child_captured_locals(&body_lookup, &arrow_free_vars, &arrow_free_var_ids);
+    let arrow_local_lexical_bindings = collect_function_local_lexical_bindings(
+        &body_bindings,
+        &arrow_free_var_ids,
+        &arrow_runtime_global_loads,
+        &destructure_params,
+    );
+    ops.push(Ir1Op::CreateFunction {
+        name: None,
+        param_names,
+        body_ops,
+        free_vars: arrow_free_vars,
+        free_var_ids: arrow_free_var_ids,
+        runtime_global_loads: arrow_runtime_global_loads,
+        child_captured_locals: arrow_child_captured_locals,
+        local_lexical_bindings: arrow_local_lexical_bindings,
+        is_generator: false,
+        is_async: *is_async,
+        is_arrow: true,
+        rest_param_index,
+        source_text: source_text.clone(),
+        sloppy: false,
+    });
+    if !body_spans.diagnostic_locations.is_empty() {
+        span_table
+            .diagnostic_locations
+            .nested_functions
+            .insert(ops.len() - 1, body_spans.diagnostic_locations);
+    }
+    Ok(true)
+}
+
+/// Lower ordinary binary-expression trees without retaining the generic
+/// expression lowerer's large match frame at every tree depth. Parser output
+/// represents a concatenation such as `a + b + c + d` as a left-associated
+/// binary tree; keeping one monolithic frame per node can exhaust a normal
+/// test-thread stack even though the source expression itself is shallow.
+///
+/// `instanceof` remains in the generic lowerer because that arm owns the
+/// authenticated Array/net/cluster special cases. All other binary operators
+/// have the uniform left/right/BinaryOp lowering below.
+/// Match the synthetic comma/sequence IIFE emitted by the parser's
+/// `build_sequence_expression` (`((__seq_0, ..., __seq_K) => __seq_K)(e0, ..., eK)`).
+pub(super) fn sequence_iife_operands(expression: &Expression) -> Option<&[Expression]> {
+    let Expression::Call {
+        callee, arguments, ..
+    } = expression
+    else {
+        return None;
+    };
+    if arguments.len() < 2
+        || arguments
+            .iter()
+            .any(|arg| matches!(arg, Expression::SpreadElement(_)))
+    {
+        return None;
+    }
+    let Expression::ArrowFunction {
+        params,
+        body: ArrowBody::Expression(body_expr),
+        is_async: false,
+        source_text: None,
+    } = callee.as_ref()
+    else {
+        return None;
+    };
+    if params.len() != arguments.len() {
+        return None;
+    }
+    for (idx, param) in params.iter().enumerate() {
+        let BindingPattern::Identifier(name) = &param.pattern else {
+            return None;
+        };
+        if !name
+            .strip_prefix("__seq_")
+            .and_then(|rest| rest.parse::<usize>().ok())
+            .is_some_and(|parsed| parsed == idx)
+        {
+            return None;
+        }
+    }
+    let Expression::Identifier(ret_name) = body_expr.as_ref() else {
+        return None;
+    };
+    if !ret_name
+        .strip_prefix("__seq_")
+        .and_then(|rest| rest.parse::<usize>().ok())
+        .is_some_and(|parsed| parsed + 1 == params.len())
+    {
+        return None;
+    }
+    Some(arguments.as_slice())
+}
+
+/// Lower parser-synthesized comma sequences iteratively with `Ir1Op::Discard`
+/// between operands instead of materializing nested 64-argument arrow calls
+/// (bd-9vouw.85). Keeps stack depth and register usage O(1) for 10,000-term
+/// comma sequences on both top-level and fixed 256-register lanes.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_lower_sequence_iife_to_ir1(
+    expression: &Expression,
+    ops: &mut Vec<Ir1Op>,
+    bindings: &mut Vec<ResolvedBinding>,
+    binding_lookup: &mut BTreeMap<String, BindingId>,
+    binding_index: &mut BindingId,
+    root_scope_id: ScopeId,
+    label_counter: &mut u32,
+    span_table: &mut Ir1SpanCollector,
+) -> Result<bool, LoweringPipelineError> {
+    if sequence_iife_operands(expression).is_none() {
+        return Ok(false);
+    }
+    let mut chunks: Vec<&[Expression]> = Vec::new();
+    let mut current = expression;
+    while let Some(args) = sequence_iife_operands(current) {
+        if sequence_iife_operands(&args[0]).is_some() {
+            chunks.push(&args[1..]);
+            current = &args[0];
+        } else {
+            chunks.push(args);
+            break;
+        }
+    }
+    let total_operands: usize = chunks.iter().map(|chunk| chunk.len()).sum();
+    let mut lowered = 0usize;
+    for chunk in chunks.into_iter().rev() {
+        for operand in chunk {
+            lower_expression_to_ir1(
+                operand,
+                ops,
+                bindings,
+                binding_lookup,
+                binding_index,
+                root_scope_id,
+                label_counter,
+                span_table,
+            )?;
+            lowered += 1;
+            if lowered < total_operands {
+                ops.push(Ir1Op::Discard);
+            }
+        }
+    }
+    Ok(true)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_lower_simple_binary_expression_to_ir1(
+    expression: &Expression,
+    ops: &mut Vec<Ir1Op>,
+    bindings: &mut Vec<ResolvedBinding>,
+    binding_lookup: &mut BTreeMap<String, BindingId>,
+    binding_index: &mut BindingId,
+    root_scope_id: ScopeId,
+    label_counter: &mut u32,
+    span_table: &mut Ir1SpanCollector,
+) -> Result<bool, LoweringPipelineError> {
+    let Expression::Binary { operator, .. } = expression else {
+        return Ok(false);
+    };
+    if matches!(
+        *operator,
+        BinaryOperator::Instanceof
+            | BinaryOperator::LogicalAnd
+            | BinaryOperator::LogicalOr
+            | BinaryOperator::NullishCoalescing
+    ) {
+        // Logical operators must keep their short-circuit Jump form
+        // (`try_lower_logical_expression_to_ir1`). Emitting a BinaryOp
+        // here made nested `Array.isArray(value) && value.length`
+        // bodies fail IR2/IR3 with "logical operators must be
+        // short-circuit lowered before IR3" (bd-jux2l).
+        return Ok(false);
+    }
+    let mut steps: Vec<(BinaryOperator, &Expression)> = Vec::new();
+    let mut current = expression;
+    while let Expression::Binary {
+        operator,
+        left,
+        right,
+    } = current
+    {
+        if matches!(
+            *operator,
+            BinaryOperator::Instanceof
+                | BinaryOperator::LogicalAnd
+                | BinaryOperator::LogicalOr
+                | BinaryOperator::NullishCoalescing
+        ) {
+            break;
+        }
+        steps.push((*operator, right.as_ref()));
+        current = left.as_ref();
+    }
+    lower_expression_to_ir1(
+        current,
+        ops,
+        bindings,
+        binding_lookup,
+        binding_index,
+        root_scope_id,
+        label_counter,
+        span_table,
+    )?;
+    for (operator, right) in steps.into_iter().rev() {
+        lower_expression_to_ir1(
+            right,
+            ops,
+            bindings,
+            binding_lookup,
+            binding_index,
+            root_scope_id,
+            label_counter,
+            span_table,
+        )?;
+        ops.push(Ir1Op::BinaryOp { operator });
+    }
+    Ok(true)
+}
+
+/// bd-7qwej / bd-d0n7u: keep net/http call/constructor branches out of
+/// [`lower_expression_to_ir1_inner`]'s already-large recursive stack frame.
+/// Debug builds do not reliably optimize that frame, and even a small branch
+/// added enough spills to push nested callback sources over the fixed 2 MiB
+/// test-thread stack. The span-recording wrapper invokes this helper before the
+/// generic recursive match, so recognized net expressions retain ordinary span
+/// accounting without enlarging every recursive inner frame.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_lower_net_expression_to_ir1(
+    expression: &Expression,
+    ops: &mut Vec<Ir1Op>,
+    bindings: &mut Vec<ResolvedBinding>,
+    binding_lookup: &mut BTreeMap<String, BindingId>,
+    binding_index: &mut BindingId,
+    root_scope_id: ScopeId,
+    label_counter: &mut u32,
+    span_table: &mut Ir1SpanCollector,
+) -> Result<bool, LoweringPipelineError> {
+    let (arguments, capability) = match expression {
+        Expression::Call {
+            callee, arguments, ..
+        } => {
+            let capability = if let Some(capability) =
+                net_builtin_call_capability(callee, binding_lookup)
+                    .or_else(|| tls_builtin_call_capability(callee, binding_lookup))
+            {
+                capability
+            } else {
+                let Some(capability) = http_builtin_call_capability(callee, binding_lookup)
+                    .or_else(|| https_external_call_capability(callee, binding_lookup))
+                    .or_else(|| http_named_import_call_capability(callee, binding_lookup))
+                else {
+                    return Ok(false);
+                };
+                if arguments.is_empty() && capability != "builtin:HttpCreateServer" {
+                    return Ok(false);
+                }
+                capability
+            };
+            (arguments.as_slice(), capability)
+        }
+        Expression::New {
+            callee, arguments, ..
+        } if net_socket_constructor_capability(callee, binding_lookup).is_some() => {
+            (arguments.as_slice(), "builtin:NetSocket")
+        }
+        Expression::New {
+            callee, arguments, ..
+        } if http_agent_constructor_capability(callee, binding_lookup).is_some() => {
+            (arguments.as_slice(), "builtin:HttpAgent")
+        }
+        _ => return Ok(false),
+    };
+    let arg_count = arguments.len();
+    if arg_count > u32::MAX as usize {
+        return Err(LoweringPipelineError::TooManyArguments {
+            count: arg_count,
+            max: u32::MAX as usize,
+        });
+    }
+    for argument in arguments {
+        lower_expression_to_ir1(
+            argument,
+            ops,
+            bindings,
+            binding_lookup,
+            binding_index,
+            root_scope_id,
+            label_counter,
+            span_table,
+        )?;
+    }
+    ops.push(Ir1Op::HostCall {
+        capability: capability.to_string(),
+        arg_count: arg_count as u32,
+    });
+    Ok(true)
+}
+
+/// Keep recursively nested short-circuit expressions out of
+/// [`lower_expression_to_ir1_inner`]'s large debug-build stack frame.
+///
+/// A generated-function containment predicate with eight ordinary `&&`
+/// operands exhausted Rust's fixed 2 MiB test-thread stack while the same AST
+/// lowered successfully with a larger stack. Routing logical nodes through
+/// this smaller frame preserves the existing IR exactly and bounds each
+/// recursive step to the state actually needed for short-circuit lowering.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_lower_logical_expression_to_ir1(
+    expression: &Expression,
+    ops: &mut Vec<Ir1Op>,
+    bindings: &mut Vec<ResolvedBinding>,
+    binding_lookup: &mut BTreeMap<String, BindingId>,
+    binding_index: &mut BindingId,
+    root_scope_id: ScopeId,
+    label_counter: &mut u32,
+    span_table: &mut Ir1SpanCollector,
+) -> Result<bool, LoweringPipelineError> {
+    let Expression::Binary { operator, .. } = expression else {
+        return Ok(false);
+    };
+    let chain_op = *operator;
+    if !matches!(
+        chain_op,
+        BinaryOperator::LogicalAnd | BinaryOperator::LogicalOr | BinaryOperator::NullishCoalescing
+    ) {
+        return Ok(false);
+    }
+
+    // Flatten a left-associative chain of the same short-circuit operator
+    // (`a && b && ... && z`, `a || b || ... || z`, `a ?? b ?? ... ?? z`) so
+    // the entire chain shares one short-lived internal binding, one end label,
+    // and O(1) Rust stack depth + O(1) registers (bd-9vouw.85).
+    let mut operands: Vec<&Expression> = Vec::new();
+    let mut current = expression;
+    while let Expression::Binary {
+        operator,
+        left,
+        right,
+    } = current
+    {
+        if *operator != chain_op {
+            break;
+        }
+        operands.push(right.as_ref());
+        current = left.as_ref();
+    }
+    operands.push(current);
+    operands.reverse();
+
+    let temp_binding = alloc_internal_binding(
+        bindings,
+        binding_lookup,
+        binding_index,
+        root_scope_id,
+        "short_circuit",
+    )?;
+    let end_label = alloc_label(label_counter);
+
+    lower_expression_to_ir1(
+        operands[0],
+        ops,
+        bindings,
+        binding_lookup,
+        binding_index,
+        root_scope_id,
+        label_counter,
+        span_table,
+    )?;
+    ops.push(Ir1Op::StoreBinding {
+        binding_id: temp_binding,
+    });
+    ops.push(Ir1Op::Discard);
+
+    for rhs in &operands[1..] {
+        let eval_rhs_label = alloc_label(label_counter);
+        ops.push(Ir1Op::LoadBinding {
+            binding_id: temp_binding,
+        });
+
+        match chain_op {
+            BinaryOperator::LogicalAnd => ops.push(Ir1Op::JumpIfTruthy {
+                label_id: eval_rhs_label,
+            }),
+            BinaryOperator::LogicalOr => ops.push(Ir1Op::JumpIfFalsyConsume {
+                label_id: eval_rhs_label,
+            }),
+            BinaryOperator::NullishCoalescing => ops.push(Ir1Op::JumpIfNullish {
+                label_id: eval_rhs_label,
+            }),
+            _ => {
+                return Err(LoweringPipelineError::InvariantViolation {
+                    detail: "unexpected operator in logical expression helper",
+                });
+            }
+        }
+
+        ops.push(Ir1Op::Jump {
+            label_id: end_label,
+        });
+        ops.push(Ir1Op::Label { id: eval_rhs_label });
+        lower_expression_to_ir1(
+            rhs,
+            ops,
+            bindings,
+            binding_lookup,
+            binding_index,
+            root_scope_id,
+            label_counter,
+            span_table,
+        )?;
+        ops.push(Ir1Op::StoreBinding {
+            binding_id: temp_binding,
+        });
+        ops.push(Ir1Op::Discard);
+    }
+
+    ops.push(Ir1Op::Label { id: end_label });
+    ops.push(Ir1Op::LoadBinding {
+        binding_id: temp_binding,
+    });
+    Ok(true)
+}
+
+/// Whether a function body reads `arguments`, directly or through nested
+/// arrow functions (which have no `arguments` of their own).
+/// Whether a function body reads a non-strict `this` (bd-9vouw.118): a
+/// [`SLOPPY_THIS_CAPABILITY`] conversion in it or in an arrow function it
+/// contains, whose `this` is this function's.
+pub(super) fn function_reads_sloppy_this(body_ops: &[Ir1Op]) -> bool {
+    body_ops.iter().any(|op| match op {
+        Ir1Op::HostCall { capability, .. } => capability == SLOPPY_THIS_CAPABILITY,
+        Ir1Op::CreateFunction {
+            is_arrow: true,
+            body_ops,
+            ..
+        } => function_reads_sloppy_this(body_ops),
+        _ => false,
+    })
+}
+
+/// Scope binding holding a function's new.target for the arrow functions in
+/// it (bd-9vouw.317); no identifier can spell this name.
+pub(super) const ARROW_NEW_TARGET_BINDING: &str = "new.target";
+
+/// Whether an arrow function in this body (through arrows only, whose
+/// new.target is this function's) reads new.target (bd-9vouw.317).
+pub(super) fn arrows_read_new_target(body_ops: &[Ir1Op]) -> bool {
+    body_ops.iter().any(|op| match op {
+        Ir1Op::CreateFunction {
+            is_arrow: true,
+            body_ops,
+            ..
+        } => arrow_reads_new_target(body_ops),
+        _ => false,
+    })
+}
+
+pub(super) fn arrow_reads_new_target(body_ops: &[Ir1Op]) -> bool {
+    body_ops.iter().any(|op| match op {
+        Ir1Op::LoadNewTarget => true,
+        Ir1Op::CreateFunction {
+            is_arrow: true,
+            body_ops,
+            ..
+        } => arrow_reads_new_target(body_ops),
+        _ => false,
+    })
+}
+
+pub(super) fn function_reads_arguments(
+    runtime_global_loads: &[(String, BindingId)],
+    body_ops: &[Ir1Op],
+) -> bool {
+    runtime_global_loads
+        .iter()
+        .any(|(name, _)| name == "arguments")
+        || body_ops.iter().any(|op| match op {
+            Ir1Op::LoadName { name, .. } => name == "arguments",
+            Ir1Op::CreateFunction {
+                is_arrow: true,
+                runtime_global_loads,
+                body_ops,
+                ..
+            } => function_reads_arguments(runtime_global_loads, body_ops),
+            _ => false,
+        })
+}
+
+/// Whether a simple parameter list can remain exclusively in registers.
+/// Resolved binding loads/stores do not read the legacy source-name mirror;
+/// captured outer bindings have their own exact IDs and scope-cell names.
+///
+/// This deliberately excludes nested functions (including nested eval or
+/// with rewrites), dynamic name operations, and hostcall/suspension seams.
+/// Such bodies keep their original environment until their name-observation
+/// contract has been proved separately. In particular, an unrecognized
+/// hostcall is never assumed unable to inspect the current environment.
+pub(super) fn function_parameter_names_are_unobserved(body_ops: &[Ir1Op]) -> bool {
+    !body_ops.iter().any(|op| {
+        matches!(
+            op,
+            Ir1Op::LoadName { .. }
+                | Ir1Op::ResolveNameStatus { .. }
+                | Ir1Op::DeleteName { .. }
+                | Ir1Op::PutName { .. }
+                | Ir1Op::PutNameWithStatus { .. }
+                | Ir1Op::DeclareFunction { .. }
+                | Ir1Op::CreateFunction { .. }
+                | Ir1Op::HostCall { .. }
+                | Ir1Op::Await
+                | Ir1Op::Yield { .. }
+        )
+    })
+}
+
+/// Positional arguments a call lowers into registers. A longer list (a
+/// minified UMD export sequence, generated code) is built as an array and
+/// passed like a spread, whose arguments past the 256-register frame are
+/// staged out of band (bd-9vouw.50): `f(a0, ..., a299)` failed with
+/// "register 256 out of bounds".
+///
+/// A register call holds each argument and its contiguous copy, about
+/// 2N + 2 registers, so the limit was too high at 128: 128 arguments
+/// needed 258, and from about 120 a function with live locals overflowed.
+/// babel standalone's regenerate tables (`regenerateExports(...125
+/// code points)`) failed at load (bd-9vouw.254). At 64, a call takes at
+/// most about 130 registers.
+pub(super) const POSITIONAL_ARGUMENT_LIMIT: usize = 64;
+
+/// Whether a call's argument list goes through the argument-array path: it
+/// has a spread element, or more than [`POSITIONAL_ARGUMENT_LIMIT`]
+/// arguments.
+pub(super) fn stages_argument_array(arguments: &[Expression]) -> bool {
+    arguments.len() > POSITIONAL_ARGUMENT_LIMIT
+        || arguments
+            .iter()
+            .any(|argument| matches!(argument, Expression::SpreadElement(_)))
+}
+
+/// Internal intrinsic that clears `enumerable` on a class's own members.
+pub(crate) const CLASS_MEMBERS_NON_ENUMERABLE_CAPABILITY: &str =
+    "builtin:ClassMembersNonEnumerable";
+/// Internal hostcall linking a derived class's prototype object to its
+/// superclass prototype (args: prototype, parent prototype); see
+/// `builtin:ClassPrototypeLink` in the interpreter.
+pub(crate) const CLASS_PROTOTYPE_LINK_CAPABILITY: &str = "builtin:ClassPrototypeLink";
+
+/// Internal hostcall recording a class element that is installed later
+/// (args: target, key, function, kind): a field (its initializer), a private
+/// method or accessor half, or a static block. It is recorded on the class
+/// prototype for an instance element, on the constructor for a static one,
+/// and the function gets the target as its [[HomeObject]]. `kind` is one of
+/// the `CLASS_ELEMENT_*` values.
+pub(crate) const CLASS_DEFINE_FIELD_CAPABILITY: &str = "builtin:ClassDefineField";
+/// Internal hostcall installing a class's static elements once its body is
+/// defined (arg: the class): private methods first, then fields and static
+/// blocks in order.
+pub(crate) const CLASS_INIT_STATIC_FIELDS_CAPABILITY: &str = "builtin:ClassInitStaticFields";
+/// Internal hostcall creating a new class private name (arg: its
+/// description `#x`) each time a class definition is evaluated.
+pub(crate) const PRIVATE_NAME_CREATE_CAPABILITY: &str = "builtin:PrivateNameCreate";
+
+/// `kind` operands of `builtin:ClassDefineField`.
+pub(crate) const CLASS_ELEMENT_FIELD: i64 = 0;
+pub(crate) const CLASS_ELEMENT_PRIVATE_METHOD: i64 = 1;
+pub(crate) const CLASS_ELEMENT_PRIVATE_GETTER: i64 = 2;
+pub(crate) const CLASS_ELEMENT_PRIVATE_SETTER: i64 = 3;
+pub(crate) const CLASS_ELEMENT_STATIC_BLOCK: i64 = 4;
+/// A public field with a computed key whose initializer is an anonymous
+/// function, arrow or class definition: the value is named by the key's value
+/// when the field is defined (ES2022 15.7.10 NamedEvaluation; bd-9vouw.237).
+/// `name_class_field_initializer` names the non-computed ones at lowering.
+pub(crate) const CLASS_ELEMENT_NAMED_FIELD: i64 = 5;
+
+/// The `builtin:ClassDefineField` kind of a class element that is recorded
+/// rather than defined as a property when the class body is evaluated.
+pub(super) fn class_element_record_kind(method: &crate::ast::MethodDefinition) -> Option<i64> {
+    match method.kind {
+        MethodKind::Field if field_initializer_named_at_run_time(method) => {
+            Some(CLASS_ELEMENT_NAMED_FIELD)
+        }
+        MethodKind::Field => Some(CLASS_ELEMENT_FIELD),
+        MethodKind::StaticBlock => Some(CLASS_ELEMENT_STATIC_BLOCK),
+        _ if method.private_name().is_none() => None,
+        MethodKind::Get => Some(CLASS_ELEMENT_PRIVATE_GETTER),
+        MethodKind::Set => Some(CLASS_ELEMENT_PRIVATE_SETTER),
+        _ => Some(CLASS_ELEMENT_PRIVATE_METHOD),
+    }
+}
+
+/// Whether `field` is a public field with a computed key whose initializer
+/// (its body is `return <initializer>;`) is an anonymous function definition.
+pub(super) fn field_initializer_named_at_run_time(field: &crate::ast::MethodDefinition) -> bool {
+    field.computed
+        && field.private_name().is_none()
+        && matches!(
+            field.body.body.as_slice(),
+            [crate::ast::Statement::Return(crate::ast::ReturnStatement {
+                argument: Some(initializer),
+                ..
+            })] if is_anonymous_function_definition(initializer)
+        )
+}
+
+/// Record the element whose [target, key, function] are on the stack.
+pub(super) fn push_class_element_record(ops: &mut Vec<Ir1Op>, kind: i64) {
+    ops.push(Ir1Op::LoadLiteral {
+        value: Ir1Literal::Integer(kind),
+    });
+    ops.push(Ir1Op::HostCall {
+        capability: CLASS_DEFINE_FIELD_CAPABILITY.to_string(),
+        arg_count: 4,
+    });
+}
+
+/// The lookup entries a class body's private names shadowed while it was
+/// lowered: a private name is visible only inside its class body.
+pub(super) struct ShadowedPrivateNames(Vec<(String, Option<BindingId>)>);
+
+/// ES2022 15.7.14 steps 6-7: every evaluation of a class definition creates
+/// a new Private Name for each private name its body declares. The name is
+/// held by a hidden binding `#x` of the scope the class is evaluated in
+/// (source code cannot spell that identifier), so the class's methods,
+/// initializers and nested functions reach it through the ordinary capture
+/// machinery, and `o.#x` evaluates as the computed member `o[#x]`.
+pub(super) fn declare_class_private_names(
+    body: &[crate::ast::MethodDefinition],
+    ops: &mut Vec<Ir1Op>,
+    bindings: &mut Vec<ResolvedBinding>,
+    binding_lookup: &mut BTreeMap<String, BindingId>,
+    binding_index: &mut BindingId,
+    scope_id: ScopeId,
+) -> Result<ShadowedPrivateNames, LoweringPipelineError> {
+    let mut shadowed = Vec::new();
+    let mut declared = BTreeSet::new();
+    for name in body
+        .iter()
+        .filter_map(crate::ast::MethodDefinition::private_name)
+    {
+        if !declared.insert(name) {
+            continue;
+        }
+        for key in [
+            name.to_string(),
+            lexical_binding_sentinel(name),
+            capture_origin_sentinel(name),
+        ] {
+            let previous = binding_lookup.remove(&key);
+            shadowed.push((key, previous));
+        }
+        binding_lookup.insert(lexical_binding_sentinel(name), 0);
+        let binding_id = alloc_binding(
+            bindings,
+            binding_lookup,
+            binding_index,
+            scope_id,
+            name,
+            BindingKind::Let,
+        )
+        .map_err(LoweringPipelineError::SemanticViolation)?;
+        binding_lookup.insert(capture_origin_sentinel(name), binding_id);
+        ops.push(Ir1Op::LoadLiteral {
+            value: Ir1Literal::String(name.to_string().into()),
+        });
+        ops.push(Ir1Op::HostCall {
+            capability: PRIVATE_NAME_CREATE_CAPABILITY.to_string(),
+            arg_count: 1,
+        });
+        ops.push(Ir1Op::StoreBinding { binding_id });
+        ops.push(Ir1Op::Discard);
+    }
+    Ok(ShadowedPrivateNames(shadowed))
+}
+
+pub(super) fn restore_shadowed_private_names(
+    binding_lookup: &mut BTreeMap<String, BindingId>,
+    shadowed: ShadowedPrivateNames,
+) {
+    for (key, previous) in shadowed.0.into_iter().rev() {
+        match previous {
+            Some(binding_id) => {
+                binding_lookup.insert(key, binding_id);
+            }
+            None => {
+                binding_lookup.remove(&key);
+            }
+        }
+    }
+}
+
+/// ES2022 15.7.14 steps 31-35: static private methods are installed on the
+/// class, then static fields and static blocks run in order, after every
+/// method (so after the members became non-enumerable; fields stay
+/// enumerable).
+pub(super) fn push_class_static_field_initialization(
+    ops: &mut Vec<Ir1Op>,
+    body: &[crate::ast::MethodDefinition],
+    class_binding: BindingId,
+) {
+    if !body
+        .iter()
+        .any(|method| method.is_static && class_element_record_kind(method).is_some())
+    {
+        return;
+    }
+    ops.push(Ir1Op::LoadBinding {
+        binding_id: class_binding,
+    });
+    ops.push(Ir1Op::HostCall {
+        capability: CLASS_INIT_STATIC_FIELDS_CAPABILITY.to_string(),
+        arg_count: 1,
+    });
+    ops.push(Ir1Op::Discard);
+}
+
+/// ES2020 14.6.13 ClassDefinitionEvaluation defines class methods and
+/// accessors with `enumerable: false`. They are installed by the same
+/// DefineMethod/DefineAccessor ops as object-literal members (which are
+/// enumerable), so once the members exist the class clears the flag on the
+/// own properties of its prototype and constructor in one step.
+pub(super) fn push_class_members_non_enumerable(
+    ops: &mut Vec<Ir1Op>,
+    body: &[crate::ast::MethodDefinition],
+    class_binding: BindingId,
+) {
+    if body.iter().all(|method| {
+        method.kind == MethodKind::Constructor || class_element_record_kind(method).is_some()
+    }) {
+        return;
+    }
+    push_class_constructor_attributes(ops, class_binding);
+}
+
+/// MakeConstructor(F, false, prototype) makes the class's prototype readonly
+/// before computed members or static initializers can observe the constructor.
+/// The same intrinsic later clears enumerable on newly installed methods.
+pub(super) fn push_class_constructor_attributes(ops: &mut Vec<Ir1Op>, class_binding: BindingId) {
+    ops.push(Ir1Op::LoadBinding {
+        binding_id: class_binding,
+    });
+    ops.push(Ir1Op::LoadBinding {
+        binding_id: class_binding,
+    });
+    ops.push(Ir1Op::GetProperty {
+        key: Ir1PropertyKey::Static("prototype".into()),
+    });
+    ops.push(Ir1Op::HostCall {
+        capability: CLASS_MEMBERS_NON_ENUMERABLE_CAPABILITY.to_string(),
+        arg_count: 2,
+    });
+    ops.push(Ir1Op::Discard);
+}
+
+/// Return a UTF-8-exact static name without projecting an unpaired UTF-16
+/// unit through the lossy `JsString` display view.
+pub(super) fn well_formed_static_name(expression: &Expression) -> Option<&str> {
+    match expression {
+        Expression::Identifier(name) => Some(name.as_str()),
+        Expression::StringLiteral(name) => name.as_str(),
+        _ => None,
+    }
+}
+
+pub(super) fn well_formed_string_literal(expression: &Expression) -> Option<&str> {
+    match expression {
+        Expression::StringLiteral(value) => value.as_str(),
+        _ => None,
+    }
+}
+
+pub(super) fn canonical_static_object_property_key(
+    key: &Expression,
+) -> Result<JsString, LoweringPipelineError> {
+    match key {
+        Expression::Identifier(name) => Ok(name.clone().into()),
+        Expression::StringLiteral(value) => Ok(value.clone()),
+        // The parser retains literal AST nodes for these valid IdentifierName
+        // keys. In a noncomputed property position they name string keys.
+        Expression::BooleanLiteral(value) => Ok(value.to_string().into()),
+        Expression::NullLiteral => Ok("null".into()),
+        Expression::UndefinedLiteral => Ok("undefined".into()),
+        Expression::NumericLiteral(value) => Ok(value.to_string().into()),
+        Expression::BigIntLiteral(value) => Ok(value.clone().into()),
+        Expression::FloatLiteral(bits) => {
+            let mut buffer = ryu_js::Buffer::new();
+            Ok(buffer.format(f64::from_bits(*bits)).into())
+        }
+        _ => Err(unsupported_frontier_expression_error(
+            "object_literal_static_property_key",
+            "FE-LOWER-UNSUPPORTED-STATIC-OBJECT-KEY-0001",
+            "engine.object_literal_static_property_key",
+            "static object property keys require a canonical property-name AST form",
+            None,
+        )),
+    }
+}
+
+/// Produce the legacy UTF-8 function-name carrier without reusing it as the
+/// property identity. Exact property keys use an unambiguous code-unit label
+/// for display metadata while the IR key retains its original `JsString`.
+pub(super) fn property_key_function_display_name(key: &JsString) -> String {
+    if let Some(name) = key.as_str() {
+        return name.to_string();
+    }
+
+    let mut display = String::from("[property:");
+    for (index, unit) in key.encode_utf16().enumerate() {
+        if index != 0 {
+            display.push('_');
+        }
+        std::fmt::Write::write_fmt(&mut display, format_args!("{unit:04X}"))
+            .expect("writing property-key code units to a String cannot fail");
+    }
+    display.push(']');
+    display
+}
+
+/// Recognize static and quoted well-known Symbol properties, but never
+/// reinterpret a lexically shadowed Symbol binding as an intrinsic.
+pub(super) fn well_known_symbol_member(
+    object: &Expression,
+    property: &Expression,
+    computed: bool,
+    binding_lookup: &BTreeMap<String, BindingId>,
+) -> Option<crate::object_model::WellKnownSymbol> {
+    if !matches!(object, Expression::Identifier(name) if name == "Symbol")
+        || is_lexically_shadowed(binding_lookup, "Symbol")
+    {
+        return None;
+    }
+    let name = if computed {
+        well_formed_string_literal(property)
+    } else {
+        well_formed_static_name(property)
+    }?;
+    crate::object_model::WellKnownSymbol::from_property_name(name)
+}
+
+pub(super) fn builtin_prototype_capability(
+    expression: &Expression,
+    binding_lookup: &BTreeMap<String, BindingId>,
+) -> Option<String> {
+    // Prototype identity does not imply support for boxed construction. Keep
+    // these explicit reads separate from construct/extends/instanceof routing,
+    // particularly for the non-constructible Symbol and BigInt functions.
+    if let Expression::Identifier(name) = expression
+        && matches!(
+            name.as_str(),
+            "BigInt" | "Number" | "String" | "Boolean" | "Symbol" | "Function"
+        )
+        && !is_lexically_shadowed(binding_lookup, name)
+    {
+        return Some(format!("builtin:proto:{name}"));
+    }
+    builtin_constructor_name(expression, binding_lookup).map(|name| format!("builtin:proto:{name}"))
+}
+
+pub(super) fn builtin_instanceof_capability(
+    expression: &Expression,
+    binding_lookup: &BTreeMap<String, BindingId>,
+) -> Option<String> {
+    builtin_constructor_name(expression, binding_lookup).and_then(|name| {
+        if name == "Array" {
+            None
+        } else {
+            Some(format!("builtin:instanceof:{name}"))
+        }
+    })
+}
+
+pub(super) fn builtin_constructor_name(
+    expression: &Expression,
+    binding_lookup: &BTreeMap<String, BindingId>,
+) -> Option<&'static str> {
+    let Expression::Identifier(name) = expression else {
+        return None;
+    };
+    if is_lexically_shadowed(binding_lookup, name) {
+        return None;
+    }
+    match name.as_str() {
+        "Object" => Some("Object"),
+        "Array" => Some("Array"),
+        "Map" => Some("Map"),
+        "Set" => Some("Set"),
+        "Error" => Some("Error"),
+        "TypeError" => Some("TypeError"),
+        "RangeError" => Some("RangeError"),
+        "ReferenceError" => Some("ReferenceError"),
+        "SyntaxError" => Some("SyntaxError"),
+        "EvalError" => Some("EvalError"),
+        "URIError" => Some("URIError"),
+        "AggregateError" => Some("AggregateError"),
+        _ => None,
+    }
+}
+
+/// Capability string for `new <Name>(...)` on a known global error constructor
+/// (bd-bg9l1.27.10). Like other lowering-only constructors, the error
+/// constructors have no global binding on the `HybridRouter::eval` scope path,
+/// so `new Error(msg)` would
+/// otherwise resolve its callee to `undefined` and fault
+/// ("expected function, got undefined"). Recognize them here and route to the
+/// `builtin:<Name>` hostcall. Returns `None` when the name is shadowed by a user
+/// binding (`let Error = …`), so a local constructor is never reinterpreted.
+pub(super) fn error_constructor_capability(
+    callee: &Expression,
+    binding_lookup: &BTreeMap<String, BindingId>,
+) -> Option<&'static str> {
+    let Expression::Identifier(name) = callee else {
+        return None;
+    };
+    if is_lexically_shadowed(binding_lookup, name) {
+        return None;
+    }
+    match name.as_str() {
+        "Error" => Some("builtin:Error"),
+        "TypeError" => Some("builtin:TypeError"),
+        "RangeError" => Some("builtin:RangeError"),
+        "ReferenceError" => Some("builtin:ReferenceError"),
+        "SyntaxError" => Some("builtin:SyntaxError"),
+        "EvalError" => Some("builtin:EvalError"),
+        "URIError" => Some("builtin:URIError"),
+        "AggregateError" => Some("builtin:AggregateError"),
+        // `new RegExp(pattern, flags)`: the same lowering-only constructor
+        // hostcall that RegExp literals use.
+        "RegExp" => Some("builtin:RegExp"),
+        _ => None,
+    }
+}
+
+/// Capability for a `new Map()` / `new Set()` (and Weak variants) collection
+/// constructor (bd-juodx). Like the error constructors, these have no binding on
+/// the eval scope, so recognize the bare-identifier callee and route to the
+/// `builtin:<Name>` constructor hostcall. Returns `None` when shadowed by a user
+/// binding in scope.
+pub(super) fn collection_constructor_capability(
+    callee: &Expression,
+    binding_lookup: &BTreeMap<String, BindingId>,
+) -> Option<&'static str> {
+    let Expression::Identifier(name) = callee else {
+        return None;
+    };
+    if is_lexically_shadowed(binding_lookup, name) {
+        return None;
+    }
+    match name.as_str() {
+        "Map" => Some("builtin:Map"),
+        "Set" => Some("builtin:Set"),
+        "WeakMap" => Some("builtin:WeakMap"),
+        "WeakSet" => Some("builtin:WeakSet"),
+        "WeakRef" => Some("builtin:WeakRef"),
+        "FinalizationRegistry" => Some("builtin:FinalizationRegistry"),
+        _ => None,
+    }
+}
+
+/// Capabilities for the unshadowed WHATWG URL constructors (bd-8y0gs). The
+/// globals are also first-class constructor values (bd-9vouw.157): `URL` as
+/// a value constructs through the same builtin, so an alias, a subclass or
+/// `instanceof URL` sees the engine-owned objects this call builds.
+pub(super) fn url_constructor_capability(
+    callee: &Expression,
+    binding_lookup: &BTreeMap<String, BindingId>,
+) -> Option<&'static str> {
+    let Expression::Identifier(name) = callee else {
+        return None;
+    };
+    if is_lexically_shadowed(binding_lookup, name) {
+        return None;
+    }
+    match name.as_str() {
+        "URL" => Some("builtin:Url"),
+        "URLSearchParams" => Some("builtin:UrlSearchParams"),
+        _ => None,
+    }
+}
+
+/// Capability for `new ArrayBuffer(length)` (bd-8enww.2.2). Returns `None`
+/// when `ArrayBuffer` is shadowed by a user binding so local constructors retain
+/// ordinary `new` semantics.
+pub(super) fn array_buffer_constructor_capability(
+    callee: &Expression,
+    binding_lookup: &BTreeMap<String, BindingId>,
+) -> Option<&'static str> {
+    let Expression::Identifier(name) = callee else {
+        return None;
+    };
+    if is_lexically_shadowed(binding_lookup, name) {
+        return None;
+    }
+    match name.as_str() {
+        "ArrayBuffer" => Some("builtin:ArrayBuffer"),
+        _ => None,
+    }
+}
+
+pub(super) fn typed_array_constructor_capability(
+    callee: &Expression,
+    binding_lookup: &BTreeMap<String, BindingId>,
+) -> Option<&'static str> {
+    let Expression::Identifier(name) = callee else {
+        return None;
+    };
+    if is_lexically_shadowed(binding_lookup, name) {
+        return None;
+    }
+    match name.as_str() {
+        "Uint8Array" => Some("builtin:Uint8Array"),
+        "Int32Array" => Some("builtin:Int32Array"),
+        "Uint32Array" => Some("builtin:Uint32Array"),
+        "Int8Array" => Some("builtin:Int8Array"),
+        "Uint8ClampedArray" => Some("builtin:Uint8ClampedArray"),
+        "Int16Array" => Some("builtin:Int16Array"),
+        "Uint16Array" => Some("builtin:Uint16Array"),
+        "Float32Array" => Some("builtin:Float32Array"),
+        "Float64Array" => Some("builtin:Float64Array"),
+        "BigInt64Array" => Some("builtin:BigInt64Array"),
+        "BigUint64Array" => Some("builtin:BigUint64Array"),
+        _ => None,
+    }
+}
+
+pub(super) fn data_view_constructor_capability(
+    callee: &Expression,
+    binding_lookup: &BTreeMap<String, BindingId>,
+) -> Option<&'static str> {
+    let Expression::Identifier(name) = callee else {
+        return None;
+    };
+    if is_lexically_shadowed(binding_lookup, name) {
+        return None;
+    }
+    match name.as_str() {
+        "DataView" => Some("builtin:DataView"),
+        _ => None,
+    }
+}
+
+pub(super) fn known_constructor_typeof_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Symbol"
+            | "URL"
+            | "URLSearchParams"
+            | "ArrayBuffer"
+            | "Uint8Array"
+            | "Int32Array"
+            | "Uint32Array"
+            | "Int8Array"
+            | "Uint8ClampedArray"
+            | "Int16Array"
+            | "Uint16Array"
+            | "Float32Array"
+            | "Float64Array"
+            | "BigInt64Array"
+            | "BigUint64Array"
+            | "DataView"
+    )
+}
+
+pub(super) fn console_builtin_call_capability(
+    callee: &Expression,
+    binding_lookup: &BTreeMap<String, BindingId>,
+) -> Option<&'static str> {
+    let Expression::Member {
+        object,
+        property,
+        computed,
+        ..
+    } = callee
+    else {
+        return None;
+    };
+    if !matches!(object.as_ref(), Expression::Identifier(name) if name == "console")
+        || is_lexically_shadowed(binding_lookup, "console")
+    {
+        return None;
+    }
+    let method = match *computed {
+        false => well_formed_static_name(property)?,
+        true => well_formed_string_literal(property)?,
+    };
+    match method {
+        "log" => Some("console:log"),
+        "error" => Some("console:error"),
+        "warn" => Some("console:warn"),
+        "info" => Some("console:info"),
+        // The other Node console methods (bd-9vouw.158): the same sink,
+        // label checks and output channel as log.
+        "debug" => Some("console:debug"),
+        "trace" => Some("console:trace"),
+        "dir" => Some("console:dir"),
+        "dirxml" => Some("console:dirxml"),
+        "time" => Some("console:time"),
+        "timeEnd" => Some("console:timeEnd"),
+        "timeLog" => Some("console:timeLog"),
+        "count" => Some("console:count"),
+        "countReset" => Some("console:countReset"),
+        "group" => Some("console:group"),
+        "groupCollapsed" => Some("console:groupCollapsed"),
+        "groupEnd" => Some("console:groupEnd"),
+        "assert" => Some("console:assert"),
+        "clear" => Some("console:clear"),
+        "table" => Some("console:table"),
+        _ => None,
+    }
+}
+
+/// Apply a UTF-8 module recognizer only when the AST source has an exact
+/// scalar view. Lone UTF-16 units must continue through ordinary module
+/// loading rather than aliasing a built-in through their lossy projection.
+pub(super) fn module_source_matches(source: &JsString, predicate: fn(&str) -> bool) -> bool {
+    source.as_str().is_some_and(predicate)
+}
+
+/// True when `specifier` names the Node filesystem module — `fs` or `node:fs`
+/// (bd-1xl17.a/.b). Shared by every fs recognizer (require initializer, ESM
+/// import clauses, inline member call) so the accepted specifier set stays
+/// identical across all idiomatic shapes.
+pub(super) fn is_fs_module_specifier(specifier: &str) -> bool {
+    specifier == "fs" || specifier == "node:fs"
+}
+
+/// Sentinel key recording that `name` is bound to the `fs`/`node:fs` module via
+/// `const <name> = require('fs')` (bd-1xl17.a). It is stored in the lowering
+/// `binding_lookup`; the leading NUL byte cannot occur in a JS identifier, so the
+/// sentinel never collides with or shadows a real binding lookup. This lets the
+/// syntactic fs lowering recognize the *binding* form `fs.readFileSync(path)` in
+/// addition to the *inline* form `require('fs').readFileSync(path)` without
+/// threading a new provenance map through the entire IR1 lowering recursion.
+pub(super) fn fs_module_alias_sentinel(name: &str) -> String {
+    format!("\0fsmod\0{name}")
+}
+
+/// True when `expr` is exactly `require('fs')` / `require('node:fs')` with an
+/// unshadowed `require` — the initializer shape that aliases the fs module in
+/// `const fs = require('fs')` (bd-1xl17.a).
+pub(super) fn is_require_fs_module_initializer(
+    expr: &Expression,
+    binding_lookup: &BTreeMap<String, BindingId>,
+) -> bool {
+    // A real CommonJS require returns the shared mutable native object. Its
+    // methods and constants must be read at runtime, including after another
+    // module replaces them; only script-only facades may bypass that object.
+    if require_is_commonjs_wrapper(binding_lookup) {
+        return false;
+    }
+    let Expression::Call {
+        callee, arguments, ..
+    } = expr
+    else {
+        return false;
+    };
+    if !matches!(callee.as_ref(), Expression::Identifier(name)
+        if is_builtin_require_callee(binding_lookup, name))
+    {
+        return false;
+    }
+    matches!(arguments.as_slice(), [spec]
+        if well_formed_string_literal(spec).is_some_and(is_fs_module_specifier))
+}
+
+/// True when `callee` is a non-computed member access `<obj>.readFileSync` /
+/// `.writeFileSync` (sync, bd-1xl17.a) or `<obj>.readFile` / `.writeFile`
+/// (async callback form, bd-201vt) whose object identifier is in `alias_names` —
+/// i.e. a recognized fs host method call on a `const fs = require('fs')` alias.
+/// This is the *usage gate*: matching any of these records the alias sentinel so
+/// the per-call-site recognizers (`fs_builtin_call_capability` for sync,
+/// `fs_callback_builtin_call_capability` for callbacks) can fire. Recording the
+/// sentinel for callback-only usage is correct and benign — each call site still
+/// dispatches on its own method name.
+pub(super) fn is_fs_alias_method_callee(
+    callee: &Expression,
+    alias_names: &BTreeSet<String>,
+) -> bool {
+    let Expression::Member {
+        object,
+        property,
+        computed: false,
+        ..
+    } = callee
+    else {
+        return false;
+    };
+    let Some(method) = well_formed_static_name(property) else {
+        return false;
+    };
+    match object.as_ref() {
+        Expression::Identifier(obj) if alias_names.contains(obj) => {
+            fs_sync_builtin_spec(method).is_some() || matches!(method, "readFile" | "writeFile")
+        }
+        Expression::Member {
+            object: fs_object,
+            property: promises_property,
+            computed: false,
+            ..
+        } if matches!(fs_object.as_ref(), Expression::Identifier(obj) if alias_names.contains(obj))
+            && well_formed_static_name(promises_property)
+                .is_some_and(|name| name == "promises") =>
+        {
+            matches!(method, "readFile" | "writeFile" | "mkdir" | "readdir")
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn is_fs_alias_constant_member(
+    expr: &Expression,
+    alias_names: &BTreeSet<String>,
+) -> bool {
+    let Expression::Member {
+        object,
+        property,
+        computed: false,
+        ..
+    } = expr
+    else {
+        return false;
+    };
+    let Some(constant) = well_formed_static_name(property) else {
+        return false;
+    };
+    if !matches!(constant, "F_OK" | "R_OK" | "W_OK" | "X_OK") {
+        return false;
+    }
+    matches!(object.as_ref(), Expression::Member {
+        object: fs_object,
+        property: constants_property,
+        computed: false,
+        ..
+    } if matches!(fs_object.as_ref(), Expression::Identifier(alias) if alias_names.contains(alias))
+        && well_formed_static_name(constants_property).is_some_and(|name| name == "constants"))
+}
+
+/// Recursively scan `expr` for a call whose callee satisfies `is_target` — the
+/// shared fs usage-lookahead walker (bd-1xl17.a/.b). Function/arrow and class
+/// bodies and object literals are treated as opaque: a usage buried inside one is
+/// conservatively NOT detected, so the corresponding fs binding/import falls
+/// through to its existing behavior (ambient-authority rejection for the
+/// `require` binding form, or the runtime module load for ESM imports). This is
+/// fail-closed by design — it never widens authority, it only declines to
+/// recognize the fs form in less common syntactic positions.
+pub(super) fn expr_contains_matching_call<F: Fn(&Expression) -> bool>(
+    expr: &Expression,
+    is_target: &F,
+) -> bool {
+    match expr {
+        Expression::New {
+            callee, arguments, ..
+        } => {
+            expr_contains_matching_call(callee, is_target)
+                || arguments
+                    .iter()
+                    .any(|a| expr_contains_matching_call(a, is_target))
+        }
+        Expression::Call { .. }
+        | Expression::OptionalCall { .. }
+        | Expression::Member { .. }
+        | Expression::OptionalMember { .. } => {
+            let mut side_nodes: Vec<&Expression> = Vec::new();
+            let mut current = expr;
+            loop {
+                match current {
+                    Expression::Call {
+                        callee, arguments, ..
+                    }
+                    | Expression::OptionalCall {
+                        callee, arguments, ..
+                    } => {
+                        if is_target(callee) {
+                            return true;
+                        }
+                        for arg in arguments.iter().rev() {
+                            side_nodes.push(arg);
+                        }
+                        current = callee.as_ref();
+                    }
+                    Expression::Member {
+                        object, property, ..
+                    }
+                    | Expression::OptionalMember {
+                        object, property, ..
+                    } => {
+                        side_nodes.push(property.as_ref());
+                        current = object.as_ref();
+                    }
+                    _ => break,
+                }
+            }
+            expr_contains_matching_call(current, is_target)
+                || side_nodes
+                    .into_iter()
+                    .rev()
+                    .any(|node| expr_contains_matching_call(node, is_target))
+        }
+        Expression::Binary { left, right, .. } => {
+            let mut right_nodes: Vec<&Expression> = vec![right.as_ref()];
+            let mut current = left.as_ref();
+            while let Expression::Binary { left, right, .. } = current {
+                right_nodes.push(right.as_ref());
+                current = left.as_ref();
+            }
+            expr_contains_matching_call(current, is_target)
+                || right_nodes
+                    .into_iter()
+                    .rev()
+                    .any(|node| expr_contains_matching_call(node, is_target))
+        }
+        Expression::Assignment { left, right, .. } => {
+            expr_contains_matching_call(left, is_target)
+                || expr_contains_matching_call(right, is_target)
+        }
+        Expression::Unary { argument, .. }
+        | Expression::Await(argument)
+        | Expression::SpreadElement(argument) => expr_contains_matching_call(argument, is_target),
+        Expression::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => {
+            expr_contains_matching_call(test, is_target)
+                || expr_contains_matching_call(consequent, is_target)
+                || expr_contains_matching_call(alternate, is_target)
+        }
+        Expression::Yield {
+            argument: Some(argument),
+            ..
+        } => expr_contains_matching_call(argument, is_target),
+        Expression::ArrayLiteral(elements) => elements
+            .iter()
+            .flatten()
+            .any(|e| expr_contains_matching_call(e, is_target)),
+        Expression::TemplateLiteral { expressions, .. } => expressions
+            .iter()
+            .any(|e| expr_contains_matching_call(e, is_target)),
+        _ => false,
+    }
+}

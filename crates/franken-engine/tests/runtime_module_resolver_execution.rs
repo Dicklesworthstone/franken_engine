@@ -36,8 +36,9 @@ use frankenengine_extension_host::host_effect_journal::{
     HostEffectJournalEntry, InMemoryHostEffectJournal,
 };
 use frankenengine_extension_host::host_io::{
-    HostIoCapability, HostIoControl, HostIoError, HostIoExceptionProvenance, HostIoOutcome,
-    HostIoProvider, HostIoRecorder, HostIoRequest, InMemoryHostIoTranscript, SandboxedHostIo,
+    FsOperation, HostIoCapability, HostIoControl, HostIoError, HostIoExceptionProvenance,
+    HostIoOutcome, HostIoProvider, HostIoRecorder, HostIoRequest, InMemoryHostIoTranscript,
+    SandboxedHostIo,
 };
 use frankenengine_extension_host::process_spawn::{
     ProcessExit, ProcessSpawnCapability, ProcessSpawnError, ProcessSpawnOutcome,
@@ -5638,8 +5639,65 @@ promises.readFile('output.txt', 'utf8').then(function(value) {
             std::fs::read(root.path().join("async.txt")).expect("async output"),
             b"promise bytes"
         );
-        assert_eq!(transcript.len(), 5, "every filesystem effect is recorded");
-        assert_eq!(result.host_effect_transcript.len(), 5);
+        // promises.writeFile uses the owned descriptor protocol (open + write + close)
+        // so flag/flush/abort semantics stay intact across scalar and iterable writes.
+        let recorded = transcript.recorded_entries();
+        assert_eq!(
+            recorded, result.host_effect_transcript,
+            "orchestrator transcript must match recorded host I/O entries ({lane:?})"
+        );
+        let request_summary: Vec<String> = recorded
+            .iter()
+            .map(|(request, outcome)| {
+                assert!(
+                    outcome.is_ok(),
+                    "expected recorded filesystem request {request:?} to succeed ({lane:?})"
+                );
+                match request {
+                    HostIoRequest::FsWrite { path, data } => {
+                        assert_eq!(data, b"native bytes");
+                        format!("write_file:{path}")
+                    }
+                    HostIoRequest::FsRead { path } => format!("read_file:{path}"),
+                    HostIoRequest::FsMeta {
+                        operation: FsOperation::Stat,
+                        path,
+                        ..
+                    } => format!("stat:{path}"),
+                    HostIoRequest::FsMeta {
+                        operation: FsOperation::Open,
+                        path,
+                        ..
+                    } => format!("open:{path}"),
+                    HostIoRequest::FsMeta {
+                        operation: FsOperation::WriteFd,
+                        data,
+                        ..
+                    } => {
+                        assert_eq!(data, b"promise bytes");
+                        "write_fd".to_string()
+                    }
+                    HostIoRequest::FsMeta {
+                        operation: FsOperation::CloseFd,
+                        ..
+                    } => "close_fd".to_string(),
+                    other => panic!("unexpected recorded host I/O request: {other:?}"),
+                }
+            })
+            .collect();
+        assert_eq!(
+            request_summary,
+            [
+                "write_file:output.txt",
+                "read_file:input.txt",
+                "stat:output.txt",
+                "read_file:output.txt",
+                "open:async.txt",
+                "write_fd",
+                "close_fd",
+            ],
+            "every filesystem effect is recorded in exact order ({lane:?})"
+        );
     }
 }
 

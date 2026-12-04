@@ -6966,65 +6966,128 @@ import('path').then(function(again) {
 fn delivered_path_esm_snapshots_fixed_names_after_prior_commonjs_mutations() {
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         let resolver = Arc::new(
-            OpaqueResolver::new(vec![(
-                "entry.cjs",
-                definition(
-                    ModuleSyntax::CommonJs,
-                    r#"
+            OpaqueResolver::new(vec![
+                (
+                    "setup.cjs",
+                    definition(
+                        ModuleSyntax::CommonJs,
+                        r#"
 const path = require('path');
 const windows = require('path/win32');
 let getters = 0;
-path.join = function() { return 'before import'; };
+const beforeJoin = function() { return 'before import'; };
+path.join = beforeJoin;
 Object.defineProperty(path, 'basename', {
     get: function() { getters++; return 'snapshot'; },
     configurable: true, enumerable: true
 });
 delete path.dirname;
 path.added = 42;
+module.exports = {
+    path,
+    windows,
+    beforeJoin,
+    getGetters() { return getters; },
+    setAfterJoin() {
+        path.join = function() { return 'after import'; };
+    },
+    assertEqual(actual, expected, label) {
+        if (actual !== expected) {
+            throw new Error(label + ': expected ' + expected + ', got ' + actual);
+        }
+    },
+    markDone() {
+        console.log('done');
+    },
+};
+"#,
+                    ),
+                ),
+                (
+                    "entry.cjs",
+                    definition(
+                        ModuleSyntax::CommonJs,
+                        r#"
+const setup = require('./setup.cjs');
 import('node:path').then(function(first) {
-    console.log(first.default === path, first.join === path.join,
-        first.basename, first.dirname === undefined, 'added' in first, getters);
-    path.join = function() { return 'after import'; };
-    console.log(first.join('x'), first.default.join('x'));
+    setup.assertEqual(first.default === setup.path, true, 'first.default');
+    setup.assertEqual(first.join === setup.beforeJoin, true, 'first.join');
+    setup.assertEqual(first.basename, 'snapshot', 'first.basename');
+    setup.assertEqual(first.dirname === undefined, true, 'first.dirname');
+    setup.assertEqual('added' in first, false, 'added in first');
+    setup.assertEqual(setup.getGetters(), 1, 'getters after first');
+    setup.setAfterJoin();
+    setup.assertEqual(first.join('x'), 'before import', 'first.join after mutation');
+    setup.assertEqual(first.default.join('x'), 'after import', 'default.join after mutation');
     return import('path/posix').then(function(second) {
-        console.log(second === first, second.default === first.default,
-            second.join('x'), getters);
+        setup.assertEqual(second === first, false, 'second !== first');
+        setup.assertEqual(second.default === first.default, true, 'second.default');
+        setup.assertEqual(second.join('x'), 'after import', 'second.join');
+        setup.assertEqual(setup.getGetters(), 2, 'getters after second');
         return import('node:path/posix').then(function(alias) {
-            console.log(alias === second, getters);
+            setup.assertEqual(alias === second, true, 'alias === second');
+            setup.assertEqual(setup.getGetters(), 2, 'getters after alias');
             return import('path').then(function(cached) {
-                console.log(cached === first, cached.join('x'), getters);
+                setup.assertEqual(cached === first, true, 'cached === first');
+                setup.assertEqual(cached.join('x'), 'before import', 'cached.join');
+                setup.assertEqual(setup.getGetters(), 2, 'getters after cached');
                 return import('node:path/win32').then(function(win) {
-                    console.log(win.default === windows, win.posix === path,
-                        win.win32 === windows, win.resolve('C:\\base', '..', 'out'));
+                    setup.assertEqual(win.default === setup.windows, true, 'win.default');
+                    setup.assertEqual(win.posix === setup.path, true, 'win.posix');
+                    setup.assertEqual(win.win32 === setup.windows, true, 'win.win32');
+                    setup.assertEqual(
+                        win.resolve('C:\\base', '..', 'out'),
+                        'C:\\out',
+                        'win.resolve'
+                    );
+                    setup.markDone();
                 });
             });
         });
     });
 });
 "#,
+                    )
+                    .with_dependency(ModuleDependency::new("./setup.cjs", ImportStyle::Require)),
                 ),
-            )])
+            ])
             .with_native_builtins(),
         );
         let source = entry(&resolver, "entry.cjs", ModuleSyntax::CommonJs);
-        let installed = ExecutionModuleResolver::new(
-            &source.module.record.id,
-            resolver,
-            Arc::new(AllowAllPolicy),
-        );
+        let policy = Arc::new(RecordingPolicy {
+            allow_native_builtins: true,
+            ..RecordingPolicy::default()
+        });
+        let installed =
+            ExecutionModuleResolver::new(&source.module.record.id, resolver, policy.clone());
         let result = orchestrator(lane, ModuleSyntax::CommonJs)
             .execute_resolved_entry_with_resolver(&package(), &source, installed)
             .expect("each native Path facade snapshots the supported properties once");
         assert_eq!(
             lines(&result),
+            ["done"],
+            "{lane:?}: innermost dynamic import callback must complete"
+        );
+        let requested: Vec<String> = policy
+            .requests
+            .lock()
+            .expect("policy log")
+            .iter()
+            .map(|(request, _)| request.specifier.clone())
+            .collect();
+        assert_eq!(
+            requested,
             [
-                "true true snapshot true false 1",
-                "before import after import",
-                "false true after import 2",
-                "true 2",
-                "true before import 2",
-                "true true true C:\\out",
-            ]
+                "./setup.cjs",
+                "path",
+                "path/win32",
+                "node:path",
+                "path/posix",
+                "node:path/posix",
+                "path",
+                "node:path/win32",
+            ],
+            "{lane:?}: full nested dynamic import chain must run to completion"
         );
     }
 }
@@ -7033,11 +7096,12 @@ import('node:path').then(function(first) {
 fn delivered_path_esm_failed_snapshot_preserves_the_thrown_object() {
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         let resolver = Arc::new(
-            OpaqueResolver::new(vec![(
-                "entry.cjs",
-                definition(
-                    ModuleSyntax::CommonJs,
-                    r#"
+            OpaqueResolver::new(vec![
+                (
+                    "setup.cjs",
+                    definition(
+                        ModuleSyntax::CommonJs,
+                        r#"
 const path = require('path');
 const originalBasename = path.basename;
 const marker = { message: 'namespace getter' };
@@ -7046,45 +7110,99 @@ Object.defineProperty(path, 'basename', {
     get: function() { getters++; throw marker; },
     configurable: true, enumerable: true
 });
+module.exports = {
+    path,
+    marker,
+    getGetters() { return getters; },
+    restoreBasename() {
+        Object.defineProperty(path, 'basename', {
+            value: originalBasename,
+            writable: true, configurable: true, enumerable: true
+        });
+    },
+    assertEqual(actual, expected, label) {
+        if (actual !== expected) {
+            throw new Error(label + ': expected ' + expected + ', got ' + actual);
+        }
+    },
+    markDone() {
+        console.log('done');
+    },
+};
+"#,
+                    ),
+                ),
+                (
+                    "entry.cjs",
+                    definition(
+                        ModuleSyntax::CommonJs,
+                        r#"
+const setup = require('./setup.cjs');
 import('node:path').then(function() {
-    console.log('unexpected success');
+    setup.assertEqual(false, true, 'unexpected success');
 }, function(first) {
-    console.log('rejected', first === marker, getters, typeof require('path').join);
-    Object.defineProperty(path, 'basename', {
-        value: originalBasename,
-        writable: true, configurable: true, enumerable: true
-    });
+    setup.assertEqual(first === setup.marker, true, 'first === marker');
+    setup.assertEqual(setup.getGetters(), 1, 'getters after first failure');
+    setup.assertEqual(typeof require('path').join, 'function', 'cjs path.join intact');
+    setup.restoreBasename();
     return import('path').then(function() {
-        console.log('unexpected retry');
+        setup.assertEqual(false, true, 'unexpected retry');
     }, function(second) {
-        console.log('cached rejection', second === marker, second === first,
-            getters, require('node:path') === path);
+        setup.assertEqual(second === setup.marker, true, 'second === marker');
+        setup.assertEqual(second === first, true, 'second === first');
+        setup.assertEqual(setup.getGetters(), 1, 'getters unchanged on cached rejection');
+        setup.assertEqual(require('node:path') === setup.path, true, 'cjs node:path identity');
         return import('path/posix').then(function(posix) {
-            console.log(posix.default === path, posix.basename('/root/child'), getters);
+            setup.assertEqual(posix.default === setup.path, true, 'posix.default');
+            setup.assertEqual(posix.basename('/root/child'), 'child', 'posix.basename');
+            setup.assertEqual(setup.getGetters(), 1, 'getters after posix');
+            setup.markDone();
         });
     });
 });
 "#,
+                    )
+                    .with_dependency(ModuleDependency::new("./setup.cjs", ImportStyle::Require)),
                 ),
-            )])
+            ])
             .with_native_builtins(),
         );
         let source = entry(&resolver, "entry.cjs", ModuleSyntax::CommonJs);
-        let installed = ExecutionModuleResolver::new(
-            &source.module.record.id,
-            resolver,
-            Arc::new(AllowAllPolicy),
-        );
+        let policy = Arc::new(RecordingPolicy {
+            allow_native_builtins: true,
+            ..RecordingPolicy::default()
+        });
+        let installed =
+            ExecutionModuleResolver::new(&source.module.record.id, resolver, policy.clone());
         let result = orchestrator(lane, ModuleSyntax::CommonJs)
             .execute_resolved_entry_with_resolver(&package(), &source, installed)
-            .expect("the failed native facade rethrows the original value without poisoning CJS or Posix");
+            .expect(
+                "the failed native facade rethrows the original value without poisoning CJS or Posix",
+            );
         assert_eq!(
             lines(&result),
+            ["done"],
+            "{lane:?}: innermost posix follow-up callback must complete"
+        );
+        let requested: Vec<String> = policy
+            .requests
+            .lock()
+            .expect("policy log")
+            .iter()
+            .map(|(request, _)| request.specifier.clone())
+            .collect();
+        assert_eq!(
+            requested,
             [
-                "rejected true 1 function",
-                "cached rejection true true 1 true",
-                "true child 1",
-            ]
+                "./setup.cjs",
+                "path",
+                "node:path",
+                "path",
+                "path",
+                "node:path",
+                "path/posix",
+            ],
+            "{lane:?}: failure, cached retry, and posix follow-up must all run"
         );
     }
 }
@@ -7093,63 +7211,129 @@ import('node:path').then(function() {
 fn delivered_path_esm_reentrant_imports_wait_for_the_initial_snapshot() {
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         let resolver = Arc::new(
-            OpaqueResolver::new(vec![(
-                "entry.cjs",
-                definition(
-                    ModuleSyntax::CommonJs,
-                    r#"
+            OpaqueResolver::new(vec![
+                (
+                    "setup.cjs",
+                    definition(
+                        ModuleSyntax::CommonJs,
+                        r#"
 const path = require('path');
 const originalBasename = path.basename;
 const marker = { message: 'recursive namespace getter' };
 let getters = 0;
 let nested;
-Object.defineProperty(path, 'basename', {
-    get: function() {
-        getters++;
-        nested = import('node:path');
-        return originalBasename;
-    },
-    configurable: true, enumerable: true
-});
-import('path').then(function(first) {
-    return nested.then(function(second) {
-        console.log(first === second, second.default === path,
-            second.basename === originalBasename, getters);
+module.exports = {
+    path,
+    originalBasename,
+    marker,
+    getGetters() { return getters; },
+    getNested() { return nested; },
+    installSuccessGetter(triggerNested) {
         Object.defineProperty(path, 'basename', {
             get: function() {
                 getters++;
-                nested = import('node:path/posix');
+                nested = triggerNested();
+                return originalBasename;
+            },
+            configurable: true, enumerable: true
+        });
+    },
+    installFailureGetter(triggerNested) {
+        Object.defineProperty(path, 'basename', {
+            get: function() {
+                getters++;
+                nested = triggerNested();
                 throw marker;
             },
             configurable: true, enumerable: true
         });
+    },
+    assertEqual(actual, expected, label) {
+        if (actual !== expected) {
+            throw new Error(label + ': expected ' + expected + ', got ' + actual);
+        }
+    },
+    markDone() {
+        console.log('done');
+    },
+};
+"#,
+                    ),
+                ),
+                (
+                    "entry.cjs",
+                    definition(
+                        ModuleSyntax::CommonJs,
+                        r#"
+const setup = require('./setup.cjs');
+setup.installSuccessGetter(function() {
+    return import('node:path');
+});
+import('path').then(function(first) {
+    return setup.getNested().then(function(second) {
+        setup.assertEqual(first === second, true, 'first === second');
+        setup.assertEqual(second.default === setup.path, true, 'second.default');
+        setup.assertEqual(second.basename === setup.originalBasename, true, 'second.basename');
+        setup.assertEqual(setup.getGetters(), 1, 'getters after reentrant success');
+        setup.installFailureGetter(function() {
+            return import('node:path/posix');
+        });
         return import('path/posix').then(function() {
-            console.log('unexpected outer success');
+            setup.assertEqual(false, true, 'unexpected outer success');
         }, function(outerError) {
-            return nested.then(function() {
-                console.log('unexpected inner success');
+            return setup.getNested().then(function() {
+                setup.assertEqual(false, true, 'unexpected inner success');
             }, function(innerError) {
-                console.log(outerError === marker, innerError === marker,
-                    innerError === outerError, getters);
+                setup.assertEqual(outerError === setup.marker, true, 'outerError === marker');
+                setup.assertEqual(innerError === setup.marker, true, 'innerError === marker');
+                setup.assertEqual(innerError === outerError, true, 'innerError === outerError');
+                setup.assertEqual(setup.getGetters(), 2, 'getters after reentrant failure');
+                setup.markDone();
             });
         });
     });
 });
 "#,
+                    )
+                    .with_dependency(ModuleDependency::new("./setup.cjs", ImportStyle::Require)),
                 ),
-            )])
+            ])
             .with_native_builtins(),
         );
         let source = entry(&resolver, "entry.cjs", ModuleSyntax::CommonJs);
-        let installed = ExecutionModuleResolver::new(
-            &source.module.record.id,
-            resolver,
-            Arc::new(AllowAllPolicy),
-        );
+        let policy = Arc::new(RecordingPolicy {
+            allow_native_builtins: true,
+            ..RecordingPolicy::default()
+        });
+        let installed =
+            ExecutionModuleResolver::new(&source.module.record.id, resolver, policy.clone());
         let result = orchestrator(lane, ModuleSyntax::CommonJs)
             .execute_resolved_entry_with_resolver(&package(), &source, installed)
             .expect("recursive native imports settle only after the original facade initializes");
-        assert_eq!(lines(&result), ["true true true 1", "true true true 2"]);
+        assert_eq!(
+            lines(&result),
+            ["done"],
+            "{lane:?}: innermost reentrant failure callback must complete"
+        );
+        let requested: Vec<String> = policy
+            .requests
+            .lock()
+            .expect("policy log")
+            .iter()
+            .map(|(request, _)| request.specifier.clone())
+            .collect();
+        assert_eq!(
+            requested,
+            [
+                "./setup.cjs",
+                "path",
+                "path",
+                "node:path",
+                "path/posix",
+                "node:path/posix",
+            ],
+            "{lane:?}: both reentrant success and failure import chains must execute"
+        );
     }
 }
 

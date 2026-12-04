@@ -18531,6 +18531,7 @@ impl InterpreterCore {
             // property lookup (bd-1piai) rather than static HostCall ops; keep
             // their live capability and guardplane boundary aligned with direct
             // hostcall dispatch without double-counting HostCall instructions.
+            BuiltinFunctionKind::DateConstructor => "builtin:Date",
             BuiltinFunctionKind::DateNow => "builtin:DateNow",
             BuiltinFunctionKind::PerformanceNow => "builtin:PerformanceNow",
             BuiltinFunctionKind::MathRandom => "builtin:MathRandom",

@@ -17365,6 +17365,12 @@ impl InterpreterCore {
                                 )?
                             }
                             _ if builtin.kind == BuiltinFunctionKind::DateConstructor => {
+                                let instruction_index = u32::try_from(self.ip).unwrap_or(u32::MAX);
+                                check_hostcall_capability_gate(
+                                    self,
+                                    "builtin:Date",
+                                    instruction_index,
+                                )?;
                                 self.dispatch_builtin_hostcall("builtin:Date", args, Some(module))?
                             }
                             Some(name) if Self::buffer_family_constructor(name) => self

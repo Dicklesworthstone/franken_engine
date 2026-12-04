@@ -409,6 +409,12 @@ fn direct_console_hostcall_still_has_one_live_decision_bd_9vouw_7() {
 #[test]
 fn clock_and_random_value_calls_require_builtin_authority_in_both_lanes() {
     let cases = [
+        ("builtin:Date", "Date();"),
+        ("builtin:Date", "const D = Date; D();"),
+        ("builtin:Date", "Date.call(null);"),
+        ("builtin:Date", "new Date();"),
+        ("builtin:Date", "new Date(0);"),
+        ("builtin:Date", "class MyDate extends Date {} new MyDate();"),
         ("builtin:DateNow", "Date.now();"),
         ("builtin:DateNow", "const now = Date.now; now();"),
         ("builtin:DateNow", "Date.now.call(null);"),
@@ -482,5 +488,32 @@ fn clock_and_random_value_calls_require_builtin_authority_in_both_lanes() {
             assert_ne!(decision.action, HookAction::Allow);
             assert_eq!(result.result.requested_hook_action, Some(decision.action));
         }
+    }
+
+    let reflect_date = lower("Reflect.construct(Date, []);");
+    assert_value_path(&reflect_date, "builtin:Date");
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let allowed = execute(&reflect_date, lane, None, None);
+        let result = allowed
+            .result
+            .expect("authorized Reflect.construct(Date, []) completes");
+        assert_eq!(
+            result
+                .result
+                .hostcall_decisions
+                .iter()
+                .filter(|decision| decision.capability.0 == "builtin:Date" && decision.allowed)
+                .count(),
+            1,
+            "Reflect.construct(Date, []) must cross builtin:Date gate once on {lane:?}"
+        );
+
+        let contained = execute(&reflect_date, lane, None, Some("builtin:Date"));
+        let result = contained
+            .result
+            .expect("witness-denied Reflect.construct(Date, []) produces structured containment");
+        let decision = only_decision(&contained.adapter, "builtin:Date");
+        assert_ne!(decision.action, HookAction::Allow);
+        assert_eq!(result.result.requested_hook_action, Some(decision.action));
     }
 }

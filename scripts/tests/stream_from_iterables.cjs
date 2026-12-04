@@ -146,6 +146,39 @@ test('candidate: synchronous next cancellation stops before observing its result
   r = candidate.Readable.from(source); const observed = observe(r, t); r.resume();
   await observed.closed; assert.equal(reads, 0); assert.equal(calls, 1); assert.equal(observed.errors[0], reason);
 });
+test('candidate: synchronous value.then getter destroying stream prevents push and re-await', bounded, async t => {
+  for (const returnThenable of [false, true]) {
+    let r, pushes = 0, thenReads = 0, thenInvocations = 0;
+    const reason = new Error('destroyed in then getter');
+    const source = {
+      [Symbol.iterator]() { return this; },
+      next() {
+        return {
+          done: false,
+          value: {
+            get then() {
+              thenReads++;
+              r.destroy(reason);
+              return returnThenable
+                ? function (resolve) { thenInvocations++; resolve('late'); }
+                : undefined;
+            }
+          }
+        };
+      },
+      return() { return { done: true }; }
+    };
+    r = candidate.Readable.from(source); const observed = observe(r, t);
+    const push = r.push; r.push = function (chunk) { pushes++; return push.call(this, chunk); };
+    r.resume();
+    await observed.closed;
+    await tick();
+    assert.equal(pushes, 0);
+    assert.equal(thenReads, 1);
+    assert.equal(thenInvocations, 0);
+    assert.equal(observed.errors[0], reason);
+  }
+});
 test('candidate: an admitted pending value is observed but never pushed after cancellation', bounded, async t => {
   for (const reject of [false, true]) {
     const value = deferred(); let pushes = 0, calls = 0;

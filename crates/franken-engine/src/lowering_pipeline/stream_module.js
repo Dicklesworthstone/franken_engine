@@ -7,7 +7,7 @@
   const EventEmitter = __franken_stream_events;
   const StringDecoder = __franken_stream_string_decoder.StringDecoder;
   // process.nextTick's queue, through an intrinsic that is only ever called.
-  function nextTick(callback, a, b, c) {
+  function nextTick(callback, a, b, c, d) {
     const argc = arguments.length;
     if (argc === 1) {
       __franken_stream_next_tick(callback);
@@ -17,6 +17,8 @@
       __franken_stream_next_tick(function () { callback(a, b); });
     } else if (argc === 4) {
       __franken_stream_next_tick(function () { callback(a, b, c); });
+    } else if (argc === 5) {
+      __franken_stream_next_tick(function () { callback(a, b, c, d); });
     } else {
       const args = Array.prototype.slice.call(arguments, 1);
       __franken_stream_next_tick(function () {
@@ -558,10 +560,7 @@
     this.index += 1;
     if (this.index === this.chunks.length) this.index = 0;
     this.length -= 1;
-    if (this.length === 0) {
-      if (this.chunks.length > 8) this.clear();
-      else this.index = 0;
-    }
+    if (this.length === 0) this.clear();
     return chunk;
   };
   BufferList.prototype.clear = function () {
@@ -1458,19 +1457,36 @@
       while (!stopped && !(readableState ? readableState.destroyed : readable.destroyed)) {
         try {
           const step = iterator.next();
-          if (stopped || (readableState ? readableState.destroyed : readable.destroyed)) return;
+          if (stopped || (readableState ? readableState.destroyed : readable.destroyed)) {
+            reading = false;
+            return;
+          }
           if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
             throw makeError(TypeError, 'ERR_INVALID_RETURN_VALUE',
               'Expected an object from iterator.next()');
           }
           const done = step.done;
-          if (stopped || (readableState ? readableState.destroyed : readable.destroyed)) return;
+          if (stopped || (readableState ? readableState.destroyed : readable.destroyed)) {
+            reading = false;
+            return;
+          }
           if (done) { readable.push(null); return; }
           const value = step.value;
-          if (stopped || (readableState ? readableState.destroyed : readable.destroyed)) return;
-          if (value && typeof value.then === 'function') {
-            settleValue(value);
+          if (stopped || (readableState ? readableState.destroyed : readable.destroyed)) {
+            reading = false;
             return;
+          }
+          if (value) {
+            const then = value.then;
+            // Observing value.then can synchronously destroy the stream.
+            if (stopped || (readableState ? readableState.destroyed : readable.destroyed)) {
+              reading = false;
+              return;
+            }
+            if (typeof then === 'function') {
+              settleValue(value);
+              return;
+            }
           }
           if (value === null) throw errors.nullValues();
           const more = readable.push(value);
@@ -1481,6 +1497,7 @@
           }
         } catch (error) { failed(error); return; }
       }
+      reading = false;
     }
     async function settleValue(value) {
       try {

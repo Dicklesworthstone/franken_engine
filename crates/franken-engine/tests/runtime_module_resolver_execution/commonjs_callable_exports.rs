@@ -37,11 +37,25 @@ fn shared_node_callable_export_fixtures_execute_in_both_profiles() {
                 .collect();
             let resolver = Arc::new(OpaqueResolver::new(modules).with_native_builtins());
             let source = entry(&resolver, "entry.mjs", ModuleSyntax::EsModule);
+            let locations: BTreeMap<_, _> = fixture
+                .files
+                .keys()
+                .map(|name| {
+                    (
+                        format!("{ID_PREFIX}{ROOT}/{name}"),
+                        ModuleSourceLocation {
+                            filename: PathBuf::from(format!("{ROOT}/{name}")),
+                            url: format!("file://{ROOT}/{name}"),
+                        },
+                    )
+                })
+                .collect();
             let installed = ExecutionModuleResolver::new(
                 &source.module.record.id,
                 resolver,
                 Arc::new(AllowAllPolicy),
-            );
+            )
+            .with_source_locations(locations);
             let result = orchestrator(lane, ModuleSyntax::EsModule)
                 .execute_resolved_entry_with_resolver(&package(), &source, installed)
                 .unwrap_or_else(|error| panic!("{lane:?} {}: {error}", fixture.name));
@@ -138,10 +152,16 @@ import('./dep.cjs').then(
 #[test]
 fn callable_snapshot_preserves_stored_getter_and_swallowed_throw_provenance() {
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
-        for setup in [
-            "fn.value = selected;",
-            "Object.defineProperty(fn, 'value', { get() { if (selected) return 'argument'; return 'argument'; } });",
-            "Object.defineProperty(fn, 'value', { get() { throw selected; } });",
+        for (setup, expected_public) in [
+            ("fn.value = selected;", "argument"),
+            (
+                "Object.defineProperty(fn, 'value', { get() { if (selected) return 'argument'; return 'argument'; } });",
+                "argument",
+            ),
+            (
+                "Object.defineProperty(fn, 'value', { get() { throw selected; } });",
+                "undefined",
+            ),
         ] {
             for classified in [false, true] {
                 let selected = if classified {
@@ -149,13 +169,19 @@ fn callable_snapshot_preserves_stored_getter_and_swallowed_throw_provenance() {
                 } else {
                     "'argument'"
                 };
+                // Non-native `import('./dep.cjs')` floors the namespace at
+                // `Label::Internal`; use the native `require('console')` sink
+                // (`Internal` clearance, zero embedded JS overhead) so the
+                // public control logs cleanly while `Secret` provenance from
+                // `randomUUID()` is dynamically blocked before any console
+                // output is recorded.
                 let program = format!(
                     r#"
 const fn = require('./dep.cjs');
-const cp = require('child_process');
+const out = require('console');
 const selected = {selected};
 {setup}
-import('./dep.cjs').then(ns => cp.execFileSync('tool', [String(ns.value)]));
+import('./dep.cjs').then(ns => out.log(String(ns.value)));
 "#
                 );
                 let resolver = Arc::new(
@@ -177,47 +203,49 @@ import('./dep.cjs').then(ns => cp.execFileSync('tool', [String(ns.value)]));
                     resolver,
                     Arc::new(AllowAllPolicy),
                 );
-                let provider = Arc::new(RecordingModuleProcess::default());
+                let root = tempfile::tempdir().expect("provider root");
+                let transcript = Arc::new(InMemoryHostIoTranscript::recording());
                 let mut engine = orchestrator(lane, ModuleSyntax::CommonJs);
-                engine.set_process_spawn(
-                    provider.clone(),
-                    Arc::new(InMemoryHostEffectJournal::recording()),
-                    module_process_authority(),
+                engine.set_host_io(
+                    Arc::new(SandboxedHostIo::with_root(root.path()).expect("real provider")),
+                    Some(transcript.clone()),
                 );
                 let mut execution = package();
-                execution
-                    .capabilities
-                    .extend(["process_spawn".into(), "random_read".into()]);
+                execution.capabilities.push("random_read".into());
                 let result =
                     engine.execute_resolved_entry_with_resolver(&execution, &source, installed);
+                let entries = transcript.recorded_entries();
                 if classified {
                     let error = result.expect_err(
                         "callable export snapshots must not launder classified observations",
                     );
                     assert!(
-                        provider.requests.lock().expect("process log").is_empty(),
-                        "{lane:?}: {setup}: {error}"
+                        engine.last_failed_console_output().is_empty(),
+                        "{lane:?}: {setup}: refused flow must not emit console output ({error})"
                     );
-                    match engine.last_failed_host_effect_journal() {
-                        [
-                            HostEffectJournalEntry::ProcessSpawn {
-                                outcome: Err(ProcessSpawnError::FlowPolicyBlocked),
-                                ..
-                            },
-                        ] => {}
-                        [] if error.to_string().contains("bounded-import contract") => {}
-                        entries => panic!(
-                            "{lane:?}: {setup}: expected an IFC refusal, got {error}; {entries:?}"
-                        ),
-                    }
+                    assert!(
+                        matches!(
+                            error.primary_error(),
+                            OrchestratorError::Interpreter(
+                                InterpreterError::CapabilityDenied { capability }
+                            ) if capability == "console:log:confidentiality"
+                        ) || error.to_string().contains("bounded-import contract"),
+                        "{lane:?}: {setup}: expected console:log:confidentiality IFC refusal, got {error}; {entries:?}"
+                    );
+                    assert!(
+                        entries
+                            .iter()
+                            .any(|(req, _)| matches!(req, HostIoRequest::RandomRead { .. })),
+                        "{lane:?}: {setup}: classified source must actually execute at runtime ({entries:?})"
+                    );
                 } else {
-                    result.unwrap_or_else(|error| {
+                    let result = result.unwrap_or_else(|error| {
                         panic!("{lane:?}: public control {setup}: {error}")
                     });
                     assert_eq!(
-                        provider.requests.lock().expect("process log").len(),
-                        1,
-                        "{lane:?}: the public control must reach the same native sink"
+                        lines(&result),
+                        [expected_public],
+                        "{lane:?}: public control emitted wrong value for {setup}"
                     );
                 }
             }

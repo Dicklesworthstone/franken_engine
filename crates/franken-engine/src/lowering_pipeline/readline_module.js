@@ -6,7 +6,9 @@
   const E = __franken_readline_events;
   const Decoder = __franken_readline_decoder.StringDecoder;
   const apply = Reflect.apply;
-  const call = Function.prototype.call;
+  const call = apply.call;
+  const callFn = call.bind(call);
+  const initEmitter = call.bind(E);
   const create = Object.create;
   const define = Object.defineProperty;
   const setPrototype = Object.setPrototypeOf;
@@ -110,7 +112,6 @@
     } catch (e) { dispose(); throw e; }
     return dispose;
   }
-  function queue() { const q = create(null); q.head = undefined; q.tail = undefined; return q; }
   function append(q, value) {
     const node = create(null); node.value = value; node.next = undefined;
     if (q.tail === undefined) q.head = node; else q.tail.next = node;
@@ -129,7 +130,10 @@
     return setPrototype([], null);
   }
   function fragments() {
-    const q = queue(); q.pending = fragmentParts(); q.units = 0; return q;
+    const q = create(null);
+    q.head = undefined; q.tail = undefined;
+    q.pending = setPrototype([], null); q.units = 0;
+    return q;
   }
   function flushFragments(q) {
     const pending = q.pending;
@@ -160,27 +164,6 @@
     while (q.head !== undefined) parts[parts.length] = take(q);
     return join(parts, '');
   }
-  function validate(input, output, completer, terminal) {
-    let o;
-    if (input !== null && typeof input === 'object' && typeof input.on !== 'function') {
-      o = input; input = o.input; output = o.output; terminal = o.terminal;
-    } else o = create(null);
-    if (input === null || input === undefined || typeof input.on !== 'function' ||
-        typeof input.removeListener !== 'function' || typeof input.resume !== 'function' ||
-        typeof input.pause !== 'function') throw invalid('input');
-    if (output !== undefined && output !== null && typeof output.write !== 'function') throw invalid('output');
-    if (terminal === undefined) terminal = output && output.isTTY;
-    // Do not silently provide line splitting when the caller requested TTY
-    // key handling, cursor state, raw mode and history ownership.
-    if (terminal) throw unsupported();
-    const delay = o.crlfDelay === undefined ? 100 : +o.crlfDelay;
-    const result = create(null);
-    result.input = input; result.output = output;
-    result.prompt = o.prompt === undefined ? '> ' : asString(o.prompt);
-    result.delay = delay >= 100 ? delay : 100;
-    result.signal = signal(o.signal);
-    return result;
-  }
   function clearQuestion(s) {
     const q = s.question;
     s.question = undefined;
@@ -192,7 +175,7 @@
       if (s.question.signal !== undefined && signalAborted(s.question.signal)) s.question.onAbort();
       if (s.question !== undefined) {
         const q = clearQuestion(s);
-        apply(q.answer, undefined, [value]);
+        callFn(q.answer, undefined, value);
         return;
       }
     }
@@ -221,45 +204,60 @@
         append(q, piece);
       } else {
         const pending = q.pending;
-        pending[pending.length] = piece;
+        const n = pending.length;
+        pending[n] = piece;
         q.units += piece.length;
-        if (pending.length >= 64 || q.units >= 16384) flushFragments(q);
+        if (n >= 63 || q.units >= 16384) flushFragments(q);
       }
       return;
     }
     // Keep the first completed line inline. Only multi-line chunks need a
     // publication list, and that private list has no inherited indexed hooks.
-    let firstLine, lines;
+    let firstLine, lines, lineCount = 0;
     const q = s.fragments;
     let hasFragments = q.head !== undefined || q.pending.length !== 0;
-    while (lf !== -1 || cr !== -1) {
-      let at = lf === -1 || (cr !== -1 && cr < lf) ? cr : lf;
-      const carriage = at === cr;
-      let line;
-      if (!hasFragments) {
-        // A complete line in this chunk needs no fragment node, batch join
-        // or replacement scratch array. Slicing still preserves exact UTF-16.
-        line = at === start ? '' : slice(text, start, at);
-      } else {
-        if (at > start) appendFragment(q, slice(text, start, at));
-        line = joinFragments(q);
-        hasFragments = false;
+    if (cr === -1 && !hasFragments) {
+      firstLine = lf === start ? '' : slice(text, start, lf);
+      start = lf + 1;
+      lf = indexOf(text, '\n', start);
+      if (lf !== -1) {
+        lines = fragmentParts();
+        do {
+          lines[lineCount++] = lf === start ? '' : slice(text, start, lf);
+          start = lf + 1;
+          lf = indexOf(text, '\n', start);
+        } while (lf !== -1);
       }
-      if (firstLine === undefined) firstLine = line;
-      else {
-        if (lines === undefined) lines = fragmentParts();
-        lines[lines.length] = line;
-      }
-      if (carriage) {
-        if (lf === at + 1) at++;
-        else if (at + 1 === text.length) {
-          s.afterCR = true;
-          if (s.delay !== Infinity) s.crTime = now();
+    } else {
+      while (lf !== -1 || cr !== -1) {
+        let at = lf === -1 || (cr !== -1 && cr < lf) ? cr : lf;
+        const carriage = at === cr;
+        let line;
+        if (!hasFragments) {
+          // A complete line in this chunk needs no fragment node, batch join
+          // or replacement scratch array. Slicing still preserves exact UTF-16.
+          line = at === start ? '' : slice(text, start, at);
+        } else {
+          if (at > start) appendFragment(q, slice(text, start, at));
+          line = joinFragments(q);
+          hasFragments = false;
         }
+        if (firstLine === undefined) firstLine = line;
+        else {
+          if (lines === undefined) lines = fragmentParts();
+          lines[lineCount++] = line;
+        }
+        if (carriage) {
+          if (lf === at + 1) at++;
+          else if (at + 1 === text.length) {
+            s.afterCR = true;
+            if (s.delay !== Infinity) s.crTime = now();
+          }
+        }
+        start = at + 1;
+        if (lf !== -1 && lf < start) lf = indexOf(text, '\n', start);
+        if (cr !== -1 && cr < start) cr = indexOf(text, '\r', start);
       }
-      start = at + 1;
-      if (lf !== -1 && lf < start) lf = indexOf(text, '\n', start);
-      if (cr !== -1 && cr < start) cr = indexOf(text, '\r', start);
     }
     if (start < text.length) appendFragment(q, start === 0 ? text : slice(text, start));
     // close()/pause() in a line listener do not discard other complete lines
@@ -270,91 +268,114 @@
       if (s.question === undefined) emit(rl, 'line', line);
       else publish(rl, s, line);
     }
-    for (let i = 0; lines !== undefined && i < lines.length; i++) {
-      const line = lines[i];
-      // Release each consumed string before guest code runs, as take() did.
-      // Do not shift the remaining entries or keep prior lines alive on reentry.
-      lines[i] = undefined;
-      if (s.question === undefined) emit(rl, 'line', line);
-      else publish(rl, s, line);
+    if (lines !== undefined) {
+      for (let i = 0; i < lineCount; i++) {
+        const line = lines[i];
+        // Release each consumed string before guest code runs, as take() did.
+        // Do not shift the remaining entries or keep prior lines alive on reentry.
+        lines[i] = undefined;
+        if (s.question === undefined) emit(rl, 'line', line);
+        else publish(rl, s, line);
+      }
     }
   }
   function Interface(input, output, completer, terminal) {
     if (!(this instanceof Interface)) return new Interface(input, output, completer, terminal);
-    const config = validate(input, output, completer, terminal);
-    apply(E, this, []);
+    let delayRaw, promptRaw, signalRaw;
+    if (input !== null && typeof input === 'object' && typeof input.on !== 'function') {
+      const o = input;
+      input = o.input; output = o.output; terminal = o.terminal;
+      delayRaw = o.crlfDelay; promptRaw = o.prompt; signalRaw = o.signal;
+    }
+    if (input === null || input === undefined || typeof input.on !== 'function' ||
+        typeof input.removeListener !== 'function' || typeof input.resume !== 'function' ||
+        typeof input.pause !== 'function') throw invalid('input');
+    if (output !== undefined && output !== null && typeof output.write !== 'function') throw invalid('output');
+    if (terminal === undefined) terminal = output && output.isTTY;
+    // Do not silently provide line splitting when the caller requested TTY
+    // key handling, cursor state, raw mode and history ownership.
+    if (terminal) throw unsupported();
+    const delay = delayRaw === undefined ? 100 : +delayRaw;
+    const promptText = promptRaw === undefined ? '> ' : asString(promptRaw);
+    const sig = signal(signalRaw);
+    initEmitter(this);
     const rl = this, s = create(null);
-    const removers = fragmentParts();
-    s.fragments = fragments(); s.decoder = undefined; s.afterCR = false; s.crTime = 0;
-    s.delay = config.delay; s.prompt = config.prompt; s.question = undefined;
-    s.iterator = undefined; s.dispose = noop; s.removers = removers;
-    s.signal = config.signal; s.closed = false;
+    const q = fragments();
+    s.fragments = q; s.decoder = undefined; s.afterCR = false; s.crTime = 0;
+    s.delay = delay >= 100 ? delay : 100; s.prompt = promptText; s.question = undefined;
+    s.iterator = undefined; s.dispose = noop;
+    s.signal = sig; s.closed = false;
     weakSet(rl, s);
-    rl.input = config.input; rl.output = config.output; rl.terminal = false;
+    rl.input = input; rl.output = output; rl.terminal = false;
     rl.closed = false; rl.paused = false; rl.line = '';
+    let reg = 0;
+    function onError(reason) { emit(rl, 'error', reason); }
+    function onData(chunk) {
+      if (s.closed) return;
+      if (sig !== undefined && signalAborted(sig)) { closeInterfaceState(rl, s); return; }
+      if (typeof chunk === 'string') {
+        if (chunk.length === 1 && !s.afterCR && chunk !== '\n' && chunk !== '\r') {
+          const pending = q.pending;
+          const n = pending.length;
+          pending[n] = chunk;
+          if ((q.units += 1) >= 16384 || n >= 63) flushFragments(q);
+          return;
+        }
+        consume(rl, s, chunk);
+      } else {
+        if (s.decoder === undefined) s.decoder = new Decoder('utf8');
+        consume(rl, s, decode(s.decoder, chunk));
+      }
+    }
+    function onEnd() {
+      if (s.closed) return;
+      // Node readline emits its already decoded suffix at EOF; unlike a
+      // direct StringDecoder.end(), it does not flush incomplete UTF-8 bytes.
+      if (q.head !== undefined || q.pending.length !== 0) {
+        publish(rl, s, joinFragments(q));
+      }
+      closeInterfaceState(rl, s);
+    }
     function removeAll() {
+      const count = reg;
+      reg = 0;
       let failed = false, reason;
-      const len = removers.length;
-      for (let i = 0; i < len; i += 2) {
-        const name = removers[i];
-        const fn = removers[i + 1];
-        if (name === undefined) continue;
-        removers[i] = undefined;
-        removers[i + 1] = undefined;
-        try { apply(config.input.removeListener, config.input, [name, fn]); }
+      if (count >= 1) {
+        try { callFn(input.removeListener, input, 'error', onError); }
+        catch (e) { failed = true; reason = e; }
+      }
+      if (count >= 2) {
+        try { callFn(input.removeListener, input, 'data', onData); }
         catch (e) { if (!failed) { failed = true; reason = e; } }
       }
-      removers.length = 0;
+      if (count >= 3) {
+        try { callFn(input.removeListener, input, 'end', onEnd); }
+        catch (e) { if (!failed) { failed = true; reason = e; } }
+      }
       try { s.dispose(); }
       catch (e) { if (!failed) { failed = true; reason = e; } }
       if (failed) throw reason;
     }
     s.detach = removeAll;
-    function register(name, fn) {
-      const idx = removers.length;
-      removers[idx] = name;
-      removers[idx + 1] = fn;
-      apply(config.input.on, config.input, [name, fn]);
-      if (s.closed) apply(config.input.removeListener, config.input, [name, fn]);
-    }
     try {
-      register('error', function (reason) { emit(rl, 'error', reason); });
-      register('data', function (chunk) {
-        if (s.closed) return;
-        if (s.signal !== undefined && signalAborted(s.signal)) { closeInterface(rl); return; }
-        if (typeof chunk === 'string') {
-          if (chunk.length === 1 && !s.afterCR && chunk !== '\n' && chunk !== '\r') {
-            const q = s.fragments;
-            const pending = q.pending;
-            pending[pending.length] = chunk;
-            q.units += 1;
-            if (pending.length >= 64 || q.units >= 16384) flushFragments(q);
-            return;
-          }
-          consume(rl, s, chunk);
-        } else {
-          if (s.decoder === undefined) s.decoder = new Decoder('utf8');
-          consume(rl, s, decode(s.decoder, chunk));
-        }
-      });
-      register('end', function () {
-        if (s.closed) return;
-        // Node readline emits its already decoded suffix at EOF; unlike a
-        // direct StringDecoder.end(), it does not flush incomplete UTF-8 bytes.
-        if (s.fragments.head !== undefined || s.fragments.pending.length !== 0) {
-          publish(rl, s, joinFragments(s.fragments));
-        }
-        closeInterface(rl);
-      });
-      if (s.signal !== undefined) {
-        s.dispose = watch(s.signal, function () { closeInterface(rl); });
+      reg = 1;
+      callFn(input.on, input, 'error', onError);
+      if (s.closed) callFn(input.removeListener, input, 'error', onError);
+      reg = 2;
+      callFn(input.on, input, 'data', onData);
+      if (s.closed) callFn(input.removeListener, input, 'data', onData);
+      reg = 3;
+      callFn(input.on, input, 'end', onEnd);
+      if (s.closed) callFn(input.removeListener, input, 'end', onEnd);
+      if (sig !== undefined) {
+        s.dispose = watch(sig, function () { closeInterfaceState(rl, s); });
         if (s.closed) s.dispose();
       }
-      if (!s.closed) apply(config.input.resume, config.input, []);
+      if (!s.closed) callFn(input.resume, input);
     } catch (e) {
       s.closed = true; rl.closed = true;
       try { removeAll(); }
-      finally { try { config.input.pause(); } finally { throw e; } }
+      finally { try { input.pause(); } finally { throw e; } }
     }
   }
   setPrototype(Interface.prototype, E.prototype);
@@ -369,23 +390,26 @@
     if (!s.closed && rl.paused) { rl.paused = false; rl.input.resume(); emit(rl, 'resume'); }
     return rl;
   }
-  function closeInterface(rl) {
-    const s = state(rl);
+  function closeInterfaceState(rl, s) {
     if (s.closed) return;
     s.closed = true; rl.closed = true;
     let failed = false, reason;
     try { clearQuestion(s); } catch (e) { failed = true; reason = e; }
     try { s.detach(); } catch (e) { if (!failed) { failed = true; reason = e; } }
-    s.fragments.head = undefined;
-    s.fragments.tail = undefined;
-    if (s.fragments.pending.length !== 0) s.fragments.pending = fragmentParts();
-    s.fragments.units = 0;
+    const q = s.fragments;
+    q.head = undefined;
+    q.tail = undefined;
+    if (q.pending.length !== 0) q.pending = fragmentParts();
+    q.units = 0;
     s.decoder = undefined;
     try {
       if (!rl.paused) { rl.paused = true; rl.input.pause(); emit(rl, 'pause'); }
     } catch (e) { if (!failed) { failed = true; reason = e; } }
     try { emit(rl, 'close'); } catch (e) { if (!failed) { failed = true; reason = e; } }
     if (failed) throw reason;
+  }
+  function closeInterface(rl) {
+    closeInterfaceState(rl, state(rl));
   }
   property(Interface.prototype, 'close', function () { closeInterface(this); });
   property(Interface.prototype, disposeKey, Interface.prototype.close);
@@ -408,9 +432,9 @@
       if (data.length === 1 && !s.afterCR && data !== '\n' && data !== '\r') {
         const q = s.fragments;
         const pending = q.pending;
-        pending[pending.length] = data;
-        q.units += 1;
-        if (pending.length >= 64 || q.units >= 16384) flushFragments(q);
+        const n = pending.length;
+        pending[n] = data;
+        if ((q.units += 1) >= 16384 || n >= 63) flushFragments(q);
         return;
       }
       consume(this, s, data);
@@ -514,7 +538,7 @@
   });
   function PromiseInterface(input, output, completer, terminal) {
     if (!(this instanceof PromiseInterface)) return new PromiseInterface(input, output, completer, terminal);
-    apply(Interface, this, [input, output, completer, terminal]);
+    callFn(Interface, this, input, output, completer, terminal);
   }
   setPrototype(PromiseInterface.prototype, Interface.prototype);
   setPrototype(PromiseInterface, Interface);

@@ -16136,82 +16136,89 @@ mod async_function_tests {
 
     #[test]
     fn async_method_super_uses_only_callee_label_bd_ur3tk_20() {
-        let mut core = InterpreterCore::new(test_quickjs_config(), "async-method-super-label");
-        let module = test_module_with_functions(
-            vec![
-                Ir3Instruction::CallMethod {
-                    receiver: 2,
-                    callee: 0,
-                    args: RegRange {
-                        start: 10,
-                        count: 1,
+        // Method activations carry `receiver_label.join(&callee_label)` so a
+        // receiver cannot launder its prototype chain through `super` or async
+        // returns (8db1dc623), while an unused argument never over-joins.
+        let cases = [
+            (
+                crate::ifc_artifacts::Label::TopSecret,
+                crate::ifc_artifacts::Label::Secret,
+                crate::ifc_artifacts::Label::Confidential,
+                crate::ifc_artifacts::Label::TopSecret,
+            ),
+            (
+                crate::ifc_artifacts::Label::Confidential,
+                crate::ifc_artifacts::Label::Secret,
+                crate::ifc_artifacts::Label::TopSecret,
+                crate::ifc_artifacts::Label::Secret,
+            ),
+        ];
+        for (receiver_label, callee_label, arg_label, expected_label) in cases {
+            let mut core = InterpreterCore::new(test_quickjs_config(), "async-method-super-label");
+            let module = test_module_with_functions(
+                vec![
+                    Ir3Instruction::CallMethod {
+                        receiver: 2,
+                        callee: 0,
+                        args: RegRange {
+                            start: 10,
+                            count: 1,
+                        },
+                        dst: 1,
                     },
-                    dst: 1,
-                },
-                Ir3Instruction::Halt,
-                Ir3Instruction::LoadSuper { dst: 1 },
-                Ir3Instruction::AsyncReturn { value_reg: 1 },
-            ],
-            vec![Ir3FunctionDesc {
-                entry: 2,
-                arity: 1,
-                frame_size: 2,
-                name: Some("async_method_super_reader".to_string()),
-                is_generator: false,
-                rest_param_index: None,
-            }],
-        );
-        let parent_prototype = core
-            .alloc_object_with_prototype(None)
-            .expect("parent prototype should allocate");
-        let method_prototype = core
-            .alloc_object_with_prototype(Some(parent_prototype))
-            .expect("method prototype should allocate");
-        let receiver = core
-            .alloc_object_with_prototype(Some(method_prototype))
-            .expect("receiver should allocate");
-        let captured_env = core.scope_chain.snapshot();
-        core.closures.push(ClosureValue {
-            function_index: 0,
-            captured_env,
-            module_specifier: None,
-        });
-        core.write_reg_with_label(
-            0,
-            Value::AsyncFunction(0),
-            crate::ifc_artifacts::Label::Secret,
-        )
-        .expect("async method should be writable");
-        core.write_reg_with_label(
-            2,
-            Value::Object(receiver),
-            crate::ifc_artifacts::Label::TopSecret,
-        )
-        .expect("receiver should be writable");
-        core.write_reg_with_label(
-            10,
-            Value::Int(44),
-            crate::ifc_artifacts::Label::Confidential,
-        )
-        .expect("method argument should be writable");
+                    Ir3Instruction::Halt,
+                    Ir3Instruction::LoadSuper { dst: 1 },
+                    Ir3Instruction::AsyncReturn { value_reg: 1 },
+                ],
+                vec![Ir3FunctionDesc {
+                    entry: 2,
+                    arity: 1,
+                    frame_size: 2,
+                    name: Some("async_method_super_reader".to_string()),
+                    is_generator: false,
+                    rest_param_index: None,
+                }],
+            );
+            let parent_prototype = core
+                .alloc_object_with_prototype(None)
+                .expect("parent prototype should allocate");
+            let method_prototype = core
+                .alloc_object_with_prototype(Some(parent_prototype))
+                .expect("method prototype should allocate");
+            let receiver = core
+                .alloc_object_with_prototype(Some(method_prototype))
+                .expect("receiver should allocate");
+            let captured_env = core.scope_chain.snapshot();
+            core.closures.push(ClosureValue {
+                function_index: 0,
+                captured_env,
+                module_specifier: None,
+            });
+            core.write_reg_with_label(0, Value::AsyncFunction(0), callee_label)
+                .expect("async method should be writable");
+            core.write_reg_with_label(2, Value::Object(receiver), receiver_label)
+                .expect("receiver should be writable");
+            core.write_reg_with_label(10, Value::Int(44), arg_label)
+                .expect("method argument should be writable");
 
-        core.execute(&module)
-            .expect("async method call should resolve");
+            core.execute(&module)
+                .expect("async method call should resolve");
 
-        let Value::Promise(result_handle) = core.registers[1] else {
-            panic!("async method call should leave its result Promise");
-        };
-        let record = core
-            .promise_store
-            .get(crate::promise_model::PromiseHandle(result_handle))
-            .expect("result Promise exists");
-        assert_eq!(record.label, crate::ifc_artifacts::Label::Secret);
-        assert!(matches!(
-            &record.state,
-            crate::promise_model::PromiseState::Fulfilled(
-                crate::object_model::JsValue::Object(handle)
-            ) if handle.0 == parent_prototype.0
-        ));
+            let Value::Promise(result_handle) = core.registers[1] else {
+                panic!("async method call should leave its result Promise");
+            };
+            let record = core
+                .promise_store
+                .get(crate::promise_model::PromiseHandle(result_handle))
+                .expect("result Promise exists");
+            assert_eq!(record.label, expected_label);
+            assert!(matches!(
+                &record.state,
+                crate::promise_model::PromiseState::Fulfilled(
+                    crate::object_model::JsValue::Object(handle)
+                ) if handle.0 == parent_prototype.0
+            ));
+        }
     }
 
     #[test]

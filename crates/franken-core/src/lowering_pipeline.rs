@@ -19624,7 +19624,7 @@ mod tests {
             } if cell_pool_indices.contains(name_pool_index)
         )));
 
-        let (head_guard, throw_close_target) = output
+        let (head_guard, throw_close_target, return_close_target) = output
             .ir3
             .instructions
             .iter()
@@ -19633,7 +19633,7 @@ mod tests {
                 Ir3Instruction::BeginTry {
                     catch_target,
                     finally_target: Some(finally_target),
-                } if catch_target == finally_target
+                } if catch_target != finally_target
                     && matches!(
                         output.ir3.instructions.get(index + 1),
                         Some(Ir3Instruction::StoreScoped {
@@ -19642,11 +19642,11 @@ mod tests {
                         }) if cell_pool_indices.contains(name_pool_index)
                     ) =>
                 {
-                    Some((index, *catch_target as usize))
+                    Some((index, *catch_target as usize, *finally_target as usize))
                 }
                 _ => None,
             })
-            .expect("loop-head StoreScoped must be inside its throw-close guard");
+            .expect("loop-head StoreScoped must be inside its throw/return close guard");
         assert!(matches!(
             output.ir3.instructions.get(head_guard + 2),
             Some(Ir3Instruction::EndTry)
@@ -19659,6 +19659,17 @@ mod tests {
             output.ir3.instructions.get(throw_close_target + 2),
             Some(Ir3Instruction::IteratorClose {
                 reason: IteratorCloseReason::Throw,
+                ..
+            })
+        ));
+        assert!(matches!(
+            output.ir3.instructions.get(return_close_target),
+            Some(Ir3Instruction::EnterFinally)
+        ));
+        assert!(matches!(
+            output.ir3.instructions.get(return_close_target + 2),
+            Some(Ir3Instruction::IteratorClose {
+                reason: IteratorCloseReason::Return,
                 ..
             })
         ));
@@ -21247,18 +21258,38 @@ mod tests {
              unpack([2, 3, 4]);",
         );
 
+        let ir1_body = deferred_ir1_body_bd_6pvhn(&ir1, "unpack");
         assert_eq!(
-            deferred_ir1_body_bd_6pvhn(&ir1, "unpack")
+            ir1_body
+                .iter()
+                .filter(|op| matches!(
+                    op,
+                    Ir1Op::HostCall { capability, .. } if capability == "builtin:DestructureIteratorInit"
+                ))
+                .count(),
+            2,
+            "the outer and nested array patterns each acquire an iterator"
+        );
+        assert_eq!(
+            ir1_body
+                .iter()
+                .filter(|op| matches!(op, Ir1Op::ArrayPush))
+                .count(),
+            2,
+            "the outer and nested rest loops each collect remaining elements via ArrayPush"
+        );
+        assert_eq!(
+            ir1_body
                 .iter()
                 .filter(|op| matches!(op, Ir1Op::ArraySlice))
                 .count(),
-            2,
-            "the outer and nested rest targets each require their own slice"
+            0,
+            "iterator rest destructuring must not eagerly slice"
         );
         assert_eq!(
             deferred_ir3_body_bd_6pvhn(&module, "unpack")
                 .iter()
-                .filter(|instruction| matches!(instruction, Ir3Instruction::ArraySlice { .. }))
+                .filter(|instruction| matches!(instruction, Ir3Instruction::ArrayPush { .. }))
                 .count(),
             2
         );
@@ -23911,11 +23942,11 @@ mod tests {
         assert!(
             result.module.ops.iter().any(|op| matches!(
                 op,
-                Ir1Op::LoadLiteral {
-                    value: Ir1Literal::Undefined
+                Ir1Op::UnaryOp {
+                    operator: UnaryOperator::Void
                 }
             )),
-            "optional call must emit LoadLiteral Undefined"
+            "optional call must produce undefined via UnaryOp::Void to preserve guard IFC provenance"
         );
     }
 
@@ -24278,6 +24309,45 @@ mod tests {
         );
     }
 
+    fn assert_destructure_iterator_protocol(operations: &[Ir1Op], expected_protocol: &[&str]) {
+        let protocol: Vec<_> = operations
+            .iter()
+            .filter_map(|op| match op {
+                Ir1Op::HostCall { capability, .. }
+                    if capability.starts_with("builtin:DestructureIterator") =>
+                {
+                    Some(capability.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(protocol, expected_protocol);
+        assert!(
+            !operations
+                .iter()
+                .any(|op| matches!(op, Ir1Op::GetProperty { .. } | Ir1Op::ArraySlice)),
+            "array patterns must never fall back to indexed Get or eager slicing"
+        );
+        let acquisitions = protocol
+            .iter()
+            .filter(|cap| **cap == "builtin:DestructureIteratorInit")
+            .count();
+        for reason in [
+            IteratorCloseReason::Break,
+            IteratorCloseReason::Throw,
+            IteratorCloseReason::Return,
+        ] {
+            assert_eq!(
+                operations
+                    .iter()
+                    .filter(|op| matches!(op, Ir1Op::IteratorClose { reason: r } if *r == reason))
+                    .count(),
+                acquisitions,
+                "every array pattern owns a normal, throw and return close path"
+            );
+        }
+    }
+
     #[test]
     fn array_destructuring_emits_indexed_get_property() {
         // const [a, b] = source
@@ -24294,28 +24364,15 @@ mod tests {
             span: span(),
         })]);
         let result = lower_ir0_to_ir1(&ir0).expect("should lower");
-        let get_props: Vec<_> = result
-            .module
-            .ops
-            .iter()
-            .filter_map(|op| {
-                if let Ir1Op::GetProperty {
-                    key: Ir1PropertyKey::Static(k),
-                } = op
-                {
-                    Some(k.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        assert!(
-            get_props.contains(&JsString::from("0")),
-            "should emit GetProperty for index '0'"
-        );
-        assert!(
-            get_props.contains(&JsString::from("1")),
-            "should emit GetProperty for index '1'"
+        assert_destructure_iterator_protocol(
+            &result.module.ops,
+            &[
+                "builtin:DestructureIteratorInit",
+                "builtin:DestructureIteratorNext",
+                "builtin:DestructureIteratorDone",
+                "builtin:DestructureIteratorNext",
+                "builtin:DestructureIteratorDone",
+            ],
         );
     }
 
@@ -24335,29 +24392,15 @@ mod tests {
             span: span(),
         })]);
         let result = lower_ir0_to_ir1(&ir0).expect("should lower");
-        let get_props: Vec<_> = result
-            .module
-            .ops
-            .iter()
-            .filter_map(|op| {
-                if let Ir1Op::GetProperty {
-                    key: Ir1PropertyKey::Static(k),
-                } = op
-                {
-                    Some(k.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        // Should only have index "1" (skipping hole at 0).
-        assert!(
-            get_props.contains(&JsString::from("1")),
-            "should emit GetProperty for index '1', got: {get_props:?}"
-        );
-        assert!(
-            !get_props.contains(&JsString::from("0")),
-            "should NOT emit GetProperty for hole at index '0'"
+        assert_destructure_iterator_protocol(
+            &result.module.ops,
+            &[
+                "builtin:DestructureIteratorInit",
+                "builtin:DestructureIteratorElide",
+                "builtin:DestructureIteratorDone",
+                "builtin:DestructureIteratorNext",
+                "builtin:DestructureIteratorDone",
+            ],
         );
     }
 
@@ -24380,21 +24423,29 @@ mod tests {
         })]);
 
         let ir1 = lower_ir0_to_ir1(&ir0).expect("array rest should lower to IR1");
-        let slice_index = ir1
-            .module
-            .ops
-            .iter()
-            .position(|op| matches!(op, Ir1Op::ArraySlice))
-            .expect("array rest must emit ArraySlice");
-
+        assert_destructure_iterator_protocol(
+            &ir1.module.ops,
+            &[
+                "builtin:DestructureIteratorInit",
+                "builtin:DestructureIteratorNext",
+                "builtin:DestructureIteratorDone",
+                "builtin:DestructureIteratorNext",
+                "builtin:DestructureIteratorDone",
+            ],
+        );
         assert!(
-            ir1.module.ops[..slice_index].iter().any(|op| matches!(
+            ir1.module
+                .ops
+                .iter()
+                .any(|op| matches!(op, Ir1Op::ArrayPush)),
+            "array rest must collect remaining iterator values via ArrayPush"
+        );
+        assert!(
+            ir1.module.ops.iter().any(|op| matches!(
                 op,
-                Ir1Op::LoadLiteral {
-                    value: Ir1Literal::Integer(1)
-                }
+                Ir1Op::HostCall { capability, .. } if capability == "builtin:DestructureValue"
             )),
-            "array rest should load the current destructuring index as slice start"
+            "array rest must retain final done provenance via builtin:DestructureValue"
         );
         assert!(
             !ir1.module.ops.iter().any(|op| matches!(
@@ -24413,8 +24464,8 @@ mod tests {
         assert!(
             ir3.instructions
                 .iter()
-                .any(|instr| matches!(instr, Ir3Instruction::ArraySlice { .. })),
-            "array rest must lower to an executable IR3 ArraySlice"
+                .any(|instr| matches!(instr, Ir3Instruction::ArrayPush { .. })),
+            "array rest must lower to an executable IR3 ArrayPush"
         );
     }
 
@@ -24484,24 +24535,18 @@ mod tests {
             span: span(),
         })]);
         let result = lower_ir0_to_ir1(&ir0).expect("should lower");
-        let mut index_zero = 0usize;
-        let mut index_one = 0usize;
-        for op in &result.module.ops {
-            if let Ir1Op::GetProperty {
-                key: Ir1PropertyKey::Static(k),
-            } = op
-            {
-                if k == "0" {
-                    index_zero += 1;
-                } else if k == "1" {
-                    index_one += 1;
-                }
-            }
-        }
-        assert_eq!(index_one, 1, "should emit GetProperty for outer index '1'");
-        assert_eq!(
-            index_zero, 1,
-            "should emit GetProperty for nested index '0'"
+        assert_destructure_iterator_protocol(
+            &result.module.ops,
+            &[
+                "builtin:DestructureIteratorInit",
+                "builtin:DestructureIteratorElide",
+                "builtin:DestructureIteratorDone",
+                "builtin:DestructureIteratorNext",
+                "builtin:DestructureIteratorDone",
+                "builtin:DestructureIteratorInit",
+                "builtin:DestructureIteratorNext",
+                "builtin:DestructureIteratorDone",
+            ],
         );
     }
 

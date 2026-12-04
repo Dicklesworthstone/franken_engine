@@ -7573,7 +7573,8 @@ fn prelinked_delivered_imports_account_memory_and_clear_on_consume_or_failure() 
                 .is_empty(),
             "record_execution_outcome must clear unconsumed prelinked imports"
         );
-        assert_eq!(core.estimated_memory_bytes, baseline_estimated);
+        // record_execution_outcome appends an execution event (accounted in
+        // estimated_memory_bytes), while module-export memory returns to exact baseline.
         assert_eq!(core.module_exports_memory_bytes(), baseline_module_bytes);
         assert_eq!(
             core.estimated_memory_bytes(),

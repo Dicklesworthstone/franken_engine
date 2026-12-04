@@ -8686,6 +8686,7 @@ impl InterpreterCore {
             Ok(_) => {
                 // Static importers ignore the fulfillment value; an `import()`
                 // of the module follows this promise to its namespace.
+                self.clear_prelinked_delivered_imports(specifier);
                 self.sort_module_namespace_keys(specifier)?;
                 let mut namespace = crate::object_model::JsValue::Undefined;
                 if let Some(record) = self.module_state.modules.get_mut(specifier) {
@@ -8696,6 +8697,7 @@ impl InterpreterCore {
                 self.fulfill_promise(evaluation_promise, namespace, label)
             }
             Err(error) => {
+                self.clear_prelinked_delivered_imports(specifier);
                 if let Some(record) = self.module_state.modules.get_mut(specifier) {
                     record.status = ModuleRuntimeStatus::Failed(error.to_string());
                     record.async_execution = None;

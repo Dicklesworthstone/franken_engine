@@ -10019,6 +10019,7 @@ impl InterpreterCore {
         entry_specifier: &str,
         result: &Result<LabeledReturn, InterpreterError>,
     ) {
+        self.clear_prelinked_delivered_imports(entry_specifier);
         if let Some(record) = self.module_state.modules.get_mut(entry_specifier) {
             record.status = match result {
                 Ok(_) | Err(InterpreterError::Halted) => ModuleRuntimeStatus::Evaluated,
@@ -13442,9 +13443,7 @@ impl InterpreterCore {
             lowering_ctx.host_io_exception_provenance,
         );
         if let Err(refusal) = Self::check_import_flow_bound(resolved, &ceiling, import_bound) {
-            if let Some(record) = self.module_state.modules.get_mut(resolved) {
-                record.status = ModuleRuntimeStatus::Failed(refusal.to_string());
-            }
+            self.fail_module_record(resolved, &refusal.to_string());
             return Err(refusal);
         }
         self.set_module_flow_label_ceiling(resolved, &ceiling)
@@ -13511,6 +13510,9 @@ impl InterpreterCore {
         })();
         match eval_result {
             Ok(async_evaluating) => {
+                if !async_evaluating {
+                    self.clear_prelinked_delivered_imports(resolved);
+                }
                 if let Some(record) = self.module_state.modules.get_mut(resolved) {
                     record.status = if async_evaluating {
                         ModuleRuntimeStatus::AsyncEvaluating
@@ -13539,6 +13541,7 @@ impl InterpreterCore {
                 Ok(Value::Object(namespace_object))
             }
             Err(err) => {
+                self.clear_prelinked_delivered_imports(resolved);
                 if let Some(record) = self.module_state.modules.get_mut(resolved) {
                     record.status = ModuleRuntimeStatus::Failed(err.to_string());
                     record.retryable_cjs_failure = is_cjs

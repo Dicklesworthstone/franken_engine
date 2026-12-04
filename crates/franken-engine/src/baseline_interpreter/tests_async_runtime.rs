@@ -7546,6 +7546,85 @@ fn prelinked_delivered_imports_account_memory_and_clear_on_consume_or_failure() 
         core.estimated_memory_bytes(),
         core.recompute_estimated_memory_bytes()
     );
+
+    // Direct entry completion and failure transitions (record_execution_outcome)
+    // must also release any unconsumed prelinked entries without leaking memory.
+    for outcome in [
+        Ok(LabeledReturn {
+            value: Value::Undefined,
+            label: Label::Public,
+        }),
+        Err(InterpreterError::ModuleEvaluationFailed {
+            specifier: "captured:entry.mjs".to_string(),
+            reason: "aborted before second import".to_string(),
+        }),
+    ] {
+        core.record_prelinked_delivered_import(
+            "captured:entry.mjs",
+            16,
+            make_outcome("path", "captured:path", None),
+        )
+        .expect("record unconsumed entry before execution outcome");
+        assert!(core.module_exports_memory_bytes() > baseline_module_bytes);
+        core.record_execution_outcome("captured:entry.mjs", &outcome);
+        assert!(
+            core.module_state.modules["captured:entry.mjs"]
+                .prelinked_delivered_imports
+                .is_empty(),
+            "record_execution_outcome must clear unconsumed prelinked imports"
+        );
+        assert_eq!(core.estimated_memory_bytes, baseline_estimated);
+        assert_eq!(core.module_exports_memory_bytes(), baseline_module_bytes);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    // Async imported-module settlement (settle_imported_module_evaluation) must
+    // release any unconsumed prelinked entries on both fulfillment and failure.
+    for outcome in [
+        Ok(LabeledReturn {
+            value: Value::Undefined,
+            label: Label::Public,
+        }),
+        Err(InterpreterError::ModuleEvaluationFailed {
+            specifier: "captured:entry.mjs".to_string(),
+            reason: "async dependency rejected before second import".to_string(),
+        }),
+    ] {
+        let eval_promise = core.create_promise().expect("evaluation promise");
+        core.module_state
+            .modules
+            .get_mut("captured:entry.mjs")
+            .expect("entry module record")
+            .evaluation_promise = Some(eval_promise);
+        let after_promise_module_bytes = core.module_exports_memory_bytes();
+
+        core.record_prelinked_delivered_import(
+            "captured:entry.mjs",
+            17,
+            make_outcome("path", "captured:path", None),
+        )
+        .expect("record unconsumed entry before async settlement");
+        assert!(core.module_exports_memory_bytes() > after_promise_module_bytes);
+        core.settle_imported_module_evaluation("captured:entry.mjs", outcome, Label::Public)
+            .expect("settle async module evaluation");
+        assert!(
+            core.module_state.modules["captured:entry.mjs"]
+                .prelinked_delivered_imports
+                .is_empty(),
+            "settle_imported_module_evaluation must clear unconsumed prelinked imports"
+        );
+        assert_eq!(
+            core.module_exports_memory_bytes(),
+            after_promise_module_bytes
+        );
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
 }
 
 /// bd-3894s slice (2d): `emitter.on(event, listener)` registers listeners in

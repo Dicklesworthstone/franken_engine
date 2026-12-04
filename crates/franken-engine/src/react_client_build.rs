@@ -1737,44 +1737,61 @@ function applyClassUpdates(instance, queue, props, context) {
   instance.state = state;
 }
 
+function runLegacyClassMount(instance, props, maskedContext) {
+  const queue = { updates: [], replace: false };
+  classUpdateQueues.set(instance, queue);
+  try {
+    const initialState = instance.state;
+    if (typeof instance.componentWillMount === "function") {
+      instance.componentWillMount();
+    }
+    if (typeof instance.UNSAFE_componentWillMount === "function") {
+      instance.UNSAFE_componentWillMount();
+    }
+    // Legacy direct state assignment replaces the whole pending mount
+    // queue, including updates already enqueued by either mount method.
+    if (instance.state !== initialState) {
+      classUpdater.enqueueReplaceState(instance, instance.state);
+    }
+    applyClassUpdates(instance, queue, props, maskedContext);
+  } finally {
+    classUpdateQueues.delete(instance);
+  }
+}
+
 function renderClassComponent(type, props, depth, stats) {
   const previousComponent = currentComponent;
   const previousLegacyContext = legacyContext;
   currentComponent = null;
-  let instance;
   try {
-    const maskedContext = maskedLegacyContext(type);
-    instance = new type(props, classContext(type, maskedContext));
-    instance.state = instance.state === undefined ? null : instance.state;
-    const queue = { updates: [], replace: false };
-    classUpdateQueues.set(instance, queue);
+    const maskedContext = type.contextTypes === undefined || type.contextTypes === null
+      ? emptyContext : maskedLegacyContext(type);
+    const contextType = type.contextType;
+    const resolvedContext = contextType !== undefined && contextType !== null &&
+        typeof contextType === "object"
+      ? readContext(contextType) : maskedContext;
+    const instance = new type(props, resolvedContext);
+    if (instance.state === undefined) {
+      instance.state = null;
+    }
     instance.updater = classUpdater;
     instance.props = props;
-    instance.context = classContext(type, maskedContext);
+    instance.context = type.contextType === contextType
+      ? resolvedContext : classContext(type, maskedContext);
     const getDerivedStateFromProps = type.getDerivedStateFromProps;
     if (typeof getDerivedStateFromProps === "function") {
       const partial = getDerivedStateFromProps(props, instance.state);
       if (partial !== null && partial !== undefined) {
         instance.state = Object.assign({}, instance.state, partial);
       }
-    } else if (typeof instance.getSnapshotBeforeUpdate !== "function" &&
+    } else if (
+        (instance.componentWillMount !== undefined ||
+         instance.UNSAFE_componentWillMount !== undefined) &&
+        typeof instance.getSnapshotBeforeUpdate !== "function" &&
         (typeof instance.componentWillMount === "function" ||
          typeof instance.UNSAFE_componentWillMount === "function")) {
-      const initialState = instance.state;
-      if (typeof instance.componentWillMount === "function") {
-        instance.componentWillMount();
-      }
-      if (typeof instance.UNSAFE_componentWillMount === "function") {
-        instance.UNSAFE_componentWillMount();
-      }
-      // Legacy direct state assignment replaces the whole pending mount
-      // queue, including updates already enqueued by either mount method.
-      if (instance.state !== initialState) {
-        classUpdater.enqueueReplaceState(instance, instance.state);
-      }
-      applyClassUpdates(instance, queue, props, maskedContext);
+      runLegacyClassMount(instance, props, maskedContext);
     }
-    classUpdateQueues.delete(instance);
     const rendered = instance.render();
     const childTypes = type.childContextTypes;
     if (childTypes !== undefined && childTypes !== null &&
@@ -1789,9 +1806,6 @@ function renderClassComponent(type, props, depth, stats) {
     }
     return renderNode(rendered, depth + 1, stats);
   } finally {
-    if (instance !== undefined) {
-      classUpdateQueues.delete(instance);
-    }
     currentComponent = previousComponent;
     legacyContext = previousLegacyContext;
   }
@@ -2021,7 +2035,12 @@ export function jsx(type, config, maybeKey) {
       }
     }
   }
-  applyDefaultProps(props, componentDefaultProps(type));
+  if (type !== null && type !== undefined) {
+    const defaults = type.defaultProps;
+    if (defaults) {
+      applyDefaultProps(props, defaults);
+    }
+  }
   return { "$$typeof": ELEMENT_TAG, type: type, key: key, ref: ref, props: props };
 }
 
@@ -2032,6 +2051,16 @@ export function jsxDEV(type, config, maybeKey) {
 }
 
 export function createElement(type, config) {
+  if (arguments.length <= 2 && (config === null || config === undefined)) {
+    const props = {};
+    if (type !== null && type !== undefined) {
+      const defaults = type.defaultProps;
+      if (defaults) {
+        applyDefaultProps(props, defaults);
+      }
+    }
+    return { "$$typeof": ELEMENT_TAG, type: type, key: null, ref: null, props: props };
+  }
   const props = {};
   let key = null;
   let ref = null;
@@ -2060,7 +2089,12 @@ export function createElement(type, config) {
     }
     props.children = childArray;
   }
-  applyDefaultProps(props, componentDefaultProps(type));
+  if (type !== null && type !== undefined) {
+    const defaults = type.defaultProps;
+    if (defaults) {
+      applyDefaultProps(props, defaults);
+    }
+  }
   return { "$$typeof": ELEMENT_TAG, type: type, key: key, ref: ref, props: props };
 }
 
@@ -2471,34 +2505,145 @@ function isSelectedOption(value, selected, children, selectedValue) {
 }
 
 function renderNode(node, depth, stats) {
-  if (depth > MAX_RENDER_DEPTH) {
-    throw new RangeError("SSR render exceeded maximum element depth");
-  }
-  if (node === null || node === undefined || typeof node === "boolean" ||
-      typeof node === "function" || typeof node === "symbol" || typeof node === "bigint") {
-    return "";
-  }
-  if (typeof node === "string" || typeof node === "number") {
-    const text = escapeHtml(node);
-    if (text.length === 0) {
+  let type;
+  let props;
+  while (true) {
+    if (depth > MAX_RENDER_DEPTH) {
+      throw new RangeError("SSR render exceeded maximum element depth");
+    }
+    if (node === null || node === undefined) {
       return "";
     }
-    // Hydration needs a boundary between distinct adjacent text nodes.
-    // Empty children and component/fragment wrappers leave this state intact.
-    const separator = stats.lastText ? "<!-- -->" : "";
-    stats.lastText = true;
-    return separator + text;
-  }
-  if (Array.isArray(node)) {
-    let out = "";
-    // Rendering captures the array's length, unlike Children.map's live walk.
-    const length = node.length;
-    for (let i = 0; i < length; i++) {
-      out += renderNode(node[i], depth + 1, stats);
+    if (typeof node === "object" && node["$$typeof"] === ELEMENT_TAG &&
+        (node.length === undefined || !Array.isArray(node))) {
+      type = node.type;
+      props = node.props || {};
+      if (typeof type === "function") {
+        const proto = type.prototype;
+        if (proto !== undefined && proto !== null && proto.isReactComponent) {
+          if (currentComponent !== null) {
+            return renderClassComponent(type, props, depth, stats);
+          }
+          const maskedContext = type.contextTypes === undefined || type.contextTypes === null
+            ? emptyContext : maskedLegacyContext(type);
+          const contextType = type.contextType;
+          const resolvedContext = contextType !== undefined && contextType !== null &&
+              typeof contextType === "object"
+            ? readContext(contextType) : maskedContext;
+          const instance = new type(props, resolvedContext);
+          if (instance.state === undefined) {
+            instance.state = null;
+          }
+          instance.updater = classUpdater;
+          instance.props = props;
+          instance.context = type.contextType === contextType
+            ? resolvedContext : classContext(type, maskedContext);
+          const getDerivedStateFromProps = type.getDerivedStateFromProps;
+          if (typeof getDerivedStateFromProps === "function") {
+            const partial = getDerivedStateFromProps(props, instance.state);
+            if (partial !== null && partial !== undefined) {
+              instance.state = Object.assign({}, instance.state, partial);
+            }
+          } else if (
+              (instance.componentWillMount !== undefined ||
+               instance.UNSAFE_componentWillMount !== undefined) &&
+              typeof instance.getSnapshotBeforeUpdate !== "function" &&
+              (typeof instance.componentWillMount === "function" ||
+               typeof instance.UNSAFE_componentWillMount === "function")) {
+            runLegacyClassMount(instance, props, maskedContext);
+          }
+          const rendered = instance.render();
+          const childTypes = type.childContextTypes;
+          if (childTypes !== undefined && childTypes !== null &&
+              typeof instance.getChildContext === "function") {
+            const previousLegacyContext = legacyContext;
+            const childContext = instance.getChildContext();
+            for (const name in childContext) {
+              if (!(name in childTypes)) {
+                throw new Error("getChildContext returned undeclared context key " + name);
+              }
+            }
+            legacyContext = Object.assign({}, legacyContext, childContext);
+            try {
+              return renderNode(rendered, depth + 1, stats);
+            } finally {
+              legacyContext = previousLegacyContext;
+            }
+          }
+          node = rendered;
+          depth += 1;
+          continue;
+        }
+        node = renderComponent(type, props);
+        depth += 1;
+        continue;
+      }
+      if (type === Fragment) {
+        node = props.children;
+        depth += 1;
+        continue;
+      }
+      const wrapper = componentWrappers.get(type);
+      if (wrapper === "memo") {
+        // There is no mounted previous tree on the server, so comparators never
+        // run. Keep the ref while resolving each inner wrapper's default props.
+        const innerType = type.type;
+        node = {
+          "$$typeof": ELEMENT_TAG, type: innerType, key: node.key, ref: node.ref,
+          props: resolveDefaultProps(innerType, props)
+        };
+        depth += 1;
+        continue;
+      }
+      if (wrapper === "forward_ref") {
+        node = renderComponent(type.render, props, node.ref, true);
+        depth += 1;
+        continue;
+      }
+      const contextType = contextTypes.get(type);
+      if (contextType !== undefined) {
+        if (contextType.provider) {
+          contextStack.push({ context: contextType.context, value: props.value });
+          try {
+            return renderNode(props.children, depth + 1, stats);
+          } finally {
+            contextStack.pop();
+          }
+        }
+        const render = props.children;
+        if (typeof render !== "function") {
+          throw new TypeError("A context Consumer requires a function child");
+        }
+        node = render(readContext(contextType.context));
+        depth += 1;
+        continue;
+      }
+      break;
     }
-    return out;
-  }
-  if (!isValidElement(node)) {
+    if (typeof node === "string" || typeof node === "number") {
+      const text = escapeHtml(node);
+      if (text.length === 0) {
+        return "";
+      }
+      // Hydration needs a boundary between distinct adjacent text nodes.
+      // Empty children and component/fragment wrappers leave this state intact.
+      const separator = stats.lastText ? "<!-- -->" : "";
+      stats.lastText = true;
+      return separator + text;
+    }
+    if (typeof node === "boolean" || typeof node === "function" ||
+        typeof node === "symbol" || typeof node === "bigint") {
+      return "";
+    }
+    if (Array.isArray(node)) {
+      let out = "";
+      // Rendering captures the array's length, unlike Children.map's live walk.
+      const length = node.length;
+      for (let i = 0; i < length; i++) {
+        out += renderNode(node[i], depth + 1, stats);
+      }
+      return out;
+    }
     if (typeof node === "object") {
       const iteratorMethod = node[Symbol.iterator] || node["@@iterator"];
       if (typeof iteratorMethod === "function") {
@@ -2521,49 +2666,6 @@ function renderNode(node, depth, stats) {
       }
     }
     throw new TypeError("Objects are not valid as a React SSR child");
-  }
-  const type = node.type;
-  const props = node.props || {};
-  if (type === Fragment) {
-    return renderNode(props.children, depth + 1, stats);
-  }
-  const wrapper = componentWrappers.get(type);
-  if (wrapper === "memo") {
-    // There is no mounted previous tree on the server, so comparators never
-    // run. Keep the ref while resolving each inner wrapper's default props.
-    const innerType = type.type;
-    return renderNode({
-      "$$typeof": ELEMENT_TAG, type: innerType, key: node.key, ref: node.ref,
-      props: resolveDefaultProps(innerType, props)
-    }, depth + 1, stats);
-  }
-  if (wrapper === "forward_ref") {
-    const rendered = renderComponent(type.render, props, node.ref, true);
-    return renderNode(rendered, depth + 1, stats);
-  }
-  if (typeof type === "function") {
-    if (isClassComponent(type)) {
-      return renderClassComponent(type, props, depth, stats);
-    }
-    const rendered = renderComponent(type, props);
-    return renderNode(rendered, depth + 1, stats);
-  }
-  const contextType = contextTypes.get(type);
-  if (contextType !== undefined) {
-    if (contextType.provider) {
-      contextStack.push({ context: contextType.context, value: props.value });
-      try {
-        return renderNode(props.children, depth + 1, stats);
-      } finally {
-        contextStack.pop();
-      }
-    }
-    const render = props.children;
-    if (typeof render !== "function") {
-      throw new TypeError("A context Consumer requires a function child");
-    }
-    const rendered = render(readContext(contextType.context));
-    return renderNode(rendered, depth + 1, stats);
   }
   if (typeof type !== "string" || !isValidTagOrAttrName(type)) {
     throw new TypeError("Invalid React SSR element tag name");

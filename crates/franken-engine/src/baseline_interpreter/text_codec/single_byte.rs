@@ -223,10 +223,11 @@ mod tests {
             "utf-32",
             "replacement",
             "x-user-defined",
-            "shift_jis",
+            "gb18030",
         ] {
             assert_eq!(canonical_decoder_encoding(unsupported), None);
         }
+        assert_eq!(canonical_encoding("shift_jis"), None);
     }
 
     #[test]

@@ -7322,6 +7322,232 @@ fn incoming_message_and_client_request_resolve_on_method_bd_3894s() {
     );
 }
 
+#[test]
+fn external_incoming_message_supports_set_encoding_and_resume() {
+    let mut core = test_interpreter();
+    let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    let Value::Object(id) = core
+        .build_net_response_value(raw, "GET")
+        .expect("parse external HTTP response")
+    else {
+        panic!("expected IncomingMessage object");
+    };
+    let set_encoding =
+        InterpreterCore::collection_prototype_method("IncomingMessage", "setEncoding")
+            .expect("IncomingMessage.setEncoding must resolve");
+    assert!(matches!(
+        set_encoding.kind,
+        BuiltinFunctionKind::HttpIncomingMessageSetEncoding
+    ));
+    let resume = InterpreterCore::collection_prototype_method("IncomingMessage", "resume")
+        .expect("IncomingMessage.resume must resolve");
+    assert!(matches!(
+        resume.kind,
+        BuiltinFunctionKind::HttpIncomingMessageResume
+    ));
+    core.write_reg_with_label(0, Value::str("utf8"), Label::Public)
+        .expect("utf8 encoding arg");
+    assert_eq!(
+        core.http_incoming_set_encoding(Some(Value::Object(id)), RegRange { start: 0, count: 1 }),
+        Ok(Value::Object(id)),
+        "setEncoding('utf8') must return the IncomingMessage receiver for chaining"
+    );
+    assert_eq!(
+        core.http_incoming_resume(Some(Value::Object(id))),
+        Ok(Value::Object(id)),
+        "resume() must return the IncomingMessage receiver for chaining"
+    );
+    core.write_reg_with_label(0, Value::str("latin1"), Label::Public)
+        .expect("unsupported encoding arg");
+    assert!(
+        matches!(
+            core.http_incoming_set_encoding(
+                Some(Value::Object(id)),
+                RegRange { start: 0, count: 1 }
+            ),
+            Err(InterpreterError::TypeError { .. })
+        ),
+        "unsupported encodings remain rejected"
+    );
+    let plain = core
+        .alloc_object_with_properties(&[("__type", Value::str("IncomingMessage"))])
+        .expect("forged plain object");
+    assert!(
+        matches!(
+            core.http_incoming_resume(Some(Value::Object(plain))),
+            Err(InterpreterError::TypeError { .. })
+        ),
+        "unbranded objects cannot forge IncomingMessage receivers"
+    );
+}
+
+#[test]
+fn prelinked_delivered_imports_account_memory_and_clear_on_consume_or_failure() {
+    use crate::module_resolver::{
+        ResolutionEvent, ResolutionOutcome, ResolvedModule, SharedResolutionOutcome,
+    };
+
+    let mut core = test_interpreter();
+    core.config
+        .granted_capabilities
+        .insert(RuntimeCapability::ModuleLoad);
+    core.config
+        .granted_capabilities
+        .insert(RuntimeCapability::Builtin);
+    let entry_module =
+        lower_module_graph_entry_bd_yn3lv(Path::new("captured:entry.mjs"), "export const x = 1;");
+    core.ensure_module_record(&entry_module, "captured:entry.mjs")
+        .expect("entry module record");
+
+    let make_outcome = |request: &str, id: &str, required_cap: Option<RuntimeCapability>| {
+        let mut record = NativeBuiltinModule::Path.record(id);
+        if let Some(cap) = required_cap {
+            record.required_capabilities.insert(cap);
+        }
+        let outcome: SharedResolutionOutcome = ResolutionOutcome {
+            module: ResolvedModule {
+                request_specifier: request.to_string(),
+                canonical_specifier: record.id.clone(),
+                content_hash: record.canonical_hash(),
+                record,
+                probe_sequence: Vec::new(),
+            },
+            event: ResolutionEvent {
+                trace_id: "trace".to_string(),
+                decision_id: "decision".to_string(),
+                policy_id: "policy".to_string(),
+                component: "module_resolver".to_string(),
+                event: "resolved".to_string(),
+                outcome: "allowed".to_string(),
+                error_code: String::new(),
+            },
+        }
+        .into();
+        outcome
+    };
+
+    let baseline_estimated = core.estimated_memory_bytes;
+    let baseline_module_bytes = core.module_exports_memory_bytes();
+
+    let first = make_outcome("path", "captured:path", None);
+    let first_bytes = InterpreterCore::prelinked_delivered_import_entry_bytes(&first);
+    core.record_prelinked_delivered_import("captured:entry.mjs", 7, first)
+        .expect("record prelinked import");
+    assert_eq!(
+        core.estimated_memory_bytes,
+        baseline_estimated + first_bytes
+    );
+    assert_eq!(
+        core.module_exports_memory_bytes(),
+        baseline_module_bytes + first_bytes
+    );
+
+    // Replacing an entry adjusts memory by the exact delta.
+    let longer = make_outcome("node:path", "captured:node-path-longer", None);
+    let longer_bytes = InterpreterCore::prelinked_delivered_import_entry_bytes(&longer);
+    core.record_prelinked_delivered_import("captured:entry.mjs", 7, longer)
+        .expect("replace prelinked import");
+    assert_eq!(
+        core.estimated_memory_bytes,
+        baseline_estimated + longer_bytes
+    );
+    assert_eq!(
+        core.module_exports_memory_bytes(),
+        baseline_module_bytes + longer_bytes
+    );
+
+    // Consuming is one-shot and restores exact baseline memory.
+    let taken = core
+        .take_prelinked_delivered_import("captured:entry.mjs", 7, "node:path")
+        .expect("consume prelinked import");
+    assert!(taken.is_some());
+    assert_eq!(core.estimated_memory_bytes, baseline_estimated);
+    assert_eq!(core.module_exports_memory_bytes(), baseline_module_bytes);
+    assert!(
+        core.take_prelinked_delivered_import("captured:entry.mjs", 7, "node:path")
+            .expect("second consume returns None")
+            .is_none()
+    );
+
+    // Mismatched request_specifier returns None and still releases accounted bytes.
+    core.record_prelinked_delivered_import(
+        "captured:entry.mjs",
+        9,
+        make_outcome("path", "captured:path", None),
+    )
+    .expect("record mismatched specifier case");
+    assert!(
+        core.take_prelinked_delivered_import("captured:entry.mjs", 9, "other")
+            .expect("mismatched specifier falls back to live resolution")
+            .is_none()
+    );
+    assert_eq!(core.estimated_memory_bytes, baseline_estimated);
+    assert_eq!(core.module_exports_memory_bytes(), baseline_module_bytes);
+
+    // Missing required capability fails closed and still releases accounted bytes.
+    core.record_prelinked_delivered_import(
+        "captured:entry.mjs",
+        11,
+        make_outcome(
+            "path",
+            "captured:path",
+            Some(RuntimeCapability::NetworkEgress),
+        ),
+    )
+    .expect("record capability-gated case");
+    assert!(matches!(
+        core.take_prelinked_delivered_import("captured:entry.mjs", 11, "path"),
+        Err(InterpreterError::CapabilityDenied { .. })
+    ));
+    assert_eq!(core.estimated_memory_bytes, baseline_estimated);
+    assert_eq!(core.module_exports_memory_bytes(), baseline_module_bytes);
+
+    // Corrupted canonical hash fails closed and releases accounted bytes.
+    let mut bad_hash = make_outcome("path", "captured:path", None);
+    bad_hash.module.content_hash = ContentHash::compute(b"corrupted");
+    core.record_prelinked_delivered_import("captured:entry.mjs", 13, bad_hash)
+        .expect("record bad-hash case");
+    assert!(matches!(
+        core.take_prelinked_delivered_import("captured:entry.mjs", 13, "path"),
+        Err(InterpreterError::ModuleLoweringFailed { .. })
+    ));
+    assert_eq!(core.estimated_memory_bytes, baseline_estimated);
+    assert_eq!(core.module_exports_memory_bytes(), baseline_module_bytes);
+
+    // Revoking ModuleLoad fails closed before consuming the prelinked entry.
+    core.record_prelinked_delivered_import(
+        "captured:entry.mjs",
+        14,
+        make_outcome("path", "captured:path", None),
+    )
+    .expect("record entry before ModuleLoad revocation");
+    core.config
+        .granted_capabilities
+        .remove(&RuntimeCapability::ModuleLoad);
+    assert!(matches!(
+        core.take_prelinked_delivered_import("captured:entry.mjs", 14, "path"),
+        Err(InterpreterError::CapabilityDenied { ref capability }) if capability == "module_load"
+    ));
+    core.config
+        .granted_capabilities
+        .insert(RuntimeCapability::ModuleLoad);
+
+    // Failing a module clears all unconsumed prelinked entries cleanly.
+    core.record_prelinked_delivered_import(
+        "captured:entry.mjs",
+        15,
+        make_outcome("path", "captured:path", None),
+    )
+    .expect("record entry before fail");
+    core.fail_module_record("captured:entry.mjs", "link failed");
+    assert_eq!(core.estimated_memory_bytes, baseline_estimated);
+    assert_eq!(core.module_exports_memory_bytes(), baseline_module_bytes);
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+}
+
 /// bd-3894s slice (2d): `emitter.on(event, listener)` registers listeners in
 /// registration order (Node fires them in the order added) and returns the
 /// receiver so `res.on('data', …).on('end', …)` chains. A non-string event or a
@@ -12384,6 +12610,7 @@ fn weakmap_and_module_export_duplicates_are_atomic_and_exact_bd_zpn45() {
                 star_sources: BTreeSet::new(),
                 static_dependencies: BTreeSet::new(),
                 static_dependencies_recorded: false,
+                prelinked_delivered_imports: BTreeMap::new(),
                 flow_label_ceiling: None,
                 static_bounded_ceiling: None,
                 resolved_source_hash: None,

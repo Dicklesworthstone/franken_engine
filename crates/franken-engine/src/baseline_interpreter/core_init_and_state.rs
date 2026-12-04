@@ -8403,9 +8403,29 @@ impl InterpreterCore {
         &self,
         receiver: Option<Value>,
     ) -> Result<ObjectId, InterpreterError> {
-        self.http_receiver_id(receiver, "HttpIncomingMessage", |id| {
-            self.http_incoming_messages.contains_key(&id)
-        })
+        let receiver = receiver.unwrap_or(Value::Undefined);
+        let Value::Object(object_id) = receiver else {
+            return Err(InterpreterError::TypeError {
+                expected: "authenticated HttpIncomingMessage receiver".to_string(),
+                got: receiver.type_name().to_string(),
+            });
+        };
+        let brand = self
+            .heap
+            .get(object_id.0 as usize)
+            .and_then(HeapObject::brand);
+        let authenticated = match brand {
+            Some("HttpIncomingMessage") => self.http_incoming_messages.contains_key(&object_id),
+            Some("IncomingMessage") => true,
+            _ => false,
+        };
+        if !authenticated {
+            return Err(InterpreterError::TypeError {
+                expected: "authenticated HttpIncomingMessage receiver".to_string(),
+                got: "forged or stale object".to_string(),
+            });
+        }
+        Ok(object_id)
     }
 
     pub(super) fn http_server_response_receiver(

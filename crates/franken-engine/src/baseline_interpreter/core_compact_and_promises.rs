@@ -7712,7 +7712,11 @@ impl InterpreterCore {
         }
         if matches!(
             type_tag,
-            "HttpServer" | "HttpClientRequest" | "HttpIncomingMessage" | "HttpServerResponse"
+            "HttpServer"
+                | "HttpClientRequest"
+                | "HttpIncomingMessage"
+                | "IncomingMessage"
+                | "HttpServerResponse"
         ) {
             let method = match (type_tag, key) {
                 ("HttpServer", "listen") => Some(BuiltinFunction::new_kind(
@@ -7733,12 +7737,12 @@ impl InterpreterCore {
                 ("HttpClientRequest", "setHeader") => Some(BuiltinFunction::new_kind(
                     BuiltinFunctionKind::HttpClientRequestSetHeader,
                 )),
-                ("HttpIncomingMessage", "setEncoding") => Some(BuiltinFunction::new_kind(
-                    BuiltinFunctionKind::HttpIncomingMessageSetEncoding,
-                )),
-                ("HttpIncomingMessage", "resume") => Some(BuiltinFunction::new_kind(
-                    BuiltinFunctionKind::HttpIncomingMessageResume,
-                )),
+                ("HttpIncomingMessage" | "IncomingMessage", "setEncoding") => Some(
+                    BuiltinFunction::new_kind(BuiltinFunctionKind::HttpIncomingMessageSetEncoding),
+                ),
+                ("HttpIncomingMessage" | "IncomingMessage", "resume") => Some(
+                    BuiltinFunction::new_kind(BuiltinFunctionKind::HttpIncomingMessageResume),
+                ),
                 ("HttpServerResponse", "setHeader") => Some(BuiltinFunction::new_kind(
                     BuiltinFunctionKind::HttpServerResponseSetHeader,
                 )),

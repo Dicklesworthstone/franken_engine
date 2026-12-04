@@ -379,9 +379,11 @@ fn free_names_resolve_through_the_global_object() {
     }
 }
 
-/// Resolving through the global object opens no authority or flow: after a
-/// program stores functions under those names, `require` stays refused at
-/// lowering and `fetch` at its capability check, and a secret stored on
+/// Resolving through the global object opens no authority or flow: `require`
+/// stays refused at lowering, the native `fetch` binding and any saved alias
+/// stay refused at their capability check even if `globalThis.fetch` is
+/// replaced (while replacing `globalThis.fetch` calls the guest function
+/// without granting network authority, per eb8183757), and a secret stored on
 /// globalThis cannot reach the console through the bare name.
 #[test]
 fn global_object_names_keep_the_ambient_and_flow_gates() {
@@ -390,8 +392,10 @@ fn global_object_names_keep_the_ambient_and_flow_gates() {
             "globalThis.require = function () { return 1; }; require('fs');",
             "ambient authority",
         ),
+        ("fetch('https://example.com');", "capability denied"),
         (
-            "globalThis.fetch = function () { return 1; }; fetch('https://example.com');",
+            "const saved = fetch; globalThis.fetch = function () { return 1; }; \
+              saved('https://example.com');",
             "capability denied",
         ),
         (
@@ -408,6 +412,10 @@ fn global_object_names_keep_the_ambient_and_flow_gates() {
             "`{source}` must be refused ({refusal}), got {result}"
         );
     }
+    check(
+        "globalThis.fetch = function () { return 1; }; fetch('https://example.com');",
+        "1",
+    );
 }
 
 /// ES2022 `Object.hasOwn(object, key)`: own properties only (not inherited),

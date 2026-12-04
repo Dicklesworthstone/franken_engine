@@ -12584,6 +12584,7 @@ impl InterpreterCore {
                 star_sources: BTreeSet::new(),
                 static_dependencies: BTreeSet::new(),
                 static_dependencies_recorded: false,
+                prelinked_delivered_imports: BTreeMap::new(),
                 flow_label_ceiling: None,
                 static_bounded_ceiling: None,
                 resolved_source_hash: None,
@@ -13680,13 +13681,26 @@ impl InterpreterCore {
         *native_effect = false;
         let specifier = Self::utf8_module_specifier(specifier)?;
         self.run_module_import_hook(module, specifier)?;
-        let delivered = self
-            .module_resolver
-            .as_ref()
-            .map(|_| {
-                self.resolve_installed_module(specifier, ImportStyle::Import, import_attributes)
-            })
-            .transpose()?;
+        let prelinked = self.static_import_is_prelinked(module, Some(specifier));
+        let delivered = if self.module_resolver.is_some() {
+            if prelinked
+                && let Some(outcome) = self.take_prelinked_delivered_import(
+                    &module.header.source_label,
+                    self.ip,
+                    specifier,
+                )?
+            {
+                Some(outcome)
+            } else {
+                Some(self.resolve_installed_module(
+                    specifier,
+                    ImportStyle::Import,
+                    import_attributes,
+                )?)
+            }
+        } else {
+            None
+        };
         // A unit lowered under the bounded-imports contract assumed this
         // module yields at most IFC_BOUNDED_IMPORT_LABEL.
         let import_bound = (crate::lowering_pipeline::is_bounded_import_specifier(specifier)
@@ -13750,6 +13764,7 @@ impl InterpreterCore {
     /// Mark a module whose load failed before evaluation, so a later import
     /// of it fails with the same reason instead of seeing an empty record.
     pub(super) fn fail_module_record(&mut self, resolved: &str, reason: &str) {
+        self.clear_prelinked_delivered_imports(resolved);
         if let Some(record) = self.module_state.modules.get_mut(resolved) {
             record.status = ModuleRuntimeStatus::Failed(reason.to_string());
         }
@@ -13864,6 +13879,106 @@ impl InterpreterCore {
             .static_dependencies
             .insert(dependency.to_string());
         Ok(())
+    }
+
+    /// Retain an already-authorized delivered static ESM resolution for the
+    /// exact `ImportModule` instruction index so evaluation does not invoke
+    /// `ModulePolicyHook::authorize` a second time for the same static edge.
+    pub(super) fn record_prelinked_delivered_import(
+        &mut self,
+        specifier: &str,
+        instruction_ip: usize,
+        outcome: SharedResolutionOutcome,
+    ) -> Result<(), InterpreterError> {
+        let Some(record) = self.module_state.modules.get(specifier) else {
+            return Ok(());
+        };
+        let previous_bytes = record
+            .prelinked_delivered_imports
+            .get(&instruction_ip)
+            .map(Self::prelinked_delivered_import_entry_bytes)
+            .unwrap_or(0);
+        let next_bytes = Self::prelinked_delivered_import_entry_bytes(&outcome);
+        self.apply_memory_component_delta(previous_bytes, next_bytes)?;
+        self.module_state
+            .modules
+            .get_mut(specifier)
+            .expect("linking module exists")
+            .prelinked_delivered_imports
+            .insert(instruction_ip, outcome);
+        Ok(())
+    }
+
+    /// Drop any unconsumed prelinked delivered resolutions on `specifier` and
+    /// release their exact accounted bytes.
+    pub(super) fn clear_prelinked_delivered_imports(&mut self, specifier: &str) {
+        let Some(record) = self.module_state.modules.get_mut(specifier) else {
+            return;
+        };
+        if record.prelinked_delivered_imports.is_empty() {
+            return;
+        }
+        let freed_bytes = Self::saturating_sum(
+            record
+                .prelinked_delivered_imports
+                .values()
+                .map(Self::prelinked_delivered_import_entry_bytes),
+        );
+        record.prelinked_delivered_imports.clear();
+        self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_sub(freed_bytes);
+    }
+
+    /// Consume a one-shot prelinked delivered resolution at `instruction_ip`,
+    /// rechecking live `ModuleLoad`, record capabilities, and canonical hash.
+    pub(super) fn take_prelinked_delivered_import(
+        &mut self,
+        owner_specifier: &str,
+        instruction_ip: usize,
+        request_specifier: &str,
+    ) -> Result<Option<SharedResolutionOutcome>, InterpreterError> {
+        if !self
+            .config
+            .granted_capabilities
+            .contains(&RuntimeCapability::ModuleLoad)
+        {
+            return Err(InterpreterError::CapabilityDenied {
+                capability: RuntimeCapability::ModuleLoad.to_string(),
+            });
+        }
+        let Some(outcome) = self
+            .module_state
+            .modules
+            .get_mut(owner_specifier)
+            .and_then(|record| record.prelinked_delivered_imports.remove(&instruction_ip))
+        else {
+            return Ok(None);
+        };
+        let bytes = Self::prelinked_delivered_import_entry_bytes(&outcome);
+        self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_sub(bytes);
+        if outcome.module.request_specifier != request_specifier {
+            return Ok(None);
+        }
+        let record = &outcome.module.record;
+        if record.id.is_empty()
+            || outcome.module.canonical_specifier.is_empty()
+            || outcome.module.content_hash != record.canonical_hash()
+        {
+            return Err(InterpreterError::ModuleLoweringFailed {
+                specifier: request_specifier.to_string(),
+                error: "resolved module identity or canonical content hash is inconsistent"
+                    .to_string(),
+            });
+        }
+        if let Some(missing) = record
+            .required_capabilities
+            .difference(&self.config.granted_capabilities)
+            .next()
+        {
+            return Err(InterpreterError::CapabilityDenied {
+                capability: missing.to_string(),
+            });
+        }
+        Ok(Some(outcome))
     }
 
     /// Verify a cached module against a bounded importer's `import_bound`

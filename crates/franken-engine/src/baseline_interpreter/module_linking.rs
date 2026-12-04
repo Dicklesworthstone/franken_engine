@@ -31,6 +31,7 @@ struct PreparedLinkDependency {
     specifier: String,
     /// Native facades remain opaque even after a cached getter failure.
     source: bool,
+    delivered: Option<crate::module_resolver::SharedResolutionOutcome>,
 }
 
 #[derive(Default)]
@@ -322,8 +323,15 @@ impl InterpreterCore {
                         self.reserve_module_link_key(&target.specifier, &mut temporary_bytes)?;
                         targets.push(target);
                     }
-                    for target in &targets {
+                    for (request, target) in linkage.requests.iter().zip(targets.iter()) {
                         self.record_module_static_dependency(&specifier, &target.specifier)?;
+                        if let Some(delivered) = target.delivered.as_ref() {
+                            self.record_prelinked_delivered_import(
+                                &specifier,
+                                request.instruction,
+                                delivered.clone(),
+                            )?;
+                        }
                     }
                     if let Some(record) = self.module_state.modules.get_mut(&specifier) {
                         record.static_dependencies_recorded = true;
@@ -398,6 +406,18 @@ impl InterpreterCore {
         })();
         self.current_module_specifier = previous;
         self.ip = previous_ip;
+        if outcome.is_err() {
+            for specifier in &visited {
+                if !self
+                    .module_state
+                    .modules
+                    .get(specifier)
+                    .is_some_and(|record| record.linkage_complete)
+                {
+                    self.clear_prelinked_delivered_imports(specifier);
+                }
+            }
+        }
         drop(deferred_flow_bounds);
         drop(pending);
         drop(visited);
@@ -474,7 +494,11 @@ impl InterpreterCore {
             // or invoking property getters on an already mutated provider.
             self.prepare_native_module_identity(module, &source.module.record.id, source.module.content_hash)?;
             return self.prepare_native_module_linkage(module, native)
-                .map(|specifier| PreparedLinkDependency { specifier, source: false });
+                .map(|specifier| PreparedLinkDependency {
+                    specifier,
+                    source: false,
+                    delivered,
+                });
         }
         let resolved = match delivered.as_ref() {
             Some(source) => source.module.record.id.clone(),
@@ -489,13 +513,17 @@ impl InterpreterCore {
                         return Err(InterpreterError::CapabilityDenied { capability: missing.to_string() });
                     }
                     return self.prepare_native_module_linkage(module, native)
-                        .map(|specifier| PreparedLinkDependency { specifier, source: false });
+                        .map(|specifier| PreparedLinkDependency {
+                            specifier,
+                            source: false,
+                            delivered: None,
+                        });
                 }
             },
         };
         let outcome = self.load_module_resolved(
             module, &resolved, ModuleLoadKind::Link(attributes), import_bound.as_ref(),
-            delivered.map(|source| source.module),
+            delivered.as_ref().map(|source| source.module.clone()),
         );
         if let Err(error) = outcome {
             if matches!(error, InterpreterError::UncaughtException { .. }) {
@@ -518,7 +546,11 @@ impl InterpreterCore {
             *temporary_bytes = temporary_bytes.saturating_add(entry_bytes);
             deferred_flow_bounds.push((resolved.clone(), bound.clone()));
         }
-        Ok(PreparedLinkDependency { specifier: resolved, source: true })
+        Ok(PreparedLinkDependency {
+            specifier: resolved,
+            source: true,
+            delivered,
+        })
     }
 
     pub(super) fn declare_cjs_link_exports(&mut self, specifier: &str) -> Result<(), InterpreterError> {

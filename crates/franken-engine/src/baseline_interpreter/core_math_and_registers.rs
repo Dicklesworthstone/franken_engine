@@ -4493,6 +4493,22 @@ impl InterpreterCore {
             .saturating_add(Self::estimate_string_bytes(specifier))
     }
 
+    pub(super) fn prelinked_delivered_import_entry_bytes(
+        outcome: &crate::module_resolver::SharedResolutionOutcome,
+    ) -> u64 {
+        MEMORY_ESTIMATE_MAP_ENTRY_BYTES
+            .saturating_add(std::mem::size_of::<(
+                usize,
+                crate::module_resolver::SharedResolutionOutcome,
+            )>() as u64)
+            .saturating_add(Self::estimate_string_bytes(
+                &outcome.module.request_specifier,
+            ))
+            .saturating_add(Self::estimate_string_bytes(
+                &outcome.module.canonical_specifier,
+            ))
+    }
+
     pub(super) fn module_evaluation_exception_bytes((value, label): &(Value, Label)) -> u64 {
         Self::estimate_value_bytes(value).saturating_add(Self::estimate_label_bytes(label))
     }
@@ -4541,12 +4557,19 @@ impl InterpreterCore {
                     .iter()
                     .map(|source| Self::module_star_source_bytes(source)),
             );
+            let prelinked_delivered_imports = Self::saturating_sum(
+                record
+                    .prelinked_delivered_imports
+                    .values()
+                    .map(Self::prelinked_delivered_import_entry_bytes),
+            );
             exports
                 .saturating_add(local_bindings)
                 .saturating_add(binding_indices)
                 .saturating_add(import_origins)
                 .saturating_add(star_sources)
                 .saturating_add(static_dependencies)
+                .saturating_add(prelinked_delivered_imports)
                 .saturating_add(Self::saturating_sum(
                     record
                         .cjs_export_names

@@ -12301,6 +12301,10 @@ struct ModuleRuntimeRecord {
     /// True once `static_dependencies` contains every static request of this
     /// module (or the module has no static requests).
     static_dependencies_recorded: bool,
+    /// Delivered resolutions already authorized during `link_module_graph`,
+    /// keyed by this module's exact `Ir3Instruction::ImportModule` instruction
+    /// index and consumed once when that prelinked instruction executes.
+    prelinked_delivered_imports: BTreeMap<usize, crate::module_resolver::SharedResolutionOutcome>,
     /// The module's static flow label ceiling once it is lowered: every value
     /// it can produce is at most this label (bd-j8f7q import contracts).
     flow_label_ceiling: Option<Label>,

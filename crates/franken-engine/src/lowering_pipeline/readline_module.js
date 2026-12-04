@@ -6,39 +6,41 @@
   const E = __franken_readline_events;
   const Decoder = __franken_readline_decoder.StringDecoder;
   const apply = Reflect.apply;
+  const call = Function.prototype.call;
   const create = Object.create;
   const define = Object.defineProperty;
   const setPrototype = Object.setPrototypeOf;
   const getDescriptor = Object.getOwnPropertyDescriptor;
   const Weak = WeakMap;
-  const weakGet = WeakMap.prototype.get;
-  const weakSet = WeakMap.prototype.set;
-  const decode = Decoder.prototype.write;
-  const emit = E.prototype.emit;
+  const states = new Weak();
+  const weakGet = WeakMap.prototype.get.bind(states);
+  const weakSet = WeakMap.prototype.set.bind(states);
+  const decode = call.bind(Decoder.prototype.write);
+  const emit = call.bind(E.prototype.emit);
   const eventsOn = E.on;
   const addAbort = E.addAbortListener;
   const asyncKey = Symbol.asyncIterator;
   const iteratorKey = Symbol.iterator;
   const disposeKey = Symbol.dispose;
   const Abort = AbortController;
-  const abortController = AbortController.prototype.abort;
-  const controllerSignal = getDescriptor(AbortController.prototype, 'signal').get;
+  const abortController = call.bind(AbortController.prototype.abort);
+  const controllerSignal = call.bind(getDescriptor(AbortController.prototype, 'signal').get);
   const Signals = AbortSignal;
   const anySignal = AbortSignal.any;
-  const signalAborted = getDescriptor(AbortSignal.prototype, 'aborted').get;
-  const signalReason = getDescriptor(AbortSignal.prototype, 'reason').get;
+  const signalAborted = call.bind(getDescriptor(AbortSignal.prototype, 'aborted').get);
+  const signalReason = call.bind(getDescriptor(AbortSignal.prototype, 'reason').get);
   const P = Promise;
-  const promiseResolve = Promise.resolve;
-  const promiseThen = Promise.prototype.then;
-  const slice = String.prototype.slice;
-  const codeAt = String.prototype.charCodeAt;
-  const indexOf = String.prototype.indexOf;
-  const join = [].join;
+  const promiseResolve = Promise.resolve.bind(P);
+  const promiseThen = call.bind(Promise.prototype.then);
+  const slice = call.bind(String.prototype.slice);
+  const codeAt = call.bind(String.prototype.charCodeAt);
+  const indexOf = call.bind(String.prototype.indexOf);
+  const join = call.bind([].join);
   const asString = String;
   const now = Date.now;
   const Type = TypeError;
   const ErrorClass = Error;
-  const states = new Weak();
+  const noop = function () {};
 
   function error(code, message, type) {
     const e = type ? new Type(message) : new ErrorClass(message);
@@ -47,15 +49,12 @@
   }
   function invalid(name) { return error('ERR_INVALID_ARG_TYPE', 'Invalid ' + name, true); }
   function closedError() { return error('ERR_USE_AFTER_CLOSE', 'readline was closed'); }
-  function iteratorDone() { return apply(promiseResolve, P, [{ value: undefined, done: true }]); }
+  function iteratorDone() { return promiseResolve({ value: undefined, done: true }); }
   function unsupported() {
     return error('ERR_READLINE_TERMINAL_UNSUPPORTED', 'Terminal editing is not supported by this readline implementation');
   }
-  function then(promise, yes, no) { return apply(promiseThen, promise, [yes, no]); }
-  function textSlice(text, start, end) { return apply(slice, text, [start, end]); }
-  function code(text, at) { return apply(codeAt, text, [at]); }
   function state(rl) {
-    const s = apply(weakGet, states, [rl]);
+    const s = weakGet(rl);
     if (s === undefined) throw invalid('Interface receiver');
     return s;
   }
@@ -66,26 +65,26 @@
   }
   function signal(value) {
     if (value !== undefined) {
-      try { apply(signalAborted, value, []); }
+      try { signalAborted(value); }
       catch (e) { throw invalid('options.signal'); }
     }
     return value;
   }
-  function isAborted(value) { return value !== undefined && apply(signalAborted, value, []); }
+  function isAborted(value) { return value !== undefined && signalAborted(value); }
   function abortError(value) {
     const e = error('ABORT_ERR', 'The operation was aborted');
     e.name = 'AbortError';
     const d = create(null);
-    d.value = apply(signalReason, value, []); d.writable = true; d.configurable = true;
+    d.value = signalReason(value); d.writable = true; d.configurable = true;
     define(e, 'cause', d);
     return e;
   }
   function watch(value, listener) {
-    if (value === undefined) return function () {};
+    if (value === undefined) return noop;
     // The caller can synthesize an abort event or stop its propagation. Use
     // a private dependent signal, and an owned source to detach the native
     // dependency graph on completion. Merely observing an event is not abort.
-    const own = new Abort(), ownSignal = apply(controllerSignal, own, []);
+    const own = new Abort(), ownSignal = controllerSignal(own);
     const sources = [value, ownSignal];
     property(sources, iteratorKey, function () {
       let index = 0;
@@ -102,7 +101,7 @@
       disposed = true;
       try {
         if (subscription !== undefined) apply(subscription[disposeKey], subscription, []);
-      } finally { apply(abortController, own, [null]); }
+      } finally { abortController(own, null); }
     }
     try {
       subscription = addAbort(dependent, function () {
@@ -135,7 +134,7 @@
   function flushFragments(q) {
     const pending = q.pending;
     if (pending.length === 0) return;
-    const text = pending.length === 1 ? pending[0] : apply(join, pending, ['']);
+    const text = pending.length === 1 ? pending[0] : join(pending, '');
     q.pending = fragmentParts(); q.units = 0;
     append(q, text);
   }
@@ -159,7 +158,7 @@
     if (q.head === undefined) return first;
     const parts = fragmentParts(); parts[0] = first;
     while (q.head !== undefined) parts[parts.length] = take(q);
-    return apply(join, parts, ['']);
+    return join(parts, '');
   }
   function validate(input, output, completer, terminal) {
     let o;
@@ -188,24 +187,23 @@
     if (q !== undefined) { s.prompt = q.prompt; q.dispose(); }
     return q;
   }
-  function publish(rl, value) {
-    const s = state(rl);
-    if (s.question !== undefined && isAborted(s.question.signal)) s.question.onAbort();
+  function publish(rl, s, value) {
     if (s.question !== undefined) {
-      const q = clearQuestion(s);
-      apply(q.answer, undefined, [value]);
-    } else apply(emit, rl, ['line', value]);
+      if (s.question.signal !== undefined && signalAborted(s.question.signal)) s.question.onAbort();
+      if (s.question !== undefined) {
+        const q = clearQuestion(s);
+        apply(q.answer, undefined, [value]);
+        return;
+      }
+    }
+    emit(rl, 'line', value);
   }
-  function consume(rl, text) {
-    const s = state(rl);
+  function consume(rl, s, text) {
     let start = 0;
-    if (s.afterCR && code(text, 0) === 10 &&
+    if (s.afterCR && codeAt(text, 0) === 10 &&
         (s.delay === Infinity || now() - s.crTime <= s.delay)) start = 1;
     s.afterCR = false;
     if (start === text.length) return;
-    // Keep the first completed line inline. Only multi-line chunks need a
-    // publication list, and that private list has no inherited indexed hooks.
-    let firstLine, lines;
     // Scan ONLY newly decoded text, using native search rather than one
     // interpreted charCodeAt call per code unit. Keep independent cursors:
     // recomputing a missing CR for every LF (or vice versa) would rescan the
@@ -213,19 +211,39 @@
     // A -1 cursor stays exhausted for this chunk. No all-matches array or
     // persistent search state is needed, and UTF-16 offsets still feed slice.
     // Finish state before publishing: callbacks may synchronously reenter.
-    let lf = apply(indexOf, text, ['\n', start]);
-    let cr = apply(indexOf, text, ['\r', start]);
+    let lf = indexOf(text, '\n', start);
+    let cr = indexOf(text, '\r', start);
+    if (lf === -1 && cr === -1) {
+      const piece = start === 0 ? text : slice(text, start);
+      const q = s.fragments;
+      if (piece.length >= 16384) {
+        flushFragments(q);
+        append(q, piece);
+      } else {
+        const pending = q.pending;
+        pending[pending.length] = piece;
+        q.units += piece.length;
+        if (pending.length >= 64 || q.units >= 16384) flushFragments(q);
+      }
+      return;
+    }
+    // Keep the first completed line inline. Only multi-line chunks need a
+    // publication list, and that private list has no inherited indexed hooks.
+    let firstLine, lines;
+    const q = s.fragments;
+    let hasFragments = q.head !== undefined || q.pending.length !== 0;
     while (lf !== -1 || cr !== -1) {
       let at = lf === -1 || (cr !== -1 && cr < lf) ? cr : lf;
       const carriage = at === cr;
       let line;
-      if (s.fragments.head === undefined && s.fragments.pending.length === 0) {
+      if (!hasFragments) {
         // A complete line in this chunk needs no fragment node, batch join
         // or replacement scratch array. Slicing still preserves exact UTF-16.
-        line = textSlice(text, start, at);
+        line = at === start ? '' : slice(text, start, at);
       } else {
-        if (at > start) appendFragment(s.fragments, textSlice(text, start, at));
-        line = joinFragments(s.fragments);
+        if (at > start) appendFragment(q, slice(text, start, at));
+        line = joinFragments(q);
+        hasFragments = false;
       }
       if (firstLine === undefined) firstLine = line;
       else {
@@ -240,23 +258,25 @@
         }
       }
       start = at + 1;
-      if (lf !== -1 && lf < start) lf = apply(indexOf, text, ['\n', start]);
-      if (cr !== -1 && cr < start) cr = apply(indexOf, text, ['\r', start]);
+      if (lf !== -1 && lf < start) lf = indexOf(text, '\n', start);
+      if (cr !== -1 && cr < start) cr = indexOf(text, '\r', start);
     }
-    if (start < text.length) appendFragment(s.fragments, textSlice(text, start));
+    if (start < text.length) appendFragment(q, start === 0 ? text : slice(text, start));
     // close()/pause() in a line listener do not discard other complete lines
     // already received in this chunk, matching the documented Node contract.
     if (firstLine !== undefined) {
       const line = firstLine;
       firstLine = undefined;
-      publish(rl, line);
+      if (s.question === undefined) emit(rl, 'line', line);
+      else publish(rl, s, line);
     }
     for (let i = 0; lines !== undefined && i < lines.length; i++) {
       const line = lines[i];
       // Release each consumed string before guest code runs, as take() did.
       // Do not shift the remaining entries or keep prior lines alive on reentry.
       lines[i] = undefined;
-      publish(rl, line);
+      if (s.question === undefined) emit(rl, 'line', line);
+      else publish(rl, s, line);
     }
   }
   function Interface(input, output, completer, terminal) {
@@ -264,49 +284,72 @@
     const config = validate(input, output, completer, terminal);
     apply(E, this, []);
     const rl = this, s = create(null);
-    s.fragments = fragments(); s.decoder = new Decoder('utf8'); s.afterCR = false; s.crTime = 0;
+    const removers = fragmentParts();
+    s.fragments = fragments(); s.decoder = undefined; s.afterCR = false; s.crTime = 0;
     s.delay = config.delay; s.prompt = config.prompt; s.question = undefined;
-    s.iterator = undefined; s.dispose = function () {}; s.removers = queue();
+    s.iterator = undefined; s.dispose = noop; s.removers = removers;
     s.signal = config.signal; s.closed = false;
-    apply(weakSet, states, [rl, s]);
+    weakSet(rl, s);
     rl.input = config.input; rl.output = config.output; rl.terminal = false;
     rl.closed = false; rl.paused = false; rl.line = '';
     function removeAll() {
       let failed = false, reason;
-      while (s.removers.head !== undefined) {
-        const pair = take(s.removers);
-        try { apply(config.input.removeListener, config.input, [pair.name, pair.fn]); }
+      const len = removers.length;
+      for (let i = 0; i < len; i += 2) {
+        const name = removers[i];
+        const fn = removers[i + 1];
+        if (name === undefined) continue;
+        removers[i] = undefined;
+        removers[i + 1] = undefined;
+        try { apply(config.input.removeListener, config.input, [name, fn]); }
         catch (e) { if (!failed) { failed = true; reason = e; } }
       }
+      removers.length = 0;
       try { s.dispose(); }
       catch (e) { if (!failed) { failed = true; reason = e; } }
       if (failed) throw reason;
     }
     s.detach = removeAll;
     function register(name, fn) {
-      const pair = create(null); pair.name = name; pair.fn = fn;
-      append(s.removers, pair);
+      const idx = removers.length;
+      removers[idx] = name;
+      removers[idx + 1] = fn;
       apply(config.input.on, config.input, [name, fn]);
       if (s.closed) apply(config.input.removeListener, config.input, [name, fn]);
     }
     try {
-      register('error', function (reason) { apply(emit, rl, ['error', reason]); });
+      register('error', function (reason) { emit(rl, 'error', reason); });
       register('data', function (chunk) {
         if (s.closed) return;
-        if (isAborted(s.signal)) { closeInterface(rl); return; }
-        consume(rl, typeof chunk === 'string' ? chunk : apply(decode, s.decoder, [chunk]));
+        if (s.signal !== undefined && signalAborted(s.signal)) { closeInterface(rl); return; }
+        if (typeof chunk === 'string') {
+          if (chunk.length === 1 && !s.afterCR && chunk !== '\n' && chunk !== '\r') {
+            const q = s.fragments;
+            const pending = q.pending;
+            pending[pending.length] = chunk;
+            q.units += 1;
+            if (pending.length >= 64 || q.units >= 16384) flushFragments(q);
+            return;
+          }
+          consume(rl, s, chunk);
+        } else {
+          if (s.decoder === undefined) s.decoder = new Decoder('utf8');
+          consume(rl, s, decode(s.decoder, chunk));
+        }
       });
       register('end', function () {
         if (s.closed) return;
         // Node readline emits its already decoded suffix at EOF; unlike a
         // direct StringDecoder.end(), it does not flush incomplete UTF-8 bytes.
         if (s.fragments.head !== undefined || s.fragments.pending.length !== 0) {
-          publish(rl, joinFragments(s.fragments));
+          publish(rl, s, joinFragments(s.fragments));
         }
         closeInterface(rl);
       });
-      s.dispose = watch(s.signal, function () { closeInterface(rl); });
-      if (s.closed) s.dispose();
+      if (s.signal !== undefined) {
+        s.dispose = watch(s.signal, function () { closeInterface(rl); });
+        if (s.closed) s.dispose();
+      }
       if (!s.closed) apply(config.input.resume, config.input, []);
     } catch (e) {
       s.closed = true; rl.closed = true;
@@ -318,12 +361,12 @@
   setPrototype(Interface, E);
   function pauseInterface(rl) {
     state(rl);
-    if (!rl.paused) { rl.paused = true; rl.input.pause(); apply(emit, rl, ['pause']); }
+    if (!rl.paused) { rl.paused = true; rl.input.pause(); emit(rl, 'pause'); }
     return rl;
   }
   function resumeInterface(rl) {
     const s = state(rl);
-    if (!s.closed && rl.paused) { rl.paused = false; rl.input.resume(); apply(emit, rl, ['resume']); }
+    if (!s.closed && rl.paused) { rl.paused = false; rl.input.resume(); emit(rl, 'resume'); }
     return rl;
   }
   function closeInterface(rl) {
@@ -333,9 +376,15 @@
     let failed = false, reason;
     try { clearQuestion(s); } catch (e) { failed = true; reason = e; }
     try { s.detach(); } catch (e) { if (!failed) { failed = true; reason = e; } }
-    s.fragments = fragments(); s.decoder = undefined;
-    try { pauseInterface(rl); } catch (e) { if (!failed) { failed = true; reason = e; } }
-    try { apply(emit, rl, ['close']); } catch (e) { if (!failed) { failed = true; reason = e; } }
+    s.fragments.head = undefined;
+    s.fragments.tail = undefined;
+    if (s.fragments.pending.length !== 0) s.fragments.pending = fragmentParts();
+    s.fragments.units = 0;
+    s.decoder = undefined;
+    try {
+      if (!rl.paused) { rl.paused = true; rl.input.pause(); emit(rl, 'pause'); }
+    } catch (e) { if (!failed) { failed = true; reason = e; } }
+    try { emit(rl, 'close'); } catch (e) { if (!failed) { failed = true; reason = e; } }
     if (failed) throw reason;
   }
   property(Interface.prototype, 'close', function () { closeInterface(this); });
@@ -354,8 +403,21 @@
     const s = state(this);
     if (s.closed) return;
     if (key !== undefined && key !== null) throw unsupported();
-    resumeInterface(this);
-    consume(this, typeof data === 'string' ? data : apply(decode, s.decoder, [data]));
+    if (this.paused) { this.paused = false; this.input.resume(); emit(this, 'resume'); }
+    if (typeof data === 'string') {
+      if (data.length === 1 && !s.afterCR && data !== '\n' && data !== '\r') {
+        const q = s.fragments;
+        const pending = q.pending;
+        pending[pending.length] = data;
+        q.units += 1;
+        if (pending.length >= 64 || q.units >= 16384) flushFragments(q);
+        return;
+      }
+      consume(this, s, data);
+    } else {
+      if (s.decoder === undefined) s.decoder = new Decoder('utf8');
+      consume(this, s, decode(s.decoder, data));
+    }
   });
   function ask(rl, query, opts, answer, reject) {
     const s = state(rl);
@@ -430,7 +492,7 @@
     const iterator = {
       next: function () {
         if (events === undefined) return iteratorDone();
-        return then(apply(next, events, []), function (item) {
+        return promiseThen(apply(next, events, []), function (item) {
           if (item.done) release();
           return item.done ? item : { value: item.value[0], done: false };
         });

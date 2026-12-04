@@ -4222,6 +4222,136 @@ impl DeterministicModuleResolver {
             };
         }
 
+        if request.style == ImportStyle::Import
+            && specifier
+                .get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+        {
+            let url = url::Url::parse(specifier).map_err(|_| {
+                Box::new(
+                    ResolutionError::new(
+                        ResolutionErrorCode::UnsupportedSpecifier,
+                        format!("invalid file URL specifier '{specifier}'"),
+                        context,
+                    )
+                    .with_resolution_attempt(
+                        request.specifier.clone(),
+                        None,
+                        None,
+                        probe_sequence.clone(),
+                    ),
+                )
+            })?;
+            if url.scheme() != "file" || url.query().is_some() || url.fragment().is_some() {
+                return Err(Box::new(
+                    ResolutionError::new(
+                        ResolutionErrorCode::UnsupportedSpecifier,
+                        format!("unsupported file URL specifier '{specifier}'"),
+                        context,
+                    )
+                    .with_resolution_attempt(
+                        request.specifier.clone(),
+                        None,
+                        None,
+                        probe_sequence,
+                    ),
+                ));
+            }
+            let encoded_path = url.path().to_ascii_lowercase();
+            if encoded_path.contains("%2f")
+                || encoded_path.contains("%5c")
+                || encoded_path.contains("%00")
+            {
+                return Err(Box::new(
+                    ResolutionError::new(
+                        ResolutionErrorCode::UnsupportedSpecifier,
+                        format!(
+                            "file URL specifier '{specifier}' contains an encoded separator or NUL"
+                        ),
+                        context,
+                    )
+                    .with_resolution_attempt(
+                        request.specifier.clone(),
+                        None,
+                        None,
+                        probe_sequence,
+                    ),
+                ));
+            }
+            let file_path = url.to_file_path().map_err(|()| {
+                Box::new(
+                    ResolutionError::new(
+                        ResolutionErrorCode::UnsupportedSpecifier,
+                        format!("invalid file URL path '{specifier}'"),
+                        context,
+                    )
+                    .with_resolution_attempt(
+                        request.specifier.clone(),
+                        None,
+                        None,
+                        probe_sequence.clone(),
+                    ),
+                )
+            })?;
+            let path = file_path.to_str().ok_or_else(|| {
+                Box::new(
+                    ResolutionError::new(
+                        ResolutionErrorCode::UnsupportedSpecifier,
+                        format!("non-UTF-8 file URL path '{specifier}'"),
+                        context,
+                    )
+                    .with_resolution_attempt(
+                        request.specifier.clone(),
+                        None,
+                        None,
+                        probe_sequence.clone(),
+                    ),
+                )
+            })?;
+            let resolved_base = normalize_absolute_path(path);
+            if !is_within_workspace_root(&self.root_dir, &resolved_base) {
+                return Err(Box::new(
+                    ResolutionError::new(
+                        ResolutionErrorCode::UnsupportedSpecifier,
+                        format!(
+                            "file URL specifier '{}' escapes workspace root '{}'",
+                            request.specifier, self.root_dir
+                        ),
+                        context,
+                    )
+                    .with_resolution_attempt(
+                        request.specifier.clone(),
+                        Some(resolved_base),
+                        Some(ModuleSourceKind::Workspace),
+                        probe_sequence,
+                    ),
+                ));
+            }
+            let (url_probes, candidate) = self.lookup_workspace_candidate(
+                &resolved_base,
+                request.style,
+                request.compatibility_mode,
+                false,
+            );
+            probe_sequence.extend(url_probes);
+            return match candidate {
+                Some((resolved, record)) => Ok((resolved, record, probe_sequence)),
+                None => Err(Box::new(
+                    ResolutionError::new(
+                        ResolutionErrorCode::ModuleNotFound,
+                        format!("unable to resolve file URL specifier '{specifier}'"),
+                        context,
+                    )
+                    .with_resolution_attempt(
+                        request.specifier.clone(),
+                        None,
+                        None,
+                        probe_sequence,
+                    ),
+                )),
+            };
+        }
+
         if specifier.starts_with('/') {
             let resolved_base = normalize_absolute_path(specifier);
             if !is_within_workspace_root(&self.root_dir, &resolved_base) {
@@ -6360,6 +6490,89 @@ mod tests {
             url: String::new(),
         };
         assert!(!empty_url.matches_create_require_origin(""));
+    }
+
+    #[test]
+    fn import_file_url_resolves_confined_workspace_module_and_rejects_escapes() {
+        let mut resolver = DeterministicModuleResolver::new("/workspace");
+        resolver
+            .register_workspace_module(
+                "package.cjs",
+                ModuleDefinition::new(ModuleSyntax::CommonJs, "module.exports = { value: 7 };"),
+            )
+            .expect("register workspace module");
+        resolver
+            .register_workspace_module(
+                "dir with space/leaf.mjs",
+                ModuleDefinition::new(ModuleSyntax::EsModule, "export const x = 1;"),
+            )
+            .expect("register spaced module");
+
+        let ok = resolver
+            .resolve(
+                &ModuleRequest::new("file:///workspace/package.cjs", ImportStyle::Import),
+                &context(),
+                &AllowAllPolicy,
+            )
+            .expect("confined file URL resolves for ESM import");
+        assert_eq!(ok.module.record.id, "/workspace/package.cjs");
+
+        let spaced = resolver
+            .resolve(
+                &ModuleRequest::new(
+                    "file:///workspace/dir%20with%20space/leaf.mjs",
+                    ImportStyle::Import,
+                ),
+                &context(),
+                &AllowAllPolicy,
+            )
+            .expect("percent-encoded space decodes cleanly inside root");
+        assert_eq!(
+            spaced.module.record.id,
+            "/workspace/dir with space/leaf.mjs"
+        );
+
+        let require_err = resolver
+            .resolve(
+                &ModuleRequest::new("file:///workspace/package.cjs", ImportStyle::Require),
+                &context(),
+                &AllowAllPolicy,
+            )
+            .expect_err("require must not resolve file URLs");
+        assert_eq!(require_err.code, ResolutionErrorCode::ModuleNotFound);
+
+        for rejected in [
+            "file:///outside/package.cjs",
+            "file:///workspace/../outside/package.cjs",
+            "file:///workspace/a%2Fb.cjs",
+            "file:///workspace/a%5Cb.cjs",
+            "file:///workspace/a%00b.cjs",
+            "file://remote.example/workspace/package.cjs",
+            "file:///workspace/package.cjs?v=1",
+            "file:///workspace/package.cjs#frag",
+        ] {
+            let err = resolver
+                .resolve(
+                    &ModuleRequest::new(rejected, ImportStyle::Import),
+                    &context(),
+                    &AllowAllPolicy,
+                )
+                .expect_err("unsafe or non-canonical file URL must fail closed");
+            assert_eq!(
+                err.code,
+                ResolutionErrorCode::UnsupportedSpecifier,
+                "{rejected}: {err:?}"
+            );
+        }
+
+        let no_probe = resolver
+            .resolve(
+                &ModuleRequest::new("file:///workspace/package", ImportStyle::Import),
+                &context(),
+                &AllowAllPolicy,
+            )
+            .expect_err("ESM file URL must not implicitly probe missing extensions");
+        assert_eq!(no_probe.code, ResolutionErrorCode::ModuleNotFound);
     }
 
     #[test]

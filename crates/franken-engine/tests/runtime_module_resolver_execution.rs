@@ -3686,7 +3686,12 @@ fn delivered_child_process_dynamic_imports_preserve_classified_state_and_source_
                 Arc::new(AllowAllPolicy),
             );
             let provider = Arc::new(RecordingModuleProcess::default());
+            let root = tempfile::tempdir().expect("random host io sandbox");
             let mut engine = orchestrator(lane, ModuleSyntax::CommonJs);
+            engine.set_host_io(
+                Arc::new(SandboxedHostIo::with_root(root.path()).expect("real provider")),
+                None,
+            );
             engine.set_process_spawn(
                 provider.clone(),
                 Arc::new(InMemoryHostEffectJournal::recording()),
@@ -3709,7 +3714,22 @@ fn delivered_child_process_dynamic_imports_preserve_classified_state_and_source_
                     .is_empty(),
                 "{lane:?}: {program}: {error}"
             );
-            match engine.last_failed_host_effect_journal() {
+            let journal = engine.last_failed_host_effect_journal();
+            let mut spawn_entries = Vec::new();
+            for entry in journal {
+                match entry {
+                    HostEffectJournalEntry::ProcessSpawn { .. } => spawn_entries.push(entry),
+                    HostEffectJournalEntry::HostIo {
+                        request: HostIoRequest::RandomRead { .. },
+                        outcome: Ok(_),
+                        ..
+                    } => {}
+                    other => {
+                        panic!("{lane:?}: {program}: unexpected host effect {other:?}; {error}")
+                    }
+                }
+            }
+            match spawn_entries.as_slice() {
                 [
                     HostEffectJournalEntry::ProcessSpawn {
                         outcome: Err(ProcessSpawnError::FlowPolicyBlocked),
@@ -3896,7 +3916,12 @@ import('node:net').then(() => console.log('must not run'));
         );
         let mut execution = package();
         execution.capabilities.push("random_read".into());
+        let root = tempfile::tempdir().expect("random host io sandbox");
         let mut engine = orchestrator(lane, ModuleSyntax::CommonJs);
+        engine.set_host_io(
+            Arc::new(SandboxedHostIo::with_root(root.path()).expect("real provider")),
+            None,
+        );
         let error = engine
             .execute_resolved_entry_with_resolver(&execution, &source, installed)
             .expect_err(
@@ -4162,18 +4187,89 @@ fn delivered_net_tls_recheck_missing_authority_and_cached_alias_policy() {
     }
 }
 
+fn module_declares_bounded_imports(source: &str, name: &str) -> bool {
+    use frankenengine_engine::ir_contract::{Ir0Module, Ir3Instruction};
+    use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+
+    let tree =
+        frankenengine_engine::parser_api_stability::parse_module(source).expect("module parses");
+    let lowered = lower_ir0_to_ir3(
+        &Ir0Module::from_syntax_tree(tree, name),
+        &LoweringContext::new(
+            "bounded-import-test",
+            "bounded-import-test",
+            "bounded-import",
+        )
+        .with_preserved_runtime_module_loads(),
+    )
+    .expect("module lowers with delivered imports");
+    lowered.ir3.instructions.iter().any(|instruction| {
+        matches!(instruction, Ir3Instruction::HostCall { capability, .. }
+            if capability.0 == "builtin:IfcBoundedImportsContract")
+    })
+}
+
 #[test]
 fn delivered_net_tls_namespaces_reject_guest_getters_before_observation() {
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         for name in ["net", "tls"] {
+            let unbounded_probe = format!(
+                "import './mutator.cjs'; import * as api from 'node:{name}'; console.log(api.Server);"
+            );
+            assert!(
+                !module_declares_bounded_imports(&unbounded_probe, "entry.mjs"),
+                "{name}: bare property read must stay an unbounded negative control"
+            );
+            let consumer_source = format!(
+                "import {{ value }} from './value.mjs'; import * as api from 'node:{name}'; console.log(value(), typeof api.Server);"
+            );
+            assert!(
+                module_declares_bounded_imports(&consumer_source, "consumer.mjs"),
+                "{name}: consumer must declare bounded-imports contract"
+            );
             for target in ["api", "api.Server.prototype"] {
-                let resolver = Arc::new(OpaqueResolver::new(vec![
-                    ("entry.mjs", definition(ModuleSyntax::EsModule,
-                        &format!("import './mutator.cjs'; import * as api from 'node:{name}'; console.log(api.Server);"))
-                        .with_dependency(ModuleDependency::new("./mutator.cjs", ImportStyle::Import))),
-                    ("mutator.cjs", definition(ModuleSyntax::CommonJs, &format!(
-                        "const load = require; const api = load('{name}'); Object.defineProperty({target}, 'secret', {{ get() {{ console.log('getter ran'); return 42; }} }});"))),
-                ]).with_native_builtins());
+                let resolver = Arc::new(
+                    OpaqueResolver::new(vec![
+                        (
+                            "entry.mjs",
+                            definition(
+                                ModuleSyntax::EsModule,
+                                "import './mutator.cjs'; import './consumer.mjs';",
+                            )
+                            .with_dependency(ModuleDependency::new(
+                                "./mutator.cjs",
+                                ImportStyle::Import,
+                            ))
+                            .with_dependency(ModuleDependency::new(
+                                "./consumer.mjs",
+                                ImportStyle::Import,
+                            )),
+                        ),
+                        (
+                            "mutator.cjs",
+                            definition(
+                                ModuleSyntax::CommonJs,
+                                &format!(
+                                    "const load = require; const api = load('{name}'); Object.defineProperty({target}, 'secret', {{ get() {{ console.log('getter ran'); return 42; }} }});"
+                                ),
+                            ),
+                        ),
+                        (
+                            "consumer.mjs",
+                            definition(ModuleSyntax::EsModule, &consumer_source).with_dependency(
+                                ModuleDependency::new("./value.mjs", ImportStyle::Import),
+                            ),
+                        ),
+                        (
+                            "value.mjs",
+                            definition(
+                                ModuleSyntax::EsModule,
+                                "export function value() { return 7; }",
+                            ),
+                        ),
+                    ])
+                    .with_native_builtins(),
+                );
                 let source = entry(&resolver, "entry.mjs", ModuleSyntax::EsModule);
                 let installed = ExecutionModuleResolver::new(
                     &source.module.record.id,
@@ -4964,6 +5060,15 @@ fn delivered_console_rechecks_descriptor_authority_and_cached_alias_policy() {
 
 #[test]
 fn delivered_console_namespace_rejects_guest_getters_before_observation() {
+    assert!(!module_declares_bounded_imports(
+        "import './mutator.cjs'; import {log} from 'node:console'; log('must not run');",
+        "entry.mjs",
+    ));
+    let consumer_source = "import { value } from './value.mjs'; import { log } from 'node:console'; console.log(value()); log('must not run');";
+    assert!(module_declares_bounded_imports(
+        consumer_source,
+        "consumer.mjs",
+    ));
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         let resolver = Arc::new(
             OpaqueResolver::new(vec![
@@ -4971,15 +5076,28 @@ fn delivered_console_namespace_rejects_guest_getters_before_observation() {
                     "entry.mjs",
                     definition(
                         ModuleSyntax::EsModule,
-                        "import './mutator.cjs'; import {log} from 'node:console'; log('must not run');",
+                        "import './mutator.cjs'; import './consumer.mjs';",
                     )
-                    .with_dependency(ModuleDependency::new("./mutator.cjs", ImportStyle::Import)),
+                    .with_dependency(ModuleDependency::new("./mutator.cjs", ImportStyle::Import))
+                    .with_dependency(ModuleDependency::new("./consumer.mjs", ImportStyle::Import)),
                 ),
                 (
                     "mutator.cjs",
                     definition(
                         ModuleSyntax::CommonJs,
                         "const log = console.log; Object.defineProperty(console, 'log', {get() { log('guest getter ran'); return log; }});",
+                    ),
+                ),
+                (
+                    "consumer.mjs",
+                    definition(ModuleSyntax::EsModule, consumer_source)
+                        .with_dependency(ModuleDependency::new("./value.mjs", ImportStyle::Import)),
+                ),
+                (
+                    "value.mjs",
+                    definition(
+                        ModuleSyntax::EsModule,
+                        "export function value() { return 7; }",
                     ),
                 ),
             ])
@@ -5194,15 +5312,48 @@ import('node:buffer').then(function(again) {
 
 #[test]
 fn delivered_buffer_esm_does_not_trust_guest_file_metadata_getters() {
+    assert!(!module_declares_bounded_imports(
+        "import './mutator.cjs'; import {File} from 'node:buffer'; console.log(typeof File);",
+        "entry.mjs",
+    ));
+    let consumer_source = "import { value } from './value.mjs'; import { File } from 'node:buffer'; console.log(value(), typeof File);";
+    assert!(module_declares_bounded_imports(
+        consumer_source,
+        "consumer.mjs",
+    ));
     for property in ["name", "lastModified"] {
         let resolver = Arc::new(
             OpaqueResolver::new(vec![
-                ("entry.mjs", definition(ModuleSyntax::EsModule,
-                    "import './mutator.cjs'; import {File} from 'node:buffer'; console.log(typeof File);")
-                    .with_dependency(ModuleDependency::new("./mutator.cjs", ImportStyle::Import))),
-                ("mutator.cjs", definition(ModuleSyntax::CommonJs, &format!(
-                    "const load = require; const binary = load('buffer'); Object.defineProperty(binary.File.prototype, '{property}', {{get: function() {{ console.log('guest getter ran'); return 'forged'; }} }});"
-                ))),
+                (
+                    "entry.mjs",
+                    definition(
+                        ModuleSyntax::EsModule,
+                        "import './mutator.cjs'; import './consumer.mjs';",
+                    )
+                    .with_dependency(ModuleDependency::new("./mutator.cjs", ImportStyle::Import))
+                    .with_dependency(ModuleDependency::new("./consumer.mjs", ImportStyle::Import)),
+                ),
+                (
+                    "mutator.cjs",
+                    definition(
+                        ModuleSyntax::CommonJs,
+                        &format!(
+                            "const load = require; const binary = load('buffer'); Object.defineProperty(binary.File.prototype, '{property}', {{get: function() {{ console.log('guest getter ran'); return 'forged'; }} }});"
+                        ),
+                    ),
+                ),
+                (
+                    "consumer.mjs",
+                    definition(ModuleSyntax::EsModule, consumer_source)
+                        .with_dependency(ModuleDependency::new("./value.mjs", ImportStyle::Import)),
+                ),
+                (
+                    "value.mjs",
+                    definition(
+                        ModuleSyntax::EsModule,
+                        "export function value() { return 7; }",
+                    ),
+                ),
             ])
             .with_native_builtins(),
         );
@@ -5722,13 +5873,45 @@ import('node:fs/promises').then(function(again) {
 
 #[test]
 fn delivered_filesystem_promises_esm_rejects_guest_snapshot_getters() {
+    assert!(!module_declares_bounded_imports(
+        "import './mutator.cjs'; import {readFile} from 'node:fs/promises'; console.log(typeof readFile);",
+        "entry.mjs",
+    ));
+    let consumer_source = "import { value } from './value.mjs'; import { readFile } from 'node:fs/promises'; console.log(value(), typeof readFile);";
+    assert!(module_declares_bounded_imports(
+        consumer_source,
+        "consumer.mjs",
+    ));
     let resolver = Arc::new(
         OpaqueResolver::new(vec![
-            ("entry.mjs", definition(ModuleSyntax::EsModule,
-                "import './mutator.cjs'; import {readFile} from 'node:fs/promises'; console.log(typeof readFile);")
-                .with_dependency(ModuleDependency::new("./mutator.cjs", ImportStyle::Import))),
-            ("mutator.cjs", definition(ModuleSyntax::CommonJs,
-                "const load = require; const fs = load('fs'); Object.defineProperty(fs.promises, 'readFile', {get: function() { console.log('guest getter ran'); return function() {}; }});")),
+            (
+                "entry.mjs",
+                definition(
+                    ModuleSyntax::EsModule,
+                    "import './mutator.cjs'; import './consumer.mjs';",
+                )
+                .with_dependency(ModuleDependency::new("./mutator.cjs", ImportStyle::Import))
+                .with_dependency(ModuleDependency::new("./consumer.mjs", ImportStyle::Import)),
+            ),
+            (
+                "mutator.cjs",
+                definition(
+                    ModuleSyntax::CommonJs,
+                    "const load = require; const fs = load('fs'); Object.defineProperty(fs.promises, 'readFile', {get: function() { console.log('guest getter ran'); return function() {}; }});",
+                ),
+            ),
+            (
+                "consumer.mjs",
+                definition(ModuleSyntax::EsModule, consumer_source)
+                    .with_dependency(ModuleDependency::new("./value.mjs", ImportStyle::Import)),
+            ),
+            (
+                "value.mjs",
+                definition(
+                    ModuleSyntax::EsModule,
+                    "export function value() { return 7; }",
+                ),
+            ),
         ])
         .with_native_builtins(),
     );
@@ -6058,18 +6241,53 @@ fn delivered_filesystem_methods_cannot_acquire_read_or_write_authority() {
 
 #[test]
 fn delivered_full_filesystem_esm_remains_refused_before_namespace_getters() {
+    assert!(!module_declares_bounded_imports(
+        "import './mutator.cjs'; import fs from 'node:fs'; console.log(typeof fs.readFileSync);",
+        "entry.mjs",
+    ));
+    let consumer_source = "import { value } from './value.mjs'; import fs from 'node:fs'; console.log(value(), typeof fs.readFileSync);";
+    assert!(module_declares_bounded_imports(
+        consumer_source,
+        "consumer.mjs",
+    ));
     for mutation in [
         "0;",
         "Object.defineProperty(fs, 'ReadStream', { get: function ReadStream() { console.log('guest getter ran'); return function() {}; } });",
         "Object.defineProperty(fs, 'readFileSync', { get: function() { console.log('guest getter ran'); return function() {}; } });",
     ] {
-        let resolver = Arc::new(OpaqueResolver::new(vec![
-            ("entry.mjs", definition(ModuleSyntax::EsModule,
-                "import './mutator.cjs'; import fs from 'node:fs'; console.log(typeof fs.readFileSync);")
-                .with_dependency(ModuleDependency::new("./mutator.cjs", ImportStyle::Import))),
-            ("mutator.cjs", definition(ModuleSyntax::CommonJs,
-                &format!("const fs = require('fs'); {mutation}"))),
-        ]).with_native_builtins());
+        let resolver = Arc::new(
+            OpaqueResolver::new(vec![
+                (
+                    "entry.mjs",
+                    definition(
+                        ModuleSyntax::EsModule,
+                        "import './mutator.cjs'; import './consumer.mjs';",
+                    )
+                    .with_dependency(ModuleDependency::new("./mutator.cjs", ImportStyle::Import))
+                    .with_dependency(ModuleDependency::new("./consumer.mjs", ImportStyle::Import)),
+                ),
+                (
+                    "mutator.cjs",
+                    definition(
+                        ModuleSyntax::CommonJs,
+                        &format!("const fs = require('fs'); {mutation}"),
+                    ),
+                ),
+                (
+                    "consumer.mjs",
+                    definition(ModuleSyntax::EsModule, consumer_source)
+                        .with_dependency(ModuleDependency::new("./value.mjs", ImportStyle::Import)),
+                ),
+                (
+                    "value.mjs",
+                    definition(
+                        ModuleSyntax::EsModule,
+                        "export function value() { return 7; }",
+                    ),
+                ),
+            ])
+            .with_native_builtins(),
+        );
         let source = entry(&resolver, "entry.mjs", ModuleSyntax::EsModule);
         let installed = ExecutionModuleResolver::new(
             &source.module.record.id,
@@ -6352,17 +6570,52 @@ fn delivered_readline_diagnostics_preserve_capability_and_alias_authority() {
 
 #[test]
 fn delivered_diagnostics_esm_rejects_guest_and_snapshot_getters() {
+    assert!(!module_declares_bounded_imports(
+        "import './mutator.cjs'; import {channel} from 'node:diagnostics_channel'; console.log('must not run');",
+        "entry.mjs",
+    ));
+    let consumer_source = "import { value } from './value.mjs'; import { channel } from 'node:diagnostics_channel'; console.log(value(), typeof channel);";
+    assert!(module_declares_bounded_imports(
+        consumer_source,
+        "consumer.mjs",
+    ));
     for mutation in [
         "Object.defineProperty(dc.Channel.prototype, 'hasSubscribers', {get: function hasSubscribers() { console.log('guest getter ran'); return true; }});",
         "const get = Object.getOwnPropertyDescriptor(dc.Channel.prototype, 'hasSubscribers').get; Object.defineProperty(dc, 'channel', {get: get});",
     ] {
-        let resolver = Arc::new(OpaqueResolver::new(vec![
-            ("entry.mjs", definition(ModuleSyntax::EsModule,
-                "import './mutator.cjs'; import {channel} from 'node:diagnostics_channel'; console.log('must not run');")
-                .with_dependency(ModuleDependency::new("./mutator.cjs", ImportStyle::Import))),
-            ("mutator.cjs", definition(ModuleSyntax::CommonJs,
-                &format!("const dc = require('diagnostics_channel'); {mutation}"))),
-        ]).with_native_builtins());
+        let resolver = Arc::new(
+            OpaqueResolver::new(vec![
+                (
+                    "entry.mjs",
+                    definition(
+                        ModuleSyntax::EsModule,
+                        "import './mutator.cjs'; import './consumer.mjs';",
+                    )
+                    .with_dependency(ModuleDependency::new("./mutator.cjs", ImportStyle::Import))
+                    .with_dependency(ModuleDependency::new("./consumer.mjs", ImportStyle::Import)),
+                ),
+                (
+                    "mutator.cjs",
+                    definition(
+                        ModuleSyntax::CommonJs,
+                        &format!("const dc = require('diagnostics_channel'); {mutation}"),
+                    ),
+                ),
+                (
+                    "consumer.mjs",
+                    definition(ModuleSyntax::EsModule, consumer_source)
+                        .with_dependency(ModuleDependency::new("./value.mjs", ImportStyle::Import)),
+                ),
+                (
+                    "value.mjs",
+                    definition(
+                        ModuleSyntax::EsModule,
+                        "export function value() { return 7; }",
+                    ),
+                ),
+            ])
+            .with_native_builtins(),
+        );
         let source = entry(&resolver, "entry.mjs", ModuleSyntax::EsModule);
         let installed = ExecutionModuleResolver::new(
             &source.module.record.id,
@@ -8342,18 +8595,53 @@ console.log(namespace.default === web, namespace.ReadableStream === ReadableStre
 
 #[test]
 fn delivered_web_esm_refuses_guest_accessors_and_native_accessors_at_snapshot_sites() {
+    assert!(!module_declares_bounded_imports(
+        "import './mutator.cjs'; import {ReadableStream} from 'node:stream/web'; console.log('must not execute');",
+        "entry.mjs",
+    ));
+    let consumer_source = "import { value } from './value.mjs'; import { ReadableStream } from 'node:stream/web'; console.log(value(), typeof ReadableStream);";
+    assert!(module_declares_bounded_imports(
+        consumer_source,
+        "consumer.mjs",
+    ));
     for mutation in [
         "Object.defineProperty(web.ReadableStream.prototype, 'locked', {get: function locked() { console.log('guest getter ran'); return false; }});",
         "const get = Object.getOwnPropertyDescriptor(web.ReadableStream.prototype, 'locked').get; Object.defineProperty(web, 'ReadableStream', {get});",
         "const get = Object.getOwnPropertyDescriptor(web.ReadableStream.prototype, 'locked').get; const proto = {}; Object.defineProperty(proto, 'ReadableStream', {get}); delete web.ReadableStream; Object.setPrototypeOf(web, proto);",
     ] {
-        let resolver = Arc::new(OpaqueResolver::new(vec![
-            ("entry.mjs", definition(ModuleSyntax::EsModule,
-                "import './mutator.cjs'; import {ReadableStream} from 'node:stream/web'; console.log('must not execute');")
-                .with_dependency(ModuleDependency::new("./mutator.cjs", ImportStyle::Import))),
-            ("mutator.cjs", definition(ModuleSyntax::CommonJs,
-                &format!("const web = require('stream/web'); {mutation}"))),
-        ]).with_native_builtins());
+        let resolver = Arc::new(
+            OpaqueResolver::new(vec![
+                (
+                    "entry.mjs",
+                    definition(
+                        ModuleSyntax::EsModule,
+                        "import './mutator.cjs'; import './consumer.mjs';",
+                    )
+                    .with_dependency(ModuleDependency::new("./mutator.cjs", ImportStyle::Import))
+                    .with_dependency(ModuleDependency::new("./consumer.mjs", ImportStyle::Import)),
+                ),
+                (
+                    "mutator.cjs",
+                    definition(
+                        ModuleSyntax::CommonJs,
+                        &format!("const web = require('stream/web'); {mutation}"),
+                    ),
+                ),
+                (
+                    "consumer.mjs",
+                    definition(ModuleSyntax::EsModule, consumer_source)
+                        .with_dependency(ModuleDependency::new("./value.mjs", ImportStyle::Import)),
+                ),
+                (
+                    "value.mjs",
+                    definition(
+                        ModuleSyntax::EsModule,
+                        "export function value() { return 7; }",
+                    ),
+                ),
+            ])
+            .with_native_builtins(),
+        );
         let source = entry(&resolver, "entry.mjs", ModuleSyntax::EsModule);
         let installed = ExecutionModuleResolver::new(
             &source.module.record.id,

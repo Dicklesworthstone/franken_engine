@@ -34,13 +34,27 @@ fn shared_node_url_conversion_fixtures_execute_in_both_profiles() {
                     )
                 })
                 .collect();
+            let locations = fixture
+                .files
+                .keys()
+                .map(|name| {
+                    (
+                        format!("{ID_PREFIX}{ROOT}/{name}"),
+                        ModuleSourceLocation {
+                            filename: PathBuf::from(format!("{ROOT}/{name}")),
+                            url: format!("file://{ROOT}/{name}"),
+                        },
+                    )
+                })
+                .collect();
             let resolver = Arc::new(OpaqueResolver::new(modules).with_native_builtins());
             let source = entry(&resolver, "entry.mjs", ModuleSyntax::EsModule);
             let installed = ExecutionModuleResolver::new(
                 &source.module.record.id,
                 resolver,
                 Arc::new(AllowAllPolicy),
-            );
+            )
+            .with_source_locations(locations);
             let result = orchestrator(lane, ModuleSyntax::EsModule)
                 .execute_resolved_entry_with_resolver(&package(), &source, installed)
                 .unwrap_or_else(|error| panic!("{lane:?} {}: {error}", fixture.name));

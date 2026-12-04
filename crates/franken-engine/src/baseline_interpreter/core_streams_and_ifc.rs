@@ -15853,8 +15853,6 @@ impl InterpreterCore {
             // mutable state reachable from that function's property storage.
             let selected_label = self.json_parse_context_label()?;
             Self::check_import_flow_bound(request_specifier, &selected_label, import_bound)?;
-            let ceiling = self.native_builtin_state_label(module, object)?;
-            Self::check_import_flow_bound(request_specifier, &ceiling, import_bound)?;
         }
         let content_hash = native.record(specifier).canonical_hash();
         if let Some(record) = self.module_state.modules.get(specifier) {
@@ -15865,31 +15863,48 @@ impl InterpreterCore {
                         .to_string(),
                 });
             }
+            if matches!(&record.status, ModuleRuntimeStatus::Failed(_)) {
+                let key = RuntimePropertyKey::String(JsString::from("error"));
+                let cached = self
+                    .builtin_prototypes
+                    .get(specifier)
+                    .copied()
+                    .and_then(|carrier| {
+                        self.heap
+                            .get(carrier.0 as usize)
+                            .and_then(|object| object.own_runtime_property_value(&key))
+                            .map(|value| (carrier, value))
+                    });
+                if let Some((carrier, thrown)) = cached {
+                    if import_bound.is_some() {
+                        // A failed native facade never exposes the live CJS
+                        // provider object; verify the cached thrown value and
+                        // its full reachable object graph via its null-proto
+                        // carrier against the importer's flow bound.
+                        let ceiling = self.native_builtin_state_label(module, carrier)?;
+                        Self::check_import_flow_bound(request_specifier, &ceiling, import_bound)?;
+                    }
+                    let label = self.runtime_property_label(carrier, &key);
+                    self.replace_pending_abrupt_slots(Some((thrown, label)), None)?;
+                    return Err(InterpreterError::UncaughtException {
+                        value: "native namespace evaluation failed".to_string(),
+                    });
+                }
+                // A containment failure has no guest exception to replay.
+                // Never turn it into a catchable module Error on a retry.
+                return Err(InterpreterError::InternalError {
+                    details: "native namespace initialization was refused".to_string(),
+                });
+            }
+        }
+        if import_bound.is_some() {
+            let ceiling = self.native_builtin_state_label(module, object)?;
+            Self::check_import_flow_bound(request_specifier, &ceiling, import_bound)?;
+        }
+        if let Some(record) = self.module_state.modules.get(specifier) {
             match &record.status {
                 ModuleRuntimeStatus::Failed(_) => {
-                    let key = RuntimePropertyKey::String(JsString::from("error"));
-                    let cached =
-                        self.builtin_prototypes
-                            .get(specifier)
-                            .copied()
-                            .and_then(|carrier| {
-                                self.heap
-                                    .get(carrier.0 as usize)
-                                    .and_then(|object| object.own_runtime_property_value(&key))
-                                    .map(|value| (carrier, value))
-                            });
-                    if let Some((carrier, thrown)) = cached {
-                        let label = self.runtime_property_label(carrier, &key);
-                        self.replace_pending_abrupt_slots(Some((thrown, label)), None)?;
-                        return Err(InterpreterError::UncaughtException {
-                            value: "native namespace evaluation failed".to_string(),
-                        });
-                    }
-                    // A containment failure has no guest exception to replay.
-                    // Never turn it into a catchable module Error on a retry.
-                    return Err(InterpreterError::InternalError {
-                        details: "native namespace initialization was refused".to_string(),
-                    });
+                    unreachable!("cached native namespace failures returned above")
                 }
                 ModuleRuntimeStatus::Evaluating => {
                     let namespace = record.namespace_object;

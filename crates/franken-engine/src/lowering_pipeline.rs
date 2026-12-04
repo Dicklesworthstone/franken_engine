@@ -1877,8 +1877,10 @@ fn lower_ir0_to_ir1_on_current_stack(
     // Unlike fs, `path` is pure compute (no host effect), so the usage scan also
     // recurses through top-level control-flow statements (try/if/loops) while
     // keeping function/class bodies opaque (fail-closed).
-    for alias in confirmed_path_module_aliases(&ir0.tree.body, &binding_lookup) {
-        binding_lookup.insert(path_module_alias_sentinel(&alias), 0);
+    if !preserve_all_runtime_module_loads && !authenticated_commonjs_runtime_bindings {
+        for alias in confirmed_path_module_aliases(&ir0.tree.body, &binding_lookup) {
+            binding_lookup.insert(path_module_alias_sentinel(&alias), 0);
+        }
     }
     // bd-4awsz: the legacy `url` facade is likewise lowering-only. Record
     // immutable module aliases and destructured `fileURLToPath` bindings only

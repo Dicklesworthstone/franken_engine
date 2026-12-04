@@ -1160,35 +1160,127 @@ main();",
 /// Preserve the engine's existing cached native-facade failure contract when
 /// linking a new source importer. This asserts engine behavior rather than a
 /// Node oracle: Node v24.22.3 lets this consumer observe an incomplete facade.
+///
+/// `setup.cjs` installs the guest getter on `path.basename` and `entry.cjs`
+/// stays unbounded (no egress sink and no `await`/uncaught high throw) so it
+/// can trigger the initial native-facade failure; `consumer.mjs` remains a
+/// bounded importer (`console.log`) that must still receive the cached public
+/// exception without running its body or re-invoking the getter.
 #[test]
 fn prelink_keeps_failed_native_facades_opaque_and_rethrows_the_cached_guest_error() {
     assert_output(
         &[
             (
-                "consumer.mjs",
-                "import path from 'node:path'; console.log('consumer body must not run', path);",
-            ),
-            (
-                "entry.cjs",
+                "setup.cjs",
                 "const path = require('path');
 const marker = { message: 'cached native failure' };
 let getters = 0;
 Object.defineProperty(path, 'basename', {
   get() { getters++; throw marker; }, configurable: true, enumerable: true
 });
-async function main() {
-  let first;
-  await import('node:path').catch(error => { first = error; console.log(error === marker, getters); });
-  await import('./consumer.mjs').catch(error => console.log(error === first, getters));
-  await import('./consumer.mjs').catch(error => console.log(error === first, getters));
-}
-main();",
+module.exports = {
+  marker,
+  assertEqual(actual, expected, label) {
+    if (actual !== expected) {
+      throw new Error(label + ': expected ' + expected + ', got ' + actual);
+    }
+  },
+  getGetters() { return getters; },
+};",
+            ),
+            (
+                "consumer.mjs",
+                "import path from 'node:path'; console.log('consumer body must not run', path.basename('/a/b'));",
+            ),
+            (
+                "entry.cjs",
+                "const setup = require('./setup.cjs');
+let observations = 0;
+import('node:path').then(function() {
+  setup.assertEqual(false, true, 'unexpected native path fulfillment');
+}, function(first) {
+  setup.assertEqual(first === setup.marker, true, 'first error identity');
+  setup.assertEqual(setup.getGetters(), 1, 'first getter count');
+  observations++;
+  return import('./consumer.mjs').then(function() {
+    setup.assertEqual(false, true, 'unexpected first consumer fulfillment');
+  }, function(second) {
+    setup.assertEqual(second === first, true, 'second error identity');
+    setup.assertEqual(setup.getGetters(), 1, 'second getter count');
+    observations++;
+    return import('./consumer.mjs').then(function() {
+      setup.assertEqual(false, true, 'unexpected second consumer fulfillment');
+    }, function(third) {
+      setup.assertEqual(third === first, true, 'third error identity');
+      setup.assertEqual(setup.getGetters(), 1, 'third getter count');
+      observations++;
+      setup.assertEqual(observations, 3, 'total observations');
+    });
+  });
+});",
             ),
         ],
         "entry.cjs",
         ParseGoal::Script,
-        &["true 1", "true 1", "true 1"],
+        &[],
     );
+}
+
+/// Planted-negative companion for cached native-facade failure IFC checks:
+/// when the cached thrown value itself exposes opaque state (e.g. a guest
+/// getter), a bounded importer (`consumer.mjs`) must still be refused under
+/// the bounded-import contract rather than receiving the opaque error object.
+#[test]
+fn prelink_refuses_cached_native_failure_with_opaque_thrown_object_for_bounded_consumer() {
+    let root = tempfile::tempdir().expect("module root");
+    for (name, source) in [
+        (
+            "setup.cjs",
+            "const path = require('path');
+const marker = {};
+Object.defineProperty(marker, 'secret', {
+  get() { return 'opaque'; }, configurable: true, enumerable: true
+});
+let getters = 0;
+Object.defineProperty(path, 'basename', {
+  get() { getters++; throw marker; }, configurable: true, enumerable: true
+});
+module.exports = {
+  marker,
+  assertEqual(actual, expected, label) {
+    if (actual !== expected) {
+      throw new Error(label + ': expected ' + expected + ', got ' + actual);
+    }
+  },
+  getGetters() { return getters; },
+};",
+        ),
+        (
+            "consumer.mjs",
+            "import path from 'node:path'; console.log('consumer body must not run', path.basename('/a/b'));",
+        ),
+        (
+            "entry.cjs",
+            "const setup = require('./setup.cjs');
+import('node:path').then(function() {
+  setup.assertEqual(false, true, 'unexpected native path fulfillment');
+}, function(first) {
+  setup.assertEqual(first === setup.marker, true, 'first error identity');
+  setup.assertEqual(setup.getGetters(), 1, 'first getter count');
+  return import('./consumer.mjs');
+});",
+        ),
+    ] {
+        std::fs::write(root.path().join(name), source).expect("fixture file");
+    }
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let error = run(root.path(), "entry.cjs", ParseGoal::Script, lane)
+            .expect_err("bounded consumer must refuse an opaque cached native failure");
+        assert!(
+            error.contains("bounded-import contract"),
+            "{lane:?}: expected bounded-import contract refusal, got: {error}"
+        );
+    }
 }
 
 /// A cached body exception is an evaluation failure, not a linking error.

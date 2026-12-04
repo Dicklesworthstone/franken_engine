@@ -1081,7 +1081,9 @@ fn analyze_statement(
                     );
                 }
 
-                if let Some(prev_span) = state.import_bindings.get(name) {
+                if scope_id.depth == 0
+                    && let Some(prev_span) = state.import_bindings.get(name)
+                {
                     state.push_error(
                         StaticErrorKind::DuplicateBinding,
                         format!(
@@ -1608,8 +1610,12 @@ fn analyze_variable_declaration(
                     );
                 }
 
-                // Check collision with import
-                if let Some(prev_span) = state.import_bindings.get(*name) {
+                // Check collision with module-level import bindings only in the
+                // module root scope; nested functions/blocks/loops may shadow
+                // imported names with lexical declarations (ES2020 §15.2.1.1).
+                if scope_id.depth == 0
+                    && let Some(prev_span) = state.import_bindings.get(*name)
+                {
                     state.push_error(
                         StaticErrorKind::DuplicateBinding,
                         format!(

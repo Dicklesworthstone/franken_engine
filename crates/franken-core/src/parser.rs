@@ -6932,6 +6932,144 @@ fn parse_identifier_reference(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InitialScanBody {
+    None,
+    ClassBody(usize),
+    ObjectBody(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ConciseMethodHeaderScan {
+    header_depth: usize,
+    is_class_body: bool,
+    in_header: bool,
+    is_async: bool,
+    is_generator: bool,
+    pending_static: bool,
+    pending_async: bool,
+    has_name: bool,
+}
+
+impl ConciseMethodHeaderScan {
+    const fn new(header_depth: usize, is_class_body: bool) -> Self {
+        Self {
+            header_depth,
+            is_class_body,
+            in_header: true,
+            is_async: false,
+            is_generator: false,
+            pending_static: false,
+            pending_async: false,
+            has_name: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new(self.header_depth, self.is_class_body);
+    }
+
+    fn on_identifier(&mut self, identifier: &str, preceded_by_line_terminator: bool) {
+        if !self.in_header {
+            return;
+        }
+        if self.is_class_body
+            && identifier == "static"
+            && !self.has_name
+            && !self.is_async
+            && !self.is_generator
+            && !self.pending_static
+            && !self.pending_async
+        {
+            self.pending_static = true;
+            self.has_name = true;
+            return;
+        }
+        if identifier == "async"
+            && !self.is_async
+            && !self.is_generator
+            && !self.pending_async
+            && (!self.has_name || self.pending_static)
+        {
+            self.pending_static = false;
+            self.pending_async = true;
+            self.has_name = true;
+            return;
+        }
+        if self.pending_async && !preceded_by_line_terminator {
+            self.is_async = true;
+        }
+        self.pending_static = false;
+        self.pending_async = false;
+        self.has_name = true;
+    }
+
+    fn on_star(&mut self, preceded_by_line_terminator: bool) {
+        if !self.in_header {
+            return;
+        }
+        if !self.is_generator && (!self.has_name || self.pending_static || self.pending_async) {
+            if self.pending_async {
+                if preceded_by_line_terminator {
+                    self.in_header = false;
+                    return;
+                }
+                self.is_async = true;
+            }
+            self.pending_static = false;
+            self.pending_async = false;
+            self.is_generator = true;
+            self.has_name = false;
+        } else {
+            self.in_header = false;
+        }
+    }
+
+    fn on_computed_key_open(&mut self, preceded_by_line_terminator: bool) {
+        if !self.in_header {
+            return;
+        }
+        if self.pending_async && !preceded_by_line_terminator {
+            self.is_async = true;
+        }
+        self.pending_static = false;
+        self.pending_async = false;
+        self.has_name = false;
+    }
+
+    fn on_computed_key_close(&mut self) {
+        if self.in_header {
+            self.has_name = true;
+        }
+    }
+
+    fn on_literal_name(&mut self, preceded_by_line_terminator: bool) {
+        if !self.in_header {
+            return;
+        }
+        if self.pending_async && !preceded_by_line_terminator {
+            self.is_async = true;
+        }
+        self.pending_static = false;
+        self.pending_async = false;
+        self.has_name = true;
+    }
+
+    fn take_method_parameters(&mut self) -> Option<(PendingFunctionScan, bool)> {
+        if !self.in_header || !self.has_name {
+            return None;
+        }
+        let scan = PendingFunctionScan {
+            is_async: self.is_async,
+            is_generator: self.is_generator,
+            is_expression: false,
+        };
+        let is_class_body = self.is_class_body;
+        self.in_header = false;
+        Some((scan, is_class_body))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PendingFunctionScan {
     is_async: bool,
     is_generator: bool,
@@ -7119,7 +7257,7 @@ struct BindingPatternScanState {
 fn scan_binding_pattern_source_until_with_context_seeded(
     source: &str,
     initial_grammar_context: ScanGrammarContext,
-    initial_class_body_depth: Option<usize>,
+    initial_body: InitialScanBody,
     mut visit: impl FnMut(usize, char, usize, bool) -> bool,
 ) -> BindingPatternScanState {
     let mut chars = source.char_indices().peekable();
@@ -7158,7 +7296,19 @@ fn scan_binding_pattern_source_until_with_context_seeded(
     let mut pending_arrow_body: Option<PendingArrowBodyScan> = None;
     let mut pending_classes: Vec<PendingClassScan> = Vec::new();
     let mut class_body_stack: Vec<Option<PendingClassScan>> = Vec::new();
-    let mut active_class_body_depths: Vec<usize> = initial_class_body_depth.into_iter().collect();
+    let mut active_class_body_depths: Vec<usize> = match initial_body {
+        InitialScanBody::ClassBody(body_depth) => vec![body_depth],
+        InitialScanBody::None | InitialScanBody::ObjectBody(_) => Vec::new(),
+    };
+    let mut concise_method_headers: Vec<ConciseMethodHeaderScan> = match initial_body {
+        InitialScanBody::None => Vec::new(),
+        InitialScanBody::ClassBody(body_depth) => {
+            vec![ConciseMethodHeaderScan::new(body_depth, true)]
+        }
+        InitialScanBody::ObjectBody(body_depth) => {
+            vec![ConciseMethodHeaderScan::new(body_depth, false)]
+        }
+    };
     let mut statement_goal = initial_grammar_context.starts_in_statement_position;
 
     macro_rules! visit_or_stop {
@@ -7254,6 +7404,13 @@ fn scan_binding_pattern_source_until_with_context_seeded(
                     && merge_logical_lines_identifier_awaits_statement(identifier)
                 {
                     statement_goal = true;
+                }
+
+                if let Some(header) = concise_method_headers
+                    .last_mut()
+                    .filter(|header| header.header_depth == depth)
+                {
+                    header.on_identifier(identifier, identifier_preceded_by_line_terminator);
                 }
 
                 pending_arrow_head = (!trailing_identifier_is_member).then_some(
@@ -7402,7 +7559,10 @@ fn scan_binding_pattern_source_until_with_context_seeded(
                 let identifier_end = index.saturating_add(consumed);
                 let is_member_name = last_significant == Some('.');
                 let next_token = trim_directive_trivia(&source[identifier_end..]).0;
-                let is_object_property_name = block_brace_stack.last() == Some(&false)
+                let in_concise_header = concise_method_headers
+                    .last()
+                    .is_some_and(|header| header.header_depth == depth && header.in_header);
+                let is_object_property_name = in_concise_header
                     && (next_token.starts_with(':') || next_token.starts_with('('));
                 let started_at_statement_goal = statement_goal;
                 let preceded_by_line_terminator = line_terminator_since_significant;
@@ -7448,6 +7608,12 @@ fn scan_binding_pattern_source_until_with_context_seeded(
                 }
                 chars.next();
                 visit_or_stop!(next_index, next_ch, depth, false);
+            }
+            if let Some(header) = concise_method_headers
+                .last_mut()
+                .filter(|header| header.header_depth == depth)
+            {
+                header.on_literal_name(line_terminator_since_significant);
             }
             last_significant = Some(')');
             trailing_identifier.clear();
@@ -7558,6 +7724,13 @@ fn scan_binding_pattern_source_until_with_context_seeded(
             lexically_complete = false;
         }
         if matches!(ch, '\'' | '"' | '`') {
+            if ch != '`'
+                && let Some(header) = concise_method_headers
+                    .last_mut()
+                    .filter(|header| header.header_depth == depth)
+            {
+                header.on_literal_name(line_terminator_since_significant);
+            }
             visit_or_stop!(index, ch, depth, true);
             in_quote = Some(ch);
             escaped = false;
@@ -7576,9 +7749,17 @@ fn scan_binding_pattern_source_until_with_context_seeded(
         visit_or_stop!(index, ch, depth, false);
         match ch {
             '(' => {
-                let is_control_header = !trailing_identifier_is_member
+                let in_concise_method_header = pending_function.is_none()
+                    && concise_method_headers.last().is_some_and(|header| {
+                        header.header_depth == depth && header.in_header && header.has_name
+                    });
+                let is_control_header = !in_concise_method_header
+                    && !trailing_identifier_is_member
                     && merge_logical_lines_identifier_opens_control_header(&trailing_identifier);
-                let paren_role = if !trailing_identifier_is_member && trailing_identifier == "for" {
+                let paren_role = if !in_concise_method_header
+                    && !trailing_identifier_is_member
+                    && trailing_identifier == "for"
+                {
                     ParenScanRole::ForHead(ForHeadScan {
                         body_depth: depth.saturating_add(1),
                         declaration_seen: false,
@@ -7592,7 +7773,18 @@ fn scan_binding_pattern_source_until_with_context_seeded(
                 } else {
                     ParenScanRole::Group
                 };
-                let arrow_head = (paren_role == ParenScanRole::Group).then(|| {
+                let concise_method_parameters =
+                    if pending_function.is_none() && paren_role == ParenScanRole::Group {
+                        concise_method_headers
+                            .last_mut()
+                            .filter(|header| header.header_depth == depth)
+                            .and_then(ConciseMethodHeaderScan::take_method_parameters)
+                    } else {
+                        None
+                    };
+                let arrow_head = (paren_role == ParenScanRole::Group
+                    && concise_method_parameters.is_none())
+                .then(|| {
                     !trailing_identifier_is_member
                         && trailing_identifier == "async"
                         && !line_terminator_since_significant
@@ -7602,33 +7794,24 @@ fn scan_binding_pattern_source_until_with_context_seeded(
                 });
                 control_paren_stack.push(paren_role);
                 arrow_paren_head_stack.push(arrow_head);
-                let class_method_parameters = (active_class_body_depths.last() == Some(&depth)
-                    && pending_function.is_none()
-                    && paren_role == ParenScanRole::Group)
-                    .then_some(PendingFunctionScan {
-                        is_async: false,
-                        is_generator: false,
-                        is_expression: false,
+                let function_parameters = pending_function
+                    .take()
+                    .map(|function| (function, false))
+                    .or(concise_method_parameters)
+                    .map(|(function, force_strict)| {
+                        let strict = force_strict || grammar_context.strict;
+                        let parameters = FunctionParameterScan {
+                            function,
+                            outer_context: grammar_context,
+                            strict,
+                        };
+                        grammar_context = ScanGrammarContext::function_parameters(
+                            function.is_async,
+                            function.is_generator,
+                            strict,
+                        );
+                        parameters
                     });
-                let function_parameters =
-                    pending_function
-                        .take()
-                        .or(class_method_parameters)
-                        .map(|function| {
-                            let strict =
-                                class_method_parameters.is_some() || grammar_context.strict;
-                            let parameters = FunctionParameterScan {
-                                function,
-                                outer_context: grammar_context,
-                                strict,
-                            };
-                            grammar_context = ScanGrammarContext::function_parameters(
-                                function.is_async,
-                                function.is_generator,
-                                strict,
-                            );
-                            parameters
-                        });
                 function_parameter_stack.push(function_parameters);
                 delimiter_stack.push('(');
                 depth = depth.saturating_add(1);
@@ -7703,6 +7886,11 @@ fn scan_binding_pattern_source_until_with_context_seeded(
                 class_body_stack.push(class_body);
                 if class_body.is_some() {
                     active_class_body_depths.push(depth.saturating_add(1));
+                    concise_method_headers
+                        .push(ConciseMethodHeaderScan::new(depth.saturating_add(1), true));
+                } else if !is_block {
+                    concise_method_headers
+                        .push(ConciseMethodHeaderScan::new(depth.saturating_add(1), false));
                 }
                 delimiter_stack.push('{');
                 depth = depth.saturating_add(1);
@@ -7726,10 +7914,23 @@ fn scan_binding_pattern_source_until_with_context_seeded(
                 if class_body.is_some() {
                     active_class_body_depths.pop();
                 }
+                if concise_method_headers
+                    .last()
+                    .is_some_and(|header| header.header_depth == depth)
+                {
+                    concise_method_headers.pop();
+                }
                 if let Some(function_body) = function_body {
                     grammar_context = function_body.outer_context;
                 }
                 depth = depth.saturating_sub(1);
+                if function_body.is_some()
+                    && let Some(header) = concise_method_headers
+                        .last_mut()
+                        .filter(|header| header.header_depth == depth && header.is_class_body)
+                {
+                    header.reset();
+                }
                 trailing_identifier.clear();
                 trailing_identifier_is_member = false;
                 identifier_token_open = false;
@@ -7747,6 +7948,12 @@ fn scan_binding_pattern_source_until_with_context_seeded(
                 previous_identifier.clear();
             }
             '[' => {
+                if let Some(header) = concise_method_headers
+                    .last_mut()
+                    .filter(|header| header.header_depth == depth)
+                {
+                    header.on_computed_key_open(line_terminator_since_significant);
+                }
                 if let Some(ParenScanRole::ForHead(for_head)) = control_paren_stack.last_mut()
                     && depth == for_head.body_depth
                     && !for_head.classic
@@ -7771,6 +7978,12 @@ fn scan_binding_pattern_source_until_with_context_seeded(
                     lexically_complete = false;
                 }
                 depth = depth.saturating_sub(1);
+                if let Some(header) = concise_method_headers
+                    .last_mut()
+                    .filter(|header| header.header_depth == depth)
+                {
+                    header.on_computed_key_close();
+                }
                 trailing_identifier.clear();
                 trailing_identifier_is_member = false;
                 identifier_token_open = false;
@@ -7823,8 +8036,22 @@ fn scan_binding_pattern_source_until_with_context_seeded(
                     && let Some(function) = pending_function.as_mut()
                 {
                     function.is_generator = true;
-                } else if !matches!(ch, '.') {
-                    previous_identifier.clear();
+                } else {
+                    if let Some(header) = concise_method_headers
+                        .last_mut()
+                        .filter(|header| header.header_depth == depth)
+                    {
+                        match ch {
+                            '*' => header.on_star(line_terminator_since_significant),
+                            ':' | '=' | '.' => header.in_header = false,
+                            ',' if !header.is_class_body => header.reset(),
+                            ';' if header.is_class_body => header.reset(),
+                            _ => {}
+                        }
+                    }
+                    if !matches!(ch, '.') {
+                        previous_identifier.clear();
+                    }
                 }
                 trailing_identifier.clear();
                 trailing_identifier_is_member = false;
@@ -7879,7 +8106,12 @@ fn scan_binding_pattern_source_until_with_context(
     grammar_context: ScanGrammarContext,
     visit: impl FnMut(usize, char, usize, bool) -> bool,
 ) -> BindingPatternScanState {
-    scan_binding_pattern_source_until_with_context_seeded(source, grammar_context, None, visit)
+    scan_binding_pattern_source_until_with_context_seeded(
+        source,
+        grammar_context,
+        InitialScanBody::None,
+        visit,
+    )
 }
 
 fn scan_binding_pattern_source_until(
@@ -7919,13 +8151,13 @@ fn scan_binding_pattern_source_with_context(
 fn scan_binding_pattern_source_with_context_seeded(
     source: &str,
     grammar_context: ScanGrammarContext,
-    initial_class_body_depth: usize,
+    initial_body: InitialScanBody,
     mut visit: impl FnMut(usize, char, usize, bool),
 ) -> bool {
     scan_binding_pattern_source_until_with_context_seeded(
         source,
         grammar_context,
-        Some(initial_class_body_depth),
+        initial_body,
         |index, ch, depth, quoted| {
             visit(index, ch, depth, quoted);
             true
@@ -9431,6 +9663,17 @@ fn parse_primary_expression(
         ));
     }
 
+    if !context.allow_yield_expression
+        && let Some(rest) = strip_contextual_keyword(expression, "yield")
+        && !trim_directive_trivia(rest).0.is_empty()
+    {
+        return Err(unsupported_expression_syntax_error(
+            "yield expression is only valid inside a generator function",
+            span,
+            context,
+        ));
+    }
+
     Ok(Expression::Raw(canonicalize_whitespace(expression)))
 }
 
@@ -10318,6 +10561,49 @@ fn try_parse_conditional(
 #[cfg(test)]
 fn find_top_level_colon(s: &str) -> Option<usize> {
     find_top_level_colon_with_context(s, ScanGrammarContext::SLOPPY_SCRIPT)
+}
+
+fn find_object_property_colon_with_context(
+    s: &str,
+    grammar_context: ScanGrammarContext,
+) -> Option<usize> {
+    let mut colon = None;
+    scan_binding_pattern_source_until_with_context_seeded(
+        s,
+        grammar_context,
+        InitialScanBody::ObjectBody(0),
+        |index, ch, depth, quoted| {
+            if !quoted && depth == 0 && ch == ':' {
+                colon = Some(index);
+                false
+            } else {
+                true
+            }
+        },
+    );
+    colon
+}
+
+fn split_object_literal_properties_with_context(
+    s: &str,
+    grammar_context: ScanGrammarContext,
+) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+
+    scan_binding_pattern_source_with_context_seeded(
+        s,
+        grammar_context,
+        InitialScanBody::ObjectBody(0),
+        |index, ch, depth, quoted| {
+            if !quoted && depth == 0 && ch == ',' {
+                parts.push(&s[start..index]);
+                start = index + ch.len_utf8();
+            }
+        },
+    );
+    parts.push(&s[start..]);
+    parts
 }
 
 fn find_top_level_colon_with_context(
@@ -11518,7 +11804,7 @@ fn parse_object_literal(
     if trimmed.is_empty() {
         return Ok(Expression::ObjectLiteral(Vec::new()));
     }
-    let parts = split_top_level_commas_with_context(
+    let parts = split_object_literal_properties_with_context(
         trimmed,
         ScanGrammarContext::from_execution_context(context).expression(),
     );
@@ -11539,7 +11825,7 @@ fn parse_object_literal(
                 shorthand: true,
                 kind: ObjectPropertyKind::Data,
             });
-        } else if let Some(colon_idx) = find_top_level_colon_with_context(
+        } else if let Some(colon_idx) = find_object_property_colon_with_context(
             p,
             ScanGrammarContext::from_execution_context(context).expression(),
         ) {
@@ -13385,7 +13671,7 @@ fn extract_balanced_with_context_seeded(
     let state = scan_binding_pattern_source_until_with_context_seeded(
         s,
         grammar_context,
-        initial_class_body_depth,
+        initial_class_body_depth.map_or(InitialScanBody::None, InitialScanBody::ClassBody),
         |index, ch, depth, quoted| {
             if closing_index.is_none() && !quoted && ch == close_char && depth == 1 {
                 closing_index = Some(index);
@@ -15317,7 +15603,7 @@ fn split_class_members(body: &str) -> Vec<&str> {
     scan_binding_pattern_source_with_context_seeded(
         body,
         ScanGrammarContext::STRICT_SCRIPT,
-        0,
+        InitialScanBody::ClassBody(0),
         |index, ch, depth, quoted| {
             if quoted {
                 return;

@@ -234,6 +234,36 @@ impl InterpreterCore {
         self.finish_native_builtin_call(result, label)
     }
 
+    pub(super) fn function_own_length(
+        &self,
+        module: &Ir3Module,
+        receiver: &Value,
+    ) -> Option<Value> {
+        let (owner_module, function_index) = match receiver {
+            Value::Function(idx) => (None, *idx),
+            Value::Closure(id)
+            | Value::GeneratorFunction(id)
+            | Value::AsyncFunction(id)
+            | Value::AsyncGeneratorFunction(id) => {
+                let closure = self.closures.get(*id as usize)?;
+                let owner = closure.module_specifier.as_deref().and_then(|specifier| {
+                    self.module_state
+                        .modules
+                        .get(specifier)
+                        .and_then(|record| record.compiled_module.as_deref())
+                });
+                (owner, closure.function_index)
+            }
+            _ => return None,
+        };
+        let desc = owner_module
+            .unwrap_or(module)
+            .function_table
+            .get(function_index as usize)?;
+        let expected_args = desc.rest_param_index.unwrap_or(desc.arity);
+        Some(Value::Int(i64::from(expected_args)))
+    }
+
     pub(super) fn intrinsic_function_property(
         &self,
         receiver: &Value,

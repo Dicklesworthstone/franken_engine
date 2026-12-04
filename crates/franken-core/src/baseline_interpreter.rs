@@ -12475,11 +12475,18 @@ impl InterpreterCore {
                     self.preflight_legacy_property_key_for_hook(&key)?;
                     return Ok(Value::Bool(true));
                 }
+                let has_own_length =
+                    matches!(
+                        &key,
+                        RuntimePropertyKey::String(name) if name.as_str() == Some("length")
+                    ) && self.function_own_length(module, &function_like).is_some();
                 let Some(object_id) = self.function_object_id(&function_like) else {
                     self.preflight_legacy_property_key_for_hook(&key)?;
                     return Ok(Value::Bool(
-                        self.intrinsic_function_property(&function_like, &key)
-                            .is_some(),
+                        has_own_length
+                            || self
+                                .intrinsic_function_property(&function_like, &key)
+                                .is_some(),
                     ));
                 };
                 self.heap
@@ -12487,7 +12494,8 @@ impl InterpreterCore {
                     .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?;
                 self.run_pre_runtime_property_access_hook(module, object_id, &key)?;
                 Ok(Value::Bool(
-                    self.prototype_chain_has_runtime_key(object_id, &key)?
+                    has_own_length
+                        || self.prototype_chain_has_runtime_key(object_id, &key)?
                         || self
                             .intrinsic_function_property(&function_like, &key)
                             .is_some(),
@@ -12869,6 +12877,12 @@ impl InterpreterCore {
         };
 
         let (receiver, next_method) = custom_step.expect("captured iterator.next");
+        if !Self::is_sync_callable(&next_method) {
+            return Err(InterpreterError::TypeError {
+                expected: "callable iterator.next".to_string(),
+                got: next_method.type_name().to_string(),
+            });
+        }
         let (completion, result_label) =
             self.with_array_method_temporary(Self::estimate_label_bytes(label), |core| {
                 core.invoke_inline_method_call_with_receiver_label(
@@ -12922,12 +12936,23 @@ impl InterpreterCore {
         let Some(backing) =
             self.iterator_carrier_backing_id(receiver, "iterator protocol object")?
         else {
+            if matches!(key, RuntimePropertyKey::String(key) if key.as_str() == Some("length"))
+                && let Some(length) = self.function_own_length(module, receiver)
+            {
+                return Ok(length);
+            }
             return Ok(self
                 .intrinsic_function_property(receiver, key)
                 .unwrap_or(Value::Undefined));
         };
         self.run_pre_runtime_property_access_hook(module, backing, key)?;
         *label = label.join(&self.runtime_property_label(backing, key));
+        if matches!(key, RuntimePropertyKey::String(key) if key.as_str() == Some("length"))
+            && !self.heap[backing.0 as usize].contains_own_runtime_property(key)
+            && let Some(length) = self.function_own_length(module, receiver)
+        {
+            return Ok(length);
+        }
         match self.prototype_chain_lookup_runtime_property(backing, key)? {
             Some(RuntimeProperty::Data(value)) => Ok(value),
             Some(RuntimeProperty::Accessor(accessor)) => match accessor.get {
@@ -14188,6 +14213,14 @@ impl InterpreterCore {
             // own `prototype` must shadow a materialized parent's descriptor.
             // Existing own data/accessor descriptors remain authoritative.
             self.materialize_function_descriptor(&receiver, object_id, key)?;
+            if matches!(key, RuntimePropertyKey::String(key) if key.as_str() == Some("length"))
+                && !self.heap[object_id.0 as usize].contains_own_runtime_property(key)
+                && let Some(length) = self.function_own_length(module, &receiver)
+            {
+                let read_label = read_label.join(&self.runtime_property_label(object_id, key));
+                self.write_reg_with_label(dst, length, read_label)?;
+                return Ok(false);
+            }
             if let Some(property) = self.prototype_chain_lookup_runtime_property(object_id, key)? {
                 let read_label = read_label.join(&self.runtime_property_label(object_id, key));
                 return self.load_runtime_property(
@@ -14200,6 +14233,12 @@ impl InterpreterCore {
             }
         } else {
             self.preflight_legacy_property_key_for_hook(key)?;
+            if matches!(key, RuntimePropertyKey::String(key) if key.as_str() == Some("length"))
+                && let Some(length) = self.function_own_length(module, &receiver)
+            {
+                self.write_reg_with_label(dst, length, read_label)?;
+                return Ok(false);
+            }
         }
 
         if matches!(key, RuntimePropertyKey::String(key) if key.as_str() == Some("prototype"))

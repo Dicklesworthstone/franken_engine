@@ -169,8 +169,10 @@ fn generator_method_contextual_names_comments_and_regex_goals_are_preserved() {
     for source in [
         "({ *items() { yield /[{}]/; } })",
         "({ async *items() { yield /[{}]/; await /[{}]/; } })",
+        "'use strict'; const o = { *items() { yield /[,:}]/; }, async *more() { yield /[}]/; await /[,:]/; } };",
         "class C { *items() { yield /[{}]/; } }",
         "class C { async *items() { yield /[{}]/; await /[{}]/; } }",
+        "const C = class { static async *['m']() { yield /[}]/; await /[}]/; } };",
     ] {
         CanonicalEs2020Parser
             .parse(source, ParseGoal::Script)

@@ -6199,6 +6199,9 @@ fn lower_statement_to_ir1_with_flow(
                     m_scope,
                     &mut m_label_counter,
                 )?;
+                if method.kind.is_generator() {
+                    m_body_ops.push(Ir1Op::GeneratorBodyStart);
+                }
                 let method_pre_lower_names = prepare_function_body_bindings(
                     Some(&method.body.body),
                     parameter_binding_names,
@@ -11389,6 +11392,9 @@ fn lower_class_expression_to_ir1(
             method_scope,
             &mut method_label_counter,
         )?;
+        if method.kind.is_generator() {
+            method_body_ops.push(Ir1Op::GeneratorBodyStart);
+        }
         let mut method_pre_lower_names = prepare_function_body_bindings(
             Some(&method.body.body),
             parameter_binding_names,

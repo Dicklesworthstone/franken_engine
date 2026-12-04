@@ -1206,3 +1206,21 @@ fn species_default_map_and_filter_preserve_exotic_length_descriptor() {
         ],
     );
 }
+
+#[test]
+fn function_own_length_respects_rest_params_null_prototype_and_own_overrides() {
+    assert_output(
+        r#"
+        function pair(a, b) {}
+        function variadic(a, b, ...rest) {}
+        console.log(pair.length, 'length' in pair, variadic.length);
+        pair.__proto__ = null;
+        console.log(pair.length, typeof pair.call);
+        pair[0] = 'x'; pair[1] = 'y'; pair[2] = 'z';
+        console.log([].indexOf.call(pair, 'y'), [].lastIndexOf.call(pair, 'z'));
+        Object.defineProperty(pair, 'length', { value: 3, configurable: true });
+        console.log(pair.length, [].lastIndexOf.call(pair, 'z'));
+    "#,
+        &["2 true 2", "2 undefined", "1 -1", "3 2"],
+    );
+}

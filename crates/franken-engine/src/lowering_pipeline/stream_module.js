@@ -7,11 +7,22 @@
   const EventEmitter = __franken_stream_events;
   const StringDecoder = __franken_stream_string_decoder.StringDecoder;
   // process.nextTick's queue, through an intrinsic that is only ever called.
-  function nextTick(callback) {
-    const args = Array.prototype.slice.call(arguments, 1);
-    __franken_stream_next_tick(function () {
-      callback.apply(undefined, args);
-    });
+  function nextTick(callback, a, b, c) {
+    const argc = arguments.length;
+    if (argc === 1) {
+      __franken_stream_next_tick(callback);
+    } else if (argc === 2) {
+      __franken_stream_next_tick(function () { callback(a); });
+    } else if (argc === 3) {
+      __franken_stream_next_tick(function () { callback(a, b); });
+    } else if (argc === 4) {
+      __franken_stream_next_tick(function () { callback(a, b, c); });
+    } else {
+      const args = Array.prototype.slice.call(arguments, 1);
+      __franken_stream_next_tick(function () {
+        callback.apply(undefined, args);
+      });
+    }
   }
   const kOnFinished = Symbol('kOnFinished');
   const kCallback = Symbol('kCallback');
@@ -547,7 +558,10 @@
     this.index += 1;
     if (this.index === this.chunks.length) this.index = 0;
     this.length -= 1;
-    if (this.length === 0) this.clear();
+    if (this.length === 0) {
+      if (this.chunks.length > 8) this.clear();
+      else this.index = 0;
+    }
     return chunk;
   };
   BufferList.prototype.clear = function () {
@@ -670,6 +684,34 @@
   Readable.prototype._undestroy = undestroy;
   Readable.prototype._destroy = function (error, callback) { callback(error); };
   Readable.prototype.push = function (chunk, encoding) {
+    const state = this._readableState;
+    if (state.objectMode && chunk !== null && !state.ended && !state.destroyed && !state.errored && !state.decoder) {
+      state.reading = false;
+      if (state.flowing && state.length === 0 && !state.sync && this.listenerCount('data') > 0) {
+        if (state.multiAwaitDrain) {
+          state.awaitDrainWriters.clear();
+        } else {
+          state.awaitDrainWriters = null;
+        }
+        state.dataEmitted = true;
+        this.emit('data', chunk);
+      } else {
+        state.length += 1;
+        state.buffer.push(chunk);
+        if (state.needReadable) {
+          state.needReadable = false;
+          if (!state.emittedReadable) {
+            state.emittedReadable = true;
+            nextTick(emitReadableNT, this);
+          }
+        }
+      }
+      if (!state.readingMore && state.constructed) {
+        state.readingMore = true;
+        nextTick(maybeReadMoreNT, this, state);
+      }
+      return !state.ended && (state.length < state.highWaterMark || state.length === 0);
+    }
     return readableAddChunk(this, chunk, encoding, false);
   };
   Readable.prototype.unshift = function (chunk, encoding) {
@@ -792,12 +834,16 @@
     return state.ended ? state.length : 0;
   }
   Readable.prototype.read = function (n) {
+    const state = this._readableState;
+    if (n === 0 && !state.needReadable && !state.ended && state.length > 0 && state.length >= state.highWaterMark) {
+      state.needReadable = state.length <= state.highWaterMark;
+      return null;
+    }
     if (n === undefined) {
       n = NaN;
-    } else if (!Number.isInteger(n)) {
+    } else if (n !== 0 && !Number.isInteger(n)) {
       n = Number.parseInt(n, 10);
     }
-    const state = this._readableState;
     const nOrig = n;
     if (n > state.highWaterMark) state.highWaterMark = computeNewHighWaterMark(n);
     if (n !== 0) state.emittedReadable = false;
@@ -810,7 +856,11 @@
       }
       return null;
     }
-    n = howMuchToRead(n, state);
+    if (state.objectMode) {
+      n = (n <= 0 || (state.length === 0 && state.ended)) ? 0 : 1;
+    } else {
+      n = howMuchToRead(n, state);
+    }
     if (n === 0 && state.ended) {
       if (state.length === 0) endReadable(this);
       return null;
@@ -829,9 +879,17 @@
         errorOrDestroy(this, error);
       }
       state.sync = false;
-      if (!state.reading) n = howMuchToRead(nOrig, state);
+      if (!state.reading) {
+        if (state.objectMode) {
+          n = (nOrig <= 0 || (state.length === 0 && state.ended)) ? 0 : 1;
+        } else {
+          n = howMuchToRead(nOrig, state);
+        }
+      }
     }
-    let ret = n > 0 ? fromList(n, state) : null;
+    let ret = n > 0
+      ? (state.objectMode ? (state.length === 0 ? null : state.buffer.shift()) : fromList(n, state))
+      : null;
     if (ret === null) {
       state.needReadable = state.length <= state.highWaterMark;
       n = 0;
@@ -906,7 +964,7 @@
       state.emittedReadable = false;
     }
     state.needReadable = !state.flowing && !state.ended && state.length <= state.highWaterMark;
-    flow(stream);
+    if (state.flowing) flow(stream);
   }
   function maybeReadMore(stream, state) {
     if (!state.readingMore && state.constructed) {
@@ -1132,7 +1190,7 @@
     if (!state.reading) stream.read(0);
     state.resumeScheduled = false;
     stream.emit('resume');
-    flow(stream);
+    while (state.flowing && stream.read() !== null);
     if (state.flowing && !state.reading) stream.read(0);
   }
   Readable.prototype.pause = function () {
@@ -1326,9 +1384,12 @@
     // Install producer cleanup before observing a pre-aborted signal.
     settings.signal = undefined;
     const readable = new ReadableClass(settings);
+    const readableState = readable._readableState;
     let reading = false;
     let stopped = false;
-    function live() { return !stopped && !readable.destroyed; }
+    function live() {
+      return !stopped && !(readableState ? readableState.destroyed : readable.destroyed);
+    }
     function failed(reason) {
       reading = false;
       // A rejected producer may throw any JS value. Falsy errors must not
@@ -1344,7 +1405,7 @@
       return true;
     }
     readable._read = function () {
-      if (reading || !live()) return;
+      if (reading || stopped || (readableState ? readableState.destroyed : readable.destroyed)) return;
       reading = true;
       if (isAsync) nextAsync(); else nextSync();
     };
@@ -1394,21 +1455,30 @@
       if (cleanupError !== undefined) throw cleanupError;
     }
     function nextSync() {
-      while (live()) {
+      while (!stopped && !(readableState ? readableState.destroyed : readable.destroyed)) {
         try {
           const step = iterator.next();
-          if (!live()) return;
-          resultObject(step, 'next');
+          if (stopped || (readableState ? readableState.destroyed : readable.destroyed)) return;
+          if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
+            throw makeError(TypeError, 'ERR_INVALID_RETURN_VALUE',
+              'Expected an object from iterator.next()');
+          }
           const done = step.done;
-          if (!live()) return;
+          if (stopped || (readableState ? readableState.destroyed : readable.destroyed)) return;
           if (done) { readable.push(null); return; }
           const value = step.value;
-          if (!live()) return;
+          if (stopped || (readableState ? readableState.destroyed : readable.destroyed)) return;
           if (value && typeof value.then === 'function') {
             settleValue(value);
             return;
           }
-          if (!publish(value)) return;
+          if (value === null) throw errors.nullValues();
+          const more = readable.push(value);
+          // push() can synchronously call arbitrary consumers, including destroy.
+          if (!more || stopped || (readableState ? readableState.destroyed : readable.destroyed)) {
+            reading = false;
+            return;
+          }
         } catch (error) { failed(error); return; }
       }
     }
@@ -1567,6 +1637,26 @@
     return writeOrBuffer(stream, state, chunk, encoding, callback);
   }
   Writable.prototype.write = function (chunk, encoding, callback) {
+    const state = this._writableState;
+    if (encoding === undefined && callback === undefined && state.objectMode
+      && chunk !== null && !state.ending && !state.destroyed) {
+      state.pendingcb++;
+      state.length += 1;
+      const ret = state.length < state.highWaterMark;
+      if (!ret) state.needDrain = true;
+      if (state.writing || state.bufferProcessing || state.corked || state.errored || !state.constructed) {
+        state.buffered.push({ chunk: chunk, encoding: state.defaultEncoding, callback: nop });
+        if (state.allBuffers && state.defaultEncoding !== 'buffer') state.allBuffers = false;
+      } else {
+        state.writelen = 1;
+        state.writecb = nop;
+        state.writing = true;
+        state.sync = true;
+        this._write(chunk, state.defaultEncoding, state.onwrite);
+        state.sync = false;
+      }
+      return ret && !state.errored && !state.destroyed;
+    }
     return writeChunk(this, chunk, encoding, callback) === true;
   };
   Writable.prototype.cork = function () {
@@ -1654,7 +1744,17 @@
           nextTick(afterWriteTick, state.afterWriteTickInfo);
         }
       } else {
-        afterWrite(stream, state, 1, callback);
+        if (!state.ending && !state.destroyed && state.length === 0 && state.needDrain) {
+          state.needDrain = false;
+          stream.emit('drain');
+        }
+        state.pendingcb--;
+        if (callback !== nop) callback(null);
+        if (state.destroyed) errorBuffer(state);
+        // Completion after a write callback still crosses a nextTick boundary.
+        // Emitting finish here can overtake readable end and callback-scheduled
+        // work, even when _write itself completed asynchronously (bd-305gi.2).
+        if (state.ending) finishMaybe(stream, state, true);
       }
     }
   }
@@ -1663,14 +1763,14 @@
     return afterWrite(info.stream, info.state, info.count, info.callback);
   }
   function afterWrite(stream, state, count, callback) {
-    const needDrain = !state.ending && !stream.destroyed && state.length === 0 && state.needDrain;
+    const needDrain = !state.ending && !state.destroyed && state.length === 0 && state.needDrain;
     if (needDrain) {
       state.needDrain = false;
       stream.emit('drain');
     }
     while (count-- > 0) {
       state.pendingcb--;
-      callback(null);
+      if (callback !== nop) callback(null);
     }
     if (state.destroyed) errorBuffer(state);
     // Completion after a write callback still crosses a nextTick boundary.

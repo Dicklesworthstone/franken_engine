@@ -6,6 +6,7 @@ on:
     paths:
       - 'crates/franken-core/**'
       - 'crates/franken-engine/src/bin/frankenctl.rs'
+      - 'crates/franken-engine/src/bin/frankenctl/**'
       - 'crates/franken-engine/src/react_compilation_pipeline.rs'
       - 'crates/franken-engine/src/react_client_build.rs'
       - 'crates/franken-engine/src/jsx_tsx_parser.rs'
@@ -171,6 +172,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
+      RUSTUP_TOOLCHAIN: nightly-2026-09-21
       CARGO_BUILD_JOBS: '1'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -179,11 +181,11 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - name: Execute production reflection boundaries
         run: |
           set -o pipefail
-          cargo +stable test --locked -p frankenengine-engine --no-default-features \
+          cargo +"$RUSTUP_TOOLCHAIN" test --locked -p frankenengine-engine --no-default-features \
             --test reflect_invocation_execution --test reflect_property_execution \
             --test reflect_failure_confidentiality --test orchestrator_execution_budgets \
             --test orchestrator_live_revocation --test work_scope_revocation \
@@ -702,6 +704,7 @@ jobs:
         run: |
           rustfmt --edition 2024 --check --config skip_children=true \
             crates/franken-engine/src/bin/frankenctl.rs \
+            crates/franken-engine/src/bin/frankenctl/inline_tests.rs \
             crates/franken-engine/src/react_compilation_pipeline.rs \
             crates/franken-engine/src/react_client_build.rs \
             crates/franken-engine/src/jsx_tsx_parser.rs \

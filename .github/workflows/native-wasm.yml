@@ -32,16 +32,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
+      RUSTUP_TOOLCHAIN: nightly-2026-09-21
       CARGO_BUILD_JOBS: 1
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - name: Execute production native host boundaries
         run: >-
-          cargo +stable test --locked -p frankenengine-engine --no-default-features
+          cargo +"$RUSTUP_TOOLCHAIN" test --locked -p frankenengine-engine --no-default-features
           --test wasm_host_imports --test wasm_host_memory
           --test wasm_resolved_host_imports --test wasm_host_replay
           --test wasm_call_frames --test wasm_host_cancellation
@@ -65,5 +66,5 @@ jobs:
           --test wasm_host_prepaid_work
       - name: Verify typed core execution failures
         run: >-
-          cargo +stable test --locked -p frankenengine-core --no-default-features
+          cargo +"$RUSTUP_TOOLCHAIN" test --locked -p frankenengine-core --no-default-features
           --test execution_work_budget_errors

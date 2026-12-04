@@ -1245,6 +1245,7 @@ impl InterpreterCore {
             event_promise_waiters: BTreeMap::new(),
             next_event_promise_waiter_id: 0,
             event_max_listeners: BTreeMap::new(),
+            event_error_monitor_symbol: None,
             completed_child_processes: BTreeMap::new(),
             child_process_streams: BTreeMap::new(),
             child_process_handles: BTreeMap::new(),
@@ -10945,6 +10946,7 @@ impl InterpreterCore {
         self.event_promise_waiters.clear();
         self.next_event_promise_waiter_id = 0;
         self.event_max_listeners.clear();
+        self.event_error_monitor_symbol = None;
         self.completed_child_processes.clear();
         self.child_process_streams.clear();
         self.child_process_handles.clear();

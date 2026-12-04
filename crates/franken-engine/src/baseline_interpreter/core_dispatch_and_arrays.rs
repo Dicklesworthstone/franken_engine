@@ -4698,14 +4698,52 @@ impl InterpreterCore {
                             .unwrap_or(Value::Undefined),
                     );
                 }
-                let emission_label = self.join_arg_range_label(args)?;
-                Ok(Value::Bool(self.emit_event_listener_records(
+                let mut emission_label = self.join_arg_range_label(args)?;
+                let mut monitor_label = Label::Public;
+                if event.as_str() == Some("error")
+                    && let Some(monitor_symbol) = self.event_error_monitor_symbol
+                    && self
+                        .event_listeners
+                        .get(&target_id)
+                        .and_then(|events| events.get(&RuntimePropertyKey::Symbol(monitor_symbol)))
+                        .is_some_and(|listeners| !listeners.is_empty())
+                {
+                    let emit_method = self.proxy_aware_get_runtime_property(
+                        Some(module),
+                        target_id,
+                        &RuntimePropertyKey::from("emit"),
+                        Value::Object(target_id),
+                        0,
+                    )?;
+                    if let Some(prop_label) = self.take_pending_hostcall_result_label() {
+                        monitor_label = monitor_label.join(&prop_label);
+                        emission_label = emission_label.join(&prop_label);
+                    }
+                    let mut monitor_args = Vec::with_capacity(arguments.len() + 1);
+                    monitor_args.push(Value::Symbol(monitor_symbol));
+                    monitor_args.extend(arguments.iter().cloned());
+                    let (_, monitor_result_label) = self
+                        .invoke_inline_method_call_with_argument_label(
+                            Some(module),
+                            emit_method,
+                            Value::Object(target_id),
+                            monitor_args,
+                            Some(emission_label.clone()),
+                        )?;
+                    monitor_label = monitor_label.join(&monitor_result_label);
+                    emission_label = emission_label.join(&monitor_result_label);
+                }
+                let emitted = self.emit_event_listener_records(
                     module,
                     target_id,
                     &event,
                     arguments,
                     emission_label,
-                )?))
+                )?;
+                if monitor_label != Label::Public {
+                    self.join_into_pending_hostcall_result_label(Some(monitor_label))?;
+                }
+                Ok(Value::Bool(emitted))
             }
             BuiltinFunctionKind::EmitterGetMaxListeners => {
                 let receiver = receiver.unwrap_or(Value::Undefined);

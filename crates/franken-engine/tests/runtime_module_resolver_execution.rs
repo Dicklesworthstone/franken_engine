@@ -9420,6 +9420,57 @@ console.log(resolve.paths === paths);
 }
 
 #[test]
+fn ordinary_require_resolve_unmaterialized_enumerable_paths_visible_to_object_ops() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    write_require_search_fixture(
+        root,
+        "vals/mod.cjs",
+        b"const vals = Object.values(require.resolve); exports.ok = vals.length === 1 && vals[0] === require.resolve.paths && vals[0]('./x')[0] === __dirname; delete require.resolve.paths; exports.after = Object.values(require.resolve).length === 0;",
+    );
+    write_require_search_fixture(
+        root,
+        "entries/mod.cjs",
+        b"const entries = Object.entries(require.resolve); exports.ok = entries.length === 1 && entries[0][0] === 'paths' && entries[0][1] === require.resolve.paths && entries[0][1]('./x')[0] === __dirname; delete require.resolve.paths; exports.after = Object.entries(require.resolve).length === 0;",
+    );
+    write_require_search_fixture(
+        root,
+        "assign/mod.cjs",
+        b"const copied = Object.assign({}, require.resolve); exports.ok = typeof copied.paths === 'function' && copied.paths === require.resolve.paths && copied.paths('./x')[0] === __dirname; delete require.resolve.paths; exports.after = !('paths' in Object.assign({}, require.resolve));",
+    );
+    write_require_search_fixture(
+        root,
+        "spread/mod.cjs",
+        b"const copied = { ...require.resolve }; exports.ok = typeof copied.paths === 'function' && copied.paths === require.resolve.paths && copied.paths('./x')[0] === __dirname; delete require.resolve.paths; exports.after = !('paths' in ({ ...require.resolve }));",
+    );
+    let source = r#"
+for (const name of ['vals', 'entries', 'assign', 'spread']) {
+  const m = require('./' + name + '/mod.cjs');
+  console.log(name, m.ok, m.after);
+}
+"#;
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let mut execution = package();
+        execution.source = source.to_string();
+        execution.source_file = Some(root.join("entry.cjs").display().to_string());
+        execution.module_root = Some(root.display().to_string());
+        let result = orchestrator(lane, ModuleSyntax::CommonJs)
+            .execute(&execution)
+            .expect("unmaterialized require.resolve enumerable paths visible to all object ops");
+        assert_eq!(
+            lines(&result),
+            [
+                "vals true true",
+                "entries true true",
+                "assign true true",
+                "spread true true",
+            ],
+            "{lane:?}"
+        );
+    }
+}
+
+#[test]
 fn ordinary_require_resolve_explicit_paths_refuse_root_escape_without_guest_catch() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("root");

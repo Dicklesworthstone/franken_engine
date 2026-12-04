@@ -11,6 +11,7 @@
   const apply = Reflect.apply;
   const create = Object.create;
   const define = Object.defineProperty;
+  const getDescriptor = Object.getOwnPropertyDescriptor;
   const NativeTypeError = TypeError;
   const NativeRangeError = RangeError;
   const Weak = WeakMap;
@@ -22,9 +23,9 @@
   const closedPromiseKey = Symbol.for('nodejs.webstream.isClosedPromise');
   const Abort = AbortController;
   const abortController = AbortController.prototype.abort;
-  const controllerSignal = Object.getOwnPropertyDescriptor(AbortController.prototype, 'signal').get;
-  const signalAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted').get;
-  const signalReason = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'reason').get;
+  const controllerSignal = getDescriptor(AbortController.prototype, 'signal').get;
+  const signalAborted = getDescriptor(AbortSignal.prototype, 'aborted').get;
+  const signalReason = getDescriptor(AbortSignal.prototype, 'reason').get;
   const Signals = AbortSignal;
   const anySignal = AbortSignal.any;
   const listen = EventTarget.prototype.addEventListener;
@@ -163,7 +164,7 @@
   }
   function completionGetter(prototype, states, name) {
     const descriptor = create(null);
-    descriptor.get = function () { return closedRecord(get(states, this, name)); };
+    descriptor.get = getDescriptor({ get closed() { return closedRecord(get(states, this, name)); } }, 'closed').get;
     define(prototype, closedPromiseKey, descriptor);
   }
 

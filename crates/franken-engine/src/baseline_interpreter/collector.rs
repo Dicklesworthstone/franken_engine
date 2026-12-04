@@ -2302,6 +2302,8 @@ impl InterpreterCore {
             next_event_promise_waiter_id: _,
             // Weak: holds only numeric values (Int/Float), swept with dead owners.
             event_max_listeners: _,
+            // Realm symbol id stored in symbol_table; holds no heap ObjectId.
+            event_error_monitor_symbol: _,
             // Weak owner tables: hidden values are traced from a reachable
             // child or pipe facade, then dead entries are swept with it.
             completed_child_processes: _,

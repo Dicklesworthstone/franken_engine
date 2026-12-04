@@ -10723,9 +10723,28 @@ impl InterpreterCore {
                         got: format!("{} argument(s)", args.count),
                     });
                 }
-                Ok(Value::BuiltinFunction(BuiltinFunction::new_kind(
+                let constructor = Value::BuiltinFunction(BuiltinFunction::new_kind(
                     BuiltinFunctionKind::EventEmitterConstructor,
-                )))
+                ));
+                if self.event_error_monitor_symbol.is_none() {
+                    let sym = self.allocate_charged_symbol(
+                        RuntimeSymbolKind::Private,
+                        Some(JsString::from("events.errorMonitor")),
+                        None,
+                    )?;
+                    let backing = self
+                        .own_property_holder(module, &constructor, true)?
+                        .ok_or_else(|| InterpreterError::InternalError {
+                            details: "EventEmitter constructor backing object missing".to_string(),
+                        })?;
+                    self.set_object_property(
+                        backing,
+                        "errorMonitor".to_string(),
+                        Value::Symbol(sym),
+                    )?;
+                    self.event_error_monitor_symbol = Some(sym);
+                }
+                Ok(constructor)
             }
             "builtin:EventEmitter" => {
                 // bd-2dmnn / bd-dspwz: callable and constructible EventEmitter
@@ -11506,7 +11525,14 @@ impl InterpreterCore {
                                     .map(Value::Str)
                                     .collect::<Vec<_>>()
                             }
-                            None => Vec::new(),
+                            None => match function {
+                                Value::BuiltinFunction(builtin)
+                                    if builtin.kind == BuiltinFunctionKind::RequireResolve =>
+                                {
+                                    vec![Value::str("paths")]
+                                }
+                                _ => Vec::new(),
+                            },
                         };
                         let array_id = self.alloc_array_from_values(&key_values)?;
                         Ok(Value::Object(array_id))
@@ -11631,6 +11657,13 @@ impl InterpreterCore {
                         if Self::stores_own_properties_on_backing(holder)
                             || Self::is_callable_proxy(holder) =>
                     {
+                        if matches!(
+                            holder,
+                            Value::BuiltinFunction(builtin)
+                                if builtin.kind == BuiltinFunctionKind::RequireResolve
+                        ) {
+                            self.own_property_holder(module, holder, true)?;
+                        }
                         let (entries, structural_label) =
                             self.backing_enumerable_own_entries(module, holder)?;
                         let values = entries
@@ -11803,6 +11836,13 @@ impl InterpreterCore {
                         if Self::stores_own_properties_on_backing(holder)
                             || Self::is_callable_proxy(holder) =>
                     {
+                        if matches!(
+                            holder,
+                            Value::BuiltinFunction(builtin)
+                                if builtin.kind == BuiltinFunctionKind::RequireResolve
+                        ) {
+                            self.own_property_holder(module, holder, true)?;
+                        }
                         let (entries, structural_label) =
                             self.backing_enumerable_own_entries(module, holder)?;
                         let mut entry_values = Vec::with_capacity(entries.len());
@@ -12001,8 +12041,13 @@ impl InterpreterCore {
                     // Any object-like source, not only ordinary objects: the
                     // remote holder lookup, then the labeled copy (which also
                     // covers exotic holders the plain copy used).
+                    let create_source_backing = matches!(
+                        &source_val,
+                        Value::BuiltinFunction(builtin)
+                            if builtin.kind == BuiltinFunctionKind::RequireResolve
+                    );
                     if let Some(source_obj_id) =
-                        self.own_property_holder(module, &source_val, false)?
+                        self.own_property_holder(module, &source_val, create_source_backing)?
                     {
                         self.join_pending_hostcall_stream_label(source_obj_id)?;
                     }

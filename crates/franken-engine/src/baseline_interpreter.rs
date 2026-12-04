@@ -19228,6 +19228,10 @@ pub struct InterpreterCore {
     /// properties (bd-9vouw.150). Absent entries default to 10; weak table
     /// entries are swept when their owner object is reclaimed.
     event_max_listeners: BTreeMap<ObjectId, Value>,
+    /// Realm-private `events.errorMonitor` symbol owned by the native
+    /// `EventEmitter` constructor so `EventEmitter.prototype.emit` handles
+    /// error monitors natively without a per-emit JS wrapper.
+    event_error_monitor_symbol: Option<SymbolId>,
     /// Authenticated child-process facades whose native lifecycle has settled
     /// under provider limits. Pending facades move here on their deterministic
     /// I/O `Wait` turn; listener registration then exposes only engine-owned

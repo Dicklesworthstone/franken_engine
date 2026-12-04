@@ -158,3 +158,42 @@ E.errorMonitor = key;
 fn exported_property_mutation_does_not_retarget_error_monitoring() {
     assert_events(KEY, "original-key\nerror");
 }
+
+const NATIVE_EMIT_GETTER: &str = r#"
+const E = require('events');
+const emitter = new E();
+const originalEmit = E.prototype.emit;
+let getterHits = 0;
+Object.defineProperty(emitter, 'emit', {
+  configurable: true,
+  get() {
+    getterHits++;
+    return function (type, first, second) {
+      console.log('via-getter', type === E.errorMonitor, first, second);
+      return originalEmit.call(this, type, first, second);
+    };
+  },
+});
+emitter.on(E.errorMonitor, function (first, second) {
+  console.log('monitor', this === emitter, first, second);
+});
+emitter.on('error', function (first, second) {
+  console.log('error', this === emitter, first, second);
+});
+console.log(
+  'surface',
+  typeof E.errorMonitor,
+  Object.keys(E.prototype).includes('emit'),
+  originalEmit.name,
+  originalEmit.call(emitter, 'error', 'a', 'b'),
+  getterHits
+);
+"#;
+
+#[test]
+fn native_emit_reads_receiver_emit_getter_for_monitor_dispatch() {
+    assert_events(
+        NATIVE_EMIT_GETTER,
+        "via-getter true a b\nmonitor true a b\nerror true a b\nsurface symbol true emit true 1",
+    );
+}

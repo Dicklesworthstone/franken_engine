@@ -11154,8 +11154,15 @@ impl InterpreterCore {
             return Ok(());
         }
         // A function's, promise's, generator's or iterator's own properties
-        // are on its backing object; none exist until one was stored.
-        let Some(source_id) = self.own_property_holder(module, &source, false)? else {
+        // are on its backing object; none exist until one was stored, except
+        // RequireResolve whose own enumerable `paths` seeds on materialization.
+        let create_source_backing = matches!(
+            &source,
+            Value::BuiltinFunction(builtin)
+                if builtin.kind == BuiltinFunctionKind::RequireResolve
+        );
+        let Some(source_id) = self.own_property_holder(module, &source, create_source_backing)?
+        else {
             return Ok(());
         };
         let source_object = self

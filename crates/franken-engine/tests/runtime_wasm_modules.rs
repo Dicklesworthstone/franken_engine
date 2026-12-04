@@ -226,7 +226,9 @@ fn private_dispatch_binary(minimum: u32) -> Vec<u8> {
     section(
         &mut bytes,
         1,
-        &[3, 0x60, 0, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 1, 0x7f, 0],
+        &[
+            3, 0x60, 0, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 1, 0x7f, 0,
+        ],
     );
     section(&mut bytes, 3, &[3, 0, 1, 2]);
     let mut table = vec![1, 0x70, 0];
@@ -860,24 +862,14 @@ fn multiple_result_arrays_retain_persistent_state_labels_on_elements_and_structu
 fn constructing_multiple_result_arrays_spends_the_shared_instruction_allowance() {
     let mut scalar_code = vec![0x01; 1023];
     scalar_code.extend([0x41, 1, 0x0b]);
-    let scalar = binary(
-        &[("work", &[], &[0x7f], &scalar_code)],
-        false,
-        None,
-        None,
-    );
+    let scalar = binary(&[("work", &[], &[0x7f], &scalar_code)], false, None, None);
     let types = vec![0x7f; 1024];
     let mut multiple_code = Vec::new();
     for _ in 0..1024 {
         multiple_code.extend([0x41, 1]);
     }
     multiple_code.push(0x0b);
-    let multiple = binary(
-        &[("work", &[], &types, &multiple_code)],
-        false,
-        None,
-        None,
-    );
+    let multiple = binary(&[("work", &[], &types, &multiple_code)], false, None, None);
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         let mut runtime = RuntimeConfig::default();
         runtime.execution.deterministic_budget = 2000;

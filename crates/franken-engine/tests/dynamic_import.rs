@@ -1153,7 +1153,13 @@ main();",
         ],
         "entry.mjs",
         ParseGoal::Module,
-        &["true", "cjs body", "primitive body", "good body 42 7 true 5 true", "49"],
+        &[
+            "true",
+            "cjs body",
+            "primitive body",
+            "good body 42 7 true 5 true",
+            "49",
+        ],
     );
 }
 
@@ -1355,7 +1361,6 @@ fn prelink_preserves_opaque_commonjs_names_through_indirect_and_star_reexports()
     );
 }
 
-
 mod static_import_hooks {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1489,7 +1494,12 @@ mod static_import_hooks {
             HookAction::Allow
         }
 
-        fn pre_call(&self, _ctx: &HookContext, _callee: &FunctionRef, _args: &[Value]) -> HookAction {
+        fn pre_call(
+            &self,
+            _ctx: &HookContext,
+            _callee: &FunctionRef,
+            _args: &[Value],
+        ) -> HookAction {
             HookAction::Allow
         }
 
@@ -1505,7 +1515,10 @@ mod static_import_hooks {
         fn pre_import(&self, ctx: &HookContext, specifier: &str) -> HookAction {
             let mut imports = self.imports.lock().expect("import observations");
             imports.push((specifier.to_string(), ctx.current_ip));
-            if self.denied_specifier.is_some_and(|denied| denied == specifier) {
+            if self
+                .denied_specifier
+                .is_some_and(|denied| denied == specifier)
+            {
                 return HookAction::Terminate("unadmitted import denied".to_string());
             }
             if imports.len() > self.admission_limit {
@@ -1831,8 +1844,16 @@ mod static_import_hooks {
             );
             let admissions = hook.imports.lock().unwrap();
             assert_eq!(
-                admissions.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
-                ["./provider.mjs", "./entry.mjs", "./second.mjs", "./last.mjs"],
+                admissions
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "./provider.mjs",
+                    "./entry.mjs",
+                    "./second.mjs",
+                    "./last.mjs"
+                ],
             );
             assert_eq!(admissions[0].1, 3);
             assert_eq!(admissions[2].1, 6);
@@ -1960,7 +1981,12 @@ mod static_import_hooks {
             HookAction::Allow
         }
 
-        fn pre_call(&self, _ctx: &HookContext, _callee: &FunctionRef, _args: &[Value]) -> HookAction {
+        fn pre_call(
+            &self,
+            _ctx: &HookContext,
+            _callee: &FunctionRef,
+            _args: &[Value],
+        ) -> HookAction {
             HookAction::Allow
         }
 

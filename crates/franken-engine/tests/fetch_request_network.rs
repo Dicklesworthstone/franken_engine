@@ -313,14 +313,12 @@ fn request_integrity_checks_real_response_bytes_and_rechecks_them_during_offline
     }
 }
 
-
 #[test]
 fn compressed_real_response_replays_wire_bytes_and_rechecks_decoded_integrity() {
     use base64::Engine as _;
     use sha2::Digest as _;
 
-    let mut encoder =
-        flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     encoder.write_all(b"stored").unwrap();
     let encoded = encoder.finish().unwrap();
     let stored_hash = "sha256-h7BOWJYfmpnYU9QEagtbeT58Pku9IfWsqPsXwgzbHYs=";
@@ -383,7 +381,10 @@ fn compressed_real_response_replays_wire_bytes_and_rechecks_decoded_integrity() 
         .map(|(_, value)| value.trim())
         .collect();
     assert_eq!(negotiation, ["gzip, deflate, br"]);
-    assert!(!head.contains("sha256-"), "integrity metadata stays client-side");
+    assert!(
+        !head.contains("sha256-"),
+        "integrity metadata stays client-side"
+    );
 
     let entries = transcript.finish_execution().unwrap();
     assert_eq!(entries.len(), 1);
@@ -429,7 +430,10 @@ fn compressed_real_response_replays_wire_bytes_and_rechecks_decoded_integrity() 
     // A separately supplied transcript containing a corrupt gzip trailer is
     // parsed and rejected too; no previously accepted decompression is cached.
     let mut corrupt_entries = entries.clone();
-    let Ok(HostIoResponse::NetworkRequest { response: corrupted }) = &mut corrupt_entries[0].1 else {
+    let Ok(HostIoResponse::NetworkRequest {
+        response: corrupted,
+    }) = &mut corrupt_entries[0].1
+    else {
         panic!("recorded compressed response");
     };
     let crc_index = corrupted.len() - 8;

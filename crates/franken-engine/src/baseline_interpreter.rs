@@ -2652,17 +2652,9 @@ fn check_hostcall_capability_gate_with_revalidation(
             current_ip: instruction_index as usize,
         };
         if revalidate_module_load {
-            hook.revalidate_module_load(
-                &context,
-                recordable_operation.as_ref(),
-                !capability_denied,
-            )
+            hook.revalidate_module_load(&context, recordable_operation.as_ref(), !capability_denied)
         } else {
-            hook.pre_hostcall(
-                &context,
-                recordable_operation.as_ref(),
-                !capability_denied,
-            )
+            hook.pre_hostcall(&context, recordable_operation.as_ref(), !capability_denied)
         }
     });
 
@@ -12189,9 +12181,13 @@ enum ModuleLoadKind<'a> {
 enum ModuleRuntimeStatus {
     /// The executable program and export declarations exist, but its static
     /// dependency graph has not yet completed linking.
-    Unlinked { commonjs: bool },
+    Unlinked {
+        commonjs: bool,
+    },
     /// Linking succeeded without running this module's body.
-    Linked { commonjs: bool },
+    Linked {
+        commonjs: bool,
+    },
     /// Synthetic leaf export declarations exist; materialization remains lazy.
     LinkedNative,
     LinkedWasm,

@@ -109,8 +109,7 @@ impl HttpCoding {
     fn parse(coding: &str) -> Option<Self> {
         if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
             Some(Self::Gzip)
-        } else if coding.eq_ignore_ascii_case("deflate")
-            || coding.eq_ignore_ascii_case("x-deflate")
+        } else if coding.eq_ignore_ascii_case("deflate") || coding.eq_ignore_ascii_case("x-deflate")
         {
             Some(Self::Deflate)
         } else if coding.eq_ignore_ascii_case("br") {
@@ -199,7 +198,6 @@ pub(in crate::baseline_interpreter) fn decode_http(
         HttpCoding::Brotli => decode_http_brotli(input, limit, work),
     }
 }
-
 
 struct HttpInput<'input, 'work, W> {
     input: &'input [u8],
@@ -475,7 +473,10 @@ mod tests {
         let input = b"must reach the end of the compressed stream".repeat(500);
         for coding in ["gzip", "deflate", "br"] {
             let empty = encode_http(coding, &[]);
-            assert_eq!(decode_http_unmetered(coding, &empty, 0).ok(), Some(Vec::new()));
+            assert_eq!(
+                decode_http_unmetered(coding, &empty, 0).ok(),
+                Some(Vec::new())
+            );
             assert!(matches!(
                 decode_http_unmetered(coding, &[], 0),
                 Err(ZlibOperationFailure::Data { .. })
@@ -583,7 +584,9 @@ mod tests {
         let mut encoded = Vec::new();
         {
             let mut writer = brotli::CompressorWriter::with_params(&mut encoded, 4096, &params);
-            writer.write_all(&input).expect("large-window Brotli fixture");
+            writer
+                .write_all(&input)
+                .expect("large-window Brotli fixture");
         }
         // The existing node:zlib decoder deliberately keeps its wider format.
         assert_eq!(decompress(&encoded, input.len()).ok(), Some(input.clone()));

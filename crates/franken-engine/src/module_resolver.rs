@@ -2657,7 +2657,8 @@ impl ModuleReplayCapture {
             }
             state.charge(result)?;
             Ok(ModuleReplayEvent::Metadata {
-                request: request.clone(), context: context.clone(),
+                request: request.clone(),
+                context: context.clone(),
                 paths: paths.map(<[String]>::to_vec),
                 authorizations: std::mem::take(&mut state.authorizations),
                 result: result.clone(),

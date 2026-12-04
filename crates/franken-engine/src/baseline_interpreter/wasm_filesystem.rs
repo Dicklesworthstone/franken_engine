@@ -26,10 +26,13 @@ impl JsWasmOrigin {
                 request, record_id, ..
             } => (record_id.len() as u64)
                 .saturating_add(request.specifier.len() as u64)
-                .saturating_add(request.referrer.as_ref().map_or(0, |value| value.len() as u64)),
-            Self::Filesystem { canonical_root, .. } => {
-                canonical_root.as_os_str().len() as u64
-            }
+                .saturating_add(
+                    request
+                        .referrer
+                        .as_ref()
+                        .map_or(0, |value| value.len() as u64),
+                ),
+            Self::Filesystem { canonical_root, .. } => canonical_root.as_os_str().len() as u64,
         }
         .saturating_mul(8)
     }
@@ -110,7 +113,10 @@ impl InterpreterCore {
             ));
         }
         let canonical_root = self.canonical_module_root_path().ok_or_else(|| {
-            Self::wasm_load_error(resolved, "filesystem Wasm requires a configured module root")
+            Self::wasm_load_error(
+                resolved,
+                "filesystem Wasm requires a configured module root",
+            )
         })?;
         let canonical = self.canonicalize_module_candidate(resolved, Path::new(resolved))?;
         if canonical != Path::new(resolved) {
@@ -124,9 +130,14 @@ impl InterpreterCore {
         let record = self.module_state.modules.get_mut(resolved).ok_or_else(|| {
             Self::wasm_load_error(resolved, "filesystem Wasm namespace was not admitted")
         })?;
-        if record.resolved_source_hash.is_some_and(|previous| previous != content_hash) {
-            return Err(Self::wasm_load_error(resolved,
-                "filesystem Wasm source changed after its first authorized read"));
+        if record
+            .resolved_source_hash
+            .is_some_and(|previous| previous != content_hash)
+        {
+            return Err(Self::wasm_load_error(
+                resolved,
+                "filesystem Wasm source changed after its first authorized read",
+            ));
         }
         record.resolved_source_hash = Some(content_hash);
         Ok((

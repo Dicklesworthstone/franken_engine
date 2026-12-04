@@ -1062,10 +1062,7 @@ impl Ir1Op {
                     ("is_async", CanonicalValue::Bool(*is_async)),
                 ];
                 if !local_lexical_bindings.is_empty() {
-                    entries.push((
-                        "local_lexical_bindings",
-                        bindings(local_lexical_bindings),
-                    ));
+                    entries.push(("local_lexical_bindings", bindings(local_lexical_bindings)));
                 }
                 CanonicalValue::map_from_entries(entries)
             }
@@ -1115,10 +1112,7 @@ impl Ir1Op {
                     ("is_async", CanonicalValue::Bool(*is_async)),
                 ];
                 if !local_lexical_bindings.is_empty() {
-                    entries.push((
-                        "local_lexical_bindings",
-                        bindings(local_lexical_bindings),
-                    ));
+                    entries.push(("local_lexical_bindings", bindings(local_lexical_bindings)));
                 }
                 // Only arrows carry the marker so arrow-free modules keep
                 // their historical content hashes (bd-asw4m.3).

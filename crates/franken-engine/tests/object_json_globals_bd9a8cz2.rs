@@ -678,7 +678,9 @@ write(console.error('error'), console.warn('warn'), console.info('info'),
     console.group('group'), console.groupCollapsed('groupCollapsed'), console.groupEnd('groupEnd'),
     console.assert('assert'), console.clear('clear'), console.table('table'));
 "#,
-            &["true:error true:warn true:info true:debug true:trace true:dir true:dirxml true:time true:timeEnd true:timeLog true:count true:countReset true:group true:groupCollapsed true:groupEnd true:assert true:clear true:table"],
+            &[
+                "true:error true:warn true:info true:debug true:trace true:dir true:dirxml true:time true:timeEnd true:timeLog true:count true:countReset true:group true:groupCollapsed true:groupEnd true:assert true:clear true:table",
+            ],
         );
     }
 
@@ -729,7 +731,11 @@ console.warn = first;
 function replaceSpread() { calls++; console.warn = second; return ['spread']; }
 write(console.warn(...replaceSpread()), console.warn('later'), calls);
 "#,
-            &["native", "replacement:later 1", "first:spread:true second:later 2"],
+            &[
+                "native",
+                "replacement:later 1",
+                "first:spread:true second:later 2",
+            ],
         );
     }
 
@@ -759,7 +765,13 @@ argumentRan = false;
 try { console.log((argumentRan = true)); }
 catch (error) { write(error === token, argumentRan); }
 "#,
-            &["true undefined", "true true", "true:inherited", "true true", "true false"],
+            &[
+                "true undefined",
+                "true true",
+                "true:inherited",
+                "true true",
+                "true false",
+            ],
         );
     }
 
@@ -784,13 +796,19 @@ write(run({ prefix: 'shadow:', log(value) { return this.prefix + value; } }));
         ] {
             let module = lower(source);
             for mut config in configs() {
-                config.granted_capabilities.remove(&RuntimeCapability::Builtin);
+                config
+                    .granted_capabilities
+                    .remove(&RuntimeCapability::Builtin);
                 let mut core = InterpreterCore::new(config.clone(), "console-authority");
-                let result = core.execute(&module).expect("Console alone permits native logging");
+                let result = core
+                    .execute(&module)
+                    .expect("Console alone permits native logging");
                 assert_eq!(result.console_output.len(), 1);
                 assert_eq!(result.console_output[0].message, "native");
 
-                config.granted_capabilities.remove(&RuntimeCapability::Console);
+                config
+                    .granted_capabilities
+                    .remove(&RuntimeCapability::Console);
                 let mut core = InterpreterCore::new(config, "console-denial");
                 assert!(matches!(
                     core.execute(&module),
@@ -804,10 +822,8 @@ write(run({ prefix: 'shadow:', log(value) { return this.prefix + value; } }));
 
     #[test]
     fn console_native_branch_retains_static_sensitive_flow_rejection() {
-        let tree = parse_script(
-            "const secret = hostcall('random_read'); console.log(secret);",
-        )
-        .expect("sensitive console source parses");
+        let tree = parse_script("const secret = hostcall('random_read'); console.log(secret);")
+            .expect("sensitive console source parses");
         let ir0 = Ir0Module::from_syntax_tree(tree, "console_static_sensitive.js");
         let error = lower_ir0_to_ir3(
             &ir0,
@@ -842,10 +858,16 @@ write(run({ prefix: 'shadow:', log(value) { return this.prefix + value; } }));
                     .expect("unique sensitive input") as u32;
                 let mut replaced = 0;
                 for instruction in &mut module.instructions {
-                    if let Ir3Instruction::LoadStr { dst, pool_index: index } = instruction
+                    if let Ir3Instruction::LoadStr {
+                        dst,
+                        pool_index: index,
+                    } = instruction
                         && *index == pool_index
                     {
-                        *instruction = Ir3Instruction::Move { dst: *dst, src: input };
+                        *instruction = Ir3Instruction::Move {
+                            dst: *dst,
+                            src: input,
+                        };
                         replaced += 1;
                     }
                 }

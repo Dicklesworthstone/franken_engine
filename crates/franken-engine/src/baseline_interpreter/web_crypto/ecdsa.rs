@@ -82,18 +82,21 @@ impl InterpreterCore {
         scratch: &mut u64,
     ) -> Result<(), InterpreterError> {
         if !algorithm.is_object_like() {
-            return Err(key_type_error("an EC algorithm dictionary with a namedCurve"));
+            return Err(key_type_error(
+                "an EC algorithm dictionary with a namedCurve",
+            ));
         }
         let curve = self.web_crypto_key_property(module, algorithm, "namedCurve")?;
         if matches!(curve, Value::Undefined) {
-            return Err(key_type_error("an EC algorithm dictionary with a namedCurve"));
+            return Err(key_type_error(
+                "an EC algorithm dictionary with a namedCurve",
+            ));
         }
         let curve = self.web_crypto_key_string(module, curve, scratch)?;
         if curve.as_str() != Some("P-256") {
-            return Err(self.web_crypto_dom_error(
-                "NotSupportedError",
-                "Only the P-256 curve is supported",
-            ));
+            return Err(
+                self.web_crypto_dom_error("NotSupportedError", "Only the P-256 curve is supported")
+            );
         }
         Ok(())
     }
@@ -155,7 +158,11 @@ impl InterpreterCore {
         usages: u8,
     ) -> Result<(Value, Label), InterpreterError> {
         self.web_crypto_validate_p256_usages(algorithm, key_type, usages)?;
-        let expected = if key_type == WebCryptoKeyType::Private { 32 } else { 65 };
+        let expected = if key_type == WebCryptoKeyType::Private {
+            32
+        } else {
+            65
+        };
         if material.len() != expected {
             return Err(self.web_crypto_dom_error("DataError", "Invalid P-256 key material"));
         }
@@ -340,7 +347,10 @@ impl InterpreterCore {
             let outcome = self.perform_random_read_effect(32).map(Zeroizing::new);
             self.json_charge_work()?;
             let private = outcome.map_err(|_| {
-                self.web_crypto_dom_error("OperationError", "Cryptographic random source unavailable")
+                self.web_crypto_dom_error(
+                    "OperationError",
+                    "Cryptographic random source unavailable",
+                )
             })?;
             if private.len() != 32 {
                 return Err(
@@ -350,7 +360,13 @@ impl InterpreterCore {
             // Sampling the scalar, rather than reducing random bytes modulo
             // the order, avoids bias. Every rejected draw remains journaled.
             if let Ok(secret) = P256SecretKey::from_slice(&private) {
-                let public = Zeroizing::new(secret.public_key().to_encoded_point(false).as_bytes().to_vec());
+                let public = Zeroizing::new(
+                    secret
+                        .public_key()
+                        .to_encoded_point(false)
+                        .as_bytes()
+                        .to_vec(),
+                );
                 self.json_charge_work()?;
                 generated = Some((private, public));
                 break;
@@ -438,9 +454,9 @@ impl InterpreterCore {
             })?;
             // PrehashSigner uses RFC 6979 and performs the required digest
             // truncation. Signing consumes no live entropy or second hash.
-            let signature: P256Signature = private.sign_prehash(&digest).map_err(|_| {
-                self.web_crypto_dom_error("OperationError", "P-256 signing failed")
-            })?;
+            let signature: P256Signature = private
+                .sign_prehash(&digest)
+                .map_err(|_| self.web_crypto_dom_error("OperationError", "P-256 signing failed"))?;
             let bytes = Zeroizing::new(signature.to_bytes());
             self.json_charge_work()?;
             self.web_crypto_output_buffer(bytes.as_slice(), &label)?
@@ -459,9 +475,10 @@ impl InterpreterCore {
         if !matches!(
             algorithm,
             WebCryptoKeyAlgorithm::EcdsaP256 | WebCryptoKeyAlgorithm::EcdhP256
-        )
-            || !matches!(key_type, WebCryptoKeyType::Public | WebCryptoKeyType::Private)
-        {
+        ) || !matches!(
+            key_type,
+            WebCryptoKeyType::Public | WebCryptoKeyType::Private
+        ) {
             return Err(self.web_crypto_dom_error("OperationError", "Invalid native P-256 key"));
         }
         if !extractable {
@@ -504,7 +521,13 @@ impl InterpreterCore {
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&point.as_bytes()[33..]),
         );
         self.json_charge_work()?;
-        Ok(EcdsaExportJwk { x, y, private, usages, extractable })
+        Ok(EcdsaExportJwk {
+            x,
+            y,
+            private,
+            usages,
+            extractable,
+        })
     }
 
     pub(super) fn web_crypto_p256_export_bytes(
@@ -567,9 +590,18 @@ impl InterpreterCore {
                 let public = P256PublicKey::from_sec1_bytes(&material).map_err(|_| {
                     self.web_crypto_dom_error("OperationError", "Invalid native P-256 public key")
                 })?;
-                Zeroizing::new(public.to_public_key_der().map_err(|_| {
-                    self.web_crypto_dom_error("OperationError", "P-256 public key export failed")
-                })?.as_bytes().to_vec())
+                Zeroizing::new(
+                    public
+                        .to_public_key_der()
+                        .map_err(|_| {
+                            self.web_crypto_dom_error(
+                                "OperationError",
+                                "P-256 public key export failed",
+                            )
+                        })?
+                        .as_bytes()
+                        .to_vec(),
+                )
             }
             "pkcs8" => {
                 let private = P256SecretKey::from_slice(&material).map_err(|_| {
@@ -762,7 +794,6 @@ fn export_p256_pkcs8(secret: &P256SecretKey) -> Result<Zeroizing<Vec<u8>>, ()> {
     encode().map_err(|_| ())
 }
 
-
 #[cfg(test)]
 mod pkcs8_tests {
     use super::*;
@@ -833,11 +864,7 @@ mod pkcs8_tests {
         // version and scalar occupy 37 bytes, the explicit curve field 12,
         // and the explicit public point 70.
         assert_eq!(body.len(), 119);
-        for optional_fields in [
-            Vec::new(),
-            body[37..49].to_vec(),
-            body[49..].to_vec(),
-        ] {
+        for optional_fields in [Vec::new(), body[37..49].to_vec(), body[49..].to_vec()] {
             let mut candidate = body[..37].to_vec();
             candidate.extend_from_slice(&optional_fields);
             let imported = import_p256_pkcs8(&with_inner_body(&candidate))

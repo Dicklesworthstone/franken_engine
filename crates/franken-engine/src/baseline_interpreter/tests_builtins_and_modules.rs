@@ -2056,7 +2056,11 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
             core.write_reg(1, Value::Int(0)).unwrap();
             core.write_reg(2, Value::Object(buffer)).unwrap();
             core.sync_estimated_memory_bytes().unwrap();
-            let frame = (core.register_base, core.register_width, core.call_stack.len());
+            let frame = (
+                core.register_base,
+                core.register_width,
+                core.call_stack.len(),
+            );
 
             let outcome = core.buffer_write_integer(
                 &module,
@@ -2096,7 +2100,11 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
                 }
             );
             assert_eq!(
-                (core.register_base, core.register_width, core.call_stack.len()),
+                (
+                    core.register_base,
+                    core.register_width,
+                    core.call_stack.len()
+                ),
                 frame
             );
             assert_eq!(core.read_reg(0).unwrap(), Value::Object(input));

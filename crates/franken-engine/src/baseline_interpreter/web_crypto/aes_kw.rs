@@ -26,7 +26,10 @@ impl InterpreterCore {
         let output_length = crypto_key_wrap::aes_kw_output_length(data.len(), unwrap)
             .map_err(|error| self.web_crypto_aes_kw_error(error))?;
         let material = self.web_crypto_key_material_snapshot(key, scratch)?;
-        self.reserve_web_crypto_key_temporary(scratch, (output_length as u64).saturating_add(2048))?;
+        self.reserve_web_crypto_key_temporary(
+            scratch,
+            (output_length as u64).saturating_add(2048),
+        )?;
         if !unwrap {
             let label = self.json_parse_context_label()?;
             self.check_temporary_memory_budget(

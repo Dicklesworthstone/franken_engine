@@ -2816,8 +2816,8 @@ impl InterpreterCore {
             });
         }
         let storage = init.collection.as_ref().map(|iterator| iterator.storage);
-        let handle = self.alloc_iterator(RuntimeIteratorState::ForOf(Box::new(
-            RuntimeForOfState {
+        let handle =
+            self.alloc_iterator(RuntimeIteratorState::ForOf(Box::new(RuntimeForOfState {
                 values: init.values,
                 next_index: 0,
                 array: init.array,
@@ -2831,8 +2831,7 @@ impl InterpreterCore {
                 closed: false,
                 return_called: false,
                 trace_index,
-            },
-        )))?;
+            })))?;
         if let Some(storage) = storage {
             self.collection_iterators
                 .entry(storage)

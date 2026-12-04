@@ -66,8 +66,7 @@ impl InterpreterCore {
                     return Ok(());
                 }
                 let retained_bytes = Self::module_local_binding_export_bytes(&name);
-                let index_bytes =
-                    MEMORY_ESTIMATE_MAP_ENTRY_BYTES.saturating_add(retained_bytes);
+                let index_bytes = MEMORY_ESTIMATE_MAP_ENTRY_BYTES.saturating_add(retained_bytes);
                 self.json_reserve_temporary(index_bytes)?;
                 if let Err(error) = self.apply_memory_component_delta(0, retained_bytes) {
                     self.json_release_temporary(index_bytes);
@@ -115,12 +114,7 @@ impl InterpreterCore {
         let saved_abrupt = self.pending_exception.is_some() || self.pending_return.is_some();
         self.suspend_current_abrupt_completion()?;
         let saved_finally_entry = self.pending_finally_entry.take();
-        let read = self.iterator_protocol_property(
-            Some(program),
-            holder,
-            key,
-            receiver.clone(),
-        );
+        let read = self.iterator_protocol_property(Some(program), holder, key, receiver.clone());
         self.pending_finally_entry = saved_finally_entry;
         let outcome = match read {
             Ok(value) => Ok(value),
@@ -196,14 +190,13 @@ impl InterpreterCore {
             return Ok(());
         }
         let namespace = record.namespace_object;
-        let snapshot_bytes = Self::estimate_value_bytes(export_value).saturating_add(
-            Self::saturating_sum(
+        let snapshot_bytes =
+            Self::estimate_value_bytes(export_value).saturating_add(Self::saturating_sum(
                 record
                     .cjs_export_names
                     .iter()
                     .map(Self::module_local_binding_export_bytes),
-            ),
-        );
+            ));
         let program = record.compiled_module.clone().ok_or_else(|| {
             InterpreterError::ModuleEvaluationFailed {
                 specifier: specifier.to_string(),
@@ -253,12 +246,7 @@ impl InterpreterCore {
                         .proxy_target_descriptor_fields(Some(&program), holder, &key, 0)?
                         .is_some();
                     let value = if own {
-                        self.cjs_callable_export_value(
-                            &program,
-                            holder,
-                            &key,
-                            &export_value,
-                        )?
+                        self.cjs_callable_export_value(&program, holder, &key, &export_value)?
                     } else {
                         Value::Undefined
                     };

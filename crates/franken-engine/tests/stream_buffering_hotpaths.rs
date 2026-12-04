@@ -63,7 +63,9 @@ fn buffered_writes_preserve_callbacks_backpressure_and_finish_order() {
 #[test]
 fn stream_buffer_limits_validate_and_defaults_are_shared_by_cjs_aliases() {
     assert_eq!(
-        console_lines(include_str!("fixtures/stream_buffering/high_water_marks.js")),
+        console_lines(include_str!(
+            "fixtures/stream_buffering/high_water_marks.js"
+        )),
         "buffer-limits 162 0 true true\nfailed-construction 0"
     );
 }
@@ -85,7 +87,9 @@ existing.destroy(); current.destroy();
     assert_eq!(console_lines(source), "9 4 4 9 true");
     // A new interpreter realm must not inherit the previous module's defaults.
     assert_eq!(
-        console_lines("const stream = require('stream'); console.log(stream.getDefaultHighWaterMark(false), stream.getDefaultHighWaterMark(true));"),
+        console_lines(
+            "const stream = require('stream'); console.log(stream.getDefaultHighWaterMark(false), stream.getDefaultHighWaterMark(true));"
+        ),
         "65536 16"
     );
 }

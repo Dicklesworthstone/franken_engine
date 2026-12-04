@@ -649,14 +649,26 @@ fn compact_tier1_number_comparisons_and_bitwise_match_tier_r() {
             let (baseline, reference) = run(false);
             assert_eq!(result.value, expected, "{opcode:?}");
             assert_eq!(result.value, reference.value);
-            assert_eq!(result.label, if secret { Label::Secret } else { Label::Public });
+            assert_eq!(
+                result.label,
+                if secret { Label::Secret } else { Label::Public }
+            );
             assert_eq!(result.label, reference.label);
-            assert_eq!(compact.tier_i_specialized_instructions_executed, u64::from(!secret));
+            assert_eq!(
+                compact.tier_i_specialized_instructions_executed,
+                u64::from(!secret)
+            );
             assert_eq!(compact.registers.value, baseline.registers.value);
             assert_eq!(compact.register_labels, baseline.register_labels);
             assert_eq!(compact.seed_epoch, baseline.seed_epoch);
-            assert_eq!(compact.instructions_executed, baseline.instructions_executed);
-            assert_eq!(compact.estimated_memory_bytes(), baseline.estimated_memory_bytes());
+            assert_eq!(
+                compact.instructions_executed,
+                baseline.instructions_executed
+            );
+            assert_eq!(
+                compact.estimated_memory_bytes(),
+                baseline.estimated_memory_bytes()
+            );
         }
     }
 }

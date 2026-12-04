@@ -393,11 +393,13 @@ fn element_drop_is_idempotent_instance_local_and_keeps_copied_references() {
     first.call_export("f", &args([0, 0, 0])).unwrap();
     assert!(matches!(
         first.call_export("f", &args([1, 0, 1])),
-        Err(WasmNumericVmError::State(WasmStateError::ElementSourceOutOfBounds {
-            length: 1,
-            element_count: 0,
-            ..
-        }))
+        Err(WasmNumericVmError::State(
+            WasmStateError::ElementSourceOutOfBounds {
+                length: 1,
+                element_count: 0,
+                ..
+            }
+        ))
     ));
     assert_eq!(
         first
@@ -424,11 +426,13 @@ fn all_active_and_declarative_encodings_are_dropped_before_guest_execution() {
         let before = instance.table_export("u").unwrap().to_vec();
         assert!(matches!(
             instance.call_export("f", &args([0, 0, 1])),
-            Err(WasmNumericVmError::State(WasmStateError::ElementSourceOutOfBounds {
-                length: 1,
-                element_count: 0,
-                ..
-            }))
+            Err(WasmNumericVmError::State(
+                WasmStateError::ElementSourceOutOfBounds {
+                    length: 1,
+                    element_count: 0,
+                    ..
+                }
+            ))
         ));
         assert_eq!(instance.table_export("u").unwrap(), before);
         instance.call_export("f", &args([6, 0, 0])).unwrap();
@@ -465,12 +469,14 @@ fn table_init_checks_source_and_destination_extents_before_writes() {
     instance.call_export("f", &args([6, 3, 0])).unwrap();
     assert!(matches!(
         instance.call_export("f", &args([0, 2, 2])),
-        Err(WasmNumericVmError::State(WasmStateError::ElementSourceOutOfBounds {
-            element: 0,
-            offset: 2,
-            length: 2,
-            element_count: 3,
-        }))
+        Err(WasmNumericVmError::State(
+            WasmStateError::ElementSourceOutOfBounds {
+                element: 0,
+                offset: 2,
+                length: 2,
+                element_count: 3,
+            }
+        ))
     ));
 }
 

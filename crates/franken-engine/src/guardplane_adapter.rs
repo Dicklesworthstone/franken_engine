@@ -833,7 +833,11 @@ impl GuardplaneAdapter {
         );
         let unified_action = if state.guardrail_update_failed {
             HookAction::Terminate("unified guardrail update previously failed closed".to_string())
-        } else if !state.unified_guardrail_registry.blocked_actions().is_empty() {
+        } else if !state
+            .unified_guardrail_registry
+            .blocked_actions()
+            .is_empty()
+        {
             HookAction::Terminate("unified guardrails triggered".to_string())
         } else {
             HookAction::Allow
@@ -1348,10 +1352,7 @@ mod tests {
                 HookAction::Allow,
             );
             assert_eq!(
-                adapter.revalidate_import(
-                    &test_hook_context(instruction),
-                    "./dependency.mjs",
-                ),
+                adapter.revalidate_import(&test_hook_context(instruction), "./dependency.mjs",),
                 HookAction::Allow,
             );
         }
@@ -1406,10 +1407,7 @@ mod tests {
             StoppingThreshold::try_from_log_millionths(1_000_000)
                 .expect("positive stopping threshold"),
             ExpectedLossMatrix::new(
-                BTreeMap::from([
-                    ("Allow".to_string(), 0),
-                    ("Terminate".to_string(), MILLION),
-                ]),
+                BTreeMap::from([("Allow".to_string(), 0), ("Terminate".to_string(), MILLION)]),
                 UNIFIED_ACTION_BLOCK_THRESHOLD_MILLIONTHS,
             ),
             SecurityEpoch::from_raw(1),

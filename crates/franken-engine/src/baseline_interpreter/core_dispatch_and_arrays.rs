@@ -6419,9 +6419,11 @@ impl InterpreterCore {
                                 && !record.local_export_bindings.contains_key(&key.1)
                                 && (record.linkage_opaque
                                     || record.cjs_module_object.is_some()
-                                    || matches!(record.status,
+                                    || matches!(
+                                        record.status,
                                         ModuleRuntimeStatus::Unlinked { commonjs: true }
-                                        | ModuleRuntimeStatus::Linked { commonjs: true }))
+                                            | ModuleRuntimeStatus::Linked { commonjs: true }
+                                    ))
                         })
                     {
                         ready = false;

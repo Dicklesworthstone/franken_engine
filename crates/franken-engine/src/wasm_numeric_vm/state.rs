@@ -1124,7 +1124,6 @@ impl WasmOwnedNumericInstance {
     }
 }
 
-
 fn constant_offset(
     reader: &mut ByteReader<'_>,
     limits: &WasmNumericLimits,

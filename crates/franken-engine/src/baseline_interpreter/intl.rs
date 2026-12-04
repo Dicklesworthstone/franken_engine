@@ -1472,7 +1472,12 @@ impl InterpreterCore {
             .unwrap_or(1);
         let mut retained = 0;
         let outcome = (|| {
-            let mut precision = [Value::Undefined, Value::Undefined, Value::Undefined, Value::Undefined];
+            let mut precision = [
+                Value::Undefined,
+                Value::Undefined,
+                Value::Undefined,
+                Value::Undefined,
+            ];
             // Values returned by earlier getters remain native locals while
             // subsequent getters run. Admit their payloads and prevent a
             // nested collection from losing these temporarily held objects.
@@ -1522,21 +1527,36 @@ impl InterpreterCore {
                 )?
                 .is_some_and(|name| name == "stripIfInteger");
             if priority.is_some_and(|priority| priority != "auto") {
-                return Err(Self::intl_refusal(SERVICE, "roundingPriority other than auto".to_string()));
+                return Err(Self::intl_refusal(
+                    SERVICE,
+                    "roundingPriority other than auto".to_string(),
+                ));
             }
-            let [minimum_fraction, maximum_fraction, minimum_significant, maximum_significant] =
-                precision;
+            let [
+                minimum_fraction,
+                maximum_fraction,
+                minimum_significant,
+                maximum_significant,
+            ] = precision;
             if !matches!(minimum_significant, Value::Undefined)
                 || !matches!(maximum_significant, Value::Undefined)
             {
                 let minimum = self
                     .intl_number_option_value(
-                        module, minimum_significant, "minimumSignificantDigits", 1, 21,
+                        module,
+                        minimum_significant,
+                        "minimumSignificantDigits",
+                        1,
+                        21,
                     )?
                     .unwrap_or(1);
                 let maximum = self
                     .intl_number_option_value(
-                        module, maximum_significant, "maximumSignificantDigits", minimum, 21,
+                        module,
+                        maximum_significant,
+                        "maximumSignificantDigits",
+                        minimum,
+                        21,
                     )?
                     .unwrap_or(21);
                 parsed.significant_digits = Some((minimum, maximum));
@@ -1548,10 +1568,18 @@ impl InterpreterCore {
                 }
             } else {
                 parsed.minimum_fraction_digits = self.intl_number_option_value(
-                    module, minimum_fraction, "minimumFractionDigits", 0, 100,
+                    module,
+                    minimum_fraction,
+                    "minimumFractionDigits",
+                    0,
+                    100,
                 )?;
                 parsed.maximum_fraction_digits = self.intl_number_option_value(
-                    module, maximum_fraction, "maximumFractionDigits", 0, 100,
+                    module,
+                    maximum_fraction,
+                    "maximumFractionDigits",
+                    0,
+                    100,
                 )?;
             }
             Ok(())
@@ -1611,7 +1639,11 @@ impl InterpreterCore {
             });
         }
         for (key, allowed, default) in [
-            ("currencyDisplay", &["code", "symbol", "narrowSymbol", "name"][..], "symbol"),
+            (
+                "currencyDisplay",
+                &["code", "symbol", "narrowSymbol", "name"][..],
+                "symbol",
+            ),
             ("currencySign", &["standard", "accounting"][..], "standard"),
         ] {
             if self
@@ -1624,7 +1656,13 @@ impl InterpreterCore {
         if !matches!(self.intl_option(module, options, "unit")?, Value::Undefined) {
             return Err(Self::intl_refusal(SERVICE, "option unit".to_string()));
         }
-        self.intl_string_option(module, options, "unitDisplay", &["short", "narrow", "long"], SERVICE)?;
+        self.intl_string_option(
+            module,
+            options,
+            "unitDisplay",
+            &["short", "narrow", "long"],
+            SERVICE,
+        )?;
         let locale_style = match style.as_str() {
             "decimal" => number_locale::NumberLocaleStyle::Decimal,
             "percent" => number_locale::NumberLocaleStyle::Percent,
@@ -1649,7 +1687,10 @@ impl InterpreterCore {
             )?
             .is_some_and(|notation| notation != "standard")
         {
-            return Err(Self::intl_refusal(SERVICE, "non-standard notation".to_string()));
+            return Err(Self::intl_refusal(
+                SERVICE,
+                "non-standard notation".to_string(),
+            ));
         }
         let mut parsed = number_locale::NumberLocaleOptions {
             style: locale_style,
@@ -1659,7 +1700,13 @@ impl InterpreterCore {
         let locale = requested.unwrap_or_else(|| "en-US".to_string());
         let (minimum, maximum) = number_locale::resolved_fraction_digits(Some(&locale), &parsed)
             .map_err(Self::intl_number_error)?;
-        self.intl_string_option(module, options, "compactDisplay", &["short", "long"], SERVICE)?;
+        self.intl_string_option(
+            module,
+            options,
+            "compactDisplay",
+            &["short", "long"],
+            SERVICE,
+        )?;
         let grouping = self.intl_option(module, options, "useGrouping")?;
         // ES2023 GetBooleanOrStringNumberFormatOption: true is "always", any
         // falsy value (0, "", null, NaN) false, the strings "true" and
@@ -1707,7 +1754,10 @@ impl InterpreterCore {
             resolved.push(("currencyDisplay", Value::str("symbol")));
             resolved.push(("currencySign", Value::str("standard")));
         }
-        resolved.push(("minimumIntegerDigits", Value::Int(i64::from(parsed.minimum_integer_digits))));
+        resolved.push((
+            "minimumIntegerDigits",
+            Value::Int(i64::from(parsed.minimum_integer_digits)),
+        ));
         match parsed.significant_digits {
             Some((minimum_significant, maximum_significant)) => resolved.extend([
                 (
@@ -1728,14 +1778,20 @@ impl InterpreterCore {
             ("useGrouping", use_grouping),
             ("notation", Value::str("standard")),
             ("signDisplay", Value::str(parsed.sign_display.name())),
-            ("roundingIncrement", Value::Int(i64::from(parsed.rounding_increment))),
+            (
+                "roundingIncrement",
+                Value::Int(i64::from(parsed.rounding_increment)),
+            ),
             ("roundingMode", Value::str(parsed.rounding_mode.name())),
             ("roundingPriority", Value::str("auto")),
-            ("trailingZeroDisplay", Value::str(if parsed.strip_trailing_zeros_if_integer {
-                "stripIfInteger"
-            } else {
-                "auto"
-            })),
+            (
+                "trailingZeroDisplay",
+                Value::str(if parsed.strip_trailing_zeros_if_integer {
+                    "stripIfInteger"
+                } else {
+                    "auto"
+                }),
+            ),
         ]);
         Ok(resolved)
     }
@@ -2026,7 +2082,8 @@ impl InterpreterCore {
             let Some(value) = value else { continue };
             let keep = match key {
                 "hc" => {
-                    value == cycle.name() && (has_hour || (hour12.is_none() && hour_cycle.is_none()))
+                    value == cycle.name()
+                        && (has_hour || (hour12.is_none() && hour_cycle.is_none()))
                 }
                 "ca" => value == "gregory",
                 "nu" => value == "latn",
@@ -2106,7 +2163,9 @@ impl InterpreterCore {
             // Direct Date methods retain the bounded provider's existing
             // regional layout checks. Remove extensions and private use
             // before asking that layout to format the civil fields.
-            let base_end = locale.as_bytes().windows(3)
+            let base_end = locale
+                .as_bytes()
+                .windows(3)
                 .position(|part| part[0] == b'-' && part[2] == b'-')
                 .unwrap_or(locale.len());
             let provider = &locale[..base_end];

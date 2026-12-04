@@ -42,13 +42,16 @@ fn exports_object(expression: &Expression) -> bool {
 
 fn static_member_name(expression: &Expression) -> Option<&Expression> {
     match expression {
-        Expression::Member { object, property, computed, .. }
-            if exports_object(object)
-                && matches!(
-                    (&**property, computed),
-                    (Expression::Identifier(_), false)
-                        | (Expression::StringLiteral(_), true)
-                ) =>
+        Expression::Member {
+            object,
+            property,
+            computed,
+            ..
+        } if exports_object(object)
+            && matches!(
+                (&**property, computed),
+                (Expression::Identifier(_), false) | (Expression::StringLiteral(_), true)
+            ) =>
         {
             Some(property)
         }
@@ -57,7 +60,10 @@ fn static_member_name(expression: &Expression) -> Option<&Expression> {
 }
 
 fn data_descriptor_name(expression: &Expression) -> Option<&Expression> {
-    let Expression::Call { callee, arguments, .. } = expression else {
+    let Expression::Call {
+        callee, arguments, ..
+    } = expression
+    else {
         return None;
     };
     if !matches!(

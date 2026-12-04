@@ -672,8 +672,10 @@ console.log('public-control');
             )));
             for label in [Label::Public, Label::Secret] {
                 let mut core = InterpreterCore::new(config.clone(), "classified-iterable-input");
-                core.seed_register(input_register, Value::Bool(true)).unwrap();
-                core.set_register_label(input_register, label.clone()).unwrap();
+                core.seed_register(input_register, Value::Bool(true))
+                    .unwrap();
+                core.set_register_label(input_register, label.clone())
+                    .unwrap();
                 let outcome = core.execute(&module);
                 if label == Label::Public {
                     outcome.expect("public iterator selection permits its callback");

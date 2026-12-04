@@ -163,11 +163,16 @@ fn raw_binary_hashes_replay_exactly_and_refuse_changed_bytes_before_execution() 
         engine.set_expected_imported_module_hashes(first.imported_module_hashes.clone());
         let replayed = engine.execute(&package).expect("exact binary replay");
         assert_eq!(lines(&first), lines(&replayed));
-        assert_eq!(first.imported_module_hashes, replayed.imported_module_hashes);
+        assert_eq!(
+            first.imported_module_hashes,
+            replayed.imported_module_hashes
+        );
         fs::write(root.join("counter.wasm"), counter_binary(1)).expect("changed binary");
         let error = engine.execute(&package).expect_err("changed input refused");
         assert!(
-            error.to_string().contains("module integrity content mismatch"),
+            error
+                .to_string()
+                .contains("module integrity content mismatch"),
             "{lane:?}: {error}"
         );
         assert!(engine.last_failed_console_output().is_empty());
@@ -185,8 +190,13 @@ fn missing_module_authority_refuses_the_file_before_binary_input_capture() {
     package.capabilities.retain(|value| value != "module_load");
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         let mut engine = engine(lane);
-        let error = engine.execute(&package).expect_err("ModuleLoad is required");
-        assert!(error.to_string().contains("module_load"), "{lane:?}: {error}");
+        let error = engine
+            .execute(&package)
+            .expect_err("ModuleLoad is required");
+        assert!(
+            error.to_string().contains("module_load"),
+            "{lane:?}: {error}"
+        );
         assert!(engine.last_failed_console_output().is_empty());
         if let Some(context) = engine.last_failed_execution_replay_context() {
             assert!(!context.imported_module_hashes.contains_key("counter.wasm"));
@@ -212,7 +222,9 @@ console.log(first.bump(1));
 "#,
     );
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
-        let result = engine(lane).execute(&package).expect("format rejection caught");
+        let result = engine(lane)
+            .execute(&package)
+            .expect("format rejection caught");
         assert_eq!(lines(&result), ["true", "129"]);
         let mut cjs = package.clone();
         cjs.source = "require('./counter.wasm'); console.log('unreachable');".into();
@@ -223,8 +235,13 @@ console.log(first.bump(1));
             ..OrchestratorConfig::default()
         })
         .expect("CommonJS engine");
-        let error = engine.execute(&cjs).expect_err("require cannot execute Wasm");
-        assert!(error.to_string().contains("ESM import"), "{lane:?}: {error}");
+        let error = engine
+            .execute(&cjs)
+            .expect_err("require cannot execute Wasm");
+        assert!(
+            error.to_string().contains("ESM import"),
+            "{lane:?}: {error}"
+        );
         assert!(engine.last_failed_console_output().is_empty());
     }
 }
@@ -256,12 +273,22 @@ fn binary_reads_obey_the_source_byte_limit_and_malformed_modules_fail_closed() {
         custom.resize(1024, 0xff);
         section(&mut large, 0, &custom);
         fs::write(root.join("counter.wasm"), large).expect("large binary");
-        let error = engine.execute(&package).expect_err("oversized source refused");
-        assert!(error.to_string().contains("source-byte budget"), "{lane:?}: {error}");
+        let error = engine
+            .execute(&package)
+            .expect_err("oversized source refused");
+        assert!(
+            error.to_string().contains("source-byte budget"),
+            "{lane:?}: {error}"
+        );
         assert!(engine.last_failed_console_output().is_empty());
         fs::write(root.join("counter.wasm"), b"not a wasm module").expect("malformed binary");
-        let error = engine.execute(&package).expect_err("invalid binary refused");
-        assert!(error.to_string().contains("numeric Wasm module refused"), "{lane:?}: {error}");
+        let error = engine
+            .execute(&package)
+            .expect_err("invalid binary refused");
+        assert!(
+            error.to_string().contains("numeric Wasm module refused"),
+            "{lane:?}: {error}"
+        );
         assert!(engine.last_failed_console_output().is_empty());
     }
 }
@@ -287,7 +314,9 @@ import * as alias from './alias.wasm';
 console.log(first === alias, first.bump(1), alias.bump(1));
 "#,
         );
-        let result = engine(lane).execute(&allowed).expect("canonical in-root alias");
+        let result = engine(lane)
+            .execute(&allowed)
+            .expect("canonical in-root alias");
         assert_eq!(lines(&result), ["true 129 130"]);
         assert!(result.imported_module_hashes.contains_key("counter.wasm"));
         assert!(!result.imported_module_hashes.contains_key("alias.wasm"));
@@ -329,11 +358,8 @@ fn an_installed_resolver_never_falls_back_to_an_adjacent_wasm_file() {
         )
         .expect("captured entry");
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
-        let installed = ExecutionModuleResolver::new(
-            entry_path,
-            resolver.clone(),
-            Arc::new(AllowAllPolicy),
-        );
+        let installed =
+            ExecutionModuleResolver::new(entry_path, resolver.clone(), Arc::new(AllowAllPolicy));
         let mut engine = engine(lane);
         assert!(
             engine
@@ -370,8 +396,15 @@ console.log(again.bump(3));
     let run = cli(
         &root,
         &[
-            "run", "--input", "main.mjs", "--goal", "module",
-            "--extension-id", "filesystem-wasm-cli", "--out", "run.json",
+            "run",
+            "--input",
+            "main.mjs",
+            "--goal",
+            "module",
+            "--extension-id",
+            "filesystem-wasm-cli",
+            "--out",
+            "run.json",
         ],
     );
     assert!(

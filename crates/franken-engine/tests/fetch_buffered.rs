@@ -438,7 +438,6 @@ fn integrity_match_and_mismatch_keep_response_provenance_at_console_sinks() {
     }
 }
 
-
 fn encode_fetch_fixture(coding: &str, body: &[u8]) -> Vec<u8> {
     use std::io::Write;
 
@@ -604,8 +603,7 @@ fn supported_content_coding_layers_decode_in_reverse_order_and_gzip_members_conc
     // across transfer chunks to exercise that ordering through the shared parser.
     let encoded = encode_fetch_fixture("gzip", b"chunked");
     let mut chunked =
-        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\r\n"
-            .to_vec();
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\r\n".to_vec();
     for part in [&encoded[..3], &encoded[3..]] {
         chunked.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
         chunked.extend_from_slice(part);
@@ -623,7 +621,11 @@ fn supported_content_coding_layers_decode_in_reverse_order_and_gzip_members_conc
 #[test]
 fn an_unknown_content_coding_preserves_the_entire_original_representation() {
     let encoded = encode_fetch_fixture("gzip", b"abc");
-    let expected = encoded.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
+    let expected = encoded
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
     for codings in ["unknown", "gzip, unknown", "unknown, gzip", "identity"] {
         let run = run_case(
             "fetch('http://example.test/unknown').then(r => r.bytes())\
@@ -654,10 +656,7 @@ fn compressed_empty_and_null_bodies_keep_distinct_consumption_semantics() {
             "fetch('http://example.test/null', {{method: '{method}'}}).then(async r => \
              console.log((await r.bytes()).length, r.bodyUsed, (await r.text()).length, r.bodyUsed));"
         );
-        let run = run_case(
-            &source,
-            response(status, "Content-Encoding: gzip\r\n", b""),
-        );
+        let run = run_case(&source, response(status, "Content-Encoding: gzip\r\n", b""));
         assert_eq!(messages(&run), ["0 false 0 false"], "{status} {method}");
         one_recorded_request(&run);
     }
@@ -674,7 +673,11 @@ fn followed_redirects_ignore_intermediate_content_codings_before_final_decoding_
     let run = run_module(
         &lower(&source),
         Reply::Sequence(vec![
-            response(302, "Location: /final\r\nContent-Encoding: gzip\r\n", b"not gzip"),
+            response(
+                302,
+                "Location: /final\r\nContent-Encoding: gzip\r\n",
+                b"not gzip",
+            ),
             response(200, "Content-Encoding: br\r\n", &encoded),
         ]),
         redirect_config(),
@@ -700,7 +703,14 @@ fn corrupt_or_truncated_supported_codings_reject_before_exposing_a_response() {
     for coding in ["gzip", "deflate", "deflate-raw", "br"] {
         let mut encoded = encode_fetch_fixture(coding, b"verified body");
         encoded.pop();
-        cases.push((if coding == "deflate-raw" { "deflate" } else { coding }, encoded));
+        cases.push((
+            if coding == "deflate-raw" {
+                "deflate"
+            } else {
+                coding
+            },
+            encoded,
+        ));
     }
     let mut bad_adler = encode_fetch_fixture("deflate", b"verified body");
     *bad_adler.last_mut().unwrap() ^= 1;
@@ -724,7 +734,11 @@ fn corrupt_or_truncated_supported_codings_reject_before_exposing_a_response() {
     let manual = run_case(
         "fetch('http://example.test/manual', {redirect: 'manual'})\
          .then(() => console.log('exposed'), error => console.log(error.name));",
-        response(302, "Location: /unused\r\nContent-Encoding: gzip\r\n", b"not gzip"),
+        response(
+            302,
+            "Location: /unused\r\nContent-Encoding: gzip\r\n",
+            b"not gzip",
+        ),
     );
     assert_eq!(messages(&manual), ["TypeError"]);
     one_recorded_request(&manual);
@@ -786,17 +800,32 @@ fn decompression_capacity_and_configured_work_and_memory_limits_remain_host_fail
     memory_config.max_total_memory_bytes = 20 * 1024 * 1024;
     let control = run_module(
         &lower("fetch('http://example.test/small').then(r => r.text()).then(console.log);"),
-        response(200, "Content-Encoding: gzip\r\n", &encode_fetch_fixture("gzip", b"abc")),
+        response(
+            200,
+            "Content-Encoding: gzip\r\n",
+            &encode_fetch_fixture("gzip", b"abc"),
+        ),
         memory_config.clone(),
     );
-    assert_eq!(messages(&control), ["abc"], "the bounded flate workspace fits");
+    assert_eq!(
+        messages(&control),
+        ["abc"],
+        "the bounded flate workspace fits"
+    );
     let run = run_module(
         &module,
-        response(200, "Content-Encoding: br\r\n", &encode_fetch_fixture("br", b"abc")),
+        response(
+            200,
+            "Content-Encoding: br\r\n",
+            &encode_fetch_fixture("br", b"abc"),
+        ),
         memory_config,
     );
     assert!(
-        matches!(&run.result, Err(InterpreterError::MemoryBudgetExceeded { .. })),
+        matches!(
+            &run.result,
+            Err(InterpreterError::MemoryBudgetExceeded { .. })
+        ),
         "Brotli workspace must be admitted before construction: {:?}",
         run.result
     );
@@ -807,7 +836,11 @@ fn decompression_capacity_and_configured_work_and_memory_limits_remain_host_fail
     work_config.instruction_budget = 5_000;
     let control = run_module(
         &lower("fetch('http://example.test/small').then(r => r.text()).then(console.log);"),
-        response(200, "Content-Encoding: gzip\r\n", &encode_fetch_fixture("gzip", b"abc")),
+        response(
+            200,
+            "Content-Encoding: gzip\r\n",
+            &encode_fetch_fixture("gzip", b"abc"),
+        ),
         work_config.clone(),
     );
     assert_eq!(messages(&control), ["abc"]);

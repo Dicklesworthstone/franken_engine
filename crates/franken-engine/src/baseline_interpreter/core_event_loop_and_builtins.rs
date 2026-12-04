@@ -5413,8 +5413,8 @@ impl InterpreterCore {
                 )
             });
         }
-        let handle = self.alloc_iterator(RuntimeIteratorState::ForOf(Box::new(
-            RuntimeForOfState {
+        let handle =
+            self.alloc_iterator(RuntimeIteratorState::ForOf(Box::new(RuntimeForOfState {
                 values: Vec::new(),
                 next_index: 0,
                 array: None,
@@ -5432,8 +5432,7 @@ impl InterpreterCore {
                 closed: false,
                 return_called: false,
                 trace_index,
-            },
-        )))?;
+            })))?;
         Ok(Value::Iterator(handle))
     }
 
@@ -10645,8 +10644,8 @@ impl InterpreterCore {
                 )
             });
         }
-        let handle = self.alloc_iterator(RuntimeIteratorState::ForOf(Box::new(
-            RuntimeForOfState {
+        let handle =
+            self.alloc_iterator(RuntimeIteratorState::ForOf(Box::new(RuntimeForOfState {
                 values: Vec::new(),
                 next_index: 0,
                 array: None,
@@ -10665,8 +10664,7 @@ impl InterpreterCore {
                 closed: false,
                 return_called: false,
                 trace_index,
-            },
-        )))?;
+            })))?;
         self.collection_iterators
             .entry(storage_id)
             .or_default()
@@ -14928,8 +14926,8 @@ impl InterpreterCore {
                 )
             });
         }
-        let handle = self.alloc_iterator(RuntimeIteratorState::ForOf(Box::new(
-            RuntimeForOfState {
+        let handle =
+            self.alloc_iterator(RuntimeIteratorState::ForOf(Box::new(RuntimeForOfState {
                 values: Vec::new(),
                 next_index: 0,
                 array: Some(RuntimeArrayIterator {
@@ -14946,8 +14944,7 @@ impl InterpreterCore {
                 closed: false,
                 return_called: false,
                 trace_index,
-            },
-        )))?;
+            })))?;
         Ok(Value::Iterator(handle))
     }
 

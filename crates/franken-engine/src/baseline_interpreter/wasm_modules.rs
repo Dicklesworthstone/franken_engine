@@ -141,7 +141,10 @@ impl InterpreterCore {
         style: ImportStyle,
     ) -> Result<(), InterpreterError> {
         if style != ImportStyle::Import {
-            return Err(Self::wasm_load_error(resolved, "Wasm requires an ESM import"));
+            return Err(Self::wasm_load_error(
+                resolved,
+                "Wasm requires an ESM import",
+            ));
         }
         self.authorize_wasm_capabilities()?;
         let key = format!("{}:{resolved}", self.generated_function_realm_generation);
@@ -216,7 +219,9 @@ impl InterpreterCore {
         let mut values = results.into_iter();
         match length {
             0 => Ok(Value::Undefined),
-            1 => Ok(Self::wasm_numeric_result(values.next().expect("one result"))),
+            1 => Ok(Self::wasm_numeric_result(
+                values.next().expect("one result"),
+            )),
             _ => {
                 // Projection is native work too; a large result signature
                 // must not turn one JS call into unmetered array construction.
@@ -298,7 +303,9 @@ impl InterpreterCore {
         Self::check_import_flow_bound(resolved, &label, import_bound)?;
         self.set_module_flow_label_ceiling(resolved, &label)?;
         let (origin, source) = self.prepare_wasm_source(resolved, attributes, delivered)?;
-        let mut reserved = source.byte_len().saturating_mul(256)
+        let mut reserved = source
+            .byte_len()
+            .saturating_mul(256)
             .saturating_add(origin.retained_bytes())
             .saturating_add(Self::estimate_label_bytes(&label))
             .saturating_add(4096);
@@ -324,11 +331,10 @@ impl InterpreterCore {
                 ..WasmNumericLimits::default()
             };
             let bytes = match &source {
-                JsWasmSource::Resolver(source) => crate::wasm_runtime_lane::wasm_source_bytes(
-                    source,
-                    limits.max_module_bytes,
-                )
-                .map_err(|error| Self::wasm_load_error(resolved, error))?,
+                JsWasmSource::Resolver(source) => {
+                    crate::wasm_runtime_lane::wasm_source_bytes(source, limits.max_module_bytes)
+                        .map_err(|error| Self::wasm_load_error(resolved, error))?
+                }
                 JsWasmSource::Filesystem(bytes) => Cow::Borrowed(bytes.as_slice()),
             };
             let local_bytes = WasmNumericVm::expanded_local_bytes(&bytes, &limits)
@@ -341,7 +347,10 @@ impl InterpreterCore {
                 self.json_charge_work()?;
                 self.declare_module_export_binding(resolved, &JsString::from(name), None)?;
             }
-            let record = self.module_state.modules.get_mut(resolved)
+            let record = self
+                .module_state
+                .modules
+                .get_mut(resolved)
                 .expect("loader created the Wasm namespace before linking");
             record.status = ModuleRuntimeStatus::LinkedWasm;
             record.linkage_complete = true;
@@ -403,11 +412,10 @@ impl InterpreterCore {
                 ..WasmNumericLimits::default()
             };
             let bytes = match &source {
-                JsWasmSource::Resolver(source) => crate::wasm_runtime_lane::wasm_source_bytes(
-                    source,
-                    limits.max_module_bytes,
-                )
-                .map_err(|error| Self::wasm_load_error(resolved, error))?,
+                JsWasmSource::Resolver(source) => {
+                    crate::wasm_runtime_lane::wasm_source_bytes(source, limits.max_module_bytes)
+                        .map_err(|error| Self::wasm_load_error(resolved, error))?
+                }
                 JsWasmSource::Filesystem(bytes) => Cow::Borrowed(bytes.as_slice()),
             };
             let local_bytes = WasmNumericVm::expanded_local_bytes(&bytes, &limits)
@@ -467,7 +475,9 @@ impl InterpreterCore {
             for (name, _) in &bindings {
                 self.declare_module_export_binding(resolved, &JsString::from(name.as_str()), None)?;
             }
-            self.module_state.modules.get_mut(resolved)
+            self.module_state
+                .modules
+                .get_mut(resolved)
                 .expect("Wasm source declarations were admitted")
                 .linkage_complete = true;
             let mut imports = WasmHostImports::new(BTreeSet::new());

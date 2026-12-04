@@ -12968,9 +12968,7 @@ impl InterpreterCore {
             ModuleLoadKind::Require => (ImportStyle::Require, &empty_attributes),
             ModuleLoadKind::Import(attributes)
             | ModuleLoadKind::DynamicImport(attributes)
-            | ModuleLoadKind::Link(attributes) => {
-                (ImportStyle::Import, attributes)
-            }
+            | ModuleLoadKind::Link(attributes) => (ImportStyle::Import, attributes),
         };
         // Delivered records declare their format, including extensionless JSON
         // and JavaScript whose identity happens to end in .json. Only the
@@ -13466,7 +13464,9 @@ impl InterpreterCore {
             .status = ModuleRuntimeStatus::Unlinked { commonjs: is_cjs };
         if is_cjs {
             self.declare_cjs_link_exports(resolved)?;
-            self.module_state.modules.get_mut(resolved)
+            self.module_state
+                .modules
+                .get_mut(resolved)
                 .expect("CommonJS static declarations are retained")
                 .linkage_complete = true;
         }

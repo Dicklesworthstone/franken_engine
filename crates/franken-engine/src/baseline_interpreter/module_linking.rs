@@ -59,8 +59,7 @@ impl InterpreterCore {
         {
             return false;
         }
-        let Some(Ir3Instruction::ImportModule { specifier, .. }) =
-            module.instructions.get(self.ip)
+        let Some(Ir3Instruction::ImportModule { specifier, .. }) = module.instructions.get(self.ip)
         else {
             return false;
         };
@@ -99,7 +98,10 @@ impl InterpreterCore {
 
     fn linkage_string(module: &Ir3Module, index: u32) -> Result<&JsString, InterpreterError> {
         module.constant_pool.get(index as usize).ok_or_else(|| {
-            Self::module_linkage_error(module, "static module declaration has an invalid string index")
+            Self::module_linkage_error(
+                module,
+                "static module declaration has an invalid string index",
+            )
         })
     }
 
@@ -138,7 +140,8 @@ impl InterpreterCore {
                     // public-IR operand shapes keep runtime admission rather
                     // than receiving one preparation check and another initial
                     // check when the phase selector cannot prove the pair.
-                    let previous = index.checked_sub(1)
+                    let previous = index
+                        .checked_sub(1)
                         .and_then(|previous| module.instructions.get(previous));
                     if !matches!(previous,
                         Some(Ir3Instruction::LoadStr { dst: literal, .. })
@@ -146,7 +149,8 @@ impl InterpreterCore {
                     {
                         return Ok(None);
                     }
-                    let Some(LinkValue::String(specifier)) = registers.get(specifier).copied() else {
+                    let Some(LinkValue::String(specifier)) = registers.get(specifier).copied()
+                    else {
                         // Source lowering retains a literal for every static
                         // request. Public raw IR also permits a runtime string
                         // register; that entry must keep its existing execution
@@ -154,10 +158,16 @@ impl InterpreterCore {
                         return Ok(None);
                     };
                     let request = linkage.requests.len();
-                    linkage.requests.push(LinkRequest { specifier, instruction: index });
+                    linkage.requests.push(LinkRequest {
+                        specifier,
+                        instruction: index,
+                    });
                     registers.insert(*dst, LinkValue::Namespace(request));
                 }
-                Ir3Instruction::DeclareBinding { name_pool_index, kind } => {
+                Ir3Instruction::DeclareBinding {
+                    name_pool_index,
+                    kind,
+                } => {
                     bindings.remove(name_pool_index);
                     if BindingKind::from_u8(*kind)? == BindingKind::Import {
                         imports.insert(*name_pool_index);
@@ -165,14 +175,23 @@ impl InterpreterCore {
                         imports.remove(name_pool_index);
                     }
                 }
-                Ir3Instruction::LoadScoped { dst, name_pool_index } => {
+                Ir3Instruction::LoadScoped {
+                    dst,
+                    name_pool_index,
+                } => {
                     registers.remove(dst);
                     if let Some(value) = bindings.get(name_pool_index).copied() {
                         registers.insert(*dst, value);
                     }
                 }
-                Ir3Instruction::InitBinding { name_pool_index, src }
-                | Ir3Instruction::StoreScoped { name_pool_index, src } => {
+                Ir3Instruction::InitBinding {
+                    name_pool_index,
+                    src,
+                }
+                | Ir3Instruction::StoreScoped {
+                    name_pool_index,
+                    src,
+                } => {
                     bindings.remove(name_pool_index);
                     if let Some(value) = registers.get(src).copied() {
                         bindings.insert(*name_pool_index, value);
@@ -180,7 +199,9 @@ impl InterpreterCore {
                             && let LinkValue::Binding { request, name } = value
                         {
                             linkage.imports.push(LinkImport {
-                                local: *name_pool_index, request, name: Some(name),
+                                local: *name_pool_index,
+                                request,
+                                name: Some(name),
                             });
                         }
                     }
@@ -198,24 +219,40 @@ impl InterpreterCore {
                     }
                 }
                 Ir3Instruction::ExportBinding {
-                    local_name_pool_index: Some(local), namespace_reexport: true, ..
+                    local_name_pool_index: Some(local),
+                    namespace_reexport: true,
+                    ..
                 } => {
                     let Some(LinkValue::Namespace(request)) = bindings.get(local).copied() else {
-                        return Err(Self::module_linkage_error(module,
-                            "namespace re-export has no static module origin"));
+                        return Err(Self::module_linkage_error(
+                            module,
+                            "namespace re-export has no static module origin",
+                        ));
                     };
-                    linkage.imports.push(LinkImport { local: *local, request, name: None });
+                    linkage.imports.push(LinkImport {
+                        local: *local,
+                        request,
+                        name: None,
+                    });
                 }
                 Ir3Instruction::ExportBinding { .. } => {}
-                Ir3Instruction::HostCall { capability, args, dst }
-                    if capability.0 == crate::lowering_pipeline::MODULE_EXPORT_STAR_HOSTCALL =>
-                {
-                    let Some(LinkValue::Namespace(request)) = registers.get(&args.start).copied() else {
-                        return Err(Self::module_linkage_error(module,
-                            "star re-export has no static module origin"));
+                Ir3Instruction::HostCall {
+                    capability,
+                    args,
+                    dst,
+                } if capability.0 == crate::lowering_pipeline::MODULE_EXPORT_STAR_HOSTCALL => {
+                    let Some(LinkValue::Namespace(request)) = registers.get(&args.start).copied()
+                    else {
+                        return Err(Self::module_linkage_error(
+                            module,
+                            "star re-export has no static module origin",
+                        ));
                     };
                     if args.count != 1 {
-                        return Err(Self::module_linkage_error(module, "invalid star re-export arity"));
+                        return Err(Self::module_linkage_error(
+                            module,
+                            "invalid star re-export arity",
+                        ));
                     }
                     linkage.stars.push(request);
                     registers.remove(dst);
@@ -237,10 +274,16 @@ impl InterpreterCore {
         Ok(Some(linkage))
     }
 
-    fn reserve_module_link_key(&mut self, key: &str, temporary_bytes: &mut u64) -> Result<(), InterpreterError> {
+    fn reserve_module_link_key(
+        &mut self,
+        key: &str,
+        temporary_bytes: &mut u64,
+    ) -> Result<(), InterpreterError> {
         // Pending work, visited identity and validation order retain up to
         // three copies. Include map/vector capacity before cloning keys.
-        let bytes = Self::estimate_string_bytes(key).saturating_add(128).saturating_mul(3);
+        let bytes = Self::estimate_string_bytes(key)
+            .saturating_add(128)
+            .saturating_mul(3);
         self.json_reserve_temporary(bytes)?;
         *temporary_bytes = temporary_bytes.saturating_add(bytes);
         Ok(())
@@ -249,13 +292,24 @@ impl InterpreterCore {
     /// Prepare the complete graph before validating required exports against
     /// defining binding identities. Both graph discovery and ResolveExport
     /// are iterative, so source-controlled depth cannot exhaust the Rust stack.
-    pub(super) fn link_module_graph(&mut self, module: &Ir3Module, root: &str) -> Result<(), InterpreterError> {
-        if self.module_state.modules.get(root).is_some_and(|record| {
-            record.linkage_complete || record.linkage_opaque
-        }) {
+    pub(super) fn link_module_graph(
+        &mut self,
+        module: &Ir3Module,
+        root: &str,
+    ) -> Result<(), InterpreterError> {
+        if self
+            .module_state
+            .modules
+            .get(root)
+            .is_some_and(|record| record.linkage_complete || record.linkage_opaque)
+        {
             return Ok(());
         }
-        if !module.instructions.iter().any(|instruction| matches!(instruction, Ir3Instruction::ImportModule { .. })) {
+        if !module
+            .instructions
+            .iter()
+            .any(|instruction| matches!(instruction, Ir3Instruction::ImportModule { .. }))
+        {
             if let Some(record) = self.module_state.modules.get_mut(root) {
                 record.static_dependencies_recorded = true;
                 record.linkage_complete = true;
@@ -281,25 +335,37 @@ impl InterpreterCore {
                     continue;
                 }
                 let Some(record) = self.module_state.modules.get(&specifier) else {
-                    return Err(Self::module_linkage_error(module, "linking lost a prepared module record"));
+                    return Err(Self::module_linkage_error(
+                        module,
+                        "linking lost a prepared module record",
+                    ));
                 };
-                if record.linkage_complete || record.linkage_opaque || matches!(record.status,
-                    ModuleRuntimeStatus::Unlinked { commonjs: true }
-                    | ModuleRuntimeStatus::Linked { .. }
-                    | ModuleRuntimeStatus::LinkedNative
-                    | ModuleRuntimeStatus::LinkedWasm
-                    | ModuleRuntimeStatus::Evaluated
-                    | ModuleRuntimeStatus::AsyncEvaluating)
+                if record.linkage_complete
+                    || record.linkage_opaque
+                    || matches!(
+                        record.status,
+                        ModuleRuntimeStatus::Unlinked { commonjs: true }
+                            | ModuleRuntimeStatus::Linked { .. }
+                            | ModuleRuntimeStatus::LinkedNative
+                            | ModuleRuntimeStatus::LinkedWasm
+                            | ModuleRuntimeStatus::Evaluated
+                            | ModuleRuntimeStatus::AsyncEvaluating
+                    )
                 {
                     continue;
                 }
                 let program = record.compiled_module.clone().ok_or_else(|| {
-                    Self::module_linkage_error(module, "linking requires a retained executable program")
+                    Self::module_linkage_error(
+                        module,
+                        "linking requires a retained executable program",
+                    )
                 })?;
                 self.current_module_specifier = Some(specifier.clone());
                 let scan_bytes = program.constant_pool.iter().fold(
                     (program.instructions.len() as u64).saturating_mul(256),
-                    |total, name| total.saturating_add(Self::estimate_js_string_bytes(name).saturating_mul(4)),
+                    |total, name| {
+                        total.saturating_add(Self::estimate_js_string_bytes(name).saturating_mul(4))
+                    },
                 );
                 self.json_reserve_temporary(scan_bytes)?;
                 let scan: Result<bool, InterpreterError> = (|| {
@@ -310,9 +376,12 @@ impl InterpreterCore {
                     for request in &linkage.requests {
                         self.ip = request.instruction;
                         let requested = Self::linkage_string(&program, request.specifier)?;
-                        let Ir3Instruction::ImportModule { import_attributes, .. } =
-                            &program.instructions[request.instruction]
-                        else { unreachable!("link requests come from ImportModule") };
+                        let Ir3Instruction::ImportModule {
+                            import_attributes, ..
+                        } = &program.instructions[request.instruction]
+                        else {
+                            unreachable!("link requests come from ImportModule")
+                        };
                         let target = self.prepare_static_module_dependency(
                             &program,
                             requested,
@@ -341,25 +410,43 @@ impl InterpreterCore {
                         let local = Self::linkage_string(&program, import.local)?.clone();
                         let origin = match import.name {
                             Some(name) => ModuleImportOrigin::Binding {
-                                specifier: source.clone(), name: Self::linkage_string(&program, name)?.clone(),
+                                specifier: source.clone(),
+                                name: Self::linkage_string(&program, name)?.clone(),
                             },
-                            None => ModuleImportOrigin::Namespace { specifier: source.clone() },
+                            None => ModuleImportOrigin::Namespace {
+                                specifier: source.clone(),
+                            },
                         };
                         self.record_module_import_origin(&specifier, local, origin)?;
                     }
                     for request in &linkage.stars {
                         let source = &targets[*request].specifier;
-                        if !self.module_state.modules[&specifier].star_sources.contains(source) {
-                            self.apply_memory_component_delta(0, Self::module_star_source_bytes(source))?;
-                            self.module_state.modules.get_mut(&specifier)
-                                .expect("linking module exists").star_sources.insert(source.clone());
+                        if !self.module_state.modules[&specifier]
+                            .star_sources
+                            .contains(source)
+                        {
+                            self.apply_memory_component_delta(
+                                0,
+                                Self::module_star_source_bytes(source),
+                            )?;
+                            self.module_state
+                                .modules
+                                .get_mut(&specifier)
+                                .expect("linking module exists")
+                                .star_sources
+                                .insert(source.clone());
                         }
                     }
                     // Validate in source-order DFS postorder, as module
                     // InitializeEnvironment follows its requested modules.
                     pending.push((specifier.clone(), true));
-                    pending.extend(targets.into_iter().rev().filter(|target| target.source)
-                        .map(|target| (target.specifier, false)));
+                    pending.extend(
+                        targets
+                            .into_iter()
+                            .rev()
+                            .filter(|target| target.source)
+                            .map(|target| (target.specifier, false)),
+                    );
                     Ok(true)
                 })();
                 self.json_release_temporary(scan_bytes);
@@ -373,7 +460,9 @@ impl InterpreterCore {
                     // Extraction precedes every source admission for this
                     // entry. Retain an opaque boundary for source backedges,
                     // without admitting any of its computed runtime requests.
-                    self.module_state.modules.get_mut(&specifier)
+                    self.module_state
+                        .modules
+                        .get_mut(&specifier)
                         .expect("raw entry record remains present")
                         .linkage_opaque = true;
                     return Ok(());
@@ -434,27 +523,41 @@ impl InterpreterCore {
 
     fn validate_linked_module_imports(&mut self, specifier: &str) -> Result<(), InterpreterError> {
         let record = &self.module_state.modules[specifier];
-        let bytes = record.import_origins.iter().fold(0u64, |total, (local, origin)| {
-            total.saturating_add(Self::module_import_origin_entry_bytes(local, origin))
-        });
+        let bytes = record
+            .import_origins
+            .iter()
+            .fold(0u64, |total, (local, origin)| {
+                total.saturating_add(Self::module_import_origin_entry_bytes(local, origin))
+            });
         self.json_reserve_temporary(bytes)?;
         let origins = self.module_state.modules[specifier].import_origins.clone();
         let outcome = (|| {
             for origin in origins.values() {
-                let ModuleImportOrigin::Binding { specifier: source, name } = origin else { continue };
+                let ModuleImportOrigin::Binding {
+                    specifier: source,
+                    name,
+                } = origin
+                else {
+                    continue;
+                };
                 let (resolution, ready) = self.resolve_module_export_for_linking(source, name)?;
                 if !ready || matches!(resolution, ModuleExportResolution::Resolved(_)) {
                     continue;
                 }
                 let diagnostic_bytes = Self::estimate_string_bytes(source)
-                    .saturating_add(Self::estimate_js_string_bytes(name).saturating_mul(4)).saturating_add(192);
+                    .saturating_add(Self::estimate_js_string_bytes(name).saturating_mul(4))
+                    .saturating_add(192);
                 self.json_reserve_temporary(diagnostic_bytes)?;
                 let message = match resolution {
                     ModuleExportResolution::Missing => format!(
-                        "The requested module '{source}' does not provide an export named '{name}'"),
+                        "The requested module '{source}' does not provide an export named '{name}'"
+                    ),
                     ModuleExportResolution::Ambiguous => format!(
-                        "The requested module '{source}' has an ambiguous export named '{name}'"),
-                    ModuleExportResolution::Resolved(_) => unreachable!("resolved imports returned"),
+                        "The requested module '{source}' has an ambiguous export named '{name}'"
+                    ),
+                    ModuleExportResolution::Resolved(_) => {
+                        unreachable!("resolved imports returned")
+                    }
                 };
                 let error = self.fail_module_with_syntax_error(specifier, message);
                 self.json_release_temporary(diagnostic_bytes);
@@ -479,21 +582,32 @@ impl InterpreterCore {
         temporary_bytes: &mut u64,
     ) -> Result<PreparedLinkDependency, InterpreterError> {
         let specifier = Self::utf8_module_specifier(specifier)?;
-        check_hostcall_capability_gate(self, "module_load", u32::try_from(self.ip).unwrap_or(u32::MAX))?;
+        check_hostcall_capability_gate(
+            self,
+            "module_load",
+            u32::try_from(self.ip).unwrap_or(u32::MAX),
+        )?;
         self.run_pre_import_hook(module, specifier)?;
-        let delivered = self.module_resolver.as_ref().map(|_| {
-            self.resolve_installed_module(specifier, ImportStyle::Import, attributes)
-        }).transpose()?;
+        let delivered = self
+            .module_resolver
+            .as_ref()
+            .map(|_| self.resolve_installed_module(specifier, ImportStyle::Import, attributes))
+            .transpose()?;
         let import_bound = (crate::lowering_pipeline::is_bounded_import_specifier(specifier)
             && Self::unit_declares_bounded_imports(module))
-            .then_some(crate::lowering_pipeline::IFC_BOUNDED_IMPORT_LABEL);
+        .then_some(crate::lowering_pipeline::IFC_BOUNDED_IMPORT_LABEL);
         if let Some(source) = delivered.as_ref()
             && let Some(native) = NativeBuiltinModule::from_record(&source.module.record)
         {
             // Pin the authenticated alias without creating provider values
             // or invoking property getters on an already mutated provider.
-            self.prepare_native_module_identity(module, &source.module.record.id, source.module.content_hash)?;
-            return self.prepare_native_module_linkage(module, native)
+            self.prepare_native_module_identity(
+                module,
+                &source.module.record.id,
+                source.module.content_hash,
+            )?;
+            return self
+                .prepare_native_module_linkage(module, native)
                 .map(|specifier| PreparedLinkDependency {
                     specifier,
                     source: false,
@@ -503,16 +617,28 @@ impl InterpreterCore {
         let resolved = match delivered.as_ref() {
             Some(source) => source.module.record.id.clone(),
             None => match self.resolve_module_specifier(specifier)? {
-                package_resolution::ModuleResolutionTarget::File(path) => self.module_key_for_canonical_path(&path),
+                package_resolution::ModuleResolutionTarget::File(path) => {
+                    self.module_key_for_canonical_path(&path)
+                }
                 package_resolution::ModuleResolutionTarget::Native(native) => {
-                    Self::check_module_import_attributes(specifier, ImportStyle::Import, ModuleSyntax::EsModule, attributes)?;
+                    Self::check_module_import_attributes(
+                        specifier,
+                        ImportStyle::Import,
+                        ModuleSyntax::EsModule,
+                        attributes,
+                    )?;
                     let descriptor = native.record(native.canonical_specifier());
-                    if let Some(missing) = descriptor.required_capabilities
-                        .difference(&self.config.granted_capabilities).next()
+                    if let Some(missing) = descriptor
+                        .required_capabilities
+                        .difference(&self.config.granted_capabilities)
+                        .next()
                     {
-                        return Err(InterpreterError::CapabilityDenied { capability: missing.to_string() });
+                        return Err(InterpreterError::CapabilityDenied {
+                            capability: missing.to_string(),
+                        });
                     }
-                    return self.prepare_native_module_linkage(module, native)
+                    return self
+                        .prepare_native_module_linkage(module, native)
                         .map(|specifier| PreparedLinkDependency {
                             specifier,
                             source: false,
@@ -522,7 +648,10 @@ impl InterpreterCore {
             },
         };
         let outcome = self.load_module_resolved(
-            module, &resolved, ModuleLoadKind::Link(attributes), import_bound.as_ref(),
+            module,
+            &resolved,
+            ModuleLoadKind::Link(attributes),
+            import_bound.as_ref(),
             delivered.as_ref().map(|source| source.module.clone()),
         );
         if let Err(error) = outcome {
@@ -553,12 +682,17 @@ impl InterpreterCore {
         })
     }
 
-    pub(super) fn declare_cjs_link_exports(&mut self, specifier: &str) -> Result<(), InterpreterError> {
+    pub(super) fn declare_cjs_link_exports(
+        &mut self,
+        specifier: &str,
+    ) -> Result<(), InterpreterError> {
         self.declare_module_export_binding(specifier, &JsString::from("default"), None)?;
         let count = self.module_state.modules[specifier].cjs_export_names.len();
         for index in 0..count {
             self.json_charge_work()?;
-            let bytes = Self::estimate_js_string_bytes(&self.module_state.modules[specifier].cjs_export_names[index]);
+            let bytes = Self::estimate_js_string_bytes(
+                &self.module_state.modules[specifier].cjs_export_names[index],
+            );
             self.json_reserve_temporary(bytes)?;
             let name = self.module_state.modules[specifier].cjs_export_names[index].clone();
             let result = self.declare_module_export_binding(specifier, &name, None);
@@ -585,7 +719,11 @@ impl InterpreterCore {
                 continue;
             }
             let bytes = Self::estimate_js_string_bytes(name).saturating_add(
-                record.flow_label_ceiling.as_ref().map(Self::estimate_label_bytes).unwrap_or(0),
+                record
+                    .flow_label_ceiling
+                    .as_ref()
+                    .map(Self::estimate_label_bytes)
+                    .unwrap_or(0),
             );
             self.json_reserve_temporary(bytes)?;
             let record = &self.module_state.modules[specifier];
@@ -594,7 +732,11 @@ impl InterpreterCore {
             // admitted conservative label instead of classifying it as public.
             let label = record.flow_label_ceiling.clone().unwrap_or(Label::Public);
             let outcome = self.publish_module_export(
-                specifier, name, Value::Undefined, label, ExportPublication::Own,
+                specifier,
+                name,
+                Value::Undefined,
+                label,
+                ExportPublication::Own,
             );
             self.json_release_temporary(bytes);
             outcome?;
@@ -603,25 +745,43 @@ impl InterpreterCore {
     }
 
     fn prepare_native_module_identity(
-        &mut self, module: &Ir3Module, specifier: &str, hash: ContentHash,
+        &mut self,
+        module: &Ir3Module,
+        specifier: &str,
+        hash: ContentHash,
     ) -> Result<(), InterpreterError> {
         if let Some(record) = self.module_state.modules.get(specifier) {
             if record.resolved_source_hash != Some(hash) {
-                return Err(Self::module_linkage_error(module, "native module identity changed during linking"));
+                return Err(Self::module_linkage_error(
+                    module,
+                    "native module identity changed during linking",
+                ));
             }
             return Ok(());
         }
         self.ensure_module_record(module, specifier)?;
-        let record = self.module_state.modules.get_mut(specifier).expect("native record was prepared");
+        let record = self
+            .module_state
+            .modules
+            .get_mut(specifier)
+            .expect("native record was prepared");
         record.resolved_source_hash = Some(hash);
         record.status = ModuleRuntimeStatus::LinkedNative;
         record.linkage_complete = true;
         Ok(())
     }
 
-    fn prepare_native_module_linkage(&mut self, module: &Ir3Module, native: NativeBuiltinModule) -> Result<String, InterpreterError> {
+    fn prepare_native_module_linkage(
+        &mut self,
+        module: &Ir3Module,
+        native: NativeBuiltinModule,
+    ) -> Result<String, InterpreterError> {
         let specifier = Self::native_builtin_namespace_specifier(native);
-        self.prepare_native_module_identity(module, specifier, native.record(specifier).canonical_hash())?;
+        self.prepare_native_module_identity(
+            module,
+            specifier,
+            native.record(specifier).canonical_hash(),
+        )?;
         self.declare_module_export_binding(specifier, &JsString::from("default"), None)?;
         for name in Self::native_builtin_export_names(native) {
             self.json_charge_work()?;

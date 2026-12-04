@@ -39,8 +39,10 @@ fn ordinary_buffer_import_lowers_without_process_authority_bd_h8s4j() {
         let source = format!("const {{ Blob, File }} = require('{specifier}'); [Blob, File];");
         let tree = frankenengine_engine::parser_api_stability::parse_script(&source)
             .expect("parse the ordinary Buffer import");
-        // Authenticated CommonJS preserves native requires instead of
-        // selecting this ordinary inline factory.
+        // Since 2f9daffaa, ordinary Buffer imports forward to the shared
+        // retained factory via `builtin:NativeBufferModule` (which itself uses
+        // the private `builtin:OsPlatform` intrinsic without guest process
+        // authority).
         let context = LoweringContext::new("buffer-import", "source-metadata", "builtin-only");
         let ir0 = Ir0Module::from_syntax_tree(tree, "buffer-import.cjs");
         let module = lower_ir0_to_ir3(&ir0, &context)
@@ -48,9 +50,22 @@ fn ordinary_buffer_import_lowers_without_process_authority_bd_h8s4j() {
             .ir3;
         assert!(module.instructions.iter().any(|instruction| matches!(
             instruction,
-            Ir3Instruction::HostCall { capability, .. } if capability.0 == "builtin:OsPlatform"
+            Ir3Instruction::HostCall { capability, .. }
+                if capability.0 == "builtin:NativeBufferModule"
         )));
+        assert!(
+            !module
+                .required_capabilities
+                .iter()
+                .any(|cap| cap.0.starts_with("env:") || cap.0.contains("process")),
+            "ordinary Buffer import must not require guest process or env capabilities: {:?}",
+            module.required_capabilities
+        );
     }
+    assert_eq!(
+        eval("const { File } = require('node:buffer'); new File(['ok'], 'a.txt').name;"),
+        "a.txt"
+    );
 }
 
 #[test]
@@ -68,7 +83,7 @@ fn buffer_import_does_not_authorize_guest_process_reads_bd_h8s4j() {
         "process.arch;",
         "require('node:buffer'); process.arch;",
         "require('node:buffer'); process.env;",
-        "require('node:buffer'); process.env.SECRET;",
+        "require('node:buffer'); console.log(process.env.SECRET);",
     ] {
         let tree = frankenengine_engine::parser_api_stability::parse_script(source).unwrap();
         let context = LoweringContext::new("guest-process", "source-metadata", "builtin-only");
@@ -77,15 +92,16 @@ fn buffer_import_does_not_authorize_guest_process_reads_bd_h8s4j() {
             &context,
         )
         .expect_err("importing Buffer never grants guest process authority");
-        if source.ends_with("process.env.SECRET;") {
+        if source.contains("process.env.SECRET") {
             // bd-omckp admits a named environment read as an explicit runtime
-            // HostCall, not ambient possession of process.env. Its TopSecret
-            // value cannot pass this program's Internal flow clearance.
+            // HostCall (`env:read`, SourceFloor(Secret)), not ambient
+            // possession of process.env. Its Secret value cannot pass an
+            // Internal sink's flow clearance.
             assert!(
                 matches!(
                     error,
                     LoweringPipelineError::UnauthorizedFlow {
-                        source_label: Label::TopSecret,
+                        source_label: Label::Secret,
                         sink_clearance: Label::Internal,
                         ..
                     }
@@ -109,16 +125,33 @@ fn buffer_import_does_not_authorize_guest_process_reads_bd_h8s4j() {
     }
 
     // Positive control for that boundary distinction: deny-all *ambient*
-    // lowering still emits a named read's explicit capability-gated operation.
-    let tree = frankenengine_engine::parser_api_stability::parse_script("process.env.SECRET;")
-        .expect("parse a named environment read");
-    let ir1 = lower_ir0_to_ir1(&Ir0Module::from_syntax_tree(tree, "named-env.cjs"))
-        .expect("named reads use explicit runtime authority")
-        .module;
-    assert!(ir1.ops.iter().any(|op| matches!(
-        op,
-        Ir1Op::HostCall { capability, arg_count: 1 } if capability == "env:read"
-    )));
+    // lowering still emits a named read's explicit capability-gated operation
+    // (including beside `require('node:buffer')`, which never authorizes it).
+    for source in [
+        "process.env.SECRET;",
+        "require('node:buffer'); process.env.SECRET;",
+    ] {
+        let tree = frankenengine_engine::parser_api_stability::parse_script(source)
+            .expect("parse a named environment read");
+        let ir0 = Ir0Module::from_syntax_tree(tree, "named-env.cjs");
+        let ir1 = lower_ir0_to_ir1(&ir0)
+            .expect("named reads use explicit runtime authority")
+            .module;
+        assert!(ir1.ops.iter().any(|op| matches!(
+            op,
+            Ir1Op::HostCall { capability, arg_count: 1 } if capability == "env:read"
+        )));
+        let context = LoweringContext::new("guest-process", "source-metadata", "builtin-only");
+        let ir3 = lower_ir0_to_ir3(&ir0, &context)
+            .expect("unleaked named env read lowers to explicit env:read capability gate")
+            .ir3;
+        assert!(
+            ir3.required_capabilities
+                .iter()
+                .any(|cap| cap.0 == "env:read"),
+            "{source}: named env read must retain explicit env:read capability requirement"
+        );
+    }
 }
 
 #[test]

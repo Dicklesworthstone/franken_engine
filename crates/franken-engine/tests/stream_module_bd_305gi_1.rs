@@ -13,9 +13,12 @@
 //! loads and ESM imports run the same module. Native facade probes use
 //! explicit typed hostcalls in stream_builtin_bd_m8vaa.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 
 use frankenengine_engine::HybridRouter;
+use frankenengine_engine::ast::ParseGoal;
 use frankenengine_engine::baseline_interpreter::LaneChoice;
 use frankenengine_engine::execution_orchestrator::{
     ExecutionOrchestrator, ExtensionPackage, LabFixtureExecutionOrchestratorExt, OrchestratorConfig,
@@ -134,6 +137,7 @@ fn esm_stream_sources_need_no_module_or_io_authority_on_either_lane() {
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         let mut runtime = ExecutionOrchestrator::new(OrchestratorConfig {
             force_lane: Some(lane),
+            parse_goal: ParseGoal::Module,
             ..OrchestratorConfig::default()
         });
         let package = ExtensionPackage {
@@ -471,9 +475,12 @@ pipeline(Readable.from(['x']), bad, w2, (err) => log.push('err:' + err.message +
 
 setTimeout(() => console.log(log.join(' ')), 100);
 "##;
+    // Live Node v26.3.0 (and 3a6bbb963 sync Readable.from) finishes the
+    // happy-path pipeline before the second pipeline's error+destroy+close
+    // callback fires.
     assert_eq!(
         console_line(source),
-        "err:bad chunk:true:true done:undefined:aa,bb"
+        "done:undefined:aa,bb err:bad chunk:true:true"
     );
 }
 

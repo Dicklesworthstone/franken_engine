@@ -12,10 +12,9 @@ struct Fixture {
 
 #[test]
 fn shared_node_callable_export_fixtures_execute_in_both_profiles() {
-    let fixtures: Vec<Fixture> = serde_json::from_str(include_str!(
-        "../fixtures/commonjs_callable_exports.json"
-    ))
-    .expect("shared CommonJS callable fixture schema");
+    let fixtures: Vec<Fixture> =
+        serde_json::from_str(include_str!("../fixtures/commonjs_callable_exports.json"))
+            .expect("shared CommonJS callable fixture schema");
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         for fixture in &fixtures {
             let modules = fixture
@@ -61,7 +60,11 @@ fn shared_node_callable_export_fixtures_execute_in_both_profiles() {
                 .unwrap_or_else(|error| panic!("{lane:?} {}: {error}", fixture.name));
             assert_eq!(
                 lines(&result),
-                fixture.expected.iter().map(String::as_str).collect::<Vec<_>>(),
+                fixture
+                    .expected
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
                 "{lane:?}: {}",
                 fixture.name
             );

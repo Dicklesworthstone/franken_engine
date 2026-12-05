@@ -1832,6 +1832,15 @@ impl InterpreterCore {
         let mut fast_frames: Vec<FastFrame> = Vec::new();
         let mut active_closure_id: Option<u32> = None;
         let mut cur_scope_depth = base_scope_depth;
+        // Hoisted invariant: no FastOpcode inserts into any special closure
+        // metadata side table, so when all six are empty at entry we skip six
+        // per-call map lookups on every closure Op::Call / Op::Construct / Op::CallMethod.
+        let has_special_closure_meta = !self.closure_generated_function_artifacts.is_empty()
+            || !self.closure_method_metadata.is_empty()
+            || !self.closure_lexical_super_metadata.is_empty()
+            || !self.arrow_lexical_this.is_empty()
+            || !self.arrow_derived_this.is_empty()
+            || !self.closure_module_origins.is_empty();
 
         // Batched loop-backedge counter (single primary backedge in 99% of loops).
         let mut tracked_backedge_ip = usize::MAX;
@@ -2385,26 +2394,27 @@ impl InterpreterCore {
                     if exec_ticks >= budget_limit {
                         break;
                     }
-                    let (func_idx, callee_closure_id) =
+                    let (func_idx, callee_closure_id, callee_base_scope_depth, captured_env_len) =
                         match &self.registers.value[base + callee_reg] {
-                            Value::Function(idx) => (*idx, None),
+                            Value::Function(idx) => (*idx, None, cur_scope_depth, 0),
                             Value::Closure(cid) => {
-                                if self.closure_generated_function_artifacts.contains_key(cid)
-                                    || self.closure_method_metadata.contains_key(cid)
-                                    || self.closure_lexical_super_metadata.contains_key(cid)
-                                    || self.arrow_lexical_this.contains_key(cid)
-                                    || self.arrow_derived_this.contains_key(cid)
-                                    || self
-                                        .closure_module_origins
-                                        .get(cid)
-                                        .is_some_and(|origin| origin != &module.header.source_label)
+                                if has_special_closure_meta
+                                    && (self.closure_generated_function_artifacts.contains_key(cid)
+                                        || self.closure_method_metadata.contains_key(cid)
+                                        || self.closure_lexical_super_metadata.contains_key(cid)
+                                        || self.arrow_lexical_this.contains_key(cid)
+                                        || self.arrow_derived_this.contains_key(cid)
+                                        || self.closure_module_origins.get(cid).is_some_and(
+                                            |origin| origin != &module.header.source_label,
+                                        ))
                                 {
                                     break;
                                 }
                                 let Some(closure) = self.closures.get(*cid as usize) else {
                                     break;
                                 };
-                                (closure.function_index, Some(*cid))
+                                let env_len = closure.captured_env.len();
+                                (closure.function_index, Some(*cid), env_len, env_len)
                             }
                             _ => break,
                         };
@@ -2417,15 +2427,6 @@ impl InterpreterCore {
                     if callee_closure_id.is_none() && active_closure_id.is_some() {
                         break;
                     }
-                    let (callee_base_scope_depth, captured_env_len) =
-                        if let Some(cid) = callee_closure_id {
-                            let Some(closure) = self.closures.get(cid as usize) else {
-                                break;
-                            };
-                            (closure.captured_env.len(), closure.captured_env.len())
-                        } else {
-                            (cur_scope_depth, 0)
-                        };
                     if callee_base_scope_depth >= max_scope_depth {
                         break;
                     }
@@ -2448,25 +2449,14 @@ impl InterpreterCore {
                         break;
                     }
                     let copy_count = args_count.min(usize::from(meta.arity));
-                    if args_start.saturating_add(copy_count) > frame_limit {
+                    if copy_count > 8
+                        || args_start.saturating_add(copy_count) > cur_width.min(frame_limit)
+                    {
                         break;
                     }
-                    let mut arg_buf = [const { Value::Undefined }; 8];
-                    if copy_count > arg_buf.len() {
-                        break;
-                    }
-                    let mut all_args_static = true;
-                    for (i, slot) in arg_buf.iter_mut().enumerate().take(copy_count) {
-                        if let Some(v) =
-                            copy_static_value(&self.registers.value[base + args_start + i])
-                        {
-                            *slot = v;
-                        } else {
-                            all_args_static = false;
-                            break;
-                        }
-                    }
-                    if !all_args_static {
+                    if !(0..copy_count).all(|i| {
+                        Self::static_register_value(&self.registers.value[base + args_start + i])
+                    }) {
                         break;
                     }
 
@@ -2535,9 +2525,19 @@ impl InterpreterCore {
                     // +1 seed_epoch for clear_current_register_frame_width.
                     total_writes += 1;
 
-                    // Copy arguments into callee parameter registers 0..copy_count.
-                    for (i, val) in arg_buf.into_iter().take(copy_count).enumerate() {
-                        self.registers.value[next_base + i] = val;
+                    // Copy static arguments directly from caller frame to disjoint callee window.
+                    if copy_count > 0 {
+                        let (caller_regs, callee_regs) =
+                            self.registers.value.split_at_mut(next_base);
+                        let src_start = base + args_start;
+                        for (dst_slot, src_slot) in callee_regs[..copy_count]
+                            .iter_mut()
+                            .zip(&caller_regs[src_start..src_start + copy_count])
+                        {
+                            if let Some(val) = copy_static_value(src_slot) {
+                                *dst_slot = val;
+                            }
+                        }
                     }
                     total_writes += copy_count as u64;
 
@@ -2591,29 +2591,43 @@ impl InterpreterCore {
                     {
                         break;
                     }
-                    let (func_idx, callee_closure_id, callee_val) =
-                        match &self.registers.value[base + callee_reg] {
-                            Value::Function(idx) => (*idx, None, Value::Function(*idx)),
-                            Value::Closure(cid) => {
-                                if self.closure_generated_function_artifacts.contains_key(cid)
+                    let (
+                        func_idx,
+                        callee_closure_id,
+                        callee_val,
+                        callee_base_scope_depth,
+                        captured_env_len,
+                    ) = match &self.registers.value[base + callee_reg] {
+                        Value::Function(idx) => {
+                            (*idx, None, Value::Function(*idx), cur_scope_depth, 0)
+                        }
+                        Value::Closure(cid) => {
+                            if has_special_closure_meta
+                                && (self.closure_generated_function_artifacts.contains_key(cid)
                                     || self.closure_method_metadata.contains_key(cid)
                                     || self.closure_lexical_super_metadata.contains_key(cid)
                                     || self.arrow_lexical_this.contains_key(cid)
                                     || self.arrow_derived_this.contains_key(cid)
-                                    || self
-                                        .closure_module_origins
-                                        .get(cid)
-                                        .is_some_and(|origin| origin != &module.header.source_label)
-                                {
-                                    break;
-                                }
-                                let Some(closure) = self.closures.get(*cid as usize) else {
-                                    break;
-                                };
-                                (closure.function_index, Some(*cid), Value::Closure(*cid))
+                                    || self.closure_module_origins.get(cid).is_some_and(|origin| {
+                                        origin != &module.header.source_label
+                                    }))
+                            {
+                                break;
                             }
-                            _ => break,
-                        };
+                            let Some(closure) = self.closures.get(*cid as usize) else {
+                                break;
+                            };
+                            let env_len = closure.captured_env.len();
+                            (
+                                closure.function_index,
+                                Some(*cid),
+                                Value::Closure(*cid),
+                                env_len,
+                                env_len,
+                            )
+                        }
+                        _ => break,
+                    };
                     let Some(meta) = program.fast_call_fn(func_idx) else {
                         break;
                     };
@@ -2623,38 +2637,18 @@ impl InterpreterCore {
                     if callee_closure_id.is_none() && active_closure_id.is_some() {
                         break;
                     }
-                    let (callee_base_scope_depth, captured_env_len) =
-                        if let Some(cid) = callee_closure_id {
-                            let Some(closure) = self.closures.get(cid as usize) else {
-                                break;
-                            };
-                            (closure.captured_env.len(), closure.captured_env.len())
-                        } else {
-                            (cur_scope_depth, 0)
-                        };
                     if callee_base_scope_depth >= max_scope_depth {
                         break;
                     }
                     let copy_count = args_count.min(usize::from(meta.arity));
-                    if args_start.saturating_add(copy_count) > frame_limit {
+                    if copy_count > 8
+                        || args_start.saturating_add(copy_count) > cur_width.min(frame_limit)
+                    {
                         break;
                     }
-                    let mut arg_buf = [const { Value::Undefined }; 8];
-                    if copy_count > arg_buf.len() {
-                        break;
-                    }
-                    let mut all_args_static = true;
-                    for (i, slot) in arg_buf.iter_mut().enumerate().take(copy_count) {
-                        if let Some(v) =
-                            copy_static_value(&self.registers.value[base + args_start + i])
-                        {
-                            *slot = v;
-                        } else {
-                            all_args_static = false;
-                            break;
-                        }
-                    }
-                    if !all_args_static {
+                    if !(0..copy_count).all(|i| {
+                        Self::static_register_value(&self.registers.value[base + args_start + i])
+                    }) {
                         break;
                     }
                     let next_base = base.saturating_add(cur_width);
@@ -2793,8 +2787,18 @@ impl InterpreterCore {
                     max_reg_written_end = window_end;
                     total_writes += 1;
 
-                    for (i, val) in arg_buf.into_iter().take(copy_count).enumerate() {
-                        self.registers.value[next_base + i] = val;
+                    if copy_count > 0 {
+                        let (caller_regs, callee_regs) =
+                            self.registers.value.split_at_mut(next_base);
+                        let src_start = base + args_start;
+                        for (dst_slot, src_slot) in callee_regs[..copy_count]
+                            .iter_mut()
+                            .zip(&caller_regs[src_start..src_start + copy_count])
+                        {
+                            if let Some(val) = copy_static_value(src_slot) {
+                                *dst_slot = val;
+                            }
+                        }
                     }
                     total_writes += copy_count as u64;
 
@@ -3695,23 +3699,28 @@ impl InterpreterCore {
                             else {
                                 break;
                             };
-                            let (func_idx, callee_closure_id, super_home_object) = match &self
-                                .registers
-                                .value[base + callee_reg]
-                            {
-                                Value::Function(idx) => (*idx, None, None),
+                            let (
+                                func_idx,
+                                callee_closure_id,
+                                super_home_object,
+                                callee_base_scope_depth,
+                                captured_env_len,
+                            ) = match &self.registers.value[base + callee_reg] {
+                                Value::Function(idx) => (*idx, None, None, cur_scope_depth, 0),
                                 Value::Closure(cid) => {
-                                    if self.closure_generated_function_artifacts.contains_key(cid)
-                                        || self.closure_lexical_super_metadata.contains_key(cid)
-                                        || self.arrow_lexical_this.contains_key(cid)
-                                        || self.arrow_derived_this.contains_key(cid)
-                                        || self.closure_module_origins.get(cid).is_some_and(
-                                            |origin| origin != &module.header.source_label,
-                                        )
-                                    {
-                                        break;
-                                    }
-                                    let method_home =
+                                    let method_home = if has_special_closure_meta {
+                                        if self
+                                            .closure_generated_function_artifacts
+                                            .contains_key(cid)
+                                            || self.closure_lexical_super_metadata.contains_key(cid)
+                                            || self.arrow_lexical_this.contains_key(cid)
+                                            || self.arrow_derived_this.contains_key(cid)
+                                            || self.closure_module_origins.get(cid).is_some_and(
+                                                |origin| origin != &module.header.source_label,
+                                            )
+                                        {
+                                            break;
+                                        }
                                         if let Some(meta) = self.closure_method_metadata.get(cid) {
                                             if meta.definition_label != Label::Public
                                                 || self
@@ -3728,11 +3737,21 @@ impl InterpreterCore {
                                             Some(meta.home_object)
                                         } else {
                                             None
-                                        };
+                                        }
+                                    } else {
+                                        None
+                                    };
                                     let Some(closure) = self.closures.get(*cid as usize) else {
                                         break;
                                     };
-                                    (closure.function_index, Some(*cid), method_home)
+                                    let env_len = closure.captured_env.len();
+                                    (
+                                        closure.function_index,
+                                        Some(*cid),
+                                        method_home,
+                                        env_len,
+                                        env_len,
+                                    )
                                 }
                                 _ => unreachable!(),
                             };
@@ -3745,15 +3764,6 @@ impl InterpreterCore {
                             if callee_closure_id.is_none() && active_closure_id.is_some() {
                                 break;
                             }
-                            let (callee_base_scope_depth, captured_env_len) =
-                                if let Some(cid) = callee_closure_id {
-                                    let Some(closure) = self.closures.get(cid as usize) else {
-                                        break;
-                                    };
-                                    (closure.captured_env.len(), closure.captured_env.len())
-                                } else {
-                                    (cur_scope_depth, 0)
-                                };
                             if callee_base_scope_depth >= max_scope_depth {
                                 break;
                             }
@@ -3777,22 +3787,17 @@ impl InterpreterCore {
                                 break;
                             }
                             let copy_count = args_count.min(usize::from(meta.arity));
-                            let mut arg_buf = [const { Value::Undefined }; 8];
-                            if copy_count > arg_buf.len() {
+                            if copy_count > 8
+                                || args_start.saturating_add(copy_count)
+                                    > cur_width.min(frame_limit)
+                            {
                                 break;
                             }
-                            let mut all_args_static = true;
-                            for (i, slot) in arg_buf.iter_mut().enumerate().take(copy_count) {
-                                if let Some(v) =
-                                    copy_static_value(&self.registers.value[base + args_start + i])
-                                {
-                                    *slot = v;
-                                } else {
-                                    all_args_static = false;
-                                    break;
-                                }
-                            }
-                            if !all_args_static {
+                            if !(0..copy_count).all(|i| {
+                                Self::static_register_value(
+                                    &self.registers.value[base + args_start + i],
+                                )
+                            }) {
                                 break;
                             }
                             let next_base = base.saturating_add(cur_width);
@@ -3830,8 +3835,18 @@ impl InterpreterCore {
                             }
                             max_reg_written_end = window_end;
                             total_writes += 1;
-                            for (i, val) in arg_buf.into_iter().take(copy_count).enumerate() {
-                                self.registers.value[next_base + i] = val;
+                            if copy_count > 0 {
+                                let (caller_regs, callee_regs) =
+                                    self.registers.value.split_at_mut(next_base);
+                                let src_start = base + args_start;
+                                for (dst_slot, src_slot) in callee_regs[..copy_count]
+                                    .iter_mut()
+                                    .zip(&caller_regs[src_start..src_start + copy_count])
+                                {
+                                    if let Some(val) = copy_static_value(src_slot) {
+                                        *dst_slot = val;
+                                    }
+                                }
                             }
                             total_writes += copy_count as u64;
                             fast_frames.push(FastFrame {
@@ -4924,20 +4939,231 @@ impl InterpreterCore {
             body_ops.push(op);
         }
 
+        #[derive(Clone, Copy)]
+        enum LeafScalar {
+            Undefined,
+            Null,
+            Bool(bool),
+            Int(i64),
+            Float(Float64),
+            Object(u32),
+        }
+
+        impl LeafScalar {
+            #[inline(always)]
+            fn from_value(value: &Value) -> Option<Self> {
+                match value {
+                    Value::Undefined => Some(Self::Undefined),
+                    Value::Null => Some(Self::Null),
+                    Value::Bool(b) => Some(Self::Bool(*b)),
+                    Value::Int(n) => Some(Self::Int(*n)),
+                    Value::Float(f) => Some(Self::Float(*f)),
+                    Value::Object(id) => Some(Self::Object(id.0)),
+                    _ => None,
+                }
+            }
+
+            #[inline(always)]
+            fn from_numeric_value(value: Value) -> Option<Self> {
+                match value {
+                    Value::Int(n) => Some(Self::Int(n)),
+                    Value::Float(f) => Some(Self::Float(f)),
+                    _ => None,
+                }
+            }
+
+            #[inline(always)]
+            fn as_f64(self) -> Option<f64> {
+                match self {
+                    Self::Int(n) => Some(n as f64),
+                    Self::Float(f) => Some(f.inner()),
+                    _ => None,
+                }
+            }
+
+            #[inline(always)]
+            fn is_truthy(self) -> bool {
+                match self {
+                    Self::Undefined | Self::Null => false,
+                    Self::Bool(b) => b,
+                    Self::Int(n) => n != 0,
+                    Self::Float(f) => {
+                        let v = f.inner();
+                        v != 0.0 && !v.is_nan()
+                    }
+                    Self::Object(_) => true,
+                }
+            }
+
+            #[inline(always)]
+            fn is_nullish(self) -> bool {
+                matches!(self, Self::Undefined | Self::Null)
+            }
+
+            #[inline(always)]
+            fn to_ordering(self) -> Option<std::cmp::Ordering> {
+                match self {
+                    Self::Int(n) => Some(n.cmp(&0)),
+                    Self::Float(f) => {
+                        let n = f.inner();
+                        if n < 0.0 {
+                            Some(std::cmp::Ordering::Less)
+                        } else if n > 0.0 {
+                            Some(std::cmp::Ordering::Greater)
+                        } else {
+                            Some(std::cmp::Ordering::Equal)
+                        }
+                    }
+                    Self::Bool(b) => Some(if b {
+                        std::cmp::Ordering::Greater
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }),
+                    Self::Null | Self::Undefined => Some(std::cmp::Ordering::Equal),
+                    Self::Object(_) => None,
+                }
+            }
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum DiffReg {
+            Unknown,
+            ParamA,
+            ParamB,
+            DiffAB,
+            DiffBA,
+        }
+
         let arity = (func.arity as usize).min(2);
+        let diff_comparator: Option<(bool, u64)> = if arity >= 2 && body_ops.len() <= 8 {
+            let mut state = [DiffReg::Unknown; 32];
+            state[0] = DiffReg::ParamA;
+            state[1] = DiffReg::ParamB;
+            let mut detected = None;
+            for (idx, op) in body_ops.iter().enumerate() {
+                use FastOpcode as Op;
+                match op.opcode {
+                    Op::Move => {
+                        let dst = usize::from(op.dst);
+                        let src = usize::from(op.lhs);
+                        if dst >= 32 || src >= 32 {
+                            break;
+                        }
+                        state[dst] = state[src];
+                    }
+                    Op::Sub => {
+                        let dst = usize::from(op.dst);
+                        let lhs = usize::from(op.lhs);
+                        let rhs = usize::from(op.rhs);
+                        if dst >= 32 || lhs >= 32 || rhs >= 32 {
+                            break;
+                        }
+                        state[dst] = match (state[lhs], state[rhs]) {
+                            (DiffReg::ParamA, DiffReg::ParamB) => DiffReg::DiffAB,
+                            (DiffReg::ParamB, DiffReg::ParamA) => DiffReg::DiffBA,
+                            _ => DiffReg::Unknown,
+                        };
+                    }
+                    Op::Return => {
+                        let src = usize::from(op.lhs);
+                        if src < 32 {
+                            let steps = (idx as u64) + 1;
+                            detected = match state[src] {
+                                DiffReg::DiffAB => Some((true, steps)),
+                                DiffReg::DiffBA => Some((false, steps)),
+                                _ => None,
+                            };
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            detected
+        } else {
+            None
+        };
+
         let scratch_bytes = Self::estimate_value_vec_bytes(&elements);
         self.json_reserve_temporary(scratch_bytes)?;
         let outcome = (|| -> Result<Vec<Value>, InterpreterError> {
             let mut sort_label = context_label.clone();
             let mut source = elements;
+            let budget_limit = self.config.instruction_budget;
+            let mut exec_ticks = self.instructions_executed;
+
+            // Fast pure-i64 bottom-up stable merge sort for canonical `(a, b) => a - b`
+            // / `(a, b) => b - a` comparators when all elements are safe ints and the
+            // worst-case comparison tick count fits within the instruction budget.
+            if let Some((ascending, body_steps)) = diff_comparator
+                && sort_label == Label::Public
+                && self.config.cancellation_token.is_none()
+                && source.iter().all(|v| matches!(v, Value::Int(_)))
+            {
+                let call_ticks = body_steps.saturating_add(CALLBACK_TRAMPOLINE_STEPS);
+                let log2_ceil = u64::from(usize::BITS - (len - 1).leading_zeros());
+                let max_comparisons = (len as u64).saturating_mul(log2_ceil);
+                let budget_fits = max_comparisons
+                    .checked_mul(call_ticks)
+                    .and_then(|total| exec_ticks.checked_add(total))
+                    .is_some_and(|end| end <= budget_limit);
+                if budget_fits {
+                    let mut nums: Vec<i64> = Vec::new();
+                    let mut scratch_nums: Vec<i64> = Vec::new();
+                    if nums.try_reserve_exact(len).is_ok()
+                        && scratch_nums.try_reserve_exact(len).is_ok()
+                    {
+                        for v in &source {
+                            if let Value::Int(n) = *v {
+                                nums.push(n);
+                            }
+                        }
+                        let mut comparisons = 0u64;
+                        let mut width = 1usize;
+                        while width < len {
+                            scratch_nums.clear();
+                            let mut start_idx = 0usize;
+                            while start_idx < len {
+                                let middle = start_idx.saturating_add(width).min(len);
+                                let end_idx =
+                                    start_idx.saturating_add(width.saturating_mul(2)).min(len);
+                                let (mut left, mut right) = (start_idx, middle);
+                                while left < middle && right < end_idx {
+                                    comparisons += 1;
+                                    let lv = nums[left];
+                                    let rv = nums[right];
+                                    let take_right = if ascending { lv > rv } else { rv > lv };
+                                    if take_right {
+                                        scratch_nums.push(rv);
+                                        right += 1;
+                                    } else {
+                                        scratch_nums.push(lv);
+                                        left += 1;
+                                    }
+                                }
+                                scratch_nums.extend_from_slice(&nums[left..middle]);
+                                scratch_nums.extend_from_slice(&nums[right..end_idx]);
+                                start_idx = end_idx;
+                            }
+                            std::mem::swap(&mut nums, &mut scratch_nums);
+                            width = width.saturating_mul(2);
+                        }
+                        self.instructions_executed =
+                            exec_ticks.saturating_add(comparisons.saturating_mul(call_ticks));
+                        for (slot, n) in source.iter_mut().zip(nums) {
+                            *slot = Value::Int(n);
+                        }
+                        return Ok(source);
+                    }
+                }
+            }
+
             let mut merged: Vec<Value> = Vec::new();
             merged
                 .try_reserve_exact(len)
                 .map_err(|_| self.memory_budget_error(u64::MAX, self.heap_object_count_u32()))?;
 
-            let budget_limit = self.config.instruction_budget;
-            let mut exec_ticks = self.instructions_executed;
-            let mut local_regs = [const { Value::Undefined }; 32];
+            let mut local_regs = [LeafScalar::Undefined; 32];
 
             let mut width = 1usize;
             while width < len {
@@ -4973,17 +5199,34 @@ impl InterpreterCore {
                         // in addition to the bounded comparator body. Let the
                         // canonical callback find the exact refusal point when
                         // the full cost cannot fit, including counter overflow.
-                        let fast_ord = if sort_label == Label::Public
+                        let fast_ord = if let Some((ascending, body_steps)) = diff_comparator
+                            && sort_label == Label::Public
+                            && exec_ticks
+                                .checked_add(body_steps + CALLBACK_TRAMPOLINE_STEPS)
+                                .is_some_and(|ticks| ticks <= budget_limit)
+                            && let (Some(a), Some(b)) =
+                                (number_as_f64(&source[left]), number_as_f64(&source[right]))
+                        {
+                            let d = if ascending { a - b } else { b - a };
+                            let ord = if d < 0.0 {
+                                std::cmp::Ordering::Less
+                            } else if d > 0.0 {
+                                std::cmp::Ordering::Greater
+                            } else {
+                                std::cmp::Ordering::Equal
+                            };
+                            exec_ticks += body_steps + CALLBACK_TRAMPOLINE_STEPS;
+                            Some(ord)
+                        } else if sort_label == Label::Public
                             && exec_ticks
                                 .checked_add(MAX_COMPARATOR_STEPS + CALLBACK_TRAMPOLINE_STEPS)
                                 .is_some_and(|ticks| ticks <= budget_limit)
                             && let (Some(a_val), Some(b_val)) = (
-                                copy_static_value(&source[left]),
-                                copy_static_value(&source[right]),
-                            ) {
-                            for slot in local_regs.iter_mut().take(frame_size) {
-                                *slot = Value::Undefined;
-                            }
+                                LeafScalar::from_value(&source[left]),
+                                LeafScalar::from_value(&source[right]),
+                            )
+                        {
+                            local_regs[..frame_size].fill(LeafScalar::Undefined);
                             if arity >= 1 {
                                 local_regs[0] = a_val;
                             }
@@ -4992,7 +5235,7 @@ impl InterpreterCore {
                             }
                             let mut rel_ip = 0usize;
                             let mut step_count = 0u64;
-                            let mut ret_val: Option<Value> = None;
+                            let mut ret_val: Option<LeafScalar> = None;
                             while step_count < MAX_COMPARATOR_STEPS {
                                 let Some(&op) = body_ops.get(rel_ip) else {
                                     break;
@@ -5004,55 +5247,52 @@ impl InterpreterCore {
                                         let v = op.payload as i64;
                                         local_regs[usize::from(op.dst)] =
                                             if (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&v) {
-                                                Value::Int(v)
+                                                LeafScalar::Int(v)
                                             } else {
-                                                Value::Float(Float64::new(v as f64))
+                                                LeafScalar::Float(Float64::new(v as f64))
                                             };
                                         rel_ip += 1;
                                     }
                                     Op::LoadFloat => {
-                                        local_regs[usize::from(op.dst)] =
-                                            Value::Float(Float64::new(f64::from_bits(op.payload)));
+                                        local_regs[usize::from(op.dst)] = LeafScalar::Float(
+                                            Float64::new(f64::from_bits(op.payload)),
+                                        );
                                         rel_ip += 1;
                                     }
                                     Op::LoadBool => {
                                         local_regs[usize::from(op.dst)] =
-                                            Value::Bool(op.payload != 0);
+                                            LeafScalar::Bool(op.payload != 0);
                                         rel_ip += 1;
                                     }
                                     Op::LoadNull => {
-                                        local_regs[usize::from(op.dst)] = Value::Null;
+                                        local_regs[usize::from(op.dst)] = LeafScalar::Null;
                                         rel_ip += 1;
                                     }
                                     Op::LoadUndefined => {
-                                        local_regs[usize::from(op.dst)] = Value::Undefined;
+                                        local_regs[usize::from(op.dst)] = LeafScalar::Undefined;
                                         rel_ip += 1;
                                     }
                                     Op::Move => {
-                                        let Some(v) =
-                                            copy_static_value(&local_regs[usize::from(op.lhs)])
-                                        else {
-                                            break;
-                                        };
-                                        local_regs[usize::from(op.dst)] = v;
+                                        local_regs[usize::from(op.dst)] =
+                                            local_regs[usize::from(op.lhs)];
                                         rel_ip += 1;
                                     }
                                     Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod => {
-                                        let lv = &local_regs[usize::from(op.lhs)];
-                                        let rv = &local_regs[usize::from(op.rhs)];
-                                        let res = if let (Value::Int(a), Value::Int(b)) = (lv, rv) {
+                                        let lv = local_regs[usize::from(op.lhs)];
+                                        let rv = local_regs[usize::from(op.rhs)];
+                                        let val = if let (LeafScalar::Int(a), LeafScalar::Int(b)) =
+                                            (lv, rv)
+                                        {
                                             match op.opcode {
-                                                Op::Add => js_int_add(*a, *b),
-                                                Op::Sub => js_int_sub(*a, *b),
-                                                Op::Mul => js_int_mul(*a, *b),
-                                                Op::Div => {
-                                                    js_number_to_value(*a as f64 / *b as f64)
-                                                }
-                                                Op::Mod => js_int_mod(*a, *b),
+                                                Op::Add => js_int_add(a, b),
+                                                Op::Sub => js_int_sub(a, b),
+                                                Op::Mul => js_int_mul(a, b),
+                                                Op::Div => js_number_to_value(a as f64 / b as f64),
+                                                Op::Mod => js_int_mod(a, b),
                                                 _ => unreachable!(),
                                             }
                                         } else if let (Some(a), Some(b)) =
-                                            (number_as_f64(lv), number_as_f64(rv))
+                                            (lv.as_f64(), rv.as_f64())
                                         {
                                             js_number_to_value(match op.opcode {
                                                 Op::Add => a + b,
@@ -5065,20 +5305,30 @@ impl InterpreterCore {
                                         } else {
                                             break;
                                         };
+                                        let Some(res) = LeafScalar::from_numeric_value(val) else {
+                                            break;
+                                        };
                                         local_regs[usize::from(op.dst)] = res;
                                         rel_ip += 1;
                                     }
                                     Op::UnaryNeg => {
                                         let res = match local_regs[usize::from(op.lhs)] {
-                                            Value::Int(n)
+                                            LeafScalar::Int(n)
                                                 if n != 0
                                                     && (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER)
                                                         .contains(&n) =>
                                             {
-                                                Value::Int(-n)
+                                                LeafScalar::Int(-n)
                                             }
-                                            Value::Float(f) if !f.is_nan() && f.inner() != 0.0 => {
-                                                js_number_to_value(-f.inner())
+                                            LeafScalar::Float(f)
+                                                if !f.is_nan() && f.inner() != 0.0 =>
+                                            {
+                                                let Some(v) = LeafScalar::from_numeric_value(
+                                                    js_number_to_value(-f.inner()),
+                                                ) else {
+                                                    break;
+                                                };
+                                                v
                                             }
                                             _ => break,
                                         };
@@ -5087,9 +5337,9 @@ impl InterpreterCore {
                                     }
                                     Op::UnaryPlus => {
                                         let res = match local_regs[usize::from(op.lhs)] {
-                                            Value::Int(n) => Value::Int(n),
-                                            Value::Float(f) => Value::Float(f),
-                                            Value::Bool(b) => Value::Int(i64::from(b)),
+                                            LeafScalar::Int(n) => LeafScalar::Int(n),
+                                            LeafScalar::Float(f) => LeafScalar::Float(f),
+                                            LeafScalar::Bool(b) => LeafScalar::Int(i64::from(b)),
                                             _ => break,
                                         };
                                         local_regs[usize::from(op.dst)] = res;
@@ -5097,7 +5347,8 @@ impl InterpreterCore {
                                     }
                                     Op::Inc | Op::Dec => {
                                         let delta: i64 = if op.opcode == Op::Inc { 1 } else { -1 };
-                                        let Value::Int(n) = local_regs[usize::from(op.lhs)] else {
+                                        let LeafScalar::Int(n) = local_regs[usize::from(op.lhs)]
+                                        else {
                                             break;
                                         };
                                         let Some(stepped) = n.checked_add(delta).filter(|v| {
@@ -5105,30 +5356,31 @@ impl InterpreterCore {
                                         }) else {
                                             break;
                                         };
-                                        local_regs[usize::from(op.dst)] = Value::Int(stepped);
+                                        local_regs[usize::from(op.dst)] = LeafScalar::Int(stepped);
                                         rel_ip += 1;
                                     }
                                     Op::LogicalNot => {
                                         let t = local_regs[usize::from(op.lhs)].is_truthy();
-                                        local_regs[usize::from(op.dst)] = Value::Bool(!t);
+                                        local_regs[usize::from(op.dst)] = LeafScalar::Bool(!t);
                                         rel_ip += 1;
                                     }
                                     Op::BitNot => {
-                                        let Value::Int(n) = local_regs[usize::from(op.lhs)] else {
+                                        let LeafScalar::Int(n) = local_regs[usize::from(op.lhs)]
+                                        else {
                                             break;
                                         };
                                         local_regs[usize::from(op.dst)] =
-                                            Value::Int(!(n as i32) as i64);
+                                            LeafScalar::Int(!(n as i32) as i64);
                                         rel_ip += 1;
                                     }
                                     Op::Void => {
-                                        local_regs[usize::from(op.dst)] = Value::Undefined;
+                                        local_regs[usize::from(op.dst)] = LeafScalar::Undefined;
                                         rel_ip += 1;
                                     }
                                     Op::Lt | Op::Lte | Op::Gt | Op::Gte => {
                                         let (Some(a), Some(b)) = (
-                                            number_as_f64(&local_regs[usize::from(op.lhs)]),
-                                            number_as_f64(&local_regs[usize::from(op.rhs)]),
+                                            local_regs[usize::from(op.lhs)].as_f64(),
+                                            local_regs[usize::from(op.rhs)].as_f64(),
                                         ) else {
                                             break;
                                         };
@@ -5139,7 +5391,7 @@ impl InterpreterCore {
                                             Op::Gte => a >= b,
                                             _ => unreachable!(),
                                         };
-                                        local_regs[usize::from(op.dst)] = Value::Bool(c);
+                                        local_regs[usize::from(op.dst)] = LeafScalar::Bool(c);
                                         rel_ip += 1;
                                     }
                                     Op::Eq | Op::StrictEq | Op::NotEq | Op::StrictNotEq => {
@@ -5148,28 +5400,31 @@ impl InterpreterCore {
                                         let negate =
                                             matches!(op.opcode, Op::NotEq | Op::StrictNotEq);
                                         let eq = match (
-                                            &local_regs[usize::from(op.lhs)],
-                                            &local_regs[usize::from(op.rhs)],
+                                            local_regs[usize::from(op.lhs)],
+                                            local_regs[usize::from(op.rhs)],
                                         ) {
-                                            (Value::Int(a), Value::Int(b)) => a == b,
-                                            (Value::Float(a), Value::Float(b)) => {
+                                            (LeafScalar::Int(a), LeafScalar::Int(b)) => a == b,
+                                            (LeafScalar::Float(a), LeafScalar::Float(b)) => {
                                                 a.inner() == b.inner()
                                             }
-                                            (Value::Int(a), Value::Float(b)) => {
-                                                (*a as f64) == b.inner()
+                                            (LeafScalar::Int(a), LeafScalar::Float(b)) => {
+                                                (a as f64) == b.inner()
                                             }
-                                            (Value::Float(a), Value::Int(b)) => {
-                                                a.inner() == (*b as f64)
+                                            (LeafScalar::Float(a), LeafScalar::Int(b)) => {
+                                                a.inner() == (b as f64)
                                             }
-                                            (Value::Bool(a), Value::Bool(b)) => a == b,
-                                            (Value::Undefined, Value::Undefined)
-                                            | (Value::Null, Value::Null) => true,
-                                            (Value::Null, Value::Undefined)
-                                            | (Value::Undefined, Value::Null) => !strict,
+                                            (LeafScalar::Bool(a), LeafScalar::Bool(b)) => a == b,
+                                            (LeafScalar::Object(a), LeafScalar::Object(b)) => {
+                                                a == b
+                                            }
+                                            (LeafScalar::Undefined, LeafScalar::Undefined)
+                                            | (LeafScalar::Null, LeafScalar::Null) => true,
+                                            (LeafScalar::Null, LeafScalar::Undefined)
+                                            | (LeafScalar::Undefined, LeafScalar::Null) => !strict,
                                             _ => break,
                                         };
                                         local_regs[usize::from(op.dst)] =
-                                            Value::Bool(if negate { !eq } else { eq });
+                                            LeafScalar::Bool(if negate { !eq } else { eq });
                                         rel_ip += 1;
                                     }
                                     Op::BitAnd
@@ -5178,14 +5433,14 @@ impl InterpreterCore {
                                     | Op::Shl
                                     | Op::Shr
                                     | Op::Ushr => {
-                                        let (Value::Int(a), Value::Int(b)) = (
-                                            &local_regs[usize::from(op.lhs)],
-                                            &local_regs[usize::from(op.rhs)],
+                                        let (LeafScalar::Int(a), LeafScalar::Int(b)) = (
+                                            local_regs[usize::from(op.lhs)],
+                                            local_regs[usize::from(op.rhs)],
                                         ) else {
                                             break;
                                         };
-                                        let l = *a as i32;
-                                        let r = *b as i32;
+                                        let l = a as i32;
+                                        let r = b as i32;
                                         let shift = (r as u32) & 31;
                                         let out = match op.opcode {
                                             Op::BitAnd => (l & r) as i64,
@@ -5196,7 +5451,7 @@ impl InterpreterCore {
                                             Op::Ushr => (l as u32).wrapping_shr(shift) as i64,
                                             _ => unreachable!(),
                                         };
-                                        local_regs[usize::from(op.dst)] = Value::Int(out);
+                                        local_regs[usize::from(op.dst)] = LeafScalar::Int(out);
                                         rel_ip += 1;
                                     }
                                     Op::Jump => {
@@ -5232,51 +5487,18 @@ impl InterpreterCore {
                                         }
                                     }
                                     Op::Return => {
-                                        ret_val =
-                                            copy_static_value(&local_regs[usize::from(op.lhs)]);
+                                        ret_val = Some(local_regs[usize::from(op.lhs)]);
                                         break;
                                     }
                                     _ => break,
                                 }
                             }
-                            if let Some(rv) = ret_val {
-                                let ord = match rv {
-                                    Value::Int(n) => {
-                                        if n < 0 {
-                                            Some(std::cmp::Ordering::Less)
-                                        } else if n > 0 {
-                                            Some(std::cmp::Ordering::Greater)
-                                        } else {
-                                            Some(std::cmp::Ordering::Equal)
-                                        }
-                                    }
-                                    Value::Float(f) => {
-                                        let n = f.inner();
-                                        if n < 0.0 {
-                                            Some(std::cmp::Ordering::Less)
-                                        } else if n > 0.0 {
-                                            Some(std::cmp::Ordering::Greater)
-                                        } else {
-                                            Some(std::cmp::Ordering::Equal)
-                                        }
-                                    }
-                                    Value::Bool(b) => Some(if b {
-                                        std::cmp::Ordering::Greater
-                                    } else {
-                                        std::cmp::Ordering::Equal
-                                    }),
-                                    Value::Null | Value::Undefined => {
-                                        Some(std::cmp::Ordering::Equal)
-                                    }
-                                    _ => None,
-                                };
-                                if let Some(ord) = ord {
-                                    // Charge exact trampoline CallMethod + body + Halt ticks.
-                                    exec_ticks += step_count + CALLBACK_TRAMPOLINE_STEPS;
-                                    Some(ord)
-                                } else {
-                                    None
-                                }
+                            if let Some(rv) = ret_val
+                                && let Some(ord) = rv.to_ordering()
+                            {
+                                // Charge exact trampoline CallMethod + body + Halt ticks.
+                                exec_ticks += step_count + CALLBACK_TRAMPOLINE_STEPS;
+                                Some(ord)
                             } else {
                                 None
                             }
@@ -5306,10 +5528,14 @@ impl InterpreterCore {
                             ord
                         };
                         if ordering == std::cmp::Ordering::Greater {
-                            merged.push(source[right].clone());
+                            let val = copy_static_value(&source[right])
+                                .unwrap_or_else(|| source[right].clone());
+                            merged.push(val);
                             right += 1;
                         } else {
-                            merged.push(source[left].clone());
+                            let val = copy_static_value(&source[left])
+                                .unwrap_or_else(|| source[left].clone());
+                            merged.push(val);
                             left += 1;
                         }
                     }
@@ -6815,5 +7041,89 @@ mod tests {
             core.recompute_estimated_memory_bytes(),
             "cached register-file bytes must match exact register sum after Tier-I burst"
         );
+    }
+
+    #[test]
+    fn fast_wave12d_numeric_diff_sort_and_closure_calls_match_tier_r_bit_for_bit() {
+        let src = r#"
+            function makeAdder(a, b, c) {
+                return function (x, y) {
+                    return x + y + a + b + c;
+                };
+            }
+            var add = makeAdder(1, 2, 3);
+            var sum = 0;
+            for (var i = 0; i < 40; i++) {
+                sum = sum + add(i, i * 2);
+            }
+
+            class Box {
+                constructor(a, b) {
+                    this.a = a;
+                    this.b = b;
+                }
+                combine(k) {
+                    return this.a * k + this.b;
+                }
+            }
+            var total = 0;
+            for (var j = 0; j < 20; j++) {
+                var box = new Box(j, j + 1);
+                total = total + box.combine(3);
+            }
+
+            var asc = [9007199254740991, -9007199254740991, 42, -7, 0, 42, 13, -100, 7, 1];
+            asc.sort(function (a, b) { return a - b; });
+            var desc = [5, -2, 9, 5, 0, -100, 17, 3];
+            desc.sort(function (a, b) { return b - a; });
+            var floats = [3.5, -0.0, NaN, Infinity, -Infinity, 0.0, -1.25, 2.5];
+            floats.sort(function (a, b) { return a - b; });
+            var mixed = ["10", "2", "1", 5, -3];
+            mixed.sort(function (a, b) { return a - b; });
+            var custom = [4, 1, 3, 2, 5];
+            custom.sort(function (a, b) { return (a % 2) - (b % 2) || (a - b); });
+
+            "" + sum + "|" + total + "|" + asc.join(",") + "|" + desc.join(",")
+                + "|" + floats.join(",") + "|" + mixed.join(",") + "|" + custom.join(",");
+        "#;
+        let module = lower_script(src);
+        let prog = CompactTier1Program::compile(&module).expect("compact program");
+        for profile in [
+            InterpreterConfig::quickjs_defaults(),
+            InterpreterConfig::v8_defaults(),
+        ] {
+            let mut tier_r_cfg = profile.clone();
+            tier_r_cfg.instruction_budget = 2_000_000;
+            tier_r_cfg.granted_capabilities = test_capabilities();
+            let tier_i_cfg = tier_r_cfg.clone();
+
+            let mut tier_r = InterpreterCore::new(tier_r_cfg, "wave12d-parity");
+            let r_res = tier_r
+                .execute_with_trace_handoff(&module, None, TraceHandoff::RetainInCore)
+                .expect("Tier-R execution succeeds");
+
+            let mut tier_i = InterpreterCore::new(tier_i_cfg, "wave12d-parity");
+            let i_res = tier_i
+                .execute_with_trace_handoff(&module, Some(&prog), TraceHandoff::RetainInCore)
+                .expect("Tier-I execution succeeds");
+
+            assert!(
+                tier_i.tier_i_specialized_instructions_executed > 0,
+                "expected Tier-I fast path to execute"
+            );
+            assert_eq!(i_res.value, r_res.value);
+            assert_eq!(i_res.instructions_executed, r_res.instructions_executed);
+            assert_eq!(
+                tier_i.estimated_memory_bytes(),
+                tier_r.estimated_memory_bytes()
+            );
+            assert_eq!(
+                tier_i.estimated_memory_bytes(),
+                tier_i.recompute_estimated_memory_bytes()
+            );
+            assert_eq!(tier_i.seed_epoch, tier_r.seed_epoch);
+            assert_eq!(tier_i.register_dirty_end, tier_r.register_dirty_end);
+            assert_eq!(tier_i.nondeterminism_trace, tier_r.nondeterminism_trace);
+        }
     }
 }

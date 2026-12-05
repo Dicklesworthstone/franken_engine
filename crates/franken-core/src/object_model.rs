@@ -47,14 +47,14 @@ use indexed_values::IndexedValues;
 /// format, matching the JSON replay/checkpoint boundary used by this carrier.
 #[derive(Debug, Clone)]
 pub struct OrderedStringMap<V> {
-    // Ordinary (non-index) well-formed keys.
+    // Ordinary (non-index) well-formed keys. In Small mode (`<= 8` keys),
+    // entries are stored directly in insertion order with no parallel key
+    // vector. In Large mode, `LargeKeyedValues` owns the tombstoned
+    // insertion-order vector alongside its hash buckets and sorted index.
     by_key: KeyedValues<V>,
     // Canonical array-index keys in numeric order. Dense prefixes use
     // vector offsets; gaps and interior deletion use the ordered dictionary.
     array_entries: IndexedValues<V>,
-    // Historical creation slots. Deleted named keys are tombstoned in the
-    // optional sidecar so repeated deletion does not shift this whole vector.
-    string_insertion_order: Vec<String>,
     // Allocated on first use: an ordinary object's properties have none.
     sidecars: Option<Box<Sidecars<V>>>,
 }
@@ -318,6 +318,9 @@ fn hash_key(key: &str) -> u64 {
 struct LargeKeyedValues<V> {
     entries: Vec<Option<(String, V)>>,
     by_name: BTreeMap<String, usize>,
+    /// Historical creation slots for large maps; deleted slots are tombstoned
+    /// in [`Sidecars::named_string_tombstones`] until amortized compaction.
+    string_insertion_order: Vec<String>,
     /// Deterministic open-addressing slot table (`slot + 1`, `0` = empty,
     /// `u32::MAX` = tombstone). Keeps `BTreeMap` deterministic iteration order
     /// while making `get`, `get_mut`, `contains_key`, `slot_of`, and in-place
@@ -330,14 +333,17 @@ impl<V> LargeKeyedValues<V> {
     fn from_small(small: Vec<(String, V)>) -> Self {
         let mut entries = Vec::with_capacity(small.len() + 1);
         let mut by_name = BTreeMap::new();
+        let mut string_insertion_order = Vec::with_capacity(small.len() + 1);
         for (key, value) in small {
             let slot = entries.len();
             by_name.insert(key.clone(), slot);
+            string_insertion_order.push(key.clone());
             entries.push(Some((key, value)));
         }
         let mut large = Self {
             entries,
             by_name,
+            string_insertion_order,
             buckets: Vec::new(),
             tombstones: 0,
         };
@@ -511,22 +517,25 @@ impl<V> LargeKeyedValues<V> {
             .map(|(key, _)| key.as_str())
     }
 
-    fn insert(&mut self, key: String, value: V) -> Option<V> {
-        let hash = hash_key(&key);
-        if let Some(slot) = self.find_slot_with_hash(&key, hash)
-            && let Some((_, existing)) = self.entries.get_mut(slot).and_then(Option::as_mut)
-        {
-            return Some(std::mem::replace(existing, value));
-        }
-        self.insert_new_with_hash(key, value, hash);
-        None
-    }
-
-    fn insert_new_with_hash(&mut self, key: String, value: V, hash: u64) {
+    fn insert_new_with_hash(&mut self, key: String, value: V, hash: u64) -> usize {
+        let position = self.string_insertion_order.len();
+        self.string_insertion_order.push(key.clone());
         let slot = self.entries.len();
         self.by_name.insert(key.clone(), slot);
         self.entries.push(Some((key, value)));
         self.insert_bucket(hash, slot);
+        position
+    }
+
+    fn insert_new_at_order_position(&mut self, key: String, value: V, position: usize) -> usize {
+        let position = position.min(self.string_insertion_order.len());
+        self.string_insertion_order.insert(position, key.clone());
+        let hash = hash_key(&key);
+        let slot = self.entries.len();
+        self.by_name.insert(key.clone(), slot);
+        self.entries.push(Some((key, value)));
+        self.insert_bucket(hash, slot);
+        position
     }
 
     fn remove(&mut self, key: &str) -> Option<V> {
@@ -573,14 +582,14 @@ impl<V> LargeKeyedValues<V> {
     }
 }
 
-/// Precomputed insertion position from a single lookup when inserting a new
-/// key into [`KeyedValues`], avoiding a redundant second binary search or hash.
+/// Precomputed insertion plan from a single lookup when inserting a new
+/// key into [`KeyedValues`], avoiding a redundant second scan or hash.
 enum KeyedInsertPlan {
-    Small(usize),
+    Small,
     Large(u64),
 }
 
-/// Most entries [`KeyedValues`] keeps in its sorted vector.
+/// Most entries [`KeyedValues`] keeps in its inline insertion-ordered vector.
 const SMALL_KEYED_VALUES: usize = 8;
 
 impl<V> KeyedValues<V> {
@@ -609,10 +618,6 @@ impl<V> KeyedValues<V> {
             }
         }
         None
-    }
-
-    fn small_position(entries: &[(String, V)], key: &str) -> Result<usize, usize> {
-        entries.binary_search_by(|(candidate, _)| candidate.as_str().cmp(key))
     }
 
     #[inline]
@@ -673,16 +678,6 @@ impl<V> KeyedValues<V> {
         }
     }
 
-    fn insert(&mut self, key: String, value: V) -> Option<V> {
-        match self.try_replace_or_plan_insert(&key, value) {
-            Ok(previous) => Some(previous),
-            Err((value, plan)) => {
-                self.finish_insert_new(key, value, plan);
-                None
-            }
-        }
-    }
-
     #[inline]
     fn try_replace_or_plan_insert(
         &mut self,
@@ -690,9 +685,9 @@ impl<V> KeyedValues<V> {
         value: V,
     ) -> Result<V, (V, KeyedInsertPlan)> {
         match self {
-            Self::Small(entries) => match Self::small_position(entries, key) {
-                Ok(index) => Ok(std::mem::replace(&mut entries[index].1, value)),
-                Err(index) => Err((value, KeyedInsertPlan::Small(index))),
+            Self::Small(entries) => match Self::small_find(entries, key) {
+                Some(index) => Ok(std::mem::replace(&mut entries[index].1, value)),
+                None => Err((value, KeyedInsertPlan::Small)),
             },
             Self::Large(large) => {
                 let hash = hash_key(key);
@@ -707,35 +702,60 @@ impl<V> KeyedValues<V> {
         }
     }
 
-    fn finish_insert_new(&mut self, key: String, value: V, plan: KeyedInsertPlan) {
+    fn finish_insert_new(&mut self, key: String, value: V, plan: KeyedInsertPlan) -> usize {
         match plan {
-            KeyedInsertPlan::Small(index) => match self {
+            KeyedInsertPlan::Small => match self {
                 Self::Small(entries) if entries.len() < SMALL_KEYED_VALUES => {
-                    entries.insert(index, (key, value));
+                    let position = entries.len();
+                    entries.push((key, value));
+                    position
                 }
                 Self::Small(entries) => {
                     let mut large = LargeKeyedValues::from_small(std::mem::take(entries));
-                    large.insert(key, value);
+                    let hash = hash_key(&key);
+                    let position = large.insert_new_with_hash(key, value, hash);
                     *self = Self::Large(Box::new(large));
+                    position
                 }
-                Self::Large(_) => {
-                    let _ = self.insert(key, value);
+                Self::Large(large) => {
+                    let hash = hash_key(&key);
+                    large.insert_new_with_hash(key, value, hash)
                 }
             },
             KeyedInsertPlan::Large(hash) => match self {
                 Self::Large(large) => large.insert_new_with_hash(key, value, hash),
-                Self::Small(_) => {
-                    let _ = self.insert(key, value);
+                Self::Small(entries) => {
+                    let mut large = LargeKeyedValues::from_small(std::mem::take(entries));
+                    let position = large.insert_new_with_hash(key, value, hash);
+                    *self = Self::Large(Box::new(large));
+                    position
                 }
             },
         }
     }
 
+    fn insert_new_at_order_position(&mut self, key: String, value: V, position: usize) -> usize {
+        match self {
+            Self::Small(entries) if entries.len() < SMALL_KEYED_VALUES => {
+                let position = position.min(entries.len());
+                entries.insert(position, (key, value));
+                position
+            }
+            Self::Small(entries) => {
+                let mut large = LargeKeyedValues::from_small(std::mem::take(entries));
+                let position = large.insert_new_at_order_position(key, value, position);
+                *self = Self::Large(Box::new(large));
+                position
+            }
+            Self::Large(large) => large.insert_new_at_order_position(key, value, position),
+        }
+    }
+
     fn remove(&mut self, key: &str) -> Option<V> {
         match self {
-            Self::Small(entries) => Self::small_position(entries, key)
-                .ok()
-                .map(|index| entries.remove(index).1),
+            Self::Small(entries) => {
+                Self::small_find(entries, key).map(|index| entries.remove(index).1)
+            }
             Self::Large(large) => large.remove(key),
         }
     }
@@ -770,13 +790,7 @@ impl<V> KeyedValues<V> {
     }
 }
 
-impl<V: PartialEq> PartialEq for KeyedValues<V> {
-    fn eq(&self, other: &Self) -> bool {
-        self.len() == other.len() && self.iter().eq(other.iter())
-    }
-}
-
-/// Key-ordered iterator over [`KeyedValues`].
+/// Storage-ordered iterator over [`KeyedValues`].
 enum KeyedValuesIter<'a, V> {
     Small(std::slice::Iter<'a, (String, V)>),
     Large {
@@ -805,12 +819,13 @@ impl<'a, V> Iterator for KeyedValuesIter<'a, V> {
 
 impl<V: PartialEq> PartialEq for OrderedStringMap<V> {
     fn eq(&self, other: &Self) -> bool {
-        self.by_key == other.by_key
+        self.by_key.len() == other.by_key.len()
             && self.array_entries == other.array_entries
-            && self
-                .live_named_string_keys()
-                .eq(other.live_named_string_keys())
             && Sidecars::equal(self.sidecars.as_deref(), other.sidecars.as_deref())
+            && match (&self.by_key, &other.by_key) {
+                (KeyedValues::Small(a), KeyedValues::Small(b)) => a == b,
+                _ => self.live_named_entries().eq(other.live_named_entries()),
+            }
     }
 }
 
@@ -821,7 +836,6 @@ impl<V> Default for OrderedStringMap<V> {
         Self {
             by_key: KeyedValues::new(),
             array_entries: IndexedValues::new(),
-            string_insertion_order: Vec::new(),
             sidecars: None,
         }
     }
@@ -1112,7 +1126,7 @@ impl<V> OrderedStringMap<V> {
             return self.array_entries.insert(index, (key, value));
         }
         // Single-search replace-or-plan: overwrites return immediately without
-        // touching insertion order, and new keys reuse the exact sorted slot or
+        // touching insertion order, and new keys reuse the exact linear scan or
         // precomputed hash without searching or hashing twice.
         let (value, plan) = match self.by_key.try_replace_or_plan_insert(&key, value) {
             Ok(previous) => return Some(previous),
@@ -1121,12 +1135,7 @@ impl<V> OrderedStringMap<V> {
         if self.sidecars.is_some() {
             self.maybe_compact_named_string_order(false);
         }
-        let position = self.string_insertion_order.len();
-        self.string_insertion_order.push(key.clone());
-        if let Some(sidecars) = self.sidecars.as_deref_mut() {
-            if let Some(positions) = sidecars.named_string_positions.as_mut() {
-                positions.insert(key.clone(), position);
-            }
+        let indexed_key = if let Some(sidecars) = self.sidecars.as_deref_mut() {
             if sidecars.exact_string_insertion_order.is_some()
                 || sidecars.baseline_string_key_order.is_some()
             {
@@ -1140,29 +1149,45 @@ impl<V> OrderedStringMap<V> {
                     order.push(exact_key);
                 }
             }
+            sidecars
+                .named_string_positions
+                .is_some()
+                .then(|| key.clone())
+        } else {
+            None
+        };
+        let position = self.by_key.finish_insert_new(key, value, plan);
+        if let Some(indexed_key) = indexed_key
+            && let Some(sidecars) = self.sidecars.as_deref_mut()
+            && let Some(positions) = sidecars.named_string_positions.as_mut()
+        {
+            positions.insert(indexed_key, position);
         }
-        self.by_key.finish_insert_new(key, value, plan);
         if self.by_key.len() >= 32 {
             self.maybe_build_named_string_positions();
         }
         None
     }
 
+    /// Live non-index well-formed entries in observable creation order.
+    fn live_named_entries(&self) -> OrderedNamedIter<'_, V> {
+        match &self.by_key {
+            KeyedValues::Small(entries) => OrderedNamedIter::Small(entries.iter()),
+            KeyedValues::Large(large) => OrderedNamedIter::Large {
+                named: large.string_insertion_order.iter().enumerate(),
+                named_tombstones: self
+                    .sidecars()
+                    .map(|sidecars| &sidecars.named_string_tombstones),
+                large,
+            },
+        }
+    }
+
     /// Live non-index well-formed keys in observable creation order. Deleted
-    /// slots remain in the backing vector until amortized compaction, so a
-    /// delete is not forced to move every later String.
+    /// slots in large maps remain in the backing vector until amortized
+    /// compaction, so a delete is not forced to move every later String.
     fn live_named_string_keys(&self) -> impl Iterator<Item = &String> {
-        let tombstones = self
-            .sidecars()
-            .map(|sidecars| &sidecars.named_string_tombstones);
-        self.string_insertion_order
-            .iter()
-            .enumerate()
-            .filter_map(move |(position, key)| {
-                tombstones
-                    .is_none_or(|deleted| !deleted.contains(&position))
-                    .then_some(key)
-            })
+        self.live_named_entries().map(|(key, _)| key)
     }
 
     fn maybe_build_named_string_positions(&mut self) {
@@ -1174,10 +1199,13 @@ impl<V> OrderedStringMap<V> {
         {
             return;
         }
+        let KeyedValues::Large(large) = &self.by_key else {
+            return;
+        };
         let tombstones = self
             .sidecars()
             .map(|sidecars| &sidecars.named_string_tombstones);
-        let positions = self
+        let positions = large
             .string_insertion_order
             .iter()
             .enumerate()
@@ -1205,21 +1233,29 @@ impl<V> OrderedStringMap<V> {
         if deleted == 0 {
             return;
         }
-        let slots = self.string_insertion_order.len();
+        let KeyedValues::Large(large) = &mut self.by_key else {
+            return;
+        };
+        let slots = large.string_insertion_order.len();
         if !force && (slots < 64 || deleted.saturating_mul(2) < slots) {
             return;
         }
         let tombstones = std::mem::take(&mut self.sidecars_mut().named_string_tombstones);
         let mut position = 0usize;
-        self.string_insertion_order.retain(|_| {
-            let keep = !tombstones.contains(&position);
-            position += 1;
-            keep
-        });
+        if let KeyedValues::Large(large) = &mut self.by_key {
+            large.string_insertion_order.retain(|_| {
+                let keep = !tombstones.contains(&position);
+                position += 1;
+                keep
+            });
+        }
         self.rebuild_named_string_positions();
     }
 
     fn tombstone_named_string(&mut self, key: &str) {
+        let KeyedValues::Large(large) = &self.by_key else {
+            return;
+        };
         let indexed_position = self
             .sidecars()
             .and_then(|sidecars| sidecars.named_string_positions.as_ref())
@@ -1229,7 +1265,8 @@ impl<V> OrderedStringMap<V> {
             let tombstones = self
                 .sidecars()
                 .map(|sidecars| &sidecars.named_string_tombstones);
-            self.string_insertion_order
+            large
+                .string_insertion_order
                 .iter()
                 .enumerate()
                 .find(|(position, candidate)| {
@@ -1457,12 +1494,10 @@ impl<V> OrderedStringMap<V> {
             && let Some(text) = key.as_str()
         {
             self.maybe_compact_named_string_order(true);
-            let position = position.min(self.string_insertion_order.len());
-            self.string_insertion_order
-                .insert(position, text.to_string());
-            let previous = self.by_key.insert(text.to_string(), value);
+            self.by_key
+                .insert_new_at_order_position(text.to_string(), value, position);
             self.rebuild_named_string_positions();
-            return previous;
+            return None;
         }
         self.maybe_compact_named_string_order(true);
         let initial_order = self.exact_string_insertion_order().is_none().then(|| {
@@ -1485,17 +1520,18 @@ impl<V> OrderedStringMap<V> {
                 .iter()
                 .filter(|candidate| candidate.as_str().is_some())
                 .count();
-            self.string_insertion_order
-                .insert(legacy_position, text.to_string());
+            let inserted_pos =
+                self.by_key
+                    .insert_new_at_order_position(text.to_string(), value, legacy_position);
             if let Some(positions) = sidecars.named_string_positions.as_mut() {
                 for position in positions.values_mut() {
-                    if *position >= legacy_position {
+                    if *position >= inserted_pos {
                         *position += 1;
                     }
                 }
-                positions.insert(text.to_string(), legacy_position);
+                positions.insert(text.to_string(), inserted_pos);
             }
-            self.by_key.insert(text.to_string(), value)
+            None
         } else {
             sidecars.exact_only_by_key.insert(key, value)
         }
@@ -1573,7 +1609,6 @@ impl<V> OrderedStringMap<V> {
             .then(|| self.exact_keys().into_iter().collect::<BTreeSet<_>>());
         self.by_key.clear();
         self.array_entries.clear();
-        self.string_insertion_order.clear();
         if let Some(sidecars) = self.sidecars.as_deref_mut() {
             sidecars.named_string_positions = None;
             sidecars.named_string_tombstones.clear();
@@ -1612,14 +1647,18 @@ impl<V> OrderedStringMap<V> {
         self.by_key.retain(|key, value| keep(key, value));
         self.array_entries
             .retain(|_, (key, value)| keep(key, value));
+        if let KeyedValues::Large(large) = &mut self.by_key {
+            let by_name = &large.by_name;
+            large
+                .string_insertion_order
+                .retain(|key| by_name.contains_key(key));
+        }
         let by_key = &self.by_key;
         let array_entries = &self.array_entries;
         let still_present = |key: &str| match canonical_array_index(key) {
             Some(index) => array_entries.contains_key(&index),
             None => by_key.contains_key(key),
         };
-        self.string_insertion_order
-            .retain(|key| by_key.contains_key(key));
         if let Some(sidecars) = self.sidecars.as_deref_mut() {
             let exact_only_by_key = &sidecars.exact_only_by_key;
             if let Some(order) = sidecars.exact_string_insertion_order.as_mut() {
@@ -1657,14 +1696,20 @@ impl<V> OrderedStringMap<V> {
     /// tombstones, prefix counts select the physical slot in logarithmic time
     /// without rescanning preceding deletions on every iterator step.
     pub fn insertion_key_at(&self, position: usize) -> Option<&String> {
-        let tombstones = self
-            .sidecars()
-            .map(|sidecars| &sidecars.named_string_tombstones);
-        let Some(tombstones) = tombstones.filter(|deleted| !deleted.is_empty()) else {
-            return self.string_insertion_order.get(position);
-        };
-        let physical = tombstones.live_slot(position, self.string_insertion_order.len())?;
-        self.string_insertion_order.get(physical)
+        match &self.by_key {
+            KeyedValues::Small(entries) => entries.get(position).map(|(key, _)| key),
+            KeyedValues::Large(large) => {
+                let tombstones = self
+                    .sidecars()
+                    .map(|sidecars| &sidecars.named_string_tombstones);
+                let Some(tombstones) = tombstones.filter(|deleted| !deleted.is_empty()) else {
+                    return large.string_insertion_order.get(position);
+                };
+                let physical =
+                    tombstones.live_slot(position, large.string_insertion_order.len())?;
+                large.string_insertion_order.get(physical)
+            }
+        }
     }
 
     /// The insertion-order position of the non-index string key `key`, as
@@ -1702,11 +1747,15 @@ impl<V> OrderedStringMap<V> {
     pub fn iter(&self) -> OrderedStringMapIter<'_, V> {
         OrderedStringMapIter {
             indexed: self.array_entries.values(),
-            named: self.string_insertion_order.iter().enumerate(),
-            named_tombstones: self
-                .sidecars()
-                .map(|sidecars| &sidecars.named_string_tombstones),
-            by_key: &self.by_key,
+            named: self.live_named_entries(),
+        }
+    }
+
+    #[cfg(test)]
+    fn named_string_order_slots(&self) -> Vec<String> {
+        match &self.by_key {
+            KeyedValues::Small(entries) => entries.iter().map(|(k, _)| k.clone()).collect(),
+            KeyedValues::Large(large) => large.string_insertion_order.clone(),
         }
     }
 
@@ -1940,12 +1989,44 @@ impl<'de, V: Deserialize<'de>> Deserialize<'de> for OrderedStringMap<V> {
     }
 }
 
+enum OrderedNamedIter<'a, V> {
+    Small(std::slice::Iter<'a, (String, V)>),
+    Large {
+        named: std::iter::Enumerate<std::slice::Iter<'a, String>>,
+        named_tombstones: Option<&'a NamedStringTombstones>,
+        large: &'a LargeKeyedValues<V>,
+    },
+}
+
+impl<'a, V> Iterator for OrderedNamedIter<'a, V> {
+    type Item = (&'a String, &'a V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Small(entries) => entries.next().map(|(key, value)| (key, value)),
+            Self::Large {
+                named,
+                named_tombstones,
+                large,
+            } => {
+                for (position, key) in named.by_ref() {
+                    if named_tombstones.is_some_and(|deleted| deleted.contains(&position)) {
+                        continue;
+                    }
+                    if let Some(value) = large.get(key) {
+                        return Some((key, value));
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
 /// Iterator over [`OrderedStringMap`] entries.
 pub struct OrderedStringMapIter<'a, V> {
     indexed: indexed_values::Values<'a, V>,
-    named: std::iter::Enumerate<std::slice::Iter<'a, String>>,
-    named_tombstones: Option<&'a NamedStringTombstones>,
-    by_key: &'a KeyedValues<V>,
+    named: OrderedNamedIter<'a, V>,
 }
 
 impl<'a, V> Iterator for OrderedStringMapIter<'a, V> {
@@ -1955,18 +2036,7 @@ impl<'a, V> Iterator for OrderedStringMapIter<'a, V> {
         if let Some((key, value)) = self.indexed.next() {
             return Some((key, value));
         }
-        for (position, key) in self.named.by_ref() {
-            if self
-                .named_tombstones
-                .is_some_and(|deleted| deleted.contains(&position))
-            {
-                continue;
-            }
-            if let Some(value) = self.by_key.get(key) {
-                return Some((key, value));
-            }
-        }
-        None
+        self.named.next()
     }
 }
 
@@ -1979,11 +2049,18 @@ impl<'a, V> IntoIterator for &'a OrderedStringMap<V> {
     }
 }
 
+enum OrderedNamedIntoIter<V> {
+    Small(std::vec::IntoIter<(String, V)>),
+    Large {
+        keys: std::vec::IntoIter<String>,
+        large: Box<LargeKeyedValues<V>>,
+    },
+}
+
 /// Owning iterator over [`OrderedStringMap`] entries.
 pub struct OrderedStringMapIntoIter<V> {
     indexed: indexed_values::IntoValues<V>,
-    keys: std::vec::IntoIter<String>,
-    by_key: KeyedValues<V>,
+    named: OrderedNamedIntoIter<V>,
 }
 
 impl<V> Iterator for OrderedStringMapIntoIter<V> {
@@ -1993,12 +2070,17 @@ impl<V> Iterator for OrderedStringMapIntoIter<V> {
         if let Some(entry) = self.indexed.next() {
             return Some(entry);
         }
-        for key in self.keys.by_ref() {
-            if let Some(value) = self.by_key.remove(&key) {
-                return Some((key, value));
+        match &mut self.named {
+            OrderedNamedIntoIter::Small(entries) => entries.next(),
+            OrderedNamedIntoIter::Large { keys, large } => {
+                for key in keys.by_ref() {
+                    if let Some(value) = large.remove(&key) {
+                        return Some((key, value));
+                    }
+                }
+                None
             }
         }
-        None
     }
 }
 
@@ -2008,10 +2090,16 @@ impl<V> IntoIterator for OrderedStringMap<V> {
 
     fn into_iter(mut self) -> Self::IntoIter {
         self.maybe_compact_named_string_order(true);
+        let named = match self.by_key {
+            KeyedValues::Small(entries) => OrderedNamedIntoIter::Small(entries.into_iter()),
+            KeyedValues::Large(mut large) => {
+                let keys = std::mem::take(&mut large.string_insertion_order).into_iter();
+                OrderedNamedIntoIter::Large { keys, large }
+            }
+        };
         OrderedStringMapIntoIter {
             indexed: self.array_entries.into_values(),
-            keys: self.string_insertion_order.into_iter(),
-            by_key: self.by_key,
+            named,
         }
     }
 }
@@ -5258,7 +5346,7 @@ mod tests {
         }
         assert_eq!(map.len(), 156);
         assert_eq!(
-            map.string_insertion_order.len(),
+            map.named_string_order_slots().len(),
             256,
             "individual deletes must not shift every later key"
         );
@@ -5278,7 +5366,7 @@ mod tests {
         for index in 100..129 {
             map.remove(&format!("key-{index}"));
         }
-        assert!(map.string_insertion_order.len() < 257);
+        assert!(map.named_string_order_slots().len() < 257);
         assert_eq!(map.keys().next().map(String::as_str), Some("key-129"));
         assert_eq!(map.keys().last().map(String::as_str), Some("key-0"));
     }
@@ -5332,7 +5420,73 @@ mod tests {
             tombstoned.keys().map(String::as_str).collect::<Vec<_>>(),
             vec!["c"]
         );
-        assert_eq!(tombstoned.string_insertion_order, vec!["c".to_string()]);
+        assert_eq!(map_slots_check(&tombstoned), vec!["c".to_string()]);
+    }
+
+    fn map_slots_check<V>(map: &OrderedStringMap<V>) -> Vec<String> {
+        map.named_string_order_slots()
+    }
+
+    #[test]
+    fn ordered_string_map_small_mode_avoids_duplicate_insertion_order_and_matches_large_equality() {
+        let map_size = std::mem::size_of::<OrderedStringMap<u64>>();
+        assert!(
+            map_size <= 72,
+            "OrderedStringMap should omit inline string_insertion_order (<= 72 bytes), got {map_size}"
+        );
+
+        let mut small = OrderedStringMap::new();
+        small.insert("z".to_string(), 1u64);
+        small.insert("a".to_string(), 2);
+        small.insert("m".to_string(), 3);
+        assert!(matches!(small.by_key, KeyedValues::Small(_)));
+        assert!(small.sidecars.is_none());
+        assert_eq!(
+            small
+                .iter()
+                .map(|(k, v)| (k.as_str(), *v))
+                .collect::<Vec<_>>(),
+            vec![("z", 1), ("a", 2), ("m", 3)]
+        );
+        // Deleting from small storage preserves exact order without allocating sidecars.
+        assert_eq!(small.remove("a"), Some(2));
+        assert!(small.sidecars.is_none());
+        assert_eq!(
+            small
+                .iter()
+                .map(|(k, v)| (k.as_str(), *v))
+                .collect::<Vec<_>>(),
+            vec![("z", 1), ("m", 3)]
+        );
+
+        // Promote a second map past SMALL_KEYED_VALUES, then delete down to the
+        // exact same live entries & order: Small and Large must compare equal,
+        // and different insertion orders must compare unequal.
+        let mut large = OrderedStringMap::new();
+        large.insert("z".to_string(), 1u64);
+        large.insert("m".to_string(), 3);
+        for i in 0..10 {
+            large.insert(format!("extra_{i}"), 100 + i);
+        }
+        assert!(matches!(large.by_key, KeyedValues::Large(_)));
+        for i in 0..10 {
+            assert_eq!(large.remove(&format!("extra_{i}")), Some(100 + i));
+        }
+        assert_eq!(large, small);
+        assert_eq!(small, large);
+        assert_eq!(
+            large
+                .iter()
+                .map(|(k, v)| (k.as_str(), *v))
+                .collect::<Vec<_>>(),
+            vec![("z", 1), ("m", 3)]
+        );
+
+        let mut reordered = OrderedStringMap::new();
+        reordered.insert("m".to_string(), 3u64);
+        reordered.insert("z".to_string(), 1);
+        assert_ne!(reordered, small);
+        assert_ne!(reordered, large);
     }
 
     #[test]
@@ -5524,7 +5678,7 @@ mod tests {
             map.insert("01".to_string(), 3000);
             map.insert_baseline_symbol_property(SymbolId(7), BaselineSymbolProperty::Data(4000));
             let before_keys = map.exact_keys();
-            let before_slots = map.string_insertion_order.clone();
+            let before_slots = map.named_string_order_slots();
             let before_order = map.baseline_string_key_order().map(<[JsString]>::to_vec);
             let before_positions = (1..size)
                 .map(|index| map.insertion_key_position(&format!("key-{index}")))
@@ -5538,7 +5692,7 @@ mod tests {
                 assert_eq!(map.get(&format!("key-{index}")), Some(&(index + 10_000)));
             }
             assert_eq!(map.exact_keys(), before_keys);
-            assert_eq!(map.string_insertion_order, before_slots);
+            assert_eq!(map.named_string_order_slots(), before_slots);
             assert_eq!(map.baseline_string_key_order(), before_order.as_deref());
             assert_eq!(
                 (1..size)

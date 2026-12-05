@@ -149,9 +149,8 @@ fn compact_tier1_scalar_loop_is_artifact_exact_bd_performance_bridge_5_2() {
     assert_eq!(compact.value, Value::Int(5050));
     assert_eq!(baseline.tier_i_instructions_executed, 0);
     assert_eq!(
-        compact.tier_i_instructions_executed,
-        compact.instructions_executed - 1,
-        "the empty Writable checkpoint remains Tier R and consumes one step"
+        compact.tier_i_instructions_executed, compact.instructions_executed,
+        "every instruction in the pure scalar loop runs through Tier I without an empty Writable checkpoint step"
     );
     assert!(
         compact.tier_i_specialized_instructions_executed > 200,
@@ -7373,7 +7372,7 @@ fn lane_execute_with_hook_preserves_requested_containment_in_result() {
         ))
     );
     assert_eq!(result.value, Value::Undefined);
-    assert_eq!(result.instructions_executed, 2); // NewObject + empty Writable checkpoint scan
+    assert_eq!(result.instructions_executed, 1); // NewObject (empty Writable checkpoint is skipped)
     assert!(result.nondeterminism_trace.is_finalised());
     result
         .nondeterminism_trace
@@ -10539,7 +10538,7 @@ fn instructions_executed_counted() {
         Ir3Instruction::Halt,
     ]);
     let result = quickjs_execute(&m).expect("operation should succeed for valid inputs");
-    assert_eq!(result.instructions_executed, 5); // 3 ops + halt + empty Writable checkpoint scan
+    assert_eq!(result.instructions_executed, 4); // 3 ops + halt (empty Writable checkpoint is skipped)
 }
 
 // -----------------------------------------------------------------------

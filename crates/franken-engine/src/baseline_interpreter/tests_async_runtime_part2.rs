@@ -14650,6 +14650,21 @@ fn event_emitter_constructor_cluster_and_instances_share_canonical_prototype_bd_
             ..
         })
     ));
+    let error_monitor = core
+        .event_error_monitor_symbol
+        .expect("EventEmitter.errorMonitor symbol initialized");
+    let backing = core
+        .own_property_holder(None, &first_constructor, false)
+        .expect("resolve EventEmitter constructor backing")
+        .expect("EventEmitter constructor backing exists");
+    assert_eq!(
+        core.heap[backing.0 as usize]
+            .properties
+            .get("errorMonitor")
+            .cloned(),
+        Some(Value::Symbol(error_monitor)),
+        "module-less EventEmitterConstructorRef must install errorMonitor on its backing"
+    );
 
     let Value::Object(emitter_id) = core
         .dispatch_builtin_hostcall_inner(
@@ -14716,7 +14731,7 @@ fn event_emitter_constructor_cluster_and_instances_share_canonical_prototype_bd_
     );
     assert_eq!(
         execution.instructions_executed, 3,
-        "InstanceOf, Halt, and the empty Writable checkpoint scan are charged"
+        "InstanceOf, its prototype walk step, and Halt are charged (empty Writable checkpoint is skipped)"
     );
 }
 

@@ -12721,15 +12721,31 @@ impl InterpreterCore {
         module: &Ir3Module,
         function: &Value,
     ) -> Result<Option<(ContentHash, u32)>, InterpreterError> {
+        self.function_own_property_key_optional_module(Some(module), function)
+    }
+
+    pub(super) fn function_own_property_key_optional_module(
+        &self,
+        module: Option<&Ir3Module>,
+        function: &Value,
+    ) -> Result<Option<(ContentHash, u32)>, InterpreterError> {
         match function {
-            Value::Function(index) => Ok(Some((
-                self.prototype_owner_ids(module).own_property[0],
-                *index,
-            ))),
+            Value::Function(index) => {
+                let Some(module) = module else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    self.prototype_owner_ids(module).own_property[0],
+                    *index,
+                )))
+            }
             Value::Closure(id)
             | Value::GeneratorFunction(id)
             | Value::AsyncFunction(id)
             | Value::AsyncGeneratorFunction(id) => {
+                let Some(module) = module else {
+                    return Ok(None);
+                };
                 let kind = match function {
                     Value::Closure(_) => 1usize,
                     Value::GeneratorFunction(_) => 2,
@@ -13032,11 +13048,19 @@ impl InterpreterCore {
         module: &Ir3Module,
         function: &Value,
     ) -> Result<Option<ObjectId>, InterpreterError> {
+        self.function_own_property_object_optional_module(Some(module), function)
+    }
+
+    pub(super) fn function_own_property_object_optional_module(
+        &self,
+        module: Option<&Ir3Module>,
+        function: &Value,
+    ) -> Result<Option<ObjectId>, InterpreterError> {
         if matches!(function, Value::BuiltinFunction(_)) && !self.builtin_function_backings {
             return Ok(None);
         }
         Ok(self
-            .function_own_property_key(module, function)?
+            .function_own_property_key_optional_module(module, function)?
             .and_then(|key| self.function_prototypes.get(&key).copied()))
     }
 
@@ -13046,12 +13070,20 @@ impl InterpreterCore {
         module: &Ir3Module,
         function: &Value,
     ) -> Result<Option<ObjectId>, InterpreterError> {
-        let Some(key) = self.function_own_property_key(module, function)? else {
+        self.ensure_function_own_property_object_optional_module(Some(module), function)
+    }
+
+    pub(super) fn ensure_function_own_property_object_optional_module(
+        &mut self,
+        module: Option<&Ir3Module>,
+        function: &Value,
+    ) -> Result<Option<ObjectId>, InterpreterError> {
+        let Some(key) = self.function_own_property_key_optional_module(module, function)? else {
             return Ok(None);
         };
         if let Some(existing) = self.function_prototypes.get(&key).copied() {
             if Self::has_exotic_backing_object(function) {
-                self.initialize_function_backing_prototype(Some(module), function, existing)?;
+                self.initialize_function_backing_prototype(module, function, existing)?;
             }
             return Ok(Some(existing));
         }
@@ -13060,13 +13092,15 @@ impl InterpreterCore {
         if matches!(function, Value::BuiltinFunction(_)) {
             self.builtin_function_backings = true;
         }
-        self.initialize_function_backing_prototype(Some(module), function, backing)?;
+        self.initialize_function_backing_prototype(module, function, backing)?;
         // bd-9vouw.17: from here on the backing object is the authority on the
         // function's own properties, so it starts with the standard `length`
         // and `name` (in that order, as OrdinaryFunctionCreate creates them).
         // Deleting or redefining them then behaves as on any object.
         for key in ["length", "name"] {
-            if let Some(value) = self.function_standard_own_value(module, function, key)? {
+            if let Some(value) =
+                self.function_standard_own_value_optional_module(module, function, key)?
+            {
                 let key = RuntimePropertyKey::String(JsString::from(key));
                 self.set_object_runtime_property(backing, key.clone(), value)?;
                 self.set_own_property_attributes(backing, &key, FUNCTION_NAME_LENGTH_ATTRIBUTES)?;
@@ -13075,7 +13109,9 @@ impl InterpreterCore {
         // Sloppy ordinary functions shadow the inherited throwing accessors
         // with non-configurable, read-only own properties. Materialize them
         // before exposing the backing as an ordinary prototype or receiver.
-        if self.is_sloppy_ordinary_function(module, function)? {
+        if let Some(module) = module
+            && self.is_sloppy_ordinary_function(module, function)?
+        {
             for name in ["arguments", "caller"] {
                 let key = RuntimePropertyKey::String(JsString::from(name));
                 self.set_object_runtime_property(backing, key.clone(), Value::Null)?;
@@ -13261,14 +13297,26 @@ impl InterpreterCore {
         function: &Value,
         key: &str,
     ) -> Result<Option<Value>, InterpreterError> {
+        self.function_standard_own_value_optional_module(Some(module), function, key)
+    }
+
+    pub(super) fn function_standard_own_value_optional_module(
+        &mut self,
+        module: Option<&Ir3Module>,
+        function: &Value,
+        key: &str,
+    ) -> Result<Option<Value>, InterpreterError> {
         if !matches!(key, "name" | "length") {
             return Ok(None);
         }
         Ok(match function {
-            Value::Function(index) => Self::function_name_or_length(module, *index, key),
-            Value::Closure(closure_id) => {
-                Some(self.closure_property_value(module, *closure_id, key)?)
+            Value::Function(index) => {
+                module.and_then(|module| Self::function_name_or_length(module, *index, key))
             }
+            Value::Closure(closure_id) => match module {
+                Some(module) => Some(self.closure_property_value(module, *closure_id, key)?),
+                None => None,
+            },
             Value::GeneratorFunction(closure_id)
             | Value::AsyncFunction(closure_id)
             | Value::AsyncGeneratorFunction(closure_id) => {
@@ -13276,7 +13324,7 @@ impl InterpreterCore {
                     (self.closure_method_metadata.get(closure_id), key)
                 {
                     Some(Value::Str(metadata.name.clone()))
-                } else {
+                } else if let Some(module) = module {
                     let owner_module = self.foreign_closure_module(function, module)?;
                     let function_index = self.closure_function_index(*closure_id)?;
                     Self::function_name_or_length(
@@ -13284,6 +13332,8 @@ impl InterpreterCore {
                         function_index,
                         key,
                     )
+                } else {
+                    None
                 }
             }
             Value::BuiltinFunction(builtin) => match builtin.kind {
@@ -13476,8 +13526,8 @@ impl InterpreterCore {
     /// bd-9vouw.17: the object that holds `value`'s own properties for the
     /// Object.* reflection built-ins: an object itself, a built-in's property
     /// object, or a function's backing object (created and seeded on demand
-    /// when `create` is set). `None` for primitives, and for functions when
-    /// no module is available or `create` is unset and nothing exists yet.
+    /// when `create` is set). `None` for primitives, for user functions when
+    /// no module is available, or when `create` is unset and nothing exists yet.
     pub(super) fn own_property_holder(
         &mut self,
         module: Option<&Ir3Module>,
@@ -13505,13 +13555,10 @@ impl InterpreterCore {
             if !value.is_callable() && !Self::has_exotic_backing_object(value) {
                 return Ok(None);
             }
-            let Some(module) = module else {
-                return Ok(None);
-            };
             if create {
-                self.ensure_function_own_property_object(module, value)?
+                self.ensure_function_own_property_object_optional_module(module, value)?
             } else {
-                self.function_own_property_object(module, value)?
+                self.function_own_property_object_optional_module(module, value)?
             }
         };
         if let Some(backing) = holder {

@@ -153,7 +153,29 @@ fn callback_loading_does_not_authorize_file_writes() {
             root.path(), lane, &["fs_read"],
         ).expect_err("the queued callback must retain FsWrite admission");
         assert!(error.to_ascii_lowercase().contains("capabil"), "{error}");
+        assert!(
+            error.contains("fs:write"),
+            "refusal must be at the FsWrite gate, not microtask scheduling: {error}"
+        );
         assert!(!root.path().join("forbidden.txt").exists());
+    }
+}
+
+#[test]
+fn callback_scheduling_does_not_grant_public_queue_microtask_authority() {
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let root = tempfile::tempdir().expect("sandbox");
+        let error = run(
+            "const fs=require('fs');fs.stat('.',function(){});queueMicrotask(function(){});",
+            root.path(),
+            lane,
+            &["fs_read"],
+        )
+        .expect_err("public queueMicrotask must still require Timer authority");
+        assert!(
+            error.contains("builtin:QueueMicrotask"),
+            "public queueMicrotask must remain gated by Timer: {error}"
+        );
     }
 }
 
@@ -292,5 +314,38 @@ fn copy_file_flags_do_not_grant_write_authority() {
         .expect_err("exclusive creation still requires FsWrite");
         assert!(error.to_ascii_lowercase().contains("capabil"), "{error}");
         assert!(!root.path().join("forbidden").exists());
+    }
+}
+
+#[test]
+fn write_sync_respects_buffer_slice_and_positional_offset() {
+    let source = r#"
+const fs = require('node:fs');
+const fd = fs.openSync('sliced.txt', 'w+');
+const n1 = fs.writeSync(fd, Buffer.from('_hello_'), 1, 5, null);
+const n2 = fs.writeSync(fd, Buffer.from('XX!!YY'), 2, 2, 1);
+const n3 = fs.writeSync(fd, 'Z');
+const n4 = fs.writeSync(fd, '6162', 2, 'hex');
+let errCodes = [];
+for (const call of [
+  () => fs.writeSync(fd, Buffer.from('abc'), 4, 1, null),
+  () => fs.writeSync(fd, Buffer.from('abc'), 2, 2, null),
+  () => fs.writeSync(fd, Buffer.from('abc'), 0, 1, -2),
+]) {
+  try { call(); errCodes.push('NONE'); } catch (e) { errCodes.push(e.code); }
+}
+fs.closeSync(fd);
+console.log('SLICED', n1, n2, n3, n4, errCodes.join(','));
+"#;
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let root = tempfile::tempdir().expect("sandbox");
+        assert_eq!(
+            run(source, root.path(), lane, &["fs_read", "fs_write"]).unwrap(),
+            ["SLICED 5 2 1 2 ERR_OUT_OF_RANGE,ERR_OUT_OF_RANGE,ERR_OUT_OF_RANGE"]
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("sliced.txt")).unwrap(),
+            b"h!aboZ"
+        );
     }
 }

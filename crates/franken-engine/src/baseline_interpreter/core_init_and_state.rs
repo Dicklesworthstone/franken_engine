@@ -3194,6 +3194,130 @@ impl InterpreterCore {
         })
     }
 
+    /// Optional file offset for descriptor `readSync`/`writeSync`.
+    /// `undefined`, `null`, and `-1` select the descriptor cursor; any other
+    /// value must be a nonnegative safe integer so invalid positions fail
+    /// before reaching the host provider.
+    fn fs_fd_position_argument(
+        &mut self,
+        value: Option<&Value>,
+    ) -> Result<Option<u64>, InterpreterError> {
+        let number = match value {
+            None | Some(Value::Undefined | Value::Null) => return Ok(None),
+            Some(Value::Int(-1)) => return Ok(None),
+            Some(Value::Float(number)) if number.inner() == -1.0 => return Ok(None),
+            Some(Value::Int(number)) => *number as f64,
+            Some(Value::Float(number)) => number.inner(),
+            _ => {
+                return Err(self.throw_buffer_node_error(
+                    "TypeError",
+                    "ERR_INVALID_ARG_TYPE",
+                    "File position must be a number".to_string(),
+                ));
+            }
+        };
+        if !number.is_finite()
+            || number.fract() != 0.0
+            || number < 0.0
+            || number > MAX_SAFE_INTEGER as f64
+        {
+            return Err(self.throw_buffer_node_error(
+                "RangeError",
+                "ERR_OUT_OF_RANGE",
+                "File position is out of range".to_string(),
+            ));
+        }
+        Ok(Some(number as u64))
+    }
+
+    /// Validate an optional byte `offset` or `length` within `[0, max]`.
+    fn fs_fd_slice_index_argument(
+        &mut self,
+        value: Option<&Value>,
+        default: usize,
+        max: usize,
+        name: &str,
+    ) -> Result<usize, InterpreterError> {
+        let number = match value {
+            None | Some(Value::Undefined | Value::Null) => return Ok(default),
+            Some(Value::Int(number)) => *number as f64,
+            Some(Value::Float(number)) => number.inner(),
+            _ => {
+                return Err(self.throw_buffer_node_error(
+                    "TypeError",
+                    "ERR_INVALID_ARG_TYPE",
+                    format!("File {name} must be a number"),
+                ));
+            }
+        };
+        if !number.is_finite()
+            || number.fract() != 0.0
+            || number < 0.0
+            || number > MAX_SAFE_INTEGER as f64
+        {
+            return Err(self.throw_buffer_node_error(
+                "RangeError",
+                "ERR_OUT_OF_RANGE",
+                format!("File {name} is out of range"),
+            ));
+        }
+        let index = usize::try_from(number as u64).ok().filter(|&n| n <= max);
+        index.ok_or_else(|| {
+            self.throw_buffer_node_error(
+                "RangeError",
+                "ERR_OUT_OF_RANGE",
+                format!("File {name} is out of range"),
+            )
+        })
+    }
+
+    /// Resolve payload bytes for `FsOperation::WriteFd`:
+    /// - `writeSync(fd, string[, position[, encoding]])`
+    /// - `writeSync(fd, buffer[, offset[, length[, position]]])`
+    /// - `writeSync(fd, buffer[, { offset, length, position }])`
+    fn fs_write_fd_data_bytes(&mut self, args: &[Value]) -> Result<Vec<u8>, InterpreterError> {
+        if let Some(Value::Str(text)) = args.get(1) {
+            return match args.get(3) {
+                None | Some(Value::Undefined | Value::Null) => {
+                    self.check_temporary_memory_budget(
+                        u64::try_from(text.len()).unwrap_or(u64::MAX),
+                    )?;
+                    Ok(text.as_bytes().to_vec())
+                }
+                Some(Value::Str(encoding)) => {
+                    let normalized = encoding.to_ascii_lowercase();
+                    if !Self::is_recognized_fs_encoding(&normalized) {
+                        return Err(self.throw_buffer_node_error(
+                            "TypeError",
+                            "ERR_UNKNOWN_ENCODING",
+                            format!("Unknown encoding: {encoding}"),
+                        ));
+                    }
+                    self.decode_buffer_string(text, &normalized)
+                }
+                _ => Err(self.throw_buffer_node_error(
+                    "TypeError",
+                    "ERR_INVALID_ARG_TYPE",
+                    "File encoding must be a string".to_string(),
+                )),
+            };
+        }
+        let bytes = self.fs_write_data_bytes(args.get(1))?;
+        let (offset_arg, length_arg) = match args.get(2) {
+            Some(options @ Value::Object(_)) => (
+                self.fs_object_property(options, "offset"),
+                self.fs_object_property(options, "length"),
+            ),
+            _ => (args.get(2).cloned(), args.get(3).cloned()),
+        };
+        let offset =
+            self.fs_fd_slice_index_argument(offset_arg.as_ref(), 0, bytes.len(), "offset")?;
+        let remaining = bytes.len() - offset;
+        let length =
+            self.fs_fd_slice_index_argument(length_arg.as_ref(), remaining, remaining, "length")?;
+        Ok(bytes[offset..offset + length].to_vec())
+    }
+
     pub(super) fn fs_operation_arguments(
         &mut self,
         operation: FsOperation,
@@ -3244,8 +3368,27 @@ impl InterpreterCore {
                     Some(value) => self.fs_value_argument(value),
                 }
             )],
-            FsOperation::WriteFd
-            | FsOperation::Fsync
+            FsOperation::WriteFd => {
+                // writeSync(fd, string[, position[, encoding]]) or
+                // writeSync(fd, buffer[, offset[, length[, position]]]) or
+                // writeSync(fd, buffer[, { offset, length, position }]).
+                let fd = args
+                    .first()
+                    .map_or_else(String::new, |value| self.fs_value_argument(value));
+                let mut arguments = vec![format!("fd={fd}")];
+                let position_arg = if matches!(args.get(1), Some(Value::Str(_))) {
+                    args.get(2).cloned()
+                } else if let Some(options @ Value::Object(_)) = args.get(2) {
+                    self.fs_object_property(options, "position")
+                } else {
+                    args.get(4).cloned()
+                };
+                if let Some(position) = self.fs_fd_position_argument(position_arg.as_ref())? {
+                    arguments.push(format!("position={position}"));
+                }
+                arguments
+            }
+            FsOperation::Fsync
             | FsOperation::Fdatasync
             | FsOperation::CloseFd
             | FsOperation::Fstat => {
@@ -3287,12 +3430,20 @@ impl InterpreterCore {
             FsOperation::ReadFd => {
                 // readSync(fd, buffer, offset, length, position): length
                 // defaults to the target buffer's element length; position
-                // omitted/null means "read at the cursor".
+                // omitted/null/-1 means "read at the cursor".
                 let fd = args
                     .first()
                     .map_or_else(String::new, |value| self.fs_value_argument(value));
                 let length = match args.get(3) {
                     Some(Value::Int(length)) => *length,
+                    Some(Value::Float(length))
+                        if length.inner().is_finite()
+                            && length.inner().fract() == 0.0
+                            && length.inner() >= i64::MIN as f64
+                            && length.inner() <= i64::MAX as f64 =>
+                    {
+                        length.inner() as i64
+                    }
                     _ => match args.get(1) {
                         Some(Value::Object(buffer_id)) => self
                             .typed_array_view_for_object(*buffer_id)
@@ -3303,7 +3454,7 @@ impl InterpreterCore {
                     },
                 };
                 let mut arguments = vec![format!("fd={fd}"), format!("length={length}")];
-                if let Some(Value::Int(position)) = args.get(4) {
+                if let Some(position) = self.fs_fd_position_argument(args.get(4))? {
                     arguments.push(format!("position={position}"));
                 }
                 arguments
@@ -3691,13 +3842,20 @@ impl InterpreterCore {
                 return Err(error);
             }
         };
-        let content = if matches!(
-            operation,
-            FsOperation::Write | FsOperation::Append | FsOperation::WriteFd
-        ) {
-            Some(self.fs_write_data_bytes(logical_args.get(1))?)
-        } else {
-            None
+        let content = match operation {
+            FsOperation::Write | FsOperation::Append => {
+                Some(self.fs_write_data_bytes(logical_args.get(1))?)
+            }
+            FsOperation::WriteFd => match self.fs_write_fd_data_bytes(logical_args) {
+                Ok(bytes) => Some(bytes),
+                Err(error) => {
+                    if matches!(error, InterpreterError::UncaughtException { .. }) {
+                        self.join_pending_exception_label(&args_label)?;
+                    }
+                    return Err(error);
+                }
+            },
+            _ => None,
         };
         let Some(provider) = self.host_io.clone() else {
             return Ok(Value::Undefined);
@@ -3854,6 +4012,14 @@ impl InterpreterCore {
                 Ok(FsMetaResult::Bytes(bytes)) => {
                     let offset = match logical_args.get(2) {
                         Some(Value::Int(offset)) => usize::try_from(*offset).unwrap_or(0),
+                        Some(Value::Float(offset))
+                            if offset.inner().is_finite()
+                                && offset.inner().fract() == 0.0
+                                && offset.inner() >= 0.0
+                                && offset.inner() <= MAX_SAFE_INTEGER as f64 =>
+                        {
+                            usize::try_from(offset.inner() as u64).unwrap_or(0)
+                        }
                         _ => 0,
                     };
                     if let Some(Value::Object(buffer_id)) = logical_args.get(1) {

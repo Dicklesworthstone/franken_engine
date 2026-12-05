@@ -18020,16 +18020,22 @@ impl InterpreterCore {
                 self.timer_clear_from_value(&handle_val, witness_tag, operation, ifc_label)
             }
 
-            "builtin:QueueMicrotask" => {
+            "builtin:QueueMicrotask" | "builtin:FsQueueMicrotask" => {
                 // queueMicrotask(cb) — enqueue a plain microtask (bd-suwvw).
-                // Receiver-placeholder convention (real arg at start + 1).
-                if args.count < 2 {
+                // Public `builtin:QueueMicrotask` uses the receiver-placeholder
+                // convention (real arg at start + 1) and keeps its Timer gate.
+                // Private `builtin:FsQueueMicrotask` (Builtin-only, mirrors
+                // `builtin:UtilCallbackifyNextTick`) uses slot-0 so node:fs
+                // callbacks schedule onto the native microtask queue without
+                // requiring or granting Timer authority.
+                let slot = u32::from(cap != "builtin:FsQueueMicrotask");
+                if args.count <= slot {
                     return Err(InterpreterError::TypeError {
                         expected: "function".to_string(),
                         got: "undefined".to_string(),
                     });
                 }
-                let callback_val = self.read_reg(args.start + 1)?;
+                let callback_val = self.read_reg(args.start + slot)?;
                 let registration_label = self.join_arg_range_label(args)?;
                 self.queue_microtask_from_value_with_label(&callback_val, registration_label)
             }

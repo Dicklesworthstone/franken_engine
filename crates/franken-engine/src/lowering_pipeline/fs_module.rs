@@ -16,8 +16,9 @@ use super::{NativeModuleSource, loop_head_names, scoped_walk};
 #[cfg(test)]
 use crate::ast::ParseGoal;
 use crate::ast::{
-    BindingPattern, CatchClause, Expression, MethodDefinition, SourceSpan, Statement, SwitchCase,
-    SyntaxTree, UnaryOperator, VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
+    BindingPattern, BlockStatement, CatchClause, Expression, FunctionParam, MethodDefinition,
+    ReturnStatement, SourceSpan, Statement, SwitchCase, SyntaxTree, UnaryOperator,
+    VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
 };
 #[cfg(test)]
 use crate::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
@@ -45,11 +46,12 @@ pub(super) const SOURCE_BYTES: usize = SOURCE.len();
 // still receives a clone before renaming and dependency/loader rewriting.
 static FILESYSTEM_SOURCE: NativeModuleSource = NativeModuleSource::new("franken:fs", SOURCE);
 const PROMISE_READ_INTRINSIC: &str = "%FsReadPromise";
+const QUEUE_MICROTASK_INTRINSIC: &str = "%FsQueueMicrotask";
 const PLACEHOLDERS: [(&str, &str); 2] = [
     ("__franken_fs_read", "%FsRead"),
     ("__franken_fs_write", "%FsWrite"),
 ];
-const GLOBALS: [&str; 18] = [
+const GLOBALS: [&str; 17] = [
     "Promise",
     "Reflect",
     "TypeError",
@@ -65,7 +67,6 @@ const GLOBALS: [&str; 18] = [
     "String",
     "Uint8Array",
     "DataView",
-    "queueMicrotask",
     "URL",
     "Date",
 ];
@@ -75,6 +76,7 @@ pub(super) fn intrinsic_capability(name: &str) -> Option<&'static str> {
         "%FsRead" => Some("fs:read"),
         "%FsWrite" => Some("fs:write"),
         PROMISE_READ_INTRINSIC => Some(crate::capability::FS_READ_PROMISE_CAPABILITY),
+        QUEUE_MICROTASK_INTRINSIC => Some("builtin:FsQueueMicrotask"),
         _ => None,
     }
 }
@@ -1080,6 +1082,37 @@ impl Walk for ModuleRenamer<'_> {
         if let Expression::Identifier(name) = expression {
             if let Some((_, intrinsic)) = PLACEHOLDERS.iter().find(|(source, _)| source == name) {
                 *name = (*intrinsic).to_string();
+            } else if name == "queueMicrotask" {
+                // Route internal fs callback/directory microtask scheduling
+                // through a private Builtin-only intrinsic without requiring or
+                // granting public Timer authority, while keeping the JS files
+                // runnable unmodified in Node differential tests.
+                let span = SourceSpan::new(0, 0, 1, 1, 1, 1);
+                *expression = Expression::Function {
+                    name: None,
+                    params: vec![FunctionParam {
+                        pattern: BindingPattern::Identifier("__fs_job".to_string()),
+                        span,
+                    }],
+                    body: BlockStatement {
+                        body: vec![Statement::Return(ReturnStatement {
+                            argument: Some(Expression::Call {
+                                callee: Box::new(Expression::Identifier(
+                                    QUEUE_MICROTASK_INTRINSIC.to_string(),
+                                )),
+                                arguments: vec![Expression::Identifier("__fs_job".to_string())],
+                                span: None,
+                                diagnostic_site: Default::default(),
+                            }),
+                            span,
+                        })],
+                        span,
+                    },
+                    is_async: false,
+                    is_generator: false,
+                    source_text: None,
+                    strict: true,
+                };
             } else if GLOBALS.contains(&name.as_str()) && self.names.contains(name.as_str()) {
                 let property = Expression::Identifier(std::mem::take(name));
                 *expression = Expression::Member {
@@ -1335,10 +1368,16 @@ mod tests {
         assert!(ordinary_names.contains("Buffer"));
         assert!(ordinary_names.contains("Promise"));
         assert!(!ordinary_names.contains("globalThis"));
-        for intrinsic in ["%FsRead", "%FsWrite"] {
+        for intrinsic in ["%FsRead", "%FsWrite", "%FsQueueMicrotask"] {
             assert!(ordinary_names.contains(intrinsic));
             assert!(protected_names.contains(intrinsic));
         }
+        assert!(!ordinary_names.contains("queueMicrotask"));
+        assert!(!protected_names.contains("queueMicrotask"));
+        assert_eq!(
+            intrinsic_capability("%FsQueueMicrotask"),
+            Some("builtin:FsQueueMicrotask")
+        );
         let mut cached = FILESYSTEM_SOURCE.expression().expect("still pristine");
         assert_eq!(cached, pristine);
         let cached_names = super::super::tests::free_names(&mut cached);

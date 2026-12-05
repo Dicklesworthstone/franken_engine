@@ -17262,3 +17262,280 @@ fn buffer_static_summary_fails_high_on_indirect_global_mutations_and_accessors()
         "standalone nested console.log(Buffer.from('a')) under Secret ceiling must deny without declassification"
     );
 }
+
+#[test]
+fn cell_alias_graph_matches_naive_oracle_under_interleaved_edges_and_taints_bd_qzf31() {
+    #[derive(Default)]
+    struct NaiveAliasGraph {
+        contains: BTreeMap<CanonicalCell, BTreeSet<CanonicalCell>>,
+        contained_by: BTreeMap<CanonicalCell, BTreeSet<CanonicalCell>>,
+    }
+
+    impl NaiveAliasGraph {
+        fn add_contains(&mut self, container: CanonicalCell, member: CanonicalCell) -> bool {
+            if container == member {
+                return false;
+            }
+            let fwd = self.contains.entry(container).or_default().insert(member);
+            let rev = self
+                .contained_by
+                .entry(member)
+                .or_default()
+                .insert(container);
+            fwd || rev
+        }
+
+        fn add_exact_alias(&mut self, a: CanonicalCell, b: CanonicalCell) -> bool {
+            let ab = self.add_contains(a, b);
+            let ba = self.add_contains(b, a);
+            ab || ba
+        }
+
+        fn reachable_for_mutation(
+            &self,
+            target_origins: &BTreeSet<CanonicalCell>,
+            target_contained: &BTreeSet<CanonicalCell>,
+        ) -> BTreeSet<CanonicalCell> {
+            let mut down_reached = BTreeSet::new();
+            let mut queue = std::collections::VecDeque::new();
+            for &cell in target_origins.iter().chain(target_contained.iter()) {
+                if down_reached.insert(cell) {
+                    queue.push_back(cell);
+                }
+            }
+            while let Some(cell) = queue.pop_front() {
+                if let Some(children) = self.contains.get(&cell) {
+                    for &child in children {
+                        if down_reached.insert(child) {
+                            queue.push_back(child);
+                        }
+                    }
+                }
+            }
+            let mut all_reached = down_reached.clone();
+            queue.extend(down_reached);
+            while let Some(cell) = queue.pop_front() {
+                if let Some(parents) = self.contained_by.get(&cell) {
+                    for &parent in parents {
+                        if all_reached.insert(parent) {
+                            queue.push_back(parent);
+                        }
+                    }
+                }
+            }
+            all_reached
+        }
+
+        fn taint_mutated_pair(
+            &self,
+            target_origins: &BTreeSet<CanonicalCell>,
+            target_contained: &BTreeSet<CanonicalCell>,
+            label: &Label,
+            cell_labels: &mut BTreeMap<CanonicalCell, Label>,
+        ) -> bool {
+            let mut changed = false;
+            for cell in self.reachable_for_mutation(target_origins, target_contained) {
+                changed |= join_cell_label(cell_labels, cell, label);
+            }
+            changed
+        }
+    }
+
+    let palette = [
+        Label::Public,
+        Label::Internal,
+        Label::Confidential,
+        Label::Custom {
+            name: "alpha".to_string(),
+            level: 2,
+        },
+        Label::Secret,
+        Label::Custom {
+            name: "beta".to_string(),
+            level: 3,
+        },
+        Label::TopSecret,
+    ];
+
+    // Targeted adversarial counterexample: descendant `k` is tainted while
+    // `m` and `c` remain untainted, then edge `c -> m` is added so `k` can
+    // reach `c` upward through `m -> c`.
+    {
+        let mut opt = CellAliasGraph::default();
+        let mut naive = NaiveAliasGraph::default();
+        let mut opt_labels = BTreeMap::new();
+        let mut naive_labels = BTreeMap::new();
+        let (c, m, k) = ((0, 1), (0, 2), (0, 3));
+        assert_eq!(opt.add_contains(m, k), naive.add_contains(m, k));
+        let k_only = BTreeSet::from([k]);
+        let empty = BTreeSet::new();
+        assert_eq!(
+            opt.taint_mutated_pair(&k_only, &empty, &Label::Public, &mut opt_labels),
+            naive.taint_mutated_pair(&k_only, &empty, &Label::Public, &mut naive_labels),
+        );
+        assert_eq!(opt_labels, naive_labels);
+        assert_eq!(opt.add_contains(c, m), naive.add_contains(c, m));
+        // Mutating `k` again at Public MUST now taint `c` too!
+        assert_eq!(
+            opt.taint_mutated_pair(&k_only, &empty, &Label::Public, &mut opt_labels),
+            naive.taint_mutated_pair(&k_only, &empty, &Label::Public, &mut naive_labels),
+        );
+        assert_eq!(opt_labels, naive_labels);
+        assert_eq!(opt_labels.get(&c), Some(&Label::Public));
+    }
+
+    // 60 deterministic randomized trials with cycles, exact aliases,
+    // multi-origin mutations, and all Label lattice variants.
+    let mut rng: u64 = 0x5eed_cafe_beef_1234;
+    let mut next_u32 = || -> u32 {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (rng >> 32) as u32
+    };
+    for trial in 0..60usize {
+        let mut opt = CellAliasGraph::default();
+        let mut naive = NaiveAliasGraph::default();
+        let mut opt_labels = BTreeMap::new();
+        let mut naive_labels = BTreeMap::new();
+        let cell_count = 12u32;
+        for step in 0..50usize {
+            let op_kind = next_u32() % 5;
+            match op_kind {
+                0 | 1 => {
+                    let a = ((next_u32() % 2) as usize, next_u32() % cell_count);
+                    let b = ((next_u32() % 2) as usize, next_u32() % cell_count);
+                    assert_eq!(
+                        opt.add_contains(a, b),
+                        naive.add_contains(a, b),
+                        "trial={trial} step={step} add_contains mismatch"
+                    );
+                }
+                2 => {
+                    let a = ((next_u32() % 2) as usize, next_u32() % cell_count);
+                    let b = ((next_u32() % 2) as usize, next_u32() % cell_count);
+                    assert_eq!(
+                        opt.add_exact_alias(a, b),
+                        naive.add_exact_alias(a, b),
+                        "trial={trial} step={step} add_exact_alias mismatch"
+                    );
+                }
+                _ => {
+                    let mut origins = BTreeSet::new();
+                    let mut contained = BTreeSet::new();
+                    let n_orig = (next_u32() % 3) as usize;
+                    let n_cont = (next_u32() % 3) as usize;
+                    for _ in 0..n_orig {
+                        origins.insert(((next_u32() % 2) as usize, next_u32() % cell_count));
+                    }
+                    for _ in 0..n_cont {
+                        contained.insert(((next_u32() % 2) as usize, next_u32() % cell_count));
+                    }
+                    let label = &palette[(next_u32() as usize) % palette.len()];
+                    let opt_changed =
+                        opt.taint_mutated_pair(&origins, &contained, label, &mut opt_labels);
+                    let naive_changed =
+                        naive.taint_mutated_pair(&origins, &contained, label, &mut naive_labels);
+                    assert_eq!(
+                        opt_changed, naive_changed,
+                        "trial={trial} step={step} changed flag mismatch"
+                    );
+                    assert_eq!(
+                        opt_labels, naive_labels,
+                        "trial={trial} step={step} cell_labels mismatch"
+                    );
+                    let expected_reach = naive.reachable_for_mutation(&origins, &contained);
+                    let probe = ((next_u32() % 2) as usize, next_u32() % cell_count);
+                    assert_eq!(
+                        opt.reachable_for_mutation_any(&origins, &contained, |c| c == probe),
+                        expected_reach.contains(&probe),
+                        "trial={trial} step={step} reachable_for_mutation_any mismatch"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn function_summary_depth_independent_memo_preserves_exact_depth_64_cutoff_bd_qzf31() {
+    use crate::parser::Es2020Parser;
+    let parser = crate::parser::CanonicalEs2020Parser;
+    let src =
+        "function outer() { return function mid() { return function leaf() { return 1; }; }; }";
+    let tree = parser
+        .parse(src, crate::ast::ParseGoal::Script)
+        .expect("parse nested functions");
+    let ir0 = Ir0Module::from_syntax_tree(tree, "nested_summary_depth_cutoff.js");
+    let ir1 = lower_ir0_to_ir1(&ir0).expect("lower to IR1").module;
+    let outer_body = ir1
+        .ops
+        .iter()
+        .find_map(nested_function_body_ops)
+        .expect("outer function body ops");
+
+    let _memo_scope = FunctionSummaryMemoScope::enter(HostIoExceptionProvenance::Unknown, true);
+    let empty_labels = BTreeMap::new();
+    let input = || FunctionBodySummaryInput {
+        param_names: &[],
+        free_vars: &[],
+        free_var_ids: &[],
+        child_captured_locals: &[],
+        body_ops: outer_body,
+    };
+
+    // Depth 1 populates depth-independent memo: outer -> mid (depth 2) -> leaf (depth 3).
+    // Relative nesting depth of `outer` is 2.
+    let (label_d1, rel_d1, hit_d1) = summarize_function_body_with_params_tracked(
+        input(),
+        &empty_labels,
+        HostIoExceptionProvenance::Unknown,
+        true,
+        1,
+    );
+    assert_eq!((label_d1, rel_d1, hit_d1), (Label::Public, 2, false));
+
+    // Depth 62: 62 + 2 == 64 <= MAX_FUNCTION_SUMMARY_DEPTH -> safe cache hit.
+    let (label_d62, rel_d62, hit_d62) = summarize_function_body_with_params_tracked(
+        input(),
+        &empty_labels,
+        HostIoExceptionProvenance::Unknown,
+        true,
+        62,
+    );
+    assert_eq!((label_d62, rel_d62, hit_d62), (Label::Public, 2, false));
+
+    // Depth 63: 63 + 2 == 65 > MAX_FUNCTION_SUMMARY_DEPTH -> MUST NOT reuse
+    // the depth-independent Public cache entry; leaf hits >64 -> TopSecret.
+    let (label_d63, _, hit_d63) = summarize_function_body_with_params_tracked(
+        input(),
+        &empty_labels,
+        HostIoExceptionProvenance::Unknown,
+        true,
+        63,
+    );
+    assert_eq!(label_d63, Label::TopSecret);
+    assert!(hit_d63);
+
+    // Depth 65 directly hits MAX_FUNCTION_SUMMARY_DEPTH.
+    let (label_d65, _, hit_d65) = summarize_function_body_with_params_tracked(
+        input(),
+        &empty_labels,
+        HostIoExceptionProvenance::Unknown,
+        true,
+        65,
+    );
+    assert_eq!(label_d65, Label::TopSecret);
+    assert!(hit_d65);
+
+    // Depth 0 after depth 63/65 must still observe the exact Public summary
+    // (depth-dependent TopSecret entry must not poison depth-independent cache).
+    let (label_d0, rel_d0, hit_d0) = summarize_function_body_with_params_tracked(
+        input(),
+        &empty_labels,
+        HostIoExceptionProvenance::Unknown,
+        true,
+        0,
+    );
+    assert_eq!((label_d0, rel_d0, hit_d0), (Label::Public, 2, false));
+}

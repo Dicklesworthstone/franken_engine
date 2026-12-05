@@ -10091,95 +10091,282 @@ pub(super) fn process_spawn_request_label(inputs: &[FlowValue]) -> Label {
 /// membership (`arr = [box]`, `obj.k = box`, `events.push(item)`) so mutating
 /// one member taints its enclosing containers without spuriously tainting
 /// unrelated siblings inside the same container.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct CellAliasGraph {
-    contains: BTreeMap<CanonicalCell, BTreeSet<CanonicalCell>>,
-    contained_by: BTreeMap<CanonicalCell, BTreeSet<CanonicalCell>>,
+    cell_to_id: BTreeMap<CanonicalCell, u32>,
+    id_to_cell: Vec<CanonicalCell>,
+    edges: BTreeSet<(u32, u32)>,
+    contains: Vec<Vec<u32>>,
+    contained_by: Vec<Vec<u32>>,
+    /// Downward-closed monotonic propagation floor: when
+    /// `propagated_taint[id] == Some(L)`, every cell in
+    /// `reachable_for_mutation({id_to_cell[id]})` already holds
+    /// `cell_labels[cell] >= L` under the current edge topology, and every
+    /// `contains` child `c` of `id` satisfies `propagated_taint[c] >= Some(L)`.
+    propagated_taint: Vec<Option<Label>>,
+    max_propagated_taint: Option<Label>,
+    visit_marks: Vec<u32>,
+    visit_stamp: u32,
 }
 
 impl CellAliasGraph {
-    fn add_contains(&mut self, container: CanonicalCell, member: CanonicalCell) -> bool {
+    fn intern(&mut self, cell: CanonicalCell) -> u32 {
+        if let Some(&id) = self.cell_to_id.get(&cell) {
+            return id;
+        }
+        let id =
+            u32::try_from(self.id_to_cell.len()).expect("alias graph cell count exceeds u32::MAX");
+        self.cell_to_id.insert(cell, id);
+        self.id_to_cell.push(cell);
+        self.contains.push(Vec::new());
+        self.contained_by.push(Vec::new());
+        self.propagated_taint.push(None);
+        self.visit_marks.push(0);
+        id
+    }
+
+    fn next_visit_stamp(&mut self) -> u32 {
+        if self.visit_stamp == u32::MAX {
+            self.visit_marks.fill(0);
+            self.visit_stamp = 0;
+        }
+        self.visit_stamp += 1;
+        self.visit_stamp
+    }
+
+    fn clamp_ancestors_from_queue(&mut self, mut queue: Vec<u32>, cap: &Option<Label>) {
+        let mut head = 0usize;
+        while head < queue.len() {
+            let u = queue[head];
+            head += 1;
+            let len = self.contained_by[u as usize].len();
+            for i in 0..len {
+                let parent = self.contained_by[u as usize][i];
+                if self.propagated_taint[parent as usize] > *cap {
+                    self.propagated_taint[parent as usize] = cap.clone();
+                    queue.push(parent);
+                }
+            }
+        }
+    }
+
+    fn invalidate_propagated_taint_for_edge(&mut self, c_id: u32, m_id: u32) {
+        if self.max_propagated_taint.is_none() {
+            return;
+        }
+        let c_label = self.propagated_taint[c_id as usize].clone();
+        let m_label = self.propagated_taint[m_id as usize].clone();
+        // Forward paths `x ->contains* c_id -> m_id -> ... -> z`:
+        // every `x in contained_by*(c_id)` exceeding `m_label` is clamped to `m_label`.
+        if c_label > m_label {
+            self.propagated_taint[c_id as usize] = m_label.clone();
+            self.clamp_ancestors_from_queue(vec![c_id], &m_label);
+        }
+        // Backward paths `x ->contains* y ->contained_by* m_id -> c_id -> ... -> z`:
+        // every `x in contained_by*(contains*(m_id))` exceeding `c_label` is clamped to `c_label`.
+        if c_label < self.max_propagated_taint
+            && (m_label > c_label || !self.contains[m_id as usize].is_empty())
+        {
+            let down_stamp = self.next_visit_stamp();
+            let mut down_queue = Vec::new();
+            self.visit_marks[m_id as usize] = down_stamp;
+            down_queue.push(m_id);
+            let mut up_queue = Vec::new();
+            let mut head = 0usize;
+            while head < down_queue.len() {
+                let u = down_queue[head];
+                head += 1;
+                if self.propagated_taint[u as usize] > c_label {
+                    self.propagated_taint[u as usize] = c_label.clone();
+                    up_queue.push(u);
+                }
+                let len = self.contains[u as usize].len();
+                for i in 0..len {
+                    let child = self.contains[u as usize][i];
+                    if self.visit_marks[child as usize] != down_stamp {
+                        self.visit_marks[child as usize] = down_stamp;
+                        down_queue.push(child);
+                    }
+                }
+            }
+            if !up_queue.is_empty() {
+                self.clamp_ancestors_from_queue(up_queue, &c_label);
+            }
+        }
+    }
+
+    pub(super) fn add_contains(&mut self, container: CanonicalCell, member: CanonicalCell) -> bool {
         if container == member {
             return false;
         }
-        let fwd = self.contains.entry(container).or_default().insert(member);
-        let rev = self
-            .contained_by
-            .entry(member)
-            .or_default()
-            .insert(container);
-        fwd || rev
+        let c_id = self.intern(container);
+        let m_id = self.intern(member);
+        if !self.edges.insert((c_id, m_id)) {
+            return false;
+        }
+        self.contains[c_id as usize].push(m_id);
+        self.contained_by[m_id as usize].push(c_id);
+        self.invalidate_propagated_taint_for_edge(c_id, m_id);
+        true
     }
 
-    fn add_exact_alias(&mut self, a: CanonicalCell, b: CanonicalCell) -> bool {
+    pub(super) fn add_exact_alias(&mut self, a: CanonicalCell, b: CanonicalCell) -> bool {
         let ab = self.add_contains(a, b);
         let ba = self.add_contains(b, a);
         ab || ba
     }
 
-    /// Collect every cell reachable downward through `contains` (objects held
-    /// inside a mutated container or aliased by it) and then upward through
-    /// `contained_by` (containers or aliases observing any mutated target).
-    fn reachable_for_mutation(&self, origins: &BTreeSet<CanonicalCell>) -> BTreeSet<CanonicalCell> {
-        if origins.is_empty() {
-            return BTreeSet::new();
-        }
-        let mut down_reached = BTreeSet::<CanonicalCell>::new();
-        let mut queue = std::collections::VecDeque::<CanonicalCell>::new();
-        for &cell in origins {
-            if down_reached.insert(cell) {
-                queue.push_back(cell);
+    /// Return whether any cell reachable downward through `contains` (objects
+    /// held inside a mutated container or aliased by it) and then upward
+    /// through `contained_by` (containers or aliases observing any mutated
+    /// target) satisfies `predicate`.
+    pub(super) fn reachable_for_mutation_any(
+        &mut self,
+        target_origins: &BTreeSet<CanonicalCell>,
+        target_contained: &BTreeSet<CanonicalCell>,
+        mut predicate: impl FnMut(CanonicalCell) -> bool,
+    ) -> bool {
+        let mut down_queue = Vec::new();
+        let mut down_stamp: Option<u32> = None;
+        for &cell in target_origins.iter().chain(target_contained.iter()) {
+            if predicate(cell) {
+                return true;
             }
-        }
-        while let Some(cell) = queue.pop_front() {
-            if let Some(children) = self.contains.get(&cell) {
-                for &child in children {
-                    if down_reached.insert(child) {
-                        queue.push_back(child);
-                    }
+            if let Some(&id) = self.cell_to_id.get(&cell) {
+                let stamp = *down_stamp.get_or_insert_with(|| self.next_visit_stamp());
+                if self.visit_marks[id as usize] != stamp {
+                    self.visit_marks[id as usize] = stamp;
+                    down_queue.push(id);
                 }
             }
         }
-        let mut all_reached = down_reached.clone();
-        queue.extend(down_reached);
-        while let Some(cell) = queue.pop_front() {
-            if let Some(parents) = self.contained_by.get(&cell) {
-                for &parent in parents {
-                    if all_reached.insert(parent) {
-                        queue.push_back(parent);
+        let Some(down_stamp) = down_stamp else {
+            return false;
+        };
+        let mut head = 0usize;
+        while head < down_queue.len() {
+            let u = down_queue[head];
+            head += 1;
+            let len = self.contains[u as usize].len();
+            for i in 0..len {
+                let child = self.contains[u as usize][i];
+                if self.visit_marks[child as usize] != down_stamp {
+                    if predicate(self.id_to_cell[child as usize]) {
+                        return true;
                     }
+                    self.visit_marks[child as usize] = down_stamp;
+                    down_queue.push(child);
                 }
             }
         }
-        all_reached
+        let up_stamp = self.next_visit_stamp();
+        for &id in &down_queue {
+            self.visit_marks[id as usize] = up_stamp;
+        }
+        head = 0;
+        while head < down_queue.len() {
+            let u = down_queue[head];
+            head += 1;
+            let len = self.contained_by[u as usize].len();
+            for i in 0..len {
+                let parent = self.contained_by[u as usize][i];
+                if self.visit_marks[parent as usize] != up_stamp {
+                    if predicate(self.id_to_cell[parent as usize]) {
+                        return true;
+                    }
+                    self.visit_marks[parent as usize] = up_stamp;
+                    down_queue.push(parent);
+                }
+            }
+        }
+        false
     }
 
     /// Taint every cell reachable from a mutation across `contains` /
-    /// `contained_by` alias edges.
-    fn taint_mutated(
-        &self,
-        origins: &BTreeSet<CanonicalCell>,
+    /// `contained_by` alias edges, skipping cells whose full mutation closure
+    /// already holds `cell_labels >= label` under the current edge topology.
+    pub(super) fn taint_mutated_pair(
+        &mut self,
+        target_origins: &BTreeSet<CanonicalCell>,
+        target_contained: &BTreeSet<CanonicalCell>,
         label: &Label,
         cell_labels: &mut BTreeMap<CanonicalCell, Label>,
     ) -> bool {
-        if origins.is_empty() {
-            return false;
-        }
-        // Fast path: isolated single-cell target with no alias/containment edges.
-        if origins.len() == 1
-            && let Some(&cell) = origins.iter().next()
-            && !self.contains.contains_key(&cell)
-            && !self.contained_by.contains_key(&cell)
-        {
-            return join_cell_label(cell_labels, cell, label);
-        }
-        let all_reached = self.reachable_for_mutation(origins);
-        if all_reached.is_empty() {
+        if target_origins.is_empty() && target_contained.is_empty() {
             return false;
         }
         let mut changed = false;
-        for cell in all_reached {
-            changed |= join_cell_label(cell_labels, cell, label);
+        let mut down_queue = Vec::new();
+        let mut down_stamp: Option<u32> = None;
+        for &cell in target_origins.iter().chain(target_contained.iter()) {
+            let Some(&id) = self.cell_to_id.get(&cell) else {
+                changed |= join_cell_label(cell_labels, cell, label);
+                continue;
+            };
+            if self.propagated_taint[id as usize]
+                .as_ref()
+                .is_some_and(|prev| prev >= label)
+            {
+                continue;
+            }
+            let stamp = *down_stamp.get_or_insert_with(|| self.next_visit_stamp());
+            if self.visit_marks[id as usize] != stamp {
+                self.visit_marks[id as usize] = stamp;
+                down_queue.push(id);
+            }
+        }
+        let Some(down_stamp) = down_stamp else {
+            return changed;
+        };
+        let mut head = 0usize;
+        while head < down_queue.len() {
+            let u = down_queue[head];
+            head += 1;
+            let len = self.contains[u as usize].len();
+            for i in 0..len {
+                let child = self.contains[u as usize][i];
+                if self.visit_marks[child as usize] != down_stamp
+                    && self.propagated_taint[child as usize]
+                        .as_ref()
+                        .is_none_or(|prev| prev < label)
+                {
+                    self.visit_marks[child as usize] = down_stamp;
+                    down_queue.push(child);
+                }
+            }
+        }
+        let down_count = down_queue.len();
+        let up_stamp = self.next_visit_stamp();
+        for &id in &down_queue {
+            self.visit_marks[id as usize] = up_stamp;
+        }
+        head = 0;
+        while head < down_queue.len() {
+            let u = down_queue[head];
+            head += 1;
+            changed |= join_cell_label(cell_labels, self.id_to_cell[u as usize], label);
+            let len = self.contained_by[u as usize].len();
+            for i in 0..len {
+                let parent = self.contained_by[u as usize][i];
+                if self.visit_marks[parent as usize] != up_stamp
+                    && self.propagated_taint[parent as usize]
+                        .as_ref()
+                        .is_none_or(|prev| prev < label)
+                {
+                    self.visit_marks[parent as usize] = up_stamp;
+                    down_queue.push(parent);
+                }
+            }
+        }
+        for &id in &down_queue[..down_count] {
+            self.propagated_taint[id as usize] = Some(label.clone());
+        }
+        if self
+            .max_propagated_taint
+            .as_ref()
+            .is_none_or(|prev| prev < label)
+        {
+            self.max_propagated_taint = Some(label.clone());
         }
         changed
     }
@@ -10192,11 +10379,10 @@ pub(super) fn join_cell_label(
 ) -> bool {
     match cell_labels.get_mut(&cell) {
         Some(existing) => {
-            let joined = existing.join(label);
-            if *existing == joined {
+            if &*existing >= label {
                 false
             } else {
-                *existing = joined;
+                *existing = label.clone();
                 true
             }
         }
@@ -10383,7 +10569,7 @@ pub(super) fn summarize_function_body(
     host_io_exception_provenance: HostIoExceptionProvenance,
     summary_depth: usize,
 ) -> Label {
-    summarize_function_body_with_params(
+    summarize_function_body_with_params_tracked(
         FunctionBodySummaryInput {
             param_names: &[],
             free_vars,
@@ -10396,90 +10582,122 @@ pub(super) fn summarize_function_body(
         true,
         summary_depth,
     )
+    .0
 }
 
-pub(super) fn summarize_function_body_with_params(
+const MAX_FUNCTION_SUMMARY_DEPTH: usize = 64;
+
+/// Summarize `input` while also returning `(max_relative_depth, hit_depth_limit)`
+/// so callers and the memo table can reuse depth-independent summaries whenever
+/// `summary_depth + max_relative_depth <= MAX_FUNCTION_SUMMARY_DEPTH` without
+/// changing exact `MAX_FUNCTION_SUMMARY_DEPTH` cutoffs.
+pub(super) fn summarize_function_body_with_params_tracked(
     input: FunctionBodySummaryInput<'_>,
     enclosing_labels: &BTreeMap<BindingId, Label>,
     host_io_exception_provenance: HostIoExceptionProvenance,
     allow_legacy_string_hostcall_markers: bool,
     summary_depth: usize,
-) -> Label {
-    // bd-9vouw.153: each pass of an enclosing body's fixed point summarized
-    // every nested function again, and each summary ran its own fixed point
-    // over its nested functions, so work grew with the pass count raised to
-    // the nesting depth. A summary is a function of the body, its captures'
-    // enclosing labels, the provenance and the depth; within one analysis
-    // (FunctionSummaryMemoScope) the body's address identifies it.
-    let origin_labels = canonical_function_capture_origins(input.free_vars, input.free_var_ids)
-        .map(|origins| {
-            origins
-                .iter()
-                .map(|origin| {
-                    enclosing_labels
-                        .get(&origin.enclosing_id)
-                        .cloned()
-                        .unwrap_or(Label::Internal)
-                })
-                .collect::<Vec<_>>()
-        });
-    let key = origin_labels.map(|origin_labels| FunctionSummaryKey {
+) -> (Label, usize, bool) {
+    if summary_depth > MAX_FUNCTION_SUMMARY_DEPTH {
+        return (Label::TopSecret, 0, true);
+    }
+    if input.body_ops.is_empty() {
+        return (Label::TopSecret, 0, false);
+    }
+    let Some(capture_origins) =
+        canonical_function_capture_origins(input.free_vars, input.free_var_ids)
+    else {
+        return (Label::TopSecret, 0, false);
+    };
+    let origin_labels = capture_origins
+        .iter()
+        .map(|origin| {
+            enclosing_labels
+                .get(&origin.enclosing_id)
+                .cloned()
+                .unwrap_or(Label::Internal)
+        })
+        .collect::<Vec<_>>();
+    // bd-9vouw.153 / bd-qzf31: a summary is a function of the body, its
+    // captures' enclosing labels, provenance, and (only when the subtree hits
+    // MAX_FUNCTION_SUMMARY_DEPTH) `summary_depth`. Storing `(label,
+    // max_relative_depth)` in `depth_independent` lets whole-program nested
+    // scopes reuse summaries computed at another nesting depth with exact
+    // boundary equivalence.
+    let base_key = FunctionSummaryBaseKey {
         body: (input.body_ops.as_ptr() as usize, input.body_ops.len()),
         free_var_ids: (
             input.free_var_ids.as_ptr() as usize,
             input.free_var_ids.len(),
         ),
-        summary_depth,
         origin_labels,
-    });
-    if let Some(key) = &key
-        && let Some(label) = FUNCTION_SUMMARY_MEMO.with(|memo| {
-            memo.borrow().as_ref().and_then(|memo| {
-                (memo.provenance == host_io_exception_provenance
-                    && memo.allow_legacy_string_hostcall_markers
-                        == allow_legacy_string_hostcall_markers)
-                    .then(|| memo.entries.get(key).cloned())
-                    .flatten()
-            })
+    };
+    if let Some(cached) = FUNCTION_SUMMARY_MEMO.with(|memo| {
+        memo.borrow().as_ref().and_then(|memo| {
+            if memo.provenance != host_io_exception_provenance
+                || memo.allow_legacy_string_hostcall_markers != allow_legacy_string_hostcall_markers
+            {
+                return None;
+            }
+            if let Some((label, max_rel_depth)) = memo.depth_independent.get(&base_key)
+                && summary_depth.saturating_add(*max_rel_depth) <= MAX_FUNCTION_SUMMARY_DEPTH
+            {
+                return Some((label.clone(), *max_rel_depth, false));
+            }
+            if !memo.depth_dependent.is_empty()
+                && let Some((label, max_rel_depth, hit_limit)) =
+                    memo.depth_dependent.get(&(base_key.clone(), summary_depth))
+            {
+                return Some((label.clone(), *max_rel_depth, *hit_limit));
+            }
+            None
         })
-    {
-        return label;
+    }) {
+        return cached;
     }
-    let label = summarize_function_body_uncached(
+    let (label, max_rel_depth, hit_limit) = summarize_function_body_uncached(
         input,
+        &capture_origins,
         enclosing_labels,
         host_io_exception_provenance,
         allow_legacy_string_hostcall_markers,
         summary_depth,
     );
-    if let Some(key) = key {
-        FUNCTION_SUMMARY_MEMO.with(|memo| {
-            if let Some(memo) = memo.borrow_mut().as_mut()
-                && memo.provenance == host_io_exception_provenance
-                && memo.allow_legacy_string_hostcall_markers == allow_legacy_string_hostcall_markers
-            {
-                memo.entries.insert(key, label.clone());
+    FUNCTION_SUMMARY_MEMO.with(|memo| {
+        if let Some(memo) = memo.borrow_mut().as_mut()
+            && memo.provenance == host_io_exception_provenance
+            && memo.allow_legacy_string_hostcall_markers == allow_legacy_string_hostcall_markers
+        {
+            if !hit_limit {
+                memo.depth_independent
+                    .insert(base_key, (label.clone(), max_rel_depth));
+            } else {
+                memo.depth_dependent.insert(
+                    (base_key, summary_depth),
+                    (label.clone(), max_rel_depth, true),
+                );
             }
-        });
-    }
-    label
+        }
+    });
+    (label, max_rel_depth, hit_limit)
 }
 
-/// bd-9vouw.153: what a function summary depends on. `body` and
-/// `free_var_ids` are addresses of the analysed module's ops, which do not
-/// move or change while a [`FunctionSummaryMemoScope`] is open.
-#[derive(PartialEq, Eq, Hash)]
-pub(super) struct FunctionSummaryKey {
+/// bd-9vouw.153 / bd-qzf31: depth-independent key for a function summary.
+/// `body` and `free_var_ids` are addresses of the analysed module's ops, which
+/// do not move or change while a [`FunctionSummaryMemoScope`] is open.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct FunctionSummaryBaseKey {
     pub(super) body: (usize, usize),
     pub(super) free_var_ids: (usize, usize),
-    pub(super) summary_depth: usize,
     pub(super) origin_labels: Vec<Label>,
 }
 
 pub(super) struct FunctionSummaryMemo {
     pub(super) provenance: HostIoExceptionProvenance,
     pub(super) allow_legacy_string_hostcall_markers: bool,
-    pub(super) entries: std::collections::HashMap<FunctionSummaryKey, Label>,
+    pub(super) depth_independent: std::collections::HashMap<FunctionSummaryBaseKey, (Label, usize)>,
+    pub(super) depth_dependent:
+        std::collections::HashMap<(FunctionSummaryBaseKey, usize), (Label, usize, bool)>,
 }
 
 thread_local! {
@@ -10504,7 +10722,8 @@ impl FunctionSummaryMemoScope {
             memo.replace(Some(FunctionSummaryMemo {
                 provenance,
                 allow_legacy_string_hostcall_markers,
-                entries: std::collections::HashMap::new(),
+                depth_independent: std::collections::HashMap::new(),
+                depth_dependent: std::collections::HashMap::new(),
             }))
         });
         Self { saved }
@@ -10522,11 +10741,12 @@ impl Drop for FunctionSummaryMemoScope {
 
 pub(super) fn summarize_function_body_uncached(
     input: FunctionBodySummaryInput<'_>,
+    capture_origins: &[FunctionCaptureOrigin],
     enclosing_labels: &BTreeMap<BindingId, Label>,
     host_io_exception_provenance: HostIoExceptionProvenance,
     allow_legacy_string_hostcall_markers: bool,
     summary_depth: usize,
-) -> Label {
+) -> (Label, usize, bool) {
     let FunctionBodySummaryInput {
         param_names,
         free_vars,
@@ -10534,16 +10754,15 @@ pub(super) fn summarize_function_body_uncached(
         child_captured_locals,
         body_ops,
     } = input;
-    const MAX_FUNCTION_SUMMARY_DEPTH: usize = 64;
     const MAX_FUNCTION_SUMMARY_PASSES: usize = 16;
 
-    if summary_depth > MAX_FUNCTION_SUMMARY_DEPTH || body_ops.is_empty() {
-        return Label::TopSecret;
+    if summary_depth > MAX_FUNCTION_SUMMARY_DEPTH {
+        return (Label::TopSecret, 0, true);
+    }
+    if body_ops.is_empty() {
+        return (Label::TopSecret, 0, false);
     }
 
-    let Some(capture_origins) = canonical_function_capture_origins(free_vars, free_var_ids) else {
-        return Label::TopSecret;
-    };
     let mut body_binding_labels = BTreeMap::<BindingId, Label>::new();
     let mut capture_label = Label::Public;
     for origin in capture_origins {
@@ -10559,7 +10778,7 @@ pub(super) fn summarize_function_body_uncached(
     }
 
     let Ok(catch_region_events) = ir2_catch_region_events(body_ops) else {
-        return Label::TopSecret;
+        return (Label::TopSecret, 0, false);
     };
 
     // Every external input to this body — both parameters and captured outer
@@ -10591,6 +10810,7 @@ pub(super) fn summarize_function_body_uncached(
     // recomputed exactly them (debug builds still check that).
     let mut fixed_point = None;
     let mut summary_param_mutation_label = Label::Public;
+    let mut depth_tracker = (0usize, false);
     for _ in 0..MAX_FUNCTION_SUMMARY_PASSES {
         let mut param_mutation = Label::Public;
         let mut env = FlowSimEnv {
@@ -10611,6 +10831,7 @@ pub(super) fn summarize_function_body_uncached(
             program_label_ceiling: &ceiling,
             param_body_ids: Some(&external_body_ids),
             param_mutation_label: Some(&mut param_mutation),
+            summary_depth_tracker: Some(&mut depth_tracker),
         };
         let Ok((labels, changed, _, _)) = simulate_ir2_flow_labels_inner(
             body_ops,
@@ -10619,7 +10840,7 @@ pub(super) fn summarize_function_body_uncached(
             host_io_exception_provenance,
             summary_depth,
         ) else {
-            return Label::TopSecret;
+            return (Label::TopSecret, depth_tracker.0, depth_tracker.1);
         };
         summary_param_mutation_label = summary_param_mutation_label.join(&param_mutation);
         if !changed {
@@ -10628,7 +10849,7 @@ pub(super) fn summarize_function_body_uncached(
         }
     }
     let Some(labels) = fixed_point else {
-        return Label::TopSecret;
+        return (Label::TopSecret, depth_tracker.0, depth_tracker.1);
     };
     #[cfg(debug_assertions)]
     {
@@ -10651,6 +10872,7 @@ pub(super) fn summarize_function_body_uncached(
             program_label_ceiling: &ceiling,
             param_body_ids: Some(&external_body_ids),
             param_mutation_label: Some(&mut again_param_mutation),
+            summary_depth_tracker: Some(&mut depth_tracker),
         };
         let again = simulate_ir2_flow_labels_inner(
             body_ops,
@@ -10675,7 +10897,7 @@ pub(super) fn summarize_function_body_uncached(
     if global_mutation_label > Label::Internal {
         summary = summary.join(&global_mutation_label);
     }
-    summary
+    (summary, depth_tracker.0, depth_tracker.1)
 }
 
 /// bd-9vouw.153: the IR1 operation a flow-simulation step reads. The
@@ -11388,6 +11610,7 @@ struct FlowSimEnv<'a> {
     program_label_ceiling: &'a Label,
     param_body_ids: Option<&'a BTreeSet<BindingId>>,
     param_mutation_label: Option<&'a mut Label>,
+    summary_depth_tracker: Option<&'a mut (usize, bool)>,
 }
 
 impl<'a> FlowSimEnv<'a> {
@@ -11413,11 +11636,10 @@ impl<'a> FlowSimEnv<'a> {
         if !self.propagate_heap_mutations {
             return false;
         }
-        let joined = self.global_mutation_label.join(write_label);
-        if *self.global_mutation_label == joined {
+        if &*self.global_mutation_label >= write_label {
             false
         } else {
-            *self.global_mutation_label = joined;
+            *self.global_mutation_label = write_label.clone();
             true
         }
     }
@@ -11441,38 +11663,38 @@ impl<'a> FlowSimEnv<'a> {
         target_contained: &BTreeSet<CanonicalCell>,
         write_label: &Label,
     ) -> bool {
-        let combined;
-        let origins = if target_contained.is_empty() {
-            target_origins
-        } else {
-            combined = target_origins
-                .iter()
-                .chain(target_contained.iter())
-                .copied()
-                .collect();
-            &combined
-        };
-        if let Some(pm) = self.param_mutation_label.as_deref_mut() {
-            let touches_param_or_this = target_origins.is_empty()
-                || self
-                    .alias_graph
-                    .reachable_for_mutation(origins)
-                    .into_iter()
-                    .any(|(scope, bid)| {
-                        scope == self.scope_index
-                            && self
-                                .param_body_ids
-                                .is_some_and(|params| params.contains(&bid))
-                    });
-            if touches_param_or_this {
+        let needs_param_check = self
+            .param_mutation_label
+            .as_deref()
+            .is_some_and(|pm| pm < write_label);
+        if needs_param_check {
+            let touches_param_or_this = if target_origins.is_empty() {
+                true
+            } else if let Some(params) = self.param_body_ids
+                && !params.is_empty()
+            {
+                let scope_index = self.scope_index;
+                self.alias_graph.reachable_for_mutation_any(
+                    target_origins,
+                    target_contained,
+                    |(scope, bid)| scope == scope_index && params.contains(&bid),
+                )
+            } else {
+                false
+            };
+            if touches_param_or_this && let Some(pm) = self.param_mutation_label.as_deref_mut() {
                 *pm = pm.join(write_label);
             }
         }
         if !self.propagate_heap_mutations {
             return false;
         }
-        self.alias_graph
-            .taint_mutated(origins, write_label, self.cell_labels)
+        self.alias_graph.taint_mutated_pair(
+            target_origins,
+            target_contained,
+            write_label,
+            self.cell_labels,
+        )
     }
 
     fn link_contains(
@@ -11480,6 +11702,9 @@ impl<'a> FlowSimEnv<'a> {
         containers: &BTreeSet<CanonicalCell>,
         members: &BTreeSet<CanonicalCell>,
     ) -> bool {
+        if containers.is_empty() || members.is_empty() {
+            return false;
+        }
         let mut changed = false;
         for &container in containers {
             for &member in members {
@@ -13080,19 +13305,24 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
             } => {
                 let (enclosing_view, captured_cells) =
                     env.build_child_capture_view(free_vars, free_var_ids);
-                let label = summarize_function_body_with_params(
-                    FunctionBodySummaryInput {
-                        param_names,
-                        free_vars,
-                        free_var_ids,
-                        child_captured_locals,
-                        body_ops,
-                    },
-                    &enclosing_view,
-                    host_io_exception_provenance,
-                    env.allow_legacy_string_hostcall_markers,
-                    summary_depth.saturating_add(1),
-                );
+                let (label, child_depth, child_hit_limit) =
+                    summarize_function_body_with_params_tracked(
+                        FunctionBodySummaryInput {
+                            param_names,
+                            free_vars,
+                            free_var_ids,
+                            child_captured_locals,
+                            body_ops,
+                        },
+                        &enclosing_view,
+                        host_io_exception_provenance,
+                        env.allow_legacy_string_hostcall_markers,
+                        summary_depth.saturating_add(1),
+                    );
+                if let Some((max_depth, hit_limit)) = env.summary_depth_tracker.as_deref_mut() {
+                    *hit_limit |= child_hit_limit;
+                    *max_depth = (*max_depth).max(child_depth.saturating_add(1));
+                }
                 let returns_callable =
                     !*is_async && !*is_generator && function_body_always_returns_callable(body_ops);
                 let dst_cell = env.resolve(*binding_id);
@@ -13136,19 +13366,24 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
             } => {
                 let (enclosing_view, captured_cells) =
                     env.build_child_capture_view(free_vars, free_var_ids);
-                let label = summarize_function_body_with_params(
-                    FunctionBodySummaryInput {
-                        param_names,
-                        free_vars,
-                        free_var_ids,
-                        child_captured_locals,
-                        body_ops,
-                    },
-                    &enclosing_view,
-                    host_io_exception_provenance,
-                    env.allow_legacy_string_hostcall_markers,
-                    summary_depth.saturating_add(1),
-                );
+                let (label, child_depth, child_hit_limit) =
+                    summarize_function_body_with_params_tracked(
+                        FunctionBodySummaryInput {
+                            param_names,
+                            free_vars,
+                            free_var_ids,
+                            child_captured_locals,
+                            body_ops,
+                        },
+                        &enclosing_view,
+                        host_io_exception_provenance,
+                        env.allow_legacy_string_hostcall_markers,
+                        summary_depth.saturating_add(1),
+                    );
+                if let Some((max_depth, hit_limit)) = env.summary_depth_tracker.as_deref_mut() {
+                    *hit_limit |= child_hit_limit;
+                    *max_depth = (*max_depth).max(child_depth.saturating_add(1));
+                }
                 let returns_callable =
                     !*is_async && !*is_generator && function_body_always_returns_callable(body_ops);
                 let mut value = fresh_shaped_flow_value(
@@ -14828,6 +15063,7 @@ pub(super) fn compute_whole_program_flow_fixpoint(
                 program_label_ceiling,
                 param_body_ids: None,
                 param_mutation_label: None,
+                summary_depth_tracker: None,
             };
             let (labels, changed, catch_stores, hmac_updates) = simulate_ir2_flow_labels_inner(
                 ops,
@@ -14859,6 +15095,7 @@ pub(super) fn compute_whole_program_flow_fixpoint(
                 program_label_ceiling,
                 param_body_ids: None,
                 param_mutation_label: None,
+                summary_depth_tracker: None,
             };
             let (labels, changed, catch_stores, hmac_updates) = simulate_ir2_flow_labels_inner(
                 scope.body_ops,
@@ -14904,6 +15141,7 @@ pub(super) fn compute_whole_program_flow_fixpoint(
                 program_label_ceiling,
                 param_body_ids: None,
                 param_mutation_label: None,
+                summary_depth_tracker: None,
             };
             let (labels, changed, catch_stores, hmac_updates) = simulate_ir2_flow_labels_inner(
                 ops,
@@ -14938,6 +15176,7 @@ pub(super) fn compute_whole_program_flow_fixpoint(
                 program_label_ceiling,
                 param_body_ids: None,
                 param_mutation_label: None,
+                summary_depth_tracker: None,
             };
             let (labels, changed, catch_stores, hmac_updates) = simulate_ir2_flow_labels_inner(
                 scope.body_ops,
@@ -15146,6 +15385,7 @@ pub(super) fn infer_ir2_flow_annotations_bounded(
             program_label_ceiling: flow_label_ceiling,
             param_body_ids: None,
             param_mutation_label: None,
+            summary_depth_tracker: None,
         };
         let (labels, changed, catch_entry_store_indexes, hmac_update_indexes) =
             simulate_ir2_flow_labels_inner(
@@ -15186,6 +15426,7 @@ pub(super) fn infer_ir2_flow_annotations_bounded(
             program_label_ceiling: flow_label_ceiling,
             param_body_ids: None,
             param_mutation_label: None,
+            summary_depth_tracker: None,
         };
         let again = simulate_ir2_flow_labels_inner(
             &ir2.ops,

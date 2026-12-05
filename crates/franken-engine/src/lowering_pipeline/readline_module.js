@@ -281,11 +281,10 @@
   }
   function Interface(input, output, completer, terminal) {
     if (!(this instanceof Interface)) return new Interface(input, output, completer, terminal);
-    let delayRaw, promptRaw, signalRaw;
+    let opts;
     if (input !== null && typeof input === 'object' && typeof input.on !== 'function') {
-      const o = input;
-      input = o.input; output = o.output; terminal = o.terminal;
-      delayRaw = o.crlfDelay; promptRaw = o.prompt; signalRaw = o.signal;
+      opts = input;
+      input = opts.input; output = opts.output; terminal = opts.terminal;
     }
     if (input === null || input === undefined || typeof input.on !== 'function' ||
         typeof input.removeListener !== 'function' || typeof input.resume !== 'function' ||
@@ -295,9 +294,11 @@
     // Do not silently provide line splitting when the caller requested TTY
     // key handling, cursor state, raw mode and history ownership.
     if (terminal) throw unsupported();
+    const delayRaw = opts !== undefined ? opts.crlfDelay : undefined;
     const delay = delayRaw === undefined ? 100 : +delayRaw;
+    const promptRaw = opts !== undefined ? opts.prompt : undefined;
     const promptText = promptRaw === undefined ? '> ' : asString(promptRaw);
-    const sig = signal(signalRaw);
+    const sig = signal(opts !== undefined ? opts.signal : undefined);
     initEmitter(this);
     const rl = this, s = create(null);
     const q = fragments();
@@ -361,17 +362,23 @@
       reg = 1;
       callFn(input.on, input, 'error', onError);
       if (s.closed) callFn(input.removeListener, input, 'error', onError);
-      reg = 2;
-      callFn(input.on, input, 'data', onData);
-      if (s.closed) callFn(input.removeListener, input, 'data', onData);
-      reg = 3;
-      callFn(input.on, input, 'end', onEnd);
-      if (s.closed) callFn(input.removeListener, input, 'end', onEnd);
-      if (sig !== undefined) {
-        s.dispose = watch(sig, function () { closeInterfaceState(rl, s); });
-        if (s.closed) s.dispose();
+      else {
+        reg = 2;
+        callFn(input.on, input, 'data', onData);
+        if (s.closed) callFn(input.removeListener, input, 'data', onData);
+        else {
+          reg = 3;
+          callFn(input.on, input, 'end', onEnd);
+          if (s.closed) callFn(input.removeListener, input, 'end', onEnd);
+          else {
+            if (sig !== undefined) {
+              s.dispose = watch(sig, function () { closeInterfaceState(rl, s); });
+              if (s.closed) s.dispose();
+            }
+            if (!s.closed) callFn(input.resume, input);
+          }
+        }
       }
-      if (!s.closed) callFn(input.resume, input);
     } catch (e) {
       s.closed = true; rl.closed = true;
       try { removeAll(); }

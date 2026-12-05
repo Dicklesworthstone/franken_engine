@@ -190,3 +190,72 @@ const ask=promisify(rl.question).bind(rl);
         );
     }
 }
+
+#[test]
+fn native_interface_validation_order_and_sync_close_during_registration() {
+    let source = r#"
+const EventEmitter = require('events');
+const readline = require('readline');
+let getterTouched = 0;
+let caughtCode = '';
+try {
+  readline.createInterface({
+    input: null,
+    get crlfDelay() { getterTouched++; return 100; },
+    get prompt() { getterTouched++; return '> '; },
+    get signal() { getterTouched++; return undefined; },
+  });
+} catch (error) {
+  caughtCode = error.code;
+}
+let afterDelayTouched = 0;
+let delayError = '';
+try {
+  const dummyInput = new EventEmitter();
+  dummyInput.resume = function () { return this; };
+  dummyInput.pause = function () { return this; };
+  readline.createInterface({
+    input: dummyInput,
+    crlfDelay: { valueOf() { throw new RangeError('bad-delay'); } },
+    get prompt() { afterDelayTouched++; return '> '; },
+    get signal() { afterDelayTouched++; return undefined; },
+  });
+} catch (error) {
+  delayError = error.name + ':' + error.message;
+}
+const addedEvents = [];
+let created;
+const emitterInput = new EventEmitter();
+emitterInput.resume = function () { addedEvents.push('resume'); return this; };
+emitterInput.pause = function () { addedEvents.push('pause'); return this; };
+emitterInput.on('newListener', (name) => {
+  addedEvents.push('new:' + name);
+  if (name === 'data' && created) created.close();
+});
+const Sub = function () {
+  created = this;
+  readline.Interface.call(this, emitterInput);
+};
+Object.setPrototypeOf(Sub.prototype, readline.Interface.prototype);
+Object.setPrototypeOf(Sub, readline.Interface);
+const rl = new Sub();
+console.log('VALIDATION', caughtCode, getterTouched, delayError, afterDelayTouched);
+console.log(
+  'NEW_LISTENER_CLOSE',
+  rl.closed,
+  emitterInput.listenerCount('error'),
+  emitterInput.listenerCount('data'),
+  emitterInput.listenerCount('end'),
+  addedEvents.join(','),
+);
+"#;
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        assert_eq!(
+            run(source, lane),
+            [
+                "VALIDATION ERR_INVALID_ARG_TYPE 0 RangeError:bad-delay 0",
+                "NEW_LISTENER_CLOSE true 0 0 0 new:error,new:data,pause",
+            ]
+        );
+    }
+}

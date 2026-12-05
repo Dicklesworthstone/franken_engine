@@ -4588,17 +4588,42 @@ impl BuiltinFunctionKind {
     }
 }
 
+/// Thin 8-byte shared string backing so `BuiltinModuleSpecifier` is 8 bytes
+/// (down from 16 bytes for `Option<Arc<str>>`), shrinking `BuiltinFunction`
+/// and `Value` from 40 bytes to 32 bytes (exact 2-per-cache-line power of two).
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ThinSharedStr(Arc<String>);
+
+impl fmt::Debug for ThinSharedStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.0.as_str(), f)
+    }
+}
+
+impl std::ops::Deref for ThinSharedStr {
+    type Target = str;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        self.0.as_str()
+    }
+}
+
 /// First-class builtin callable value with the module provenance needed for
 /// deterministic CommonJS resolution.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Default)]
-pub struct BuiltinModuleSpecifier(Option<Arc<str>>);
+pub struct BuiltinModuleSpecifier(Option<ThinSharedStr>);
+
+const _: () = assert!(std::mem::size_of::<BuiltinModuleSpecifier>() == 8);
+const _: () = assert!(std::mem::size_of::<BuiltinFunction>() == 32);
+const _: () = assert!(std::mem::size_of::<Value>() == 32);
 
 impl BuiltinModuleSpecifier {
     fn from_nonempty(value: &str) -> Self {
         if value.is_empty() {
             Self::default()
         } else {
-            Self(Some(Arc::from(value)))
+            Self(Some(ThinSharedStr(Arc::new(value.to_owned()))))
         }
     }
 }
@@ -4606,12 +4631,14 @@ impl BuiltinModuleSpecifier {
 impl std::ops::Deref for BuiltinModuleSpecifier {
     type Target = str;
 
+    #[inline(always)]
     fn deref(&self) -> &Self::Target {
         self.0.as_deref().unwrap_or_default()
     }
 }
 
 impl AsRef<str> for BuiltinModuleSpecifier {
+    #[inline(always)]
     fn as_ref(&self) -> &str {
         self
     }
@@ -4625,7 +4652,11 @@ impl From<&str> for BuiltinModuleSpecifier {
 
 impl From<String> for BuiltinModuleSpecifier {
     fn from(value: String) -> Self {
-        Self::from_nonempty(&value)
+        if value.is_empty() {
+            Self::default()
+        } else {
+            Self(Some(ThinSharedStr(Arc::new(value))))
+        }
     }
 }
 
@@ -4634,7 +4665,7 @@ impl From<Arc<str>> for BuiltinModuleSpecifier {
         if value.is_empty() {
             Self::default()
         } else {
-            Self(Some(value))
+            Self(Some(ThinSharedStr(Arc::new(value.to_string()))))
         }
     }
 }
@@ -4654,7 +4685,7 @@ impl<'de> Deserialize<'de> for BuiltinModuleSpecifier {
         D: serde::Deserializer<'de>,
     {
         let value = String::deserialize(deserializer)?;
-        Ok(Self::from_nonempty(&value))
+        Ok(Self::from(value))
     }
 }
 
@@ -9330,6 +9361,109 @@ pub struct Heap {
     dirty: RefCell<Vec<usize>>,
 }
 
+#[cold]
+#[inline(never)]
+fn overwrite_rare_static_slot_from_ref_cold(existing: &mut Value, value: &Value) -> bool {
+    match *value {
+        Value::Iterator(v) => {
+            std::mem::forget(std::mem::replace(existing, Value::Iterator(v)));
+            true
+        }
+        Value::GeneratorFunction(v) => {
+            std::mem::forget(std::mem::replace(existing, Value::GeneratorFunction(v)));
+            true
+        }
+        Value::Generator(v) => {
+            std::mem::forget(std::mem::replace(existing, Value::Generator(v)));
+            true
+        }
+        Value::AsyncFunction(v) => {
+            std::mem::forget(std::mem::replace(existing, Value::AsyncFunction(v)));
+            true
+        }
+        Value::AsyncFunctionObject(v) => {
+            std::mem::forget(std::mem::replace(existing, Value::AsyncFunctionObject(v)));
+            true
+        }
+        Value::AsyncGeneratorFunction(v) => {
+            std::mem::forget(std::mem::replace(
+                existing,
+                Value::AsyncGeneratorFunction(v),
+            ));
+            true
+        }
+        Value::AsyncGeneratorObject(v) => {
+            std::mem::forget(std::mem::replace(existing, Value::AsyncGeneratorObject(v)));
+            true
+        }
+        Value::Promise(v) => {
+            std::mem::forget(std::mem::replace(existing, Value::Promise(v)));
+            true
+        }
+        Value::Symbol(_)
+        | Value::BigInt(_)
+        | Value::Str(_)
+        | Value::BuiltinFunction(_)
+        | Value::Accessor { .. } => false,
+        Value::Undefined
+        | Value::Null
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Float(_)
+        | Value::Object(_)
+        | Value::Function(_)
+        | Value::Closure(_) => {
+            unreachable!("hot variants handled in overwrite_static_slot_from_ref")
+        }
+    }
+}
+
+/// Overwrite an existing static slot in place from a borrowed static `&Value`
+/// (excluding `Value::Symbol`), writing only tag + payload fields directly
+/// without constructing an intermediate 32-byte `Value` or `Option<Value>` on
+/// the stack and without invoking `drop_glue::<Value>`.
+#[inline(always)]
+fn overwrite_static_slot_from_ref(existing: &mut Value, value: &Value) -> bool {
+    if !InterpreterCore::static_register_value(existing) {
+        return false;
+    }
+    match *value {
+        Value::Int(v) => {
+            std::mem::forget(std::mem::replace(existing, Value::Int(v)));
+            true
+        }
+        Value::Float(v) => {
+            std::mem::forget(std::mem::replace(existing, Value::Float(v)));
+            true
+        }
+        Value::Bool(v) => {
+            std::mem::forget(std::mem::replace(existing, Value::Bool(v)));
+            true
+        }
+        Value::Object(v) => {
+            std::mem::forget(std::mem::replace(existing, Value::Object(v)));
+            true
+        }
+        Value::Undefined => {
+            std::mem::forget(std::mem::replace(existing, Value::Undefined));
+            true
+        }
+        Value::Null => {
+            std::mem::forget(std::mem::replace(existing, Value::Null));
+            true
+        }
+        Value::Function(v) => {
+            std::mem::forget(std::mem::replace(existing, Value::Function(v)));
+            true
+        }
+        Value::Closure(v) => {
+            std::mem::forget(std::mem::replace(existing, Value::Closure(v)));
+            true
+        }
+        _ => overwrite_rare_static_slot_from_ref_cold(existing, value),
+    }
+}
+
 impl Heap {
     pub fn new() -> Self {
         Self::default()
@@ -9395,15 +9529,17 @@ impl Heap {
         }
     }
 
-    /// Overwrite an existing ordinary own-property slot in place when both old
-    /// and new values carry zero dynamic memory bytes (`static_register_value`).
-    /// Preserves `measured_bytes`, `dirty`, and `shape_id`.
+    /// Overwrite an existing ordinary own-property slot in place from a borrowed
+    /// static `&Value` (excluding `Value::Symbol`) when both old and new values
+    /// carry zero dynamic memory bytes (`static_register_value`). Preserves
+    /// `measured_bytes`, `dirty`, and `shape_id`, and avoids both `Option<Value>`
+    /// temporaries and `drop_glue::<Value>`.
     #[inline]
     pub(super) fn overwrite_plain_ordinary_slot(
         &mut self,
         index: usize,
         prop_slot: usize,
-        value: Value,
+        value: &Value,
     ) -> bool {
         let Some(slot) = self
             .chunks
@@ -9417,14 +9553,7 @@ impl Heap {
         let Some(existing) = slot.object.properties.get_ordinary_slot_mut(prop_slot) else {
             return false;
         };
-        if !InterpreterCore::static_register_value(existing)
-            || !InterpreterCore::static_register_value(&value)
-            || matches!(value, Value::Symbol(_))
-        {
-            return false;
-        }
-        *existing = value;
-        true
+        overwrite_static_slot_from_ref(existing, value)
     }
 
     /// Overwrite an existing ordinary own-property slot in place (supporting
@@ -9453,6 +9582,10 @@ impl Heap {
         let Some(existing) = slot.object.properties.get_ordinary_slot_mut(prop_slot) else {
             return Err(value);
         };
+        if overwrite_static_slot_from_ref(existing, &value) {
+            std::mem::forget(value);
+            return Ok((0, 0));
+        }
         if matches!(existing, Value::Accessor { .. }) {
             return Err(value);
         }
@@ -9476,15 +9609,16 @@ impl Heap {
         Ok((old_bytes, new_bytes))
     }
 
-    /// Overwrite an existing dense array element in place when both old and
-    /// new values carry zero dynamic memory bytes. Preserves `measured_bytes`,
-    /// `dirty`, and `shape_id`.
+    /// Overwrite an existing dense array element in place from a borrowed static
+    /// `&Value` (excluding `Value::Symbol`) when both old and new values carry
+    /// zero dynamic memory bytes. Preserves `measured_bytes`, `dirty`, and
+    /// `shape_id`, avoiding `Option<Value>` temporaries and `drop_glue::<Value>`.
     #[inline]
-    pub(super) fn overwrite_plain_dense_index(
+    pub(super) fn overwrite_plain_dense_index_ref(
         &mut self,
         index: usize,
         elem_index: u32,
-        value: Value,
+        value: &Value,
     ) -> bool {
         let Some(slot) = self
             .chunks
@@ -9509,14 +9643,25 @@ impl Heap {
         let Some(existing) = slot.object.properties.get_index_mut(elem_index) else {
             return false;
         };
-        if !InterpreterCore::static_register_value(existing)
-            || !InterpreterCore::static_register_value(&value)
-            || matches!(value, Value::Symbol(_))
-        {
-            return false;
+        overwrite_static_slot_from_ref(existing, value)
+    }
+
+    /// Overwrite an existing dense array element in place when both old and
+    /// new values carry zero dynamic memory bytes. Preserves `measured_bytes`,
+    /// `dirty`, and `shape_id`.
+    #[inline]
+    pub(super) fn overwrite_plain_dense_index(
+        &mut self,
+        index: usize,
+        elem_index: u32,
+        value: Value,
+    ) -> bool {
+        if self.overwrite_plain_dense_index_ref(index, elem_index, &value) {
+            std::mem::forget(value);
+            true
+        } else {
+            false
         }
-        *existing = value;
-        true
     }
 
     /// Insert a brand-new well-formed own data property onto an existing plain

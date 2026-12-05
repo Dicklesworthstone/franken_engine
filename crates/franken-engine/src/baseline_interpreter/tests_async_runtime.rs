@@ -531,7 +531,7 @@ fn assert_payload_clone_is_shared_bd_6pdka(original: &Value, cloned: &Value) {
         (Value::BigInt(left), Value::BigInt(right)) => assert!(Arc::ptr_eq(left, right)),
         (Value::BuiltinFunction(left), Value::BuiltinFunction(right)) => {
             match (&left.module_specifier.0, &right.module_specifier.0) {
-                (Some(left), Some(right)) => assert!(Arc::ptr_eq(left, right)),
+                (Some(left), Some(right)) => assert!(Arc::ptr_eq(&left.0, &right.0)),
                 (None, None) => {}
                 other => panic!("builtin provenance clone diverged: {other:?}"),
             }

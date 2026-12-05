@@ -150,23 +150,50 @@ pub(super) fn fold_own_index_property_found(
     fold_property_resolution_bytes_into(witness, &buf[..pos]);
 }
 
+const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
+
 #[inline]
 fn write_u32_decimal(buf: &mut [u8], pos: usize, mut value: u32) -> usize {
-    if value == 0 {
-        buf[pos] = b'0';
+    if value < 10 {
+        buf[pos] = b'0' + value as u8;
         return pos + 1;
     }
+    if value < 100 {
+        let pair = (value as usize) * 2;
+        buf[pos] = DEC_DIGITS_LUT[pair];
+        buf[pos + 1] = DEC_DIGITS_LUT[pair + 1];
+        return pos + 2;
+    }
     let mut tmp = [0u8; 10];
-    let mut n = 0usize;
-    while value > 0 {
-        tmp[n] = b'0' + (value % 10) as u8;
-        value /= 10;
-        n += 1;
+    let mut cur = 10usize;
+    while value >= 100 {
+        let pair = ((value % 100) as usize) * 2;
+        value /= 100;
+        cur -= 2;
+        tmp[cur] = DEC_DIGITS_LUT[pair];
+        tmp[cur + 1] = DEC_DIGITS_LUT[pair + 1];
     }
-    for i in 0..n {
-        buf[pos + i] = tmp[n - 1 - i];
+    if value < 10 {
+        cur -= 1;
+        tmp[cur] = b'0' + value as u8;
+    } else {
+        let pair = (value as usize) * 2;
+        cur -= 2;
+        tmp[cur] = DEC_DIGITS_LUT[pair];
+        tmp[cur + 1] = DEC_DIGITS_LUT[pair + 1];
     }
-    pos + n
+    let len = 10 - cur;
+    buf[pos..pos + len].copy_from_slice(&tmp[cur..]);
+    pos + len
 }
 
 /// Pre-encoded fixed `u64` words for a constant `(key, object_id, depth=0)`
@@ -182,6 +209,45 @@ pub(super) struct PropertyWitnessWords {
 impl PropertyWitnessWords {
     pub(super) fn for_own_string(key: &str, object_id: ObjectId) -> Self {
         Self::for_string_at_depth(key, object_id, 0)
+    }
+
+    /// Zero-allocation pre-encoded witness words for a constant own canonical
+    /// array index `(index, object_id, depth=0)` (max 58 bytes <= 80B inline).
+    pub(super) fn for_own_index(index: u32, object_id: ObjectId) -> Self {
+        let mut payload = [0u8; 64];
+        let mut pos = 0usize;
+        let prefix = b"property_found:key=";
+        payload[pos..pos + prefix.len()].copy_from_slice(prefix);
+        pos += prefix.len();
+        pos = write_u32_decimal(&mut payload, pos, index);
+        let mid = b",object_id=";
+        payload[pos..pos + mid.len()].copy_from_slice(mid);
+        pos += mid.len();
+        pos = write_u32_decimal(&mut payload, pos, object_id.0);
+        let suffix = b",depth=0";
+        payload[pos..pos + suffix.len()].copy_from_slice(suffix);
+        pos += suffix.len();
+
+        let bytes = &payload[..pos];
+        let (chunks, tail) = bytes.as_chunks::<8>();
+        let mut inline = [0u64; 10];
+        inline[0] = u64::from_le_bytes((bytes.len() as u64).to_be_bytes());
+        let mut idx = 1usize;
+        for chunk in chunks {
+            inline[idx] = u64::from_le_bytes(*chunk);
+            idx += 1;
+        }
+        if !tail.is_empty() {
+            let mut tail_buf = [0u8; 8];
+            tail_buf[..tail.len()].copy_from_slice(tail);
+            inline[idx] = u64::from_le_bytes(tail_buf);
+            idx += 1;
+        }
+        Self {
+            inline,
+            inline_len: idx as u8,
+            overflow: None,
+        }
     }
 
     pub(super) fn for_string_at_depth(key: &str, object_id: ObjectId, depth: u32) -> Self {
@@ -508,6 +574,13 @@ pub(super) enum IpIcSlot {
         key: JsString,
         to_shape_id: u32,
         to_slot: usize,
+    },
+    /// Monomorphic own canonical array-index read (`arr[0]`, `arr[3]`, `arr[7]`)
+    /// caching pre-encoded `PropertyWitnessWords` for constant `(object_id, index)`.
+    IndexRead {
+        last_obj_id: ObjectId,
+        last_index: u32,
+        witness: PropertyWitnessWords,
     },
     /// Monomorphic plain base constructor (`Construct`) cache.
     ConstructSite {
@@ -1080,5 +1153,48 @@ mod tests {
                 BaselineSymbolProperty::Data(Label::Secret),
             );
         assert!(validate_heap_symbol_references(&symbols, &bad_sym).is_err());
+    }
+
+    #[test]
+    fn index_witness_words_and_decimal_formatter_match_canonical_bit_for_bit() {
+        let indices = [
+            0u32,
+            1,
+            9,
+            10,
+            11,
+            99,
+            100,
+            101,
+            999,
+            1_000,
+            9_999,
+            65_535,
+            1_000_000,
+            u32::MAX - 1,
+        ];
+        let ids = [ObjectId(0), ObjectId(9), ObjectId(42), ObjectId(999_999)];
+        for &oid in &ids {
+            for &index in &indices {
+                let mut canonical = DeterministicEventWitness::default();
+                let payload = format!("property_found:key={index},object_id={},depth=0", oid.0);
+                canonical.fold(NondeterminismSource::PropertyResolution, payload.as_bytes());
+
+                let mut pre = DeterministicEventWitness::default();
+                let words = PropertyWitnessWords::for_own_index(index, oid);
+                words.fold_into(&mut pre);
+                assert_eq!(
+                    pre, canonical,
+                    "for_own_index witness diverged for index={index}, oid={oid:?}"
+                );
+
+                let mut direct = DeterministicEventWitness::default();
+                fold_own_index_property_found(&mut direct, index, oid);
+                assert_eq!(
+                    direct, canonical,
+                    "fold_own_index_property_found diverged for index={index}, oid={oid:?}"
+                );
+            }
+        }
     }
 }

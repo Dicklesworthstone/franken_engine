@@ -148,16 +148,31 @@ fn event_emitter_constructor_and_prototype_identity_are_shared_bd_dspwz() {
 
 #[test]
 fn event_emitter_shadowing_and_unsupported_extraction_remain_bounded_bd_dspwz() {
+    // Shadowed, computed, mutable, and detached EventEmitter bindings must
+    // never acquire authenticated `cluster instanceof` provenance.
     for source in [
         "const cluster = require('cluster'); const EventEmitter = require('events').EventEmitter; console.log(cluster instanceof EventEmitter); function probe(EventEmitter) { return cluster instanceof EventEmitter; }",
-        "const EventEmitter = require('events')['EventEmitter']; new EventEmitter();",
-        "let EventEmitter = require('events').EventEmitter; new EventEmitter();",
-        "const EventEmitter = require('events').EventEmitter; new EventEmitter(); const Detached = EventEmitter; new Detached();",
+        "const cluster = require('cluster'); const EventEmitter = require('events')['EventEmitter']; console.log(cluster instanceof EventEmitter);",
+        "const cluster = require('cluster'); let EventEmitter = require('events').EventEmitter; console.log(cluster instanceof EventEmitter);",
+        "const cluster = require('cluster'); const EventEmitter = require('events').EventEmitter; const Detached = EventEmitter; console.log(cluster instanceof Detached);",
     ] {
         let error = eval_error(source);
         assert!(
             error.contains("ambient") || error.contains("Ambient") || error.contains("authority"),
             "unsupported EventEmitter extraction must preserve ambient denial: {source:?}: {error}"
+        );
+    }
+
+    // Standalone pure-JS `%events_module` loads require no ambient authority.
+    for source in [
+        "const EventEmitter = require('events')['EventEmitter']; console.log(new EventEmitter() instanceof EventEmitter);",
+        "let EventEmitter = require('events').EventEmitter; console.log(new EventEmitter() instanceof EventEmitter);",
+        "const EventEmitter = require('events').EventEmitter; const Detached = EventEmitter; console.log(new Detached() instanceof EventEmitter);",
+    ] {
+        assert_eq!(
+            eval_console(source),
+            "true",
+            "pure-JS events load: {source}"
         );
     }
 }
@@ -237,15 +252,15 @@ fn unsupported_possession_escape_reassignment_and_member_writes_remain_ambient_r
 
 #[test]
 fn shadowed_require_is_never_upgraded_to_the_cluster_facade() {
-    let error = eval_error(
+    let output = eval_console(
         r#"
         const require = (name) => ({ isPrimary: 'spoof:' + name });
         const cluster = require('cluster');
         console.log(cluster.isPrimary);
         "#,
     );
-    assert!(
-        error.contains("ambient") || error.contains("Ambient") || error.contains("authority"),
-        "a lexical require shadow must never be upgraded to the authenticated facade: {error}"
+    assert_eq!(
+        output, "spoof:cluster",
+        "a lexical require shadow must run as a normal binding and never upgrade to the cluster facade"
     );
 }

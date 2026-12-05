@@ -6044,7 +6044,17 @@ pub(super) fn is_commonjs_require_events_module_initializer(
     expr: &Expression,
     binding_lookup: &BTreeMap<String, BindingId>,
 ) -> bool {
-    if matches!(expr, Expression::Identifier(name) if name == "%events_module") {
+    if matches!(expr, Expression::Identifier(name) if name == "%events_module")
+        || matches!(
+            expr,
+            Expression::Call {
+                callee,
+                arguments,
+                ..
+            } if matches!(callee.as_ref(), Expression::Identifier(name) if name == "%events_module")
+                && arguments.is_empty()
+        )
+    {
         return true;
     }
     if !require_is_commonjs_wrapper(binding_lookup) {

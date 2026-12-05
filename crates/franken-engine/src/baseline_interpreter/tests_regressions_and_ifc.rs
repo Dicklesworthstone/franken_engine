@@ -650,8 +650,8 @@ mod lazy_seed_tests {
 
     fn static_register_write_core() -> InterpreterCore {
         let mut core = test_core_with_registers(vec![Value::Int(1)]);
-        core.register_labels[0] = Label::Internal;
-        core.all_register_labels_public = false;
+        core.set_register_label(0, Label::Internal)
+            .expect("static register-write fixture label must fit");
         core.sync_estimated_memory_bytes()
             .expect("static register-write fixture must fit");
         core
@@ -851,6 +851,17 @@ mod lazy_seed_tests {
         assert_eq!(fast.registers[0], before_value);
         assert_eq!(fast.register_labels[0], before_label);
         assert_eq!(fast.seed_epoch, before_epoch);
+
+        // Unseeded non-public registers reset to Public on a value-only write.
+        let mut unseeded = test_core_with_registers(vec![Value::Int(1)]);
+        unseeded
+            .write_reg_with_label(0, Value::Int(2), Label::Secret)
+            .expect("unseeded labeled write must succeed");
+        assert_eq!(unseeded.register_labels[0], Label::Secret);
+        unseeded
+            .write_reg(0, Value::Bool(false))
+            .expect("unseeded value-only write must succeed");
+        assert_eq!(unseeded.register_labels[0], Label::Public);
     }
 
     #[test]

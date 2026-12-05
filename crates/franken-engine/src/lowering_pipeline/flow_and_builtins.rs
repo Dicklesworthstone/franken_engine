@@ -1035,6 +1035,12 @@ pub(super) fn is_querystring_module_object(
     expr: &Expression,
     binding_lookup: &BTreeMap<String, BindingId>,
 ) -> bool {
+    // A CommonJS wrapper owns a real, mutable realm-shared querystring module
+    // (bd-305gi). Preserve ordinary property calls so cross-file replacements
+    // and their IFC provenance remain observable.
+    if require_is_commonjs_wrapper(binding_lookup) {
+        return false;
+    }
     match expr {
         Expression::Identifier(alias) => {
             binding_lookup.contains_key(&querystring_module_alias_sentinel(alias))
@@ -1109,6 +1115,9 @@ pub(super) fn confirmed_querystring_module_aliases(
     body: &[Statement],
     binding_lookup: &BTreeMap<String, BindingId>,
 ) -> BTreeSet<String> {
+    if require_is_commonjs_wrapper(binding_lookup) {
+        return BTreeSet::new();
+    }
     let mut candidates = BTreeSet::new();
     for stmt in body {
         if let Statement::VariableDeclaration(vd) = stmt {

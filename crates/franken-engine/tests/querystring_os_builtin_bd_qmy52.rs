@@ -981,26 +981,38 @@ fn querystring_cross_file_replacement_keeps_captured_secret_provenance_bd_305gi(
     // parent can observe the cached module, so use the explicit reflective
     // operation to exercise the actual result and egress boundary.
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
-        let error = run_querystring_commonjs_with_environment(
-            "const qs = require('querystring'); require('./sibling.cjs'); \
-             console.log(qs.escape('public input'));",
-            Some(
-                "const qs = require('node:querystring'); \
-                 const captured = process.env.PRIVATE_KEY; \
-                 Reflect.set(qs, 'escape', () => captured);",
+        for (mode, entry_source) in [
+            (
+                "aliased",
+                "const qs = require('querystring'); require('./sibling.cjs'); \
+                 console.log(qs.escape('public input'));",
             ),
-            lane,
-            true,
-            Some(std::collections::BTreeMap::from([(
-                "PRIVATE_KEY".to_string(),
-                "secret-fixture".to_string(),
-            )])),
-        )
-        .expect_err("a cached module may contain a sibling's Secret-returning closure");
-        assert!(
-            error.contains("console:log:confidentiality"),
-            "{lane:?}: the replacement must run and its result must stop at the sink: {error}"
-        );
+            (
+                "inline",
+                "require('./sibling.cjs'); \
+                 console.log(require('querystring').escape('public input'));",
+            ),
+        ] {
+            let error = run_querystring_commonjs_with_environment(
+                entry_source,
+                Some(
+                    "const qs = require('node:querystring'); \
+                     const captured = process.env.PRIVATE_KEY; \
+                     Reflect.set(qs, 'escape', () => captured);",
+                ),
+                lane,
+                true,
+                Some(std::collections::BTreeMap::from([(
+                    "PRIVATE_KEY".to_string(),
+                    "secret-fixture".to_string(),
+                )])),
+            )
+            .expect_err("a cached module may contain a sibling's Secret-returning closure");
+            assert!(
+                error.contains("console:log:confidentiality"),
+                "{lane:?} ({mode}): the replacement must run and its result must stop at the sink: {error}"
+            );
+        }
     }
 }
 
@@ -1074,15 +1086,11 @@ fn querystring_detached_methods_do_not_declassify_secret_inputs_bd_305gi() {
                 "{lane:?}: the extracted method must preserve input provenance"
             );
             if input_label == Label::Public {
+                let result = outcome.expect("Public input may reach the console");
+                assert_eq!(result.value, Value::str("sensitive%20value"), "{lane:?}");
+                assert_eq!(result.console_output.len(), 1, "{lane:?}");
                 assert_eq!(
-                    outcome.expect("Public input may reach the console").value,
-                    Value::str("sensitive%20value"),
-                    "{lane:?}"
-                );
-                assert_eq!(core.console_output().len(), 1, "{lane:?}");
-                assert_eq!(
-                    core.console_output()[0].message,
-                    "sensitive%20value",
+                    result.console_output[0].message, "sensitive%20value",
                     "{lane:?}"
                 );
             } else {

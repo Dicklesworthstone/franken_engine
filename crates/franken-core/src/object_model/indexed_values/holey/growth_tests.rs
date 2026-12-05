@@ -24,22 +24,12 @@ fn bounds<V>(values: &IndexedValues<V>) -> (usize, usize) {
 fn forward_gaps_keep_numeric_identity_and_existing_key_backing() {
     let mut values = dense(64);
     let addresses: Vec<_> = values.values().map(|(key, _)| key.as_ptr()).collect();
-    // The private carrier's numeric identity is independent of spelling.
-    *values.get_mut(&7).unwrap().0 = "not-an-index".into();
-    let changed_address = values.get(&7).unwrap().0.as_ptr();
     assert_eq!(values.insert(66, ("66".into(), 900)), None);
     assert_eq!(bounds(&values).0, 67);
     for index in 0..64_u32 {
         let (key, value) = values.get(&index).unwrap();
         assert_eq!(*value, u64::from(index));
-        assert_eq!(
-            key.as_ptr(),
-            if index == 7 {
-                changed_address
-            } else {
-                addresses[index as usize]
-            }
-        );
+        assert_eq!(key.as_ptr(), addresses[index as usize]);
     }
     assert!(values.get(&64).is_none());
     assert!(values.get(&65).is_none());
@@ -52,7 +42,7 @@ fn forward_gaps_keep_numeric_identity_and_existing_key_backing() {
     values.insert(65, ("65".into(), 65));
     assert!(values.is_dense_prefix(67));
     assert!(matches!(values, IndexedValues::Holey(_)));
-    values.retain(|_, _| true);
+    values.retain(|_, _, _| true);
     assert!(matches!(values, IndexedValues::Packed(_)));
 }
 
@@ -165,13 +155,13 @@ fn gap_storage_preserves_all_iterators_and_range_writes() {
             let mut a = actual.clone();
             let mut b = oracle.clone();
             for map in [&mut a, &mut b] {
-                for (_, value) in map.range_values_mut(start..end).rev() {
+                for value in map.range_values_mut(start..end).rev() {
                     *value += 100;
                 }
                 let mut iter = map.values_mut();
-                while let Some((_, value)) = iter.next() {
+                while let Some(value) = iter.next() {
                     *value += 1;
-                    if let Some((_, value)) = iter.next_back() {
+                    if let Some(value) = iter.next_back() {
                         *value += 2;
                     }
                 }
@@ -286,7 +276,7 @@ fn forward_gap_churn_matches_btree_without_weakening_existing_retain_contracts()
                 }
                 2 => assert_eq!(actual.remove(&index), expected.remove(&index)),
                 3 => {
-                    actual.retain(|key, (_, value)| {
+                    actual.retain(|key, _, value| {
                         *value ^= 7;
                         key % 13 != index % 13
                     });

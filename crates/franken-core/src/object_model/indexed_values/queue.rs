@@ -1,29 +1,27 @@
-//! Dense queue storage separates logical index keys from movable values.
+//! Dense queue storage for guarded front moves (`shift`, `unshift`, prefix `splice`).
 //!
-//! The keys always name 0..len. A front removal discards the last key and the
-//! first value, so every surviving String allocation keeps its numeric index.
-//! Only guarded dense moves select this representation; property deletion is
-//! still a hole, and converts back to the ordinary indexed carrier.
+//! Logical keys are always canonical `0..len` supplied by the shared static
+//! index table, so front moves only touch `VecDeque<V>` without allocating,
+//! storing, or renumbering any per-element `String` keys. Only guarded dense
+//! moves select this representation; property deletion is still a hole, and
+//! converts back to the ordinary indexed carrier.
 
-use super::{IndexedValues, shrink_target};
+use super::{IndexedValues, STATIC_INDEX_KEY_LIMIT, shrink_target};
 use std::collections::VecDeque;
 
 #[derive(Clone)]
 pub(crate) struct QueueValues<V> {
-    pub(super) keys: Vec<String>,
     pub(super) values: VecDeque<V>,
 }
 
 impl<V> QueueValues<V> {
     pub(super) fn len(&self) -> usize {
-        debug_assert_eq!(self.keys.len(), self.values.len());
-        self.keys.len()
+        self.values.len()
     }
 
     pub(super) fn shrink_spare_capacity(&mut self) {
         let live = self.len();
         if live == 0 {
-            self.keys = Vec::new();
             self.values = VecDeque::new();
             return;
         }
@@ -31,12 +29,6 @@ impl<V> QueueValues<V> {
         // Keep the same geometric bound as packed storage. A discarded
         // prefix owns no V, and old high-water allocations are released as
         // the caller releases each removed entry's memory charge.
-        if live < self.keys.capacity() / 2 {
-            self.keys.shrink_to(target);
-            if live < self.keys.capacity() / 2 {
-                self.keys.shrink_to_fit();
-            }
-        }
         if std::mem::size_of::<V>() != 0 && live < self.values.capacity() / 2 {
             self.values.shrink_to(target);
             if live < self.values.capacity() / 2 {
@@ -47,43 +39,46 @@ impl<V> QueueValues<V> {
 }
 
 impl<V> IndexedValues<V> {
-    /// Prepare a dense queue without cloning values or renumbering keys.
-    /// Reserve both buffers before moving ownership. An allocation refusal
+    /// Prepare a dense queue without cloning values or formatting keys.
+    /// Reserve the ring buffer before moving ownership. An allocation refusal
     /// leaves the original carrier untouched for the existing dense fallback.
     fn prepare_queue(&mut self) -> bool {
         if matches!(self, Self::Queue(_)) {
             return true;
         }
         let len = self.len();
-        let mut keys = Vec::new();
-        let mut values = VecDeque::new();
-        if keys.try_reserve_exact(len).is_err() || values.try_reserve_exact(len).is_err() {
+        if len > STATIC_INDEX_KEY_LIMIT as usize {
             return false;
         }
-        for (key, value) in std::mem::replace(self, Self::new()).into_values() {
-            keys.push(key);
-            values.push_back(value);
+        let mut values = VecDeque::new();
+        if values.try_reserve_exact(len).is_err() {
+            return false;
         }
-        *self = Self::Queue(Box::new(QueueValues { keys, values }));
+        match std::mem::replace(self, Self::new()) {
+            Self::Packed(entries) => values.extend(entries),
+            Self::Holey(entries) => values.extend(entries.slots.into_iter().flatten()),
+            Self::Dictionary(entries) => values.extend(entries.into_values().map(|(_, v)| v)),
+            Self::Queue(_) => unreachable!(),
+        }
+        *self = Self::Queue(Box::new(QueueValues { values }));
         true
     }
 
     /// Guarded dense shift. The first call moves the representation once;
-    /// subsequent calls remove only one key and one value, with geometric
-    /// capacity reduction amortized over the drain.
+    /// subsequent calls remove only one value, with geometric capacity
+    /// reduction amortized over the drain.
     pub(in crate::object_model) fn shift_dense(&mut self, len: u32) -> Option<V> {
         if len == 0 || !self.is_dense_prefix(len) {
             return None;
         }
         if len == 1 {
-            return self.remove(&0).map(|(_, value)| value);
+            return self.remove_value(&0);
         }
         if self.prepare_queue() {
             let Self::Queue(entries) = self else {
                 unreachable!()
             };
             let removed = entries.values.pop_front();
-            entries.keys.pop();
             entries.shrink_spare_capacity();
             if entries.len() == 0 {
                 self.clear();
@@ -92,17 +87,17 @@ impl<V> IndexedValues<V> {
         }
         // Optional storage conversion failed: retain the existing exact
         // algorithm. No partial movement or semantic refusal was introduced.
-        let mut values = self.values_mut().map(|(_, value)| value);
+        let mut values = self.values_mut();
         let mut previous = values.next()?;
         for current in values {
             std::mem::swap(previous, current);
             previous = current;
         }
-        self.remove(&(len - 1)).map(|(_, value)| value)
+        self.remove_value(&(len - 1))
     }
 
-    /// Guarded dense unshift. Existing values and key allocations remain in
-    /// place; only the added values and new highest index keys are inserted.
+    /// Guarded dense unshift. Existing values remain in place; only the added
+    /// values are prepended to the ring buffer.
     pub(in crate::object_model) fn unshift_dense(
         &mut self,
         len: u32,
@@ -120,17 +115,11 @@ impl<V> IndexedValues<V> {
         if items.is_empty() {
             return Ok(());
         }
-        if self.prepare_queue() {
+        if new_len <= STATIC_INDEX_KEY_LIMIT && self.prepare_queue() {
             let Self::Queue(entries) = self else {
                 unreachable!()
             };
-            // Reserve before appending keys so a caught allocation panic
-            // cannot leave the two carriers at different lengths.
-            entries.keys.reserve(items.len());
             entries.values.reserve(items.len());
-            for index in len..new_len {
-                entries.keys.push(index.to_string());
-            }
             for item in items.into_iter().rev() {
                 entries.values.push_front(item);
             }
@@ -138,9 +127,9 @@ impl<V> IndexedValues<V> {
         }
         let count = items.len();
         for (index, item) in (len..new_len).zip(items) {
-            self.insert(index, (index.to_string(), item));
+            self.insert_value(index, item);
         }
-        let mut values: Vec<&mut V> = self.values_mut().map(|(_, value)| value).collect();
+        let mut values: Vec<&mut V> = self.values_mut().collect();
         super::super::reverse_values(&mut values);
         let (front, back) = values.split_at_mut(count);
         super::super::reverse_values(front);
@@ -150,9 +139,9 @@ impl<V> IndexedValues<V> {
 
     /// Optional queue path for a length-changing dense prefix splice.
     /// Only removed and inserted values move after the one-time conversion;
-    /// surviving values keep their ring slots and keys keep their indices.
-    /// A refusal returns the items with the logical map unchanged so the
-    /// caller can use the existing generic dense splice algorithm.
+    /// surviving values keep their ring slots. A refusal returns the items
+    /// with the logical map unchanged so the caller can use the existing
+    /// generic dense splice algorithm.
     pub(in crate::object_model) fn splice_dense_prefix(
         &mut self,
         len: u32,
@@ -166,31 +155,23 @@ impl<V> IndexedValues<V> {
         }) else {
             return Err(items);
         };
-        if new_len == len || !self.is_dense_prefix(len) {
+        if new_len == len || new_len > STATIC_INDEX_KEY_LIMIT || !self.is_dense_prefix(len) {
             return Err(items);
         }
 
-        // Prepare every fallible buffer and key before taking a value out.
-        // No destructor for V runs while the two queue lengths differ, and
-        // a caught key-construction panic cannot leave partial numeric keys.
+        // Prepare every fallible buffer before taking a value out.
         let mut removed = Vec::new();
         if removed.try_reserve_exact(delete_count as usize).is_err() {
             return Err(items);
         }
         let growth = new_len.saturating_sub(len) as usize;
-        let mut added_keys = Vec::new();
-        if added_keys.try_reserve_exact(growth).is_err() {
-            return Err(items);
-        }
-        added_keys.extend((len..new_len).map(|index| index.to_string()));
         if !self.prepare_queue() {
             return Err(items);
         }
         let Self::Queue(entries) = self else {
             unreachable!()
         };
-        if entries.keys.try_reserve(growth).is_err() || entries.values.try_reserve(growth).is_err()
-        {
+        if entries.values.try_reserve(growth).is_err() {
             return Err(items);
         }
 
@@ -201,10 +182,7 @@ impl<V> IndexedValues<V> {
             entries.values.push_front(item);
         }
         if new_len < len {
-            entries.keys.truncate(new_len as usize);
             entries.shrink_spare_capacity();
-        } else {
-            entries.keys.extend(added_keys);
         }
         if entries.len() == 0 {
             self.clear();
@@ -218,11 +196,7 @@ impl<V> IndexedValues<V> {
     pub(super) fn queue_to_packed(&mut self) {
         let Self::Queue(entries) = self else { return };
         let mut packed = Vec::with_capacity(entries.len());
-        packed.extend(
-            std::mem::take(&mut entries.keys)
-                .into_iter()
-                .zip(std::mem::take(&mut entries.values)),
-        );
+        packed.extend(std::mem::take(&mut entries.values));
         *self = Self::Packed(packed);
     }
 }
@@ -248,9 +222,8 @@ mod tests {
         match values {
             IndexedValues::Queue(entries) => {
                 let live = entries.len();
-                assert_ne!(live, 0, "empty queues release both backing allocations");
+                assert_ne!(live, 0, "empty queues release backing allocations");
                 let limit = (2 * live + 1).max(4);
-                assert!(entries.keys.capacity() <= limit);
                 if std::mem::size_of::<V>() != 0 {
                     assert!(entries.values.capacity() <= limit);
                 }
@@ -410,7 +383,7 @@ mod tests {
     fn prefix_splice_drain_keeps_geometric_headroom_and_releases_backings() {
         let mut actual = OrderedStringMap::new();
         actual.array_entries = dense(8192);
-        let mut previous = (0, 0);
+        let mut previous = 0;
         let mut capacity_changes = 0;
         for len in (2..=8192_u32).rev() {
             assert_eq!(
@@ -425,7 +398,7 @@ mod tests {
             let IndexedValues::Queue(entries) = &actual.array_entries else {
                 panic!("non-empty prefix splice should retain the queue")
             };
-            let capacity = (entries.keys.capacity(), entries.values.capacity());
+            let capacity = entries.values.capacity();
             if capacity != previous {
                 capacity_changes += 1;
                 previous = capacity;
@@ -450,7 +423,7 @@ mod tests {
     fn draining_and_end_churn_keep_geometric_headroom_and_release_backings() {
         let mut values = dense(8192);
         values.shift_dense(8192);
-        let mut previous = (0, 0);
+        let mut previous = 0;
         let mut capacity_changes = 0;
         for len in (1..8192_u32).rev() {
             // The old exact-fit shrink path could resize on every
@@ -461,10 +434,8 @@ mod tests {
             values.shift_dense(len);
             check_queue_bounds(&values);
             let capacity = match &values {
-                IndexedValues::Queue(entries) => {
-                    (entries.keys.capacity(), entries.values.capacity())
-                }
-                IndexedValues::Packed(entries) => (entries.capacity(), 0),
+                IndexedValues::Queue(entries) => entries.values.capacity(),
+                IndexedValues::Packed(entries) => entries.capacity(),
                 _ => unreachable!(),
             };
             if capacity != previous {
@@ -477,7 +448,7 @@ mod tests {
             "{capacity_changes} resizes in a linear drain"
         );
         assert!(values.is_empty());
-        assert_eq!(previous, (0, 0));
+        assert_eq!(previous, 0);
         values.unshift_dense(0, vec![7, 8]).unwrap();
         assert_eq!(values.shift_dense(2), Some(7));
         assert_eq!(values.shift_dense(1), Some(8));
@@ -491,10 +462,10 @@ mod tests {
             values.shift_dense(len);
         }
         values.unshift_dense(30, vec![80, 81, 82]).unwrap();
-        for (_, value) in values.range_values_mut(2..9) {
+        for value in values.range_values_mut(2..9) {
             *value += 100;
         }
-        for (_, value) in values.values_mut().rev() {
+        for value in values.values_mut().rev() {
             *value += 1;
         }
         let expected: Vec<_> = values.clone().into_values().collect();

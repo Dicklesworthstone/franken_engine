@@ -36,11 +36,7 @@ fn check_bound<V>(values: &IndexedValues<V>) {
 }
 
 fn packed(length: u32) -> IndexedValues<u64> {
-    IndexedValues::Packed(
-        (0..length)
-            .map(|index| (index.to_string(), u64::from(index)))
-            .collect(),
-    )
+    IndexedValues::Packed((0..length).map(u64::from).collect())
 }
 
 // Record capacity transitions after EACH operation; checking only at the end
@@ -138,7 +134,7 @@ fn recovered_and_cloned_dense_carriers_do_not_reintroduce_exact_fit_churn() {
     assert_eq!(original.len(), 4096);
     let mut recovered = original.clone();
     recovered.promote();
-    recovered.retain(|_, _| true);
+    recovered.retain(|_, _, _| true);
     assert!(matches!(recovered, IndexedValues::Packed(_)));
     assert!(churn(&mut recovered, 4096) <= 16);
     assert_eq!(recovered, cloned);
@@ -184,8 +180,7 @@ fn resize_cycles_move_non_clone_values_and_drop_each_ownership_once() {
             payload: Box::new([7; 8]),
             drops: Rc::clone(&drops),
         };
-        let mut values =
-            IndexedValues::Packed((0..256_u32).map(|i| (i.to_string(), owned(i))).collect());
+        let mut values = IndexedValues::Packed((0..256_u32).map(owned).collect());
         if holey {
             drop(values.remove(&0));
         }
@@ -231,7 +226,7 @@ fn removal_normalizes_capacity_before_a_returned_value_destructor_panics() {
         let trigger = Rc::new(Cell::new(false));
         let mut values = IndexedValues::Packed(
             (0..256_u32)
-                .map(|i| (i.to_string(), PanicOnce(Rc::clone(&trigger))))
+                .map(|_| PanicOnce(Rc::clone(&trigger)))
                 .collect(),
         );
         if holey {

@@ -2,16 +2,21 @@
 //!
 //! This is storage, not Array semantics: lengths, descriptors, prototypes,
 //! labels and resource admission remain with the existing callers. Dense
-//! prefixes use direct indexing; guarded front moves select a dense queue
-//! with separate logical keys. Interior deletion keeps bounded holey slots.
-//! Nearby forward gaps can also use bounded holey slots. Distant gaps and
-//! sufficiently sparse storage use the dictionary without index-sized allocation.
-//! No Value is cloned or replaced with undefined.
+//! prefixes use direct value-only indexing (`Vec<V>`); guarded front moves
+//! select a dense queue (`VecDeque<V>`); interior deletion and nearby forward
+//! gaps keep bounded holey slots (`Vec<Option<V>>`). Canonical decimal key
+//! strings for indices below [`STATIC_INDEX_KEY_LIMIT`] are materialized lazily
+//! in shared static pages only when a key-bearing iterator or lookup requests
+//! `&String`, eliminating per-element `String` allocations on hot array paths.
+//! Distant gaps, indices at or above [`STATIC_INDEX_KEY_LIMIT`], and
+//! sufficiently sparse storage use the dictionary without index-sized
+//! allocation. No Value is cloned or replaced with undefined.
 
 use std::collections::{BTreeMap, btree_map, vec_deque};
 use std::fmt;
 use std::ops::Range;
 use std::slice;
+use std::sync::OnceLock;
 use std::vec;
 
 mod holey;
@@ -19,13 +24,62 @@ use holey::{Counted, HoleyValues};
 mod queue;
 use queue::QueueValues;
 
+const KEY_PAGE_SHIFT: u32 = 6; // 64 canonical decimal keys per leaf page
+const KEY_PAGE_SIZE: usize = 1 << KEY_PAGE_SHIFT;
+const KEY_MID_SHIFT: u32 = 9; // 512 leaf pages per mid table
+const KEY_MID_SIZE: usize = 1 << KEY_MID_SHIFT;
+const KEY_TOP_SIZE: usize = 512; // 512 * 512 * 64 = 16,777,216 canonical keys
+
+/// Exclusive upper bound for dense/static-keyed canonical array indices.
+/// Indices at or above this limit spill to [`IndexedValues::Dictionary`] with
+/// owned decimal key strings.
+pub(super) const STATIC_INDEX_KEY_LIMIT: u32 = (KEY_TOP_SIZE * KEY_MID_SIZE * KEY_PAGE_SIZE) as u32;
+
+type KeyLeaf = Box<[String]>;
+type KeyMid = Box<[OnceLock<KeyLeaf>; KEY_MID_SIZE]>;
+
+static STATIC_INDEX_KEYS: [OnceLock<KeyMid>; KEY_TOP_SIZE] =
+    [const { OnceLock::new() }; KEY_TOP_SIZE];
+
+#[inline]
+pub(super) fn static_index_key(index: u32) -> &'static String {
+    debug_assert!(index < STATIC_INDEX_KEY_LIMIT);
+    let top = (index >> (KEY_MID_SHIFT + KEY_PAGE_SHIFT)) as usize;
+    let mid = ((index >> KEY_PAGE_SHIFT) as usize) & (KEY_MID_SIZE - 1);
+    let slot = (index as usize) & (KEY_PAGE_SIZE - 1);
+    let mid_table = STATIC_INDEX_KEYS[top].get_or_init(|| {
+        let mut entries = Vec::with_capacity(KEY_MID_SIZE);
+        entries.resize_with(KEY_MID_SIZE, OnceLock::new);
+        entries
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!())
+    });
+    let leaf = mid_table[mid].get_or_init(|| {
+        let base = index & !((KEY_PAGE_SIZE as u32) - 1);
+        (base..base + KEY_PAGE_SIZE as u32)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    });
+    &leaf[slot]
+}
+
+#[inline]
+pub(super) fn dictionary_key(index: u32, stored: &Option<String>) -> &String {
+    match stored {
+        Some(key) => key,
+        None => static_index_key(index),
+    }
+}
+
 #[derive(Clone)]
 pub(super) enum IndexedValues<V> {
-    Packed(Vec<(String, V)>),
+    Packed(Vec<V>),
     // Boxed so ordinary packed arrays keep their original carrier size.
     Queue(Box<QueueValues<V>>),
     Holey(Box<HoleyValues<V>>),
-    Dictionary(BTreeMap<u32, (String, V)>),
+    Dictionary(BTreeMap<u32, (Option<String>, V)>),
 }
 
 /// Leave geometric headroom when reducing an indexed backing allocation.
@@ -59,113 +113,148 @@ impl<V> IndexedValues<V> {
     }
 
     #[inline]
+    pub(super) fn get_value(&self, index: &u32) -> Option<&V> {
+        match self {
+            Self::Packed(entries) => entries.get(*index as usize),
+            Self::Queue(entries) => entries.values.get(*index as usize),
+            Self::Holey(entries) => entries.slots.get(*index as usize)?.as_ref(),
+            Self::Dictionary(entries) => entries.get(index).map(|(_, value)| value),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
     pub(super) fn get(&self, index: &u32) -> Option<(&String, &V)> {
         match self {
             Self::Packed(entries) => entries
                 .get(*index as usize)
-                .map(|(key, value)| (key, value)),
-            Self::Queue(entries) => Some((
-                entries.keys.get(*index as usize)?,
-                entries.values.get(*index as usize)?,
-            )),
+                .map(|value| (static_index_key(*index), value)),
+            Self::Queue(entries) => entries
+                .values
+                .get(*index as usize)
+                .map(|value| (static_index_key(*index), value)),
             Self::Holey(entries) => entries
                 .slots
                 .get(*index as usize)?
                 .as_ref()
-                .map(|(key, value)| (key, value)),
-            Self::Dictionary(entries) => entries.get(index).map(|(key, value)| (key, value)),
+                .map(|value| (static_index_key(*index), value)),
+            Self::Dictionary(entries) => entries
+                .get(index)
+                .map(|(key, value)| (dictionary_key(*index, key), value)),
         }
     }
 
     #[inline]
-    pub(super) fn get_mut(&mut self, index: &u32) -> Option<(&mut String, &mut V)> {
+    pub(super) fn get_mut(&mut self, index: &u32) -> Option<&mut V> {
         match self {
-            Self::Packed(entries) => entries
-                .get_mut(*index as usize)
-                .map(|(key, value)| (key, value)),
-            Self::Queue(entries) => Some((
-                entries.keys.get_mut(*index as usize)?,
-                entries.values.get_mut(*index as usize)?,
-            )),
-            Self::Holey(entries) => entries
-                .slots
-                .get_mut(*index as usize)?
-                .as_mut()
-                .map(|(key, value)| (key, value)),
-            Self::Dictionary(entries) => entries.get_mut(index).map(|(key, value)| (key, value)),
+            Self::Packed(entries) => entries.get_mut(*index as usize),
+            Self::Queue(entries) => entries.values.get_mut(*index as usize),
+            Self::Holey(entries) => entries.slots.get_mut(*index as usize)?.as_mut(),
+            Self::Dictionary(entries) => entries.get_mut(index).map(|(_, value)| value),
         }
     }
 
+    #[inline]
     pub(super) fn contains_key(&self, index: &u32) -> bool {
-        self.get(index).is_some()
+        self.get_value(index).is_some()
     }
 
-    /// Preserve the original key allocation when replacing an existing value,
-    /// as OrderedStringMap's previous BTreeMap Entry implementation did.
+    pub(super) fn insert_dictionary(
+        &mut self,
+        index: u32,
+        key: Option<String>,
+        value: V,
+    ) -> Option<V> {
+        let Self::Dictionary(entries) = self else {
+            unreachable!()
+        };
+        match entries.entry(index) {
+            btree_map::Entry::Occupied(mut entry) => {
+                Some(std::mem::replace(&mut entry.get_mut().1, value))
+            }
+            btree_map::Entry::Vacant(entry) => {
+                let stored_key = if index < STATIC_INDEX_KEY_LIMIT {
+                    None
+                } else {
+                    Some(key.unwrap_or_else(|| index.to_string()))
+                };
+                entry.insert((stored_key, value));
+                None
+            }
+        }
+    }
+
+    /// Insert or replace an indexed value without formatting or storing a
+    /// `String` key for indices below [`STATIC_INDEX_KEY_LIMIT`].
+    #[inline]
+    pub(super) fn insert_value(&mut self, index: u32, value: V) -> Option<V> {
+        self.insert_with_optional_key(index, None, value)
+    }
+
+    /// Preserve the canonical key backing when replacing an existing value,
+    /// reusing the caller's `String` only when spilling at or above
+    /// [`STATIC_INDEX_KEY_LIMIT`].
     pub(super) fn insert(&mut self, index: u32, (key, value): (String, V)) -> Option<V> {
+        let key = (index >= STATIC_INDEX_KEY_LIMIT).then_some(key);
+        self.insert_with_optional_key(index, key, value)
+    }
+
+    fn insert_with_optional_key(&mut self, index: u32, key: Option<String>, value: V) -> Option<V> {
         match self {
             Self::Packed(entries) => {
                 let offset = index as usize;
-                if let Some((_, slot)) = entries.get_mut(offset) {
+                if let Some(slot) = entries.get_mut(offset) {
                     return Some(std::mem::replace(slot, value));
                 }
-                if offset == entries.len() {
-                    entries.push((key, value));
+                if offset == entries.len() && index < STATIC_INDEX_KEY_LIMIT {
+                    entries.push(value);
                     return None;
                 }
                 // Admit nearby gaps by live occupancy before reserving slots.
                 // Distant writes still go straight to the sparse dictionary.
-                self.insert_forward_gap(index, (key, value))
+                self.insert_forward_gap_value(index, value, key)
             }
             Self::Queue(entries) => {
                 let offset = index as usize;
                 if let Some(slot) = entries.values.get_mut(offset) {
                     return Some(std::mem::replace(slot, value));
                 }
-                if offset == entries.len() {
-                    entries.keys.reserve(1);
-                    entries.values.reserve(1);
-                    entries.keys.push(key);
+                if offset == entries.len() && index < STATIC_INDEX_KEY_LIMIT {
                     entries.values.push_back(value);
                     return None;
                 }
                 self.queue_to_packed();
-                self.insert_forward_gap(index, (key, value))
+                self.insert_forward_gap_value(index, value, key)
             }
             Self::Holey(entries) => {
                 let offset = index as usize;
                 if let Some(slot) = entries.slots.get_mut(offset) {
-                    if let Some((_, stored)) = slot {
+                    if let Some(stored) = slot {
                         return Some(std::mem::replace(stored, value));
                     }
-                    *slot = Some((key, value));
+                    *slot = Some(value);
                     entries.live += 1;
                     return None;
                 }
-                if offset == entries.slots.len() && entries.prepare_append() {
-                    entries.slots.push(Some((key, value)));
+                if offset == entries.slots.len()
+                    && index < STATIC_INDEX_KEY_LIMIT
+                    && entries.prepare_append()
+                {
+                    entries.slots.push(Some(value));
                     entries.live += 1;
                     return None;
                 }
-                if offset > entries.slots.len() {
-                    return self.insert_forward_gap(index, (key, value));
+                if offset > entries.slots.len() && index < STATIC_INDEX_KEY_LIMIT {
+                    return self.insert_forward_gap_value(index, value, key);
                 }
                 self.promote();
-                self.insert(index, (key, value))
+                self.insert_dictionary(index, key, value)
             }
-            Self::Dictionary(entries) => match entries.entry(index) {
-                btree_map::Entry::Occupied(mut entry) => {
-                    Some(std::mem::replace(&mut entry.get_mut().1, value))
-                }
-                btree_map::Entry::Vacant(entry) => {
-                    entry.insert((key, value));
-                    None
-                }
-            },
+            Self::Dictionary(_) => self.insert_dictionary(index, key, value),
         }
     }
 
-    pub(super) fn remove(&mut self, index: &u32) -> Option<(String, V)> {
+    pub(super) fn remove_value(&mut self, index: &u32) -> Option<V> {
         match self {
             Self::Packed(entries) => {
                 let offset = *index as usize;
@@ -192,7 +281,7 @@ impl<V> IndexedValues<V> {
                 }
                 // Move slots once rather than creating N tree entries.
                 self.make_holey();
-                self.remove(index)
+                self.remove_value(index)
             }
             Self::Queue(entries) => {
                 let offset = *index as usize;
@@ -200,7 +289,7 @@ impl<V> IndexedValues<V> {
                     return None;
                 }
                 if offset == entries.len() - 1 {
-                    let removed = entries.keys.pop().zip(entries.values.pop_back());
+                    let removed = entries.values.pop_back();
                     entries.shrink_spare_capacity();
                     if entries.len() == 0 {
                         self.clear();
@@ -209,7 +298,7 @@ impl<V> IndexedValues<V> {
                 }
                 self.queue_to_packed();
                 self.make_holey();
-                self.remove(index)
+                self.remove_value(index)
             }
             Self::Holey(entries) => {
                 let removed = entries.slots.get_mut(*index as usize)?.take()?;
@@ -225,8 +314,19 @@ impl<V> IndexedValues<V> {
                 // Normalize before returning: dropping V may panic in callers.
                 Some(removed)
             }
-            Self::Dictionary(entries) => entries.remove(index),
+            Self::Dictionary(entries) => entries.remove(index).map(|(_, value)| value),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn remove(&mut self, index: &u32) -> Option<(String, V)> {
+        if let Self::Dictionary(entries) = self {
+            return entries
+                .remove(index)
+                .map(|(stored, value)| (stored.unwrap_or_else(|| index.to_string()), value));
+        }
+        self.remove_value(index)
+            .map(|value| (index.to_string(), value))
     }
 
     pub(super) fn clear(&mut self) {
@@ -239,7 +339,7 @@ impl<V> IndexedValues<V> {
     /// sparse. Callbacks can panic without reindexing the unvisited suffix.
     /// Successful filtering can recover a dense prefix; ordinary
     /// insertion/deletion still never oscillates between storage forms.
-    pub(super) fn retain(&mut self, mut keep: impl FnMut(&u32, &mut (String, V)) -> bool) {
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&u32, &String, &mut V) -> bool) {
         if self.is_empty() {
             self.clear();
             return;
@@ -248,28 +348,30 @@ impl<V> IndexedValues<V> {
         if matches!(self, Self::Holey(_)) {
             self.retain_holey(0, &mut keep);
         } else if let Self::Packed(entries) = self {
-            let first_removed = entries.iter_mut().enumerate().find_map(|(index, entry)| {
+            let first_removed = entries.iter_mut().enumerate().find_map(|(index, value)| {
                 let index = index as u32;
-                (!keep(&index, entry)).then_some(index)
+                (!keep(&index, static_index_key(index), value)).then_some(index)
             });
             let Some(first_removed) = first_removed else {
                 return;
             };
             if first_removed as usize == entries.len() - 1 {
-                drop(self.remove(&first_removed));
+                drop(self.remove_value(&first_removed));
                 return;
             }
             self.make_holey();
             // Apply the already-evaluated rejection before another callback.
             // Rechecking it would duplicate side effects, and delaying it
             // would leave the wrong partial map if the next callback panics.
-            drop(self.remove(&first_removed));
+            drop(self.remove_value(&first_removed));
             // The rejected index is interior, so the successor cannot overflow.
             // Resume after the visited prefix instead of invoking it twice or
             // building a dictionary for a single hole in a dense array.
             self.retain_holey(first_removed as usize + 1, &mut keep);
         } else if let Self::Dictionary(entries) = self {
-            entries.retain(keep);
+            entries.retain(|index, (stored_key, value)| {
+                keep(index, dictionary_key(*index, stored_key), value)
+            });
         }
         self.repack_dense_prefix();
     }
@@ -278,7 +380,7 @@ impl<V> IndexedValues<V> {
     /// sparse write or hole repair. Unique ordered keys from zero through
     /// len-1 prove density without a scan or key parsing. Reserve before moving
     /// anything: inability to allocate this optional representation leaves
-    /// the successfully filtered dictionary intact. Values and keys move;
+    /// the successfully filtered dictionary intact. Values move;
     /// neither requires Clone, and no index-sized sparse allocation occurs.
     fn repack_dense_prefix(&mut self) {
         if let Self::Holey(entries) = self {
@@ -300,6 +402,9 @@ impl<V> IndexedValues<V> {
             self.clear();
             return;
         }
+        if entries.len() > STATIC_INDEX_KEY_LIMIT as usize {
+            return;
+        }
         let Ok(last) = u32::try_from(entries.len() - 1) else {
             return;
         };
@@ -312,7 +417,11 @@ impl<V> IndexedValues<V> {
         if packed.try_reserve_exact(entries.len()).is_err() {
             return;
         }
-        packed.extend(std::mem::take(entries).into_values());
+        packed.extend(
+            std::mem::take(entries)
+                .into_values()
+                .map(|(_, value)| value),
+        );
         *self = Self::Packed(packed);
     }
 
@@ -336,21 +445,31 @@ impl<V> IndexedValues<V> {
 
     pub(super) fn values(&self) -> Values<'_, V> {
         match self {
-            Self::Packed(entries) => Values::Packed(entries.iter()),
-            Self::Queue(entries) => Values::Queue(entries.keys.iter().zip(entries.values.iter())),
+            Self::Packed(entries) => Values::Packed(entries.iter().enumerate()),
+            Self::Queue(entries) => Values::Queue(entries.values.iter().enumerate()),
+            Self::Holey(entries) => Values::Holey(Counted::new(
+                HoleyEntries(entries.slots.iter().enumerate()),
+                entries.live,
+            )),
+            Self::Dictionary(entries) => Values::Dictionary(entries.iter()),
+        }
+    }
+
+    pub(super) fn values_only(&self) -> ValuesOnly<'_, V> {
+        match self {
+            Self::Packed(entries) => ValuesOnly::Packed(entries.iter()),
+            Self::Queue(entries) => ValuesOnly::Queue(entries.values.iter()),
             Self::Holey(entries) => {
-                Values::Holey(Counted::new(entries.slots.iter().flatten(), entries.live))
+                ValuesOnly::Holey(Counted::new(entries.slots.iter().flatten(), entries.live))
             }
-            Self::Dictionary(entries) => Values::Dictionary(entries.values()),
+            Self::Dictionary(entries) => ValuesOnly::Dictionary(entries.values()),
         }
     }
 
     pub(super) fn values_mut(&mut self) -> ValuesMut<'_, V> {
         match self {
             Self::Packed(entries) => ValuesMut::Packed(entries.iter_mut()),
-            Self::Queue(entries) => {
-                ValuesMut::Queue(entries.keys.iter_mut().zip(entries.values.iter_mut()))
-            }
+            Self::Queue(entries) => ValuesMut::Queue(entries.values.iter_mut()),
             Self::Holey(entries) => ValuesMut::Holey(Counted::new(
                 entries.slots.iter_mut().flatten(),
                 entries.live,
@@ -373,11 +492,7 @@ impl<V> IndexedValues<V> {
             Self::Queue(entries) => {
                 let start = (range.start as usize).min(entries.len());
                 let end = (range.end as usize).min(entries.len());
-                RangeValuesMut::Queue(
-                    entries.keys[start..end]
-                        .iter_mut()
-                        .zip(entries.values.range_mut(start..end)),
-                )
+                RangeValuesMut::Queue(entries.values.range_mut(start..end))
             }
             Self::Holey(entries) => {
                 let start = (range.start as usize).min(entries.slots.len());
@@ -390,13 +505,16 @@ impl<V> IndexedValues<V> {
 
     pub(super) fn into_values(self) -> IntoValues<V> {
         match self {
-            Self::Packed(entries) => IntoValues::Packed(entries.into_iter()),
-            Self::Queue(entries) => IntoValues::Queue(entries.keys.into_iter().zip(entries.values)),
+            Self::Packed(entries) => IntoValues::Packed(entries.into_iter().enumerate()),
+            Self::Queue(entries) => IntoValues::Queue(entries.values.into_iter().enumerate()),
             Self::Holey(entries) => {
                 let HoleyValues { slots, live } = *entries;
-                IntoValues::Holey(Counted::new(slots.into_iter().flatten(), live))
+                IntoValues::Holey(Counted::new(
+                    HoleyIntoEntries(slots.into_iter().enumerate()),
+                    live,
+                ))
             }
-            Self::Dictionary(entries) => IntoValues::Dictionary(entries.into_values()),
+            Self::Dictionary(entries) => IntoValues::Dictionary(entries.into_iter()),
         }
     }
 
@@ -406,7 +524,7 @@ impl<V> IndexedValues<V> {
             let dictionary = std::mem::take(&mut entries.slots)
                 .into_iter()
                 .enumerate()
-                .filter_map(|(index, entry)| entry.map(|entry| (index as u32, entry)))
+                .filter_map(|(index, entry)| entry.map(|value| (index as u32, (None, value))))
                 .collect();
             *self = Self::Dictionary(dictionary);
             return;
@@ -415,7 +533,7 @@ impl<V> IndexedValues<V> {
             let dictionary = std::mem::take(entries)
                 .into_iter()
                 .enumerate()
-                .map(|(index, entry)| (index as u32, entry))
+                .map(|(index, value)| (index as u32, (None, value)))
                 .collect();
             *self = Self::Dictionary(dictionary);
         }
@@ -426,13 +544,14 @@ impl<V> IndexedValues<V> {
 impl<V: PartialEq> PartialEq for IndexedValues<V> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::Queue(left), Self::Queue(right)) => left.values == right.values,
             (Self::Queue(left), _) => {
                 u32::try_from(left.len()).is_ok_and(|len| other.is_dense_prefix(len))
-                    && left.keys.iter().zip(left.values.iter()).eq(other.values())
+                    && left.values.iter().eq(other.values_only())
             }
             (_, Self::Queue(right)) => {
                 u32::try_from(right.len()).is_ok_and(|len| self.is_dense_prefix(len))
-                    && self.values().eq(right.keys.iter().zip(right.values.iter()))
+                    && self.values_only().eq(right.values.iter())
             }
             (Self::Packed(left), Self::Packed(right)) => left == right,
             (Self::Holey(left), Self::Holey(right)) => {
@@ -454,14 +573,23 @@ impl<V: PartialEq> PartialEq for IndexedValues<V> {
                         .filter_map(|(index, entry)| {
                             entry.as_ref().map(|value| (index as u32, value))
                         })
-                        .eq(dictionary.iter().map(|(index, value)| (*index, value)))
+                        .eq(dictionary.iter().map(|(index, (_, value))| (*index, value)))
             }
-            (Self::Dictionary(left), Self::Dictionary(right)) => left == right,
+            (Self::Dictionary(left), Self::Dictionary(right)) => {
+                left.len() == right.len()
+                    && left.iter().zip(right.iter()).all(
+                        |((left_key, (_, left_val)), (right_key, (_, right_val)))| {
+                            left_key == right_key && left_val == right_val
+                        },
+                    )
+            }
             (Self::Packed(packed), Self::Dictionary(dictionary))
             | (Self::Dictionary(dictionary), Self::Packed(packed)) => {
                 packed.len() == dictionary.len()
                     && packed.iter().enumerate().zip(dictionary.iter()).all(
-                        |((index, value), (key, other))| index as u32 == *key && value == other,
+                        |((index, value), (key, (_, other)))| {
+                            index as u32 == *key && value == other
+                        },
                     )
             }
         }
@@ -473,11 +601,22 @@ impl<V: fmt::Debug> fmt::Debug for IndexedValues<V> {
         match self {
             Self::Packed(entries) => formatter
                 .debug_map()
-                .entries(entries.iter().enumerate())
+                .entries(
+                    entries
+                        .iter()
+                        .enumerate()
+                        .map(|(index, value)| (index, (static_index_key(index as u32), value))),
+                )
                 .finish(),
             Self::Queue(entries) => formatter
                 .debug_map()
-                .entries(entries.keys.iter().zip(entries.values.iter()).enumerate())
+                .entries(
+                    entries
+                        .values
+                        .iter()
+                        .enumerate()
+                        .map(|(index, value)| (index, (static_index_key(index as u32), value))),
+                )
                 .finish(),
             Self::Holey(entries) => formatter
                 .debug_map()
@@ -486,24 +625,89 @@ impl<V: fmt::Debug> fmt::Debug for IndexedValues<V> {
                         .slots
                         .iter()
                         .enumerate()
-                        .filter_map(|(index, entry)| entry.as_ref().map(|value| (index, value))),
+                        .filter_map(|(index, entry)| {
+                            entry
+                                .as_ref()
+                                .map(|value| (index, (static_index_key(index as u32), value)))
+                        }),
                 )
                 .finish(),
-            Self::Dictionary(entries) => fmt::Debug::fmt(entries, formatter),
+            Self::Dictionary(entries) => {
+                formatter
+                    .debug_map()
+                    .entries(entries.iter().map(|(index, (key, value))| {
+                        (*index, (dictionary_key(*index, key), value))
+                    }))
+                    .finish()
+            }
         }
     }
 }
 
-type HoleyValueIter<'a, V> = Counted<std::iter::Flatten<slice::Iter<'a, Option<(String, V)>>>>;
-type HoleyValueIterMut<'a, V> =
-    Counted<std::iter::Flatten<slice::IterMut<'a, Option<(String, V)>>>>;
-type HoleyValueIntoIter<V> = Counted<std::iter::Flatten<vec::IntoIter<Option<(String, V)>>>>;
+pub(super) struct HoleyEntries<'a, V>(std::iter::Enumerate<slice::Iter<'a, Option<V>>>);
+
+impl<'a, V> Iterator for HoleyEntries<'a, V> {
+    type Item = (&'a String, &'a V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        for (index, slot) in self.0.by_ref() {
+            if let Some(value) = slot {
+                return Some((static_index_key(index as u32), value));
+            }
+        }
+        None
+    }
+}
+
+impl<V> DoubleEndedIterator for HoleyEntries<'_, V> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        while let Some((index, slot)) = self.0.next_back() {
+            if let Some(value) = slot {
+                return Some((static_index_key(index as u32), value));
+            }
+        }
+        None
+    }
+}
+
+impl<V> std::iter::FusedIterator for HoleyEntries<'_, V> {}
+
+pub(super) struct HoleyIntoEntries<V>(std::iter::Enumerate<vec::IntoIter<Option<V>>>);
+
+impl<V> Iterator for HoleyIntoEntries<V> {
+    type Item = (String, V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        for (index, slot) in self.0.by_ref() {
+            if let Some(value) = slot {
+                return Some((index.to_string(), value));
+            }
+        }
+        None
+    }
+}
+
+impl<V> DoubleEndedIterator for HoleyIntoEntries<V> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        while let Some((index, slot)) = self.0.next_back() {
+            if let Some(value) = slot {
+                return Some((index.to_string(), value));
+            }
+        }
+        None
+    }
+}
+
+impl<V> std::iter::FusedIterator for HoleyIntoEntries<V> {}
+
+type HoleyValueOnlyIter<'a, V> = Counted<std::iter::Flatten<slice::Iter<'a, Option<V>>>>;
+type HoleyValueIterMut<'a, V> = Counted<std::iter::Flatten<slice::IterMut<'a, Option<V>>>>;
 
 pub(super) enum Values<'a, V> {
-    Packed(slice::Iter<'a, (String, V)>),
-    Queue(std::iter::Zip<slice::Iter<'a, String>, vec_deque::Iter<'a, V>>),
-    Holey(HoleyValueIter<'a, V>),
-    Dictionary(btree_map::Values<'a, u32, (String, V)>),
+    Packed(std::iter::Enumerate<slice::Iter<'a, V>>),
+    Queue(std::iter::Enumerate<vec_deque::Iter<'a, V>>),
+    Holey(Counted<HoleyEntries<'a, V>>),
+    Dictionary(btree_map::Iter<'a, u32, (Option<String>, V)>),
 }
 
 impl<'a, V> Iterator for Values<'a, V> {
@@ -511,10 +715,16 @@ impl<'a, V> Iterator for Values<'a, V> {
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            Self::Packed(entries) => entries.next().map(|(key, value)| (key, value)),
-            Self::Queue(entries) => entries.next(),
-            Self::Holey(entries) => entries.next().map(|(key, value)| (key, value)),
-            Self::Dictionary(entries) => entries.next().map(|(key, value)| (key, value)),
+            Self::Packed(entries) => entries
+                .next()
+                .map(|(index, value)| (static_index_key(index as u32), value)),
+            Self::Queue(entries) => entries
+                .next()
+                .map(|(index, value)| (static_index_key(index as u32), value)),
+            Self::Holey(entries) => entries.next(),
+            Self::Dictionary(entries) => entries
+                .next()
+                .map(|(index, (key, value))| (dictionary_key(*index, key), value)),
         }
     }
 
@@ -531,10 +741,16 @@ impl<'a, V> Iterator for Values<'a, V> {
 impl<V> DoubleEndedIterator for Values<'_, V> {
     fn next_back(&mut self) -> Option<Self::Item> {
         match self {
-            Self::Packed(entries) => entries.next_back().map(|(key, value)| (key, value)),
-            Self::Queue(entries) => entries.next_back(),
-            Self::Holey(entries) => entries.next_back().map(|(key, value)| (key, value)),
-            Self::Dictionary(entries) => entries.next_back().map(|(key, value)| (key, value)),
+            Self::Packed(entries) => entries
+                .next_back()
+                .map(|(index, value)| (static_index_key(index as u32), value)),
+            Self::Queue(entries) => entries
+                .next_back()
+                .map(|(index, value)| (static_index_key(index as u32), value)),
+            Self::Holey(entries) => entries.next_back(),
+            Self::Dictionary(entries) => entries
+                .next_back()
+                .map(|(index, (key, value))| (dictionary_key(*index, key), value)),
         }
     }
 }
@@ -542,22 +758,65 @@ impl<V> DoubleEndedIterator for Values<'_, V> {
 impl<V> ExactSizeIterator for Values<'_, V> {}
 impl<V> std::iter::FusedIterator for Values<'_, V> {}
 
-pub(super) enum ValuesMut<'a, V> {
-    Packed(slice::IterMut<'a, (String, V)>),
-    Queue(std::iter::Zip<slice::IterMut<'a, String>, vec_deque::IterMut<'a, V>>),
-    Holey(HoleyValueIterMut<'a, V>),
-    Dictionary(btree_map::ValuesMut<'a, u32, (String, V)>),
+pub(super) enum ValuesOnly<'a, V> {
+    Packed(slice::Iter<'a, V>),
+    Queue(vec_deque::Iter<'a, V>),
+    Holey(HoleyValueOnlyIter<'a, V>),
+    Dictionary(btree_map::Values<'a, u32, (Option<String>, V)>),
 }
 
-impl<'a, V> Iterator for ValuesMut<'a, V> {
-    type Item = (&'a mut String, &'a mut V);
+impl<'a, V> Iterator for ValuesOnly<'a, V> {
+    type Item = &'a V;
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            Self::Packed(entries) => entries.next().map(|(key, value)| (key, value)),
+            Self::Packed(entries) => entries.next(),
             Self::Queue(entries) => entries.next(),
-            Self::Holey(entries) => entries.next().map(|(key, value)| (key, value)),
-            Self::Dictionary(entries) => entries.next().map(|(key, value)| (key, value)),
+            Self::Holey(entries) => entries.next(),
+            Self::Dictionary(entries) => entries.next().map(|(_, value)| value),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Packed(entries) => entries.size_hint(),
+            Self::Queue(entries) => entries.size_hint(),
+            Self::Holey(entries) => entries.size_hint(),
+            Self::Dictionary(entries) => entries.size_hint(),
+        }
+    }
+}
+
+impl<V> DoubleEndedIterator for ValuesOnly<'_, V> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Packed(entries) => entries.next_back(),
+            Self::Queue(entries) => entries.next_back(),
+            Self::Holey(entries) => entries.next_back(),
+            Self::Dictionary(entries) => entries.next_back().map(|(_, value)| value),
+        }
+    }
+}
+
+impl<V> ExactSizeIterator for ValuesOnly<'_, V> {}
+impl<V> std::iter::FusedIterator for ValuesOnly<'_, V> {}
+
+pub(super) enum ValuesMut<'a, V> {
+    Packed(slice::IterMut<'a, V>),
+    Queue(vec_deque::IterMut<'a, V>),
+    Holey(HoleyValueIterMut<'a, V>),
+    Dictionary(btree_map::ValuesMut<'a, u32, (Option<String>, V)>),
+}
+
+impl<'a, V> Iterator for ValuesMut<'a, V> {
+    type Item = &'a mut V;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Packed(entries) => entries.next(),
+            Self::Queue(entries) => entries.next(),
+            Self::Holey(entries) => entries.next(),
+            Self::Dictionary(entries) => entries.next().map(|(_, value)| value),
         }
     }
 
@@ -574,10 +833,10 @@ impl<'a, V> Iterator for ValuesMut<'a, V> {
 impl<V> DoubleEndedIterator for ValuesMut<'_, V> {
     fn next_back(&mut self) -> Option<Self::Item> {
         match self {
-            Self::Packed(entries) => entries.next_back().map(|(key, value)| (key, value)),
+            Self::Packed(entries) => entries.next_back(),
             Self::Queue(entries) => entries.next_back(),
-            Self::Holey(entries) => entries.next_back().map(|(key, value)| (key, value)),
-            Self::Dictionary(entries) => entries.next_back().map(|(key, value)| (key, value)),
+            Self::Holey(entries) => entries.next_back(),
+            Self::Dictionary(entries) => entries.next_back().map(|(_, value)| value),
         }
     }
 }
@@ -586,21 +845,21 @@ impl<V> ExactSizeIterator for ValuesMut<'_, V> {}
 impl<V> std::iter::FusedIterator for ValuesMut<'_, V> {}
 
 pub(super) enum RangeValuesMut<'a, V> {
-    Packed(slice::IterMut<'a, (String, V)>),
-    Queue(std::iter::Zip<slice::IterMut<'a, String>, vec_deque::IterMut<'a, V>>),
-    Holey(std::iter::Flatten<slice::IterMut<'a, Option<(String, V)>>>),
-    Dictionary(btree_map::RangeMut<'a, u32, (String, V)>),
+    Packed(slice::IterMut<'a, V>),
+    Queue(vec_deque::IterMut<'a, V>),
+    Holey(std::iter::Flatten<slice::IterMut<'a, Option<V>>>),
+    Dictionary(btree_map::RangeMut<'a, u32, (Option<String>, V)>),
 }
 
 impl<'a, V> Iterator for RangeValuesMut<'a, V> {
-    type Item = (&'a mut String, &'a mut V);
+    type Item = &'a mut V;
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            Self::Packed(entries) => entries.next().map(|(key, value)| (key, value)),
+            Self::Packed(entries) => entries.next(),
             Self::Queue(entries) => entries.next(),
-            Self::Holey(entries) => entries.next().map(|(key, value)| (key, value)),
-            Self::Dictionary(entries) => entries.next().map(|(_, (key, value))| (key, value)),
+            Self::Holey(entries) => entries.next(),
+            Self::Dictionary(entries) => entries.next().map(|(_, (_, value))| value),
         }
     }
 
@@ -617,10 +876,10 @@ impl<'a, V> Iterator for RangeValuesMut<'a, V> {
 impl<V> DoubleEndedIterator for RangeValuesMut<'_, V> {
     fn next_back(&mut self) -> Option<Self::Item> {
         match self {
-            Self::Packed(entries) => entries.next_back().map(|(key, value)| (key, value)),
+            Self::Packed(entries) => entries.next_back(),
             Self::Queue(entries) => entries.next_back(),
-            Self::Holey(entries) => entries.next_back().map(|(key, value)| (key, value)),
-            Self::Dictionary(entries) => entries.next_back().map(|(_, (key, value))| (key, value)),
+            Self::Holey(entries) => entries.next_back(),
+            Self::Dictionary(entries) => entries.next_back().map(|(_, (_, value))| value),
         }
     }
 }
@@ -628,10 +887,10 @@ impl<V> DoubleEndedIterator for RangeValuesMut<'_, V> {
 impl<V> std::iter::FusedIterator for RangeValuesMut<'_, V> {}
 
 pub(super) enum IntoValues<V> {
-    Packed(vec::IntoIter<(String, V)>),
-    Queue(std::iter::Zip<vec::IntoIter<String>, vec_deque::IntoIter<V>>),
-    Holey(HoleyValueIntoIter<V>),
-    Dictionary(btree_map::IntoValues<u32, (String, V)>),
+    Packed(std::iter::Enumerate<vec::IntoIter<V>>),
+    Queue(std::iter::Enumerate<vec_deque::IntoIter<V>>),
+    Holey(Counted<HoleyIntoEntries<V>>),
+    Dictionary(btree_map::IntoIter<u32, (Option<String>, V)>),
 }
 
 impl<V> Iterator for IntoValues<V> {
@@ -639,10 +898,16 @@ impl<V> Iterator for IntoValues<V> {
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            Self::Packed(entries) => entries.next(),
-            Self::Queue(entries) => entries.next(),
+            Self::Packed(entries) => entries
+                .next()
+                .map(|(index, value)| (index.to_string(), value)),
+            Self::Queue(entries) => entries
+                .next()
+                .map(|(index, value)| (index.to_string(), value)),
             Self::Holey(entries) => entries.next(),
-            Self::Dictionary(entries) => entries.next(),
+            Self::Dictionary(entries) => entries
+                .next()
+                .map(|(index, (key, value))| (key.unwrap_or_else(|| index.to_string()), value)),
         }
     }
 
@@ -659,10 +924,16 @@ impl<V> Iterator for IntoValues<V> {
 impl<V> DoubleEndedIterator for IntoValues<V> {
     fn next_back(&mut self) -> Option<Self::Item> {
         match self {
-            Self::Packed(entries) => entries.next_back(),
-            Self::Queue(entries) => entries.next_back(),
+            Self::Packed(entries) => entries
+                .next_back()
+                .map(|(index, value)| (index.to_string(), value)),
+            Self::Queue(entries) => entries
+                .next_back()
+                .map(|(index, value)| (index.to_string(), value)),
             Self::Holey(entries) => entries.next_back(),
-            Self::Dictionary(entries) => entries.next_back(),
+            Self::Dictionary(entries) => entries
+                .next_back()
+                .map(|(index, (key, value))| (key.unwrap_or_else(|| index.to_string()), value)),
         }
     }
 }
@@ -768,7 +1039,7 @@ mod tests {
             assert!(dictionary.is_dense_prefix(len));
             assert!(!packed.is_dense_prefix(len + 1));
             if len > 0 {
-                *dictionary.get_mut(&0).unwrap().1 = 99;
+                *dictionary.get_mut(&0).unwrap() = 99;
                 assert_ne!(packed, dictionary);
             }
         }
@@ -783,10 +1054,10 @@ mod tests {
                     let mut dictionary = packed.clone();
                     dictionary.promote();
                     for values in [&mut packed, &mut dictionary] {
-                        for (_, value) in values.range_values_mut(start..end) {
+                        for value in values.range_values_mut(start..end) {
                             *value += 100;
                         }
-                        for (_, value) in values.values_mut().rev() {
+                        for value in values.values_mut().rev() {
                             *value += 1;
                         }
                     }
@@ -814,7 +1085,7 @@ mod tests {
     fn retain_calls_predicate_once_in_index_order_and_preserves_holes() {
         let mut values = dense(9);
         let mut seen = Vec::new();
-        values.retain(|index, (_, value)| {
+        values.retain(|index, _, value| {
             seen.push(*index);
             *value += 10;
             index % 2 == 0
@@ -833,7 +1104,7 @@ mod tests {
     fn interrupted_retain_does_not_reindex_the_unvisited_suffix() {
         let mut values = dense(8);
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            values.retain(|index, _| {
+            values.retain(|index, _, _| {
                 assert_ne!(*index, 3, "deliberate predicate panic");
                 *index != 1
             });
@@ -930,7 +1201,7 @@ mod tests {
                     }
                     3 => assert_eq!(values.remove(&index), oracle.remove(&index)),
                     4 => {
-                        if let Some((_, value)) = values.get_mut(&index) {
+                        if let Some(value) = values.get_mut(&index) {
                             *value ^= random;
                         }
                         if let Some((_, value)) = oracle.get_mut(&index) {
@@ -938,7 +1209,7 @@ mod tests {
                         }
                     }
                     5 => {
-                        values.retain(|key, (_, value)| {
+                        values.retain(|key, _, value| {
                             *value = value.wrapping_add(1);
                             key % 11 != index % 11
                         });
@@ -977,7 +1248,7 @@ mod tests {
         };
         let key_addresses: Vec<_> = values.values().map(|entry| entry.0.as_ptr()).collect();
         let mut next = 0_u32;
-        values.retain(|index, (_, value)| {
+        values.retain(|index, _, value| {
             assert_eq!(*index, next);
             next += 1;
             *value += 7;
@@ -988,11 +1259,14 @@ mod tests {
             panic!("all-keep retain must not build a dictionary");
         };
         assert_eq!((entries.as_ptr(), entries.capacity()), (address, capacity));
-        for (index, (key, value)) in entries.iter().enumerate() {
+        for (index, value) in entries.iter().enumerate() {
             assert_eq!(*value, index as u64 + 7);
-            assert_eq!(key.as_ptr(), key_addresses[index]);
+            assert_eq!(
+                values.get(&(index as u32)).unwrap().0.as_ptr(),
+                key_addresses[index]
+            );
         }
-        values.retain(|index, _| *index != 4095);
+        values.retain(|index, _, _| *index != 4095);
         assert_eq!(values.len(), 4095);
         assert!(matches!(values, IndexedValues::Packed(_)));
         assert_eq!(values.get(&4094).map(|entry| *entry.1), Some(4101));
@@ -1006,7 +1280,7 @@ mod tests {
                 if dictionary {
                     values.promote();
                 }
-                values.retain(|index, _| *index < kept);
+                values.retain(|index, _, _| *index < kept);
                 let IndexedValues::Packed(entries) = &values else {
                     panic!("a successful prefix filter should recover packed storage");
                 };
@@ -1023,7 +1297,7 @@ mod tests {
         }
         let mut sparse = dense(8);
         sparse.insert(u32::MAX - 1, ((u32::MAX - 1).to_string(), 99));
-        sparse.retain(|index, _| *index != 1);
+        sparse.retain(|index, _, _| *index != 1);
         assert!(matches!(sparse, IndexedValues::Dictionary(_)));
         assert_eq!(sparse.get(&1), None);
         assert_eq!(sparse.get(&2).map(|entry| *entry.1), Some(2));
@@ -1033,7 +1307,7 @@ mod tests {
             matches!(sparse, IndexedValues::Dictionary(_)),
             "insertion must not repack"
         );
-        sparse.retain(|index, _| *index < 8);
+        sparse.retain(|index, _, _| *index < 8);
         assert!(matches!(sparse, IndexedValues::Packed(_)));
         assert_eq!(sparse, dense(8));
     }
@@ -1056,9 +1330,9 @@ mod tests {
                         let mut actual_visits = Vec::new();
                         let mut expected_visits = Vec::new();
                         let actual_result = catch_unwind(AssertUnwindSafe(|| {
-                            actual.retain(|index, (key, value)| {
+                            actual.retain(|index, key, value| {
+                                assert_eq!(key, &index.to_string());
                                 actual_visits.push(*index);
-                                key.push('!');
                                 *value += 100;
                                 assert_ne!(*index, panic_at, "deliberate predicate panic");
                                 mask & (1 << *index) != 0
@@ -1066,8 +1340,8 @@ mod tests {
                         }));
                         let expected_result = catch_unwind(AssertUnwindSafe(|| {
                             expected.retain(|index, (key, value)| {
+                                assert_eq!(key, &index.to_string());
                                 expected_visits.push(*index);
-                                key.push('!');
                                 *value += 100;
                                 assert_ne!(*index, panic_at, "deliberate predicate panic");
                                 mask & (1 << *index) != 0
@@ -1130,7 +1404,7 @@ mod tests {
             if dictionary {
                 values.promote();
             }
-            values.retain(|index, (_, value)| {
+            values.retain(|index, _, value| {
                 value.bytes[0] += 32;
                 *index < 7
             });
@@ -1197,7 +1471,7 @@ mod tests {
             let mut expected_visits = Vec::new();
             assert!(
                 catch_unwind(AssertUnwindSafe(|| {
-                    actual.retain(|index, _| {
+                    actual.retain(|index, _, _| {
                         actual_visits.push(*index);
                         *index < panic_at
                     });
@@ -1286,7 +1560,7 @@ mod tests {
                 let mut values = dense(len);
                 let addresses: Vec<_> = values.values().map(|entry| entry.0.as_ptr()).collect();
                 let mut visits = Vec::new();
-                values.retain(|index, (_, value)| {
+                values.retain(|index, _, value| {
                     visits.push(*index);
                     *value += 100;
                     *index != rejected
@@ -1311,7 +1585,7 @@ mod tests {
                 let slots = entries.slots.as_ptr();
                 for _ in 0..8 {
                     values.insert(rejected, (rejected.to_string(), 1));
-                    values.retain(|index, _| *index != rejected);
+                    values.retain(|index, _, _| *index != rejected);
                     let IndexedValues::Holey(entries) = &values else {
                         panic!("retain must preserve economical holey storage");
                     };
@@ -1326,7 +1600,7 @@ mod tests {
         for rejected_prefix in [1_u32, 63, 64, 65, 127, 128] {
             let mut values = dense(128);
             let mut visits = Vec::new();
-            values.retain(|index, (_, value)| {
+            values.retain(|index, _, value| {
                 visits.push(*index);
                 *value += 1;
                 *index >= rejected_prefix
@@ -1403,7 +1677,7 @@ mod tests {
             let mut expected_visits = Vec::new();
             assert!(
                 catch_unwind(AssertUnwindSafe(|| {
-                    actual.retain(|index, _| {
+                    actual.retain(|index, _, _| {
                         actual_visits.push(*index);
                         index % 4 == 0
                     });
@@ -1474,6 +1748,90 @@ mod tests {
         let wire = serde_json::to_string(&actual).unwrap();
         let decoded: OrderedStringMap<i64> = serde_json::from_str(&wire).unwrap();
         assert_eq!(decoded, actual);
+    }
+
+    #[test]
+    fn wave12g_zero_string_dense_storage_layout_and_static_key_limit_spill() {
+        use super::super::OrderedStringMap;
+
+        // Dense carriers store pure V without per-element String keys.
+        assert_eq!(
+            std::mem::size_of::<QueueValues<u64>>(),
+            std::mem::size_of::<std::collections::VecDeque<u64>>()
+        );
+        assert_eq!(
+            std::mem::size_of::<HoleyValues<u64>>(),
+            std::mem::size_of::<Vec<Option<u64>>>() + std::mem::size_of::<usize>()
+        );
+
+        let mut map = OrderedStringMap::new();
+        for index in 0..256_u32 {
+            assert_eq!(map.insert_index(index, u64::from(index) * 3), None);
+        }
+        let IndexedValues::Packed(entries) = &map.array_entries else {
+            panic!("dense insert_index must stay Packed");
+        };
+        assert_eq!(entries.len(), 256);
+        let addr0 = (&entries[0] as *const u64) as usize;
+        let addr1 = (&entries[1] as *const u64) as usize;
+        assert_eq!(
+            addr1 - addr0,
+            std::mem::size_of::<u64>(),
+            "Packed<V> must have element stride == size_of::<V>() with no inline String"
+        );
+
+        // Static key pages across page and mid-table boundaries are canonical and pointer-stable.
+        for index in [
+            0_u32,
+            63,
+            64,
+            4095,
+            4096,
+            32_767,
+            32_768,
+            STATIC_INDEX_KEY_LIMIT - 1,
+        ] {
+            let k1 = static_index_key(index);
+            let k2 = static_index_key(index);
+            assert_eq!(k1.as_str(), index.to_string());
+            assert_eq!(k1.as_ptr(), k2.as_ptr());
+        }
+
+        // Key pointers survive Packed -> Dictionary spill at STATIC_INDEX_KEY_LIMIT.
+        let key_ptr_10 = map.array_entries.get(&10).unwrap().0.as_ptr();
+        assert_eq!(map.insert_index(STATIC_INDEX_KEY_LIMIT, 999), None);
+        assert!(matches!(map.array_entries, IndexedValues::Dictionary(_)));
+        assert_eq!(map.array_entries.get(&10).unwrap().0.as_ptr(), key_ptr_10);
+        assert_eq!(map.get_index(STATIC_INDEX_KEY_LIMIT), Some(&999));
+        assert_eq!(map.get(&STATIC_INDEX_KEY_LIMIT.to_string()), Some(&999));
+        let limit_key_ptr = map
+            .array_entries
+            .get(&STATIC_INDEX_KEY_LIMIT)
+            .unwrap()
+            .0
+            .as_ptr();
+        assert_eq!(map.insert_index(STATIC_INDEX_KEY_LIMIT, 1000), Some(999));
+        assert_eq!(
+            map.array_entries
+                .get(&STATIC_INDEX_KEY_LIMIT)
+                .unwrap()
+                .0
+                .as_ptr(),
+            limit_key_ptr
+        );
+        assert_eq!(map.remove_index(STATIC_INDEX_KEY_LIMIT), Some(1000));
+        assert_eq!(map.get_index(STATIC_INDEX_KEY_LIMIT), None);
+        assert_eq!(
+            map.values().copied().collect::<Vec<_>>(),
+            (0..256_u64).map(|i| i * 3).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            map.values_unordered().copied().collect::<Vec<_>>(),
+            (0..256_u64).map(|i| i * 3).collect::<Vec<_>>()
+        );
+        let wire = serde_json::to_string(&map).unwrap();
+        let decoded: OrderedStringMap<u64> = serde_json::from_str(&wire).unwrap();
+        assert_eq!(decoded, map);
     }
 }
 

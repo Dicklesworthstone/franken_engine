@@ -43,7 +43,7 @@ fn deletion_and_repair_keep_slots_and_untouched_key_allocations() {
     }
     // A repaired hole can participate in the parent's guarded dense moves.
     values.insert(17, ("17".into(), 17));
-    values.retain(|_, _| true);
+    values.retain(|_, _, _| true);
     assert!(matches!(values, IndexedValues::Packed(_)));
     assert_eq!(values, dense(4096));
 }
@@ -133,13 +133,13 @@ fn all_iterator_forms_preserve_order_exact_size_and_mutable_ranges() {
                 let mut actual = values.clone();
                 let mut expected = dictionary.clone();
                 for map in [&mut actual, &mut expected] {
-                    for (_, value) in map.range_values_mut(start..end).rev() {
+                    for value in map.range_values_mut(start..end).rev() {
                         *value += 7;
                     }
                     let mut iter = map.values_mut();
                     let mut step = 0;
                     while iter.len() > 0 {
-                        let (_, value) = if step % 2 == 0 {
+                        let value = if step % 2 == 0 {
                             iter.next()
                         } else {
                             iter.next_back()
@@ -179,9 +179,9 @@ fn retain_after_holes_matches_btree_at_every_predicate_panic() {
                 let mut seen_a = Vec::new();
                 let mut seen_b = Vec::new();
                 let a = catch_unwind(AssertUnwindSafe(|| {
-                    actual.retain(|i, (key, value)| {
+                    actual.retain(|i, key, value| {
+                        assert_eq!(key, &i.to_string());
                         seen_a.push(*i);
-                        key.push('!');
                         *value += 10;
                         assert_ne!(*i, panic_at, "predicate panic");
                         mask & (1 << *i) != 0
@@ -189,8 +189,8 @@ fn retain_after_holes_matches_btree_at_every_predicate_panic() {
                 }));
                 let b = catch_unwind(AssertUnwindSafe(|| {
                     expected.retain(|i, (key, value)| {
+                        assert_eq!(key, &i.to_string());
                         seen_b.push(*i);
-                        key.push('!');
                         *value += 10;
                         assert_ne!(*i, panic_at, "predicate panic");
                         mask & (1 << *i) != 0
@@ -230,10 +230,10 @@ fn holey_transitions_move_non_clone_values_and_release_them_once() {
     drop(values.remove(&1));
     assert_eq!(drops.get(), 1);
     assert!(matches!(values, IndexedValues::Holey(_)));
-    values.retain(|index, _| *index < 9);
+    values.retain(|index, _, _| *index < 9);
     assert_eq!(drops.get(), 120);
     values.insert(1, ("1".into(), Payload(Rc::clone(&drops))));
-    values.retain(|_, _| true);
+    values.retain(|_, _, _| true);
     assert!(matches!(values, IndexedValues::Packed(_)));
     values.clear();
     assert_eq!(drops.get(), 129);

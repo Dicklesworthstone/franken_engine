@@ -1,16 +1,18 @@
-//! Holey indexed storage. Slot position, not the mutable string spelling, owns
-//! the numeric index. None is absence, never a JavaScript undefined value.
+//! Holey indexed storage. Slot position owns the numeric index; canonical
+//! decimal keys are supplied by the shared static index table without storing
+//! a heap `String` per element. `None` is absence, never a JavaScript
+//! `undefined` value.
 //!
 //! Keep at least half of the logical slots occupied. As deletion makes this
 //! uneconomic, move once to the existing dictionary. Ordinary hole repair does
 //! not repack, avoiding a full migration on every delete/reinsert cycle.
 
-use super::IndexedValues;
+use super::{IndexedValues, STATIC_INDEX_KEY_LIMIT, dictionary_key, static_index_key};
 use std::iter::FusedIterator;
 
 #[derive(Clone)]
 pub(crate) struct HoleyValues<V> {
-    pub(super) slots: Vec<Option<(String, V)>>,
+    pub(super) slots: Vec<Option<V>>,
     pub(super) live: usize,
 }
 
@@ -62,57 +64,65 @@ impl<V> IndexedValues<V> {
     /// Insert beyond the current slot span. The density proof uses live
     /// entries, not the guest's index. Reserve before moving packed entries;
     /// refusal leaves their ownership intact for the dictionary fallback.
-    pub(super) fn insert_forward_gap(&mut self, index: u32, entry: (String, V)) -> Option<V> {
+    pub(super) fn insert_forward_gap_value(
+        &mut self,
+        index: u32,
+        value: V,
+        key: Option<String>,
+    ) -> Option<V> {
         self.queue_to_packed();
         let offset = index as usize;
-        match self {
-            Self::Packed(entries) => {
-                debug_assert!(offset > entries.len());
-                if let Some(capacity) = gap_capacity(entries.len(), entries.len(), offset, 0) {
-                    let mut slots = Vec::new();
-                    if slots.try_reserve_exact(capacity).is_ok() && slots.capacity() <= capacity {
-                        let mut prepared = Box::new(HoleyValues {
-                            slots,
-                            live: entries.len() + 1,
-                        });
-                        prepared
-                            .slots
-                            .extend(std::mem::take(entries).into_iter().map(Some));
-                        prepared.slots.resize_with(offset, || None);
-                        prepared.slots.push(Some(entry));
-                        *self = Self::Holey(prepared);
-                        return None;
+        if index < STATIC_INDEX_KEY_LIMIT {
+            match self {
+                Self::Packed(entries) => {
+                    debug_assert!(offset > entries.len());
+                    if let Some(capacity) = gap_capacity(entries.len(), entries.len(), offset, 0) {
+                        let mut slots = Vec::new();
+                        if slots.try_reserve_exact(capacity).is_ok() && slots.capacity() <= capacity
+                        {
+                            let mut prepared = Box::new(HoleyValues {
+                                slots,
+                                live: entries.len() + 1,
+                            });
+                            prepared
+                                .slots
+                                .extend(std::mem::take(entries).into_iter().map(Some));
+                            prepared.slots.resize_with(offset, || None);
+                            prepared.slots.push(Some(value));
+                            *self = Self::Holey(prepared);
+                            return None;
+                        }
                     }
                 }
-            }
-            Self::Holey(entries) => {
-                debug_assert!(offset > entries.slots.len());
-                if let Some(capacity) = gap_capacity(
-                    entries.live,
-                    entries.slots.len(),
-                    offset,
-                    entries.slots.capacity(),
-                ) {
-                    let admitted = capacity <= entries.slots.capacity()
-                        || entries
-                            .slots
-                            .try_reserve_exact(capacity - entries.slots.len())
-                            .is_ok();
-                    if admitted && entries.slots.capacity() <= capacity {
-                        entries.slots.resize_with(offset, || None);
-                        entries.slots.push(Some(entry));
-                        entries.live += 1;
-                        return None;
+                Self::Holey(entries) => {
+                    debug_assert!(offset > entries.slots.len());
+                    if let Some(capacity) = gap_capacity(
+                        entries.live,
+                        entries.slots.len(),
+                        offset,
+                        entries.slots.capacity(),
+                    ) {
+                        let admitted = capacity <= entries.slots.capacity()
+                            || entries
+                                .slots
+                                .try_reserve_exact(capacity - entries.slots.len())
+                                .is_ok();
+                        if admitted && entries.slots.capacity() <= capacity {
+                            entries.slots.resize_with(offset, || None);
+                            entries.slots.push(Some(value));
+                            entries.live += 1;
+                            return None;
+                        }
                     }
                 }
+                Self::Dictionary(_) => {}
+                Self::Queue(_) => unreachable!("queue converted before hole admission"),
             }
-            Self::Dictionary(_) => {}
-            Self::Queue(_) => unreachable!("queue converted before hole admission"),
         }
         // No index-sized allocation, payload clone or key renumbering. Once
         // sparse, ordinary backfill does not repeatedly migrate storage.
         self.promote();
-        self.insert(index, entry)
+        self.insert_dictionary(index, key, value)
     }
 
     pub(super) fn make_holey(&mut self) {
@@ -121,8 +131,8 @@ impl<V> IndexedValues<V> {
             return;
         };
         let live = entries.len();
-        // Allocate before moving anything. Preserve each String allocation and
-        // move V without Clone, Default, sentinel values or unsafe conversion.
+        // Allocate before moving anything. Move V without Clone, Default,
+        // sentinel values or unsafe conversion.
         let mut slots = Vec::with_capacity(live);
         slots.extend(std::mem::take(entries).into_iter().map(Some));
         *self = Self::Holey(Box::new(HoleyValues { slots, live }));
@@ -133,7 +143,7 @@ impl<V> IndexedValues<V> {
     pub(super) fn retain_holey(
         &mut self,
         mut cursor: usize,
-        keep: &mut impl FnMut(&u32, &mut (String, V)) -> bool,
+        keep: &mut impl FnMut(&u32, &String, &mut V) -> bool,
     ) {
         while let Self::Holey(entries) = self {
             if cursor >= entries.slots.len() {
@@ -142,19 +152,21 @@ impl<V> IndexedValues<V> {
             let index = cursor as u32;
             let remove = entries.slots[cursor]
                 .as_mut()
-                .is_some_and(|entry| !keep(&index, entry));
+                .is_some_and(|value| !keep(&index, static_index_key(index), value));
             cursor += 1;
             if remove {
-                // remove updates live count, trims capacity and may migrate to
-                // the dictionary BEFORE V's destructor runs. Both a predicate
+                // remove_value updates live count, trims capacity and may migrate
+                // to the dictionary BEFORE V's destructor runs. Both a predicate
                 // panic and a destructor panic leave the numeric suffix intact.
-                drop(self.remove(&index));
+                drop(self.remove_value(&index));
             }
         }
         if let Self::Dictionary(entries) = self {
             // Migration happened mid-pass. Do not repeat earlier callbacks;
             // finish once in dictionary order instead of probing every hole.
-            entries.retain(|index, entry| (*index as usize) < cursor || keep(index, entry));
+            entries.retain(|index, (stored_key, value)| {
+                (*index as usize) < cursor || keep(index, dictionary_key(*index, stored_key), value)
+            });
         }
     }
 }

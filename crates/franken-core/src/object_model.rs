@@ -886,7 +886,7 @@ impl<V> OrderedStringMap<V> {
     /// Return a mutable value for `key` without changing its position.
     pub fn get_mut(&mut self, key: &str) -> Option<&mut V> {
         match canonical_array_index(key) {
-            Some(index) => self.array_entries.get_mut(&index).map(|(_, value)| value),
+            Some(index) => self.array_entries.get_mut(&index),
             None => self.by_key.get_mut(key),
         }
     }
@@ -903,14 +903,14 @@ impl<V> OrderedStringMap<V> {
     /// (the key `index.to_string()`), without building that key.
     #[inline]
     pub fn get_index(&self, index: u32) -> Option<&V> {
-        self.array_entries.get(&index).map(|(_, value)| value)
+        self.array_entries.get_value(&index)
     }
 
     /// Return a mutable reference to the value stored under canonical array
     /// index `index`, without allocating its decimal string key.
     #[inline]
     pub fn get_index_mut(&mut self, index: u32) -> Option<&mut V> {
-        self.array_entries.get_mut(&index).map(|(_, value)| value)
+        self.array_entries.get_mut(&index)
     }
 
     /// Replace an existing canonical array index value in place without
@@ -918,25 +918,22 @@ impl<V> OrderedStringMap<V> {
     #[inline]
     pub fn replace_index(&mut self, index: u32, value: V) -> Result<V, V> {
         match self.array_entries.get_mut(&index) {
-            Some((_, slot)) => Ok(std::mem::replace(slot, value)),
+            Some(slot) => Ok(std::mem::replace(slot, value)),
             None => Err(value),
         }
     }
 
-    /// Insert or replace canonical array index `index`, formatting its decimal
-    /// string key only when the slot is absent.
+    /// Insert or replace canonical array index `index` without formatting or
+    /// allocating a decimal key string for dense/static-keyed indices.
     #[inline]
     pub fn insert_index(&mut self, index: u32, value: V) -> Option<V> {
-        if let Some((_, slot)) = self.array_entries.get_mut(&index) {
-            return Some(std::mem::replace(slot, value));
-        }
-        self.array_entries.insert(index, (index.to_string(), value))
+        self.array_entries.insert_value(index, value)
     }
 
     /// Remove canonical array index `index` without formatting its decimal key.
     #[inline]
     pub fn remove_index(&mut self, index: u32) -> Option<V> {
-        self.array_entries.remove(&index).map(|(_, value)| value)
+        self.array_entries.remove_value(&index)
     }
 
     /// Return the direct physical slot of ordinary (non-index, well-formed)
@@ -998,7 +995,7 @@ impl<V> OrderedStringMap<V> {
 
     /// The values under canonical array index keys, in index order.
     pub fn index_values(&self) -> impl Iterator<Item = &V> {
-        self.array_entries.values().map(|(_, value)| value)
+        self.array_entries.values_only()
     }
 
     /// True when any canonical array index key is present.
@@ -1072,19 +1069,18 @@ impl<V> OrderedStringMap<V> {
             .array_entries
             .range_values_mut(start..deleted_end)
             .zip(items)
-            .map(|((_, value), item)| std::mem::replace(value, item))
+            .map(|(value, item)| std::mem::replace(value, item))
             .collect();
         let rotated_from = start + replaced as u32;
         if new_len > len {
             // Growing: the extra items become the top entries, then rotate
             // them right, past the values after the deleted range.
             for (index, item) in (len..new_len).zip(extra) {
-                self.array_entries.insert(index, (index.to_string(), item));
+                self.array_entries.insert_value(index, item);
             }
             let mut values: Vec<&mut V> = self
                 .array_entries
                 .range_values_mut(rotated_from..new_len)
-                .map(|(_, value)| value)
                 .collect();
             let moved = (new_len - len) as usize;
             reverse_values(&mut values);
@@ -1097,7 +1093,6 @@ impl<V> OrderedStringMap<V> {
             let mut values: Vec<&mut V> = self
                 .array_entries
                 .range_values_mut(rotated_from..len)
-                .map(|(_, value)| value)
                 .collect();
             let surplus = (len - new_len) as usize;
             let (front, back) = values.split_at_mut(surplus);
@@ -1110,7 +1105,7 @@ impl<V> OrderedStringMap<V> {
             removed.extend(
                 (new_len..len)
                     .rev()
-                    .filter_map(|index| self.array_entries.remove(&index).map(|(_, value)| value)),
+                    .filter_map(|index| self.array_entries.remove_value(&index)),
             );
             removed[tail_start..].reverse();
         }
@@ -1407,8 +1402,7 @@ impl<V> OrderedStringMap<V> {
     /// property order. Used by seed validation and other whole-carrier scans.
     pub fn all_data_values(&self) -> impl Iterator<Item = &V> {
         self.array_entries
-            .values()
-            .map(|(_, value)| value)
+            .values_only()
             .chain(self.by_key.values())
             .chain(
                 self.exact_only_by_key()
@@ -1554,7 +1548,7 @@ impl<V> OrderedStringMap<V> {
 
     fn remove_internal(&mut self, key: &str, remove_from_baseline_order: bool) -> Option<V> {
         if let Some(index) = canonical_array_index(key) {
-            return self.array_entries.remove(&index).map(|(_, value)| value);
+            return self.array_entries.remove_value(&index);
         }
         let removed = self.by_key.remove(key);
         if removed.is_some() {
@@ -1645,8 +1639,7 @@ impl<V> OrderedStringMap<V> {
                     .collect::<BTreeSet<_>>()
             });
         self.by_key.retain(|key, value| keep(key, value));
-        self.array_entries
-            .retain(|_, (key, value)| keep(key, value));
+        self.array_entries.retain(|_, key, value| keep(key, value));
         if let KeyedValues::Large(large) = &mut self.by_key {
             let by_name = &large.by_name;
             large
@@ -1728,7 +1721,9 @@ impl<V> OrderedStringMap<V> {
 
     /// Iterate values in ES own-property string-key order.
     pub fn values(&self) -> impl Iterator<Item = &V> {
-        self.iter().map(|(_, value)| value)
+        self.array_entries
+            .values_only()
+            .chain(self.live_named_entries().map(|(_, value)| value))
     }
 
     /// The values of [`Self::values`], in no particular order: the indexed
@@ -1737,10 +1732,7 @@ impl<V> OrderedStringMap<V> {
     /// such as a label join over an object's values, needs neither
     /// (bd-9vouw.333).
     pub fn values_unordered(&self) -> impl Iterator<Item = &V> {
-        self.array_entries
-            .values()
-            .map(|(_, value)| value)
-            .chain(self.by_key.values())
+        self.array_entries.values_only().chain(self.by_key.values())
     }
 
     /// Iterate entries in ES own-property string-key order.

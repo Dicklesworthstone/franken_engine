@@ -417,10 +417,7 @@ fn private_weak_ref_target_and_label_survive_gc_serde_and_execution_seed_restore
     let encoded = serde_json::to_string(&original).unwrap();
     let restored: Vec<HeapObject> = serde_json::from_str(&encoded).unwrap();
     assert_eq!(restored, original);
-    let restored_target = restored[weak_ref.0 as usize]
-        .weak_ref_target
-        .as_deref()
-        .unwrap();
+    let restored_target = restored[weak_ref.0 as usize].weak_ref_target().unwrap();
     assert_eq!(restored_target.value, Value::Object(target));
     assert_eq!(restored_target.label, label);
     assert!(

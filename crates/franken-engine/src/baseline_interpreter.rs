@@ -9502,7 +9502,7 @@ impl Heap {
                 .cached_dense_length
                 .is_some_and(|len| elem_index < len)
             || slot.object.properties.exact_len() != slot.object.properties.len()
-            || !slot.object.property_labels.exact_is_empty()
+            || !slot.object.property_labels_exact_empty()
         {
             return false;
         }
@@ -9593,8 +9593,8 @@ impl Heap {
             || slot.object.typed_array.is_some()
             || slot.object.cached_dense_length != Some(elem_index)
             || slot.object.properties.exact_len() != slot.object.properties.len()
-            || !slot.object.property_labels.exact_is_empty()
-            || !slot.object.property_attributes.values().all(|a| a.writable)
+            || !slot.object.property_labels_exact_empty()
+            || !slot.object.all_property_attributes_writable()
             || slot.object.properties.get_index(elem_index).is_some()
         {
             return Err(value);
@@ -9654,8 +9654,8 @@ impl Heap {
             || slot.object.typed_array.is_some()
             || slot.object.cached_dense_length != Some(elem_index)
             || slot.object.properties.exact_len() != slot.object.properties.len()
-            || !slot.object.property_labels.exact_is_empty()
-            || !slot.object.property_attributes.values().all(|a| a.writable)
+            || !slot.object.property_labels_exact_empty()
+            || !slot.object.all_property_attributes_writable()
             || slot.object.properties.get_index(elem_index).is_some()
         {
             return Err(value);
@@ -9709,14 +9709,16 @@ impl Heap {
             || slot.object.is_frozen
             || slot.object.cached_dense_length != Some(expected_len)
             || slot.object.properties.exact_len() != slot.object.properties.len()
-            || !slot.object.property_labels.exact_is_empty()
+            || !slot.object.property_labels_exact_empty()
             || slot.object.properties.get_index(expected_len).is_some()
-            || !slot.object.property_attributes.iter().all(|(k, attrs)| {
-                if k.as_str() == Some("length") {
-                    attrs.writable
-                } else {
-                    attrs.configurable && attrs.writable
-                }
+            || !slot.object.property_attributes().is_none_or(|attrs| {
+                attrs.iter().all(|(k, attrs)| {
+                    if k.as_str() == Some("length") {
+                        attrs.writable
+                    } else {
+                        attrs.configurable && attrs.writable
+                    }
+                })
             })
         {
             return None;
@@ -9772,14 +9774,16 @@ impl Heap {
             || slot.object.is_frozen
             || slot.object.cached_dense_length != Some(len)
             || slot.object.properties.exact_len() != slot.object.properties.len()
-            || !slot.object.property_labels.exact_is_empty()
+            || !slot.object.property_labels_exact_empty()
             || slot.object.properties.get_index(len).is_some()
-            || !slot.object.property_attributes.iter().all(|(k, attrs)| {
-                if k.as_str() == Some("length") {
-                    attrs.writable
-                } else {
-                    attrs.configurable && attrs.writable
-                }
+            || !slot.object.property_attributes().is_none_or(|attrs| {
+                attrs.iter().all(|(k, attrs)| {
+                    if k.as_str() == Some("length") {
+                        attrs.writable
+                    } else {
+                        attrs.configurable && attrs.writable
+                    }
+                })
             })
         {
             return None;
@@ -10515,16 +10519,11 @@ impl<T> std::ops::IndexMut<usize> for ReclaimableTable<T> {
     }
 }
 
-/// A heap-allocated object with string-keyed properties.
-///
-/// The internal slots only some objects have (an ArrayBuffer's bytes, a
-/// view, a Blob, a RegExp's source, a wrapper's primitive, class metadata, a
-/// brand) are boxed: inline, their `None`s made every `{}` about 900 bytes,
-/// against Node's ~130 (bd-9vouw.464).
+/// Cold/exotic internal slots of a [`HeapObject`], allocated out-of-line on
+/// demand behind `Option<Box<HeapObjectRare>>` so ordinary JS objects and
+/// arrays stay compact (`<= 176` bytes instead of `~408` bytes).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct HeapObject {
-    /// Data properties in ECMAScript own-key order with deterministic lookup.
-    pub properties: OrderedStringMap<Value>,
+struct HeapObjectRare {
     /// Per-own-string-property IFC labels (bd-ojvo1). A missing entry denotes
     /// `Label::Public`, so this map stays sparse (only non-Public provenance is
     /// stored) and serialization/accounting are unchanged for the common case.
@@ -10536,18 +10535,10 @@ pub struct HeapObject {
     /// Sparse like `property_labels`: a missing entry is the default, so
     /// objects built by plain assignment carry no entries.
     property_attributes: BTreeMap<RuntimePropertyKey, PropertyAttributes>,
-    /// Prototype link used by membership operators and constructor instances.
-    pub prototype: Option<ObjectId>,
-    /// Constructor function index that allocated this object via `Construct`.
-    pub constructor_function: Option<u32>,
     /// Engine-private parent constructor slot, inaccessible to guest code.
     derived_constructor_parent: Option<Box<Value>>,
     /// IFC provenance paired with the private parent constructor slot.
     derived_constructor_parent_label: Option<Box<Label>>,
-    /// Whether the owning function is a derived class constructor.
-    is_derived_constructor: bool,
-    /// Whether the owning function uses the implicit forwarding constructor.
-    is_default_derived_constructor: bool,
     /// Engine-private ES2022 class field list: on a class's prototype object
     /// its instance fields, on its constructor's own-property object its
     /// static fields (consumed once they run). An internal array
@@ -10567,27 +10558,6 @@ pub struct HeapObject {
     /// property, so guest code can neither see nor forge it, and a guest
     /// `__type` property is ordinary data.
     brand: Option<Box<JsString>>,
-    /// Whether this object was created as a true Array instance.
-    pub is_array: bool,
-    /// Cached dense length for arrays (None = sparse, compute from properties).
-    pub cached_dense_length: Option<u32>,
-    /// Optional ArrayBuffer backing-store bytes for JS-visible binary memory.
-    pub array_buffer: Option<Box<ArrayBufferBacking>>,
-    /// Optional fixed-length typed-array view over an ArrayBuffer backing store.
-    pub typed_array: Option<Box<TypedArrayView>>,
-    /// Optional fixed-length DataView over an ArrayBuffer backing store.
-    pub data_view: Option<Box<DataViewView>>,
-    /// Whether this object has been frozen via Object.freeze().
-    pub is_frozen: bool,
-    /// Private [[Extensible]] state; guest property names cannot forge it.
-    is_non_extensible: bool,
-    /// Whether this object is the engine-owned `import.meta` contract object.
-    pub is_import_meta: bool,
-    /// Whether a `None` `prototype` is an explicit null
-    /// (`Object.create(null)`, `setPrototypeOf(o, null)`, `__proto__ = null`)
-    /// rather than the unset default link to %Object.prototype% /
-    /// %Array.prototype% (bd-9vouw.34).
-    is_null_prototype: bool,
     /// ES2022 [[PrivateElements]]: private fields, methods and accessors,
     /// keyed by class private name. They are not properties: no reflection,
     /// enumeration, Proxy trap, prototype walk or integrity level
@@ -10609,14 +10579,14 @@ pub struct HeapObject {
     /// `lastIndex`.
     regexp: Option<Box<RegExpSlots>>,
     /// A Date's [[DateValue]], independent of guest properties and integrity
-    /// levels (ES2020 20.4.5). A boxed Number keeps ordinary objects small
-    /// and preserves NaN exactly in execution seeds and serialized heaps.
-    date_value: Option<Box<Float64>>,
+    /// levels (ES2020 20.4.5). Preserves NaN exactly in execution seeds and
+    /// serialized heaps.
+    date_value: Option<Float64>,
     /// A Map, Set or FinalizationRegistry backing object. This edge is
     /// private: reflection, guest properties and Object.freeze never expose
     /// or alter the collection's contents. The backing map's length is the
     /// authoritative entry count, so there is no separate mutable size slot.
-    collection_storage: Option<Box<ObjectId>>,
+    collection_storage: Option<ObjectId>,
     /// A WeakRef's target and provenance, inaccessible to guest property
     /// operations. The deterministic collector retains the target while
     /// the WeakRef is reachable, as it did before the slot became private.
@@ -10628,6 +10598,100 @@ pub struct HeapObject {
     /// handles, and `timers/promises` interval iterators.
     host_slots: Option<Box<HostObjectSlots>>,
 }
+
+impl HeapObjectRare {
+    fn is_empty(&self) -> bool {
+        self.property_labels.exact_is_empty()
+            && self
+                .property_labels
+                .baseline_symbol_properties()
+                .next()
+                .is_none()
+            && self.property_attributes.is_empty()
+            && self.derived_constructor_parent.is_none()
+            && self.derived_constructor_parent_label.is_none()
+            && self.class_fields.is_none()
+            && self.primitive_value.is_none()
+            && self.brand.is_none()
+            && self.private_elements.is_empty()
+            && self.deleted_virtual_keys.is_empty()
+            && self.blob.is_none()
+            && self.regexp.is_none()
+            && self.date_value.is_none()
+            && self.collection_storage.is_none()
+            && self.weak_ref_target.is_none()
+            && self.host_slots.is_none()
+    }
+}
+
+/// A heap-allocated object with string-keyed properties.
+///
+/// Cold/exotic private slots live out-of-line in `rare: Option<Box<HeapObjectRare>>`
+/// so ordinary `{}` and `[]` stay compact (`<= 176` bytes, matching the 192-byte
+/// allocator bin instead of the 512-byte bin; bd-9vouw.464, bd-perf-v8-qjs-gap-closure-e3bf8.6).
+#[derive(Debug, Clone, Default)]
+pub struct HeapObject {
+    /// Data properties in ECMAScript own-key order with deterministic lookup.
+    pub properties: OrderedStringMap<Value>,
+    /// Prototype link used by membership operators and constructor instances.
+    pub prototype: Option<ObjectId>,
+    /// Constructor function index that allocated this object via `Construct`.
+    pub constructor_function: Option<u32>,
+    /// Whether the owning function is a derived class constructor.
+    is_derived_constructor: bool,
+    /// Whether the owning function uses the implicit forwarding constructor.
+    is_default_derived_constructor: bool,
+    /// Whether this object was created as a true Array instance.
+    pub is_array: bool,
+    /// Cached dense length for arrays (None = sparse, compute from properties).
+    pub cached_dense_length: Option<u32>,
+    /// Optional ArrayBuffer backing-store bytes for JS-visible binary memory.
+    pub array_buffer: Option<Box<ArrayBufferBacking>>,
+    /// Optional fixed-length typed-array view over an ArrayBuffer backing store.
+    pub typed_array: Option<Box<TypedArrayView>>,
+    /// Optional fixed-length DataView over an ArrayBuffer backing store.
+    pub data_view: Option<Box<DataViewView>>,
+    /// Whether this object has been frozen via Object.freeze().
+    pub is_frozen: bool,
+    /// Private [[Extensible]] state; guest property names cannot forge it.
+    is_non_extensible: bool,
+    /// Whether this object is the engine-owned `import.meta` contract object.
+    pub is_import_meta: bool,
+    /// Whether a `None` `prototype` is an explicit null
+    /// (`Object.create(null)`, `setPrototypeOf(o, null)`, `__proto__ = null`)
+    /// rather than the unset default link to %Object.prototype% /
+    /// %Array.prototype% (bd-9vouw.34).
+    is_null_prototype: bool,
+    /// Lazily allocated cold/exotic private slots (`None` for ordinary objects
+    /// and dense arrays with default attributes and Public labels).
+    rare: Option<Box<HeapObjectRare>>,
+}
+
+impl PartialEq for HeapObject {
+    fn eq(&self, other: &Self) -> bool {
+        self.properties == other.properties
+            && self.prototype == other.prototype
+            && self.constructor_function == other.constructor_function
+            && self.is_derived_constructor == other.is_derived_constructor
+            && self.is_default_derived_constructor == other.is_default_derived_constructor
+            && self.is_array == other.is_array
+            && self.cached_dense_length == other.cached_dense_length
+            && self.array_buffer == other.array_buffer
+            && self.typed_array == other.typed_array
+            && self.data_view == other.data_view
+            && self.is_frozen == other.is_frozen
+            && self.is_non_extensible == other.is_non_extensible
+            && self.is_import_meta == other.is_import_meta
+            && self.is_null_prototype == other.is_null_prototype
+            && match (self.rare.as_deref(), other.rare.as_deref()) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a == b,
+                (Some(r), None) | (None, Some(r)) => r.is_empty(),
+            }
+    }
+}
+
+impl Eq for HeapObject {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum HostObjectSlots {
@@ -10765,91 +10829,91 @@ struct AbortSignalSlots {
 
 impl HeapObject {
     fn callable_identity(&self) -> Option<&CallableIdentitySlots> {
-        match self.host_slots.as_deref() {
+        match self.host_slots() {
             Some(HostObjectSlots::CallableIdentity(identity)) => Some(identity),
             _ => None,
         }
     }
 
     fn exotic_identity(&self) -> Option<&Value> {
-        match self.host_slots.as_deref() {
+        match self.host_slots() {
             Some(HostObjectSlots::ExoticIdentity(value)) => Some(value),
             _ => None,
         }
     }
 
     fn legacy_client_request_slots(&self) -> Option<&LegacyClientRequestSlots> {
-        match self.host_slots.as_deref() {
+        match self.host_slots() {
             Some(HostObjectSlots::LegacyClientRequest(slots)) => Some(slots),
             _ => None,
         }
     }
 
     fn legacy_client_request_slots_mut(&mut self) -> Option<&mut LegacyClientRequestSlots> {
-        match self.host_slots.as_deref_mut() {
+        match self.host_slots_mut() {
             Some(HostObjectSlots::LegacyClientRequest(slots)) => Some(slots),
             _ => None,
         }
     }
 
     fn text_decoder_slots(&self) -> Option<&TextDecoderSlots> {
-        match self.host_slots.as_deref() {
+        match self.host_slots() {
             Some(HostObjectSlots::TextDecoder(slots)) => Some(slots),
             _ => None,
         }
     }
 
     fn text_decoder_slots_mut(&mut self) -> Option<&mut TextDecoderSlots> {
-        match self.host_slots.as_deref_mut() {
+        match self.host_slots_mut() {
             Some(HostObjectSlots::TextDecoder(slots)) => Some(slots),
             _ => None,
         }
     }
 
     fn intl_resolved_id(&self) -> Option<ObjectId> {
-        match self.host_slots.as_deref() {
+        match self.host_slots() {
             Some(HostObjectSlots::IntlResolved(resolved_id)) => Some(*resolved_id),
             _ => None,
         }
     }
 
     fn fs_entry_kind_slots(&self) -> Option<FsEntryKindSlots> {
-        match self.host_slots.as_deref() {
+        match self.host_slots() {
             Some(HostObjectSlots::FsEntryKind(slots)) => Some(*slots),
             _ => None,
         }
     }
 
     fn timer_handle_id(&self) -> Option<u32> {
-        match self.host_slots.as_deref() {
+        match self.host_slots() {
             Some(HostObjectSlots::TimerHandle(timer_id)) => Some(*timer_id),
             _ => None,
         }
     }
 
     fn timers_promises_interval_slots(&self) -> Option<&TimersPromisesIntervalSlots> {
-        match self.host_slots.as_deref() {
+        match self.host_slots() {
             Some(HostObjectSlots::TimersPromisesInterval(slots)) => Some(slots),
             _ => None,
         }
     }
 
     fn timers_promises_interval_slots_mut(&mut self) -> Option<&mut TimersPromisesIntervalSlots> {
-        match self.host_slots.as_deref_mut() {
+        match self.host_slots_mut() {
             Some(HostObjectSlots::TimersPromisesInterval(slots)) => Some(slots),
             _ => None,
         }
     }
 
     fn iterator_helper_slots(&self) -> Option<&IteratorHelperSlots> {
-        match self.host_slots.as_deref() {
+        match self.host_slots() {
             Some(HostObjectSlots::IteratorHelper(slots)) => Some(slots),
             _ => None,
         }
     }
 
     fn regexp_string_iterator_slots(&self) -> Option<&RegExpStringIteratorSlots> {
-        match self.host_slots.as_deref() {
+        match self.host_slots() {
             Some(HostObjectSlots::RegExpStringIterator(slots)) => Some(slots),
             _ => None,
         }
@@ -10857,13 +10921,13 @@ impl HeapObject {
 
     fn is_event_target(&self) -> bool {
         matches!(
-            self.host_slots.as_deref(),
+            self.host_slots(),
             Some(HostObjectSlots::EventTarget(_) | HostObjectSlots::AbortSignal(_))
         )
     }
 
     fn event_target_listeners(&self) -> Option<ObjectId> {
-        match self.host_slots.as_deref() {
+        match self.host_slots() {
             Some(HostObjectSlots::EventTarget(target)) => target.listeners,
             Some(HostObjectSlots::AbortSignal(signal)) => signal.listeners,
             _ => None,
@@ -10871,21 +10935,21 @@ impl HeapObject {
     }
 
     fn event_slots(&self) -> Option<&EventSlots> {
-        match self.host_slots.as_deref() {
+        match self.host_slots() {
             Some(HostObjectSlots::Event(slots)) => Some(slots),
             _ => None,
         }
     }
 
     fn abort_controller_signal(&self) -> Option<ObjectId> {
-        match self.host_slots.as_deref() {
+        match self.host_slots() {
             Some(HostObjectSlots::AbortController(signal)) => Some(*signal),
             _ => None,
         }
     }
 
     fn abort_signal_slots(&self) -> Option<&AbortSignalSlots> {
-        match self.host_slots.as_deref() {
+        match self.host_slots() {
             Some(HostObjectSlots::AbortSignal(slots)) => Some(slots),
             _ => None,
         }
@@ -11147,28 +11211,34 @@ impl Serialize for HeapObject {
                 property,
             })
             .collect::<Vec<_>>();
+        let rare = self.rare.as_deref();
         let has_constructor_metadata = self.is_derived_constructor
             || self.is_default_derived_constructor
-            || self.derived_constructor_parent.is_some()
-            || self.derived_constructor_parent_label.is_some();
+            || rare.is_some_and(|r| {
+                r.derived_constructor_parent.is_some()
+                    || r.derived_constructor_parent_label.is_some()
+            });
+        let rare_field_count = rare.map_or(0, |r| {
+            usize::from(!r.property_labels.is_empty())
+                + usize::from(!r.property_attributes.is_empty())
+                + usize::from(r.class_fields.is_some())
+                + usize::from(r.primitive_value.is_some())
+                + usize::from(r.brand.is_some())
+                + usize::from(!r.private_elements.is_empty())
+                + usize::from(!r.deleted_virtual_keys.is_empty())
+                + usize::from(r.blob.is_some())
+                + usize::from(r.regexp.is_some())
+                + usize::from(r.date_value.is_some())
+                + usize::from(r.collection_storage.is_some())
+                + usize::from(r.weak_ref_target.is_some())
+                + usize::from(r.host_slots.is_some())
+        });
         let mut object = serializer.serialize_struct(
             "HeapObject",
             10 + usize::from(self.is_non_extensible)
                 + usize::from(self.is_null_prototype)
                 + usize::from(!symbol_properties.is_empty())
-                + usize::from(!self.property_labels.is_empty())
-                + usize::from(!self.property_attributes.is_empty())
-                + usize::from(self.class_fields.is_some())
-                + usize::from(self.primitive_value.is_some())
-                + usize::from(self.brand.is_some())
-                + usize::from(!self.private_elements.is_empty())
-                + usize::from(!self.deleted_virtual_keys.is_empty())
-                + usize::from(self.blob.is_some())
-                + usize::from(self.regexp.is_some())
-                + usize::from(self.date_value.is_some())
-                + usize::from(self.collection_storage.is_some())
-                + usize::from(self.weak_ref_target.is_some())
-                + usize::from(self.host_slots.is_some())
+                + rare_field_count
                 + if has_constructor_metadata { 4 } else { 0 },
         )?;
         object.serialize_field("properties", &self.properties)?;
@@ -11190,11 +11260,11 @@ impl Serialize for HeapObject {
         if has_constructor_metadata {
             object.serialize_field(
                 "derived_constructor_parent",
-                &self.derived_constructor_parent,
+                &rare.and_then(|r| r.derived_constructor_parent.as_deref()),
             )?;
             object.serialize_field(
                 "derived_constructor_parent_label",
-                &self.derived_constructor_parent_label,
+                &rare.and_then(|r| r.derived_constructor_parent_label.as_deref()),
             )?;
             object.serialize_field("is_derived_constructor", &self.is_derived_constructor)?;
             object.serialize_field(
@@ -11202,72 +11272,76 @@ impl Serialize for HeapObject {
                 &self.is_default_derived_constructor,
             )?;
         }
-        if let Some(fields) = &self.class_fields {
-            object.serialize_field("class_fields", fields)?;
-        }
-        if let Some(value) = &self.primitive_value {
-            object.serialize_field("primitive_value", value)?;
-        }
-        if let Some(brand) = &self.brand {
-            object.serialize_field("brand", brand)?;
-        }
-        if let Some(blob) = &self.blob {
-            object.serialize_field("blob", blob)?;
-        }
-        if let Some(regexp) = &self.regexp {
-            object.serialize_field("regexp", regexp)?;
-        }
-        if let Some(date_value) = &self.date_value {
-            object.serialize_field("date_value", date_value)?;
-        }
-        if let Some(storage) = &self.collection_storage {
-            object.serialize_field("collection_storage", storage)?;
-        }
-        if let Some(target) = &self.weak_ref_target {
-            object.serialize_field("weak_ref_target", target)?;
-        }
-        if let Some(host_slots) = &self.host_slots {
-            object.serialize_field("host_slots", host_slots)?;
-        }
-        if !self.private_elements.is_empty() {
-            let elements = self
-                .private_elements
-                .iter()
-                .map(|(symbol, element)| PrivateElementWire {
-                    symbol_id: symbol.0,
-                    element: element.clone(),
-                })
-                .collect::<Vec<_>>();
-            object.serialize_field("private_elements", &elements)?;
-        }
-        if !self.property_labels.is_empty() {
-            object.serialize_field("property_labels", &self.property_labels)?;
-        }
-        if !self.property_attributes.is_empty() {
-            let attributes = self
-                .property_attributes
-                .iter()
-                .map(|(key, attributes)| {
-                    let (key, symbol_id) = match key {
-                        RuntimePropertyKey::String(key) => (Some(key.clone()), None),
-                        RuntimePropertyKey::Symbol(symbol) => (None, Some(symbol.0)),
-                    };
-                    PropertyAttributesWire {
-                        key,
-                        symbol_id,
-                        writable: attributes.writable,
-                        enumerable: attributes.enumerable,
-                        configurable: attributes.configurable,
-                    }
-                })
-                .collect::<Vec<_>>();
-            object.serialize_field("property_attributes", &attributes)?;
+        if let Some(r) = rare {
+            if let Some(fields) = &r.class_fields {
+                object.serialize_field("class_fields", fields)?;
+            }
+            if let Some(value) = &r.primitive_value {
+                object.serialize_field("primitive_value", value)?;
+            }
+            if let Some(brand) = &r.brand {
+                object.serialize_field("brand", brand)?;
+            }
+            if let Some(blob) = &r.blob {
+                object.serialize_field("blob", blob)?;
+            }
+            if let Some(regexp) = &r.regexp {
+                object.serialize_field("regexp", regexp)?;
+            }
+            if let Some(date_value) = &r.date_value {
+                object.serialize_field("date_value", date_value)?;
+            }
+            if let Some(storage) = &r.collection_storage {
+                object.serialize_field("collection_storage", storage)?;
+            }
+            if let Some(target) = &r.weak_ref_target {
+                object.serialize_field("weak_ref_target", target)?;
+            }
+            if let Some(host_slots) = &r.host_slots {
+                object.serialize_field("host_slots", host_slots)?;
+            }
+            if !r.private_elements.is_empty() {
+                let elements = r
+                    .private_elements
+                    .iter()
+                    .map(|(symbol, element)| PrivateElementWire {
+                        symbol_id: symbol.0,
+                        element: element.clone(),
+                    })
+                    .collect::<Vec<_>>();
+                object.serialize_field("private_elements", &elements)?;
+            }
+            if !r.property_labels.is_empty() {
+                object.serialize_field("property_labels", &r.property_labels)?;
+            }
+            if !r.property_attributes.is_empty() {
+                let attributes = r
+                    .property_attributes
+                    .iter()
+                    .map(|(key, attributes)| {
+                        let (key, symbol_id) = match key {
+                            RuntimePropertyKey::String(key) => (Some(key.clone()), None),
+                            RuntimePropertyKey::Symbol(symbol) => (None, Some(symbol.0)),
+                        };
+                        PropertyAttributesWire {
+                            key,
+                            symbol_id,
+                            writable: attributes.writable,
+                            enumerable: attributes.enumerable,
+                            configurable: attributes.configurable,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                object.serialize_field("property_attributes", &attributes)?;
+            }
         }
         if !symbol_properties.is_empty() {
             object.serialize_field("symbol_properties", &symbol_properties)?;
         }
-        if !self.deleted_virtual_keys.is_empty() {
-            let keys = self
+        if let Some(r) = rare
+            && !r.deleted_virtual_keys.is_empty()
+        {
+            let keys = r
                 .deleted_virtual_keys
                 .iter()
                 .map(|key| match key {
@@ -11461,10 +11535,26 @@ impl<'de> Deserialize<'de> for HeapObject {
                 ));
             }
         }
-        let mut object = Self {
-            properties: wire.properties,
+        let rare_data = HeapObjectRare {
             property_labels: wire.property_labels,
             property_attributes,
+            derived_constructor_parent: wire.derived_constructor_parent,
+            derived_constructor_parent_label: wire.derived_constructor_parent_label,
+            class_fields: wire.class_fields,
+            primitive_value: wire.primitive_value,
+            brand: wire.brand,
+            private_elements,
+            deleted_virtual_keys,
+            blob: wire.blob,
+            regexp: wire.regexp,
+            date_value: wire.date_value.map(|v| *v),
+            collection_storage: wire.collection_storage.map(|v| *v),
+            weak_ref_target: wire.weak_ref_target,
+            host_slots: wire.host_slots,
+        };
+        let rare = (!rare_data.is_empty()).then(|| Box::new(rare_data));
+        let mut object = Self {
+            properties: wire.properties,
             prototype: wire.prototype,
             constructor_function: wire.constructor_function,
             is_array: wire.is_array,
@@ -11476,21 +11566,9 @@ impl<'de> Deserialize<'de> for HeapObject {
             is_non_extensible: wire.is_non_extensible,
             is_null_prototype: wire.is_null_prototype && wire.prototype.is_none(),
             is_import_meta: wire.is_import_meta,
-            derived_constructor_parent: wire.derived_constructor_parent,
-            derived_constructor_parent_label: wire.derived_constructor_parent_label,
             is_derived_constructor: wire.is_derived_constructor,
             is_default_derived_constructor: wire.is_default_derived_constructor,
-            class_fields: wire.class_fields,
-            primitive_value: wire.primitive_value,
-            brand: wire.brand,
-            private_elements,
-            deleted_virtual_keys,
-            blob: wire.blob,
-            regexp: wire.regexp,
-            date_value: wire.date_value,
-            collection_storage: wire.collection_storage,
-            weak_ref_target: wire.weak_ref_target,
-            host_slots: wire.host_slots,
+            rare,
         };
         for record in wire.symbol_properties {
             let symbol = SymbolId(record.symbol_id);
@@ -11542,11 +11620,11 @@ impl<'de> Deserialize<'de> for HeapObject {
                 return Err(D::Error::custom("duplicate Symbol property id"));
             }
         }
-        if object
-            .property_attributes
-            .keys()
-            .any(|key| !object.contains_own_runtime_property(key))
-        {
+        if object.property_attributes().is_some_and(|attrs| {
+            attrs
+                .keys()
+                .any(|key| !object.contains_own_runtime_property(key))
+        }) {
             return Err(D::Error::custom(
                 "property attributes must name an own property",
             ));
@@ -11557,23 +11635,25 @@ impl<'de> Deserialize<'de> for HeapObject {
 
 pub(crate) fn heap_object_contains_symbols(object: &HeapObject) -> bool {
     !object.properties.baseline_symbol_key_order().is_empty()
-        || !object.private_elements.is_empty()
-        || object
-            .deleted_virtual_keys
-            .iter()
-            .any(|key| matches!(key, RuntimePropertyKey::Symbol(_)))
-        || object
-            .derived_constructor_parent
-            .as_deref()
-            .is_some_and(value_contains_symbol)
-        || object
-            .class_fields
-            .as_deref()
-            .is_some_and(value_contains_symbol)
-        || object
-            .primitive_value
-            .as_deref()
-            .is_some_and(value_contains_symbol)
+        || object.rare.as_deref().is_some_and(|rare| {
+            !rare.private_elements.is_empty()
+                || rare
+                    .deleted_virtual_keys
+                    .iter()
+                    .any(|key| matches!(key, RuntimePropertyKey::Symbol(_)))
+                || rare
+                    .derived_constructor_parent
+                    .as_deref()
+                    .is_some_and(value_contains_symbol)
+                || rare
+                    .class_fields
+                    .as_deref()
+                    .is_some_and(value_contains_symbol)
+                || rare
+                    .primitive_value
+                    .as_deref()
+                    .is_some_and(value_contains_symbol)
+        })
         || object
             .properties
             .all_data_values()
@@ -11643,64 +11723,66 @@ fn validate_heap_symbol_references(
     state: &RuntimeSymbolState,
     object: &HeapObject,
 ) -> Result<(), String> {
-    if let Some(parent) = &object.derived_constructor_parent {
-        validate_symbol_value(state, parent)?;
-    }
-    if let Some(fields) = &object.class_fields {
-        validate_symbol_value(state, fields)?;
-    }
-    if let Some(value) = &object.primitive_value {
-        validate_symbol_value(state, value)?;
-    }
-    if let Some(target) = &object.weak_ref_target {
-        validate_symbol_value(state, &target.value)?;
-    }
-    if let Some(slots) = object.host_slots.as_deref() {
-        match slots {
-            HostObjectSlots::LegacyClientRequest(req) => {
-                validate_symbol_value(state, &req.response_cb)?;
-            }
-            HostObjectSlots::TimersPromisesInterval(interval) => {
-                validate_symbol_value(state, &interval.value)?;
-            }
-            HostObjectSlots::IteratorHelper(helper) => {
-                validate_symbol_value(state, &helper.iterated)?;
-                validate_symbol_value(state, &helper.next)?;
-                validate_symbol_value(state, &helper.callback)?;
-                validate_symbol_value(state, &helper.remaining)?;
-                validate_symbol_value(state, &helper.inner)?;
-                validate_symbol_value(state, &helper.inner_next)?;
-            }
-            HostObjectSlots::RegExpStringIterator(rsi) => {
-                validate_symbol_value(state, &rsi.regexp)?;
-            }
-            HostObjectSlots::Event(event) => {
-                validate_symbol_value(state, &event.target)?;
-                validate_symbol_value(state, &event.current_target)?;
-                validate_symbol_value(state, &event.time_stamp)?;
-                if let Some(detail) = &event.detail {
-                    validate_symbol_value(state, detail)?;
+    if let Some(rare) = object.rare.as_deref() {
+        if let Some(parent) = &rare.derived_constructor_parent {
+            validate_symbol_value(state, parent)?;
+        }
+        if let Some(fields) = &rare.class_fields {
+            validate_symbol_value(state, fields)?;
+        }
+        if let Some(value) = &rare.primitive_value {
+            validate_symbol_value(state, value)?;
+        }
+        if let Some(target) = &rare.weak_ref_target {
+            validate_symbol_value(state, &target.value)?;
+        }
+        if let Some(slots) = rare.host_slots.as_deref() {
+            match slots {
+                HostObjectSlots::LegacyClientRequest(req) => {
+                    validate_symbol_value(state, &req.response_cb)?;
                 }
+                HostObjectSlots::TimersPromisesInterval(interval) => {
+                    validate_symbol_value(state, &interval.value)?;
+                }
+                HostObjectSlots::IteratorHelper(helper) => {
+                    validate_symbol_value(state, &helper.iterated)?;
+                    validate_symbol_value(state, &helper.next)?;
+                    validate_symbol_value(state, &helper.callback)?;
+                    validate_symbol_value(state, &helper.remaining)?;
+                    validate_symbol_value(state, &helper.inner)?;
+                    validate_symbol_value(state, &helper.inner_next)?;
+                }
+                HostObjectSlots::RegExpStringIterator(rsi) => {
+                    validate_symbol_value(state, &rsi.regexp)?;
+                }
+                HostObjectSlots::Event(event) => {
+                    validate_symbol_value(state, &event.target)?;
+                    validate_symbol_value(state, &event.current_target)?;
+                    validate_symbol_value(state, &event.time_stamp)?;
+                    if let Some(detail) = &event.detail {
+                        validate_symbol_value(state, detail)?;
+                    }
+                }
+                HostObjectSlots::AbortSignal(signal) => {
+                    validate_symbol_value(state, &signal.reason)?;
+                }
+                HostObjectSlots::CallableIdentity(identity) => {
+                    validate_symbol_value(state, &identity.value)?;
+                }
+                HostObjectSlots::ExoticIdentity(value) => {
+                    validate_symbol_value(state, value)?;
+                }
+                HostObjectSlots::TextDecoder(_)
+                | HostObjectSlots::IntlResolved(_)
+                | HostObjectSlots::FsEntryKind(_)
+                | HostObjectSlots::TimerHandle(_)
+                | HostObjectSlots::EventTarget(_)
+                | HostObjectSlots::AbortController(_)
+                | HostObjectSlots::FetchResponse(_)
+                | HostObjectSlots::FetchRequest(_)
+                | HostObjectSlots::FetchHeaders(_)
+                | HostObjectSlots::FetchHeadersIterator(_) => {}
             }
-            HostObjectSlots::AbortSignal(signal) => {
-                validate_symbol_value(state, &signal.reason)?;
-            }
-            HostObjectSlots::CallableIdentity(identity) => {
-                validate_symbol_value(state, &identity.value)?;
-            }
-            HostObjectSlots::ExoticIdentity(value) => {
-                validate_symbol_value(state, value)?;
-            }
-            HostObjectSlots::TextDecoder(_)
-            | HostObjectSlots::IntlResolved(_)
-            | HostObjectSlots::FsEntryKind(_)
-            | HostObjectSlots::TimerHandle(_)
-            | HostObjectSlots::EventTarget(_)
-            | HostObjectSlots::AbortController(_)
-            | HostObjectSlots::FetchResponse(_)
-            | HostObjectSlots::FetchRequest(_)
-            | HostObjectSlots::FetchHeaders(_)
-            | HostObjectSlots::FetchHeadersIterator(_) => {}
         }
     }
     for value in object.properties.all_data_values() {
@@ -11723,15 +11805,17 @@ fn validate_heap_symbol_references(
             }
         }
     }
-    for (name, element) in &object.private_elements {
-        if !state.is_class_private_name(*name) {
-            return Err(format!(
-                "private element keyed by non-private-name Symbol {}",
-                name.0
-            ));
-        }
-        for value in element.values() {
-            validate_symbol_value(state, value)?;
+    if let Some(rare) = object.rare.as_deref() {
+        for (name, element) in &rare.private_elements {
+            if !state.is_class_private_name(*name) {
+                return Err(format!(
+                    "private element keyed by non-private-name Symbol {}",
+                    name.0
+                ));
+            }
+            for value in element.values() {
+                validate_symbol_value(state, value)?;
+            }
         }
     }
     Ok(())
@@ -11742,166 +11826,217 @@ impl HeapObject {
         !self.is_non_extensible && !self.is_frozen
     }
 
+    #[inline(always)]
+    fn rare_mut(&mut self) -> &mut HeapObjectRare {
+        self.rare.get_or_insert_with(Default::default)
+    }
+
+    #[inline(always)]
+    fn has_no_rare_slots(&self) -> bool {
+        self.rare.is_none()
+    }
+
     /// The engine-assigned brand (bd-9vouw.150): `Some("Map")` for a Map,
     /// `None` for an ordinary object whatever its properties say.
     #[inline(always)]
     fn brand(&self) -> Option<&str> {
-        self.brand.as_deref().map(|brand| &**brand)
+        self.rare
+            .as_deref()
+            .and_then(|r| r.brand.as_deref())
+            .map(|brand| &**brand)
     }
 
     #[inline(always)]
     fn brand_js_string(&self) -> Option<&JsString> {
-        self.brand.as_deref()
+        self.rare.as_deref().and_then(|r| r.brand.as_deref())
     }
 
     #[inline(always)]
     fn set_brand(&mut self, brand: JsString) {
-        self.brand = Some(Box::new(brand));
+        self.rare_mut().brand = Some(Box::new(brand));
     }
 
     #[inline(always)]
     fn date_time(&self) -> Option<f64> {
-        self.date_value.as_deref().map(|value| value.inner())
+        self.rare
+            .as_deref()
+            .and_then(|r| r.date_value.as_ref())
+            .map(Float64::inner)
     }
 
     #[inline(always)]
     fn has_date_value(&self) -> bool {
-        self.date_value.is_some()
+        self.rare.as_deref().is_some_and(|r| r.date_value.is_some())
     }
 
     #[inline(always)]
     fn set_date_value(&mut self, value: Float64) {
-        match self.date_value.as_deref_mut() {
-            Some(stored) => *stored = value,
-            None => self.date_value = Some(Box::new(value)),
-        }
+        self.rare_mut().date_value = Some(value);
     }
 
     #[inline(always)]
     fn property_labels(&self) -> Option<&OrderedStringMap<Label>> {
-        Some(&self.property_labels)
+        self.rare.as_deref().map(|r| &r.property_labels)
     }
 
     #[inline(always)]
     fn property_labels_mut(&mut self) -> &mut OrderedStringMap<Label> {
-        &mut self.property_labels
+        &mut self.rare_mut().property_labels
     }
 
     #[inline(always)]
     fn property_labels_exact_empty(&self) -> bool {
-        self.property_labels.exact_is_empty()
+        self.rare
+            .as_deref()
+            .is_none_or(|r| r.property_labels.exact_is_empty())
     }
 
     #[inline(always)]
     fn property_labels_is_empty(&self) -> bool {
-        self.property_labels.is_empty()
+        self.rare
+            .as_deref()
+            .is_none_or(|r| r.property_labels.is_empty())
     }
 
     #[inline(always)]
     fn set_property_labels(&mut self, labels: OrderedStringMap<Label>) {
-        self.property_labels = labels;
+        if self.rare.is_none()
+            && labels.exact_is_empty()
+            && labels.baseline_symbol_properties().next().is_none()
+        {
+            return;
+        }
+        self.rare_mut().property_labels = labels;
     }
 
     #[inline(always)]
     fn clear_property_labels(&mut self) {
-        self.property_labels = OrderedStringMap::new();
+        if let Some(rare) = self.rare.as_deref_mut() {
+            rare.property_labels = OrderedStringMap::new();
+        }
     }
 
     #[inline(always)]
     fn property_attributes(&self) -> Option<&BTreeMap<RuntimePropertyKey, PropertyAttributes>> {
-        Some(&self.property_attributes)
+        self.rare.as_deref().map(|r| &r.property_attributes)
     }
 
     #[inline(always)]
-    fn property_attributes_mut(
-        &mut self,
-    ) -> &mut BTreeMap<RuntimePropertyKey, PropertyAttributes> {
-        &mut self.property_attributes
+    fn property_attributes_mut(&mut self) -> &mut BTreeMap<RuntimePropertyKey, PropertyAttributes> {
+        &mut self.rare_mut().property_attributes
     }
 
     #[inline(always)]
     fn property_attributes_is_empty(&self) -> bool {
-        self.property_attributes.is_empty()
+        self.rare
+            .as_deref()
+            .is_none_or(|r| r.property_attributes.is_empty())
     }
 
     #[inline(always)]
     fn all_property_attributes_writable(&self) -> bool {
-        self.property_attributes.values().all(|attrs| attrs.writable)
+        self.rare
+            .as_deref()
+            .is_none_or(|r| r.property_attributes.values().all(|attrs| attrs.writable))
     }
 
     #[inline(always)]
     fn derived_constructor_parent(&self) -> Option<&Value> {
-        self.derived_constructor_parent.as_deref()
+        self.rare
+            .as_deref()
+            .and_then(|r| r.derived_constructor_parent.as_deref())
     }
 
     #[inline(always)]
     fn derived_constructor_parent_label(&self) -> Option<&Label> {
-        self.derived_constructor_parent_label.as_deref()
+        self.rare
+            .as_deref()
+            .and_then(|r| r.derived_constructor_parent_label.as_deref())
     }
 
     #[inline(always)]
     fn set_derived_constructor_parent(&mut self, parent: Value, label: Label) {
-        self.derived_constructor_parent = Some(Box::new(parent));
-        self.derived_constructor_parent_label = Some(Box::new(label));
+        let rare = self.rare_mut();
+        rare.derived_constructor_parent = Some(Box::new(parent));
+        rare.derived_constructor_parent_label = Some(Box::new(label));
     }
 
     #[inline(always)]
     fn class_fields(&self) -> Option<&Value> {
-        self.class_fields.as_deref()
+        self.rare.as_deref().and_then(|r| r.class_fields.as_deref())
     }
 
     #[inline(always)]
     fn set_class_fields(&mut self, fields: Option<Value>) {
-        self.class_fields = fields.map(Box::new);
+        if fields.is_none() && self.rare.is_none() {
+            return;
+        }
+        self.rare_mut().class_fields = fields.map(Box::new);
     }
 
     #[inline(always)]
     fn primitive_value(&self) -> Option<&Value> {
-        self.primitive_value.as_deref()
+        self.rare
+            .as_deref()
+            .and_then(|r| r.primitive_value.as_deref())
     }
 
     #[inline(always)]
     fn set_primitive_value(&mut self, value: Value) {
-        self.primitive_value = Some(Box::new(value));
+        self.rare_mut().primitive_value = Some(Box::new(value));
     }
 
     #[inline(always)]
     fn private_elements(&self) -> Option<&BTreeMap<SymbolId, PrivateElement>> {
-        Some(&self.private_elements)
+        self.rare.as_deref().map(|r| &r.private_elements)
     }
 
     #[inline(always)]
     fn private_elements_mut(&mut self) -> &mut BTreeMap<SymbolId, PrivateElement> {
-        &mut self.private_elements
+        &mut self.rare_mut().private_elements
     }
 
     #[inline(always)]
     fn private_elements_is_empty(&self) -> bool {
-        self.private_elements.is_empty()
+        self.rare
+            .as_deref()
+            .is_none_or(|r| r.private_elements.is_empty())
+    }
+
+    #[inline(always)]
+    fn deleted_virtual_keys(&self) -> Option<&BTreeSet<RuntimePropertyKey>> {
+        self.rare.as_deref().map(|r| &r.deleted_virtual_keys)
     }
 
     #[inline(always)]
     fn deleted_virtual_keys_is_empty(&self) -> bool {
-        self.deleted_virtual_keys.is_empty()
+        self.rare
+            .as_deref()
+            .is_none_or(|r| r.deleted_virtual_keys.is_empty())
     }
 
     #[inline(always)]
     fn has_deleted_virtual_key(&self, key: &RuntimePropertyKey) -> bool {
-        self.deleted_virtual_keys.contains(key)
+        self.rare
+            .as_deref()
+            .is_some_and(|r| r.deleted_virtual_keys.contains(key))
     }
 
     #[inline(always)]
     fn insert_deleted_virtual_key(&mut self, key: RuntimePropertyKey) {
-        self.deleted_virtual_keys.insert(key);
+        self.rare_mut().deleted_virtual_keys.insert(key);
     }
 
     #[inline(always)]
     fn estimate_deleted_virtual_keys_bytes(&self) -> u64 {
-        if self.deleted_virtual_keys.is_empty() {
+        let Some(rare) = self.rare.as_deref() else {
+            return 0;
+        };
+        if rare.deleted_virtual_keys.is_empty() {
             0
         } else {
             InterpreterCore::saturating_sum(
-                self.deleted_virtual_keys
+                rare.deleted_virtual_keys
                     .iter()
                     .map(InterpreterCore::estimate_property_attributes_entry_bytes),
             )
@@ -11910,65 +12045,68 @@ impl HeapObject {
 
     #[inline(always)]
     fn blob(&self) -> Option<&blob::BlobData> {
-        self.blob.as_deref()
+        self.rare.as_deref().and_then(|r| r.blob.as_deref())
     }
 
     #[inline(always)]
     fn set_blob(&mut self, data: blob::BlobData) {
-        self.blob = Some(Box::new(data));
+        self.rare_mut().blob = Some(Box::new(data));
     }
 
     #[inline(always)]
     fn regexp(&self) -> Option<&RegExpSlots> {
-        self.regexp.as_deref()
+        self.rare.as_deref().and_then(|r| r.regexp.as_deref())
     }
 
     #[inline(always)]
     fn set_regexp(&mut self, slots: RegExpSlots) {
-        self.regexp = Some(Box::new(slots));
+        self.rare_mut().regexp = Some(Box::new(slots));
     }
 
     #[inline(always)]
     fn collection_storage(&self) -> Option<ObjectId> {
-        self.collection_storage.as_deref().copied()
+        self.rare.as_deref().and_then(|r| r.collection_storage)
     }
 
     #[inline(always)]
     fn set_collection_storage(&mut self, storage: ObjectId) {
-        match self.collection_storage.as_deref_mut() {
-            Some(current) => *current = storage,
-            None => self.collection_storage = Some(Box::new(storage)),
-        }
+        self.rare_mut().collection_storage = Some(storage);
     }
 
     #[inline(always)]
     fn weak_ref_target(&self) -> Option<&WeakRefTarget> {
-        self.weak_ref_target.as_deref()
+        self.rare
+            .as_deref()
+            .and_then(|r| r.weak_ref_target.as_deref())
     }
 
     #[inline(always)]
     fn set_weak_ref_target(&mut self, target: WeakRefTarget) {
-        match self.weak_ref_target.as_deref_mut() {
+        let slot = &mut self.rare_mut().weak_ref_target;
+        match slot.as_deref_mut() {
             Some(current) => *current = target,
-            None => self.weak_ref_target = Some(Box::new(target)),
+            None => *slot = Some(Box::new(target)),
         }
     }
 
     #[inline(always)]
     fn host_slots(&self) -> Option<&HostObjectSlots> {
-        self.host_slots.as_deref()
+        self.rare.as_deref().and_then(|r| r.host_slots.as_deref())
     }
 
     #[inline(always)]
     fn host_slots_mut(&mut self) -> Option<&mut HostObjectSlots> {
-        self.host_slots.as_deref_mut()
+        self.rare
+            .as_deref_mut()
+            .and_then(|r| r.host_slots.as_deref_mut())
     }
 
     #[inline(always)]
     fn set_host_slots(&mut self, slots: HostObjectSlots) {
-        match self.host_slots.as_deref_mut() {
+        let slot = &mut self.rare_mut().host_slots;
+        match slot.as_deref_mut() {
             Some(current) => *current = slots,
-            None => self.host_slots = Some(Box::new(slots)),
+            None => *slot = Some(Box::new(slots)),
         }
     }
 
@@ -11978,7 +12116,11 @@ impl HeapObject {
     /// (ES2020 9.4.2.2 ArrayCreate) unless an explicit entry records
     /// otherwise, so for-in, Object.keys, descriptors and delete agree.
     fn own_property_attributes(&self, key: &RuntimePropertyKey) -> PropertyAttributes {
-        let mut attributes = self.property_attributes.get(key).copied().unwrap_or_else(|| {
+        let mut attributes = self
+            .property_attributes()
+            .and_then(|attrs| attrs.get(key))
+            .copied()
+            .unwrap_or_else(|| {
             let mut attributes = PropertyAttributes::default();
             if self.is_array
                 && matches!(key, RuntimePropertyKey::String(name) if name.as_str() == Some("length"))

@@ -423,8 +423,7 @@ impl InterpreterCore {
                 let type_bytes = Self::estimate_string_bytes(&blob.content_type);
                 self.fetch_reserve(scratch, bytes.saturating_add(type_bytes))?;
                 let blob = self.heap[id.0 as usize]
-                    .blob
-                    .as_ref()
+                    .blob()
                     .expect("blob remains rooted");
                 return Ok((
                     Some(blob.bytes.clone()),
@@ -583,17 +582,15 @@ impl InterpreterCore {
             return Err(fetch_type_error("an unused Request body"));
         }
         let headers_id = slots.headers;
-        let bytes = Self::estimate_host_object_slots_bytes(
-            object.host_slots().expect("Request slots"),
-        )
-        .saturating_add(Self::estimate_host_object_slots_bytes(
-            self.heap[headers_id.0 as usize]
-                .host_slots
-                .as_deref()
-                .ok_or_else(|| fetch_type_error("native Request headers"))?,
-        ))
-        .saturating_add((slots.url.len() as u64).saturating_mul(6))
-        .saturating_add(1024);
+        let bytes =
+            Self::estimate_host_object_slots_bytes(object.host_slots().expect("Request slots"))
+                .saturating_add(Self::estimate_host_object_slots_bytes(
+                    self.heap[headers_id.0 as usize]
+                        .host_slots()
+                        .ok_or_else(|| fetch_type_error("native Request headers"))?,
+                ))
+                .saturating_add((slots.url.len() as u64).saturating_mul(6))
+                .saturating_add(1024);
         self.fetch_reserve(scratch, bytes)?;
         self.fetch_charge_bytes(usize::try_from(bytes).unwrap_or(usize::MAX))?;
         let slots = self.heap[request.0 as usize]
@@ -1738,13 +1735,11 @@ impl InterpreterCore {
             return Err(fetch_type_error("an unused Response body"));
         }
         let headers = slots.headers;
-        let response_bytes = Self::estimate_host_object_slots_bytes(
-            object.host_slots().expect("response slots"),
-        );
+        let response_bytes =
+            Self::estimate_host_object_slots_bytes(object.host_slots().expect("response slots"));
         let header_bytes = Self::estimate_host_object_slots_bytes(
             self.heap[headers.0 as usize]
-                .host_slots
-                .as_deref()
+                .host_slots()
                 .expect("header slots"),
         );
         let scratch = response_bytes.saturating_add(header_bytes);

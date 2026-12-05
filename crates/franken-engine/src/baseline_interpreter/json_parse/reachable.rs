@@ -552,28 +552,28 @@ impl InterpreterCore {
                     self.object_mutation_labels
                         .get(&object)
                         .into_iter()
-                        .chain(heap_object.into_iter().flat_map(|object| {
-                            object
-                                .property_labels
-                                .well_formed_data_entries()
-                                .filter(|(key, _)| key.as_str() != "prototype")
-                                .map(|(_, label)| label)
-                                .chain(
-                                    object
-                                        .property_labels
-                                        .exact_only_data_entries()
-                                        .map(|(_, label)| label),
-                                )
-                                .chain(
-                                    object
-                                        .property_labels
-                                        .baseline_symbol_properties()
-                                        .filter_map(|(_, property)| match property {
-                                            BaselineSymbolProperty::Data(label) => Some(label),
-                                            BaselineSymbolProperty::Accessor { .. } => None,
-                                        }),
-                                )
-                        }))
+                        .chain(
+                            heap_object
+                                .and_then(HeapObject::property_labels)
+                                .into_iter()
+                                .flat_map(|labels| {
+                                    labels
+                                        .well_formed_data_entries()
+                                        .filter(|(key, _)| key.as_str() != "prototype")
+                                        .map(|(_, label)| label)
+                                        .chain(
+                                            labels
+                                                .exact_only_data_entries()
+                                                .map(|(_, label)| label),
+                                        )
+                                        .chain(labels.baseline_symbol_properties().filter_map(
+                                            |(_, property)| match property {
+                                                BaselineSymbolProperty::Data(label) => Some(label),
+                                                BaselineSymbolProperty::Accessor { .. } => None,
+                                            },
+                                        ))
+                                }),
+                        )
                         .max()
                 } else {
                     self.object_mutation_labels
@@ -603,15 +603,15 @@ impl InterpreterCore {
                             matches!(edges, ReachableEdges::Inspect)
                                 .then_some(heap_object)
                                 .flatten()
+                                .and_then(HeapObject::property_labels)
                                 .into_iter()
-                                .flat_map(|object| {
-                                    object
-                                        .property_labels
-                                        .baseline_symbol_properties()
-                                        .filter_map(|(_, property)| match property {
+                                .flat_map(|labels| {
+                                    labels.baseline_symbol_properties().filter_map(
+                                        |(_, property)| match property {
                                             BaselineSymbolProperty::Data(label) => Some(label),
                                             BaselineSymbolProperty::Accessor { .. } => None,
-                                        })
+                                        },
+                                    )
                                 }),
                         )
                         .max()

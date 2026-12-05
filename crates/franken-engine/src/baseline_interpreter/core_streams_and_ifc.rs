@@ -4114,8 +4114,8 @@ impl InterpreterCore {
                     .get(&id)
                     .is_some_and(|label| label > floor)
                 || object
-                    .property_labels
-                    .get("then")
+                    .property_labels()
+                    .and_then(|labels| labels.get("then"))
                     .is_some_and(|label| label > floor)
             {
                 return true;

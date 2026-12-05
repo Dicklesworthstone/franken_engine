@@ -476,10 +476,7 @@ impl InterpreterCore {
                 return Err(fetch_type_error("mutable Headers"));
             }
             let retained = Self::estimate_host_object_slots_bytes(
-                self.heap[id.0 as usize]
-                    .host_slots
-                    .as_deref()
-                    .expect("header slots"),
+                self.heap[id.0 as usize].host_slots().expect("header slots"),
             );
             self.fetch_reserve(
                 &mut scratch,

@@ -283,16 +283,14 @@ impl InterpreterCore {
                     // All allocation and guest execution precede publication.
                     if !used {
                         core.apply_memory_component_delta(length as u64, 0)?;
-                        core.mutate_heap(|heap| {
-                            match heap[id.0 as usize].host_slots_mut() {
-                                Some(HostObjectSlots::FetchResponse(slots)) => {
-                                    slots.body = Some(Vec::new())
-                                }
-                                Some(HostObjectSlots::FetchRequest(slots)) => {
-                                    slots.body = Some(Vec::new())
-                                }
-                                _ => unreachable!("authenticated Fetch body"),
+                        core.mutate_heap(|heap| match heap[id.0 as usize].host_slots_mut() {
+                            Some(HostObjectSlots::FetchResponse(slots)) => {
+                                slots.body = Some(Vec::new())
                             }
+                            Some(HostObjectSlots::FetchRequest(slots)) => {
+                                slots.body = Some(Vec::new())
+                            }
+                            _ => unreachable!("authenticated Fetch body"),
                         });
                     }
                     core.set_fetch_body_stream(id, stream);

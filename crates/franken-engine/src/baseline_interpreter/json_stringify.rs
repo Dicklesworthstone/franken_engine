@@ -1185,19 +1185,21 @@ impl InterpreterCore {
                                     let Some(obj) = self.heap.get(oid.0 as usize) else {
                                         break;
                                     };
-                                    if obj.brand().is_some()
-                                        || obj.primitive_value().is_some()
+                                    let has_rare_blocker = !obj.has_no_rare_slots()
+                                        && (obj.brand().is_some()
+                                            || obj.primitive_value().is_some()
+                                            || obj.blob().is_some()
+                                            || obj.host_slots().is_some()
+                                            || obj.has_date_value()
+                                            || obj.regexp().is_some()
+                                            || obj.collection_storage().is_some()
+                                            || obj.weak_ref_target().is_some()
+                                            || !obj.property_labels_exact_empty());
+                                    if has_rare_blocker
                                         || obj.array_buffer.is_some()
                                         || obj.typed_array.is_some()
                                         || obj.data_view.is_some()
-                                        || obj.blob().is_some()
-                                        || obj.host_slots().is_some()
-                                        || obj.has_date_value()
-                                        || obj.regexp().is_some()
-                                        || obj.collection_storage().is_some()
-                                        || obj.weak_ref_target().is_some()
                                         || obj.is_import_meta
-                                        || !obj.property_labels_exact_empty()
                                         || obj.properties.exact_len() != obj.properties.len()
                                         || self.object_mutation_labels.contains_key(&oid)
                                         || self.is_module_namespace(oid)

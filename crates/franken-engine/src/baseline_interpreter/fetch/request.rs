@@ -334,14 +334,12 @@ impl InterpreterCore {
                 let headers = source_slots.headers;
                 let bytes = Self::estimate_host_object_slots_bytes(
                     self.heap[source.0 as usize]
-                        .host_slots
-                        .as_deref()
+                        .host_slots()
                         .expect("Request slots"),
                 )
                 .saturating_add(Self::estimate_host_object_slots_bytes(
                     self.heap[headers.0 as usize]
-                        .host_slots
-                        .as_deref()
+                        .host_slots()
                         .expect("Headers slots"),
                 ));
                 self.fetch_reserve(scratch, bytes)?;
@@ -590,14 +588,12 @@ impl InterpreterCore {
         let headers = slots.headers;
         let scratch = Self::estimate_host_object_slots_bytes(
             self.heap[id.0 as usize]
-                .host_slots
-                .as_deref()
+                .host_slots()
                 .expect("Request slots"),
         )
         .saturating_add(Self::estimate_host_object_slots_bytes(
             self.heap[headers.0 as usize]
-                .host_slots
-                .as_deref()
+                .host_slots()
                 .expect("Headers slots"),
         ));
         self.json_reserve_temporary(scratch)?;

@@ -70,8 +70,7 @@ impl InterpreterCore {
                     NativeFormValue::Text(text) => FormValueRef::Text(text),
                     NativeFormValue::File { blob, filename } => {
                         let blob = self.heap[blob.0 as usize]
-                            .blob
-                            .as_deref()
+                            .blob()
                             .ok_or_else(invalid_form_snapshot)?;
                         FormValueRef::File {
                             filename,

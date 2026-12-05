@@ -1370,6 +1370,7 @@ impl InterpreterCore {
         let bytes_before = self.estimated_memory_bytes;
         let mut reclaimed_objects = 0u64;
         let mut reclaimed_bytes = 0u64;
+        let mut released_register_bytes = 0u64;
         // Dead popped callee register frames above the active call-stack window
         // are not GC roots (see `gc_mark_roots`); scrub them during collection
         // so reclaimed handles cannot dangle in unused register slots and any
@@ -1430,7 +1431,7 @@ impl InterpreterCore {
                 let total_released = released_value_bytes.saturating_add(released_label_bytes);
                 self.estimated_memory_bytes =
                     self.estimated_memory_bytes.saturating_sub(total_released);
-                reclaimed_bytes = reclaimed_bytes.saturating_add(total_released);
+                released_register_bytes = total_released;
                 self.register_dirty_end = active_end;
             }
         }
@@ -1448,18 +1449,22 @@ impl InterpreterCore {
             self.disconnect_all_mapped_arguments(object);
         }
         let released_arguments = before_arguments.saturating_sub(self.estimated_memory_bytes);
+        let mut swept_heap_bytes = 0u64;
         self.mutate_heap(|heap| {
             heap.sweep(
                 |index| marker.objects.is_marked(index),
                 |object| {
                     reclaimed_objects += 1;
-                    reclaimed_bytes =
-                        reclaimed_bytes.saturating_add(Self::estimate_heap_object_bytes(object));
+                    swept_heap_bytes =
+                        swept_heap_bytes.saturating_add(Self::estimate_heap_object_bytes(object));
                 },
             );
         });
-        self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_sub(reclaimed_bytes);
-        reclaimed_bytes = reclaimed_bytes.saturating_add(released_arguments);
+        self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_sub(swept_heap_bytes);
+        reclaimed_bytes = reclaimed_bytes
+            .saturating_add(released_register_bytes)
+            .saturating_add(swept_heap_bytes)
+            .saturating_add(released_arguments);
 
         // A private backing is an edge from its carrier, not a permanent
         // realm root. Remove its registry key when either endpoint dies.
@@ -1894,18 +1899,10 @@ impl InterpreterCore {
             }
             let HeapObject {
                 properties,
-                property_labels: _,
-                property_attributes: _,
                 prototype,
                 constructor_function: _,
-                derived_constructor_parent,
-                derived_constructor_parent_label: _,
                 is_derived_constructor: _,
                 is_default_derived_constructor: _,
-                class_fields,
-                primitive_value,
-                // A brand name: no references.
-                brand: _,
                 is_array: _,
                 cached_dense_length: _,
                 array_buffer: _,
@@ -1915,25 +1912,8 @@ impl InterpreterCore {
                 is_non_extensible: _,
                 is_import_meta: _,
                 is_null_prototype: _,
-                private_elements,
-                // String keys and well-known Symbols: no references.
-                deleted_virtual_keys: _,
-                // Bytes and a type: no references.
-                blob: _,
-                // A pattern and flags: no references.
-                regexp: _,
-                // A Date's Number: no references.
-                date_value: _,
-                // Collection data is private but keeps its backing object alive.
-                collection_storage,
-                // Deterministic WeakRef retention is unchanged by slot privacy.
-                weak_ref_target,
-                // Private host/builtin slots can retain child objects and values.
-                host_slots,
+                rare,
             } = object;
-            for value in private_elements.values().flat_map(PrivateElement::values) {
-                marker.value(value);
-            }
             // Every value store of the property map: well-formed and
             // exact-only string keys, and Symbol-keyed data and accessors
             // (kept in a separate sidecar that `values()` does not visit).
@@ -1956,108 +1936,138 @@ impl InterpreterCore {
             if let Some(prototype) = prototype {
                 marker.object(*prototype);
             }
-            if let Some(parent) = derived_constructor_parent {
-                marker.value(parent);
-            }
-            if let Some(fields) = class_fields {
-                marker.value(fields);
-            }
-            if let Some(value) = primitive_value {
-                marker.value(value);
-            }
-            if let Some(storage) = collection_storage {
-                marker.object(**storage);
-            }
-            if let Some(target) = weak_ref_target {
-                marker.value(&target.value);
-            }
-            if let Some(slots) = host_slots.as_deref() {
-                match slots {
-                    HostObjectSlots::LegacyClientRequest(req) => {
-                        marker.object(req.headers);
-                        marker.value(&req.response_cb);
-                    }
-                    HostObjectSlots::IntlResolved(resolved) => {
-                        marker.object(*resolved);
-                    }
-                    HostObjectSlots::FetchResponse(response) => {
-                        marker.object(response.headers);
-                        if let Some(stream) = response.body_stream {
-                            marker.object(stream);
+            if let Some(rare) = rare.as_deref() {
+                let HeapObjectRare {
+                    property_labels: _,
+                    property_attributes: _,
+                    derived_constructor_parent,
+                    derived_constructor_parent_label: _,
+                    class_fields,
+                    primitive_value,
+                    // A brand name: no references.
+                    brand: _,
+                    private_elements,
+                    // String keys and well-known Symbols: no references.
+                    deleted_virtual_keys: _,
+                    // Bytes and a type: no references.
+                    blob: _,
+                    // A pattern and flags: no references.
+                    regexp: _,
+                    // A Date's Number: no references.
+                    date_value: _,
+                    // Collection data is private but keeps its backing object alive.
+                    collection_storage,
+                    // Deterministic WeakRef retention is unchanged by slot privacy.
+                    weak_ref_target,
+                    // Private host/builtin slots can retain child objects and values.
+                    host_slots,
+                } = rare;
+                for value in private_elements.values().flat_map(PrivateElement::values) {
+                    marker.value(value);
+                }
+                if let Some(parent) = derived_constructor_parent {
+                    marker.value(parent);
+                }
+                if let Some(fields) = class_fields {
+                    marker.value(fields);
+                }
+                if let Some(value) = primitive_value {
+                    marker.value(value);
+                }
+                if let Some(storage) = collection_storage {
+                    marker.object(*storage);
+                }
+                if let Some(target) = weak_ref_target {
+                    marker.value(&target.value);
+                }
+                if let Some(slots) = host_slots.as_deref() {
+                    match slots {
+                        HostObjectSlots::LegacyClientRequest(req) => {
+                            marker.object(req.headers);
+                            marker.value(&req.response_cb);
                         }
-                        if let Some(signal) = response.signal {
-                            marker.object(signal);
+                        HostObjectSlots::IntlResolved(resolved) => {
+                            marker.object(*resolved);
                         }
-                    }
-                    HostObjectSlots::FetchRequest(request) => {
-                        marker.object(request.headers);
-                        marker.object(request.signal);
-                        if let Some(stream) = request.body_stream {
-                            marker.object(stream);
+                        HostObjectSlots::FetchResponse(response) => {
+                            marker.object(response.headers);
+                            if let Some(stream) = response.body_stream {
+                                marker.object(stream);
+                            }
+                            if let Some(signal) = response.signal {
+                                marker.object(signal);
+                            }
                         }
-                    }
-                    HostObjectSlots::FetchHeadersIterator(iterator) => {
-                        marker.object(iterator.headers);
-                    }
-                    HostObjectSlots::TimersPromisesInterval(interval) => {
-                        marker.value(&interval.value);
-                    }
-                    HostObjectSlots::IteratorHelper(helper) => {
-                        marker.value(&helper.iterated);
-                        marker.value(&helper.next);
-                        marker.value(&helper.callback);
-                        marker.value(&helper.remaining);
-                        marker.value(&helper.inner);
-                        marker.value(&helper.inner_next);
-                    }
-                    HostObjectSlots::RegExpStringIterator(rsi) => {
-                        marker.value(&rsi.regexp);
-                    }
-                    HostObjectSlots::CallableIdentity(identity) => {
-                        // A prototype link can be the only remaining root
-                        // of a closure, bound function, or native callable.
-                        marker.value(&identity.value);
-                    }
-                    HostObjectSlots::ExoticIdentity(value) => {
-                        // An ordinary prototype link can be the only root
-                        // retaining the runtime state behind this backing.
-                        marker.value(value);
-                    }
-                    HostObjectSlots::EventTarget(target) => {
-                        if let Some(listeners) = target.listeners {
-                            marker.object(listeners);
+                        HostObjectSlots::FetchRequest(request) => {
+                            marker.object(request.headers);
+                            marker.object(request.signal);
+                            if let Some(stream) = request.body_stream {
+                                marker.object(stream);
+                            }
                         }
+                        HostObjectSlots::FetchHeadersIterator(iterator) => {
+                            marker.object(iterator.headers);
+                        }
+                        HostObjectSlots::TimersPromisesInterval(interval) => {
+                            marker.value(&interval.value);
+                        }
+                        HostObjectSlots::IteratorHelper(helper) => {
+                            marker.value(&helper.iterated);
+                            marker.value(&helper.next);
+                            marker.value(&helper.callback);
+                            marker.value(&helper.remaining);
+                            marker.value(&helper.inner);
+                            marker.value(&helper.inner_next);
+                        }
+                        HostObjectSlots::RegExpStringIterator(rsi) => {
+                            marker.value(&rsi.regexp);
+                        }
+                        HostObjectSlots::CallableIdentity(identity) => {
+                            // A prototype link can be the only remaining root
+                            // of a closure, bound function, or native callable.
+                            marker.value(&identity.value);
+                        }
+                        HostObjectSlots::ExoticIdentity(value) => {
+                            // An ordinary prototype link can be the only root
+                            // retaining the runtime state behind this backing.
+                            marker.value(value);
+                        }
+                        HostObjectSlots::EventTarget(target) => {
+                            if let Some(listeners) = target.listeners {
+                                marker.object(listeners);
+                            }
+                        }
+                        HostObjectSlots::Event(event) => {
+                            marker.value(&event.target);
+                            marker.value(&event.current_target);
+                            marker.value(&event.time_stamp);
+                            if let Some(detail) = &event.detail {
+                                marker.value(detail);
+                            }
+                        }
+                        HostObjectSlots::AbortController(signal) => {
+                            marker.object(*signal);
+                        }
+                        HostObjectSlots::AbortSignal(signal) => {
+                            if let Some(listeners) = signal.listeners {
+                                marker.object(listeners);
+                            }
+                            marker.value(&signal.reason);
+                            if let Some(algorithms) = signal.algorithms {
+                                marker.object(algorithms);
+                            }
+                            if let Some(dependents) = signal.dependents {
+                                marker.object(dependents);
+                            }
+                            if let Some(sources) = signal.sources {
+                                marker.object(sources);
+                            }
+                        }
+                        HostObjectSlots::TextDecoder(_)
+                        | HostObjectSlots::FetchHeaders(_)
+                        | HostObjectSlots::FsEntryKind(_)
+                        | HostObjectSlots::TimerHandle(_) => {}
                     }
-                    HostObjectSlots::Event(event) => {
-                        marker.value(&event.target);
-                        marker.value(&event.current_target);
-                        marker.value(&event.time_stamp);
-                        if let Some(detail) = &event.detail {
-                            marker.value(detail);
-                        }
-                    }
-                    HostObjectSlots::AbortController(signal) => {
-                        marker.object(*signal);
-                    }
-                    HostObjectSlots::AbortSignal(signal) => {
-                        if let Some(listeners) = signal.listeners {
-                            marker.object(listeners);
-                        }
-                        marker.value(&signal.reason);
-                        if let Some(algorithms) = signal.algorithms {
-                            marker.object(algorithms);
-                        }
-                        if let Some(dependents) = signal.dependents {
-                            marker.object(dependents);
-                        }
-                        if let Some(sources) = signal.sources {
-                            marker.object(sources);
-                        }
-                    }
-                    HostObjectSlots::TextDecoder(_)
-                    | HostObjectSlots::FetchHeaders(_)
-                    | HostObjectSlots::FsEntryKind(_)
-                    | HostObjectSlots::TimerHandle(_) => {}
                 }
             }
             if let Some(view) = typed_array {
@@ -3551,35 +3561,94 @@ mod tests {
 
     #[test]
     fn native_callable_receivers_and_backings_have_conditional_lifetimes() {
-        for source in [
-            "(() => { const receiver = new Intl.NumberFormat('en-US'); \
-             const callable = receiver.format; callable.tag = { kept: 1 }; \
-             return [Object.create(callable), callable, receiver]; })()",
-            "(() => { let callable; const receiver = new Promise(resolve => { callable = resolve; }); \
-             callable(7); callable.tag = { kept: 1 }; \
-             return [Object.create(callable), callable, receiver]; })()",
-            "(() => { const receiver = [3, 9].values(); const callable = receiver.next; \
-             callable.tag = { kept: 1 }; return [Object.create(callable), callable, receiver]; })()",
+        enum NativeReceiverFixture {
+            Script(&'static str),
+            BoundIteratorNext,
+        }
+        for fixture in [
+            NativeReceiverFixture::Script(
+                "(() => { const receiver = new Intl.NumberFormat('en-US'); \
+                 const callable = receiver.format; callable.tag = { kept: 1 }; \
+                 return [Object.create(callable), callable, receiver]; })()",
+            ),
+            NativeReceiverFixture::Script(
+                "(() => { let callable; const receiver = new Promise(resolve => { callable = resolve; }); \
+                 callable(7); callable.tag = { kept: 1 }; \
+                 return [Object.create(callable), callable, receiver]; })()",
+            ),
+            NativeReceiverFixture::BoundIteratorNext,
         ] {
             for force_scanning in [false, true] {
                 for root_callable in [false, true] {
-                    let module = carrier_module(source);
-                    let mut core = carrier_core();
-                    let Value::Object(result) = core
-                        .execute(&module)
-                        .expect("native receiver fixture")
-                        .value
-                    else {
-                        panic!("fixture returns witnesses");
+                    let (module, mut core, holder, callable, receiver) = match fixture {
+                        NativeReceiverFixture::Script(source) => {
+                            let module = carrier_module(source);
+                            let mut core = carrier_core();
+                            let Value::Object(result) = core
+                                .execute(&module)
+                                .expect("native receiver fixture")
+                                .value
+                            else {
+                                panic!("fixture returns witnesses");
+                            };
+                            let values = core.read_array_like_values(result);
+                            let (Value::Object(holder), Value::BuiltinFunction(callable)) =
+                                (&values[0], &values[1])
+                            else {
+                                panic!("holder and native callable");
+                            };
+                            (module, core, *holder, callable.clone(), values[2].clone())
+                        }
+                        NativeReceiverFixture::BoundIteratorNext => {
+                            // `[3, 9].values().next` is the shared `%ArrayIteratorPrototype%.next`
+                            // method (unbound, per ES2020 22.1.5.2.1 / be39590fec); verify that
+                            // and also exercise conditional lifetime for a handle-bound
+                            // `IteratorNext` carrier (`PrototypeCarrier::NativeIterator`).
+                            let module = carrier_module(
+                                "(() => { const receiver = [3, 9].values(); \
+                                 const protoNext = receiver.next; \
+                                 const wrap = (callable) => { \
+                                     callable.tag = { kept: 1 }; \
+                                     return Object.create(callable); \
+                                 }; \
+                                 return [receiver, protoNext, wrap]; })()",
+                            );
+                            let mut core = carrier_core();
+                            let Value::Object(result) = core
+                                .execute(&module)
+                                .expect("iterator receiver fixture")
+                                .value
+                            else {
+                                panic!("fixture returns witnesses");
+                            };
+                            let values = core.read_array_like_values(result);
+                            let (Value::Iterator(handle), Value::BuiltinFunction(proto_next), wrap) =
+                                (&values[0], &values[1], values[2].clone())
+                            else {
+                                panic!("iterator, shared prototype next, and wrapper");
+                            };
+                            assert!(
+                                proto_next.iterator_handle.is_none()
+                                    && proto_next.bound_object.is_none(),
+                                "shared %ArrayIteratorPrototype%.next must not pin an iterator instance"
+                            );
+                            let mut callable =
+                                BuiltinFunction::new_kind(BuiltinFunctionKind::IteratorNext);
+                            callable.iterator_handle = Some(*handle);
+                            let Value::Object(holder) = core
+                                .invoke_inline_method_call(
+                                    Some(&module),
+                                    wrap,
+                                    Value::Undefined,
+                                    vec![Value::BuiltinFunction(callable.clone())],
+                                )
+                                .expect("attach tag and create holder over bound IteratorNext")
+                            else {
+                                panic!("wrapper returns holder object");
+                            };
+                            (module, core, holder, callable, Value::Iterator(*handle))
+                        }
                     };
-                    let values = core.read_array_like_values(result);
-                    let (Value::Object(holder), Value::BuiltinFunction(callable)) =
-                        (&values[0], &values[1])
-                    else {
-                        panic!("holder and native callable");
-                    };
-                    let (holder, callable, receiver) =
-                        (*holder, callable.clone(), values[2].clone());
                     let key =
                         InterpreterCore::builtin_function_own_property_key(&callable).unwrap();
                     let backing = core.function_prototypes[&key];

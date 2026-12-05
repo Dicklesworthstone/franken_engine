@@ -344,7 +344,7 @@ fn tail_deletion_stops_at_the_first_refused_index_in_descending_order() {
     attributes.configurable = false;
     core.mutate_heap(|heap| {
         heap[object.0 as usize]
-            .property_attributes
+            .property_attributes_mut()
             .insert(key, attributes);
     });
     let before = core.native_hole_reads.get();

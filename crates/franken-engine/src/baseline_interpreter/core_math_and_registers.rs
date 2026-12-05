@@ -3430,6 +3430,9 @@ impl InterpreterCore {
                     })
                     .unwrap_or(0),
             );
+        if object.has_no_rare_slots() {
+            return base;
+        }
         base.saturating_add(
             object
                 .property_labels()
@@ -5261,24 +5264,6 @@ impl InterpreterCore {
         } else {
             Self::estimate_ordered_property_map_bytes(&object.properties)
         };
-        let property_labels = object.property_labels().map_or(0, |labels| {
-            if labels.exact_is_empty() && labels.baseline_symbol_properties().next().is_none() {
-                0
-            } else {
-                Self::estimate_execution_seed_ordered_label_map_bytes(labels)
-            }
-        });
-        let property_attributes = object.property_attributes().map_or(0, |attrs| {
-            if attrs.is_empty() {
-                0
-            } else {
-                Self::saturating_sum(
-                    attrs
-                        .keys()
-                        .map(Self::estimate_property_attributes_entry_bytes),
-                )
-            }
-        });
         let array_buffer_bytes = object
             .array_buffer
             .as_ref()
@@ -5299,6 +5284,32 @@ impl InterpreterCore {
             .as_ref()
             .map(|_| MEMORY_ESTIMATE_DATA_VIEW_BYTES)
             .unwrap_or(0);
+        let inline_bytes = MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES
+            .saturating_add(properties)
+            .saturating_add(array_buffer_bytes)
+            .saturating_add(typed_array_bytes)
+            .saturating_add(data_view_bytes);
+        if object.has_no_rare_slots() {
+            return inline_bytes;
+        }
+        let property_labels = object.property_labels().map_or(0, |labels| {
+            if labels.exact_is_empty() && labels.baseline_symbol_properties().next().is_none() {
+                0
+            } else {
+                Self::estimate_execution_seed_ordered_label_map_bytes(labels)
+            }
+        });
+        let property_attributes = object.property_attributes().map_or(0, |attrs| {
+            if attrs.is_empty() {
+                0
+            } else {
+                Self::saturating_sum(
+                    attrs
+                        .keys()
+                        .map(Self::estimate_property_attributes_entry_bytes),
+                )
+            }
+        });
         let blob_bytes = object
             .blob()
             .map(|blob| (blob.bytes.len() as u64).saturating_add(blob.content_type.len() as u64))
@@ -5308,8 +5319,7 @@ impl InterpreterCore {
                     .regexp()
                     .map_or(0, |slots| (slots.source.len() + slots.flags.len()) as u64),
             );
-        MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES
-            .saturating_add(properties)
+        inline_bytes
             .saturating_add(property_labels)
             .saturating_add(property_attributes)
             .saturating_add(
@@ -5333,9 +5343,6 @@ impl InterpreterCore {
                     .host_slots()
                     .map_or(0, Self::estimate_host_object_slots_bytes),
             )
-            .saturating_add(array_buffer_bytes)
-            .saturating_add(typed_array_bytes)
-            .saturating_add(data_view_bytes)
             .saturating_add(blob_bytes)
             .saturating_add(
                 object
@@ -8305,11 +8312,13 @@ impl InterpreterCore {
                 RuntimePropertyKey::String(key) => current
                     .property_labels()
                     .is_none_or(|labels| labels.get_exact(key).is_none()),
-                RuntimePropertyKey::Symbol(symbol) => current.property_labels().is_none_or(|labels| {
-                    labels
-                        .baseline_symbol_property(core_symbol_id(*symbol))
-                        .is_none()
-                }),
+                RuntimePropertyKey::Symbol(symbol) => {
+                    current.property_labels().is_none_or(|labels| {
+                        labels
+                            .baseline_symbol_property(core_symbol_id(*symbol))
+                            .is_none()
+                    })
+                }
             }
         {
             return Ok(());
@@ -10126,13 +10135,11 @@ impl InterpreterCore {
             object.is_derived_constructor,
             object.is_default_derived_constructor,
             object
-                .derived_constructor_parent
-                .as_deref()
+                .derived_constructor_parent()
                 .cloned()
                 .unwrap_or(Value::Undefined),
             object
-                .derived_constructor_parent_label
-                .as_deref()
+                .derived_constructor_parent_label()
                 .cloned()
                 .unwrap_or(Label::Public),
         ))
@@ -14806,8 +14813,7 @@ impl InterpreterCore {
             .heap
             .get(index)
             .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?
-            .deleted_virtual_keys
-            .contains(key)
+            .has_deleted_virtual_key(key)
         {
             return Ok(());
         }

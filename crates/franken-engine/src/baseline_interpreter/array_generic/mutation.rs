@@ -1229,7 +1229,9 @@ mod tests {
         let mut attributes = object.own_property_attributes(&key);
         attributes.writable = false;
         attributes.configurable = true;
-        object.property_attributes_mut().insert(key.clone(), attributes);
+        object
+            .property_attributes_mut()
+            .insert(key.clone(), attributes);
         assert!(pop_can_use_storage(&object, 1));
         let mut attributes = object.own_property_attributes(&key);
         attributes.configurable = false;

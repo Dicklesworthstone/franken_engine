@@ -107,10 +107,9 @@ impl InterpreterCore {
             }
             match proto.properties.get("exec") {
                 None => {
-                    if proto
-                        .deleted_virtual_keys
-                        .contains(&RuntimePropertyKey::String(JsString::from("exec")))
-                    {
+                    if proto.has_deleted_virtual_key(&RuntimePropertyKey::String(JsString::from(
+                        "exec",
+                    ))) {
                         return Ok(None);
                     }
                 }

@@ -389,8 +389,8 @@ impl InterpreterCore {
                 Label::Public
             } else {
                 object
-                    .property_labels
-                    .get(name)
+                    .property_labels()
+                    .and_then(|labels| labels.get(name))
                     .cloned()
                     .unwrap_or(Label::Public)
             };
@@ -921,8 +921,8 @@ impl InterpreterCore {
                             Label::Public
                         } else {
                             object
-                                .property_labels
-                                .get(name)
+                                .property_labels()
+                                .and_then(|labels| labels.get(name))
                                 .cloned()
                                 .unwrap_or(Label::Public)
                         })

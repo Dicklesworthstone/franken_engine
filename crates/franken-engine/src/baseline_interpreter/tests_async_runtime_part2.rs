@@ -11875,7 +11875,9 @@ fn property_label_delete_serde_and_budget_are_accounted_bd_ojvo1() {
     let decoded: HeapObject =
         serde_json::from_slice(&wire).expect("labeled heap object should deserialize");
     assert_eq!(
-        decoded.property_labels().and_then(|labels| labels.get("data")),
+        decoded
+            .property_labels()
+            .and_then(|labels| labels.get("data")),
         Some(&Label::Secret)
     );
 

@@ -2308,8 +2308,8 @@ impl InterpreterCore {
         {
             let key = RuntimePropertyKey::Symbol(engine_symbol_id(symbol));
             let enumerable = !object
-                .property_attributes
-                .get(&key)
+                .property_attributes()
+                .and_then(|attributes| attributes.get(&key))
                 .is_some_and(|attributes| !attributes.enumerable);
             if !enumerable && !show_hidden {
                 continue;

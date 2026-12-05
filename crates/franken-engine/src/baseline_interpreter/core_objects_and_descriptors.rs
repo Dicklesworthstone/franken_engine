@@ -10606,8 +10606,8 @@ impl InterpreterCore {
                     for key in keys {
                         let object = &self.heap[target.0 as usize];
                         let mut attributes = object
-                            .property_attributes
-                            .get(&key)
+                            .property_attributes()
+                            .and_then(|attributes| attributes.get(&key))
                             .copied()
                             .unwrap_or_default();
                         attributes.enumerable = false;

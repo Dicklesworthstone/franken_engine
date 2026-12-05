@@ -9986,17 +9986,18 @@ impl InterpreterCore {
         // Only an explicit attribute entry makes an element non-configurable
         // (a frozen array never reaches here), so the scan is over that map,
         // not over every element.
-        let blocking = object
-            .property_attributes
-            .iter()
-            .filter(|(_, attributes)| !attributes.configurable)
-            .filter_map(|(candidate, _)| {
-                let name = candidate.as_str()?;
-                let index = Self::canonical_array_index_key(name)?;
-                (i64::from(index) >= new_length && object.properties.get(name).is_some())
-                    .then_some(index)
-            })
-            .max();
+        let blocking = object.property_attributes().and_then(|attributes| {
+            attributes
+                .iter()
+                .filter(|(_, attributes)| !attributes.configurable)
+                .filter_map(|(candidate, _)| {
+                    let name = candidate.as_str()?;
+                    let index = Self::canonical_array_index_key(name)?;
+                    (i64::from(index) >= new_length && object.properties.get(name).is_some())
+                        .then_some(index)
+                })
+                .max()
+        });
         Ok(blocking.map(|index| i64::from(index) + 1))
     }
 
@@ -11734,10 +11735,10 @@ impl InterpreterCore {
             // Date directly after its method was deleted skips the surviving
             // OrdinaryToPrimitive method (or its required TypeError).
             if self.virtual_property_deletions
-                && object
-                    .deleted_virtual_keys
-                    .iter()
-                    .any(|key| matches!(key.as_str(), Some("toString" | "valueOf")))
+                && object.deleted_virtual_keys().is_some_and(|keys| {
+                    keys.iter()
+                        .any(|key| matches!(key.as_str(), Some("toString" | "valueOf")))
+                })
             {
                 return true;
             }

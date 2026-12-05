@@ -9245,8 +9245,8 @@ impl InterpreterCore {
         {
             let length_key = JsString::from("length");
             let previous_label = object
-                .property_labels
-                .get_exact(&length_key)
+                .property_labels()
+                .and_then(|labels| labels.get_exact(&length_key))
                 .unwrap_or(&Label::Public);
             // The labels form a total order. Keep an already dominant stored
             // label without cloning its name; otherwise the input is the join.
@@ -13268,8 +13268,7 @@ impl InterpreterCore {
             });
         }
         let previous_bytes = object
-            .weak_ref_target
-            .as_deref()
+            .weak_ref_target()
             .map_or(0, Self::estimate_weak_ref_target_bytes);
         let target = WeakRefTarget { value, label };
         self.apply_memory_component_delta(
@@ -14562,14 +14561,11 @@ impl InterpreterCore {
         value: Option<&Value>,
     ) -> Option<&'a Label> {
         let property_key = JsString::from(element_index.to_string());
-        let mut winner = self
-            .heap
-            .get(arguments_list.0 as usize)
-            .and_then(|object| {
-                object
-                    .property_labels()
-                    .and_then(|labels| labels.get_exact(&property_key))
-            });
+        let mut winner = self.heap.get(arguments_list.0 as usize).and_then(|object| {
+            object
+                .property_labels()
+                .and_then(|labels| labels.get_exact(&property_key))
+        });
         if let Some(candidate) = self.binary_storage_label_ref(arguments_list)
             && winner.is_none_or(|current| candidate > current)
         {

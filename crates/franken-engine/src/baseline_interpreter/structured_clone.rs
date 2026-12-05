@@ -722,8 +722,7 @@ impl InterpreterCore {
         state: &mut CloneState,
     ) -> Result<ObjectId, InterpreterError> {
         let data = self.heap[source.0 as usize]
-            .blob
-            .as_deref()
+            .blob()
             .expect("structured clone authenticated its Blob source");
         let bytes = (data.bytes.len() as u64)
             .saturating_add(Self::estimate_string_bytes(&data.content_type));
@@ -736,8 +735,7 @@ impl InterpreterCore {
         state.reserve(self, bytes)?;
         let (payload, content_type) = {
             let data = self.heap[source.0 as usize]
-                .blob
-                .as_deref()
+                .blob()
                 .expect("Blob source remains live during native admission");
             (data.bytes.clone(), data.content_type.clone())
         };
@@ -1262,12 +1260,7 @@ mod resource_tests {
         assert!(core.pending_exception.is_none());
         assert_eq!(core.json_parse_temporary_bytes, 0);
         assert_eq!(
-            core.heap[source.0 as usize]
-                .blob
-                .as_deref()
-                .unwrap()
-                .bytes
-                .len(),
+            core.heap[source.0 as usize].blob().unwrap().bytes.len(),
             16_384
         );
         core.config.instruction_budget = 1_000_000;

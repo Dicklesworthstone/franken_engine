@@ -1140,8 +1140,8 @@ impl InterpreterCore {
             return Ok(None);
         };
         let label = object
-            .property_labels
-            .get("prototype")
+            .property_labels()
+            .and_then(|labels| labels.get("prototype"))
             .unwrap_or(&Label::Public);
         let mutation_label = self
             .object_mutation_labels

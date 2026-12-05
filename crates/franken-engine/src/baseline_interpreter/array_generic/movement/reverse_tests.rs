@@ -164,7 +164,7 @@ fn reverse_keeps_a_completed_write_when_upper_deletion_refuses() {
     attributes.configurable = false;
     core.mutate_heap(|heap| {
         heap[id.0 as usize]
-            .property_attributes
+            .property_attributes_mut()
             .insert(key, attributes);
     });
     assert!(reverse(&mut core, id, 131_072).is_err());

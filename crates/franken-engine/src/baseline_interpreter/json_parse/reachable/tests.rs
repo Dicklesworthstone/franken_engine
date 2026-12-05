@@ -17,9 +17,7 @@ impl InterpreterCore {
             // so child order does not matter: no per-key lookup for creation
             // order (bd-9vouw.333).
             ReachableEdges::Data => heap_object
-                .collection_storage
-                .as_deref()
-                .copied()
+                .collection_storage()
                 .into_iter()
                 .chain(
                     heap_object
@@ -33,9 +31,7 @@ impl InterpreterCore {
                 // key forms and Symbol-keyed data (a separate sidecar that
                 // `values()` skips). Accessors print as [Getter]/[Setter].
                 let mut children: Vec<ObjectId> = heap_object
-                    .collection_storage
-                    .as_deref()
-                    .copied()
+                    .collection_storage()
                     .into_iter()
                     .chain(
                         heap_object

@@ -362,17 +362,20 @@ impl ShapeTable {
                 && !object.is_frozen
                 && !(object.is_array && *name == "length")
                 && object
-                    .property_attributes
-                    .get(&RuntimePropertyKey::String(JsString::from(*name)))
+                    .property_attributes()
+                    .and_then(|attributes| {
+                        attributes.get(&RuntimePropertyKey::String(JsString::from(*name)))
+                    })
                     .is_none_or(|attrs| attrs.writable);
             slots.push(((*name).to_string(), slot_u32, writable, is_accessor));
         }
         let all_indices_writable = !object.is_frozen
             && object.properties.exact_len() == object.properties.len()
-            && object
-                .property_attributes
-                .iter()
-                .all(|(k, attrs)| attrs.writable || k.as_str() == Some("length"));
+            && object.property_attributes().is_none_or(|attributes| {
+                attributes
+                    .iter()
+                    .all(|(k, attrs)| attrs.writable || k.as_str() == Some("length"))
+            });
 
         let signature = ShapeSignature {
             is_array: object.is_array,
@@ -890,5 +893,52 @@ mod tests {
             .expect("re-interned shape metadata");
         assert!(first_meta.key_slots.contains_key("a"));
         assert!(!first_meta.key_slots.contains_key("x"));
+    }
+
+    #[test]
+    fn heap_object_rare_keeps_plain_object_compact_and_preserves_equality_and_wire_parity() {
+        let object_size = std::mem::size_of::<HeapObject>();
+        assert!(
+            object_size <= 176,
+            "HeapObject should stay compact (<= 176 bytes with out-of-line HeapObjectRare), got {object_size}"
+        );
+
+        let mut plain = HeapObject::new();
+        assert!(plain.has_no_rare_slots());
+        plain.properties.insert("k".to_string(), Value::Int(42));
+        assert!(plain.has_no_rare_slots());
+
+        // Inserting and removing a rare entry leaves an allocated empty rare box
+        // that must still compare equal to a plain object with `rare: None`, and
+        // deserialize back to `rare: None` with zero wire-format change.
+        let mut touched = plain.clone();
+        touched
+            .property_labels_mut()
+            .insert("k".to_string(), crate::ifc_artifacts::Label::Secret);
+        assert_ne!(touched, plain);
+        touched.property_labels_mut().remove("k");
+        assert_eq!(touched, plain);
+
+        let plain_wire = serde_json::to_string(&plain).expect("serialize plain");
+        let touched_wire = serde_json::to_string(&touched).expect("serialize touched");
+        assert_eq!(plain_wire, touched_wire);
+        let decoded_plain: HeapObject =
+            serde_json::from_str(&plain_wire).expect("deserialize plain");
+        assert!(decoded_plain.has_no_rare_slots());
+        assert_eq!(decoded_plain, plain);
+
+        // Verify rare fields round-trip losslessly.
+        let mut rich = plain.clone();
+        rich.set_brand(crate::baseline_interpreter::JsString::from("Date"));
+        rich.set_date_value(crate::baseline_interpreter::Float64::new(1234.5));
+        rich.set_collection_storage(ObjectId(7));
+        rich.property_labels_mut()
+            .insert("k".to_string(), crate::ifc_artifacts::Label::Secret);
+        let rich_wire = serde_json::to_string(&rich).expect("serialize rich");
+        let decoded_rich: HeapObject = serde_json::from_str(&rich_wire).expect("deserialize rich");
+        assert_eq!(decoded_rich, rich);
+        assert_eq!(decoded_rich.brand(), Some("Date"));
+        assert_eq!(decoded_rich.date_time(), Some(1234.5));
+        assert_eq!(decoded_rich.collection_storage(), Some(ObjectId(7)));
     }
 }

@@ -5717,14 +5717,17 @@ fn imported_module_terminal_denial_stops_queued_host_effects_bd_9vouw_7() {
                 "entry.mjs",
                 "import './child.mjs'; console.log('entry resumed');",
                 "child.mjs",
-                "import fs from 'node:fs';",
+                // entry.mjs's static bounded-import contract intentionally refuses
+                // direct `import fs from 'node:fs'` (bd-j8f7q); load node:fs via
+                // node:module's createRequire so child.mjs reaches the fs:read gate.
+                "import { createRequire } from 'node:module'; const fs = createRequire(import.meta.url)('node:fs');",
             ),
             (
                 ModuleSyntax::EsModule,
                 "entry.mjs",
                 "import('./child.mjs').then(() => console.log('entry resumed'));",
                 "child.mjs",
-                "import fs from 'node:fs';",
+                "import { createRequire } from 'node:module'; const fs = createRequire(import.meta.url)('node:fs');",
             ),
         ] {
             for read_allowed in [false, true] {
@@ -5749,11 +5752,24 @@ fs.readFileSync('input.txt', 'utf8');
                     .with_native_builtins(),
                 );
                 let source = entry(&resolver, entry_name, syntax);
+                let locations: BTreeMap<_, _> = [entry_name, child_name]
+                    .into_iter()
+                    .map(|name| {
+                        (
+                            format!("{ID_PREFIX}{ROOT}/{name}"),
+                            ModuleSourceLocation {
+                                filename: PathBuf::from(format!("/original/{name}")),
+                                url: format!("file:///original/{name}"),
+                            },
+                        )
+                    })
+                    .collect();
                 let installed = ExecutionModuleResolver::new(
                     &source.module.record.id,
                     resolver,
                     Arc::new(AllowAllPolicy),
-                );
+                )
+                .with_source_locations(locations);
                 let transcript = Arc::new(InMemoryHostIoTranscript::recording());
                 let mut engine = orchestrator(lane, syntax);
                 engine.set_host_io(
@@ -5783,7 +5799,7 @@ fs.readFileSync('input.txt', 'utf8');
                             OrchestratorError::Interpreter(InterpreterError::CapabilityDenied {
                                 capability,
                                 ..
-                            }) if capability == "fs_read"
+                            }) if capability == "fs:read"
                         ),
                         "{lane:?}: {entry_source}: {error:?}"
                     );

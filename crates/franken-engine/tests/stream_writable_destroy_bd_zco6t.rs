@@ -29,6 +29,7 @@ fn run_fixture(name: &str, source: &str) -> OrchestratorResult {
         capabilities: vec![
             "vm_dispatch".to_string(),
             "heap_allocate".to_string(),
+            "builtin".to_string(),
             "console".to_string(),
             "timer".to_string(),
         ],

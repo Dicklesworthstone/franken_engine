@@ -17,12 +17,14 @@ fn run(source: &str, lane: LaneChoice) -> Vec<String> {
         source: source.into(),
         source_file: None,
         module_root: None,
+        // Stream nextTick uses the existing explicit timer capability.
         capabilities: [
             "vm_dispatch",
             "heap_allocate",
             "builtin",
             "console",
             "module_load",
+            "timer",
         ]
         .into_iter()
         .map(str::to_string)

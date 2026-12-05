@@ -2675,6 +2675,9 @@ fn exec_file_factory_callback_ifc_keeps_secret_sinks_and_non_callable_returns_bl
         (
             "direct_reassigned_factory_blocks_opaque_callable_downgrade",
             r#"
+            const crypto = require('crypto');
+            const secret = crypto.randomUUID();
+            void secret;
             let make = () => () => 1;
             make = () => globalThis.hostFn;
             const fnVal = make();

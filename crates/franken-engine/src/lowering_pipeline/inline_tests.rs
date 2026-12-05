@@ -150,7 +150,7 @@ fn bd_qsiov_exec_file_request_label_excludes_only_callable_callbacks() {
                 contained_cells: BTreeSet::new(),
                 opaque_external: false,
                 is_global_root: false,
-                returns_callable: false,
+                returns_callable: FactoryReturnKind::None,
             })
             .collect::<Vec<_>>();
         inputs.push(FlowValue {
@@ -165,7 +165,7 @@ fn bd_qsiov_exec_file_request_label_excludes_only_callable_callbacks() {
             contained_cells: BTreeSet::new(),
             opaque_external: false,
             is_global_root: false,
-            returns_callable: false,
+            returns_callable: FactoryReturnKind::None,
         });
         inputs
     };
@@ -16936,10 +16936,11 @@ fn a_body_inherits_markers_only_for_names_its_code_mentions_bd_9vouw_223() {
 /// every binding before (their match lists, copied).
 #[test]
 fn binding_flow_shape_sweeps_match_full_sweeps_bd_9vouw_227() {
-    const SHAPES: [FlowValueShape; 22] = [
+    const SHAPES: [FlowValueShape; 23] = [
         FlowValueShape::Unknown,
         FlowValueShape::Primitive,
         FlowValueShape::Callable,
+        FlowValueShape::UnsummarizedCallable,
         FlowValueShape::CallableContainer,
         FlowValueShape::ArrayIsArrayFunction,
         FlowValueShape::FunctionConstructor,

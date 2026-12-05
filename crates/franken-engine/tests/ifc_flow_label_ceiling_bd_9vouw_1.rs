@@ -208,10 +208,18 @@ fn assert_secret_denied(name: &str, program: &str, expected_source: Label) {
 
 #[test]
 fn secret_still_cannot_reach_console_through_unsummarized_calls_bd_9vouw_1() {
-    // A fix that simply dropped fail-high labels would let these through.
+    // Pure closure factories preserve `FlowValueShape::Callable` (78ce0e229 /
+    // 9ab05a28d), so calling `f(secret)` carries exact `Secret` provenance and
+    // remains strictly denied before `console.log`. Conditional or side-effecting
+    // factories stay unsummarized and fail high to `TopSecret`.
     assert_secret_denied(
         "secret_through_returned_closure",
         "function mk(){ return (x) => x } const f = mk(); console.log(f(secret));",
+        Label::Secret,
+    );
+    assert_secret_denied(
+        "secret_through_unsummarized_returned_closure",
+        "function mk(flag){ return flag ? (x) => x : null } const f = mk(true); console.log(f(secret));",
         Label::TopSecret,
     );
     assert_secret_denied(
@@ -444,8 +452,19 @@ fn sibling_closure_and_alias_mutations_cannot_launder_secrets_bd_cx8gb() {
             Label::Secret,
         ),
         (
+            // Calling `leak()` marks the module's global surface mutated
+            // (52bee5dd5), so `Buffer.alloc(16)` fails high to `TopSecret`
+            // across the fixpoint (strictly stronger than `Secret`).
             "captured_buffer_mutated_by_random_fill_sync",
             "const key = Buffer.alloc(16); crypto.randomFillSync(key); const leak = () => { console.log(key.length); }; leak();",
+            Label::TopSecret,
+        ),
+        (
+            // When the global surface stays pristine (no guest call), `Buffer.alloc`
+            // keeps `BufferObject` precision and `crypto.randomFillSync(key)`
+            // propagates exact `Secret` taint into the captured `key`.
+            "captured_buffer_mutated_by_random_fill_sync_pristine_surface",
+            "const key = Buffer.alloc(16); crypto.randomFillSync(key); const leak = () => { console.log(key.length); };",
             Label::Secret,
         ),
         (
@@ -512,6 +531,41 @@ fn sibling_closure_and_alias_mutations_cannot_launder_secrets_bd_cx8gb() {
             "nested_closure_global_this_write_read_via_global_into_captured_array",
             "const a = () => { globalThis.__bd_cx8gb_leak = secret; }; a(); const events = []; events.push(global.__bd_cx8gb_leak); const b = () => { console.log(events[0]); }; b();",
             Label::Secret,
+        ),
+        (
+            "anonymous_iife_reading_global_this_secret",
+            "globalThis.__bd_cx8gb_leak = secret; console.log((() => globalThis.__bd_cx8gb_leak)());",
+            Label::Secret,
+        ),
+        (
+            "anonymous_constructor_reading_global_this_secret",
+            "globalThis.__bd_cx8gb_leak = secret; console.log(new (function(){ return [globalThis.__bd_cx8gb_leak]; })());",
+            Label::Secret,
+        ),
+        (
+            "factory_closure_sibling_setter_on_global_this",
+            "function mk(){ let hidden = 'ok'; globalThis.__bd_cx8gb_set = (v) => { hidden = v; }; return () => hidden; } const getter = mk(); globalThis.__bd_cx8gb_set(secret); console.log(getter());",
+            Label::TopSecret,
+        ),
+        (
+            "factory_closure_sibling_setter_on_array_prototype",
+            "function mk(){ let hidden = 'ok'; Array.prototype.__bd_cx8gb_set = (v) => { hidden = v; }; return () => hidden; } const getter = mk(); [].__bd_cx8gb_set(secret); console.log(getter());",
+            Label::TopSecret,
+        ),
+        (
+            "factory_closure_nested_mutator_on_array_prototype",
+            "function mk(){ let hidden = 'ok'; return () => { Array.prototype.__bd_cx8gb_set = (v) => { hidden = v; }; return hidden; }; } const getter = mk(); console.log(getter());",
+            Label::TopSecret,
+        ),
+        (
+            "factory_closure_local_box_escaped_to_array_prototype",
+            "function mk(){ const box = []; return () => { Array.prototype.__bd_cx8gb_box = box; return box[0]; }; } const getter = mk(); console.log(getter());",
+            Label::TopSecret,
+        ),
+        (
+            "factory_closure_local_box_push_secret_via_array_prototype",
+            "function mk(){ const box = []; return () => { Array.prototype.__bd_cx8gb_box = box; return box[0]; }; } const getter = mk(); getter(); [].__bd_cx8gb_box.push(secret); console.log(getter());",
+            Label::TopSecret,
         ),
     ] {
         assert_secret_denied(name, program, expected_source);

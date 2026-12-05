@@ -9183,11 +9183,26 @@ pub(super) struct FlowValue {
     /// `Object.getPrototypeOf`, so writing a sensitive value onto it flags
     /// global/prototype pollution in the whole-program fixpoint.
     pub(super) is_global_root: bool,
-    /// True when this value is a synchronous, non-generator function whose
-    /// every normal return path yields a freshly constructed `CreateFunction`
-    /// closure, so invoking it produces `FlowValueShape::Callable` while
-    /// preserving the full summarized IFC label.
-    pub(super) returns_callable: bool,
+    /// Whether this value is a synchronous, non-generator closure factory
+    /// (`FactoryReturnKind::UnsummarizedCallable` for any closure-returning
+    /// factory so callback-position hostcalls know it is not an options object;
+    /// `FactoryReturnKind::SummarizedCallable` only for pure closure factories
+    /// whose returned closure cannot observe externally mutated factory-local
+    /// state).
+    pub(super) returns_callable: FactoryReturnKind,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum FactoryReturnKind {
+    #[default]
+    None,
+    /// Every normal return path yields a fresh `CreateFunction` closure, so
+    /// invoking the factory produces `FlowValueShape::UnsummarizedCallable`.
+    UnsummarizedCallable,
+    /// Pure closure factory (no sibling closures, no side-effecting ops, no
+    /// captured factory-local containers, no nested captured-var mutators), so
+    /// invoking the factory produces summarized `FlowValueShape::Callable`.
+    SummarizedCallable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9202,6 +9217,12 @@ pub(super) enum FlowValueShape {
     Unknown,
     Primitive,
     Callable,
+    /// Value proven to be a JS function (for example returned by a synchronous
+    /// non-generator closure factory) so callback-position hostcalls
+    /// (`child_process`, deferred `crypto.random*`) know it is not an options
+    /// object, while direct invocation (`Call`/`CallMethod`) remains
+    /// unsummarized and fails high to `TopSecret`.
+    UnsummarizedCallable,
     CallableContainer,
     /// The exact callable-only native returned by
     /// `builtin:ArrayIsArrayFunction`. Calls are finite and primitive-valued;
@@ -9273,6 +9294,10 @@ impl FlowValueShape {
         )
     }
 
+    pub(super) fn is_callable_callback(self) -> bool {
+        matches!(self, Self::Callable | Self::UnsummarizedCallable)
+    }
+
     pub(super) fn is_closed(self) -> bool {
         matches!(
             self,
@@ -9294,6 +9319,7 @@ pub(super) fn invalidate_nonprimitive_flow_shapes(values: &mut [FlowValue]) {
             value.shape,
             FlowValueShape::Primitive
                 | FlowValueShape::Callable
+                | FlowValueShape::UnsummarizedCallable
                 | FlowValueShape::ArrayIsArrayFunction
                 | FlowValueShape::FunctionConstructor
                 | FlowValueShape::BufferConstructor
@@ -9320,7 +9346,7 @@ pub(super) fn invalidate_nonprimitive_flow_shapes(values: &mut [FlowValue]) {
                 | FlowValueShape::ConstantsObject
         ) {
             value.shape = FlowValueShape::Unknown;
-            value.returns_callable = false;
+            value.returns_callable = FactoryReturnKind::None;
         }
     }
 }
@@ -9383,7 +9409,7 @@ pub(super) struct BindingFlowShapes {
     /// `CreateFunction` closure. Cleared on every nonprimitive sweep so calls,
     /// accessors, or branches that may reassign the binding cannot retain a
     /// stale proof.
-    pub(super) returns_callable: BTreeSet<BindingId>,
+    pub(super) returns_callable: BTreeMap<BindingId, FactoryReturnKind>,
 }
 
 impl BindingFlowShapes {
@@ -9395,7 +9421,7 @@ impl BindingFlowShapes {
         self.shapes.insert(binding_id, shape);
         // Fail closed on every binding shape overwrite: callers that prove a
         // newly stored callable always returns a fresh closure must explicitly
-        // re-assert `set_returns_callable(binding_id, true)`.
+        // re-assert `set_returns_callable(binding_id, kind)`.
         self.returns_callable.remove(&binding_id);
         if nonprimitive_binding_sweep_resets(shape) {
             self.nonprimitive.insert(binding_id);
@@ -9409,16 +9435,23 @@ impl BindingFlowShapes {
         }
     }
 
-    pub(super) fn set_returns_callable(&mut self, binding_id: BindingId, returns_callable: bool) {
-        if returns_callable {
-            self.returns_callable.insert(binding_id);
-        } else {
+    pub(super) fn set_returns_callable(
+        &mut self,
+        binding_id: BindingId,
+        returns_callable: FactoryReturnKind,
+    ) {
+        if returns_callable == FactoryReturnKind::None {
             self.returns_callable.remove(&binding_id);
+        } else {
+            self.returns_callable.insert(binding_id, returns_callable);
         }
     }
 
-    pub(super) fn returns_callable(&self, binding_id: &BindingId) -> bool {
-        self.returns_callable.contains(binding_id)
+    pub(super) fn returns_callable(&self, binding_id: &BindingId) -> FactoryReturnKind {
+        self.returns_callable
+            .get(binding_id)
+            .copied()
+            .unwrap_or(FactoryReturnKind::None)
     }
 
     pub(super) fn reset_to_unknown(&mut self, bindings: BTreeSet<BindingId>) {
@@ -9454,7 +9487,7 @@ pub(super) fn invalidate_heap_backed_flow_shapes(values: &mut [FlowValue]) {
                 | FlowValueShape::ConstantsObject
         ) {
             value.shape = FlowValueShape::Unknown;
-            value.returns_callable = false;
+            value.returns_callable = FactoryReturnKind::None;
         }
     }
 }
@@ -10065,18 +10098,16 @@ pub(super) fn process_spawn_request_label(inputs: &[FlowValue]) -> Label {
         | ChildProcessOperation::Spawn => 3,
         ChildProcessOperation::ExecSync => 2,
         ChildProcessOperation::Exec => {
-            if source_argument(1).is_some_and(|value| value.shape == FlowValueShape::Callable) {
+            if source_argument(1).is_some_and(|value| value.shape.is_callable_callback()) {
                 1
             } else {
                 2
             }
         }
         ChildProcessOperation::ExecFile => {
-            if source_argument(1).is_some_and(|value| value.shape == FlowValueShape::Callable) {
+            if source_argument(1).is_some_and(|value| value.shape.is_callable_callback()) {
                 1
-            } else if source_argument(2)
-                .is_some_and(|value| value.shape == FlowValueShape::Callable)
-            {
+            } else if source_argument(2).is_some_and(|value| value.shape.is_callable_callback()) {
                 2
             } else {
                 // `execFile(file[, args][, options][, callback])` has at most
@@ -10418,36 +10449,147 @@ pub(super) fn fresh_flow_value(label: Label, next_identity: &mut usize) -> FlowV
         contained_cells: BTreeSet::new(),
         opaque_external: false,
         is_global_root: false,
-        returns_callable: false,
+        returns_callable: FactoryReturnKind::None,
     }
 }
 
-/// Conservative proof that a synchronous, non-generator function body always
-/// returns a freshly constructed JS closure (`Ir1Op::CreateFunction`) on every
-/// normal return path. Because every `Ir1Op::Return` is required to be
-/// immediately preceded by `Ir1Op::CreateFunction` (never a `Label`) and
-/// `try`/`finally` blocks are excluded, no control-flow edge can bypass the
-/// closure construction or substitute a non-callable return value.
-pub(super) fn function_body_always_returns_callable(body_ops: &[Ir1Op]) -> bool {
+/// Check whether a returned closure body contains dynamic code execution or a
+/// nested closure that writes to any captured variable (which could otherwise
+/// escape onto a global/prototype and mutate a factory-local lexical cell
+/// outside the returned closure's own call-site alias graph).
+fn returned_closure_may_leak_captured_mutator(ops: &[Ir1Op]) -> bool {
+    fn body_writes_free_var_or_evals(ops: &[Ir1Op], captured_ids: &BTreeSet<BindingId>) -> bool {
+        ops.iter().any(|op| match op {
+            Ir1Op::StoreBinding { binding_id } | Ir1Op::AssignOp { binding_id, .. } => {
+                captured_ids.contains(binding_id)
+            }
+            Ir1Op::HostCall { capability, .. }
+                if matches!(
+                    capability.as_str(),
+                    "builtin:Eval" | "builtin:FunctionConstructor"
+                ) =>
+            {
+                true
+            }
+            Ir1Op::CreateFunction {
+                free_var_ids,
+                body_ops,
+                ..
+            }
+            | Ir1Op::DeclareFunction {
+                free_var_ids,
+                body_ops,
+                ..
+            } => {
+                let inner_captured: BTreeSet<BindingId> = free_var_ids.iter().copied().collect();
+                body_writes_free_var_or_evals(body_ops, &inner_captured)
+            }
+            _ => false,
+        })
+    }
+
+    ops.iter().any(|op| match op {
+        Ir1Op::HostCall { capability, .. }
+            if matches!(
+                capability.as_str(),
+                "builtin:Eval" | "builtin:FunctionConstructor"
+            ) =>
+        {
+            true
+        }
+        Ir1Op::CreateFunction {
+            free_var_ids,
+            body_ops,
+            ..
+        }
+        | Ir1Op::DeclareFunction {
+            free_var_ids,
+            body_ops,
+            ..
+        } => {
+            let captured: BTreeSet<BindingId> = free_var_ids.iter().copied().collect();
+            body_writes_free_var_or_evals(body_ops, &captured)
+        }
+        _ => false,
+    })
+}
+
+/// Conservative proof classifying synchronous, non-generator closure factories.
+///
+/// Every normal return path must be immediately preceded by
+/// `Ir1Op::CreateFunction` (never a `Label`) with no `try`/`finally` blocks.
+/// Factories that only perform pure setup and never install sibling closures,
+/// execute side-effecting ops, capture factory-local mutable containers, or
+/// return a closure containing a nested captured-var mutator qualify for
+/// [`FactoryReturnKind::SummarizedCallable`]; all other closure-returning
+/// factories receive [`FactoryReturnKind::UnsummarizedCallable`], proving they
+/// return a JS callback (not an options object) while keeping direct invocation
+/// fail-high (`TopSecret`).
+pub(super) fn function_body_factory_return_kind(
+    body_ops: &[Ir1Op],
+    child_captured_locals: &[(String, BindingId)],
+) -> FactoryReturnKind {
     if body_ops.is_empty() {
-        return false;
+        return FactoryReturnKind::None;
     }
     let mut saw_return = false;
+    let mut pure_summarizable = true;
+    let mut creates_local_container = false;
     for (index, op) in body_ops.iter().enumerate() {
         match op {
             Ir1Op::BeginTry { .. } | Ir1Op::EndTry | Ir1Op::EnterFinally | Ir1Op::EndFinally => {
-                return false;
+                return FactoryReturnKind::None;
+            }
+            Ir1Op::DeclareFunction { .. }
+            | Ir1Op::PutName { .. }
+            | Ir1Op::PutNameWithStatus { .. }
+            | Ir1Op::DeleteName { .. }
+            | Ir1Op::SetProperty { .. }
+            | Ir1Op::DeleteProperty { .. }
+            | Ir1Op::DefineAccessor { .. }
+            | Ir1Op::DefineMethod { .. }
+            | Ir1Op::Call { .. }
+            | Ir1Op::CallMethod { .. }
+            | Ir1Op::Construct { .. }
+            | Ir1Op::ConstructSuper { .. }
+            | Ir1Op::HostCall { .. }
+            | Ir1Op::ImportModule { .. } => {
+                pure_summarizable = false;
+            }
+            Ir1Op::NewObject { .. }
+            | Ir1Op::NewArray { .. }
+            | Ir1Op::ArrayPush
+            | Ir1Op::ArraySlice
+            | Ir1Op::SpreadIntoArray
+            | Ir1Op::SpreadIntoObject => {
+                creates_local_container = true;
+            }
+            Ir1Op::CreateFunction {
+                body_ops: nested, ..
+            } => {
+                if !matches!(body_ops.get(index + 1), Some(Ir1Op::Return))
+                    || returned_closure_may_leak_captured_mutator(nested)
+                {
+                    pure_summarizable = false;
+                }
             }
             Ir1Op::Return => {
                 saw_return = true;
                 if index == 0 || !matches!(body_ops[index - 1], Ir1Op::CreateFunction { .. }) {
-                    return false;
+                    return FactoryReturnKind::None;
                 }
             }
             _ => {}
         }
     }
-    saw_return && matches!(body_ops.last(), Some(Ir1Op::Return))
+    if !(saw_return && matches!(body_ops.last(), Some(Ir1Op::Return))) {
+        return FactoryReturnKind::None;
+    }
+    if pure_summarizable && !(creates_local_container && !child_captured_locals.is_empty()) {
+        FactoryReturnKind::SummarizedCallable
+    } else {
+        FactoryReturnKind::UnsummarizedCallable
+    }
 }
 
 pub(super) fn fresh_shaped_flow_value(
@@ -11105,7 +11247,7 @@ pub(super) fn hostcall_exception_is_operand_derived(
     ) {
         return inputs
             .iter()
-            .all(|value| value.shape == FlowValueShape::Callable || value.shape.is_closed());
+            .all(|value| value.shape.is_callable_callback() || value.shape.is_closed());
     }
 
     if matches!(capability, "fs:read" | "fs:write") {
@@ -11908,9 +12050,12 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 }
                 value.opaque_external = env.opaque_external_cells.contains(&cell);
                 value.is_global_root = env.global_root_cells.contains(&cell);
-                value.returns_callable = value.shape == FlowValueShape::Callable
-                    && !value.opaque_external
-                    && binding_flow_shapes.returns_callable(binding_id);
+                value.returns_callable =
+                    if value.shape == FlowValueShape::Callable && !value.opaque_external {
+                        binding_flow_shapes.returns_callable(binding_id)
+                    } else {
+                        FactoryReturnKind::None
+                    };
                 // bd-pafik: restore stream provenance across the binding
                 // round-trip, but only while its origin state still exists.
                 value.stream = binding_stream_infos
@@ -12019,9 +12164,11 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 binding_flow_shapes.insert(*binding_id, value.shape);
                 binding_flow_shapes.set_returns_callable(
                     *binding_id,
-                    value.shape == FlowValueShape::Callable
-                        && value.returns_callable
-                        && !value.opaque_external,
+                    if value.shape == FlowValueShape::Callable && !value.opaque_external {
+                        value.returns_callable
+                    } else {
+                        FactoryReturnKind::None
+                    },
                 );
                 // bd-pafik: stream and pipeline-promise provenance survives
                 // binding storage; callback carriers deliberately do not
@@ -12088,9 +12235,12 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 let mut inputs = pop_flow_values(&mut value_stack, *arg_count as usize)?;
                 let callee = pop_flow_value(&mut value_stack)?;
                 let callee_shape = callee.shape;
-                let callee_returns_callable = callee_shape == FlowValueShape::Callable
-                    && callee.returns_callable
-                    && !callee.opaque_external;
+                let callee_returns_callable =
+                    if callee_shape == FlowValueShape::Callable && !callee.opaque_external {
+                        callee.returns_callable
+                    } else {
+                        FactoryReturnKind::None
+                    };
                 let callee_is_summarized = matches!(
                     callee_shape,
                     FlowValueShape::Callable | FlowValueShape::ArrayIsArrayFunction
@@ -12148,21 +12298,34 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 }
                 let result_opaque = callee.opaque_external;
                 inputs.push(callee);
-                let label = if callee_is_summarized {
+                let mut label = if callee_is_summarized {
                     join_flow_values(&inputs)
                 } else {
                     Label::TopSecret
                 };
+                // A standalone function summary starts with a clean local
+                // `global_mutation_label`, so an anonymous IIFE or freshly
+                // constructed callable with empty `origin_cells` must still
+                // observe active outer global/prototype secret pollution.
+                if callee_shape != FlowValueShape::ArrayIsArrayFunction
+                    && let Some(poison) = env.active_global_poison()
+                {
+                    label = label.join(poison);
+                }
                 invalidate_heap_backed_flow_shapes(&mut value_stack);
                 invalidate_heap_backed_binding_flow_shapes(&mut binding_flow_shapes);
                 invalidate_nonprimitive_flow_shapes(&mut value_stack);
                 invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
                 let result_shape = if callee_shape == FlowValueShape::ArrayIsArrayFunction {
                     FlowValueShape::Primitive
-                } else if callee_returns_callable {
-                    FlowValueShape::Callable
                 } else {
-                    FlowValueShape::Unknown
+                    match callee_returns_callable {
+                        FactoryReturnKind::SummarizedCallable => FlowValueShape::Callable,
+                        FactoryReturnKind::UnsummarizedCallable => {
+                            FlowValueShape::UnsummarizedCallable
+                        }
+                        FactoryReturnKind::None => FlowValueShape::Unknown,
+                    }
                 };
                 let mut result =
                     fresh_shaped_flow_value(label.clone(), result_shape, &mut next_identity);
@@ -12623,15 +12786,24 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     match rhs.shape {
                         FlowValueShape::Primitive => FlowValueShape::Primitive,
                         FlowValueShape::Callable => FlowValueShape::Callable,
+                        FlowValueShape::UnsummarizedCallable
+                            if matches!(operator, AssignmentOperator::Assign) =>
+                        {
+                            FlowValueShape::UnsummarizedCallable
+                        }
                         _ => FlowValueShape::Unknown,
                     },
                 );
                 binding_flow_shapes.set_returns_callable(
                     *binding_id,
-                    matches!(operator, AssignmentOperator::Assign)
+                    if matches!(operator, AssignmentOperator::Assign)
                         && rhs.shape == FlowValueShape::Callable
-                        && rhs.returns_callable
-                        && !rhs.opaque_external,
+                        && !rhs.opaque_external
+                    {
+                        rhs.returns_callable
+                    } else {
+                        FactoryReturnKind::None
+                    },
                 );
                 if may_coerce {
                     invalidate_nonprimitive_flow_shapes(&mut value_stack);
@@ -13138,7 +13310,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     contained_cells: next_contained,
                     opaque_external: object.opaque_external,
                     is_global_root: object.is_global_root,
-                    returns_callable: false,
+                    returns_callable: FactoryReturnKind::None,
                 });
                 label
             }
@@ -13283,7 +13455,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                         contained_cells: next_contained,
                         opaque_external: lhs.opaque_external || rhs.opaque_external,
                         is_global_root: lhs.is_global_root,
-                        returns_callable: false,
+                        returns_callable: FactoryReturnKind::None,
                     });
                 } else {
                     let mut result = fresh_flow_value(label.clone(), &mut next_identity);
@@ -13333,8 +13505,11 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     *hit_limit |= child_hit_limit;
                     *max_depth = (*max_depth).max(child_depth.saturating_add(1));
                 }
-                let returns_callable =
-                    !*is_async && !*is_generator && function_body_always_returns_callable(body_ops);
+                let returns_callable = if !*is_async && !*is_generator {
+                    function_body_factory_return_kind(body_ops, child_captured_locals)
+                } else {
+                    FactoryReturnKind::None
+                };
                 let dst_cell = env.resolve(*binding_id);
                 bindings_changed |= env.join_label(*binding_id, &label);
                 for &cell in &captured_cells {
@@ -13394,8 +13569,11 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     *hit_limit |= child_hit_limit;
                     *max_depth = (*max_depth).max(child_depth.saturating_add(1));
                 }
-                let returns_callable =
-                    !*is_async && !*is_generator && function_body_always_returns_callable(body_ops);
+                let returns_callable = if !*is_async && !*is_generator {
+                    function_body_factory_return_kind(body_ops, child_captured_locals)
+                } else {
+                    FactoryReturnKind::None
+                };
                 let mut value = fresh_shaped_flow_value(
                     label.clone(),
                     FlowValueShape::Callable,
@@ -13482,10 +13660,17 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     .checked_add(1)
                     .ok_or(LoweringPipelineError::ValueStackUnderflow)?;
                 let inputs = pop_flow_values(&mut value_stack, count)?;
-                let label = join_flow_values(&inputs);
+                let mut label = join_flow_values(&inputs);
                 let callee = inputs.last();
                 let callee_shape = callee.map_or(FlowValueShape::Unknown, |callee| callee.shape);
                 let callee_opaque = callee.is_some_and(|callee| callee.opaque_external);
+                if !matches!(
+                    callee_shape,
+                    FlowValueShape::ArrayIsArrayFunction | FlowValueShape::EventEmitterConstructor
+                ) && let Some(poison) = env.active_global_poison()
+                {
+                    label = label.join(poison);
+                }
                 let arguments = &inputs[..inputs.len().saturating_sub(1)];
                 let mut construct_mutation_label = if callee_opaque {
                     env.program_label_ceiling.clone()
@@ -13651,7 +13836,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     join_flow_values(
                         &inputs
                             .iter()
-                            .filter(|value| value.shape != FlowValueShape::Callable)
+                            .filter(|value| !value.shape.is_callable_callback())
                             .cloned()
                             .collect::<Vec<_>>(),
                     )
@@ -13669,7 +13854,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     capability.as_str(),
                     "builtin:CryptoRandomBytes" | "builtin:CryptoRandomInt"
                 ) && inputs.len() >= 2
-                    && inputs[0].shape == FlowValueShape::Callable;
+                    && inputs[0].shape.is_callable_callback();
                 let mut result_label = if is_deferred_entropy_callback {
                     // Deferred entropy callbacks return `undefined` synchronously;
                     // `schedule_io_callback_with_label` labels the macrotask payload

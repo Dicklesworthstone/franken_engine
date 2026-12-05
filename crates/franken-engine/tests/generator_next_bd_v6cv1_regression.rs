@@ -466,6 +466,34 @@ fn callable_iterables_keep_their_actual_constructor_prototype_chain() {
 }
 
 #[test]
+fn callable_iterables_support_call_spread_grandparent_chains_and_reject_non_iterables() {
+    assert_eq!(
+        eval(
+            r#"
+            class GrandParent {}
+            GrandParent[Symbol.iterator] = function() {
+                return [this === Child ? 'gp' : 'wrong', 42].values();
+            };
+            class Parent extends GrandParent {}
+            class Child extends Parent {}
+            const collect = (...args) => args.join(':');
+            const viaArray = [...Child].join(':');
+            const viaCall = collect(...Child);
+            function plain() {}
+            let nonIterableErr = 'none';
+            try {
+                [...plain];
+            } catch (e) {
+                nonIterableErr = e.name;
+            }
+            viaArray + '|' + viaCall + '|' + nonIterableErr;
+            "#,
+        ),
+        "gp:42|gp:42|TypeError",
+    );
+}
+
+#[test]
 fn hook_created_generator_and_cached_methods_survive_collection() {
     let source = r#"
         let trace = '';

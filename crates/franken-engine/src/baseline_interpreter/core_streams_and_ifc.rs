@@ -7821,12 +7821,17 @@ impl InterpreterCore {
                     }
                     observe_pending(self, &mut dynamic_label)?;
                 }
-                // `[...g()]`: a generator object is its own iterator; drive it
-                // through the same protocol `for (x of g())` uses (bd-9vouw.3).
-                generator @ Value::Generator(_) => {
-                    let init = self.prepare_for_of_state(Some(module), &generator)?;
+                // `[...g()]`, `[...Child]`, `[...callable]`: generators,
+                // callable constructors/functions, and other object-like
+                // iterables drive through the same @@iterator protocol
+                // `for (x of iterable)` uses, preserving constructor prototype
+                // chains (`class Child extends Parent`) and IFC labels
+                // (bd-9vouw.3).
+                iterable if iterable.is_object_like() => {
+                    let init = self.prepare_for_of_state(Some(module), &iterable)?;
+                    observe_pending(self, &mut dynamic_label)?;
                     let iterator =
-                        self.init_iterator_from_state(generator, init, IterationKind::ArraySpread)?;
+                        self.init_iterator_from_state(iterable, init, IterationKind::ArraySpread)?;
                     while let Some(value) =
                         self.advance_for_of_iterator(Some(module), iterator.clone())?
                     {
@@ -7851,6 +7856,14 @@ impl InterpreterCore {
 
         self.json_release_temporary(transaction_temporary_bytes);
         if let Err(error) = mutation_result {
+            if let Some(dyn_label) = dynamic_label {
+                let merged = self
+                    .pending_hostcall_result_label
+                    .as_ref()
+                    .unwrap_or(&Label::Public)
+                    .join(&dyn_label);
+                let _ = self.replace_pending_hostcall_result_label(Some(merged));
+            }
             self.mutate_heap(|heap| {
                 if let Some(target) = heap.get_mut(heap_index) {
                     *target = array_snapshot;

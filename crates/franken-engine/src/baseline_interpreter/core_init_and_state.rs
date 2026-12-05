@@ -311,7 +311,7 @@ impl InterpreterCore {
                 self.heap.get(global.0 as usize).is_some_and(|object| {
                     !object.is_import_meta
                         && !object.is_array
-                        && object.primitive_value.is_none()
+                        && object.primitive_value().is_none()
                         && object.array_buffer.is_none()
                         && object.typed_array.is_none()
                         && object.data_view.is_none()
@@ -375,7 +375,7 @@ impl InterpreterCore {
             && let Some(object) = self.heap.get(global.0 as usize)
             && !object.is_import_meta
             && !object.is_array
-            && object.primitive_value.is_none()
+            && object.primitive_value().is_none()
             && object.array_buffer.is_none()
             && object.typed_array.is_none()
             && object.data_view.is_none()
@@ -385,7 +385,7 @@ impl InterpreterCore {
             && !matches!(value, Value::Accessor { .. })
         {
             let value = value.clone();
-            let label = if object.property_labels.is_empty() {
+            let label = if object.property_labels_is_empty() {
                 Label::Public
             } else {
                 object
@@ -470,13 +470,13 @@ impl InterpreterCore {
                 if object.is_import_meta
                     || object.is_array
                     || object.is_frozen
-                    || object.primitive_value.is_some()
+                    || object.primitive_value().is_some()
                     || object.array_buffer.is_some()
                     || object.typed_array.is_some()
                     || object.data_view.is_some()
                     || object.brand() == Some(PROXY_TYPE_TAG)
                     || object.properties.exact_len() != object.properties.len()
-                    || !object.property_labels.is_empty()
+                    || !object.property_labels_is_empty()
                 {
                     return None;
                 }
@@ -903,7 +903,7 @@ impl InterpreterCore {
                 && let Some(stored_label) = self.heap.get(global.0 as usize).and_then(|object| {
                     if object.is_import_meta
                         || object.is_array
-                        || object.primitive_value.is_some()
+                        || object.primitive_value().is_some()
                         || object.array_buffer.is_some()
                         || object.typed_array.is_some()
                         || object.data_view.is_some()
@@ -917,7 +917,7 @@ impl InterpreterCore {
                         return None;
                     }
                     if self.active_inline_callback_context_label.is_some() {
-                        Some(if object.property_labels.is_empty() {
+                        Some(if object.property_labels_is_empty() {
                             Label::Public
                         } else {
                             object
@@ -5185,7 +5185,7 @@ impl InterpreterCore {
                 .get(key)
                 .map_or(0, |value| Self::estimate_property_entry_bytes(key, value))
         }))
-        .saturating_add(Self::estimate_brand_bytes(object.brand.as_deref()));
+        .saturating_add(Self::estimate_brand_bytes(object.brand_js_string()));
         let scalar_property_bytes = |key: &str| {
             MEMORY_ESTIMATE_MAP_ENTRY_BYTES
                 .saturating_add(Self::estimate_string_bytes(key).saturating_mul(2))
@@ -5258,7 +5258,7 @@ impl InterpreterCore {
             for (key, value) in property_updates {
                 object.properties.insert(key.to_string(), value);
             }
-            object.brand = Some(Box::new(tls_brand));
+            object.set_brand(tls_brand);
             if initial_tls_metadata {
                 object.prototype = Some(prototype);
             }
@@ -11637,7 +11637,7 @@ impl InterpreterCore {
                 .properties
                 .insert((*key).to_string(), value.clone());
         }
-        projected_object.brand = Some(Box::new(JsString::from("Writable")));
+        projected_object.set_brand(JsString::from("Writable"));
         let object_bytes = Self::estimate_heap_object_bytes(&projected_object);
         let state_bytes = Self::estimate_writable_state_bytes(&state);
         let requested_bytes = self
@@ -11765,7 +11765,7 @@ impl InterpreterCore {
                 .properties
                 .insert((*key).to_string(), value.clone());
         }
-        projected_object.brand = Some(Box::new(JsString::from(brand)));
+        projected_object.set_brand(JsString::from(brand));
         let readable_bytes = Self::estimate_readable_from_state_bytes(&readable_state);
         let writable_bytes = Self::estimate_writable_state_bytes(&writable_state);
         let object_bytes = Self::estimate_heap_object_bytes(&projected_object);
@@ -11937,7 +11937,7 @@ impl InterpreterCore {
                 .properties
                 .insert((*key).to_string(), value.clone());
         }
-        projected_object.brand = Some(Box::new(JsString::from(brand)));
+        projected_object.set_brand(JsString::from(brand));
         let readable_bytes = Self::estimate_readable_from_state_bytes(&readable_state);
         let writable_bytes = Self::estimate_writable_state_bytes(&writable_state);
         let object_bytes = Self::estimate_heap_object_bytes(&projected_object);

@@ -23,7 +23,7 @@ impl InterpreterCore {
                 .properties
                 .insert((*key).to_string(), value.clone());
         }
-        projected_object.brand = Some(Box::new(JsString::from(READABLE_BRAND)));
+        projected_object.set_brand(JsString::from(READABLE_BRAND));
         let object_bytes = Self::estimate_heap_object_bytes(&projected_object);
         let requested_bytes = self
             .estimated_memory_bytes
@@ -9370,17 +9370,17 @@ impl InterpreterCore {
                 for property_value in object.properties.all_data_values() {
                     Self::queue_object_id_from_value(property_value, &mut frontier, &mut queued);
                 }
-                if let Some(storage) = object.collection_storage.as_deref() {
+                if let Some(storage) = object.collection_storage() {
                     Self::queue_object_id_from_value(
-                        &Value::Object(*storage),
+                        &Value::Object(storage),
                         &mut frontier,
                         &mut queued,
                     );
                 }
-                if let Some(target) = object.weak_ref_target.as_deref() {
+                if let Some(target) = object.weak_ref_target() {
                     Self::queue_object_id_from_value(&target.value, &mut frontier, &mut queued);
                 }
-                if let Some(slots) = object.host_slots.as_deref() {
+                if let Some(slots) = object.host_slots() {
                     match slots {
                         HostObjectSlots::LegacyClientRequest(req) => {
                             Self::queue_object_id_from_value(
@@ -10878,7 +10878,10 @@ impl InterpreterCore {
                     continue;
                 }
                 let entry_bytes = Self::estimate_property_attributes_entry_bytes(key);
-                if object.property_attributes.contains_key(key) {
+                if object
+                    .property_attributes()
+                    .is_some_and(|attrs| attrs.contains_key(key))
+                {
                     prev_total = prev_total.saturating_add(entry_bytes);
                 }
                 if !is_default {
@@ -10892,7 +10895,7 @@ impl InterpreterCore {
         }
         self.apply_memory_component_delta(previous_bytes, next_bytes)?;
         self.mutate_heap(|heap| {
-            let attributes_map = &mut heap[heap_index].property_attributes;
+            let attributes_map = heap[heap_index].property_attributes_mut();
             for key in keys {
                 if is_default {
                     attributes_map.remove(key);
@@ -15392,10 +15395,10 @@ impl InterpreterCore {
             )?;
             visited.insert((object_id, snapshot_lookup, follow_prototype));
             if object.brand() == Some(PROXY_TYPE_TAG)
-                || !object.private_elements.is_empty()
-                || object.primitive_value.is_some()
-                || object.blob.is_some()
-                || object.regexp.is_some()
+                || !object.private_elements_is_empty()
+                || object.primitive_value().is_some()
+                || object.blob().is_some()
+                || object.regexp().is_some()
                 || self.weakmap_storage.contains_key(&object_id)
             {
                 // These payloads are not ordinary labeled property edges.
@@ -15416,7 +15419,12 @@ impl InterpreterCore {
                         .get(&object_id)
                         .map(CryptoObjectState::lifecycle_label),
                 )
-                .chain(object.property_labels.values_unordered())
+                .chain(
+                    object
+                        .property_labels()
+                        .into_iter()
+                        .flat_map(OrderedStringMap::values_unordered),
+                )
             {
                 self.check_temporary_memory_budget(
                     temporary_bytes
@@ -15425,14 +15433,16 @@ impl InterpreterCore {
                 )?;
                 label = self.join_owned_label_with_temporary_budget(label, candidate)?;
             }
-            for (_, property) in object.property_labels.baseline_symbol_properties() {
-                if let BaselineSymbolProperty::Data(candidate) = property {
-                    self.check_temporary_memory_budget(
-                        temporary_bytes
-                            .saturating_add(Self::estimate_label_bytes(&label))
-                            .saturating_add(Self::estimate_label_bytes(candidate)),
-                    )?;
-                    label = self.join_owned_label_with_temporary_budget(label, candidate)?;
+            if let Some(labels) = object.property_labels() {
+                for (_, property) in labels.baseline_symbol_properties() {
+                    if let BaselineSymbolProperty::Data(candidate) = property {
+                        self.check_temporary_memory_budget(
+                            temporary_bytes
+                                .saturating_add(Self::estimate_label_bytes(&label))
+                                .saturating_add(Self::estimate_label_bytes(candidate)),
+                        )?;
+                        label = self.join_owned_label_with_temporary_budget(label, candidate)?;
+                    }
                 }
             }
             let mut opaque = false;

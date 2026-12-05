@@ -64,7 +64,7 @@ impl InterpreterCore {
         let Some(object) = self.heap.get(id.0 as usize) else {
             return false;
         };
-        if object.brand() != Some("RegExp") || object.regexp.is_none() {
+        if object.brand() != Some("RegExp") || object.regexp().is_none() {
             return false;
         }
         // The search matcher skips the reset/restore writes. They are only
@@ -96,7 +96,7 @@ impl InterpreterCore {
                 .heap
                 .get(prototype.0 as usize)
                 .is_some_and(|prototype| {
-                    prototype.deleted_virtual_keys.is_empty()
+                    prototype.deleted_virtual_keys_is_empty()
                         && !prototype.contains_own_runtime_property(&RuntimePropertyKey::Symbol(
                             WellKnownSymbol::Match.id(),
                         ))
@@ -124,7 +124,7 @@ impl InterpreterCore {
         };
         // Even a descriptor with unchanged identity may carry confidential
         // provenance. Let the ordinary property read observe that metadata.
-        if !object.property_labels.is_empty()
+        if !object.property_labels_is_empty()
             || self
                 .object_mutation_labels
                 .get(&backing)

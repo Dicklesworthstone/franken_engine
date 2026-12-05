@@ -1506,7 +1506,7 @@ impl InterpreterCore {
             .heap
             .get(id.0 as usize)
             .ok_or(InterpreterError::ObjectNotFound { id: id.0 })?;
-        let boxed = match object.primitive_value.as_deref() {
+        let boxed = match object.primitive_value() {
             Some(Value::Int(_) | Value::Float(_)) => Some("BoxedNumber"),
             Some(Value::Str(_)) => Some("BoxedString"),
             Some(Value::Bool(_)) => Some("BoxedBoolean"),
@@ -2403,7 +2403,7 @@ impl InterpreterCore {
         let native = match kind.as_str() {
             "Map" => self.collection_storage_id(id, "Map").is_some(),
             "Set" => self.collection_storage_id(id, "Set").is_some(),
-            "Date" => object.date_value.is_some(),
+            "Date" => object.has_date_value(),
             "RegExp"
             | "WeakMap"
             | "WeakSet"

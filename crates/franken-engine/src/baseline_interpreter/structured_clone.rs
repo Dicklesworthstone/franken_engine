@@ -522,8 +522,8 @@ impl InterpreterCore {
             .array_buffer
             .as_ref()
             .and_then(|backing| backing.max_byte_length);
-        let primitive = object.primitive_value.as_deref().cloned();
-        let blob = object.blob.is_some();
+        let primitive = object.primitive_value().cloned();
+        let blob = object.blob().is_some();
 
         if detached || out_of_bounds {
             return Err(
@@ -1196,8 +1196,8 @@ mod resource_tests {
                 panic!("Blob clone must remain an object");
             };
             assert_ne!(clone, source);
-            let original = core.heap[source.0 as usize].blob.as_deref().unwrap();
-            let copied = core.heap[clone.0 as usize].blob.as_deref().unwrap();
+            let original = core.heap[source.0 as usize].blob().unwrap();
+            let copied = core.heap[clone.0 as usize].blob().unwrap();
             assert_eq!(copied.bytes, payload);
             assert_eq!(copied.content_type, "application/x-test");
             assert_eq!(original.bytes, payload);
@@ -1232,7 +1232,7 @@ mod resource_tests {
         ));
         assert_eq!(core.heap_size(), heap_before);
         assert_eq!(
-            core.heap[source.0 as usize].blob.as_deref().unwrap().bytes,
+            core.heap[source.0 as usize].blob().unwrap().bytes,
             vec![0xA5; 1024]
         );
         assert!(core.pending_exception.is_none());
@@ -1344,7 +1344,7 @@ mod resource_tests {
             Some(Label::Secret)
         );
         assert_eq!(
-            core.heap[clone.0 as usize].blob.as_deref().unwrap().bytes,
+            core.heap[clone.0 as usize].blob().unwrap().bytes,
             [0, 255, 65]
         );
         assert_eq!(core.json_parse_temporary_bytes, 0);

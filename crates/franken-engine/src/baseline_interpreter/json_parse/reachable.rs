@@ -331,10 +331,10 @@ impl InterpreterCore {
         // Moving builtin data out of guest properties must not hide its
         // contents from either confidentiality walk. Follow the same heap
         // edge explicitly, without invoking guest getters or Proxy traps.
-        if let Some(storage) = heap_object.collection_storage.as_deref() {
-            visit(ReachableNode::Object(*storage))?;
+        if let Some(storage) = heap_object.collection_storage() {
+            visit(ReachableNode::Object(storage))?;
         }
-        if let Some(target) = heap_object.weak_ref_target.as_deref()
+        if let Some(target) = heap_object.weak_ref_target()
             && let Value::Object(child) = &target.value
         {
             visit(ReachableNode::Object(*child))?;
@@ -590,13 +590,14 @@ impl InterpreterCore {
                         )
                         .chain(
                             heap_object
-                                .and_then(|object| object.weak_ref_target.as_deref())
+                                .and_then(HeapObject::weak_ref_target)
                                 .map(|target| &target.label),
                         )
                         .chain(
                             heap_object
+                                .and_then(HeapObject::property_labels)
                                 .into_iter()
-                                .flat_map(|object| object.property_labels.all_data_values()),
+                                .flat_map(OrderedStringMap::all_data_values),
                         )
                         .chain(
                             matches!(edges, ReachableEdges::Inspect)

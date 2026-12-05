@@ -33,7 +33,7 @@ impl InterpreterCore {
         };
         if !object.is_array
             || object.typed_array.is_some()
-            || object.primitive_value.is_some()
+            || object.primitive_value().is_some()
             || length <= (object.properties.len() as u64).saturating_mul(8)
         {
             return Ok(None);
@@ -100,7 +100,7 @@ impl InterpreterCore {
             && self
                 .heap
                 .get(id.0 as usize)
-                .is_some_and(|object| object.property_labels.exact_is_empty())
+                .is_some_and(HeapObject::property_labels_exact_empty)
     }
 
     fn sparse_sort_plain_prototypes(&mut self, array: ObjectId) -> Result<bool, InterpreterError> {
@@ -121,7 +121,7 @@ impl InterpreterCore {
             };
             if object.properties.has_index_keys()
                 || object.typed_array.is_some()
-                || object.primitive_value.is_some()
+                || object.primitive_value().is_some()
             {
                 return Ok(false);
             }

@@ -136,7 +136,7 @@ impl InterpreterCore {
                     Value::Str(_) => {
                         NativeFormValue::Text(self.form_snapshot_string(value, scratch)?)
                     }
-                    Value::Object(blob) if self.heap[blob.0 as usize].blob.is_some() => {
+                    Value::Object(blob) if self.heap[blob.0 as usize].blob().is_some() => {
                         let filename = self.form_snapshot_property(row, "2")?;
                         NativeFormValue::File {
                             blob,

@@ -1475,7 +1475,7 @@ impl InterpreterCore {
         let proto_ok = self.heap.get(prototype.0 as usize).is_some_and(|p| {
             !p.is_derived_constructor
                 && !p.is_default_derived_constructor
-                && p.class_fields.is_none()
+                && p.class_fields().is_none()
                 && p.prototype.is_none()
                 && !p.is_null_prototype
                 && p.brand().is_none()
@@ -1523,7 +1523,7 @@ impl InterpreterCore {
             }
             let obj = self.heap.get(current.0 as usize)?;
             if obj.is_import_meta
-                || obj.primitive_value.is_some()
+                || obj.primitive_value().is_some()
                 || obj.array_buffer.is_some()
                 || obj.typed_array.is_some()
                 || obj.data_view.is_some()
@@ -1536,11 +1536,11 @@ impl InterpreterCore {
                     || obj.is_frozen
                     || !obj.extensible()
                     || obj.properties.exact_len() != obj.properties.len()
-                    || !obj.property_labels.exact_is_empty()
+                    || !obj.property_labels_exact_empty()
                 {
                     return None;
                 }
-                if !obj.property_attributes.values().all(|attrs| attrs.writable) {
+                if !obj.all_property_attributes_writable() {
                     return None;
                 }
             } else if obj.properties.has_index_keys()
@@ -4115,7 +4115,7 @@ impl InterpreterCore {
                             && !obj.is_frozen
                             && obj.extensible()
                             && !obj.is_import_meta
-                            && obj.primitive_value.is_none()
+                            && obj.primitive_value().is_none()
                             && obj.typed_array.is_none()
                             && obj.array_buffer.is_none()
                             && obj.data_view.is_none()
@@ -4175,8 +4175,8 @@ impl InterpreterCore {
                                     && !meta.contains_own_key(key_utf8)
                             })
                             && self.heap.value.get(oid.0 as usize).is_some_and(|obj| {
-                                obj.property_attributes.is_empty()
-                                    && obj.property_labels.exact_is_empty()
+                                obj.property_attributes_is_empty()
+                                    && obj.property_labels_exact_empty()
                             });
                         if !self.heap.value.insert_plain_property_with_delta(
                             oid.0 as usize,

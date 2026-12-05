@@ -1177,7 +1177,9 @@ impl InterpreterCore {
         )?;
         let mut projected = previous.clone();
         projected.properties.insert("prototype".into(), value);
-        projected.property_labels.insert("prototype".into(), label);
+        projected
+            .property_labels_mut()
+            .insert("prototype".into(), label);
         self.apply_memory_component_delta(
             previous_bytes,
             Self::estimate_heap_object_bytes(&projected),

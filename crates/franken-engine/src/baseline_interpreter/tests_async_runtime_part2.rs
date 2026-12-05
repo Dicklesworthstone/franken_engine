@@ -9727,7 +9727,7 @@ fn stream_emission_drives_data_then_end_and_clears_listeners_bd_3894s() {
     let obj_id = core.mutate_heap(|h| {
         let id = ObjectId(h.len() as u32);
         let mut obj = HeapObject::new();
-        obj.brand = Some(Box::new(JsString::from("IncomingMessage")));
+        obj.set_brand(JsString::from("IncomingMessage"));
         obj.properties
             .insert("body".to_string(), Value::str("chunk-bytes"));
         h.push(obj);
@@ -11874,7 +11874,10 @@ fn property_label_delete_serde_and_budget_are_accounted_bd_ojvo1() {
         .expect("labeled heap object should serialize");
     let decoded: HeapObject =
         serde_json::from_slice(&wire).expect("labeled heap object should deserialize");
-    assert_eq!(decoded.property_labels.get("data"), Some(&Label::Secret));
+    assert_eq!(
+        decoded.property_labels().and_then(|labels| labels.get("data")),
+        Some(&Label::Secret)
+    );
 
     assert!(core.remove_object_property(object, "data").unwrap());
     assert_eq!(

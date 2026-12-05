@@ -7640,7 +7640,7 @@ fn emitter_on_registers_listeners_in_order_and_returns_receiver_bd_3894s() {
     let target_id = core.mutate_heap(|h| {
         let id = ObjectId(h.len() as u32);
         let mut obj = HeapObject::new();
-        obj.brand = Some(Box::new(JsString::from("IncomingMessage")));
+        obj.set_brand(JsString::from("IncomingMessage"));
         h.push(obj);
         id
     });
@@ -11415,7 +11415,7 @@ fn readable_from_precharges_fixed_state_before_heap_side_effects_bd_fw7zd() {
     for (key, value) in properties {
         projected_object.properties.insert(key.to_string(), value);
     }
-    projected_object.brand = Some(Box::new(JsString::from(READABLE_BRAND)));
+    projected_object.set_brand(JsString::from(READABLE_BRAND));
     let object_bytes = InterpreterCore::estimate_heap_object_bytes(&projected_object);
     core.config.max_total_memory_bytes = baseline_bytes
         .saturating_add(state_bytes)

@@ -3418,34 +3418,7 @@ impl InterpreterCore {
     }
 
     pub(super) fn estimate_execution_seed_heap_object_bytes(object: &HeapObject) -> u64 {
-        Self::estimate_execution_seed_ordered_value_map_bytes(&object.properties)
-            .saturating_add(Self::estimate_execution_seed_ordered_label_map_bytes(
-                &object.property_labels,
-            ))
-            .saturating_add(
-                object
-                    .date_value
-                    .as_ref()
-                    .map_or(0, |_| std::mem::size_of::<Float64>() as u64),
-            )
-            .saturating_add(
-                object
-                    .collection_storage
-                    .as_ref()
-                    .map_or(0, |_| std::mem::size_of::<ObjectId>() as u64),
-            )
-            .saturating_add(
-                object
-                    .weak_ref_target
-                    .as_deref()
-                    .map_or(0, Self::estimate_weak_ref_target_bytes),
-            )
-            .saturating_add(
-                object
-                    .host_slots
-                    .as_deref()
-                    .map_or(0, Self::estimate_host_object_slots_bytes),
-            )
+        let base = Self::estimate_execution_seed_ordered_value_map_bytes(&object.properties)
             .saturating_add(
                 object
                     .array_buffer
@@ -3456,50 +3429,67 @@ impl InterpreterCore {
                             .saturating_add(Self::estimate_label_bytes(&backing.label))
                     })
                     .unwrap_or(0),
-            )
-            .saturating_add(
-                object
-                    .derived_constructor_parent
-                    .as_deref()
-                    .map(Self::estimate_execution_seed_value_bytes)
-                    .unwrap_or(0),
-            )
-            .saturating_add(
-                object
-                    .class_fields
-                    .as_deref()
-                    .map(Self::estimate_execution_seed_value_bytes)
-                    .unwrap_or(0),
-            )
-            .saturating_add(
-                object
-                    .primitive_value
-                    .as_deref()
-                    .map(Self::estimate_execution_seed_value_bytes)
-                    .unwrap_or(0),
-            )
-            .saturating_add(Self::saturating_sum(object.private_elements.values().map(
-                |element| {
-                    MEMORY_ESTIMATE_MAP_ENTRY_BYTES.saturating_add(Self::saturating_sum(
-                        element
-                            .values()
-                            .map(Self::estimate_execution_seed_value_bytes),
-                    ))
-                },
-            )))
-            .saturating_add(
-                object
-                    .derived_constructor_parent_label
-                    .as_deref()
-                    .map(Self::estimate_label_bytes)
-                    .unwrap_or(0),
-            )
-            .saturating_add(Self::saturating_sum(
-                object
-                    .deleted_virtual_keys
-                    .iter()
-                    .map(Self::estimate_property_attributes_entry_bytes),
-            ))
+            );
+        base.saturating_add(
+            object
+                .property_labels()
+                .map_or(0, Self::estimate_execution_seed_ordered_label_map_bytes),
+        )
+        .saturating_add(
+            object
+                .has_date_value()
+                .then_some(std::mem::size_of::<Float64>() as u64)
+                .unwrap_or(0),
+        )
+        .saturating_add(
+            object
+                .collection_storage()
+                .map_or(0, |_| std::mem::size_of::<ObjectId>() as u64),
+        )
+        .saturating_add(
+            object
+                .weak_ref_target()
+                .map_or(0, Self::estimate_weak_ref_target_bytes),
+        )
+        .saturating_add(
+            object
+                .host_slots()
+                .map_or(0, Self::estimate_host_object_slots_bytes),
+        )
+        .saturating_add(
+            object
+                .derived_constructor_parent()
+                .map(Self::estimate_execution_seed_value_bytes)
+                .unwrap_or(0),
+        )
+        .saturating_add(
+            object
+                .class_fields()
+                .map(Self::estimate_execution_seed_value_bytes)
+                .unwrap_or(0),
+        )
+        .saturating_add(
+            object
+                .primitive_value()
+                .map(Self::estimate_execution_seed_value_bytes)
+                .unwrap_or(0),
+        )
+        .saturating_add(object.private_elements().map_or(0, |elements| {
+            Self::saturating_sum(elements.values().map(|element| {
+                MEMORY_ESTIMATE_MAP_ENTRY_BYTES.saturating_add(Self::saturating_sum(
+                    element
+                        .values()
+                        .map(Self::estimate_execution_seed_value_bytes),
+                ))
+            }))
+        }))
+        .saturating_add(
+            object
+                .derived_constructor_parent_label()
+                .map(Self::estimate_label_bytes)
+                .unwrap_or(0),
+        )
+        .saturating_add(object.estimate_deleted_virtual_keys_bytes())
     }
 
     pub(super) fn estimate_execution_seed_snapshot_bytes(&self) -> u64 {
@@ -5271,27 +5261,24 @@ impl InterpreterCore {
         } else {
             Self::estimate_ordered_property_map_bytes(&object.properties)
         };
-        let property_labels = if object.property_labels.exact_is_empty()
-            && object
-                .property_labels
-                .baseline_symbol_properties()
-                .next()
-                .is_none()
-        {
-            0
-        } else {
-            Self::estimate_execution_seed_ordered_label_map_bytes(&object.property_labels)
-        };
-        let property_attributes = if object.property_attributes.is_empty() {
-            0
-        } else {
-            Self::saturating_sum(
-                object
-                    .property_attributes
-                    .keys()
-                    .map(Self::estimate_property_attributes_entry_bytes),
-            )
-        };
+        let property_labels = object.property_labels().map_or(0, |labels| {
+            if labels.exact_is_empty() && labels.baseline_symbol_properties().next().is_none() {
+                0
+            } else {
+                Self::estimate_execution_seed_ordered_label_map_bytes(labels)
+            }
+        });
+        let property_attributes = object.property_attributes().map_or(0, |attrs| {
+            if attrs.is_empty() {
+                0
+            } else {
+                Self::saturating_sum(
+                    attrs
+                        .keys()
+                        .map(Self::estimate_property_attributes_entry_bytes),
+                )
+            }
+        });
         let array_buffer_bytes = object
             .array_buffer
             .as_ref()
@@ -5313,14 +5300,12 @@ impl InterpreterCore {
             .map(|_| MEMORY_ESTIMATE_DATA_VIEW_BYTES)
             .unwrap_or(0);
         let blob_bytes = object
-            .blob
-            .as_ref()
+            .blob()
             .map(|blob| (blob.bytes.len() as u64).saturating_add(blob.content_type.len() as u64))
             .unwrap_or(0)
             .saturating_add(
                 object
-                    .regexp
-                    .as_ref()
+                    .regexp()
                     .map_or(0, |slots| (slots.source.len() + slots.flags.len()) as u64),
             );
         MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES
@@ -5329,26 +5314,23 @@ impl InterpreterCore {
             .saturating_add(property_attributes)
             .saturating_add(
                 object
-                    .date_value
-                    .as_ref()
-                    .map_or(0, |_| std::mem::size_of::<Float64>() as u64),
+                    .has_date_value()
+                    .then_some(std::mem::size_of::<Float64>() as u64)
+                    .unwrap_or(0),
             )
             .saturating_add(
                 object
-                    .collection_storage
-                    .as_ref()
+                    .collection_storage()
                     .map_or(0, |_| std::mem::size_of::<ObjectId>() as u64),
             )
             .saturating_add(
                 object
-                    .weak_ref_target
-                    .as_deref()
+                    .weak_ref_target()
                     .map_or(0, Self::estimate_weak_ref_target_bytes),
             )
             .saturating_add(
                 object
-                    .host_slots
-                    .as_deref()
+                    .host_slots()
                     .map_or(0, Self::estimate_host_object_slots_bytes),
             )
             .saturating_add(array_buffer_bytes)
@@ -5357,45 +5339,33 @@ impl InterpreterCore {
             .saturating_add(blob_bytes)
             .saturating_add(
                 object
-                    .derived_constructor_parent
-                    .as_deref()
+                    .derived_constructor_parent()
                     .map(Self::estimate_value_bytes)
                     .unwrap_or(0),
             )
             .saturating_add(
                 object
-                    .class_fields
-                    .as_deref()
+                    .class_fields()
                     .map(Self::estimate_value_bytes)
                     .unwrap_or(0),
             )
             .saturating_add(
                 object
-                    .primitive_value
-                    .as_deref()
+                    .primitive_value()
                     .map(Self::estimate_value_bytes)
                     .unwrap_or(0),
             )
-            .saturating_add(Self::estimate_brand_bytes(object.brand.as_deref()))
-            .saturating_add(Self::saturating_sum(
-                object
-                    .private_elements
-                    .values()
-                    .map(Self::estimate_private_element_bytes),
-            ))
+            .saturating_add(Self::estimate_brand_bytes(object.brand_js_string()))
+            .saturating_add(object.private_elements().map_or(0, |elements| {
+                Self::saturating_sum(elements.values().map(Self::estimate_private_element_bytes))
+            }))
             .saturating_add(
                 object
-                    .derived_constructor_parent_label
-                    .as_deref()
+                    .derived_constructor_parent_label()
                     .map(Self::estimate_label_bytes)
                     .unwrap_or(0),
             )
-            .saturating_add(Self::saturating_sum(
-                object
-                    .deleted_virtual_keys
-                    .iter()
-                    .map(Self::estimate_property_attributes_entry_bytes),
-            ))
+            .saturating_add(object.estimate_deleted_virtual_keys_bytes())
     }
 
     /// Footprint of one [[PrivateElements]] entry.
@@ -7147,7 +7117,7 @@ impl InterpreterCore {
 
         let mut object = HeapObject::new();
         object.prototype = Some(prototype);
-        object.brand = Some(Box::new(JsString::from(constructor)));
+        object.set_brand(JsString::from(constructor));
         object
             .properties
             .insert("byteLength".to_string(), Value::Int(byte_length_i64));
@@ -7291,7 +7261,7 @@ impl InterpreterCore {
 
         let mut object = HeapObject::new();
         object.prototype = prototype;
-        object.brand = Some(Box::new(JsString::from(kind.type_name())));
+        object.set_brand(JsString::from(kind.type_name()));
         object
             .properties
             .insert("length".to_string(), Value::Int(length_i64));
@@ -7417,14 +7387,14 @@ impl InterpreterCore {
         // caller-declared live temporary. Only after it succeeds are either
         // heap object and the backing Vec published.
         let mut buffer_object = HeapObject::new();
-        buffer_object.brand = Some(Box::new(JsString::from("ArrayBuffer")));
+        buffer_object.set_brand(JsString::from("ArrayBuffer"));
         buffer_object.prototype = Some(buffer_prototype);
         buffer_object
             .properties
             .insert("byteLength".to_string(), Value::Int(byte_length_i64));
 
         let mut view_object = HeapObject::new();
-        view_object.brand = Some(Box::new(JsString::from("Uint8Array")));
+        view_object.set_brand(JsString::from("Uint8Array"));
         view_object.prototype = Some(view_prototype);
         view_object
             .properties
@@ -7868,7 +7838,7 @@ impl InterpreterCore {
 
         let mut object = HeapObject::new();
         object.prototype = Some(prototype);
-        object.brand = Some(Box::new(JsString::from("DataView")));
+        object.set_brand(JsString::from("DataView"));
         object
             .properties
             .insert("buffer".to_string(), Value::Object(buffer));
@@ -8267,7 +8237,10 @@ impl InterpreterCore {
             .get(heap_index)
             .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?;
         let entry_bytes = Self::estimate_property_attributes_entry_bytes(key);
-        let previous_bytes = if object.property_attributes.contains_key(key) {
+        let previous_bytes = if object
+            .property_attributes()
+            .is_some_and(|attrs| attrs.contains_key(key))
+        {
             entry_bytes
         } else {
             0
@@ -8283,11 +8256,16 @@ impl InterpreterCore {
         self.apply_memory_component_delta(previous_bytes, next_bytes)?;
         let stored_key = key.clone();
         self.mutate_heap(|heap| {
-            let attributes_map = &mut heap[heap_index].property_attributes;
             if attributes == PropertyAttributes::DEFAULT {
-                attributes_map.remove(&stored_key);
+                if !heap[heap_index].property_attributes_is_empty() {
+                    heap[heap_index]
+                        .property_attributes_mut()
+                        .remove(&stored_key);
+                }
             } else {
-                attributes_map.insert(stored_key, attributes);
+                heap[heap_index]
+                    .property_attributes_mut()
+                    .insert(stored_key, attributes);
             }
         });
         if !attributes.writable
@@ -8324,32 +8302,36 @@ impl InterpreterCore {
         // below: two walks of the label map and a heap write of nothing.
         if matches!(label, Label::Public)
             && match key {
-                RuntimePropertyKey::String(key) => current.property_labels.get_exact(key).is_none(),
-                RuntimePropertyKey::Symbol(symbol) => current
-                    .property_labels
-                    .baseline_symbol_property(core_symbol_id(*symbol))
-                    .is_none(),
+                RuntimePropertyKey::String(key) => current
+                    .property_labels()
+                    .is_none_or(|labels| labels.get_exact(key).is_none()),
+                RuntimePropertyKey::Symbol(symbol) => current.property_labels().is_none_or(|labels| {
+                    labels
+                        .baseline_symbol_property(core_symbol_id(*symbol))
+                        .is_none()
+                }),
             }
         {
             return Ok(());
         }
-        let previous_bytes =
-            Self::estimate_execution_seed_ordered_label_map_bytes(&current.property_labels);
+        let previous_bytes = current
+            .property_labels()
+            .map_or(0, Self::estimate_execution_seed_ordered_label_map_bytes);
         if matches!(label, Label::Public) {
             let key = key.clone();
             self.mutate_heap(|heap| match key {
                 RuntimePropertyKey::String(key) => {
-                    heap[heap_index].property_labels.remove_exact(&key);
+                    heap[heap_index].property_labels_mut().remove_exact(&key);
                 }
                 RuntimePropertyKey::Symbol(symbol) => {
                     heap[heap_index]
-                        .property_labels
+                        .property_labels_mut()
                         .remove_baseline_symbol_property(core_symbol_id(symbol));
                 }
             });
-            let next_bytes = Self::estimate_execution_seed_ordered_label_map_bytes(
-                &self.heap[heap_index].property_labels,
-            );
+            let next_bytes = self.heap[heap_index]
+                .property_labels()
+                .map_or(0, Self::estimate_execution_seed_ordered_label_map_bytes);
             self.estimated_memory_bytes = self
                 .estimated_memory_bytes
                 .saturating_sub(previous_bytes)
@@ -8357,7 +8339,7 @@ impl InterpreterCore {
             return Ok(());
         }
         self.check_temporary_memory_budget(previous_bytes)?;
-        let mut projected = current.property_labels.clone();
+        let mut projected = current.property_labels().cloned().unwrap_or_default();
         match key {
             RuntimePropertyKey::String(key) => {
                 projected.insert_exact(key.clone(), label.clone());
@@ -8373,7 +8355,7 @@ impl InterpreterCore {
         let next_bytes = Self::estimate_execution_seed_ordered_label_map_bytes(&projected);
         self.check_temporary_memory_budget(next_bytes)?;
         self.apply_memory_component_delta(previous_bytes, next_bytes)?;
-        self.mutate_heap(|heap| heap[heap_index].property_labels = projected);
+        self.mutate_heap(|heap| heap[heap_index].set_property_labels(projected));
         Ok(())
     }
 
@@ -8412,13 +8394,13 @@ impl InterpreterCore {
         };
         match key {
             RuntimePropertyKey::String(key) => object
-                .property_labels
-                .get_exact(key)
+                .property_labels()
+                .and_then(|labels| labels.get_exact(key))
                 .cloned()
                 .unwrap_or(Label::Public),
             RuntimePropertyKey::Symbol(symbol) => object
-                .property_labels
-                .baseline_symbol_property(core_symbol_id(*symbol))
+                .property_labels()
+                .and_then(|labels| labels.baseline_symbol_property(core_symbol_id(*symbol)))
                 .and_then(|property| match property {
                     BaselineSymbolProperty::Data(label) => Some(label.clone()),
                     BaselineSymbolProperty::Accessor { .. } => None,
@@ -8601,12 +8583,14 @@ impl InterpreterCore {
             });
         }
         let released_bytes = Self::estimate_ordered_property_map_bytes(&object.properties)
-            .saturating_add(Self::estimate_execution_seed_ordered_label_map_bytes(
-                &object.property_labels,
-            ));
+            .saturating_add(
+                object
+                    .property_labels()
+                    .map_or(0, Self::estimate_execution_seed_ordered_label_map_bytes),
+            );
         self.mutate_heap(|heap| {
             heap[heap_index].properties = OrderedStringMap::new();
-            heap[heap_index].property_labels = OrderedStringMap::new();
+            heap[heap_index].clear_property_labels();
         });
         self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_sub(released_bytes);
         self.gc_write_barrier(object_id);
@@ -10160,7 +10144,7 @@ impl InterpreterCore {
     pub(super) fn class_instance_field_list(&self, default_prototype: ObjectId) -> Option<Value> {
         self.heap
             .get(default_prototype.0 as usize)
-            .and_then(|object| object.class_fields.as_deref().cloned())
+            .and_then(|object| object.class_fields().cloned())
     }
 
     /// Replace an object's engine-private class field list, charging the
@@ -10377,7 +10361,7 @@ impl InterpreterCore {
     pub(super) fn primitive_wrapper_value(&self, object_id: ObjectId) -> Option<&Value> {
         self.heap
             .get(object_id.0 as usize)
-            .and_then(|object| object.primitive_value.as_deref())
+            .and_then(HeapObject::primitive_value)
     }
 
     /// ES2020 7.1.18 ToObject of a primitive: a new wrapper object whose
@@ -10419,13 +10403,13 @@ impl InterpreterCore {
             .heap
             .get(index)
             .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?;
-        let previous_bytes = Self::estimate_brand_bytes(previous.brand.as_deref());
+        let previous_bytes = Self::estimate_brand_bytes(previous.brand_js_string());
         let brand = JsString::from(brand);
         self.apply_memory_component_delta(
             previous_bytes,
             Self::estimate_brand_bytes(Some(&brand)),
         )?;
-        self.mutate_heap(|heap| heap[index].brand = Some(Box::new(brand)));
+        self.mutate_heap(|heap| heap[index].set_brand(brand));
         Ok(())
     }
 
@@ -10445,7 +10429,7 @@ impl InterpreterCore {
             .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?;
         let previous_bytes = Self::estimate_heap_object_bytes(previous);
         let mut projected = previous.clone();
-        projected.primitive_value = Some(Box::new(value));
+        projected.set_primitive_value(value);
         let projected_bytes = Self::estimate_heap_object_bytes(&projected);
         self.apply_memory_component_delta(previous_bytes, projected_bytes)?;
         self.mutate_heap(|heap| heap[index] = projected);
@@ -10588,7 +10572,7 @@ impl InterpreterCore {
             .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?;
         let previous_bytes = Self::estimate_heap_object_bytes(previous);
         let mut projected = previous.clone();
-        projected.class_fields = fields.map(Box::new);
+        projected.set_class_fields(fields);
         let projected_bytes = Self::estimate_heap_object_bytes(&projected);
         self.apply_memory_component_delta(previous_bytes, projected_bytes)?;
         self.mutate_heap(|heap| heap[index] = projected);
@@ -10654,7 +10638,7 @@ impl InterpreterCore {
         if let Some(Value::Object(list)) = self
             .heap
             .get(target.0 as usize)
-            .and_then(|object| object.class_fields.as_deref().cloned())
+            .and_then(|object| object.class_fields().cloned())
         {
             let start = self.array_like_length(list)?;
             for (offset, value) in entry.into_iter().enumerate() {
@@ -10843,7 +10827,10 @@ impl InterpreterCore {
             .heap
             .get(index)
             .ok_or(InterpreterError::ObjectNotFound { id: target.0 })?;
-        if object.private_elements.contains_key(&name) {
+        if object
+            .private_elements()
+            .is_some_and(|elements| elements.contains_key(&name))
+        {
             return Err(InterpreterError::TypeError {
                 expected: format!(
                     "an object not yet initialized with private member {}",
@@ -10861,7 +10848,7 @@ impl InterpreterCore {
             })?;
         }
         self.apply_memory_component_delta(0, Self::estimate_private_element_bytes(&element))?;
-        self.mutate_heap(|heap| heap[index].private_elements.insert(name, element));
+        self.mutate_heap(|heap| heap[index].private_elements_mut().insert(name, element));
         Ok(())
     }
 
@@ -10898,7 +10885,11 @@ impl InterpreterCore {
         Ok(self
             .heap
             .get(holder.0 as usize)
-            .and_then(|object| object.private_elements.get(&name))
+            .and_then(|object| {
+                object
+                    .private_elements()
+                    .and_then(|elements| elements.get(&name))
+            })
             .map(|element| (holder, element.clone())))
     }
 
@@ -10969,7 +10960,7 @@ impl InterpreterCore {
                     Self::estimate_private_element_bytes(&element),
                 )?;
                 let index = holder.0 as usize;
-                self.mutate_heap(|heap| heap[index].private_elements.insert(name, element));
+                self.mutate_heap(|heap| heap[index].private_elements_mut().insert(name, element));
                 Ok(())
             }
             Some((_, PrivateElement::Method { .. })) => Err(InterpreterError::TypeError {
@@ -11131,8 +11122,7 @@ impl InterpreterCore {
             .ok_or(InterpreterError::ObjectNotFound { id: prototype.0 })?;
         let previous_bytes = Self::estimate_heap_object_bytes(previous);
         let mut projected = previous.clone();
-        projected.derived_constructor_parent = Some(Box::new(parent.clone()));
-        projected.derived_constructor_parent_label = Some(Box::new(parent_label.clone()));
+        projected.set_derived_constructor_parent(parent.clone(), parent_label.clone());
         projected.is_derived_constructor = true;
         projected.is_default_derived_constructor = default_constructor;
         let projected_bytes = Self::estimate_heap_object_bytes(&projected);
@@ -12382,7 +12372,7 @@ impl InterpreterCore {
             .heap
             .get(prototype.0 as usize)
             .filter(|object| object.is_derived_constructor)
-            .and_then(|object| object.derived_constructor_parent.as_deref().cloned())?;
+            .and_then(|object| object.derived_constructor_parent().cloned())?;
         match parent {
             Value::Str(name) => {
                 let name = name.to_string();
@@ -12972,7 +12962,7 @@ impl InterpreterCore {
                 })
             };
         }
-        if object.host_slots.is_some() || !function.is_callable() {
+        if object.host_slots().is_some() || !function.is_callable() {
             return Err(InterpreterError::InternalError {
                 details: "callable identity requires its own property backing".into(),
             });
@@ -12994,7 +12984,7 @@ impl InterpreterCore {
             module_owner,
         });
         self.apply_memory_component_delta(0, Self::estimate_host_object_slots_bytes(&slots))?;
-        self.mutate_heap(|heap| heap[backing.0 as usize].host_slots = Some(Box::new(slots)));
+        self.mutate_heap(|heap| heap[backing.0 as usize].set_host_slots(slots));
         self.gc_write_barrier(backing);
         Ok(())
     }
@@ -13019,14 +13009,14 @@ impl InterpreterCore {
                 })
             };
         }
-        if object.host_slots.is_some() || !Self::has_exotic_backing_object(value) {
+        if object.host_slots().is_some() || !Self::has_exotic_backing_object(value) {
             return Err(InterpreterError::InternalError {
                 details: "exotic identity requires its own property backing".into(),
             });
         }
         let slots = HostObjectSlots::ExoticIdentity(value.clone());
         self.apply_memory_component_delta(0, Self::estimate_host_object_slots_bytes(&slots))?;
-        self.mutate_heap(|heap| heap[backing.0 as usize].host_slots = Some(Box::new(slots)));
+        self.mutate_heap(|heap| heap[backing.0 as usize].set_host_slots(slots));
         self.gc_write_barrier(backing);
         Ok(())
     }
@@ -14629,7 +14619,7 @@ impl InterpreterCore {
             && self
                 .heap
                 .get(object_id.0 as usize)
-                .is_some_and(|object| object.deleted_virtual_keys.contains(key))
+                .is_some_and(|object| object.has_deleted_virtual_key(key))
     }
 
     /// [`Self::virtual_own_property_deleted`] on the canonical prototype
@@ -14822,7 +14812,7 @@ impl InterpreterCore {
             return Ok(());
         }
         self.apply_memory_component_delta(0, Self::estimate_property_attributes_entry_bytes(key))?;
-        self.mutate_heap(|heap| heap[index].deleted_virtual_keys.insert(key.clone()));
+        self.mutate_heap(|heap| heap[index].insert_deleted_virtual_key(key.clone()));
         self.virtual_property_deletions = true;
         Ok(())
     }

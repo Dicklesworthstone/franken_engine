@@ -54,7 +54,7 @@ impl InterpreterCore {
             return Ok(None);
         };
         if obj.brand() != Some("RegExp")
-            || !obj.property_labels.exact_is_empty()
+            || !obj.property_labels_exact_empty()
             || obj.properties.exact_len() != obj.properties.len()
             || obj.properties.get("exec").is_some()
             || obj.properties.get("lastIndex").is_none_or(|value| {
@@ -72,7 +72,7 @@ impl InterpreterCore {
         {
             return Ok(None);
         }
-        let Some(slots) = obj.regexp.as_deref() else {
+        let Some(slots) = obj.regexp() else {
             return Ok(None);
         };
         if slots.flags.contains('g') || slots.flags.contains('y') {
@@ -100,7 +100,7 @@ impl InterpreterCore {
                 return Ok(None);
             };
             if proto.brand() == Some(PROXY_TYPE_TAG)
-                || !proto.property_labels.exact_is_empty()
+                || !proto.property_labels_exact_empty()
                 || proto.properties.exact_len() != proto.properties.len()
             {
                 return Ok(None);
@@ -1356,8 +1356,8 @@ impl InterpreterCore {
                             && obj.extensible()
                             && obj.cached_dense_length == Some(start_u32)
                             && obj.properties.exact_len() == obj.properties.len()
-                            && obj.property_labels.exact_is_empty()
-                            && obj.property_attributes.values().all(|a| a.writable)
+                            && obj.property_labels_exact_empty()
+                            && obj.all_property_attributes_writable()
                             && match obj.properties.get("length") {
                                 Some(Value::Int(cur)) => *cur == i64::from(start_u32),
                                 None => start_u32 == 0,
@@ -2595,7 +2595,7 @@ impl InterpreterCore {
                                     && obj.typed_array.is_none()
                                     && obj.cached_dense_length == Some(len_u32)
                                     && obj.properties.exact_len() == obj.properties.len()
-                                    && obj.property_labels.exact_is_empty()
+                                    && obj.property_labels_exact_empty()
                                     && (0..len_u32).all(|idx| {
                                         obj.properties
                                             .get_index(idx)
@@ -2678,8 +2678,8 @@ impl InterpreterCore {
                                     && obj.typed_array.is_none()
                                     && obj.cached_dense_length == Some(len_u32)
                                     && obj.properties.exact_len() == obj.properties.len()
-                                    && obj.property_labels.exact_is_empty()
-                                    && obj.property_attributes.values().all(|a| a.writable)
+                                    && obj.property_labels_exact_empty()
+                                    && obj.all_property_attributes_writable()
                                     && (0..len_u32).all(|idx| obj.properties.get_index(idx).is_some())
                             })
                         });
@@ -6958,17 +6958,20 @@ impl InterpreterCore {
             .get(namespace.0 as usize)
             .ok_or(InterpreterError::ObjectNotFound { id: namespace.0 })?;
         let previous_bytes = Self::estimate_ordered_property_map_bytes(&object.properties)
-            .saturating_add(Self::estimate_execution_seed_ordered_label_map_bytes(
-                &object.property_labels,
-            ));
-        let attribute_bytes = if object.property_attributes.contains_key(&key) {
+            .saturating_add(object.property_labels().map_or(0, |labels| {
+                Self::estimate_execution_seed_ordered_label_map_bytes(labels)
+            }));
+        let attribute_bytes = if object
+            .property_attributes()
+            .is_some_and(|attrs| attrs.contains_key(&key))
+        {
             0
         } else {
             Self::estimate_property_attributes_entry_bytes(&key)
         };
         self.check_temporary_memory_budget(previous_bytes)?;
         let mut properties = object.properties.clone();
-        let mut labels = object.property_labels.clone();
+        let mut labels = object.property_labels().cloned().unwrap_or_default();
         properties.insert_exact(name.clone(), value);
         if matches!(label, Label::Public) {
             labels.remove_exact(&name);
@@ -6986,8 +6989,8 @@ impl InterpreterCore {
         self.mutate_heap(|heap| {
             let object = &mut heap[namespace.0 as usize];
             object.properties = properties;
-            object.property_labels = labels;
-            object.property_attributes.insert(
+            object.set_property_labels(labels);
+            object.property_attributes_mut().insert(
                 key,
                 PropertyAttributes {
                     writable: true,

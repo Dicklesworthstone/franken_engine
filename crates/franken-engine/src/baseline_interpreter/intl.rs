@@ -637,7 +637,7 @@ impl InterpreterCore {
         let resolved = self
             .heap
             .get(object.0 as usize)
-            .filter(|object| object.brand.as_deref().and_then(JsString::as_str) == Some(&brand))
+            .filter(|object| object.brand() == Some(brand.as_str()))
             .and_then(HeapObject::intl_resolved_id)
             .ok_or_else(|| InterpreterError::TypeError {
                 expected: format!("an initialized {brand} receiver"),
@@ -1109,8 +1109,12 @@ impl InterpreterCore {
             .get(list)
             .cloned()
             .unwrap_or(Label::Public);
-        if let Some(object) = self.heap.get(list.0 as usize) {
-            for prop_label in object.property_labels.values() {
+        if let Some(labels) = self
+            .heap
+            .get(list.0 as usize)
+            .and_then(HeapObject::property_labels)
+        {
+            for prop_label in labels.values() {
                 observed = observed.join(prop_label);
             }
         }

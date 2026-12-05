@@ -314,7 +314,10 @@ impl InterpreterCore {
                 return Ok(true);
             };
             if self.own_stored_runtime_property_label(id, &length_key) != Label::Public
-                || (moves_or_copies_elements && object.property_labels.has_index_keys())
+                || (moves_or_copies_elements
+                    && object
+                        .property_labels()
+                        .is_some_and(OrderedStringMap::has_index_keys))
             {
                 return Ok(true);
             }
@@ -461,7 +464,10 @@ impl InterpreterCore {
             let Some(object) = self.heap.get(id.0 as usize) else {
                 return Ok(true);
             };
-            if object.property_labels.has_index_keys() || object.contains_own_runtime_property(&key)
+            if object
+                .property_labels()
+                .is_some_and(OrderedStringMap::has_index_keys)
+                || object.contains_own_runtime_property(&key)
             {
                 return Ok(true);
             }

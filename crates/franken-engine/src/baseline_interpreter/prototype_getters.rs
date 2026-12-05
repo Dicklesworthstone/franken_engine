@@ -299,7 +299,7 @@ impl InterpreterCore {
                 Value::Object(id) => match self
                     .heap
                     .get(id.0 as usize)
-                    .and_then(|object| object.primitive_value.as_deref())
+                    .and_then(HeapObject::primitive_value)
                 {
                     Some(Value::Symbol(symbol)) => *symbol,
                     _ => return Err(incompatible()),
@@ -578,7 +578,7 @@ impl InterpreterCore {
             "Event" | "CustomEvent" | "AbortController" | "AbortSignal" => {
                 self.has_event_family_brand(id, owner)
             }
-            "Blob" => object.blob.is_some(),
+            "Blob" => object.blob().is_some(),
             "Response" => object.fetch_response_slots().is_some(),
             "Request" => object.fetch_request_slots().is_some(),
             "TextEncoder" => object.brand() == Some(text_codec::TEXT_ENCODER_TYPE),

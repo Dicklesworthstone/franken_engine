@@ -193,8 +193,8 @@ impl InterpreterCore {
             // chain can therefore prove holes just like an ordinary object's.
             // Typed arrays and primitive wrappers still require exotic reads.
             if object.typed_array.is_some()
-                || object.primitive_value.is_some()
-                || !object.property_labels.exact_is_empty()
+                || object.primitive_value().is_some()
+                || !object.property_labels_exact_empty()
             {
                 return Ok((NextIndex::Probe, inspected));
             }

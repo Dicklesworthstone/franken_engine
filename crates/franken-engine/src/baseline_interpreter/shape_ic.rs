@@ -345,7 +345,7 @@ impl ShapeTable {
         // never bypass stored IFC labels, and no deleted canonical prototype
         // virtual keys so deleting a prototype method never re-interns a
         // pre-deletion shape.
-        if !object.property_labels.exact_is_empty() || !object.deleted_virtual_keys.is_empty() {
+        if !object.property_labels_exact_empty() || !object.deleted_virtual_keys_is_empty() {
             return SHAPE_ID_UNVERIFIED;
         }
         let ordinary_entries = object.properties.ordinary_slot_entries();
@@ -639,7 +639,7 @@ impl InterpreterCore {
             return SHAPE_ID_UNVERIFIED;
         };
         if object.is_import_meta
-            || object.primitive_value.is_some()
+            || object.primitive_value().is_some()
             || object.array_buffer.is_some()
             || object.typed_array.is_some()
             || object.data_view.is_some()

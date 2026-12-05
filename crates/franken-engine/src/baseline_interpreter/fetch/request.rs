@@ -47,7 +47,7 @@ impl HeapObject {
     pub(in crate::baseline_interpreter) fn fetch_request_slots(
         &self,
     ) -> Option<&FetchRequestSlots> {
-        match self.host_slots.as_deref() {
+        match self.host_slots() {
             Some(HostObjectSlots::FetchRequest(slots)) => Some(slots),
             _ => None,
         }
@@ -490,7 +490,7 @@ impl InterpreterCore {
                 self.transfer_fetch_body_stream(module, source, request, &label)?;
                 self.mutate_heap(|heap| {
                     if let Some(HostObjectSlots::FetchRequest(slots)) =
-                        heap[source.0 as usize].host_slots.as_deref_mut()
+                        heap[source.0 as usize].host_slots_mut()
                     {
                         slots.body_used = true;
                         if let Some(body) = &mut slots.body {

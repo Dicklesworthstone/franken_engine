@@ -848,7 +848,7 @@ impl InterpreterCore {
             };
             if proto.brand() == Some(PROXY_TYPE_TAG)
                 || proto.properties.get("toJSON").is_some()
-                || !proto.property_labels.exact_is_empty()
+                || !proto.property_labels_exact_empty()
                 || self.object_mutation_labels.contains_key(&proto_id)
                 || proto.prototype.is_some()
             {
@@ -861,7 +861,7 @@ impl InterpreterCore {
             };
             if proto.brand() == Some(PROXY_TYPE_TAG)
                 || proto.properties.get("toJSON").is_some()
-                || !proto.property_labels.exact_is_empty()
+                || !proto.property_labels_exact_empty()
                 || self.object_mutation_labels.contains_key(&proto_id)
                 || (proto.prototype.is_some() && proto.prototype != object_proto)
             {
@@ -1186,18 +1186,18 @@ impl InterpreterCore {
                                         break;
                                     };
                                     if obj.brand().is_some()
-                                        || obj.primitive_value.is_some()
+                                        || obj.primitive_value().is_some()
                                         || obj.array_buffer.is_some()
                                         || obj.typed_array.is_some()
                                         || obj.data_view.is_some()
-                                        || obj.blob.is_some()
-                                        || obj.host_slots.is_some()
-                                        || obj.date_value.is_some()
-                                        || obj.regexp.is_some()
-                                        || obj.collection_storage.is_some()
-                                        || obj.weak_ref_target.is_some()
+                                        || obj.blob().is_some()
+                                        || obj.host_slots().is_some()
+                                        || obj.has_date_value()
+                                        || obj.regexp().is_some()
+                                        || obj.collection_storage().is_some()
+                                        || obj.weak_ref_target().is_some()
                                         || obj.is_import_meta
-                                        || !obj.property_labels.exact_is_empty()
+                                        || !obj.property_labels_exact_empty()
                                         || obj.properties.exact_len() != obj.properties.len()
                                         || self.object_mutation_labels.contains_key(&oid)
                                         || self.is_module_namespace(oid)
@@ -1255,7 +1255,7 @@ impl InterpreterCore {
                                         // values): avoids per-object Vec, String, and Value clones.
                                         let leaf_upper_bound = if prop_count <= 16 {
                                             self.heap.get(oid.0 as usize).and_then(|obj| {
-                                                if !obj.property_attributes.is_empty() {
+                                                if !obj.property_attributes_is_empty() {
                                                     return None;
                                                 }
                                                 let mut bound = 2usize; // "{}"
@@ -1362,15 +1362,17 @@ impl InterpreterCore {
                                             let Some(obj) = self.heap.get(oid.0 as usize) else {
                                                 break;
                                             };
-                                            let default_attrs = obj.property_attributes.is_empty();
+                                            let default_attrs = obj.property_attributes_is_empty();
                                             let mut entries = Vec::with_capacity(prop_count);
                                             for (k, v) in obj.properties.iter() {
                                                 if !default_attrs
                                                     && !obj
-                                                        .property_attributes
-                                                        .get(&RuntimePropertyKey::String(
-                                                            JsString::from(k),
-                                                        ))
+                                                        .property_attributes()
+                                                        .and_then(|attrs| {
+                                                            attrs.get(&RuntimePropertyKey::String(
+                                                                JsString::from(k),
+                                                            ))
+                                                        })
                                                         .is_none_or(|a| a.enumerable)
                                                 {
                                                     continue;

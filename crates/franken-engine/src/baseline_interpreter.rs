@@ -11744,12 +11744,232 @@ impl HeapObject {
 
     /// The engine-assigned brand (bd-9vouw.150): `Some("Map")` for a Map,
     /// `None` for an ordinary object whatever its properties say.
+    #[inline(always)]
     fn brand(&self) -> Option<&str> {
         self.brand.as_deref().map(|brand| &**brand)
     }
 
+    #[inline(always)]
+    fn brand_js_string(&self) -> Option<&JsString> {
+        self.brand.as_deref()
+    }
+
+    #[inline(always)]
+    fn set_brand(&mut self, brand: JsString) {
+        self.brand = Some(Box::new(brand));
+    }
+
+    #[inline(always)]
     fn date_time(&self) -> Option<f64> {
         self.date_value.as_deref().map(|value| value.inner())
+    }
+
+    #[inline(always)]
+    fn has_date_value(&self) -> bool {
+        self.date_value.is_some()
+    }
+
+    #[inline(always)]
+    fn set_date_value(&mut self, value: Float64) {
+        match self.date_value.as_deref_mut() {
+            Some(stored) => *stored = value,
+            None => self.date_value = Some(Box::new(value)),
+        }
+    }
+
+    #[inline(always)]
+    fn property_labels(&self) -> Option<&OrderedStringMap<Label>> {
+        Some(&self.property_labels)
+    }
+
+    #[inline(always)]
+    fn property_labels_mut(&mut self) -> &mut OrderedStringMap<Label> {
+        &mut self.property_labels
+    }
+
+    #[inline(always)]
+    fn property_labels_exact_empty(&self) -> bool {
+        self.property_labels.exact_is_empty()
+    }
+
+    #[inline(always)]
+    fn property_labels_is_empty(&self) -> bool {
+        self.property_labels.is_empty()
+    }
+
+    #[inline(always)]
+    fn set_property_labels(&mut self, labels: OrderedStringMap<Label>) {
+        self.property_labels = labels;
+    }
+
+    #[inline(always)]
+    fn clear_property_labels(&mut self) {
+        self.property_labels = OrderedStringMap::new();
+    }
+
+    #[inline(always)]
+    fn property_attributes(&self) -> Option<&BTreeMap<RuntimePropertyKey, PropertyAttributes>> {
+        Some(&self.property_attributes)
+    }
+
+    #[inline(always)]
+    fn property_attributes_mut(
+        &mut self,
+    ) -> &mut BTreeMap<RuntimePropertyKey, PropertyAttributes> {
+        &mut self.property_attributes
+    }
+
+    #[inline(always)]
+    fn property_attributes_is_empty(&self) -> bool {
+        self.property_attributes.is_empty()
+    }
+
+    #[inline(always)]
+    fn all_property_attributes_writable(&self) -> bool {
+        self.property_attributes.values().all(|attrs| attrs.writable)
+    }
+
+    #[inline(always)]
+    fn derived_constructor_parent(&self) -> Option<&Value> {
+        self.derived_constructor_parent.as_deref()
+    }
+
+    #[inline(always)]
+    fn derived_constructor_parent_label(&self) -> Option<&Label> {
+        self.derived_constructor_parent_label.as_deref()
+    }
+
+    #[inline(always)]
+    fn set_derived_constructor_parent(&mut self, parent: Value, label: Label) {
+        self.derived_constructor_parent = Some(Box::new(parent));
+        self.derived_constructor_parent_label = Some(Box::new(label));
+    }
+
+    #[inline(always)]
+    fn class_fields(&self) -> Option<&Value> {
+        self.class_fields.as_deref()
+    }
+
+    #[inline(always)]
+    fn set_class_fields(&mut self, fields: Option<Value>) {
+        self.class_fields = fields.map(Box::new);
+    }
+
+    #[inline(always)]
+    fn primitive_value(&self) -> Option<&Value> {
+        self.primitive_value.as_deref()
+    }
+
+    #[inline(always)]
+    fn set_primitive_value(&mut self, value: Value) {
+        self.primitive_value = Some(Box::new(value));
+    }
+
+    #[inline(always)]
+    fn private_elements(&self) -> Option<&BTreeMap<SymbolId, PrivateElement>> {
+        Some(&self.private_elements)
+    }
+
+    #[inline(always)]
+    fn private_elements_mut(&mut self) -> &mut BTreeMap<SymbolId, PrivateElement> {
+        &mut self.private_elements
+    }
+
+    #[inline(always)]
+    fn private_elements_is_empty(&self) -> bool {
+        self.private_elements.is_empty()
+    }
+
+    #[inline(always)]
+    fn deleted_virtual_keys_is_empty(&self) -> bool {
+        self.deleted_virtual_keys.is_empty()
+    }
+
+    #[inline(always)]
+    fn has_deleted_virtual_key(&self, key: &RuntimePropertyKey) -> bool {
+        self.deleted_virtual_keys.contains(key)
+    }
+
+    #[inline(always)]
+    fn insert_deleted_virtual_key(&mut self, key: RuntimePropertyKey) {
+        self.deleted_virtual_keys.insert(key);
+    }
+
+    #[inline(always)]
+    fn estimate_deleted_virtual_keys_bytes(&self) -> u64 {
+        if self.deleted_virtual_keys.is_empty() {
+            0
+        } else {
+            InterpreterCore::saturating_sum(
+                self.deleted_virtual_keys
+                    .iter()
+                    .map(InterpreterCore::estimate_property_attributes_entry_bytes),
+            )
+        }
+    }
+
+    #[inline(always)]
+    fn blob(&self) -> Option<&blob::BlobData> {
+        self.blob.as_deref()
+    }
+
+    #[inline(always)]
+    fn set_blob(&mut self, data: blob::BlobData) {
+        self.blob = Some(Box::new(data));
+    }
+
+    #[inline(always)]
+    fn regexp(&self) -> Option<&RegExpSlots> {
+        self.regexp.as_deref()
+    }
+
+    #[inline(always)]
+    fn set_regexp(&mut self, slots: RegExpSlots) {
+        self.regexp = Some(Box::new(slots));
+    }
+
+    #[inline(always)]
+    fn collection_storage(&self) -> Option<ObjectId> {
+        self.collection_storage.as_deref().copied()
+    }
+
+    #[inline(always)]
+    fn set_collection_storage(&mut self, storage: ObjectId) {
+        match self.collection_storage.as_deref_mut() {
+            Some(current) => *current = storage,
+            None => self.collection_storage = Some(Box::new(storage)),
+        }
+    }
+
+    #[inline(always)]
+    fn weak_ref_target(&self) -> Option<&WeakRefTarget> {
+        self.weak_ref_target.as_deref()
+    }
+
+    #[inline(always)]
+    fn set_weak_ref_target(&mut self, target: WeakRefTarget) {
+        match self.weak_ref_target.as_deref_mut() {
+            Some(current) => *current = target,
+            None => self.weak_ref_target = Some(Box::new(target)),
+        }
+    }
+
+    #[inline(always)]
+    fn host_slots(&self) -> Option<&HostObjectSlots> {
+        self.host_slots.as_deref()
+    }
+
+    #[inline(always)]
+    fn host_slots_mut(&mut self) -> Option<&mut HostObjectSlots> {
+        self.host_slots.as_deref_mut()
+    }
+
+    #[inline(always)]
+    fn set_host_slots(&mut self, slots: HostObjectSlots) {
+        match self.host_slots.as_deref_mut() {
+            Some(current) => *current = slots,
+            None => self.host_slots = Some(Box::new(slots)),
+        }
     }
 
     /// Effective attributes of the own property `key` (assumed present). A

@@ -8599,8 +8599,7 @@ fn symbol_value_heap_and_state_wire_are_typed_bd_n8eta_4_2() {
 #[test]
 fn derived_constructor_metadata_wire_is_atomic_and_label_preserving_bd_ppfz7() {
     let mut object = HeapObject::new();
-    object.derived_constructor_parent = Some(Box::new(Value::Function(7)));
-    object.derived_constructor_parent_label = Some(Box::new(Label::Secret));
+    object.set_derived_constructor_parent(Value::Function(7), Label::Secret);
     object.is_derived_constructor = true;
     object.is_default_derived_constructor = true;
 
@@ -8609,7 +8608,7 @@ fn derived_constructor_metadata_wire_is_atomic_and_label_preserving_bd_ppfz7() {
         serde_json::from_value(encoded.clone()).expect("round-trip constructor metadata");
     assert_eq!(restored, object);
     assert_eq!(
-        restored.derived_constructor_parent_label.as_deref(),
+        restored.derived_constructor_parent_label(),
         Some(&Label::Secret)
     );
 

@@ -10439,7 +10439,7 @@ impl InterpreterCore {
                 } else if let Some(fields) = self
                     .heap
                     .get(target_id.0 as usize)
-                    .and_then(|object| object.class_fields.as_deref().cloned())
+                    .and_then(|object| object.class_fields().cloned())
                 {
                     // The list stays reachable from its slot while the
                     // initializers run, then is released.

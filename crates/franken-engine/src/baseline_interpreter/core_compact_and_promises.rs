@@ -5100,7 +5100,7 @@ impl InterpreterCore {
             return None;
         }
 
-        Some(object.regexp.as_ref().map_or_else(
+        Some(object.regexp().map_or_else(
             || (String::new(), String::new()),
             |slots| (slots.source.clone(), slots.flags.clone()),
         ))
@@ -5555,10 +5555,10 @@ impl InterpreterCore {
             .ok_or(InterpreterError::ObjectNotFound { id: regexp_id.0 })?;
         let previous_bytes = Self::estimate_heap_object_bytes(previous);
         let mut projected = previous.clone();
-        projected.regexp = Some(Box::new(RegExpSlots {
+        projected.set_regexp(RegExpSlots {
             source,
             flags: canonical,
-        }));
+        });
         let projected_bytes = Self::estimate_heap_object_bytes(&projected);
         self.apply_memory_component_delta(previous_bytes, projected_bytes)?;
         self.mutate_heap(|heap| heap[index] = projected);
@@ -7225,7 +7225,7 @@ impl InterpreterCore {
         // depth-0 special cases, a String wrapper's index/length properties
         // are the one the exclusions below do not already cover.
         if object.is_import_meta
-            || object.primitive_value.is_some()
+            || object.primitive_value().is_some()
             || object.array_buffer.is_some()
             || object.typed_array.is_some()
             || object.data_view.is_some()
@@ -7334,7 +7334,9 @@ impl InterpreterCore {
                 let object = self.ordinary_own_property_read_object(*object_id, &runtime_key)?;
                 (
                     object.properties.get_exact(key)?,
-                    object.property_labels.get_exact(key),
+                    object
+                        .property_labels()
+                        .and_then(|labels| labels.get_exact(key)),
                 )
             }
             key => {
@@ -7350,7 +7352,9 @@ impl InterpreterCore {
                 // still covers it: its prototype can supply data or a getter.
                 (
                     object.properties.get_index(index)?,
-                    object.property_labels.get_index(index),
+                    object
+                        .property_labels()
+                        .and_then(|labels| labels.get_index(index)),
                 )
             }
         };
@@ -8554,7 +8558,7 @@ impl InterpreterCore {
                 tag
             }
         };
-        match object.primitive_value.as_deref() {
+        match object.primitive_value() {
             Some(Value::Bool(_)) => return "Boolean",
             Some(Value::Int(_) | Value::Float(_)) => return "Number",
             Some(Value::Str(_)) => return "String",
@@ -8770,7 +8774,7 @@ impl InterpreterCore {
             return None;
         }
         match type_tag {
-            "Map" | "Set" | "FinalizationRegistry" => obj.collection_storage.as_deref().copied(),
+            "Map" | "Set" | "FinalizationRegistry" => obj.collection_storage(),
             _ => None,
         }
     }
@@ -8793,19 +8797,14 @@ impl InterpreterCore {
             });
         }
         let previous_bytes = object
-            .collection_storage
-            .as_ref()
+            .collection_storage()
             .map_or(0, |_| std::mem::size_of::<ObjectId>() as u64);
         if self.heap.get(storage_id.0 as usize).is_none() {
             return Err(InterpreterError::ObjectNotFound { id: storage_id.0 });
         }
         self.apply_memory_component_delta(previous_bytes, std::mem::size_of::<ObjectId>() as u64)?;
         self.mutate_heap(|heap| {
-            let storage = &mut heap[obj_id.0 as usize].collection_storage;
-            match storage.as_deref_mut() {
-                Some(current) => *current = storage_id,
-                None => *storage = Some(Box::new(storage_id)),
-            }
+            heap[obj_id.0 as usize].set_collection_storage(storage_id);
         });
         self.gc_write_barrier(obj_id);
         Ok(())
@@ -10061,7 +10060,7 @@ impl InterpreterCore {
         let ordinary = |object: &HeapObject, id: ObjectId| {
             !(object.is_import_meta
                 || object.is_array
-                || object.primitive_value.is_some()
+                || object.primitive_value().is_some()
                 || object.array_buffer.is_some()
                 || object.typed_array.is_some()
                 || object.data_view.is_some()
@@ -10098,7 +10097,7 @@ impl InterpreterCore {
             if let Some(found) = found_ref {
                 let writable_data = !matches!(found, Value::Accessor { .. })
                     && object.own_property_attributes(key).writable;
-                let public = if object.property_labels.is_empty() {
+                let public = if object.property_labels_is_empty() {
                     true
                 } else {
                     matches!(

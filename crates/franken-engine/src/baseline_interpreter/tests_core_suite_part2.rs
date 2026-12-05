@@ -173,12 +173,12 @@ fn private_collection_storage_round_trips_without_guest_properties() {
     let restored: Vec<HeapObject> = serde_json::from_str(&encoded).expect("deserialize heap");
     assert_eq!(restored, original);
     assert_eq!(
-        restored[map.0 as usize].collection_storage.as_deref(),
-        Some(&map_storage)
+        restored[map.0 as usize].collection_storage(),
+        Some(map_storage)
     );
     assert_eq!(
-        restored[set.0 as usize].collection_storage.as_deref(),
-        Some(&set_storage)
+        restored[set.0 as usize].collection_storage(),
+        Some(set_storage)
     );
     assert!(restored[map.0 as usize].properties.is_empty());
     assert!(restored[set.0 as usize].properties.is_empty());
@@ -346,8 +346,8 @@ fn private_finalization_registry_storage_survives_gc_serde_and_execution_seed_re
     let restored: Vec<HeapObject> = serde_json::from_str(&encoded).unwrap();
     assert_eq!(restored, original);
     assert_eq!(
-        restored[receiver.0 as usize].collection_storage.as_deref(),
-        Some(&storage)
+        restored[receiver.0 as usize].collection_storage(),
+        Some(storage)
     );
     assert!(
         !restored[receiver.0 as usize]

@@ -35,7 +35,7 @@ impl InterpreterCore {
         }
         self.mutate_heap(|heap| {
             if let Some(HostObjectSlots::FetchResponse(slots)) =
-                heap[id.0 as usize].host_slots.as_deref_mut()
+                heap[id.0 as usize].host_slots_mut()
             {
                 slots.signal = Some(signal);
             }
@@ -107,7 +107,7 @@ impl InterpreterCore {
         match self
             .heap
             .get(id.0 as usize)
-            .and_then(|object| object.host_slots.as_deref())
+            .and_then(|object| object.host_slots())
         {
             Some(HostObjectSlots::FetchResponse(slots)) => {
                 Ok((&slots.body, slots.body_used, slots.body_stream))
@@ -127,7 +127,7 @@ impl InterpreterCore {
     }
 
     fn set_fetch_body_stream(&mut self, id: ObjectId, stream: ObjectId) {
-        self.mutate_heap(|heap| match heap[id.0 as usize].host_slots.as_deref_mut() {
+        self.mutate_heap(|heap| match heap[id.0 as usize].host_slots_mut() {
             Some(HostObjectSlots::FetchResponse(slots)) => slots.body_stream = Some(stream),
             Some(HostObjectSlots::FetchRequest(slots)) => slots.body_stream = Some(stream),
             _ => unreachable!("authenticated Fetch body"),
@@ -284,7 +284,7 @@ impl InterpreterCore {
                     if !used {
                         core.apply_memory_component_delta(length as u64, 0)?;
                         core.mutate_heap(|heap| {
-                            match heap[id.0 as usize].host_slots.as_deref_mut() {
+                            match heap[id.0 as usize].host_slots_mut() {
                                 Some(HostObjectSlots::FetchResponse(slots)) => {
                                     slots.body = Some(Vec::new())
                                 }
@@ -415,7 +415,7 @@ impl InterpreterCore {
                 signal.map_or(Value::Undefined, Value::Object),
             ],
         )?;
-        self.mutate_heap(|heap| match heap[id.0 as usize].host_slots.as_deref_mut() {
+        self.mutate_heap(|heap| match heap[id.0 as usize].host_slots_mut() {
             Some(HostObjectSlots::FetchResponse(slots)) => slots.body_used = true,
             Some(HostObjectSlots::FetchRequest(slots)) => slots.body_used = true,
             _ => unreachable!("authenticated Fetch body"),
@@ -484,7 +484,7 @@ impl InterpreterCore {
                     .map_or(0, |body| body.len() as u64);
                 core.join_object_mutation_label(id, &label)?;
                 core.apply_memory_component_delta(previous, length)?;
-                core.mutate_heap(|heap| match heap[id.0 as usize].host_slots.as_deref_mut() {
+                core.mutate_heap(|heap| match heap[id.0 as usize].host_slots_mut() {
                     Some(HostObjectSlots::FetchResponse(slots)) => slots.body = Some(bytes),
                     Some(HostObjectSlots::FetchRequest(slots)) => slots.body = Some(bytes),
                     _ => unreachable!("authenticated Fetch body"),

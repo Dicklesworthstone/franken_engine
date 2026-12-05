@@ -221,7 +221,7 @@ impl InterpreterCore {
                 .heap
                 .get(id.0 as usize)
                 .ok_or(InterpreterError::ObjectNotFound { id: id.0 })?;
-            if let Some(blob) = &object.blob {
+            if let Some(blob) = object.blob() {
                 self.check_blob_bytes_headroom(bytes.len(), blob.bytes.len())?;
                 bytes.extend_from_slice(&blob.bytes);
                 return Ok(());
@@ -341,10 +341,10 @@ impl InterpreterCore {
             .ok_or(InterpreterError::ObjectNotFound { id: blob.0 })?
             .clone();
         let previous_bytes = Self::estimate_heap_object_bytes(&projected);
-        projected.blob = Some(Box::new(BlobData {
+        projected.set_blob(BlobData {
             bytes,
             content_type,
-        }));
+        });
         let projected_bytes = Self::estimate_heap_object_bytes(&projected);
         self.apply_memory_component_delta(previous_bytes, projected_bytes)?;
         self.mutate_heap(|heap| heap[index] = projected);
@@ -354,7 +354,7 @@ impl InterpreterCore {
     /// The `blob` slot of `value`, if it is a blob.
     pub(super) fn blob_data(&self, value: &Value) -> Option<&BlobData> {
         match value {
-            Value::Object(id) => self.heap.get(id.0 as usize)?.blob.as_deref(),
+            Value::Object(id) => self.heap.get(id.0 as usize)?.blob(),
             _ => None,
         }
     }
@@ -438,7 +438,7 @@ impl InterpreterCore {
 
     /// `get Blob.prototype.size` / `type` on a blob.
     pub(super) fn blob_getter(&self, id: ObjectId, key: &str) -> Option<Value> {
-        let blob = self.heap.get(id.0 as usize)?.blob.as_ref()?;
+        let blob = self.heap.get(id.0 as usize)?.blob()?;
         match key {
             "size" => Some(Value::Int(
                 i64::try_from(blob.bytes.len()).unwrap_or(i64::MAX),
@@ -621,7 +621,10 @@ impl InterpreterCore {
             return Ok(None);
         };
         let blob_id = *blob_id;
-        let mut label = object.property_labels.get(url).unwrap_or(&Label::Public);
+        let mut label = object
+            .property_labels()
+            .and_then(|labels| labels.get(url))
+            .unwrap_or(&Label::Public);
         if let Some(mutation) = self.object_mutation_labels.get(&blob_id)
             && mutation > label
         {

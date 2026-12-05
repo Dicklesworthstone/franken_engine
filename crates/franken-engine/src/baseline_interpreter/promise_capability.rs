@@ -813,7 +813,7 @@ impl InterpreterCore {
             && self
                 .heap
                 .get(object.0 as usize)
-                .is_some_and(|object| object.property_labels.is_empty())
+                .is_some_and(HeapObject::property_labels_is_empty)
     }
 
     /// Promise.all / allSettled / any / race with `this` (ES2020 25.6.4.1-3,

@@ -1247,7 +1247,7 @@ impl InterpreterCore {
             self.mutate_heap(|heap| {
                 for (root, list) in &replacements {
                     let Some(HostObjectSlots::AbortSignal(slots)) =
-                        heap[root.0 as usize].host_slots.as_deref_mut()
+                        heap[root.0 as usize].host_slots_mut()
                     else {
                         unreachable!("authenticated dependent signal source");
                     };

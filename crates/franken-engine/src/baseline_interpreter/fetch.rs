@@ -158,14 +158,14 @@ impl BuiltinFunction {
 
 impl HeapObject {
     pub(super) fn fetch_response_slots(&self) -> Option<&FetchResponseSlots> {
-        match self.host_slots.as_deref() {
+        match self.host_slots() {
             Some(HostObjectSlots::FetchResponse(slots)) => Some(slots),
             _ => None,
         }
     }
 
     pub(super) fn fetch_headers_slots(&self) -> Option<&FetchHeadersSlots> {
-        match self.host_slots.as_deref() {
+        match self.host_slots() {
             Some(HostObjectSlots::FetchHeaders(slots)) => Some(slots),
             _ => None,
         }
@@ -338,7 +338,7 @@ impl InterpreterCore {
                 .heap
                 .get(id.0 as usize)
                 .ok_or(InterpreterError::ObjectNotFound { id: id.0 })?;
-            if object.blob.is_some()
+            if object.blob().is_some()
                 || object.typed_array.is_some()
                 || object.data_view.is_some()
                 || object.array_buffer.is_some()
@@ -418,7 +418,7 @@ impl InterpreterCore {
                 .heap
                 .get(id.0 as usize)
                 .ok_or(InterpreterError::ObjectNotFound { id: id.0 })?;
-            if let Some(blob) = &object.blob {
+            if let Some(blob) = object.blob() {
                 let bytes = blob.bytes.len() as u64;
                 let type_bytes = Self::estimate_string_bytes(&blob.content_type);
                 self.fetch_reserve(scratch, bytes.saturating_add(type_bytes))?;
@@ -584,7 +584,7 @@ impl InterpreterCore {
         }
         let headers_id = slots.headers;
         let bytes = Self::estimate_host_object_slots_bytes(
-            object.host_slots.as_deref().expect("Request slots"),
+            object.host_slots().expect("Request slots"),
         )
         .saturating_add(Self::estimate_host_object_slots_bytes(
             self.heap[headers_id.0 as usize]
@@ -659,7 +659,7 @@ impl InterpreterCore {
         let mut body = None;
         self.mutate_heap(|heap| {
             if let Some(HostObjectSlots::FetchRequest(slots)) =
-                heap[request.0 as usize].host_slots.as_deref_mut()
+                heap[request.0 as usize].host_slots_mut()
                 && let Some(bytes) = slots.body.as_mut()
             {
                 slots.body_used = true;
@@ -1417,7 +1417,7 @@ impl InterpreterCore {
             };
         }
         let defer_conversion = matches!(method, "blob" | "formData")
-            && match self.heap[id.0 as usize].host_slots.as_deref() {
+            && match self.heap[id.0 as usize].host_slots() {
                 Some(HostObjectSlots::FetchResponse(slots)) => {
                     slots.body.is_some() && !slots.body_used
                 }
@@ -1481,7 +1481,7 @@ impl InterpreterCore {
         // No fallible work follows admission. The bytes stay in the native
         // body slot, charged and rooted through the queued arguments, while
         // every public read/clone already sees the body as disturbed.
-        self.mutate_heap(|heap| match heap[id.0 as usize].host_slots.as_deref_mut() {
+        self.mutate_heap(|heap| match heap[id.0 as usize].host_slots_mut() {
             Some(HostObjectSlots::FetchResponse(slots)) => slots.body_used = true,
             Some(HostObjectSlots::FetchRequest(slots)) => slots.body_used = true,
             _ => unreachable!("validated native Fetch body"),
@@ -1550,7 +1550,7 @@ impl InterpreterCore {
         label: &Label,
         already_disturbed: bool,
     ) -> Result<Value, InterpreterError> {
-        let (body, body_used) = match self.heap[id.0 as usize].host_slots.as_deref() {
+        let (body, body_used) = match self.heap[id.0 as usize].host_slots() {
             Some(HostObjectSlots::FetchResponse(slots)) => (&slots.body, slots.body_used),
             Some(HostObjectSlots::FetchRequest(slots)) => (&slots.body, slots.body_used),
             _ => return Err(fetch_type_error("a Request or Response body")),
@@ -1583,7 +1583,7 @@ impl InterpreterCore {
                 self.join_object_mutation_label(id, label)?;
             }
             self.mutate_heap(|heap| {
-                let (body, used) = match heap[id.0 as usize].host_slots.as_deref_mut() {
+                let (body, used) = match heap[id.0 as usize].host_slots_mut() {
                     Some(HostObjectSlots::FetchResponse(slots)) => {
                         (&mut slots.body, &mut slots.body_used)
                     }
@@ -1691,7 +1691,7 @@ impl InterpreterCore {
         id: ObjectId,
         scratch: &mut u64,
     ) -> Result<String, InterpreterError> {
-        let headers = match self.heap[id.0 as usize].host_slots.as_deref() {
+        let headers = match self.heap[id.0 as usize].host_slots() {
             Some(HostObjectSlots::FetchResponse(slots)) => slots.headers,
             Some(HostObjectSlots::FetchRequest(slots)) => slots.headers,
             _ => return Err(fetch_type_error("a Request or Response body")),
@@ -1739,7 +1739,7 @@ impl InterpreterCore {
         }
         let headers = slots.headers;
         let response_bytes = Self::estimate_host_object_slots_bytes(
-            object.host_slots.as_deref().expect("response slots"),
+            object.host_slots().expect("response slots"),
         );
         let header_bytes = Self::estimate_host_object_slots_bytes(
             self.heap[headers.0 as usize]
@@ -2230,7 +2230,7 @@ mod tests {
         else {
             panic!("Blob result");
         };
-        let payload = core.heap[blob.0 as usize].blob.as_deref().unwrap();
+        let payload = core.heap[blob.0 as usize].blob().unwrap();
         assert_eq!(payload.bytes, [0, 255, 239, 187, 191, 128]);
         assert_eq!(payload.content_type, "");
         assert_eq!(core.object_mutation_labels.get(&blob), Some(&Label::Secret));

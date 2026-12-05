@@ -234,7 +234,7 @@ fn compact_own_property_reads_fall_back_before_observable_or_accounted_work() {
                 "proto accessor" => core.set_reg(2, Value::str("__proto__")),
                 "proxy" => core.set_object_brand(object, PROXY_TYPE_TAG).unwrap(),
                 "wrapper" => core.mutate_heap(|heap| {
-                    heap[object.0 as usize].primitive_value = Some(Box::new(Value::str("wrapped")))
+                    heap[object.0 as usize].set_primitive_value(Value::str("wrapped"));
                 }),
                 _ => unreachable!(),
             }

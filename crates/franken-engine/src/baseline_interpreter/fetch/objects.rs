@@ -626,7 +626,7 @@ impl InterpreterCore {
         let slots = match self
             .heap
             .get(id.0 as usize)
-            .and_then(|object| object.host_slots.as_deref())
+            .and_then(|object| object.host_slots())
         {
             Some(HostObjectSlots::FetchHeadersIterator(slots)) => slots.clone(),
             _ => return Err(fetch_type_error("a Headers Iterator receiver")),
@@ -655,7 +655,7 @@ impl InterpreterCore {
                         core.join_object_mutation_label(id, &label)?;
                         core.mutate_heap(|heap| {
                             if let Some(HostObjectSlots::FetchHeadersIterator(state)) =
-                                heap[id.0 as usize].host_slots.as_deref_mut()
+                                heap[id.0 as usize].host_slots_mut()
                             {
                                 state.next_index = state.next_index.saturating_add(1);
                             }
@@ -1306,14 +1306,14 @@ mod tests {
             Some(&Label::Secret)
         );
         let Some(HostObjectSlots::FetchHeadersIterator(slots)) =
-            core.heap[iterator.0 as usize].host_slots.as_deref()
+            core.heap[iterator.0 as usize].host_slots()
         else {
             panic!("iterator slots");
         };
         assert_eq!(slots.next_index, 1);
         core.reset_execution_state_from_seed(&seed).unwrap();
         let Some(HostObjectSlots::FetchHeadersIterator(slots)) =
-            core.heap[iterator.0 as usize].host_slots.as_deref()
+            core.heap[iterator.0 as usize].host_slots()
         else {
             panic!("restored iterator slots");
         };

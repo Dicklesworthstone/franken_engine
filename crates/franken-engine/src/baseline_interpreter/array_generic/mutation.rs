@@ -116,7 +116,7 @@ impl InterpreterCore {
             };
             if object.properties.has_index_keys()
                 || object.typed_array.is_some()
-                || object.primitive_value.is_some()
+                || object.primitive_value().is_some()
             {
                 return Ok(false);
             }
@@ -181,11 +181,14 @@ fn range_with_keys(
     // Ordinary dense guards now inspect numeric storage without formatting or
     // allocating a property name per element. Decorated objects retain point
     // lookups: even a one-element fill must not scan a huge named dictionary.
-    let default_attributes = object.property_attributes.is_empty();
+    let default_attributes = object.property_attributes_is_empty();
     (start..end).all(|index| match object.properties.get_index(index) {
         None => {
             allow_holes
-                && (default_attributes || !object.property_attributes.contains_key(&key(index)))
+                && (default_attributes
+                    || !object
+                        .property_attributes()
+                        .is_some_and(|attrs| attrs.contains_key(&key(index))))
         }
         Some(Value::Accessor { .. }) => false,
         Some(_) => default_attributes || object.own_property_attributes(&key(index)).writable,
@@ -213,7 +216,7 @@ fn pop_can_use_storage(object: &HeapObject, length: u32) -> bool {
     // Pop reads and deletes, but does not write this index. A non-writable
     // configurable tail is legal; a non-configurable one must throw in order.
     !object.is_frozen
-        && (object.property_attributes.is_empty()
+        && (object.property_attributes_is_empty()
             || object
                 .own_property_attributes(&InterpreterCore::generic_index_key(u64::from(last)))
                 .configurable)
@@ -1226,11 +1229,11 @@ mod tests {
         let mut attributes = object.own_property_attributes(&key);
         attributes.writable = false;
         attributes.configurable = true;
-        object.property_attributes.insert(key.clone(), attributes);
+        object.property_attributes_mut().insert(key.clone(), attributes);
         assert!(pop_can_use_storage(&object, 1));
         let mut attributes = object.own_property_attributes(&key);
         attributes.configurable = false;
-        object.property_attributes.insert(key, attributes);
+        object.property_attributes_mut().insert(key, attributes);
         assert!(!pop_can_use_storage(&object, 1));
     }
 
@@ -1288,10 +1291,10 @@ mod tests {
         let key = InterpreterCore::generic_index_key(64);
         let mut attributes = object.own_property_attributes(&key);
         attributes.writable = false;
-        object.property_attributes.insert(key, attributes);
+        object.property_attributes_mut().insert(key, attributes);
         for unrelated in 0..128 {
             let key = RuntimePropertyKey::String(format!("named-{unrelated}").into());
-            object.property_attributes.insert(key, attributes);
+            object.property_attributes_mut().insert(key, attributes);
             for (start, end) in [(0, 64), (0, 128), (64, 65), (65, 66), (128, 128), (9, 3)] {
                 assert_eq!(
                     plain_writable_range(&object, start, end),
@@ -1328,7 +1331,7 @@ mod tests {
             let key = RuntimePropertyKey::String(format!("named-{index}").into());
             let mut attributes = object.own_property_attributes(&key);
             attributes.writable = false;
-            object.property_attributes.insert(key, attributes);
+            object.property_attributes_mut().insert(key, attributes);
         }
         let mut requests = Vec::new();
         assert!(range_with_keys(&object, 8_192, 8_193, false, |index| {
@@ -1364,14 +1367,14 @@ mod tests {
                         attributes.writable = next(&mut seed).is_multiple_of(2);
                         attributes.configurable = next(&mut seed).is_multiple_of(2);
                         attributes.enumerable = next(&mut seed).is_multiple_of(2);
-                        object.property_attributes.insert(key, attributes);
+                        object.property_attributes_mut().insert(key, attributes);
                     }
                 }
                 for index in 0..next(&mut seed) % 24 {
                     let key = RuntimePropertyKey::String(format!("named-{index}").into());
                     let mut attributes = object.own_property_attributes(&key);
                     attributes.writable = false;
-                    object.property_attributes.insert(key, attributes);
+                    object.property_attributes_mut().insert(key, attributes);
                 }
                 object.is_frozen = next(&mut seed).is_multiple_of(17);
                 for _ in 0..16 {

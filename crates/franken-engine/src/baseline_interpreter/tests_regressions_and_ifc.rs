@@ -1233,7 +1233,7 @@ mod lazy_seed_tests {
         object
             .properties
             .insert("payload".to_string(), Value::str("heap-owned-seed-payload"));
-        object.property_labels.insert(
+        object.property_labels_mut().insert(
             "payload".to_string(),
             Label::Custom {
                 name: "seed-property-label".repeat(4),

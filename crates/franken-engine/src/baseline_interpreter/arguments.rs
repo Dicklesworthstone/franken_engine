@@ -202,7 +202,10 @@ impl InterpreterCore {
                 .saturating_add(Self::estimate_string_bytes(&key).saturating_mul(2))
                 .saturating_add(Self::estimate_label_bytes(label))
         };
-        let old_label_bytes = object.property_labels.get(&key).map_or(0, label_bytes);
+        let old_label_bytes = object
+            .property_labels()
+            .and_then(|labels| labels.get(&key))
+            .map_or(0, label_bytes);
         let new_label_bytes = if matches!(label, Label::Public) {
             0
         } else {
@@ -223,9 +226,11 @@ impl InterpreterCore {
                 .get_mut(&key)
                 .expect("mapped argument exists") = value;
             if matches!(label, Label::Public) {
-                object.property_labels.remove(&key);
+                if !object.property_labels_exact_empty() {
+                    object.property_labels_mut().remove(&key);
+                }
             } else {
-                object.property_labels.insert(key, label);
+                object.property_labels_mut().insert(key, label);
             }
         });
         self.gc_write_barrier(object_id);

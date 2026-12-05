@@ -250,11 +250,12 @@ impl InterpreterCore {
                 && obj.typed_array.is_none()
                 && obj.cached_dense_length == Some(len_u32)
                 && obj.properties.exact_len() == obj.properties.len()
-                && obj.property_labels.exact_is_empty()
-                && obj
-                    .property_attributes
-                    .iter()
-                    .all(|(k, attrs)| attrs.writable || k.as_str() == Some("length"))
+                && obj.property_labels_exact_empty()
+                && obj.property_attributes().is_none_or(|attrs| {
+                    attrs
+                        .iter()
+                        .all(|(k, attrs)| attrs.writable || k.as_str() == Some("length"))
+                })
                 && (0..len_u32).all(|idx| {
                     obj.properties.get_index(idx).is_some_and(|val| {
                         matches!(
@@ -325,11 +326,12 @@ impl InterpreterCore {
                     && obj.typed_array.is_none()
                     && obj.cached_dense_length == Some(len_u32)
                     && obj.properties.exact_len() == obj.properties.len()
-                    && obj.property_labels.exact_is_empty()
-                    && obj
-                        .property_attributes
-                        .iter()
-                        .all(|(k, attrs)| attrs.writable || k.as_str() == Some("length"))
+                    && obj.property_labels_exact_empty()
+                    && obj.property_attributes().is_none_or(|attrs| {
+                        attrs
+                            .iter()
+                            .all(|(k, attrs)| attrs.writable || k.as_str() == Some("length"))
+                    })
             });
             if !still_plain {
                 return Ok(None);

@@ -2333,8 +2333,8 @@ impl InterpreterCore {
                 })?,
             );
         let mut object = HeapObject::new();
-        object.brand = Some(Box::new(JsString::from(marker)));
-        object.host_slots = Some(Box::new(HostObjectSlots::TimerHandle(timer_id)));
+        object.set_brand(JsString::from(marker));
+        object.set_host_slots(HostObjectSlots::TimerHandle(timer_id));
         for (name, kind) in [
             ("hasRef", BuiltinFunctionKind::TimerHasRef),
             ("ref", BuiltinFunctionKind::TimerRef),
@@ -9131,13 +9131,14 @@ impl InterpreterCore {
             .heap
             .get(heap_index)
             .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?;
-        if label == &Label::Public && object.property_labels.is_empty() {
+        if label == &Label::Public && object.property_labels_is_empty() {
             return self.create_data_property_or_throw(object_id, key, value);
         }
-        let previous_label_bytes =
-            Self::estimate_execution_seed_ordered_label_map_bytes(&object.property_labels);
+        let previous_label_bytes = object
+            .property_labels()
+            .map_or(0, Self::estimate_execution_seed_ordered_label_map_bytes);
         self.check_temporary_memory_budget(previous_label_bytes)?;
-        let mut projected_labels = object.property_labels.clone();
+        let mut projected_labels = object.property_labels().cloned().unwrap_or_default();
         let property_key = JsString::from(key.as_str());
         if label == &Label::Public {
             projected_labels.remove_exact(&property_key);
@@ -9151,7 +9152,7 @@ impl InterpreterCore {
         self.apply_memory_component_delta(0, projected_label_bytes)?;
         match self.create_data_property_or_throw(object_id, key, value) {
             Ok(()) => {
-                self.mutate_heap(|heap| heap[heap_index].property_labels = projected_labels);
+                self.mutate_heap(|heap| heap[heap_index].set_property_labels(projected_labels));
                 self.estimated_memory_bytes = self
                     .estimated_memory_bytes
                     .saturating_sub(previous_label_bytes);
@@ -9184,7 +9185,9 @@ impl InterpreterCore {
             }
             let object = self.heap.get(id.0 as usize)?;
             if object.contains_own_runtime_property(&runtime_key) {
-                return object.property_labels.get_exact(key);
+                return object
+                    .property_labels()
+                    .and_then(|labels| labels.get_exact(key));
             }
             current = self.observable_prototype_link(object, id);
             depth += 1;
@@ -9435,17 +9438,21 @@ impl InterpreterCore {
             return Ok(plain);
         }
         let object = &slot.object;
-        let attributed = object.property_attributes.keys().any(|key| match key {
-            RuntimePropertyKey::String(name) => name.as_str().is_some_and(|name| {
-                name == "length" || Self::canonical_array_index_key(name).is_some()
-            }),
-            RuntimePropertyKey::Symbol(_) => false,
+        let attributed = object.property_attributes().is_some_and(|attrs| {
+            attrs.keys().any(|key| match key {
+                RuntimePropertyKey::String(name) => name.as_str().is_some_and(|name| {
+                    name == "length" || Self::canonical_array_index_key(name).is_some()
+                }),
+                RuntimePropertyKey::Symbol(_) => false,
+            })
         });
         let plain = !(attributed
             || object.is_frozen
             || object.typed_array.is_some()
             || object.properties.exact_len() != object.properties.len()
-            || object.property_labels.has_index_keys()
+            || object
+                .property_labels()
+                .is_some_and(OrderedStringMap::has_index_keys)
             || object
                 .properties
                 .index_values()
@@ -10911,17 +10918,14 @@ impl InterpreterCore {
             .heap
             .get(index)
             .ok_or(InterpreterError::ObjectNotFound { id: date_id.0 })?;
-        let previous_bytes = if object.date_value.is_some() {
+        let previous_bytes = if object.has_date_value() {
             std::mem::size_of::<Float64>() as u64
         } else {
             0
         };
         self.apply_memory_component_delta(previous_bytes, std::mem::size_of::<Float64>() as u64)?;
         let time = Float64::new(time);
-        self.mutate_heap(|heap| match heap[index].date_value.as_deref_mut() {
-            Some(stored) => *stored = time,
-            None => heap[index].date_value = Some(Box::new(time)),
-        });
+        self.mutate_heap(|heap| heap[index].set_date_value(time));
         Ok(())
     }
 
@@ -10965,7 +10969,7 @@ impl InterpreterCore {
                 if self
                     .heap
                     .get(id.0 as usize)
-                    .is_some_and(|object| object.date_value.is_some()) =>
+                    .is_some_and(HeapObject::has_date_value) =>
             {
                 *id
             }
@@ -12607,7 +12611,7 @@ impl InterpreterCore {
                 .get(prototype.0 as usize)
                 .is_some_and(|prototype| {
                     prototype.own_runtime_property_value(key).is_none()
-                        && !prototype.deleted_virtual_keys.contains(key)
+                        && !prototype.has_deleted_virtual_key(key)
                 }),
             Some(_) => false,
         }
@@ -13273,11 +13277,7 @@ impl InterpreterCore {
             Self::estimate_weak_ref_target_bytes(&target),
         )?;
         self.mutate_heap(|heap| {
-            let slot = &mut heap[weak_ref.0 as usize].weak_ref_target;
-            match slot.as_deref_mut() {
-                Some(current) => *current = target,
-                None => *slot = Some(Box::new(target)),
-            }
+            heap[weak_ref.0 as usize].set_weak_ref_target(target);
         });
         self.gc_write_barrier(weak_ref);
         Ok(())
@@ -13296,17 +13296,12 @@ impl InterpreterCore {
             .get(object_id.0 as usize)
             .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?;
         let previous_bytes = object
-            .host_slots
-            .as_deref()
+            .host_slots()
             .map_or(0, Self::estimate_host_object_slots_bytes);
         let next_bytes = Self::estimate_host_object_slots_bytes(&slots);
         self.apply_memory_component_delta(previous_bytes, next_bytes)?;
         self.mutate_heap(|heap| {
-            let slot = &mut heap[object_id.0 as usize].host_slots;
-            match slot.as_deref_mut() {
-                Some(current) => *current = slots,
-                None => *slot = Some(Box::new(slots)),
-            }
+            heap[object_id.0 as usize].set_host_slots(slots);
         });
         self.gc_write_barrier(object_id);
         Ok(())
@@ -13323,8 +13318,7 @@ impl InterpreterCore {
             .heap
             .get(object_id.0 as usize)
             .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?
-            .host_slots
-            .as_deref()
+            .host_slots()
             .cloned()
             .ok_or_else(|| InterpreterError::InternalError {
                 details: format!("object#{} has no host slots", object_id.0),
@@ -13334,7 +13328,7 @@ impl InterpreterCore {
         let next_bytes = Self::estimate_host_object_slots_bytes(&updated);
         self.apply_memory_component_delta(previous_bytes, next_bytes)?;
         self.mutate_heap(|heap| {
-            if let Some(slot) = heap[object_id.0 as usize].host_slots.as_deref_mut() {
+            if let Some(slot) = heap[object_id.0 as usize].host_slots_mut() {
                 *slot = updated;
             }
         });
@@ -13349,7 +13343,7 @@ impl InterpreterCore {
                 .heap
                 .get(weak_ref.0 as usize)
                 .filter(|object| object.brand() == Some("WeakRef"))
-                .and_then(|object| object.weak_ref_target.as_deref())
+                .and_then(HeapObject::weak_ref_target)
                 .map(|target| (*weak_ref, target)),
             _ => None,
         }
@@ -14206,7 +14200,7 @@ impl InterpreterCore {
         let Some(object) = self.heap.get(list.0 as usize) else {
             return Ok(None);
         };
-        if !object.is_array || object.typed_array.is_some() || !object.property_labels.is_empty() {
+        if !object.is_array || object.typed_array.is_some() || !object.property_labels_is_empty() {
             return Ok(None);
         }
         let length = match object.properties.get("length") {
@@ -14571,7 +14565,11 @@ impl InterpreterCore {
         let mut winner = self
             .heap
             .get(arguments_list.0 as usize)
-            .and_then(|object| object.property_labels.get_exact(&property_key));
+            .and_then(|object| {
+                object
+                    .property_labels()
+                    .and_then(|labels| labels.get_exact(&property_key))
+            });
         if let Some(candidate) = self.binary_storage_label_ref(arguments_list)
             && winner.is_none_or(|current| candidate > current)
         {
@@ -14646,7 +14644,7 @@ impl InterpreterCore {
                         pending.extend(next.replace(*child_id));
                     }
                 }
-                if let Some(slots) = object.host_slots.as_deref() {
+                if let Some(slots) = object.host_slots() {
                     let mut visit_child = |child_id: ObjectId| {
                         if visited.insert(child_id) {
                             pending.extend(next.replace(child_id));

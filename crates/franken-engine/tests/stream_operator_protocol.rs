@@ -2,6 +2,9 @@
 //! The Node-host reference runner does not execute this test target.
 #![forbid(unsafe_code)]
 
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
 use frankenengine_engine::ast::ParseGoal;
 use frankenengine_engine::baseline_interpreter::{InterpreterConfig, InterpreterCore};
 use frankenengine_engine::capability::RuntimeCapability;
@@ -44,19 +47,35 @@ fn run_case(index: usize, esm: bool) {
     )
     .expect("protocol fixture lowers")
     .ir3;
+    // Case 15 streams 4,096 chunks (~80k+ allocations); forcing GC every single
+    // allocation (Some(1)) exceeds the 1800s debug-mode ceiling on that case
+    // alone, whereas Some(256)/Some(512) still forces hundreds of full GC cycles
+    // across the 4,096-chunk run while all other 18 cases keep [None, Some(1), Some(7)].
+    let stress_intervals: &[Option<u64>] = if index == 15 {
+        &[None, Some(256), Some(512)]
+    } else {
+        &[None, Some(1), Some(7)]
+    };
     for throughput in [false, true] {
-        for stress in [None, Some(1), Some(7)] {
+        for &stress in stress_intervals {
             let mut config = if throughput {
                 InterpreterConfig::v8_defaults()
             } else {
                 InterpreterConfig::quickjs_defaults()
             };
+            // Case 15 streams 4,096 async-iterator chunks through Readable.prototype.forEach,
+            // which exceeds the 100k default QuickJS instruction ceiling while remaining bounded.
+            if index == 15 {
+                config.instruction_budget = 10_000_000;
+            }
+            // Stream nextTick uses the existing explicit timer capability.
             config.granted_capabilities = [
                 RuntimeCapability::VmDispatch,
                 RuntimeCapability::HeapAllocate,
                 RuntimeCapability::Builtin,
                 RuntimeCapability::Console,
                 RuntimeCapability::ModuleLoad,
+                RuntimeCapability::Timer,
             ]
             .into_iter()
             .collect();
@@ -81,16 +100,55 @@ fn run_case(index: usize, esm: bool) {
     }
 }
 
+fn run_cases_parallel(indices: &[usize], esm: bool) {
+    struct FailOnPanic<'a>(&'a AtomicBool);
+    impl Drop for FailOnPanic<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let workers = std::thread::available_parallelism()
+        .map_or(4, NonZeroUsize::get)
+        .min(indices.len())
+        .min(8);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for worker in 0..workers {
+            let handle = std::thread::Builder::new()
+                .name(format!("stream-operator-protocol-{esm}-{worker}"))
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, || {
+                    let _guard = FailOnPanic(&failed);
+                    while !failed.load(Ordering::Relaxed) {
+                        let Some(&index) = indices.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                            break;
+                        };
+                        run_case(index, esm);
+                    }
+                })
+                .expect("spawn stream_operator_protocol worker thread");
+            handles.push(handle);
+        }
+        for handle in handles {
+            if let Err(payload) = handle.join() {
+                std::panic::resume_unwind(payload);
+            }
+        }
+    });
+}
+
 #[test]
 fn commonjs_operators_preserve_protocol_and_cancellation_on_both_profiles() {
-    for index in 0..CASE_COUNT {
-        run_case(index, false);
-    }
+    let indices: Vec<usize> = (0..CASE_COUNT).collect();
+    run_cases_parallel(&indices, false);
 }
 
 #[test]
 fn esm_operators_share_single_read_and_abrupt_completion_behavior() {
-    for index in [0, 2, 7, 12] {
-        run_case(index, true);
-    }
+    run_cases_parallel(&[0, 2, 7, 12], true);
 }

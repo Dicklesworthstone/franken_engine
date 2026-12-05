@@ -150,6 +150,7 @@ fn bd_qsiov_exec_file_request_label_excludes_only_callable_callbacks() {
                 contained_cells: BTreeSet::new(),
                 opaque_external: false,
                 is_global_root: false,
+                returns_callable: false,
             })
             .collect::<Vec<_>>();
         inputs.push(FlowValue {
@@ -164,6 +165,7 @@ fn bd_qsiov_exec_file_request_label_excludes_only_callable_callbacks() {
             contained_cells: BTreeSet::new(),
             opaque_external: false,
             is_global_root: false,
+            returns_callable: false,
         });
         inputs
     };

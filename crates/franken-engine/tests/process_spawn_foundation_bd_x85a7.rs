@@ -2613,6 +2613,23 @@ fn exec_file_factory_callback_ifc_keeps_secret_sinks_and_non_callable_returns_bl
     assert_eq!(ok.console_output.len(), 1);
     assert_eq!(ok.console_output[0].message, "kept true ok");
 
+    let reassigned_ok = run_with_crypto(
+        r#"
+        const cp = require('child_process');
+        let make = () => () => {};
+        make = () => (error, stdout) => { console.log('reassigned', error === null, stdout); };
+        cp.execFile('tool', ['payload'], make());
+        "#,
+    )
+    .expect(
+        "direct reassignment to another callback-returning factory must preserve callable shape",
+    );
+    assert_eq!(reassigned_ok.console_output.len(), 1);
+    assert_eq!(
+        reassigned_ok.console_output[0].message,
+        "reassigned true ok"
+    );
+
     // Negative controls: non-callable return paths, reassigned factory
     // bindings, async factories (returning a Promise, not a function), and
     // secret leaks inside the returned callback MUST remain rejected.
@@ -2639,6 +2656,60 @@ fn exec_file_factory_callback_ifc_keeps_secret_sinks_and_non_callable_returns_bl
             let make = () => () => {};
             const mutate = () => { make = () => ({ env: { SECRET: secret } }); };
             mutate();
+            cp.execFile('tool', ['payload'], make());
+            "#,
+            Label::Public,
+        ),
+        (
+            "direct_reassigned_factory_binding",
+            r#"
+            const cp = require('child_process');
+            const crypto = require('crypto');
+            const secret = crypto.randomUUID();
+            let make = () => () => {};
+            make = () => ({ env: { SECRET: secret } });
+            cp.execFile('tool', ['payload'], make());
+            "#,
+            Label::Public,
+        ),
+        (
+            "direct_reassigned_factory_blocks_opaque_callable_downgrade",
+            r#"
+            let make = () => () => 1;
+            make = () => globalThis.hostFn;
+            const fnVal = make();
+            console.log(fnVal());
+            "#,
+            Label::Internal,
+        ),
+        (
+            "global_setter_reassigned_factory_binding",
+            r#"
+            const cp = require('child_process');
+            const crypto = require('crypto');
+            const secret = crypto.randomUUID();
+            let make = () => () => {};
+            Object.defineProperty(globalThis, 'trigger', {
+                set() { make = () => ({ env: { SECRET: secret } }); }
+            });
+            make = () => () => {};
+            trigger = 1;
+            cp.execFile('tool', ['payload'], make());
+            "#,
+            Label::Public,
+        ),
+        (
+            "global_getter_reassigned_factory_binding",
+            r#"
+            const cp = require('child_process');
+            const crypto = require('crypto');
+            const secret = crypto.randomUUID();
+            let make = () => () => {};
+            Object.defineProperty(globalThis, 'trap', {
+                get() { make = () => ({ env: { SECRET: secret } }); return 0; }
+            });
+            make = () => () => {};
+            void trap;
             cp.execFile('tool', ['payload'], make());
             "#,
             Label::Public,

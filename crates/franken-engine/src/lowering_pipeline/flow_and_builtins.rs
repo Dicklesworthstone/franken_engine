@@ -9383,9 +9383,10 @@ impl BindingFlowShapes {
 
     pub(super) fn insert(&mut self, binding_id: BindingId, shape: FlowValueShape) {
         self.shapes.insert(binding_id, shape);
-        if shape != FlowValueShape::Callable {
-            self.returns_callable.remove(&binding_id);
-        }
+        // Fail closed on every binding shape overwrite: callers that prove a
+        // newly stored callable always returns a fresh closure must explicitly
+        // re-assert `set_returns_callable(binding_id, true)`.
+        self.returns_callable.remove(&binding_id);
         if nonprimitive_binding_sweep_resets(shape) {
             self.nonprimitive.insert(binding_id);
         } else {
@@ -11724,6 +11725,16 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     FlowValueShape::Unknown
                 };
                 let mut value = fresh_shaped_flow_value(label.clone(), shape, &mut next_identity);
+                if shape == FlowValueShape::Unknown && *env.global_surface_mutated {
+                    // After any global surface mutation, reading an unknown
+                    // global name can invoke an accessor getter on `globalThis`
+                    // or `Object.prototype` that mutates captured bindings or
+                    // heap-backed objects.
+                    invalidate_nonprimitive_flow_shapes(&mut value_stack);
+                    invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
+                    invalidate_heap_backed_flow_shapes(&mut value_stack);
+                    invalidate_heap_backed_binding_flow_shapes(&mut binding_flow_shapes);
+                }
                 if shape != FlowValueShape::Primitive {
                     value.is_global_root = true;
                 }
@@ -11733,6 +11744,10 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
             Ir1Op::ResolveNameStatus { .. } => Label::Internal,
             Ir1Op::DeleteName { .. } => {
                 bindings_changed |= env.record_global_surface_mutation();
+                invalidate_nonprimitive_flow_shapes(&mut value_stack);
+                invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
+                invalidate_heap_backed_flow_shapes(&mut value_stack);
+                invalidate_heap_backed_binding_flow_shapes(&mut binding_flow_shapes);
                 // The boolean delete result observes whether a dynamic name
                 // was resident; treat it as an Internal primitive, mirroring
                 // the dynamic-name load lane.
@@ -11822,7 +11837,14 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 let label = value.label.clone();
                 bindings_changed |= env.record_global_mutation(&label);
                 bindings_changed |= env.record_global_surface_mutation();
+                // Assigning an undeclared global can invoke an accessor setter
+                // on `globalThis` or `Object.prototype` that mutates captured
+                // lexical bindings or heap-backed objects.
+                invalidate_nonprimitive_flow_shapes(&mut value_stack);
                 invalidate_nonprimitive_flow_shapes(std::slice::from_mut(&mut value));
+                invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
+                invalidate_heap_backed_flow_shapes(&mut value_stack);
+                invalidate_heap_backed_binding_flow_shapes(&mut binding_flow_shapes);
                 value_stack.push(value);
                 label
             }
@@ -12368,6 +12390,13 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                         FlowValueShape::Callable => FlowValueShape::Callable,
                         _ => FlowValueShape::Unknown,
                     },
+                );
+                binding_flow_shapes.set_returns_callable(
+                    *binding_id,
+                    matches!(operator, AssignmentOperator::Assign)
+                        && rhs.shape == FlowValueShape::Callable
+                        && rhs.returns_callable
+                        && !rhs.opaque_external,
                 );
                 if may_coerce {
                     invalidate_nonprimitive_flow_shapes(&mut value_stack);

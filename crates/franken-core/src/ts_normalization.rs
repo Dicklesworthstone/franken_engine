@@ -2779,6 +2779,54 @@ namespace Demo {
     }
 
     #[test]
+    fn type_erasure_preserves_same_line_jsx_closing_and_self_closing_tags() {
+        // Two closing tags on the same line (`</i>)}</main>`) must not fuse
+        // `/i>)}</` into a RegExp literal that breaks delimiter pairing.
+        let nested_tsx = "interface Props { label: string; }\nexport function App(props: Props) {\n  return <main>{[1].map(n => <i key=\"first\" key=\"last\">{props.label}</i>)}</main>;\n}\n";
+        let declarations_erased = type_erasure::erase_type_space_declarations(nested_tsx);
+        assert!(
+            !declarations_erased.contains("interface Props"),
+            "interface declaration must be erased: {declarations_erased}"
+        );
+        assert_eq!(declarations_erased.len(), nested_tsx.len());
+        let erased = type_erasure::erase(nested_tsx);
+        assert!(!erased.contains("interface Props"), "{erased}");
+        assert!(!erased.contains(": Props"), "{erased}");
+        assert!(erased.contains("</i>)}</main>"), "{erased}");
+        assert_eq!(erased.len(), nested_tsx.len());
+
+        // Fragments, member/namespaced closing tags, and self-closing tags
+        // after `{expr}` attributes on one line must also keep balanced spans.
+        let extra_tsx = "type Item = string;\nfunction Row(a: Item, b: Item) { return <><Ui.Card x={a}/><svg:g y={b} /></Ui.Card></>; }\n";
+        let extra_erased = type_erasure::erase(extra_tsx);
+        assert!(!extra_erased.contains("type Item"), "{extra_erased}");
+        assert!(!extra_erased.contains(": Item"), "{extra_erased}");
+        assert!(
+            extra_erased.contains("<><Ui.Card x={a}/><svg:g y={b} /></Ui.Card></>"),
+            "{extra_erased}"
+        );
+        assert_eq!(extra_erased.len(), extra_tsx.len());
+
+        // Real RegExp literals after `<` or on a new line after `}` remain
+        // intact so unmatched delimiters inside them do not break erasure.
+        let regex_ts = "interface Keep { n: number; }\nfunction check(s: string, a: number): boolean {\n  const x = a</[)]/.source.length && a < /foo)>/g.source.length;\n  { const inner: number = 1; void inner; }\n  />[)]/.test(s);\n  return x;\n}\n";
+        let regex_erased = type_erasure::erase(regex_ts);
+        assert!(!regex_erased.contains("interface Keep"), "{regex_erased}");
+        assert!(!regex_erased.contains(": string"), "{regex_erased}");
+        assert!(!regex_erased.contains(": number"), "{regex_erased}");
+        assert!(
+            regex_erased.contains("a</[)]/.source.length"),
+            "{regex_erased}"
+        );
+        assert!(
+            regex_erased.contains("a < /foo)>/g.source.length"),
+            "{regex_erased}"
+        );
+        assert!(regex_erased.contains("/>[)]/.test(s);"), "{regex_erased}");
+        assert_eq!(regex_erased.len(), regex_ts.len());
+    }
+
+    #[test]
     fn parameter_properties_lower_inline_defaults_and_contextual_names() {
         assert_normalized_output(
             r#"

@@ -733,11 +733,20 @@ fn tokenize(source: &str) -> Option<Vec<Token<'_>>> {
     let mut regex_allowed = true;
     let mut control_parens = Vec::new();
     let mut previous = "";
+    let mut previous_end = None;
     let mut before_previous = "";
-    while let Some(token) = next_token(source, &mut cursor, regex_allowed, 0)? {
+    while let Some(token) = next_token(
+        source,
+        &mut cursor,
+        regex_allowed,
+        previous,
+        previous_end,
+        0,
+    )? {
         regex_allowed = regex_after_token(&token, previous, before_previous, &mut control_parens);
         before_previous = previous;
         previous = token.text;
+        previous_end = Some(token.end);
         tokens.push(token);
     }
     Some(tokens)
@@ -750,6 +759,8 @@ fn next_token<'a>(
     source: &'a str,
     cursor: &mut usize,
     regex_allowed: bool,
+    previous: &str,
+    previous_end: Option<usize>,
     depth: usize,
 ) -> Option<Option<Token<'a>>> {
     while *cursor < source.len() {
@@ -773,7 +784,11 @@ fn next_token<'a>(
         } else if ch == '`' {
             *cursor = template_end(source, *cursor, depth)?;
             Kind::Literal
-        } else if ch == '/' && regex_allowed && regex_end(source, *cursor).is_some() {
+        } else if ch == '/'
+            && regex_allowed
+            && !is_jsx_tag_slash(source, start, previous, previous_end)
+            && regex_end(source, *cursor).is_some()
+        {
             *cursor = regex_end(source, *cursor)?;
             Kind::Literal
         } else if ch == '_' || ch == '$' || ch.is_alphabetic() {
@@ -933,13 +948,79 @@ fn template_end(source: &str, start: usize, depth: usize) -> Option<usize> {
     None
 }
 
+fn is_jsx_tag_slash(
+    source: &str,
+    slash: usize,
+    previous: &str,
+    previous_end: Option<usize>,
+) -> bool {
+    if previous == "<" && previous_end == Some(slash) {
+        return is_jsx_closing_tag_after_slash(source, slash);
+    }
+    // Self-closing JSX tags following an attribute expression (`<Tag x={v}/>`
+    // or `<Tag x={v} />`) sit after `}` where `regex_may_follow` is true; do
+    // not let two self-closing tags on one line fuse into a regex literal.
+    previous == "}"
+        && source[slash..].starts_with("/>")
+        && previous_end
+            .is_some_and(|end| !source[end..slash].contains(['\n', '\r', '\u{2028}', '\u{2029}']))
+}
+
+fn is_jsx_closing_tag_after_slash(source: &str, slash: usize) -> bool {
+    let rest = source[slash + 1..].trim_start_matches(char::is_whitespace);
+    if rest.starts_with('>') {
+        return true;
+    }
+    let Some(first) = rest.chars().next() else {
+        return false;
+    };
+    if !(first == '_' || first == '$' || first.is_alphabetic()) {
+        return false;
+    }
+    let mut idx = first.len_utf8();
+    let mut saw_namespace = false;
+    let mut saw_member = false;
+    while let Some(ch) = rest[idx..].chars().next() {
+        if ch == '_' || ch == '$' || ch == '-' || ch.is_alphanumeric() {
+            idx += ch.len_utf8();
+        } else if (ch == '.' && !saw_namespace) || (ch == ':' && !saw_namespace && !saw_member) {
+            if ch == ':' {
+                saw_namespace = true;
+            } else {
+                saw_member = true;
+            }
+            idx += 1;
+            let Some(next) = rest[idx..].chars().next() else {
+                return false;
+            };
+            if !(next == '_' || next == '$' || next.is_alphabetic()) {
+                return false;
+            }
+            idx += next.len_utf8();
+        } else {
+            break;
+        }
+    }
+    rest[idx..]
+        .trim_start_matches(char::is_whitespace)
+        .starts_with('>')
+}
+
 fn interpolation_end(source: &str, mut cursor: usize, depth: usize) -> Option<usize> {
     let mut braces = 1usize;
     let mut regex_allowed = true;
     let mut control_parens = Vec::new();
     let mut previous = "";
+    let mut previous_end = None;
     let mut before_previous = "";
-    while let Some(token) = next_token(source, &mut cursor, regex_allowed, depth)? {
+    while let Some(token) = next_token(
+        source,
+        &mut cursor,
+        regex_allowed,
+        previous,
+        previous_end,
+        depth,
+    )? {
         match token.text {
             "{" => braces += 1,
             "}" => {
@@ -953,6 +1034,7 @@ fn interpolation_end(source: &str, mut cursor: usize, depth: usize) -> Option<us
         regex_allowed = regex_after_token(&token, previous, before_previous, &mut control_parens);
         before_previous = previous;
         previous = token.text;
+        previous_end = Some(token.end);
     }
     None
 }

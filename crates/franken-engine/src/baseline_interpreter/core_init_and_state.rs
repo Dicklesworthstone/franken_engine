@@ -15780,3 +15780,459 @@ impl InterpreterCore {
         }
     }
 }
+
+/// Completion state for one engine-owned Writable write record. The token is
+/// checked by the internal callback builtin so a retained or duplicated guest
+/// callback cannot complete a later write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WritableWriteStatus {
+    Pending,
+    Active(u32),
+    Completed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct WritableWriteRecord {
+    pub(super) value: Value,
+    pub(super) label: Label,
+    pub(super) units: usize,
+    pub(super) callback: Option<WritableCallbackRecord>,
+    pub(super) status: WritableWriteStatus,
+    /// Whether this record completed under the stream's one shared terminal
+    /// write error. Keeping only a bit avoids duplicating an attacker-sized
+    /// error value into every queued record at the memory ceiling.
+    pub(super) completion_failed: bool,
+}
+
+/// Allocation-exact split FIFO for live Writable records. `LinkedList` gives
+/// every append one independently charged node, so a transaction never needs
+/// to clone or grow an allocator-rounded queue before its budget preflight.
+///
+/// Completed records remain in registration order for deferred callbacks, but
+/// they must not sit in front of the active/pending scheduler cursor. Keeping
+/// completed and ready nodes in separate lists makes activation, completion,
+/// callback drainage, pending-token accounting, and hot-path memory accounting
+/// constant time. Moving the ready front uses `split_off(1)` plus `append`, so
+/// the already-charged linked-list node is relinked without another allocation.
+#[allow(clippy::linkedlist)]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct WritableWriteQueue {
+    pub(super) completed: LinkedList<WritableWriteRecord>,
+    pub(super) ready: LinkedList<WritableWriteRecord>,
+    pub(super) retained_bytes: u64,
+    #[cfg(test)]
+    pub(super) scheduler_steps: u64,
+}
+
+impl WritableWriteQueue {
+    pub(super) fn len(&self) -> usize {
+        self.completed.len().saturating_add(self.ready.len())
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.completed.is_empty() && self.ready.is_empty()
+    }
+
+    pub(super) fn retained_bytes(&self) -> u64 {
+        self.retained_bytes
+    }
+
+    pub(super) fn recompute_retained_bytes(&self) -> u64 {
+        self.iter().fold(0u64, |total, record| {
+            total.saturating_add(InterpreterCore::estimate_writable_write_record_bytes(
+                record,
+            ))
+        })
+    }
+
+    pub(super) fn pending_len(&self) -> usize {
+        self.ready
+            .len()
+            .saturating_sub(usize::from(self.ready.front().is_some_and(|record| {
+                matches!(
+                    record.status,
+                    WritableWriteStatus::Active(_) | WritableWriteStatus::Completed
+                )
+            })))
+    }
+
+    pub(super) fn iter(
+        &self,
+    ) -> std::iter::Chain<
+        std::collections::linked_list::Iter<'_, WritableWriteRecord>,
+        std::collections::linked_list::Iter<'_, WritableWriteRecord>,
+    > {
+        self.completed.iter().chain(self.ready.iter())
+    }
+
+    pub(super) fn iter_mut(
+        &mut self,
+    ) -> std::iter::Chain<
+        std::collections::linked_list::IterMut<'_, WritableWriteRecord>,
+        std::collections::linked_list::IterMut<'_, WritableWriteRecord>,
+    > {
+        self.completed.iter_mut().chain(self.ready.iter_mut())
+    }
+
+    pub(super) fn front(&self) -> Option<&WritableWriteRecord> {
+        self.completed.front().or_else(|| self.ready.front())
+    }
+
+    pub(super) fn ready_front(&self) -> Option<&WritableWriteRecord> {
+        self.ready.front()
+    }
+
+    pub(super) fn push_back(&mut self, record: WritableWriteRecord) {
+        let record_bytes = InterpreterCore::estimate_writable_write_record_bytes(&record);
+        self.retained_bytes = self.retained_bytes.saturating_add(record_bytes);
+        self.ready.push_back(record);
+        self.record_scheduler_steps(1);
+    }
+
+    pub(super) fn has_active_token(&self, token: u32) -> bool {
+        self.ready
+            .front()
+            .is_some_and(|record| record.status == WritableWriteStatus::Active(token))
+    }
+
+    pub(super) fn active_label(&self, token: u32) -> Option<&Label> {
+        self.ready
+            .front()
+            .filter(|record| record.status == WritableWriteStatus::Active(token))
+            .map(|record| &record.label)
+    }
+
+    pub(super) fn has_active(&self) -> bool {
+        self.ready
+            .front()
+            .is_some_and(|record| matches!(record.status, WritableWriteStatus::Active(_)))
+    }
+
+    pub(super) fn has_completed(&self) -> bool {
+        !self.completed.is_empty()
+            || self
+                .ready
+                .front()
+                .is_some_and(|record| record.status == WritableWriteStatus::Completed)
+    }
+
+    pub(super) fn activate_front(&mut self, token: u32) -> bool {
+        let Some(record) = self.ready.front_mut() else {
+            return false;
+        };
+        if record.status != WritableWriteStatus::Pending {
+            return false;
+        }
+        record.status = WritableWriteStatus::Active(token);
+        self.record_scheduler_steps(1);
+        true
+    }
+
+    pub(super) fn rollback_active(&mut self, token: u32) -> bool {
+        let Some(record) = self.ready.front_mut() else {
+            return false;
+        };
+        if record.status != WritableWriteStatus::Active(token) {
+            return false;
+        }
+        record.status = WritableWriteStatus::Pending;
+        self.record_scheduler_steps(1);
+        true
+    }
+
+    pub(super) fn complete_active(&mut self, token: u32, completion_failed: bool) -> Option<usize> {
+        let record = self.ready.front_mut()?;
+        if record.status != WritableWriteStatus::Active(token) {
+            return None;
+        }
+        let units = record.units;
+        record.status = WritableWriteStatus::Completed;
+        record.completion_failed = completion_failed;
+        self.move_ready_front_to_completed();
+        self.record_scheduler_steps(1);
+        Some(units)
+    }
+
+    pub(super) fn complete_all_ready_failed(&mut self) {
+        let visited = u64::try_from(self.ready.len()).unwrap_or(u64::MAX);
+        for record in &mut self.ready {
+            record.status = WritableWriteStatus::Completed;
+            record.completion_failed = true;
+        }
+        self.completed.append(&mut self.ready);
+        self.record_scheduler_steps(visited);
+    }
+
+    pub(super) fn all_completed(&self) -> bool {
+        self.ready
+            .iter()
+            .all(|record| record.status == WritableWriteStatus::Completed)
+    }
+
+    pub(super) fn active_units(&self) -> usize {
+        self.ready.front().map_or(0, |record| {
+            if matches!(record.status, WritableWriteStatus::Active(_)) {
+                record.units
+            } else {
+                0
+            }
+        })
+    }
+
+    pub(super) fn pop_completed_front(&mut self) -> Option<WritableWriteRecord> {
+        let record = if let Some(record) = self.completed.pop_front() {
+            record
+        } else if self
+            .ready
+            .front()
+            .is_some_and(|record| record.status == WritableWriteStatus::Completed)
+        {
+            // Unit tests sometimes arrange a completed prefix directly. The
+            // production completion path relinks it into `completed` first.
+            self.ready.pop_front()?
+        } else {
+            return None;
+        };
+        let record_bytes = InterpreterCore::estimate_writable_write_record_bytes(&record);
+        self.retained_bytes = self.retained_bytes.saturating_sub(record_bytes);
+        self.record_scheduler_steps(1);
+        Some(record)
+    }
+
+    pub(super) fn normalize_completed_prefix(&mut self) {
+        while self
+            .ready
+            .front()
+            .is_some_and(|record| record.status == WritableWriteStatus::Completed)
+        {
+            self.move_ready_front_to_completed();
+            self.record_scheduler_steps(1);
+        }
+        // This recovery path is reachable only from tests that construct
+        // internal queue states directly. Production completion relinks the
+        // node at the status transition.
+    }
+
+    pub(super) fn move_ready_front_to_completed(&mut self) {
+        debug_assert!(!self.ready.is_empty());
+        let tail = self.ready.split_off(1);
+        self.completed.append(&mut self.ready);
+        self.ready = tail;
+    }
+
+    #[cfg(test)]
+    pub(super) fn scheduler_steps(&self) -> u64 {
+        self.scheduler_steps
+    }
+
+    pub(super) fn record_scheduler_steps(&mut self, steps: u64) {
+        #[cfg(test)]
+        {
+            self.scheduler_steps = self.scheduler_steps.saturating_add(steps);
+        }
+        #[cfg(not(test))]
+        let _ = steps;
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Index<usize> for WritableWriteQueue {
+    type Output = WritableWriteRecord;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        self.iter()
+            .nth(index)
+            .expect("Writable write queue test index was validated")
+    }
+}
+
+#[cfg(test)]
+impl std::ops::IndexMut<usize> for WritableWriteQueue {
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        self.iter_mut()
+            .nth(index)
+            .expect("Writable write queue test index was validated")
+    }
+}
+
+impl<'a> IntoIterator for &'a WritableWriteQueue {
+    type Item = &'a WritableWriteRecord;
+    type IntoIter = std::iter::Chain<
+        std::collections::linked_list::Iter<'a, WritableWriteRecord>,
+        std::collections::linked_list::Iter<'a, WritableWriteRecord>,
+    >;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut WritableWriteQueue {
+    type Item = &'a mut WritableWriteRecord;
+    type IntoIter = std::iter::Chain<
+        std::collections::linked_list::IterMut<'a, WritableWriteRecord>,
+        std::collections::linked_list::IterMut<'a, WritableWriteRecord>,
+    >;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct WritableCallbackRecord {
+    pub(super) value: Value,
+    pub(super) label: Label,
+    /// Module active when a raw function callback was registered. Closure
+    /// values are still resolved through `closure_module_origins` at call
+    /// time, because their owner may differ from their registration site.
+    pub(super) module_specifier: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct WritableEndCallbackRecord {
+    pub(super) callback: WritableCallbackRecord,
+    pub(super) registered_after_end: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WritableFinalStatus {
+    NotStarted,
+    Active(u32),
+    Done,
+}
+
+/// Deferred lifecycle work has its own deterministic checkpoint ahead of
+/// microtasks and Immediate macrotasks. This matches Node/Bun's stream-tick
+/// ordering without pretending pure stream bookkeeping is host I/O.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WritableTickPhase {
+    Callbacks,
+    Finish,
+    Error,
+    Close,
+    Release,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WritableErrorOrigin {
+    Write,
+    Final,
+    Destroy,
+}
+
+/// Authenticated stream role. Public `__type` mirrors remain guest-mutable,
+/// so every dual-stream branch consults this fixed-size engine-owned marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WritableStreamFlavor {
+    Writable,
+    PassThrough,
+    Transform,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WritableTerminalCallbackError {
+    EndAfterFinish,
+    EndAfterDestroy,
+    WriteAfterFinish,
+    WriteAfterDestroy,
+}
+
+impl WritableTerminalCallbackError {
+    pub(super) fn message(self) -> &'static str {
+        match self {
+            Self::EndAfterFinish => "Cannot call end after a stream was finished",
+            Self::EndAfterDestroy => "Cannot call end after a stream was destroyed",
+            Self::WriteAfterFinish => "write after end",
+            Self::WriteAfterDestroy => "Cannot call write after a stream was destroyed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct WritableTerminalCallbackRecord {
+    pub(super) callback: WritableCallbackRecord,
+    pub(super) error: WritableTerminalCallbackError,
+}
+
+/// Accounted, engine-owned state retained after the live Writable kernel has
+/// released its queues and implementation callbacks. Keeping this separate
+/// from `writable_streams` prevents closed instances from inflating every
+/// active-stream scheduler scan while preserving branding, state views, IFC
+/// provenance, and deterministic post-close callback delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct WritableTerminalState {
+    pub(super) object_mode: bool,
+    pub(super) high_water_mark: usize,
+    pub(super) end_requested: bool,
+    pub(super) finished: bool,
+    pub(super) buffered_length: usize,
+    pub(super) cork_depth: u32,
+    /// `end(callback)` after an error-bearing destroy is settled with the
+    /// destroyed-stream error. Bun ignores this callback after a no-error
+    /// destroy, so that distinction must survive live-state release.
+    pub(super) accepts_late_end_callback: bool,
+    #[allow(clippy::linkedlist)]
+    pub(super) callbacks: LinkedList<WritableTerminalCallbackRecord>,
+    pub(super) tick_sequence: Option<u64>,
+    pub(super) lifecycle_label: Label,
+}
+
+/// Authoritative Writable state. Public `writable*` properties are mirrors
+/// only; guest writes or deletions cannot forge progress, callback tokens, or
+/// lifecycle completion.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct WritableState {
+    pub(super) flavor: WritableStreamFlavor,
+    pub(super) object_mode: bool,
+    pub(super) high_water_mark: usize,
+    pub(super) write_callback: Option<Value>,
+    pub(super) final_callback: Option<Value>,
+    pub(super) writes: WritableWriteQueue,
+    pub(super) buffered_length: usize,
+    pub(super) need_drain: bool,
+    /// Nested `cork()` depth. This fixed-size field is covered by the
+    /// conservative Writable base charge.
+    pub(super) cork_depth: u32,
+    pub(super) end_requested: bool,
+    /// Synchronous destroy brand retained until deferred close/release.
+    pub(super) destroy_requested: bool,
+    // A node-counted list makes each FIFO append one deterministic charged
+    // allocation. A VecDeque cannot provide a contractual upper bound for the
+    // capacity returned by `try_reserve_exact`, which makes atomic budget
+    // preflight impossible at the memory ceiling.
+    #[allow(clippy::linkedlist)]
+    pub(super) end_callbacks: LinkedList<WritableEndCallbackRecord>,
+    /// Number of callbacks that belonged to the terminal batch when the
+    /// current finish/write-error phase began. Re-entrant `end(callback)`
+    /// registrations append to the same FIFO but are intentionally excluded
+    /// from the in-flight batch, matching Node's post-finish error ordering.
+    pub(super) end_callback_batch_remaining: usize,
+    /// Late callbacks that were already queued when a successful terminal
+    /// callback re-entered `destroy()`. They still observe the finished-stream
+    /// error before the destroy error event; callbacks registered after that
+    /// destroy remain outside this fixed batch and run after close.
+    pub(super) finished_end_callback_batch_remaining: usize,
+    pub(super) final_status: WritableFinalStatus,
+    pub(super) prefinish_emitted: bool,
+    /// Becomes true before the first success `end(callback)` runs, matching
+    /// Node/Bun's observable `writableFinished` state during that callback.
+    pub(super) finished: bool,
+    pub(super) terminal_error: Option<(Value, Label)>,
+    pub(super) terminal_error_origin: Option<WritableErrorOrigin>,
+    /// Prevents a re-entrant `destroy()` from emitting an already-observed
+    /// terminal error a second time.
+    pub(super) terminal_error_emitted: bool,
+    pub(super) tick_phase: WritableTickPhase,
+    /// Monotonic scheduling sequence for the next internal stream checkpoint.
+    /// Keeping it in the fixed-size, already-accounted state preserves FIFO
+    /// scheduling without retaining a second allocation-owning queue.
+    pub(super) tick_sequence: Option<u64>,
+    /// Sequence reserved by an engine-owned PassThrough `_final` before its
+    /// synchronous `prefinish`. It is not scheduler-visible until the
+    /// authenticated final token completes immediately or after readable
+    /// `end`, so re-entrant/unrelated work cannot strand that token.
+    pub(super) deferred_final_tick_sequence: Option<u64>,
+    pub(super) inside_write_invocation: bool,
+    pub(super) lifecycle_label: Label,
+}

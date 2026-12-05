@@ -1079,7 +1079,7 @@ impl InterpreterCore {
                 &mut BTreeSet::new(),
                 &mut BTreeSet::new(),
             ));
-        Self {
+        let mut core = Self {
             config,
             hook: None,
             pruned_hostcall_dispatch: None,
@@ -1339,7 +1339,9 @@ impl InterpreterCore {
             gc: collector::GcState::default(),
             shape_table: shape_ic::ShapeTable::default(),
             ic_store: shape_ic::ModuleIcStore::default(),
-        }
+        };
+        core.gc_reset_triggers();
+        core
     }
 
     pub fn set_hook(&mut self, hook: Arc<dyn InterpreterHook>) {

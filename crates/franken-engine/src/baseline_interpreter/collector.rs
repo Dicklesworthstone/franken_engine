@@ -1301,7 +1301,7 @@ impl InterpreterCore {
     const ADAPTIVE_GC_FLOOR_OBJECTS: usize = 32_768;
     const ADAPTIVE_GC_FLOOR_BYTES: u64 = 64 * 1024 * 1024;
 
-    fn gc_reset_triggers(&mut self) {
+    pub(super) fn gc_reset_triggers(&mut self) {
         let max_objects = self.config.max_heap_objects as usize;
         let budget_objects = (max_objects / 4).saturating_mul(3).max(1);
         self.gc.trigger_objects = budget_objects.min(Self::ADAPTIVE_GC_FLOOR_OBJECTS);
@@ -1370,6 +1370,70 @@ impl InterpreterCore {
         let bytes_before = self.estimated_memory_bytes;
         let mut reclaimed_objects = 0u64;
         let mut reclaimed_bytes = 0u64;
+        // Dead popped callee register frames above the active call-stack window
+        // are not GC roots (see `gc_mark_roots`); scrub them during collection
+        // so reclaimed handles cannot dangle in unused register slots and any
+        // dead inline strings/labels release their memory immediately.
+        #[cfg(test)]
+        let drop_execution_roots = self.gc.drop_execution_roots;
+        #[cfg(not(test))]
+        let drop_execution_roots = false;
+        if !drop_execution_roots {
+            let active_end = self.gc_active_register_end();
+            let clear_end = self.register_dirty_end.min(self.registers.len());
+            if active_end < clear_end {
+                let has_dirty_value = self.registers[active_end..clear_end]
+                    .iter()
+                    .any(|value| !matches!(value, Value::Undefined));
+                let released_value_bytes = if has_dirty_value {
+                    let released = self.registers[active_end..clear_end]
+                        .iter()
+                        .fold(0u64, |total, value| {
+                            total.saturating_add(Self::estimate_value_bytes(value))
+                        });
+                    self.mutate_registers_by_bytes(released, 0, |registers| {
+                        for register in &mut registers[active_end..clear_end] {
+                            if !matches!(register, Value::Undefined) {
+                                *register = Value::Undefined;
+                            }
+                        }
+                    });
+                    released
+                } else {
+                    0
+                };
+                let label_end = clear_end.min(self.register_labels.len());
+                let released_label_bytes =
+                    if !self.all_register_labels_public && active_end < label_end {
+                        let has_dirty_label = self.register_labels[active_end..label_end]
+                            .iter()
+                            .any(|label| !matches!(label, Label::Public));
+                        if has_dirty_label {
+                            let released = Self::saturating_sum(
+                                self.register_labels[active_end..label_end]
+                                    .iter()
+                                    .map(Self::estimate_label_bytes),
+                            );
+                            for label in &mut self.register_labels[active_end..label_end] {
+                                if !matches!(label, Label::Public) {
+                                    *label = Label::Public;
+                                }
+                            }
+                            self.adjust_register_labels_bytes(released, 0);
+                            released
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                let total_released = released_value_bytes.saturating_add(released_label_bytes);
+                self.estimated_memory_bytes =
+                    self.estimated_memory_bytes.saturating_sub(total_released);
+                reclaimed_bytes = reclaimed_bytes.saturating_add(total_released);
+                self.register_dirty_end = active_end;
+            }
+        }
         // Parameter maps are strong only from their arguments object. A
         // captured parameter cell must not keep a dead arguments object alive
         // through the weak reverse alias; release that alias before sweeping.
@@ -2122,6 +2186,22 @@ impl InterpreterCore {
         }
     }
 
+    /// Exclusive upper bound of register slots owned by live frames (the active
+    /// frame plus every caller frame on `call_stack`). Popped callee frames
+    /// above this bound are cleared lazily on the next call and must not pin
+    /// otherwise unreachable objects or closures as GC roots.
+    fn gc_active_register_end(&self) -> usize {
+        self.call_stack
+            .iter()
+            .map(|frame| frame.register_base.saturating_add(frame.register_width))
+            .chain(std::iter::once(
+                self.register_base.saturating_add(self.register_width),
+            ))
+            .max()
+            .unwrap_or(0)
+            .min(self.registers.len())
+    }
+
     /// Enumerate every root. The exhaustive destructuring is the registration
     /// guard: a new field must be classified here before the crate compiles.
     fn gc_mark_roots(&self, m: &mut GcMarker) {
@@ -2444,7 +2524,10 @@ impl InterpreterCore {
         #[cfg(not(test))]
         let drop_execution_roots = false;
         if !drop_execution_roots {
-            registers.iter().for_each(|value| m.value(value));
+            let active_register_end = self.gc_active_register_end();
+            registers[..active_register_end]
+                .iter()
+                .for_each(|value| m.value(value));
             call_stack.iter().for_each(|frame| m.call_frame(frame));
             call_stack
                 .derived_this_bindings_slice()
@@ -4805,6 +4888,52 @@ mod tests {
             1,
             "high-survival live heap must perform only one probe collection: {:?}",
             grow_core.gc_stats()
+        );
+    }
+
+    #[test]
+    fn popped_callee_register_frames_do_not_retain_dead_objects_or_strings() {
+        let module = carrier_module(
+            "(() => { \
+               const deadObj = { a: 1, b: 2 }; \
+               const deadStr = 'x'.repeat(4096); \
+               return deadObj.a + deadStr.length; \
+             })()",
+        );
+        let mut core = carrier_core();
+        let res = core.execute(&module).expect("iife succeeds");
+        assert_eq!(res.value, Value::Int(4097));
+        let active_end = core.gc_active_register_end();
+        assert!(
+            core.registers.len() > active_end,
+            "callee frame should have extended the register file past active_end={active_end}"
+        );
+        let dead_callee_obj = core.registers[active_end..]
+            .iter()
+            .find_map(|v| match v {
+                Value::Object(id) => Some(*id),
+                _ => None,
+            })
+            .expect("popped callee frame should hold at least one dead object before GC");
+        let bytes_before = core.estimated_memory_bytes();
+        core.collect_garbage();
+        assert!(
+            core.heap.is_reclaimed(dead_callee_obj.0 as usize),
+            "dead object in popped callee register frame must be reclaimed"
+        );
+        assert!(
+            core.registers[active_end..]
+                .iter()
+                .all(|v| matches!(v, Value::Undefined)),
+            "dead popped callee registers must be scrubbed to Undefined during GC"
+        );
+        assert!(
+            core.estimated_memory_bytes() < bytes_before,
+            "dead callee objects/strings must release accounted memory"
+        );
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
         );
     }
 }

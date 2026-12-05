@@ -13511,9 +13511,9 @@ struct ClosureChunk {
 /// `get`, `len` and `iter`; there is deliberately no mutable access to an
 /// entry.
 ///
-/// Closure ids are never reused. A reclaimed closure reads as an entry with
-/// `RECLAIMED_CLOSURE_FUNCTION_INDEX`, so calling it fails; once every
-/// closure of a full chunk is reclaimed, the chunk itself is released.
+/// Closure ids are never reused. A reclaimed closure slot is poisoned with
+/// `RECLAIMED_CLOSURE_FUNCTION_INDEX` and reads as `None` from `get()`; once
+/// every closure of a full chunk is reclaimed, the chunk itself is released.
 #[derive(Debug)]
 struct ClosureTable {
     /// `None`: a released chunk, every entry of which was reclaimed.
@@ -13558,10 +13558,11 @@ impl ClosureTable {
         if index >= self.len {
             return None;
         }
-        match &self.chunks[index / CLOSURE_CHUNK_SLOTS] {
-            Some(chunk) => chunk.entries.get(index % CLOSURE_CHUNK_SLOTS),
-            None => Some(&self.reclaimed),
-        }
+        let closure = self.chunks[index / CLOSURE_CHUNK_SLOTS]
+            .as_ref()?
+            .entries
+            .get(index % CLOSURE_CHUNK_SLOTS)?;
+        (closure.function_index != RECLAIMED_CLOSURE_FUNCTION_INDEX).then_some(closure)
     }
 
     /// Entries of resident chunks. Released chunks hold only reclaimed
@@ -13706,7 +13707,7 @@ impl std::ops::Index<usize> for ClosureTable {
 
     fn index(&self, index: usize) -> &ClosureValue {
         self.get(index)
-            .unwrap_or_else(|| panic!("closure {index} out of bounds ({})", self.len))
+            .unwrap_or_else(|| panic!("closure {index} reclaimed or out of bounds ({})", self.len))
     }
 }
 

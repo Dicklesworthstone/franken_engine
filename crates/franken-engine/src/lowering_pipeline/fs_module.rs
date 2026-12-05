@@ -1217,6 +1217,21 @@ mod tests {
             .expect("test source parses")
     }
 
+    fn expected_protected_free_names() -> BTreeSet<String> {
+        BTreeSet::from([
+            "%ForAwaitAsyncIterator".into(),
+            "%ForAwaitCall".into(),
+            "%ForAwaitIterator".into(),
+            "%ForAwaitTypeError".into(),
+            "%FsQueueMicrotask".into(),
+            "%FsRead".into(),
+            "%FsWrite".into(),
+            "arguments".into(),
+            "globalThis".into(),
+            "require".into(),
+        ])
+    }
+
     #[test]
     fn directory_iteration_uses_the_shared_module_without_erasing_loader_bindings() {
         for source in [
@@ -1249,12 +1264,7 @@ mod tests {
         let mut expression = module_source(&names).expect("all directory helpers protected");
         assert_eq!(
             super::super::tests::free_names(&mut expression),
-            BTreeSet::from([
-                "globalThis".into(),
-                "%FsRead".into(),
-                "%FsWrite".into(),
-                "require".into()
-            ])
+            expected_protected_free_names()
         );
     }
 
@@ -1284,12 +1294,7 @@ mod tests {
         let mut expression = module_source(&names).expect("protected composite source");
         assert_eq!(
             super::super::tests::free_names(&mut expression),
-            BTreeSet::from([
-                "globalThis".into(),
-                "%FsRead".into(),
-                "%FsWrite".into(),
-                "require".into()
-            ])
+            expected_protected_free_names()
         );
     }
 

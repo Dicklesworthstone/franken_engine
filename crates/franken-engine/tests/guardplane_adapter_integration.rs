@@ -43,6 +43,10 @@ struct StopHostcall {
 }
 
 impl InterpreterHook for StopHostcall {
+    fn instruction_hooks_enabled(&self) -> bool {
+        false
+    }
+
     fn pre_property_access(
         &self,
         _ctx: &HookContext,
@@ -99,6 +103,7 @@ fn checkpoint_source_module(source: &str) -> frankenengine_engine::ir_contract::
         AmbientAuthorityGrant, LoweringContext, lower_ir0_to_ir3,
     };
     use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
+    use frankenengine_extension_host::host_io::HostIoExceptionProvenance;
 
     let tree = CanonicalEs2020Parser
         .parse_with_options(
@@ -117,7 +122,8 @@ fn checkpoint_source_module(source: &str) -> frankenengine_engine::ir_contract::
             "checkpoint-decision",
             "checkpoint-policy",
         )
-        .with_ambient_authority_grant(AmbientAuthorityGrant::TrustedProcessShape),
+        .with_ambient_authority_grant(AmbientAuthorityGrant::TrustedProcessShape)
+        .with_host_io_exception_provenance(HostIoExceptionProvenance::ProviderInternal),
     )
     .expect("checkpoint regression source lowers")
     .ir3
@@ -262,12 +268,13 @@ fn terminal_containment_stops_queued_effects_and_core_reuse_drops_them_bd_9vouw_
                 action: action.clone(),
             });
             core.set_hook(hook.clone());
+            let result = core.execute(&module);
             assert!(
                 matches!(
-                    core.execute(&module),
+                    result,
                     Err(InterpreterError::ContainmentActionRequested { .. })
                 ),
-                "{action:?}"
+                "{action:?}: {result:?}"
             );
             assert_eq!(hook.calls.load(Ordering::SeqCst), 1);
             assert_eq!(transcript.entries().len(), 1, "{action:?}");

@@ -24,6 +24,10 @@ fn expect_true(label: &str, source: &str) {
     let lowering =
         lower_ir0_to_ir3(&ir0, &ctx).unwrap_or_else(|err| panic!("{label} should lower: {err:?}"));
     let mut config = InterpreterConfig::quickjs_defaults();
+    // Exhaustive nested-loop JS code-unit oracle (search_boundaries.js runs
+    // 9 * 13 * 8 * 2 = 1,872 referenceIndex calls) requires more than the
+    // 100k default budget.
+    config.instruction_budget = 2_000_000;
     config.granted_capabilities = BTreeSet::from([
         RuntimeCapability::VmDispatch,
         RuntimeCapability::HeapAllocate,

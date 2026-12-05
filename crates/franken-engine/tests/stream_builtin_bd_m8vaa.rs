@@ -20,6 +20,8 @@
 //! behavior is covered in stream_module_bd_305gi_1.
 
 use std::collections::BTreeSet;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use frankenengine_engine::{
     HybridRouter, JsEngine, QuickJsInspiredNativeEngine, V8InspiredNativeEngine,
@@ -83,12 +85,105 @@ fn eval_error(source: &str) -> String {
     }
 }
 
+fn eval_native_error(source: &str) -> String {
+    eval_error(&native_stream_kernels::source(source))
+}
+
 fn assert_cases(cases: &[EvalCase]) {
+    if cases.len() <= 1 {
+        for case in cases {
+            assert_eq!(
+                eval_console(case.source),
+                case.expected,
+                "stream conformance mismatch for {} ({})",
+                case.ids.join(", "),
+                case.description,
+            );
+        }
+        return;
+    }
+
+    let worker_count = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .clamp(1, 8)
+        .min(cases.len());
+    let next_index = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let first_failure: Mutex<Option<String>> = Mutex::new(None);
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for worker in 0..worker_count {
+            let next_index = &next_index;
+            let failed = &failed;
+            let first_failure = &first_failure;
+            let handle = std::thread::Builder::new()
+                .name(format!("stream-m8vaa-{worker}"))
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, move || {
+                    while !failed.load(Ordering::Relaxed) {
+                        let idx = next_index.fetch_add(1, Ordering::Relaxed);
+                        if idx >= cases.len() {
+                            break;
+                        }
+                        let case = cases[idx];
+                        let result = std::panic::catch_unwind(|| {
+                            let actual = eval_console(case.source);
+                            if actual != case.expected {
+                                panic!(
+                                    "stream conformance mismatch for {} ({}):\n  left: {actual:?}\n right: {:?}",
+                                    case.ids.join(", "),
+                                    case.description,
+                                    case.expected,
+                                );
+                            }
+                        });
+                        if let Err(payload) = result {
+                            failed.store(true, Ordering::Relaxed);
+                            let message = payload
+                                .downcast_ref::<String>()
+                                .cloned()
+                                .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                                .unwrap_or_else(|| {
+                                    format!(
+                                        "stream case panicked for {} ({})",
+                                        case.ids.join(", "),
+                                        case.description
+                                    )
+                                });
+                            let mut slot = first_failure
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if slot.is_none() {
+                                *slot = Some(message);
+                            }
+                            break;
+                        }
+                    }
+                })
+                .expect("spawn stream conformance worker");
+            handles.push(handle);
+        }
+        for handle in handles {
+            handle.join().expect("stream conformance worker join");
+        }
+    });
+
+    if let Some(failure) = first_failure
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        panic!("{failure}");
+    }
+}
+
+fn assert_native_cases(cases: &[EvalCase]) {
     for case in cases {
         assert_eq!(
-            eval_console(case.source),
+            eval_native_console(case.source),
             case.expected,
-            "stream conformance mismatch for {} ({})",
+            "native stream conformance mismatch for {} ({})",
             case.ids.join(", "),
             case.description,
         );
@@ -677,12 +772,22 @@ fn readable_custom_push_paused_read_and_encoding() {
         },
     ]);
 
+    // Native StreamReadable kernel rejects non-callable `read` and unsupported
+    // encodings with InterpreterError::TypeError; public Node `stream_module.js`
+    // ignores non-function `options.read` (matching Node.js) and throws
+    // ERR_UNKNOWN_ENCODING on `setEncoding('bogus')`.
     for source in [
-        "const { Readable } = require('stream'); new Readable({ read: 1 });",
-        "const { Readable } = require('stream'); new Readable({ read() {} }).setEncoding('bogus');",
+        "import { Readable } from 'stream'; new Readable({ read: 1 });",
+        "import { Readable } from 'stream'; new Readable({ read() {} }).setEncoding('bogus');",
     ] {
-        assert!(eval_error(source).contains("type error"));
+        assert!(eval_native_error(source).contains("type error"));
     }
+    assert!(
+        eval_error(
+            "const { Readable } = require('stream'); new Readable({ read() {} }).setEncoding('bogus');",
+        )
+        .contains("Unknown encoding: bogus"),
+    );
 }
 
 #[test]
@@ -1106,12 +1211,16 @@ fn writable_repeated_end_callbacks_preserve_terminal_fifo_contract_bd_fw7zd_1() 
     ]);
 }
 
+// These bd-fw7zd.2 / bd-fw7zd.9 cases explicitly exercise the native Rust
+// Writable kernel's non-forgeable state views and accounted WritableTombstone
+// (whereas public CJS/ESM `stream` routes through Node-compatible
+// `stream_module.js`, where `destroyed`/`writable` setters are mutable).
 const WRITABLE_TOMBSTONE_CASES_BD_FW7ZD_2: &[EvalCase] = &[
     EvalCase {
         ids: &["bd-fw7zd.2"],
         description: "guest property forgery cannot alter live or successful terminal state views",
         source: r#"
-                const { Writable } = require('stream');
+                import { Writable } from 'stream';
                 const state = (writable) => [
                   writable.writable,
                   writable.writableEnded,
@@ -1147,7 +1256,7 @@ const WRITABLE_TOMBSTONE_CASES_BD_FW7ZD_2: &[EvalCase] = &[
         ids: &["bd-fw7zd.2"],
         description: "successful tombstones retain branding and deterministic post-close method behavior",
         source: r#"
-                const { Writable } = require('stream');
+                import { Writable } from 'stream';
                 const events = [];
                 const message = (error) => error && error.message || String(error);
                 const writable = new Writable({ write(chunk, encoding, callback) { callback(); } });
@@ -1169,7 +1278,7 @@ const WRITABLE_TOMBSTONE_CASES_BD_FW7ZD_2: &[EvalCase] = &[
         ids: &["bd-fw7zd.2"],
         description: "successful tombstone write returns false without a callback",
         source: r#"
-                const { Writable } = require('stream');
+                import { Writable } from 'stream';
                 const writable = new Writable({ write(chunk, encoding, callback) { callback(); } });
                 delete writable.__type;
                 writable.on('close', () => setImmediate(() => {
@@ -1183,7 +1292,7 @@ const WRITABLE_TOMBSTONE_CASES_BD_FW7ZD_2: &[EvalCase] = &[
         ids: &["bd-fw7zd.2"],
         description: "successful tombstone end remains chainable without a callback",
         source: r#"
-                const { Writable } = require('stream');
+                import { Writable } from 'stream';
                 const writable = new Writable({ write(chunk, encoding, callback) { callback(); } });
                 delete writable.__type;
                 writable.on('close', () => setImmediate(() => {
@@ -1197,7 +1306,7 @@ const WRITABLE_TOMBSTONE_CASES_BD_FW7ZD_2: &[EvalCase] = &[
         ids: &["bd-fw7zd.2"],
         description: "successful tombstone controls are no-ops and destroy stays idempotent",
         source: r#"
-                const { Writable } = require('stream');
+                import { Writable } from 'stream';
                 const writable = new Writable({ write(chunk, encoding, callback) { callback(); } });
                 delete writable.__type;
                 writable.on('close', () => setImmediate(() => {
@@ -1211,7 +1320,7 @@ const WRITABLE_TOMBSTONE_CASES_BD_FW7ZD_2: &[EvalCase] = &[
         ids: &["bd-fw7zd.9"],
         description: "fused post-close observations preserve returns and callback FIFO",
         source: r#"
-                const { Writable } = require('stream');
+                import { Writable } from 'stream';
                 const events = [];
                 const message = (error) => error && error.message || String(error);
                 const writable = new Writable({ write(chunk, encoding, callback) { callback(); } });
@@ -1232,7 +1341,7 @@ const WRITABLE_TOMBSTONE_CASES_BD_FW7ZD_2: &[EvalCase] = &[
         ids: &["bd-fw7zd.2"],
         description: "destroyed tombstones retain branding and ignore a no-error late end callback",
         source: r#"
-                const { Writable } = require('stream');
+                import { Writable } from 'stream';
                 const events = [];
                 const message = (error) => error && error.message || String(error);
                 const state = (writable) => [
@@ -1267,7 +1376,7 @@ const WRITABLE_TOMBSTONE_CASES_BD_FW7ZD_2: &[EvalCase] = &[
         ids: &["bd-fw7zd.2"],
         description: "Writable state views stay authoritative through own-property reflection and copying",
         source: r#"
-                const { Writable } = require('stream');
+                import { Writable } from 'stream';
                 const writable = new Writable({ write(chunk, encoding, callback) { callback(); } });
                 const child = Object.create(writable);
                 const proxy = new Proxy(writable, {});
@@ -1309,42 +1418,42 @@ const WRITABLE_TOMBSTONE_CASES_BD_FW7ZD_2: &[EvalCase] = &[
 
 #[test]
 fn writable_state_views_are_authoritative_bd_fw7zd_2() {
-    assert_cases(&WRITABLE_TOMBSTONE_CASES_BD_FW7ZD_2[0..1]);
+    assert_native_cases(&WRITABLE_TOMBSTONE_CASES_BD_FW7ZD_2[0..1]);
 }
 
 #[test]
 fn writable_terminal_methods_are_deterministic_bd_fw7zd_2() {
-    assert_cases(&WRITABLE_TOMBSTONE_CASES_BD_FW7ZD_2[1..2]);
+    assert_native_cases(&WRITABLE_TOMBSTONE_CASES_BD_FW7ZD_2[1..2]);
 }
 
 #[test]
 fn writable_terminal_method_results_are_stable_bd_fw7zd_2() {
-    assert_cases(&WRITABLE_TOMBSTONE_CASES_BD_FW7ZD_2[2..3]);
+    assert_native_cases(&WRITABLE_TOMBSTONE_CASES_BD_FW7ZD_2[2..3]);
 }
 
 #[test]
 fn writable_terminal_end_result_is_stable_bd_fw7zd_2() {
-    assert_cases(&WRITABLE_TOMBSTONE_CASES_BD_FW7ZD_2[3..4]);
+    assert_native_cases(&WRITABLE_TOMBSTONE_CASES_BD_FW7ZD_2[3..4]);
 }
 
 #[test]
 fn writable_terminal_controls_are_stable_bd_fw7zd_2() {
-    assert_cases(&WRITABLE_TOMBSTONE_CASES_BD_FW7ZD_2[4..5]);
+    assert_native_cases(&WRITABLE_TOMBSTONE_CASES_BD_FW7ZD_2[4..5]);
 }
 
 #[test]
 fn fused_post_close_writable_observations_terminate_bd_fw7zd_9() {
-    assert_cases(&WRITABLE_TOMBSTONE_CASES_BD_FW7ZD_2[5..6]);
+    assert_native_cases(&WRITABLE_TOMBSTONE_CASES_BD_FW7ZD_2[5..6]);
 }
 
 #[test]
 fn writable_destroyed_tombstone_is_authoritative_bd_fw7zd_2() {
-    assert_cases(&WRITABLE_TOMBSTONE_CASES_BD_FW7ZD_2[6..7]);
+    assert_native_cases(&WRITABLE_TOMBSTONE_CASES_BD_FW7ZD_2[6..7]);
 }
 
 #[test]
 fn writable_state_reflection_is_authoritative_bd_fw7zd_2() {
-    assert_cases(&WRITABLE_TOMBSTONE_CASES_BD_FW7ZD_2[7..8]);
+    assert_native_cases(&WRITABLE_TOMBSTONE_CASES_BD_FW7ZD_2[7..8]);
 }
 
 #[test]
@@ -1960,11 +2069,16 @@ fn passthrough_preserves_chunks_and_shared_lifecycle() {
             "#,
             expected: "prefinish,end,finish,error:boom,close",
         },
-        EvalCase {
-            ids: &[],
-            description: "PassThrough preserves a synchronous listener throw while terminating both halves",
-            source: r#"
-                const { PassThrough } = require('stream');
+    ]);
+    // Native PassThrough kernel regression (bd-fw7zd.10): synchronous `data`
+    // listener throws terminate both native halves while rethrowing the exact
+    // marker (public Node `stream_module.js` leaves the stream open on sync
+    // listener throw, matching Node.js).
+    assert_native_cases(&[EvalCase {
+        ids: &[],
+        description: "PassThrough preserves a synchronous listener throw while terminating both halves",
+        source: r#"
+                import { PassThrough } from 'stream';
                 const stream = new PassThrough();
                 const marker = { message: 'boom' };
                 stream.on('data', () => { throw marker; });
@@ -1977,9 +2091,8 @@ fn passthrough_preserves_chunks_and_shared_lifecycle() {
                 }
                 console.log('state:' + stream.destroyed + ':' + stream.closed);
             "#,
-            expected: "caught:true:boom\nstate:true:true\nerror:true\nclose",
-        },
-    ]);
+        expected: "caught:true:boom\nstate:true:true\nerror:true\nclose",
+    }]);
 }
 
 #[test]

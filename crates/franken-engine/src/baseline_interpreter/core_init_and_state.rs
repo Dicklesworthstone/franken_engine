@@ -10494,11 +10494,14 @@ impl InterpreterCore {
         prepend: bool,
     ) -> Result<(), InterpreterError> {
         let event = event.into();
-        // An active pipe's drain vector can grow through guest registration.
-        // Precharge the added postvalidation and teardown scan work before
-        // publishing the record, so pipe cleanup never needs a fallible charge.
-        let pipe_scan_cost = if event.as_str() == Some("drain")
-            && self.readable_pipe_sources.contains_key(&target_id)
+        // An active pipe's source data/end or destination drain listener
+        // vectors can grow through guest registration. Precharge the added
+        // postvalidation and teardown scan work before publishing the record,
+        // so pipe cleanup never needs a fallible charge.
+        let pipe_scan_cost = if (event.as_str() == Some("drain")
+            && self.readable_pipe_sources.contains_key(&target_id))
+            || (matches!(event.as_str(), Some("data" | "end"))
+                && self.readable_pipe_links.contains_key(&target_id))
         {
             2
         } else {

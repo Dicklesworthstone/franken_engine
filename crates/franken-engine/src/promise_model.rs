@@ -2749,6 +2749,15 @@ impl EventLoop {
             .schedule(MacrotaskSource::Immediate, handler, fire_at, label)
     }
 
+    /// Schedule a high-priority message-channel macrotask at the CURRENT
+    /// virtual time (no delay). Drains before `setImmediate`, timers, and
+    /// I/O-completion callbacks due at the same moment.
+    pub fn schedule_message_channel(&mut self, handler: ClosureHandle, label: Label) -> u64 {
+        let fire_at = self.clock.now_ms();
+        self.macrotasks
+            .schedule(MacrotaskSource::MessageChannel, handler, fire_at, label)
+    }
+
     /// Whether the event loop has any pending work.
     pub fn has_pending_work(&self) -> bool {
         !self.microtasks.is_empty() || !self.macrotasks.is_empty()

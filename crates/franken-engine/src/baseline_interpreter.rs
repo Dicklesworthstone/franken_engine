@@ -7995,6 +7995,8 @@ fn static_hostcall_owner_and_name(tag: &str) -> Option<(&'static str, &'static s
         .or_else(|| (tag == "builtin:Eval").then_some(("globalThis", "eval")))
         // `require('events').once` (bd-9vouw.210).
         .or_else(|| (tag == "builtin:EventsOnce").then_some(("events", "once")))
+        // Native `Readable.from` kernel read as a static hostcall value (bd-305gi.2).
+        .or_else(|| (tag == "builtin:StreamReadableFrom").then_some(("Readable", "from")))
         // querystring's native methods, including the parse/decode and
         // stringify/encode identity aliases (bd-305gi).
         .or_else(|| {

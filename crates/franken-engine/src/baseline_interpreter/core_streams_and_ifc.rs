@@ -148,7 +148,7 @@ impl InterpreterCore {
         let previous_promise_bytes = self.promise_runtime_memory_bytes();
         let seq = self
             .event_loop
-            .schedule_io_completion(crate::closure_model::ClosureHandle(0), Label::Public);
+            .schedule_message_channel(crate::closure_model::ClosureHandle(0), Label::Public);
         let next_component_bytes = self
             .promise_runtime_memory_bytes()
             .saturating_add(MEMORY_ESTIMATE_MAP_ENTRY_BYTES);
@@ -337,7 +337,7 @@ impl InterpreterCore {
         let previous_promise_bytes = self.promise_runtime_memory_bytes();
         let seq = self
             .event_loop
-            .schedule_io_completion(crate::closure_model::ClosureHandle(0), Label::Public);
+            .schedule_message_channel(crate::closure_model::ClosureHandle(0), Label::Public);
         let actual_bytes = self
             .promise_runtime_memory_bytes()
             .saturating_sub(previous_promise_bytes);
@@ -735,8 +735,8 @@ impl InterpreterCore {
             .unwrap_or(0)
             .saturating_add(1);
         // Reserve synchronous postvalidation and eventual teardown scans.
-        // Source data/end registration stays bounded while linked. Later
-        // destination drain registrations precharge their added scan work.
+        // Later source data/end and destination drain registrations precharge
+        // their added scan work in `insert_event_listener`.
         let pipe_scan_cost = u64::try_from(
             data_scan_len
                 .saturating_add(end_scan_len)

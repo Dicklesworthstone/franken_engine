@@ -1895,10 +1895,20 @@
       state.ending = true;
       finishMaybe(this, state, true);
       state.ended = true;
+      if (state.errored && (state.destroyed || state.pendingcb === 0)) {
+        // Synchronous _final failure already drained kOnFinished and queued
+        // error/close during finishMaybe; settle this end() callback with that
+        // error on the next tick (after error/close, matching Node).
+        error = state.errored;
+      }
     } else if (state.finished) {
       error = errors.alreadyFinished('end');
     } else if (state.destroyed) {
       error = errors.destroyed('end');
+    } else if (state.errored && state.pendingcb === 0) {
+      // With autoDestroy: false after a completed error, no pending callback
+      // remains to drain kOnFinished; settle late end() callbacks directly.
+      error = state.errored;
     }
     if (typeof callback === 'function') {
       if (error || state.finished) {
@@ -1957,7 +1967,7 @@
   function finishMaybe(stream, state, sync) {
     if (needFinish(state)) {
       prefinish(stream, state);
-      if (state.pendingcb === 0) {
+      if (state.pendingcb === 0 && needFinish(state)) {
         if (sync) {
           state.pendingcb++;
           nextTick(function () {
@@ -1967,7 +1977,7 @@
               state.pendingcb--;
             }
           });
-        } else if (needFinish(state)) {
+        } else {
           state.pendingcb++;
           finish(stream, state);
         }

@@ -4330,16 +4330,6 @@ impl InterpreterCore {
                 };
                 let event = self.event_name_arg(args, 0)?;
                 let listener = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
-                if event
-                    .as_ref()
-                    .is_some_and(|event| matches!(event.as_str(), Some("data" | "end")))
-                    && self.readable_pipe_links.contains_key(&target_id)
-                {
-                    return Err(InterpreterError::TypeError {
-                        expected: "stable Readable.pipe listener set".to_string(),
-                        got: "data/end listener registration while pipe is active".to_string(),
-                    });
-                }
                 if Self::is_internal_readable_pipe_listener(&listener) {
                     return Err(InterpreterError::TypeError {
                         expected: "guest EventEmitter listener".to_string(),
@@ -4414,16 +4404,6 @@ impl InterpreterCore {
                 };
                 let event = self.event_name_arg(args, 0)?;
                 let listener = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
-                if event
-                    .as_ref()
-                    .is_some_and(|event| matches!(event.as_str(), Some("data" | "end")))
-                    && self.readable_pipe_links.contains_key(&target_id)
-                {
-                    return Err(InterpreterError::TypeError {
-                        expected: "stable Readable.pipe listener set".to_string(),
-                        got: "data/end listener registration while pipe is active".to_string(),
-                    });
-                }
                 if Self::is_internal_readable_pipe_listener(&listener) {
                     return Err(InterpreterError::TypeError {
                         expected: "guest EventEmitter listener".to_string(),

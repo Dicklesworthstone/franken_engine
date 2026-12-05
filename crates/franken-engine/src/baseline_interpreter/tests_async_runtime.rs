@@ -11020,6 +11020,120 @@ fn readable_pipe_drain_registration_precharges_cleanup_bd_305gi_2() {
 }
 
 #[test]
+fn readable_pipe_source_data_and_end_registration_precharge_cleanup_bd_305gi_2() {
+    let module = test_module_with_functions(Vec::new(), Vec::new());
+    let mut core = test_interpreter();
+    let Value::Object(source) = core
+        .construct_stream_readable(RegRange { start: 0, count: 0 })
+        .expect("Readable")
+    else {
+        panic!("Readable constructor must return an object");
+    };
+    let Value::Object(destination) = core
+        .construct_stream_writable(RegRange { start: 0, count: 0 })
+        .expect("Writable")
+    else {
+        panic!("Writable constructor must return an object");
+    };
+    core.write_reg(0, Value::Object(destination))
+        .expect("destination register");
+    core.readable_pipe(
+        &module,
+        Value::Object(source),
+        RegRange { start: 0, count: 1 },
+    )
+    .expect("pipe");
+    let guest =
+        Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::ArrayIsArray));
+    for event in ["data", "end"] {
+        let instructions = core.instructions_executed;
+        let bytes = core.estimated_memory_bytes();
+        core.config.instruction_budget = instructions.saturating_add(1);
+        assert!(matches!(
+            core.insert_event_listener(
+                source,
+                event,
+                EventListenerRecord {
+                    listener: guest.clone(),
+                    once: false,
+                },
+                false,
+            ),
+            Err(InterpreterError::BudgetExhausted { .. })
+        ));
+        assert_eq!(core.instructions_executed, instructions);
+        assert_eq!(core.estimated_memory_bytes(), bytes);
+        assert_eq!(core.event_listener_records_for(source, event).len(), 1);
+
+        core.config.instruction_budget = instructions.saturating_add(2);
+        core.insert_event_listener(
+            source,
+            event,
+            EventListenerRecord {
+                listener: guest.clone(),
+                once: false,
+            },
+            false,
+        )
+        .expect("exact additional scan budget for active pipe source");
+        assert_eq!(core.instructions_executed, instructions + 2);
+    }
+    core.detach_readable_pipe(source, destination, 0);
+    for event in ["data", "end"] {
+        let remaining = core.event_listener_records_for(source, event);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].listener, guest);
+    }
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+}
+
+#[test]
+fn readable_pump_runs_before_set_immediate_with_exact_accounting_bd_305gi_2() {
+    let mut core = test_interpreter();
+    let Value::Object(readable) = core
+        .construct_stream_readable(RegRange { start: 0, count: 0 })
+        .expect("Readable")
+    else {
+        panic!("Readable constructor must return an object");
+    };
+    let imm_seq = core
+        .event_loop
+        .set_immediate(crate::closure_model::ClosureHandle(1), Label::Public);
+    core.estimated_memory_bytes = core.recompute_estimated_memory_bytes();
+    assert!(
+        core.schedule_readable_from_pump(readable)
+            .expect("schedule readable pump")
+    );
+    let pump_seq = *core
+        .pending_readable_from_pumps
+        .keys()
+        .next()
+        .expect("scheduled readable pump");
+    assert!(imm_seq < pump_seq);
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+    let first_turn = core.event_loop.turn();
+    let first_task = first_turn.macrotask.expect("first turn macrotask");
+    assert_eq!(first_task.registration_seq, pump_seq);
+    assert_eq!(
+        first_task.source,
+        crate::promise_model::MacrotaskSource::MessageChannel
+    );
+    let second_turn = core.event_loop.turn();
+    let second_task = second_turn.macrotask.expect("second turn macrotask");
+    assert_eq!(second_task.registration_seq, imm_seq);
+    assert_eq!(
+        second_task.source,
+        crate::promise_model::MacrotaskSource::Immediate
+    );
+}
+
+#[test]
 fn readable_pump_reservation_converts_without_reordering_charge_bd_6vh2s_bd_rgx1b() {
     let mut core = test_interpreter();
     let Value::Object(readable) = core

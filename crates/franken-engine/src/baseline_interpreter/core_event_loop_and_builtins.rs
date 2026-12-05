@@ -553,24 +553,27 @@ impl InterpreterCore {
             let mut macrotask_error = None;
             let mut failed_readable = None;
             if let Some(macrotask) = turn_result.macrotask {
-                let readable_listener_target = (macrotask.source
-                    == crate::promise_model::MacrotaskSource::IoCompletion)
-                    .then(|| {
-                        self.pending_readable_from_pumps
-                            .get(&macrotask.registration_seq)
-                            .copied()
-                    })
-                    .flatten()
-                    .filter(|object_id| {
-                        self.readable_from_streams
-                            .get(object_id)
-                            .is_some_and(|state| {
-                                matches!(
-                                    state.phase,
-                                    ReadableFromPumpPhase::Data | ReadableFromPumpPhase::End
-                                )
-                            })
-                    });
+                let readable_listener_target = matches!(
+                    macrotask.source,
+                    crate::promise_model::MacrotaskSource::MessageChannel
+                        | crate::promise_model::MacrotaskSource::IoCompletion
+                )
+                .then(|| {
+                    self.pending_readable_from_pumps
+                        .get(&macrotask.registration_seq)
+                        .copied()
+                })
+                .flatten()
+                .filter(|object_id| {
+                    self.readable_from_streams
+                        .get(object_id)
+                        .is_some_and(|state| {
+                            matches!(
+                                state.phase,
+                                ReadableFromPumpPhase::Data | ReadableFromPumpPhase::End
+                            )
+                        })
+                });
                 // Execute the macrotask's handler closure. An error escaping a
                 // timer, immediate or I/O callback is an uncaught exception
                 // that ends the program, as in Node (bd-xzemw, bd-7qwej): it
@@ -1983,8 +1986,16 @@ impl InterpreterCore {
                         }
                     })
             }
-            _ => {
-                // Remaining sources (e.g. MessageChannel) are not yet scheduled.
+            crate::promise_model::MacrotaskSource::MessageChannel => {
+                // Native `Readable.from` pumps run ahead of `setImmediate`,
+                // timers, and host I/O completions (matching Node's nextTick
+                // resume/pull ordering) while carrying their state in an
+                // engine-owned table.
+                if let Some(object_id) =
+                    self.remove_pending_readable_pump(macrotask.registration_seq)
+                {
+                    return self.drive_readable_from_pump(object_id, module);
+                }
                 Ok(())
             }
         }

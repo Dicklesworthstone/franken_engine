@@ -397,8 +397,10 @@ impl InterpreterCore {
             None
         };
         self.join_object_mutation_label(id, label)?;
-        self.join_pending_promise_label(promise, label)?;
-        self.join_into_pending_hostcall_result_label(Some(label.clone()))?;
+        if method != "@fetch" {
+            self.join_pending_promise_label(promise, label)?;
+            self.join_into_pending_hostcall_result_label(Some(label.clone()))?;
+        }
         self.fetch_stream_operation(
             Some(module),
             vec![
@@ -413,6 +415,11 @@ impl InterpreterCore {
                 signal.map_or(Value::Undefined, Value::Object),
             ],
         )?;
+        if method == "@fetch" {
+            let promise_label = label.join(&Label::Internal);
+            self.join_pending_promise_label(promise, &promise_label)?;
+            self.join_into_pending_hostcall_result_label(Some(promise_label))?;
+        }
         self.mutate_heap(|heap| match heap[id.0 as usize].host_slots_mut() {
             Some(HostObjectSlots::FetchResponse(slots)) => slots.body_used = true,
             Some(HostObjectSlots::FetchRequest(slots)) => slots.body_used = true,
@@ -450,7 +457,12 @@ impl InterpreterCore {
             let promise = crate::promise_model::PromiseHandle(promise);
             if !success {
                 let error = core.throw_guest_value(value, label.clone())?;
-                core.complete_fetch_promise(Some(module), promise, Err(error), label)?;
+                let settlement_label = if method == "@fetch" {
+                    label.join(&Label::Internal)
+                } else {
+                    label
+                };
+                core.complete_fetch_promise(Some(module), promise, Err(error), settlement_label)?;
                 return Ok(Value::Undefined);
             }
             let mut scratch = 0;
@@ -493,7 +505,7 @@ impl InterpreterCore {
                         Some(module),
                         promise,
                         result,
-                        label.clone(),
+                        label.join(&Label::Internal),
                     );
                 }
                 if matches!(method, "blob" | "formData") {
@@ -505,7 +517,12 @@ impl InterpreterCore {
             })();
             core.json_release_temporary(scratch);
             if let Err(error) = completed {
-                core.complete_fetch_promise(Some(module), promise, Err(error), label)?;
+                let settlement_label = if method == "@fetch" {
+                    label.join(&Label::Internal)
+                } else {
+                    label
+                };
+                core.complete_fetch_promise(Some(module), promise, Err(error), settlement_label)?;
             }
             Ok(Value::Undefined)
         })

@@ -527,11 +527,23 @@ impl InterpreterCore {
                             details: "Fetch stream upload requires its executing module"
                                 .to_string(),
                         })?;
-                        let label = core.json_parse_context_label()?.join(&Label::Internal);
+                        // Keep the outgoing Request labeled with its true input
+                        // provenance so public stream uploads pass the
+                        // net:request confidentiality sink; start_fetch_stream_read
+                        // applies the response Label::Internal floor to the
+                        // returned Promise without tainting the Request or its
+                        // upload reader.
+                        let request_label = core.json_parse_context_label()?;
                         // The private protocol can enqueue before a fallible
                         // call epilogue returns. Preserve its Promise target.
                         resolution_committed = true;
-                        core.start_fetch_stream_read(module, request, "@fetch", promise, &label)?;
+                        core.start_fetch_stream_read(
+                            module,
+                            request,
+                            "@fetch",
+                            promise,
+                            &request_label,
+                        )?;
                         return Ok(FetchRequestDispatch::Pending);
                     }
                     if let Some(stream) = stream {

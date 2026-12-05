@@ -440,7 +440,15 @@ fn compact_property_guards_recheck_receivers_inside_blocks_and_loops() {
             "invalid receiver or loop budget must stop execution"
         );
         assert_property_outcomes_match(actual, expected);
-        assert_eq!(compact.tier_i_specialized_instructions_executed, 1);
+        // In loop mode, the Waves 1-3 hoisted Tarjan quantum executes all
+        // three loop-body instructions (`GetProperty`, `Move`, `Jump`) in
+        // iteration 0 before bailing out on iteration 1; straight-line mode
+        // executes the first specialized `GetProperty` once.
+        let expected_specialized = if is_loop { 3 } else { 1 };
+        assert_eq!(
+            compact.tier_i_specialized_instructions_executed,
+            expected_specialized
+        );
         assert_property_state_matches(&compact, &baseline);
     }
 }
@@ -880,7 +888,15 @@ fn compact_array_indices_recheck_changed_keys_inside_blocks_and_loops() {
             assert_eq!(actual.as_ref().unwrap().value, Value::Int(79));
         }
         assert_property_outcomes_match(actual, expected);
-        assert_eq!(compact.tier_i_specialized_instructions_executed, 1);
+        // In loop mode, the Waves 1-3 hoisted Tarjan quantum executes all
+        // three loop-body instructions (`GetProperty`, `Move`, `Jump`) in
+        // iteration 0 before bailing out on iteration 1; straight-line mode
+        // executes the first specialized `GetProperty` once.
+        let expected_specialized = if is_loop { 3 } else { 1 };
+        assert_eq!(
+            compact.tier_i_specialized_instructions_executed,
+            expected_specialized
+        );
         assert_property_state_matches(&compact, &baseline);
     }
 }

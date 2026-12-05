@@ -9824,6 +9824,7 @@ impl InterpreterCore {
         // `execute()` left un-drained when `finish_execution_result` returned
         // `Err` without calling `take_execution_result_with_trace_handoff`.
         self.witness_events.clear();
+        self.witness_seq = 0;
         self.timer_callback_witness = None;
         self.microtask_enqueue_witness = None;
         self.hostcall_decisions.clear();
@@ -9985,6 +9986,11 @@ impl InterpreterCore {
         // materializing scopes or draining jobs, preserving the first error.
         // Ordinary JavaScript throws retain their existing checkpoint rules.
         if result.as_ref().is_err_and(Self::stops_guest_execution) {
+            // Reify any deferred scope-inert leaf frame (pure internal state
+            // move with zero guest code or host effects) so Tier-I matches
+            // Tier-R's terminal scope depth and memory accounting, while
+            // preserving the first terminal error and draining no jobs.
+            let _ = self.materialize_scope_inert_terminal_frame();
             return result;
         }
         if result.is_err() {

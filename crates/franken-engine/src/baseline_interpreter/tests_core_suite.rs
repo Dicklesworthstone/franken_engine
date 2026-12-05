@@ -1581,12 +1581,36 @@ fn compact_tier1_scope_inert_method_preserves_exact_entry_memory_boundary() {
             assert!(compact_core.call_stack.is_empty());
             assert_eq!(compact_core.estimated_memory_bytes(), before_bytes);
         } else {
-            let compact = compact.expect("virtual entry fits at the exact ceiling");
-            let baseline = baseline.expect("full entry fits at the exact ceiling");
-            assert_eq!(compact.value, baseline.value);
-            assert_eq!(compact.label, baseline.label);
-            assert_eq!(compact.value, Value::Int(42));
-            assert_eq!(compact.label, Label::Secret);
+            assert_eq!(
+                compact.expect_err("virtual entry reaches Halt at the exact ceiling"),
+                InterpreterError::Halted
+            );
+            assert_eq!(
+                baseline.expect_err("full entry reaches Halt at the exact ceiling"),
+                InterpreterError::Halted
+            );
+            assert_eq!(
+                compact_core.read_reg(0).expect("compact halt result"),
+                baseline_core.read_reg(0).expect("baseline halt result")
+            );
+            assert_eq!(
+                compact_core
+                    .get_register_label(0)
+                    .expect("compact halt label"),
+                baseline_core
+                    .get_register_label(0)
+                    .expect("baseline halt label")
+            );
+            assert_eq!(
+                compact_core.read_reg(0).expect("compact halt result"),
+                Value::Int(42)
+            );
+            assert_eq!(
+                compact_core
+                    .get_register_label(0)
+                    .expect("compact halt label"),
+                &Label::Secret
+            );
             assert!(compact_core.call_stack.is_empty());
         }
         assert_eq!(
@@ -5436,8 +5460,28 @@ fn crypto_key_objects_route_real_signing_and_verification_bd_53l89() {
                 .expect("seed unauthorized signing receiver");
             assert!(matches!(
                 core.crypto_sign_sync(RegRange { start: 0, count: 3 }),
-                Err(InterpreterError::TypeError { .. })
+                Err(InterpreterError::UncaughtException { .. })
             ));
+            let Some(Value::Object(error_id)) = core.pending_exception.clone() else {
+                panic!("unauthorized signing receiver must install a Node TypeError object");
+            };
+            let error_obj = core
+                .heap
+                .get(error_id.0 as usize)
+                .expect("Node TypeError object");
+            let error_proto = error_obj
+                .prototype
+                .and_then(|proto_id| core.heap.get(proto_id.0 as usize))
+                .expect("Node TypeError prototype");
+            assert_eq!(
+                error_proto.properties.get("name"),
+                Some(&Value::str("TypeError"))
+            );
+            assert_eq!(
+                error_obj.properties.get("code"),
+                Some(&Value::str("ERR_INVALID_ARG_TYPE"))
+            );
+            core.clear_pending_exception_slot();
             core.clear_pending_hostcall_result_label();
 
             core.write_reg(2, private.clone())
@@ -10230,9 +10274,9 @@ fn router_profiling_records_source_calls_without_changing_execution_artifacts() 
         .unwrap()
         .generate_report("source".to_string());
     assert!(report.instruction_stats["Call"].count >= 2);
-    assert!(report.instruction_stats["Return"].count >= 1);
+    assert!(report.instruction_stats["Return"].count >= 2);
     assert!(report.instruction_stats["HostCall"].count >= 1);
-    assert_eq!(report.instruction_stats["Halt"].count, 1);
+    assert!(!report.instruction_stats.contains_key("Halt"));
 }
 
 // -----------------------------------------------------------------------

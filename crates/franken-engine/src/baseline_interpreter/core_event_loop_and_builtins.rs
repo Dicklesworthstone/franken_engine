@@ -648,6 +648,9 @@ impl InterpreterCore {
         for _ in 0..MAX_CHECKPOINT_ROUNDS {
             loop {
                 self.check_event_job_cancellation()?;
+                if self.writable_streams.is_empty() && self.pending_writable_terminal_ticks == 0 {
+                    break;
+                }
                 let Some(object_id) = self.next_scheduled_writable_tick()? else {
                     break;
                 };

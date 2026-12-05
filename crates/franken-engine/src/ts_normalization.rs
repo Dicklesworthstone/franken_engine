@@ -2965,9 +2965,9 @@ const route = "/api/x";"#;
     #[test]
     fn namespace_hostcall_annotations_survive_until_capability_contract_lowering() {
         let source = r#"namespace Sampling {
-  export function sample(path: string) {
-    const contents = hostcall<"fs.read">(path,);
-    const time = hostcall<"clock.now">();
+  export function sample(payload: string) {
+    const contents = hostcall<"builtin:JsonParse">(payload,);
+    const time = hostcall<"timer.set">();
     return { contents, time };
   }
 }"#;
@@ -2986,21 +2986,41 @@ const route = "/api/x";"#;
             vec![
                 CapabilityIntent {
                     symbol: "hostcall".to_string(),
-                    capability: "clock.now".to_string(),
+                    capability: "builtin:JsonParse".to_string(),
                 },
                 CapabilityIntent {
                     symbol: "hostcall".to_string(),
-                    capability: "fs.read".to_string(),
+                    capability: "timer.set".to_string(),
                 },
             ]
         );
         assert_eq!(
             output.ordered_hostcall_capabilities,
-            ["fs.read", "clock.now"]
+            ["builtin:JsonParse", "timer.set"]
         );
         assert!(!output.normalized_source.contains("hostcall<"));
-        assert!(output.normalized_source.contains("hostcall(path,)"));
+        assert!(output.normalized_source.contains("hostcall(payload,)"));
         assert!(output.normalized_source.contains("hostcall()"));
+
+        // An unregistered capability tag fails closed to TopSecret during IR2
+        // flow analysis, rejecting parameter flows into an Internal-clearance
+        // hostcall sink in the same module.
+        let unregistered = source.replace("\"timer.set\"", "\"clock.now\"");
+        let err = ingest_typescript_to_pipeline_artifacts(
+            &unregistered,
+            &TsNormalizationConfig::default(),
+            "namespace_hostcalls_unknown.ts",
+            ParseGoal::Module,
+            &ParserOptions::default(),
+            TsIngestionProvenance::new("trace", "decision", "policy"),
+        )
+        .expect_err("unregistered capability tag must fail closed under IFC");
+        assert_eq!(err.code, TsIngestionErrorCode::LoweringFailed);
+        assert!(
+            err.message.contains("unauthorized flow"),
+            "expected IFC unauthorized-flow refusal, got: {}",
+            err.message
+        );
     }
 
     #[test]

@@ -274,10 +274,15 @@ fn only_the_exact_retained_owner_inherits_plan_and_frame_widths() {
         core.entry_frame_widths = Some((identity.clone(), Arc::from([1])));
         assert_eq!(core.entry_frame_width(retained.as_ref(), 0), Some(1));
         assert_eq!(core.entry_frame_width(foreign.as_ref(), 0), None);
-        let completion = core
-            .run_loop_labeled(foreign.as_ref())
-            .expect("foreign module must dispatch its own IR");
-        assert_eq!(completion.value, Value::Int(99));
+        assert_eq!(
+            core.run_loop_labeled(foreign.as_ref()),
+            Err(InterpreterError::Halted),
+            "foreign module must dispatch its own IR to Halt"
+        );
+        assert_eq!(
+            core.read_reg(0).expect("foreign halt result"),
+            Value::Int(99)
+        );
         assert_eq!(core.tier_i_instructions_executed, 0);
     }
 }

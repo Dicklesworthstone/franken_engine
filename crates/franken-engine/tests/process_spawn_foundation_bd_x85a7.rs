@@ -59,6 +59,10 @@ impl HostIoProvider for RandomOnlyHostIo {
         "random-only-host-io"
     }
 
+    fn filesystem_exception_provenance(&self) -> HostIoExceptionProvenance {
+        HostIoExceptionProvenance::ProviderInternal
+    }
+
     fn perform(&self, request: &HostIoRequest, granted: &[HostIoCapability]) -> HostIoOutcome {
         if !granted.contains(&HostIoCapability::RandomRead) {
             return Err(HostIoError::Denied {
@@ -2586,6 +2590,7 @@ fn process_spawn_exception_provenance_is_explicit_and_fail_closed_bd_9vouw_115()
 fn exec_file_factory_callback_ifc_keeps_secret_sinks_and_non_callable_returns_blocked() {
     let run_with_crypto = |source: &str| {
         let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
+        orchestrator.set_host_io(Arc::new(RandomOnlyHostIo), None);
         orchestrator.set_process_spawn(
             Arc::new(RecordingProcessSpawn::successful(b"ok")),
             Arc::new(InMemoryHostEffectJournal::recording()),

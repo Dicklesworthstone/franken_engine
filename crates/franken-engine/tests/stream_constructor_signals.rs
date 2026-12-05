@@ -10,6 +10,7 @@ use frankenengine_engine::execution_orchestrator::{
     ExecutionOrchestrator, ExtensionPackage, LabFixtureExecutionOrchestratorExt,
     OrchestratorConfig, OrchestratorError, OrchestratorResult,
 };
+use frankenengine_engine::runtime_config::RuntimeConfig;
 use frankenengine_extension_host::host_io::{
     HostIoRecorder, InMemoryHostIoTranscript, SandboxedHostIo,
 };
@@ -17,6 +18,21 @@ use frankenengine_extension_host::host_io::{
 fn run(source: &str, lane: LaneChoice) -> (tempfile::TempDir, Vec<String>) {
     let (root, result) = execute_with_timer_authority(source, lane, true);
     let result = result.expect("native stream cancellation completes");
+    (
+        root,
+        result
+            .console_output
+            .into_iter()
+            .map(|entry| entry.message)
+            .collect(),
+    )
+}
+
+fn run_with_throughput_budget(source: &str, lane: LaneChoice) -> (tempfile::TempDir, Vec<String>) {
+    let mut runtime_config = RuntimeConfig::default();
+    runtime_config.execution.deterministic_budget = runtime_config.execution.throughput_budget;
+    let (root, result) = execute_with_config(source, lane, true, runtime_config);
+    let result = result.expect("native stream pump completes within throughput budget");
     (
         root,
         result
@@ -35,13 +51,28 @@ fn execute_with_timer_authority(
     tempfile::TempDir,
     Result<OrchestratorResult, OrchestratorError>,
 ) {
+    execute_with_config(source, lane, grant_timer, RuntimeConfig::default())
+}
+
+fn execute_with_config(
+    source: &str,
+    lane: LaneChoice,
+    grant_timer: bool,
+    runtime_config: RuntimeConfig,
+) -> (
+    tempfile::TempDir,
+    Result<OrchestratorResult, OrchestratorError>,
+) {
     let root = tempfile::tempdir().expect("sandbox root");
     let provider = Arc::new(SandboxedHostIo::with_root(root.path()).expect("host provider"));
     let recorder: Arc<dyn HostIoRecorder> = Arc::new(InMemoryHostIoTranscript::recording());
-    let mut runtime = ExecutionOrchestrator::new(OrchestratorConfig {
-        force_lane: Some(lane),
-        ..OrchestratorConfig::default()
-    });
+    let mut runtime = ExecutionOrchestrator::new_lab_with_runtime_config(
+        OrchestratorConfig {
+            force_lane: Some(lane),
+            ..OrchestratorConfig::default()
+        },
+        runtime_config,
+    );
     runtime.set_host_io(provider, Some(recorder));
     let mut capabilities: Vec<String> = [
         "vm_dispatch",
@@ -231,8 +262,12 @@ fn async_cursor_getters_publish_each_record_once_through_the_native_pipeline() {
 
 #[test]
 fn mixed_sync_and_promised_records_reenter_the_bounded_native_pump() {
+    // 257 backpressured highWaterMark=1 pipeline turns (each crossing
+    // Readable.from -> pipe -> Writable -> queueMicrotask -> drain -> nextTick)
+    // exceed the 100k default QuickJS ceiling while staying bounded within the
+    // existing 1M throughput budget on both lanes.
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
-        let (_, lines) = run(
+        let (_, lines) = run_with_throughput_budget(
             r#"const streams=require('stream');
             (async function(){let next=0;let expected=0;let total=0;
               const producer={ [Symbol.iterator](){return this;},next(){
